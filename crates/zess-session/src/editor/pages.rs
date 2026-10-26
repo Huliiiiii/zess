@@ -382,8 +382,13 @@ impl Session {
             text.ensure_view(id);
         }
         let mut view = View::new(id, buffer);
-        if let Buffer::Items { display, .. } = &self.buffers[&buffer] {
-            view.project_items(display);
+        if let Buffer::Items {
+            display,
+            help_context,
+            ..
+        } = &self.buffers[&buffer]
+        {
+            view.project_items(display, help_context.as_ref());
         } else if let Buffer::PreviewRows { display, .. } = &self.buffers[&buffer] {
             view.location.set_display(display.clone());
         } else if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&buffer] {
