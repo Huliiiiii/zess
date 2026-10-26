@@ -11,25 +11,23 @@ use std::{
 
 use anyhow::{Context, Result};
 use helix_core::{
-    Assoc, Range, Rope, Selection, SmallVec, Transaction, char_idx_at_visual_offset,
+    Assoc, Range, Rope, Selection, SmallVec, Transaction,
     chars::char_is_word,
-    comment,
     doc_formatter::TextFormat,
     graphemes::{next_grapheme_boundary, prev_grapheme_boundary},
     history::{History, State},
     movement::{self, Direction, Movement},
-    surround,
     syntax::{Highlight, HighlightEvent, OverlayHighlighter, OverlayHighlights},
     text_annotations::TextAnnotations,
-    textobject::{self, TextObject},
+    textobject::TextObject,
     unicode::segmentation::UnicodeSegmentation,
-    visual_offset_from_block,
 };
 use helix_stdx::rope::RopeSliceExt;
 use unicode_width::UnicodeWidthStr;
 use zess_plugin::{CommandCount, OutlineSymbol};
 use zess_ui::{FrameRow, Span};
 
+mod commands;
 mod cursor;
 pub use cursor::Cursor;
 
@@ -809,6 +807,29 @@ impl TextBuffer {
         self.registers = registers;
     }
 
+    pub fn complete_clipboard_read(
+        &mut self,
+        id: u64,
+        read: ClipboardRead,
+        text: String,
+    ) -> Result<TextEffect> {
+        self.registers
+            .values
+            .lock()
+            .unwrap()
+            .insert(read.register, vec![text]);
+        let view = self
+            .views
+            .get_mut(&id)
+            .context("clipboard view no longer exists")?;
+        view.register = Some(read.register);
+        view.count = read.count.into();
+        self.reading_clipboard = true;
+        let result = self.execute(id, read.command);
+        self.reading_clipboard = false;
+        result
+    }
+
     pub fn set_insert_history(&mut self, history: InsertHistory) {
         self.insert_history = history;
     }
@@ -1148,8 +1169,539 @@ impl TextBuffer {
         self.refresh_cursors();
     }
 
+    fn replace_selections(&mut self, id: u64, values: &[String], insert: bool, before: bool) {
+        if values.is_empty() {
+            return;
+        }
+
+        let selection = self.views[&id].selection.clone();
+        let transaction = Transaction::change(
+            &self.rope,
+            selection.iter().enumerate().map(|(index, range)| {
+                let (from, to) = if insert {
+                    let pos = if before { range.from() } else { range.to() };
+
+                    (pos, pos)
+                } else {
+                    (range.from(), range.to())
+                };
+
+                (
+                    from,
+                    to,
+                    Some(values[index.min(values.len() - 1)].as_str().into()),
+                )
+            }),
+        );
+        let selection = selection.transform(|range| {
+            let pos = if insert && !before {
+                range.to()
+            } else {
+                range.from()
+            };
+
+            Range::point(transaction.changes().map_pos(pos, Assoc::After))
+        });
+
+        self.apply(id, transaction, Some(selection));
+    }
+
+    fn read_register(&self, id: u64, register: char) -> Option<Vec<String>> {
+        match register {
+            '_' => Some(Vec::new()),
+            '#' => Some(
+                (1..=self.views[&id].selection.len())
+                    .map(|i| i.to_string())
+                    .collect(),
+            ),
+            '.' => Some(
+                self.views[&id]
+                    .selection
+                    .fragments(self.rope.slice(..))
+                    .map(std::borrow::Cow::into_owned)
+                    .collect(),
+            ),
+            '%' => Some(vec![self.path.as_ref().map_or_else(
+                || "[scratch]".into(),
+                |path| path.display().to_string(),
+            )]),
+            _ => self
+                .registers
+                .values
+                .lock()
+                .unwrap()
+                .get(&register)
+                .cloned(),
+        }
+    }
+
+    fn yank(&self, id: u64, register: char) -> Result<Option<String>> {
+        let view = &self.views[&id];
+        let values = view
+            .selection
+            .fragments(self.rope.slice(..))
+            .map(std::borrow::Cow::into_owned)
+            .collect::<Vec<_>>();
+
+        self.write_register(register, values)
+    }
+
     fn write_register(&self, register: char, values: Vec<String>) -> Result<Option<String>> {
         self.registers.write(register, values)
+    }
+
+    fn line_end(&self, row: usize) -> usize {
+        let line = self.rope.line(row);
+
+        self.rope.line_to_char(row)
+            + line
+                .to_string()
+                .trim_end_matches(['\r', '\n'])
+                .chars()
+                .count()
+    }
+
+    fn repeat_insert(&mut self, id: u64, count: usize) -> Result<TextEffect> {
+        anyhow::ensure!(!self.replaying_insert, "Cannot repeat insert recursively");
+        anyhow::ensure!(
+            self.views[&id].mode != TextMode::Insert,
+            "Finish the current insertion before repeating"
+        );
+        let Some(recording) = self.insert_history.0.lock().unwrap().clone() else {
+            return Ok(TextEffect::default());
+        };
+        self.replaying_insert = true;
+        let result = (|| {
+            let mut effect = TextEffect::default();
+            for _ in 0..count {
+                let view = self.views.get_mut(&id).unwrap();
+                view.count = recording.count.into();
+                view.register = recording.register;
+                let entry = self.execute(id, recording.command)?;
+                effect.clipboard = entry.clipboard.or(effect.clipboard);
+                effect.primary_clipboard = entry.primary_clipboard.or(effect.primary_clipboard);
+                for event in &recording.events {
+                    let step = match event {
+                        InsertEvent::Command(command) => self.execute(id, *command)?,
+                        InsertEvent::Input(input) => self.input_event(id, *input)?,
+                    };
+                    effect.clipboard = step.clipboard.or(effect.clipboard);
+                    effect.primary_clipboard = step.primary_clipboard.or(effect.primary_clipboard);
+                }
+            }
+            Ok(effect)
+        })();
+        self.replaying_insert = false;
+        result
+    }
+
+    fn join_lines(&mut self, id: u64, select_space: bool) {
+        let slice = self.rope.slice(..);
+        let mut changes = Vec::new();
+        for range in &self.views[&id].selection {
+            let (first, mut last) = range.line_range(slice);
+            if first == last {
+                last = (last + 1).min(slice.len_lines() - 1);
+            }
+            let comment_token = |row| {
+                let line = slice.line(row).to_string();
+                let line = line.trim_start_matches([' ', '\t']);
+                ["///", "//!", "//"]
+                    .into_iter()
+                    .find(|token| line.starts_with(token))
+            };
+            let mut token = self.is_rust().then(|| comment_token(first)).flatten();
+            for row in first..last {
+                let from = self.line_end(row);
+                let mut to = slice.line_to_char(row + 1);
+                while to < slice.len_chars() && matches!(slice.char(to), ' ' | '\t') {
+                    to += 1;
+                }
+                if self.is_rust()
+                    && let Some(next_token) = comment_token(row + 1)
+                {
+                    if token == Some(next_token) {
+                        to += next_token.chars().count();
+                        while to < slice.len_chars() && matches!(slice.char(to), ' ' | '\t') {
+                            to += 1;
+                        }
+                    } else {
+                        token = Some(next_token);
+                    }
+                }
+                let separator = (to != self.line_end(row + 1)).then(|| " ".into());
+                changes.push((from, to, separator));
+            }
+        }
+        changes.sort_unstable_by_key(|(from, _, _)| *from);
+        changes.dedup();
+        if changes.is_empty() {
+            return;
+        }
+        let transaction = Transaction::change(&self.rope, changes.iter().cloned());
+        let selection = if select_space {
+            let ranges = changes
+                .iter()
+                .filter(|(_, _, value)| value.is_some())
+                .map(|(from, _, _)| {
+                    let pos = transaction.changes().map_pos(*from, Assoc::Before);
+                    Range::new(pos, pos + 1)
+                })
+                .collect::<SmallVec<_>>();
+            (!ranges.is_empty()).then(|| Selection::new(ranges, 0))
+        } else {
+            None
+        };
+        self.apply(id, transaction, selection);
+    }
+
+    fn paste(&mut self, id: u64, values: &[String], before: bool) {
+        if values.is_empty() {
+            return;
+        }
+        let slice = self.rope.slice(..);
+        let selection = self.views[&id].selection.clone();
+        let linewise = values
+            .iter()
+            .any(|value| helix_core::line_ending::get_line_ending_of_str(value).is_some());
+        let mut offset = 0;
+        let mut ranges = SmallVec::new();
+        let transaction = Transaction::change(
+            &self.rope,
+            selection.iter().enumerate().map(|(index, range)| {
+                let pos = match (before, linewise) {
+                    (true, true) => slice.line_to_char(slice.char_to_line(range.from())),
+                    (false, true) => {
+                        slice.line_to_char((range.line_range(slice).1 + 1).min(slice.len_lines()))
+                    }
+                    (true, false) => range.from(),
+                    (false, false) => range.to(),
+                };
+                let value = &values[index.min(values.len() - 1)];
+                let len = value.chars().count();
+                ranges.push(
+                    Range::new(pos + offset, pos + offset + len).with_direction(range.direction()),
+                );
+                offset += len;
+                (pos, pos, Some(value.as_str().into()))
+            }),
+        );
+        let selection = (self.views[&id].mode == TextMode::Normal)
+            .then(|| Selection::new(ranges, selection.primary_index()));
+        self.apply(id, transaction, selection);
+    }
+
+    fn start_word_jump(&mut self, id: u64) {
+        let slice = self.rope.slice(..);
+        let view = &self.views[&id];
+        let start = slice.line_to_char(view.scroll.min(slice.len_lines() - 1));
+        let end = slice.line_to_char((view.scroll + view.viewport_height).min(slice.len_lines()));
+        let cursor = view.selection.primary().cursor(slice);
+        let mut forward = Range::point(cursor);
+        let mut backward = Range::point(cursor);
+        let mut words = Vec::new();
+
+        // Keep Helix's alternating, nearest-word-first label order.
+        if slice.get_char(cursor).is_some_and(|ch| !ch.is_whitespace()) {
+            let word_end = movement::move_next_word_end(slice, forward, 1);
+            if word_end.anchor == cursor {
+                forward = word_end;
+            }
+            let word_start = movement::move_prev_word_start(slice, backward, 1);
+            if word_start.anchor == next_grapheme_boundary(slice, cursor) {
+                backward = word_start;
+            }
+        }
+        'outer: loop {
+            let mut changed = false;
+            while forward.head < end {
+                forward = movement::move_next_word_end(slice, forward, 1);
+                if slice
+                    .slice(..forward.head)
+                    .graphemes_rev()
+                    .take(2)
+                    .take_while(|grapheme| grapheme.chars().all(char_is_word))
+                    .count()
+                    != 2
+                {
+                    continue;
+                }
+                changed = true;
+                forward.anchor += slice
+                    .chars_at(forward.anchor)
+                    .take_while(|&ch| !char_is_word(ch))
+                    .count();
+                if forward.from() < start || forward.to() > end {
+                    continue;
+                }
+                words.push(forward);
+                if words.len() == 26 * 26 {
+                    break 'outer;
+                }
+                break;
+            }
+            while backward.head > start {
+                backward = movement::move_prev_word_start(slice, backward, 1);
+                if slice
+                    .slice(backward.head..)
+                    .graphemes()
+                    .take(2)
+                    .take_while(|grapheme| grapheme.chars().all(char_is_word))
+                    .count()
+                    != 2
+                {
+                    continue;
+                }
+                changed = true;
+                backward.anchor -= slice
+                    .chars_at(backward.anchor)
+                    .reversed()
+                    .take_while(|&ch| !char_is_word(ch))
+                    .count();
+                if backward.from() < start || backward.to() > end {
+                    continue;
+                }
+                words.push(backward);
+                if words.len() == 26 * 26 {
+                    break 'outer;
+                }
+                break;
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let view = self.views.get_mut(&id).unwrap();
+        view.pending = if words.is_empty() {
+            PendingInput::None
+        } else {
+            PendingInput::GotoWord { words, first: None }
+        };
+    }
+
+    fn move_selection(&mut self, id: u64, command: TextCommand, count: usize) {
+        let slice = self.rope.slice(..);
+        let extend = self.views[&id].mode == TextMode::Select;
+        let insert = self.views[&id].mode == TextMode::Insert;
+        let behaviour = if extend {
+            Movement::Extend
+        } else {
+            Movement::Move
+        };
+        let page_scroll = match command {
+            TextCommand::PageHalfDown => Some(zess_ui::HalfPageScroll::new(
+                self.views[&id].viewport_height,
+                count,
+                zess_ui::ScrollDirection::Down,
+            )),
+            TextCommand::PageHalfUp => Some(zess_ui::HalfPageScroll::new(
+                self.views[&id].viewport_height,
+                count,
+                zess_ui::ScrollDirection::Up,
+            )),
+            _ => None,
+        };
+        let vertical_count = page_scroll
+            .as_ref()
+            .map_or(count, zess_ui::HalfPageScroll::distance);
+        let selection = self.views[&id].selection.clone().transform(|range| {
+            let cursor = range.cursor(slice);
+            let row = slice.char_to_line(cursor);
+            let mut annotations = TextAnnotations::default();
+            let format = TextFormat::default();
+            let moved = match command {
+                TextCommand::MoveLeft => movement::move_horizontally(
+                    slice,
+                    range,
+                    Direction::Backward,
+                    count,
+                    behaviour,
+                    &format,
+                    &mut annotations,
+                ),
+                TextCommand::MoveRight => movement::move_horizontally(
+                    slice,
+                    range,
+                    Direction::Forward,
+                    count,
+                    behaviour,
+                    &format,
+                    &mut annotations,
+                ),
+                TextCommand::MoveDown | TextCommand::PageHalfDown => movement::move_vertically(
+                    slice,
+                    range,
+                    Direction::Forward,
+                    vertical_count,
+                    behaviour,
+                    &format,
+                    &mut annotations,
+                ),
+                TextCommand::MoveUp | TextCommand::PageHalfUp => movement::move_vertically(
+                    slice,
+                    range,
+                    Direction::Backward,
+                    vertical_count,
+                    behaviour,
+                    &format,
+                    &mut annotations,
+                ),
+                TextCommand::MoveWordStartForward => {
+                    movement::move_next_word_start(slice, range, count)
+                }
+                TextCommand::MoveWordStartBackward => {
+                    movement::move_prev_word_start(slice, range, count)
+                }
+                TextCommand::MoveWordEndForward => {
+                    movement::move_next_word_end(slice, range, count)
+                }
+                TextCommand::MoveLongWordStartForward => {
+                    movement::move_next_long_word_start(slice, range, count)
+                }
+                TextCommand::MoveLongWordStartBackward => {
+                    movement::move_prev_long_word_start(slice, range, count)
+                }
+                TextCommand::MoveLongWordEndForward => {
+                    movement::move_next_long_word_end(slice, range, count)
+                }
+                TextCommand::GotoLineStart => {
+                    range.put_cursor(slice, slice.line_to_char(row), extend)
+                }
+                TextCommand::GotoFirstNonwhitespace => {
+                    let start = slice.line_to_char(row);
+                    let offset = slice
+                        .line(row)
+                        .chars()
+                        .take_while(|c| c.is_whitespace() && *c != '\n' && *c != '\r')
+                        .count();
+
+                    range.put_cursor(slice, start + offset, extend)
+                }
+                TextCommand::GotoLineEnd => {
+                    let end = self.line_end(row);
+                    let end = if end > slice.line_to_char(row) {
+                        prev_grapheme_boundary(slice, end)
+                    } else {
+                        end
+                    };
+
+                    range.put_cursor(slice, end, extend)
+                }
+                _ => range,
+            };
+            let moved = if extend
+                && matches!(
+                    command,
+                    TextCommand::MoveWordStartForward
+                        | TextCommand::MoveWordStartBackward
+                        | TextCommand::MoveWordEndForward
+                        | TextCommand::MoveLongWordStartForward
+                        | TextCommand::MoveLongWordStartBackward
+                        | TextCommand::MoveLongWordEndForward
+                ) {
+                Range::new(range.anchor, moved.head)
+            } else {
+                moved
+            };
+
+            if insert {
+                Range::point(moved.cursor(slice))
+            } else {
+                moved
+            }
+        });
+
+        let view = self.views.get_mut(&id).unwrap();
+        view.selection = if insert {
+            selection
+        } else {
+            selection.ensure_invariants(slice)
+        };
+        if let Some(page_scroll) = page_scroll {
+            let row = slice.char_to_line(view.selection.primary().cursor(slice));
+            view.scroll = page_scroll.viewport_start(view.scroll, row, 5);
+        }
+    }
+
+    fn select_lines(&mut self, id: u64, count: usize, bounds_only: bool) {
+        let slice = self.rope.slice(..);
+        let selection = self.views[&id].selection.clone().transform(|range| {
+            let (first, last) = range.line_range(slice);
+            let from = slice.line_to_char(first);
+            let end = if last + 1 == slice.len_lines() {
+                slice.len_chars()
+            } else {
+                slice.line_to_char(last + 1)
+            };
+            let additional = if bounds_only {
+                1
+            } else {
+                count + usize::from(range.from() == from && range.to() == end)
+            };
+            let to_line = (last + additional).min(slice.len_lines());
+            let to = if to_line == slice.len_lines() {
+                slice.len_chars()
+            } else {
+                slice.line_to_char(to_line)
+            };
+
+            if bounds_only {
+                Range::new(from, to).with_direction(range.direction())
+            } else {
+                Range::new(from, to)
+            }
+        });
+
+        self.views.get_mut(&id).unwrap().selection = selection.ensure_invariants(slice);
+    }
+
+    fn open_lines(&mut self, id: u64, above: bool, count: usize) {
+        self.begin_group(id);
+
+        let selection = self.views[&id].selection.clone();
+        let mut changes = Vec::new();
+        let mut positions = Vec::new();
+
+        for range in &selection {
+            let row = self.rope.char_to_line(range.cursor(self.rope.slice(..)));
+            let pos = if above {
+                self.rope.line_to_char(row)
+            } else {
+                self.line_end(row)
+            };
+            let indentation = if above {
+                self.line_indentation(self.line_end(row))
+            } else {
+                self.newline_indentation(pos)
+            };
+            let text = if above {
+                format!("{indentation}\n").repeat(count)
+            } else {
+                format!("\n{indentation}").repeat(count)
+            };
+
+            positions.push((pos, indentation.chars().count()));
+            changes.push((pos, pos, Some(text.into())));
+        }
+
+        let transaction = Transaction::change(&self.rope, changes.into_iter());
+        let selection = Selection::new(
+            positions
+                .into_iter()
+                .map(|(pos, indentation)| {
+                    Range::point(if above {
+                        transaction.changes().map_pos(pos, Assoc::Before) + indentation
+                    } else {
+                        transaction.changes().map_pos(pos, Assoc::After)
+                    })
+                })
+                .collect(),
+            selection.primary_index(),
+        );
+
+        self.views.get_mut(&id).unwrap().mode = TextMode::Insert;
+        self.apply(id, transaction, Some(selection));
     }
 
     pub fn language_id(&self) -> Option<&str> {
@@ -1184,6 +1736,14 @@ impl TextBuffer {
         }
     }
 
+    pub fn syntax_error(&self) -> Option<&str> {
+        self.language.as_ref().and_then(LanguageAttachment::error)
+    }
+
+    fn is_rust(&self) -> bool {
+        self.language_id() == Some("rust")
+    }
+
     fn indentation(&self) -> (helix_core::indent::IndentStyle, usize) {
         self.language
             .as_ref()
@@ -1191,8 +1751,161 @@ impl TextBuffer {
             .unwrap_or((helix_core::indent::IndentStyle::Spaces(4), 4))
     }
 
-    pub fn syntax_error(&self) -> Option<&str> {
-        self.language.as_ref().and_then(LanguageAttachment::error)
+    fn line_indentation(&self, pos: usize) -> String {
+        let start = self.rope.line_to_char(self.rope.char_to_line(pos));
+
+        self.rope
+            .slice(start..pos)
+            .chars()
+            .take_while(|ch| *ch == ' ' || *ch == '\t')
+            .collect()
+    }
+
+    fn newline_indentation(&mut self, pos: usize) -> String {
+        let mut indentation = self.line_indentation(pos);
+        let indent_style = self.indentation().0;
+
+        if self.is_rust() {
+            let text = self.text();
+
+            let syntax = self
+                .language
+                .as_mut()
+                .and_then(|language| language.syntax(&self.rope));
+
+            let byte = self.rope.char_to_byte(pos);
+            let line = self.rope.char_to_line(pos);
+            let start = self.rope.line_to_byte(line);
+            let prefix = text[start..byte].trim_end();
+
+            if prefix.ends_with('{') {
+                let byte = start + prefix.len() - 1;
+                let opener = syntax.and_then(|syntax| {
+                    let start = u32::try_from(byte).ok()?;
+                    let end = u32::try_from(byte + 1).ok()?;
+                    syntax.descendant_for_byte_range(start, end)
+                });
+
+                if opener.is_some_and(|node| node.kind() == "{") {
+                    indentation.push_str(indent_style.as_str());
+                }
+            }
+        }
+
+        indentation
+    }
+
+    fn insert_closing_brace(&mut self, id: u64) {
+        self.begin_group(id);
+
+        let text = self.text();
+
+        let syntax = self
+            .language
+            .as_mut()
+            .and_then(|language| language.syntax(&self.rope));
+
+        let slice = self.rope.slice(..);
+        let selection = self.views[&id].selection.clone().transform(|range| {
+            let byte = slice.char_to_byte(range.head);
+            let byte = text[..byte].trim_end().len().saturating_sub(1);
+            let mut node = syntax.and_then(|syntax| {
+                syntax.descendant_for_byte_range(byte as u32, (byte + 1).min(text.len()) as u32)
+            });
+            let code_boundary = node
+                .as_ref()
+                .is_some_and(|node| matches!(node.kind(), "{" | "}" | ";" | ")" | "]"));
+
+            while let Some(current) = node {
+                if current.kind() == "ERROR" && !code_boundary {
+                    return range;
+                }
+
+                if matches!(
+                    current.kind(),
+                    "string_literal"
+                        | "raw_string_literal"
+                        | "char_literal"
+                        | "line_comment"
+                        | "block_comment"
+                ) {
+                    return range;
+                }
+
+                node = current.parent();
+            }
+
+            let start = slice.line_to_char(slice.char_to_line(range.head));
+            let prefix = slice.slice(start..range.head).to_string();
+
+            if prefix.chars().all(|ch| ch == ' ' || ch == '\t') {
+                let removed = if prefix.ends_with('\t') {
+                    1
+                } else {
+                    prefix
+                        .chars()
+                        .rev()
+                        .take_while(|ch| *ch == ' ')
+                        .take(4)
+                        .count()
+                };
+
+                Range::new(range.head - removed, range.head)
+            } else {
+                range
+            }
+        });
+
+        self.views.get_mut(&id).unwrap().selection = selection;
+        self.replace_selections(id, &["}".into()], false, false);
+    }
+
+    fn find_character(
+        &mut self,
+        id: u64,
+        direction: Direction,
+        till: bool,
+        target: char,
+        count: usize,
+    ) {
+        let slice = self.rope.slice(..);
+        let forward = direction == Direction::Forward;
+        let extend = self.views[&id].mode == TextMode::Select;
+        let selection = self.views[&id].selection.clone().transform(|range| {
+            let start = range.cursor(slice);
+            let found = if forward {
+                slice
+                    .chars_at((start + 1).min(slice.len_chars()))
+                    .enumerate()
+                    .filter(|(_, ch)| *ch == target)
+                    .nth(count - 1)
+                    .map(|(offset, _)| start + offset + 1)
+            } else {
+                let mut chars = slice.chars_at(start);
+
+                chars.reverse();
+                chars
+                    .enumerate()
+                    .filter(|(_, ch)| *ch == target)
+                    .nth(count - 1)
+                    .map(|(offset, _)| start - offset - 1)
+            };
+
+            let Some(mut pos) = found else {
+                return range;
+            };
+            if till {
+                pos = if forward {
+                    prev_grapheme_boundary(slice, pos)
+                } else {
+                    next_grapheme_boundary(slice, pos)
+                };
+            }
+
+            range.put_cursor(slice, pos, extend)
+        });
+
+        self.views.get_mut(&id).unwrap().selection = selection.ensure_invariants(slice);
     }
 
     fn build_regex(&self, pattern: &str) -> Result<helix_stdx::rope::Regex> {
