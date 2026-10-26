@@ -1,4 +1,23 @@
 use super::*;
+use super::ui::HelpContext;
+
+fn filter_help_rows(rows: &[DisplayRow], filter: &zess_filter::Filter) -> Vec<DisplayRow> {
+    if filter.is_empty() {
+        return rows.to_vec();
+    }
+
+    let mut matches = Vec::new();
+    let mut heading = None;
+    for row in rows {
+        if row.id.is_empty() {
+            heading = Some(row);
+        } else if filter.is_match(&row.text) {
+            matches.extend(heading.take().cloned());
+            matches.push(row.clone());
+        }
+    }
+    matches
+}
 
 pub(super) struct ItemJump {
     pub targets: Vec<String>,
@@ -23,20 +42,24 @@ impl View {
         ids
     }
 
-    pub(super) fn project_items(&mut self, display: &Display) {
+    pub(super) fn project_items(&mut self, display: &Display, help: Option<&HelpContext>) {
         self.jump = None;
         self.location.set_display(display.clone());
         if !self.location.filter.is_empty() {
-            let visible = display
-                .rows
-                .iter()
-                .filter(|row| self.location.filter.is_match(&row.text))
-                .map(|row| row.id.as_str())
-                .collect::<HashSet<_>>();
-            self.location
-                .display
-                .rows
-                .retain(|row| visible.contains(row.id.as_str()));
+            if help.is_some() {
+                self.location.display.rows = filter_help_rows(&display.rows, &self.location.filter);
+            } else {
+                let visible = display
+                    .rows
+                    .iter()
+                    .filter(|row| self.location.filter.is_match(&row.text))
+                    .map(|row| row.id.as_str())
+                    .collect::<HashSet<_>>();
+                self.location
+                    .display
+                    .rows
+                    .retain(|row| visible.contains(row.id.as_str()));
+            }
         }
         self.location.columns = zess_ui::RowColumns::measure(
             &self.location.display.rows,
