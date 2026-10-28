@@ -9,6 +9,41 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+/// A slash-separated path reported by Git, relative to the workspace.
+#[derive(Clone, Copy)]
+pub struct GitPath<'a>(&'a str);
+
+impl<'a> GitPath<'a> {
+    pub fn new(path: &'a str) -> Self {
+        Self(path)
+    }
+
+    pub fn as_str(self) -> &'a str {
+        self.0
+    }
+
+    pub fn parent_and_name(self) -> (Option<Self>, &'a str) {
+        match self.0.rsplit_once('/') {
+            Some((parent, name)) => (Some(Self(parent)), name),
+            None => (None, self.0),
+        }
+    }
+
+    pub fn components(self) -> impl Iterator<Item = &'a str> {
+        self.0.split('/')
+    }
+
+    pub fn depth(self) -> usize {
+        self.0.matches('/').count()
+    }
+}
+
+impl std::fmt::Display for GitPath<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
 pub mod patch;
 mod stats;
 #[cfg(test)]
@@ -26,10 +61,33 @@ pub enum DiffSide {
     Unstaged,
 }
 
+impl DiffSide {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Unstaged => "unstaged",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct DiffTarget {
     pub path: String,
     pub original_path: Option<String>,
+}
+
+impl DiffTarget {
+    pub fn borrowed<'a>(path: &'a str, original_path: Option<&'a str>) -> impl Serialize + 'a {
+        #[derive(Serialize)]
+        struct DiffTargetRef<'a> {
+            path: &'a str,
+            original_path: Option<&'a str>,
+        }
+        DiffTargetRef {
+            path,
+            original_path,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -116,6 +174,13 @@ pub struct GitDecoration {
 }
 
 impl GitEntry {
+    pub fn has_changes(&self, side: DiffSide) -> bool {
+        match side {
+            DiffSide::Staged => !self.untracked && self.index != " ",
+            DiffSide::Unstaged => self.untracked || self.worktree != " ",
+        }
+    }
+
     pub fn staging_status(&self) -> StagingStatus {
         match (self.index.as_str(), self.worktree.as_str()) {
             ("D", "D")
