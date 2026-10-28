@@ -283,7 +283,10 @@ impl<'a> RawPatch<'a> {
                 result.push_str(&format!(
                     "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{body}"
                 ));
-                offset += new_count as isize - old_count as isize;
+                let delta = new_count
+                    .checked_signed_diff(old_count)
+                    .context("Selected Git hunk line count difference is too large")?;
+                offset += delta;
             }
         }
         ensure!(
@@ -295,10 +298,14 @@ impl<'a> RawPatch<'a> {
 }
 
 fn parse_range(range: &str) -> Result<(usize, usize)> {
-    match range.split_once(',') {
-        Some((start, count)) => Ok((start.parse()?, count.parse()?)),
-        None => Ok((range.parse()?, 1)),
-    }
+    let (start, count): (usize, usize) = match range.split_once(',') {
+        Some((start, count)) => (start.parse()?, count.parse()?),
+        None => (range.parse()?, 1),
+    };
+    start
+        .checked_add(count)
+        .context("hunk range end overflows")?;
+    Ok((start, count))
 }
 
 fn opposite_path(path: &str, side: char) -> Result<String> {
