@@ -182,6 +182,13 @@ impl BufferPlugin for Files {
             None
         };
         let git_status = git_status::enabled(&input.options)?;
+        if input
+            .options
+            .get("preview-wrap")
+            .is_some_and(|value| !value.is_boolean())
+        {
+            bail!("preview-wrap must be a boolean");
+        }
         let key = (input.buffer_id, input.view_id);
         if event == Event::ViewCloned
             && let Some(source) = input.argument["source_view"].as_u64()
