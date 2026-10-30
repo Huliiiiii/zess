@@ -44,6 +44,7 @@ impl std::fmt::Display for GitPath<'_> {
     }
 }
 
+pub mod mutation;
 pub mod patch;
 mod renderer;
 pub use renderer::{DiffRenderOptions, DiffRenderer};
@@ -266,6 +267,11 @@ pub struct PatchRequest {
 
 pub struct Repository {
     root: PathBuf,
+}
+
+enum SubmoduleStatus {
+    IgnoreAll,
+    IgnoreDirty,
 }
 
 impl Repository {
@@ -630,14 +636,10 @@ impl Repository {
         Ok(command)
     }
 
-    pub fn status(&self, cancellation: &impl Execution) -> Result<Vec<GitEntry>> {
-        self.status_with_progress(cancellation, |_| {})
-    }
-
-    pub fn status_with_progress(
+    fn worktree_changes(
         &self,
+        submodules: SubmoduleStatus,
         cancellation: &impl Execution,
-        progress: impl FnOnce(&[GitEntry]),
     ) -> Result<Vec<GitEntry>> {
         let top = self
             .git(&["rev-parse", "--show-toplevel"], cancellation)
@@ -655,7 +657,19 @@ impl Repository {
                 .strip_suffix('\n')
                 .context("invalid git root output")?,
         );
-        let mut entries = self.status_entries(&top, cancellation)?;
+        self.status_entries(&top, submodules, cancellation)
+    }
+
+    pub fn status(&self, cancellation: &impl Execution) -> Result<Vec<GitEntry>> {
+        self.status_with_progress(cancellation, |_| {})
+    }
+
+    pub fn status_with_progress(
+        &self,
+        cancellation: &impl Execution,
+        progress: impl FnOnce(&[GitEntry]),
+    ) -> Result<Vec<GitEntry>> {
+        let mut entries = self.worktree_changes(SubmoduleStatus::IgnoreAll, cancellation)?;
         cancellation.check()?;
         progress(&entries);
         let mut counts = self
@@ -692,7 +706,7 @@ impl Repository {
             .workdir()
             .context("Git repository has no working directory")?;
         Ok(self
-            .status_entries(top, cancellation)?
+            .status_entries(top, SubmoduleStatus::IgnoreAll, cancellation)?
             .into_iter()
             .map(|entry| GitDecoration {
                 status: entry.status(),
@@ -703,14 +717,22 @@ impl Repository {
             .collect())
     }
 
-    fn status_entries(&self, top: &Path, cancellation: &impl Execution) -> Result<Vec<GitEntry>> {
+    fn status_entries(
+        &self,
+        top: &Path,
+        submodules: SubmoduleStatus,
+        cancellation: &impl Execution,
+    ) -> Result<Vec<GitEntry>> {
         let output = self.git(
             &[
                 "status",
                 "--porcelain=v1",
                 "-z",
                 "--untracked-files=all",
-                "--ignore-submodules=all",
+                match submodules {
+                    SubmoduleStatus::IgnoreAll => "--ignore-submodules=all",
+                    SubmoduleStatus::IgnoreDirty => "--ignore-submodules=dirty",
+                },
                 "--",
                 ".",
             ],
