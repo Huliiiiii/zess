@@ -11,10 +11,12 @@ use helix_core::{
     visual_offset_from_block,
 };
 use zess_plugin::CommandCount;
+use zess_ui::ScrollMode;
 
 use super::{
-    ClipboardRead, InsertEvent, InsertReplay, PendingInput, TextBuffer, TextCommand, TextEffect,
-    TextInput, TextMode, TextPromptKind, language::LanguageAttachment,
+    ClipboardRead, InsertEvent, InsertPlayback, InsertRecording, InsertReplay, PendingInput,
+    TextBuffer, TextCommand, TextEffect, TextInput, TextMode, TextPromptKind,
+    language::LanguageAttachment,
 };
 
 impl TextCommand {
@@ -415,7 +417,7 @@ impl TextBuffer {
             selection: view.selection.clone(),
             scroll: view.scroll,
             horizontal_scroll: view.horizontal_scroll,
-            manual_viewport: view.manual_viewport,
+            scroll_mode: view.scroll_mode,
             input: String::new(),
         };
         view.prompt_register = selected_register.unwrap_or('/');
@@ -552,6 +554,7 @@ impl TextBuffer {
                 self.apply(id, transaction, None);
             }
             TextCommand::InsertNewline => {
+                let line_ending = self.line_ending.as_str();
                 let positions = self.views[&id]
                     .selection
                     .iter()
@@ -559,7 +562,7 @@ impl TextBuffer {
                     .collect::<Vec<_>>();
                 let values = positions
                     .into_iter()
-                    .map(|pos| format!("\n{}", self.newline_indentation(pos)))
+                    .map(|pos| format!("{line_ending}{}", self.newline_indentation(pos)))
                     .collect::<Vec<_>>();
 
                 self.replace_selections(id, &values, false, false);
@@ -749,16 +752,17 @@ impl TextBuffer {
                 | TextCommand::SearchForward
                 | TextCommand::SearchBackward
         ) {
-            self.views.get_mut(&id).unwrap().manual_viewport = false;
+            self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::FollowSelection;
         }
 
         let old_version = self.version;
         let mut effect = TextEffect::default();
         let was_insert = self.views[&id].mode == TextMode::Insert;
         if was_insert
-            && !self.replaying_insert
+            && self.insert_playback == InsertPlayback::Idle
             && command != TextCommand::RepeatInsert
-            && let Some(recording) = &mut self.views.get_mut(&id).unwrap().insert_recording
+            && let InsertRecording::Recording(recording) =
+                &mut self.views.get_mut(&id).unwrap().insert_recording
         {
             recording.events.push(InsertEvent::Command(command));
         }
@@ -892,13 +896,17 @@ impl TextBuffer {
             self.commit_group();
         }
 
-        if !was_insert && self.views[&id].mode == TextMode::Insert && !self.replaying_insert {
-            self.views.get_mut(&id).unwrap().insert_recording = Some(InsertReplay {
-                command,
-                count,
-                register: selected_register,
-                events: Vec::new(),
-            });
+        if !was_insert
+            && self.views[&id].mode == TextMode::Insert
+            && self.insert_playback == InsertPlayback::Idle
+        {
+            self.views.get_mut(&id).unwrap().insert_recording =
+                InsertRecording::Recording(InsertReplay {
+                    command,
+                    count,
+                    register: selected_register,
+                    events: Vec::new(),
+                });
         }
 
         self.refresh_cursors();
@@ -931,7 +939,8 @@ impl TextBuffer {
         match pending {
             PendingInput::SurroundAdd if key == TextInput::Enter || character.is_some() => {
                 let (open, close) = if key == TextInput::Enter {
-                    ("\n".to_owned(), "\n".to_owned())
+                    let line_ending = self.line_ending.as_str();
+                    (line_ending.to_owned(), line_ending.to_owned())
                 } else {
                     let (open, close) = helix_core::match_brackets::get_pair(character.unwrap());
                     (open.to_string(), close.to_string())
@@ -940,14 +949,15 @@ impl TextBuffer {
                 let mut changes = Vec::new();
                 let mut ranges = SmallVec::new();
                 let mut offset = 0;
+                let inserted = open.chars().count() + close.chars().count();
                 for range in &selection {
                     changes.push((range.from(), range.from(), Some(open.as_str().into())));
                     changes.push((range.to(), range.to(), Some(close.as_str().into())));
                     ranges.push(
-                        Range::new(range.from() + offset, range.to() + offset + 2)
+                        Range::new(range.from() + offset, range.to() + offset + inserted)
                             .with_direction(range.direction()),
                     );
-                    offset += 2;
+                    offset += inserted;
                 }
                 let transaction = Transaction::change(&self.rope, changes.into_iter());
                 self.apply(
@@ -1023,9 +1033,9 @@ impl TextBuffer {
             }
             PendingInput::ReplaceCharacter if !self.readonly => {
                 let replacement = if key == TextInput::Enter {
-                    Some('\n')
+                    Some(self.line_ending.as_str().to_owned())
                 } else {
-                    character
+                    character.map(|ch| ch.to_string())
                 };
 
                 if let Some(replacement) = replacement {
@@ -1033,7 +1043,7 @@ impl TextBuffer {
                         .selection
                         .iter()
                         .map(|range| {
-                            replacement.to_string().repeat(
+                            replacement.repeat(
                                 range
                                     .fragment(self.rope.slice(..))
                                     .graphemes(true)
@@ -1066,8 +1076,9 @@ impl TextBuffer {
         let character = key.character();
 
         if self.views[&id].mode == TextMode::Insert
-            && !self.replaying_insert
-            && let Some(recording) = &mut self.views.get_mut(&id).unwrap().insert_recording
+            && self.insert_playback == InsertPlayback::Idle
+            && let InsertRecording::Recording(recording) =
+                &mut self.views.get_mut(&id).unwrap().insert_recording
         {
             recording.events.push(InsertEvent::Input(key));
         }
@@ -1083,7 +1094,7 @@ impl TextBuffer {
             selection,
             scroll,
             horizontal_scroll,
-            manual_viewport,
+            scroll_mode,
         } = pending
         {
             if key == TextInput::Enter {
@@ -1099,7 +1110,7 @@ impl TextBuffer {
                     selection,
                     scroll,
                     horizontal_scroll,
-                    manual_viewport,
+                    scroll_mode,
                     input: input.clone(),
                 };
                 self.preview_prompt(id, kind, &input)?;
@@ -1126,7 +1137,7 @@ impl TextBuffer {
                     };
                     view.selection = Selection::single(range.anchor, range.head)
                         .ensure_invariants(self.rope.slice(..));
-                    view.manual_viewport = false;
+                    view.scroll_mode = ScrollMode::FollowSelection;
                 }
             } else if index * 26 < words.len() {
                 self.views.get_mut(&id).unwrap().pending = PendingInput::GotoWord {

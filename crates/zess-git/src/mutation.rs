@@ -21,6 +21,16 @@ pub struct FileMutationRequest {
     pub entries: Vec<GitEntry>,
 }
 
+fn related_git_paths(left: &[u8], right: &[u8]) -> bool {
+    let left = left.strip_suffix(b"/").unwrap_or(left);
+    let right = right.strip_suffix(b"/").unwrap_or(right);
+    let includes = |parent: &[u8], path: &[u8]| {
+        path.strip_prefix(parent)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"/"))
+    };
+    includes(left, right) || includes(right, left)
+}
+
 impl Repository {
     fn ensure_discard_preserves_worktree_paths(&self, relative: &str) -> Result<()> {
         for (depth, path) in Path::new(relative)
@@ -57,7 +67,7 @@ impl Repository {
         execution: &impl Execution,
     ) -> Result<()> {
         ensure!(!request.entries.is_empty(), "No Git changes selected");
-        let current = self.worktree_changes(SubmoduleStatus::IgnoreDirty, execution)?;
+        let (current, skipped) = self.worktree_changes(SubmoduleStatus::IgnoreDirty, execution)?;
         let mut paths = BTreeSet::new();
         for selected in &request.entries {
             validate_relative(&selected.path)?;
@@ -109,6 +119,29 @@ impl Repository {
                     );
                 }
             }
+        }
+        for entry in skipped {
+            let status = match request.operation {
+                FileMutation::Stage => entry.worktree,
+                FileMutation::Unstage => entry.index,
+                FileMutation::Discard => break,
+            };
+            if status == b' ' || (request.operation == FileMutation::Unstage && status == b'?') {
+                continue;
+            }
+            let affects_unselected = paths.iter().any(|selected| {
+                let selected = selected.as_bytes();
+                related_git_paths(selected, &entry.path)
+                    || (status == b'R'
+                        && entry
+                            .original
+                            .as_ref()
+                            .is_some_and(|original| related_git_paths(selected, original)))
+            });
+            ensure!(
+                !affects_unselected,
+                "Cannot change selected files without also changing a path that is not UTF-8"
+            );
         }
         match request.operation {
             FileMutation::Stage => self.mutate_paths(&["add", "-A"], &paths, execution),

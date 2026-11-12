@@ -486,3 +486,56 @@ fn discarding_a_changed_tracked_symlink_restores_the_index_link() {
         "outside\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn file_mutation_preserves_related_paths_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = Fixture::new();
+    repo.commit("original\n");
+    let file = repo.0.join("file");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let child = file.join(std::ffi::OsStr::from_bytes(b"child-\xff"));
+    fs::write(&child, "child\n").unwrap();
+    fs::write(repo.0.join("separate"), "separate\n").unwrap();
+    let repository = Repository::open(&repo.0).unwrap();
+
+    for operation in [FileMutation::Stage, FileMutation::Unstage] {
+        let current = repository.status(&Execute).unwrap();
+        let before = repo.git(&["ls-files", "--stage"]);
+        let entries = current
+            .iter()
+            .filter(|entry| entry.path == "file")
+            .cloned()
+            .collect();
+        let error = repository
+            .mutate_files(FileMutationRequest { operation, entries }, &Execute)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Cannot change selected files without also changing a path that is not UTF-8"
+        );
+        assert_eq!(repo.git(&["ls-files", "--stage"]), before);
+
+        let entries = current
+            .into_iter()
+            .filter(|entry| entry.path == "separate")
+            .collect();
+        repository
+            .mutate_files(FileMutationRequest { operation, entries }, &Execute)
+            .unwrap();
+        if operation == FileMutation::Stage {
+            assert_eq!(repo.git(&["show", ":separate"]), "separate\n");
+            repo.git(&["add", "-A"]);
+        } else {
+            assert!(
+                !repo
+                    .git(&["ls-files", "--", "separate"])
+                    .contains("separate")
+            );
+        }
+    }
+    assert_eq!(fs::read_to_string(child).unwrap(), "child\n");
+}
