@@ -1,8 +1,5 @@
 use std::{
-    collections::hash_map::DefaultHasher,
-    fs,
-    hash::{Hash, Hasher},
-    io,
+    fs, io,
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
@@ -12,7 +9,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use fnv::FnvHasher;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::{ServerId, Stream};
@@ -169,41 +165,18 @@ impl SocketPath {
         Ok(())
     }
 
-    fn in_directory(id: ServerId, directory: &Path) -> Self {
-        Self(directory.join(format!("{id}.sock")))
-    }
-
     pub fn by_id(id: ServerId) -> Result<Self> {
         let directory = session_directory();
         prepare_runtime_directory(&directory)?;
-        Ok(Self::in_directory(id, &directory))
+        Ok(Self(directory.join(format!("{id}.sock"))))
     }
 
     pub fn for_workspace(workspace: &Path) -> Result<Self> {
         let workspace = workspace
             .canonicalize()
             .context("open workspace directory")?;
-        let directory = session_directory();
-        prepare_runtime_directory(&directory)?;
-        let bytes = workspace.as_os_str().as_bytes();
-        let socket = Self::in_directory(ServerId(xxh3_64(bytes)), &directory);
-        if matches!(fs::symlink_metadata(socket.as_path()), Err(error) if error.kind() == io::ErrorKind::NotFound)
-        {
-            let mut fnv = FnvHasher::default();
-            fnv.write(bytes);
-            let mut legacy = DefaultHasher::new();
-            workspace.hash(&mut legacy);
-            for id in [ServerId(fnv.finish()), ServerId(legacy.finish())] {
-                let legacy = Self::in_directory(id, &directory);
-                if fs::symlink_metadata(legacy.as_path())
-                    .is_ok_and(|metadata| metadata.file_type().is_socket())
-                    && Stream::connect(&legacy).is_ok()
-                {
-                    return Ok(legacy);
-                }
-            }
-        }
-        Ok(socket)
+        let id = ServerId(xxh3_64(workspace.as_os_str().as_bytes()));
+        Self::by_id(id)
     }
 
     pub fn discover() -> Result<Vec<Self>> {
