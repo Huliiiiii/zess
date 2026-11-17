@@ -1,4 +1,5 @@
 use super::*;
+use crate::TerminalRow;
 
 #[test]
 fn selected_rows_keep_semantic_foregrounds_and_attributes() {
@@ -45,7 +46,9 @@ fn selected_rows_keep_semantic_foregrounds_and_attributes() {
         ],
     };
     let mut output = Vec::new();
-    super::super::render_row(&mut output, &row, 12, &styles).unwrap();
+    TerminalRow::new(Some(&row), &styles)
+        .write(&mut output, 12, 0)
+        .unwrap();
     assert_eq!(
         output,
         concat!(
@@ -167,7 +170,9 @@ fn spans_inherit_the_status_background_until_their_role_overrides_it() {
             ],
         };
         let mut output = Vec::new();
-        super::super::render_row(&mut output, &row, 30, &styles).unwrap();
+        TerminalRow::new(Some(&row), &styles)
+            .write(&mut output, 30, 0)
+            .unwrap();
         assert_eq!(
             output,
             format!(
@@ -220,7 +225,9 @@ fn selected_rendered_diff_lines_keep_the_renderers_colors() {
         }],
     };
     let mut output = Vec::new();
-    super::super::render_row(&mut output, &row, 6, &styles).unwrap();
+    TerminalRow::new(Some(&row), &styles)
+        .write(&mut output, 6, 0)
+        .unwrap();
     assert_eq!(
         output,
         b"\x1b[0m\x1b[38;5;2m\x1b[48;5;52m\x1b[1m\x1b[4mchange\x1b[0m\x1b[0m"

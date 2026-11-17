@@ -1,4 +1,25 @@
-use std::{os::unix::process::CommandExt, process::Command};
+use std::{
+    fs::File,
+    io,
+    os::{fd::FromRawFd, unix::process::CommandExt},
+    process::Command,
+};
+
+/// Takes the startup pipe from stdout and redirects stdout to the daemon log.
+pub fn take_startup_pipe() -> io::Result<File> {
+    // SAFETY: fcntl checks the descriptor and returns a new descriptor on success.
+    let pipe = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+    if pipe == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor was freshly duplicated and is uniquely owned.
+    let pipe = unsafe { File::from_raw_fd(pipe) };
+    // SAFETY: this is called at daemon entry, before starting other work.
+    if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pipe)
+}
 
 pub fn detach(command: &mut Command) -> anyhow::Result<()> {
     // The server must survive SIGHUP when the client's terminal closes.

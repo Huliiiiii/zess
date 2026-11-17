@@ -1,9 +1,10 @@
 use std::{
+    fs::File,
     io,
     mem::{align_of, size_of, transmute, zeroed},
     os::windows::{
         ffi::OsStringExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::PathBuf,
@@ -15,11 +16,12 @@ use std::{
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::{
     Foundation::{
-        CompareObjectHandles, FILETIME, HANDLE, LocalFree, STATUS_BUFFER_OVERFLOW,
-        STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        CompareObjectHandles, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+        UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     System::{
+        Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle},
         JobObjects::{
             IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -43,6 +45,37 @@ use crate::{
     platform::{ProcessStop, ProcessWait},
     windows::security,
 };
+
+/// Takes the startup pipe from stdout and redirects stdout to the daemon log.
+pub fn take_startup_pipe() -> io::Result<File> {
+    let _stdout = io::stdout().lock();
+    // SAFETY: both arguments select standard handles of the current process.
+    let (pipe, log) = unsafe {
+        (
+            GetStdHandle(STD_OUTPUT_HANDLE),
+            GetStdHandle(STD_ERROR_HANDLE),
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE || log == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    if pipe.is_null() || log.is_null() || pipe == log {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing separate daemon startup pipe and log handles",
+        ));
+    }
+    // SAFETY: the standard output handle remains live while stdout is locked.
+    let startup = unsafe { BorrowedHandle::borrow_raw(pipe) }.try_clone_to_owned()?;
+    // SAFETY: log is a live standard handle, and this replaces stdout under its lock.
+    if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, log) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: stdout no longer refers to the original pipe. This closes its
+    // inheritable handle before a subprocess can inherit it.
+    drop(unsafe { OwnedHandle::from_raw_handle(pipe) });
+    Ok(File::from(startup))
+}
 
 struct PeerProcess(OwnedHandle);
 

@@ -265,6 +265,7 @@ fn job_launcher_child() {
         .into(),
         cwd: Some(root.clone()),
         log_path: root.join("daemon.log"),
+        notify_startup: false,
     });
     let daemon = match daemon {
         Ok(daemon) => format!("daemon {}", daemon.id()),

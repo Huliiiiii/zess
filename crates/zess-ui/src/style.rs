@@ -3,6 +3,31 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 mod tests;
 
+pub const MATCH_STYLE: &str = "ui.match";
+pub const JUMP_LABEL_STYLE: &str = "ui.virtual.jump-label";
+pub const SELECTION_MATCH_STYLE: &str = "selection.match";
+pub const SELECTION_STYLE: &str = "selection";
+const SELECTION_STYLE_PREFIX: &str = "selection.";
+
+pub enum SelectionStyle<'a> {
+    Base,
+    Scoped(&'a str),
+}
+
+impl<'a> SelectionStyle<'a> {
+    pub fn parse(role: &'a str) -> Option<Self> {
+        if role == SELECTION_STYLE {
+            Some(Self::Base)
+        } else {
+            role.strip_prefix(SELECTION_STYLE_PREFIX).map(Self::Scoped)
+        }
+    }
+
+    pub fn scoped_role(role: &str) -> String {
+        format!("{SELECTION_STYLE_PREFIX}{role}")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StyleColor {

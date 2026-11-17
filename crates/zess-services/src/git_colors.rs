@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use zess_ui::{StyleAttribute, StyleColor, TextStyle};
+use zess_ui::{SelectionStyle, StyleAttribute, StyleColor, TextStyle};
 
 use crate::{jobs::Cancellation, workspace::Workspace};
 
@@ -34,7 +34,7 @@ impl GitColors {
         for (role, style) in [("git.added", &self.added), ("git.deleted", &self.deleted)] {
             styles.insert(role.into(), style.clone());
             styles.insert(
-                format!("selection.{role}"),
+                SelectionStyle::scoped_role(role),
                 TextStyle {
                     background: Some(StyleColor::Indexed(8)),
                     ..style.clone()

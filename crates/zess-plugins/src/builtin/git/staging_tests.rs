@@ -19,8 +19,8 @@ fn pending_line_counts_are_distinct_from_completed_unknown_counts() {
         LineCountState::Loading,
     );
     let row = &tree.nodes["file:binary.bin"].row;
-    assert_eq!(row.cells[1].spans[0].text, "+…");
-    assert_eq!(row.cells[2].spans[0].text, "-…");
+    assert!(row.cells[0].spans[0].text.trim().is_empty());
+    assert!(row.cells[1].spans[0].text.trim().is_empty());
     tree.rebuild(
         vec![TreeFile::Changed(entry)],
         ViewMode::Flat,
@@ -29,13 +29,13 @@ fn pending_line_counts_are_distinct_from_completed_unknown_counts() {
         LineCountState::Ready,
     );
     assert_eq!(
-        tree.nodes["file:binary.bin"].row.cells[1].spans[0].text,
+        tree.nodes["file:binary.bin"].row.cells[0].spans[0].text,
         "uncounted"
     );
 }
 
 #[test]
-fn changed_files_show_index_and_worktree_status_separately_from_names_and_counts() {
+fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
     for (index, worktree, style) in [
         ("M", " ", "modified"),
         (" ", "M", "modified"),
@@ -64,23 +64,33 @@ fn changed_files_show_index_and_worktree_status_separately_from_names_and_counts
         assert_eq!(row.text, "note.txt");
         assert_eq!(row.depth, 1);
         assert_eq!(row.style, style);
-        assert_eq!(row.cells.len(), 3);
-        assert_eq!(row.cells[0].spans[0].text, index);
-        assert_eq!(row.cells[0].spans[1].text, worktree);
+        assert_eq!(row.cells.len(), 2);
+        assert_eq!(row.prefix[0].text, index);
+        assert_eq!(row.prefix[1].text, worktree);
         assert_eq!(
-            row.cells[0].spans[0].style,
+            row.prefix[0].style,
             if index == "U" { "error" } else { "git.added" }
         );
         assert_eq!(
-            row.cells[0].spans[1].style,
+            row.prefix[1].style,
             if worktree == "U" {
                 "error"
             } else {
                 "git.deleted"
             }
         );
-        assert_eq!(row.cells[1].spans[0].text, "+3");
-        assert_eq!(row.cells[2].spans[0].text, "-2");
+        assert_eq!(row.cells[0].spans[0].text, "+3");
+        assert_eq!(row.cells[1].spans[0].text, "-2");
+        let columns = zess_ui::RowColumns::measure(std::slice::from_ref(row), ColumnAlignment::All);
+        let style = zess_ui::RowStyle::named(style);
+        let spans = zess_ui::align_row(
+            zess_ui::item_label(row, &style, None),
+            &row.cells,
+            &style,
+            &columns.layout(0, 8),
+        );
+        let visible: String = spans.into_iter().map(|span| span.text).collect();
+        assert_eq!(visible, format!("  {index}{worktree} not"));
     }
 }
 
@@ -107,8 +117,8 @@ fn untracked_files_keep_their_names_and_counts_without_question_marks() {
     let row = &tree.nodes["file:new.txt"].row;
     assert_eq!(row.text, "new.txt");
     assert_eq!(row.style, "git.added");
-    assert!(row.cells[0].spans.is_empty());
-    assert_eq!(row.cells[1].spans[0].text, "+3");
+    assert!(row.prefix.iter().all(|span| span.text.trim().is_empty()));
+    assert_eq!(row.cells[0].spans[0].text, "+3");
 }
 
 #[test]

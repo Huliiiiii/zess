@@ -5,7 +5,10 @@ use crossterm::{
     queue,
     style::{Attribute, Color, SetAttribute, SetBackgroundColor, SetForegroundColor},
 };
-use zess_ui::{StyleAttribute, StyleColor, TextStyle};
+use zess_ui::{
+    MATCH_STYLE, SELECTION_MATCH_STYLE, SELECTION_STYLE, SelectionStyle, StyleAttribute,
+    StyleColor, TextStyle,
+};
 
 #[cfg(test)]
 mod tests;
@@ -13,15 +16,15 @@ mod tests;
 pub fn resolve_in(role: &str, styles: &std::collections::HashMap<String, TextStyle>) -> TextStyle {
     if let Some(style) = styles.get(role) {
         style.clone()
-    } else if let Some(semantic) = role.strip_prefix("selection.") {
+    } else if let Some(SelectionStyle::Scoped(semantic)) = SelectionStyle::parse(role) {
         let mut style = styles
             .get(semantic)
             .cloned()
             .unwrap_or_else(|| resolve(role));
         style.background = styles
-            .get("selection")
+            .get(SELECTION_STYLE)
             .cloned()
-            .unwrap_or_else(|| resolve("selection"))
+            .unwrap_or_else(|| resolve(SELECTION_STYLE))
             .background;
         style
     } else {
@@ -52,7 +55,7 @@ pub(super) fn apply(stdout: &mut impl Write, style: &TextStyle) -> Result<()> {
 }
 
 pub(super) fn resolve(role: &str) -> TextStyle {
-    if role == "selection.match" {
+    if role == SELECTION_MATCH_STYLE {
         return TextStyle {
             foreground: Some(StyleColor::Indexed(11)),
             background: Some(StyleColor::Indexed(8)),
@@ -60,17 +63,20 @@ pub(super) fn resolve(role: &str) -> TextStyle {
             ..TextStyle::default()
         };
     }
-    if role == "selection" {
-        return TextStyle {
-            foreground: Some(StyleColor::Indexed(15)),
-            background: Some(StyleColor::Indexed(8)),
-            ..TextStyle::default()
-        };
-    }
-    if let Some(role) = role.strip_prefix("selection.") {
-        let mut style = resolve(role);
-        style.background = Some(StyleColor::Indexed(8));
-        return style;
+    match SelectionStyle::parse(role) {
+        Some(SelectionStyle::Base) => {
+            return TextStyle {
+                foreground: Some(StyleColor::Indexed(15)),
+                background: Some(StyleColor::Indexed(8)),
+                ..TextStyle::default()
+            };
+        }
+        Some(SelectionStyle::Scoped(semantic)) => {
+            let mut style = resolve(semantic);
+            style.background = Some(StyleColor::Indexed(8));
+            return style;
+        }
+        None => {}
     }
     if role == "diff.selection" {
         return TextStyle {
@@ -85,6 +91,7 @@ pub(super) fn resolve(role: &str) -> TextStyle {
     });
     let (foreground, background, bold, italic) = match role {
         "ui.heading" => (Some(15), None, true, false),
+        MATCH_STYLE => (Some(11), None, true, false),
         "status.normal" => (Some(0), Some(StyleColor::Indexed(14)), true, false),
         "status.insert" => (Some(0), Some(StyleColor::Indexed(10)), true, false),
         "status.select" => (Some(0), Some(StyleColor::Indexed(13)), true, false),

@@ -18,6 +18,75 @@ fn listener() -> (SocketPath, Listener) {
     (socket, listener)
 }
 
+fn local_connection(socket: &SocketPath) -> Box<dyn ConnectionStream> {
+    let stream = Stream::connect(socket).unwrap();
+    let process = NativeDaemonControl.watch(&stream).unwrap();
+    Box::new(LocalConnection::new(stream, process))
+}
+
+#[test]
+fn a_large_page_subscription_arrives_in_bounded_frames() {
+    use zess_protocol::resource::{PageInput, PageSource, ResourceRequest};
+
+    let (socket, listener) = listener();
+    let mut connection = Connection::connect(
+        local_connection(&socket),
+        Arc::default(),
+        "resource",
+        &[],
+        None,
+        80,
+        24,
+    )
+    .unwrap();
+    let _peer = listener.accept().unwrap();
+    let original = "界\n".repeat(MAX_INPUT_BYTES / 3);
+    connection
+        .send(&ClientMessage::Resource {
+            request: ResourceRequest::Subscribe {
+                subscription_id: 16,
+                page_id: zess_protocol::resource::PageId {
+                    context_epoch: 0,
+                    sequence: 9,
+                },
+                clone_from: None,
+                source: PageSource {
+                    kind: "git-commit-files".into(),
+                    argument: serde_json::json!(original),
+                },
+                input: PageInput {
+                    generation: 4,
+                    selection: Default::default(),
+                    register: None,
+                    mode: "normal".into(),
+                    filter: None,
+                    source_buffer: None,
+                    width: 40,
+                    active: true,
+                    preview_width: 39,
+                    preview_height: 22,
+                },
+            },
+        })
+        .unwrap();
+    let mut stream = zess_protocol::chunks::MessageStream::default();
+    for frame in connection.output.into_iter().skip(1) {
+        assert!(frame.len() <= MAX_INPUT_BYTES);
+        let ClientMessage::Chunk { json, last } = serde_json::from_slice(&frame).unwrap() else {
+            panic!("expected a resource fragment");
+        };
+        let received = stream.client(json, last).unwrap();
+        if last {
+            assert!(
+                matches!(received, Some(ClientMessage::Resource { request: ResourceRequest::Subscribe {subscription_id:16, page_id: zess_protocol::resource::PageId { context_epoch: 0, sequence: 9 }, clone_from:None, input:PageInput{generation:4,..},source}}) if source.argument == original)
+            );
+            return;
+        }
+        assert!(received.is_none());
+    }
+    panic!("missing end of subscription")
+}
+
 #[test]
 fn a_frame_is_presented_after_all_rows_are_written() {
     let frame = Frame {
@@ -33,7 +102,7 @@ fn a_frame_is_presented_after_all_rows_are_written() {
         ..Default::default()
     };
     let mut output = Vec::new();
-    render(&mut output, &frame, 20, 3, None).unwrap();
+    render(&mut output, &frame, 20, 3, None, &mut None).unwrap();
     let output = String::from_utf8(output).unwrap();
     let begin = output.find("\u{1b}[?2026h").unwrap();
     let content = output.find("commit history").unwrap();
@@ -41,6 +110,146 @@ fn a_frame_is_presented_after_all_rows_are_written() {
     assert!(begin < content && content < end);
     assert_eq!(output.matches("\u{1b}[?2026h").count(), 1);
     assert_eq!(output.matches("\u{1b}[?2026l").count(), 1);
+}
+
+#[test]
+fn preview_updates_leave_unchanged_left_cells_untouched() {
+    let mut frame = Frame {
+        width: 20,
+        height: 3,
+        rows: vec![FrameRow {
+            spans: vec![Span {
+                base_style: None,
+                text: "文件│before".into(),
+                style: String::new(),
+            }],
+        }],
+        ..Default::default()
+    };
+    let mut presented = None;
+    render(&mut Vec::new(), &frame, 20, 3, None, &mut presented).unwrap();
+
+    frame.rows[0].spans[0].text = "文件│after".into();
+    let mut output = Vec::new();
+    render(&mut output, &frame, 20, 3, None, &mut presented).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("\x1b[1;6H"), "{output:?}");
+    assert!(output.contains("after"), "{output:?}");
+    assert!(output.contains("\x1b[K"), "{output:?}");
+    assert!(!output.contains("文件│"), "{output:?}");
+    assert!(!output.contains("\x1b[2K"), "{output:?}");
+}
+
+#[test]
+fn status_changes_repaint_the_footer_only_when_visible() {
+    for (notice, cursor) in [(Some("Connecting"), None), (None, Some((5, 2)))] {
+        let mut frame = Frame {
+            width: 20,
+            height: 3,
+            status: "working".into(),
+            prompt: "find:".into(),
+            cursor,
+            ..Default::default()
+        };
+        let mut presented = None;
+        render(&mut Vec::new(), &frame, 20, 3, notice, &mut presented).unwrap();
+
+        frame.status = "updated".into();
+        let mut output = Vec::new();
+        render(&mut output, &frame, 20, 3, notice, &mut presented).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("\x1b[2K"), "{output:?}");
+
+        frame.cursor = None;
+        let mut output = Vec::new();
+        render(&mut output, &frame, 20, 3, None, &mut presented).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("updated"), "{output:?}");
+    }
+}
+
+#[test]
+fn theme_changes_redraw_affected_cells_even_when_the_text_matches() {
+    crossterm::style::force_color_output(true);
+    let mut frame = Frame {
+        width: 20,
+        height: 3,
+        rows: vec![FrameRow {
+            spans: vec![Span {
+                base_style: None,
+                text: "entry".into(),
+                style: "custom".into(),
+            }],
+        }],
+        ..Default::default()
+    };
+    let mut presented = None;
+    render(&mut Vec::new(), &frame, 20, 3, None, &mut presented).unwrap();
+
+    frame.styles.insert(
+        "custom".into(),
+        TextStyle {
+            foreground: Some(zess_ui::StyleColor::Indexed(201)),
+            ..Default::default()
+        },
+    );
+    let mut output = Vec::new();
+    render(&mut output, &frame, 20, 3, None, &mut presented).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("\x1b[38;5;201m\x1b[49mentry"), "{output:?}");
+}
+
+#[test]
+fn updates_within_a_grapheme_redraw_it_from_its_start() {
+    let mut decoded = zess_ui::AnsiText::parse("a\x1b[31m👩\x1b[32m\u{200d}💻X");
+    let mut frame = Frame {
+        width: 20,
+        height: 3,
+        rows: std::mem::take(&mut decoded.rows),
+        styles: decoded.styles,
+        ..Default::default()
+    };
+    let mut presented = None;
+    render(&mut Vec::new(), &frame, 20, 3, None, &mut presented).unwrap();
+
+    frame.rows[0].spans[2].text = "\u{200d}🔬X".into();
+    let mut output = Vec::new();
+    render(&mut output, &frame, 20, 3, None, &mut presented).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("\x1b[1;2H"), "{output:?}");
+    let printed = zess_ui::AnsiText::parse(&output);
+    let text = printed.rows[0]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect::<String>();
+    assert_eq!(text, "👩‍🔬X");
+}
+
+#[test]
+fn frame_is_repainted_when_terminal_dimensions_change() {
+    let frame = Frame {
+        width: 20,
+        height: 3,
+        rows: vec![FrameRow {
+            spans: vec![Span {
+                base_style: None,
+                text: "entry".into(),
+                style: String::new(),
+            }],
+        }],
+        ..Default::default()
+    };
+    let mut presented = None;
+    render(&mut Vec::new(), &frame, 20, 3, None, &mut presented).unwrap();
+
+    let mut output = Vec::new();
+    render(&mut output, &frame, 3, 4, None, &mut presented).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("ent"), "{output:?}");
+    assert!(!output.contains("entry"), "{output:?}");
+    assert!(output.contains("\x1b[4;1H"), "{output:?}");
+    assert_eq!(output.matches("\x1b[2K").count(), 4, "{output:?}");
 }
 
 #[test]
@@ -58,71 +267,74 @@ fn narrow_rows_keep_joined_emoji_and_following_cells_visible() {
         (7, "\x1b[0m\x1b[39m\x1b[49ma👩‍👩‍👧‍👦bcde\x1b[0m\x1b[0m"),
     ] {
         let mut output = Vec::new();
-        render_row(&mut output, &row, width, &Default::default()).unwrap();
+        TerminalRow::new(Some(&row), &Default::default())
+            .write(&mut output, width, 0)
+            .unwrap();
         assert_eq!(output, expected.as_bytes());
     }
 }
 
 #[test]
-fn reconnect_replays_keys_and_discards_mouse_coordinates_in_sequence() {
-    let (socket, listener) = listener();
-    let writer = Stream::connect(&socket).unwrap();
-    let reader = listener.accept().unwrap();
-    reader
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    writer.set_nonblocking(true).unwrap();
-    let mut connection = Connection {
-        stream: Box::new(LocalConnection::new(
-            writer.try_clone().unwrap(),
-            NativeDaemonControl.watch(&writer).unwrap(),
-        )),
-        input: framing::Decoder::default(),
-        output: VecDeque::new(),
-        written: 0,
-        pending_attach: None,
-    };
-    let pending = VecDeque::from([
-        (1, PendingInput::Key("i".into())),
-        (2, PendingInput::Mouse),
-        (3, PendingInput::Key("x".into())),
-    ]);
-    send_pending(
-        &mut connection,
-        &pending,
-        42,
-        &ServerInstanceId("same".into()),
-    )
-    .unwrap();
-    connection.poll().unwrap();
-    let messages = BufReader::new(reader)
-        .lines()
-        .take(3)
-        .map(|line| serde_json::from_str::<ClientMessage>(&line.unwrap()).unwrap())
-        .collect::<Vec<_>>();
-    assert!(
-        matches!(&messages[0], ClientMessage::Input { sequence: 1, key, context_epoch: 42 } if key == "i")
-    );
-    assert!(matches!(
-        &messages[1],
-        ClientMessage::Skip {
-            through: 2,
-            context_epoch: 42
+fn terminal_rows_keep_graphemes_whole_across_style_changes() {
+    use zess_ui::{AnsiText, StyleColor};
+
+    crossterm::style::force_color_output(true);
+    let mut decoded = AnsiText::parse("a\x1b[31m👩\x1b[32m\u{200d}💻X");
+    let row = decoded.rows.pop().unwrap();
+    for (width, expected) in [(0, ""), (2, "a"), (3, "a👩‍💻"), (4, "a👩‍💻X")] {
+        let mut output = Vec::new();
+        TerminalRow::new(Some(&row), &decoded.styles)
+            .write(&mut output, width, 0)
+            .unwrap();
+
+        let printed = AnsiText::parse(std::str::from_utf8(&output).unwrap());
+        let text = printed
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert_eq!(text, expected, "{width} columns");
+        if width == 3 {
+            let spans = &printed.rows[0].spans;
+            assert_eq!(
+                printed.styles[&spans[1].style].foreground,
+                Some(StyleColor::Indexed(1))
+            );
+            assert_eq!(
+                printed.styles[&spans[2].style].foreground,
+                Some(StyleColor::Indexed(2))
+            );
         }
-    ));
-    assert!(
-        matches!(&messages[2], ClientMessage::Input { sequence: 3, key, context_epoch: 42 } if key == "x")
-    );
+    }
+}
+
+#[test]
+fn terminal_rows_fit_control_character_escapes_into_the_available_columns() {
+    let row = FrameRow {
+        spans: vec![zess_ui::Span {
+            base_style: None,
+            text: "\nX".into(),
+            style: String::new(),
+        }],
+    };
+    let mut output = Vec::new();
+    TerminalRow::new(Some(&row), &Default::default())
+        .write(&mut output, 2, 0)
+        .unwrap();
+
+    let printed = zess_ui::AnsiText::parse(std::str::from_utf8(&output).unwrap());
+    assert_eq!(printed.rows[0].spans[0].text, "\\n");
 }
 
 #[test]
 fn dropping_a_connection_closes_the_socket_without_waiting_for_the_peer() {
     let (socket, listener) = listener();
     let connection = Connection::connect(
-        &mut LocalConnectionFactory(socket.clone()),
+        local_connection(&socket),
+        Arc::default(),
         "close",
         &[],
-        None,
         None,
         80,
         24,
@@ -135,51 +347,25 @@ fn dropping_a_connection_closes_the_socket_without_waiting_for_the_peer() {
 }
 
 #[test]
-fn reconnecting_to_a_replacement_server_preserves_pending_input_and_rejects_attachment() {
-    let mut ledger = InputLedger::new();
-    ledger.attach(ServerInstanceId("old".into()), 0).unwrap();
-    ledger.push(PendingInput::Key("i".into()));
-    ledger.push(PendingInput::Key("x".into()));
-    ledger.acknowledge(1);
-    assert!(ledger.attach(ServerInstanceId("new".into()), 0).is_err());
-    assert_eq!(ledger.server_instance, Some(ServerInstanceId("old".into())));
-    assert_eq!(ledger.pending.len(), 1);
-    assert_eq!(ledger.pending[0].0, 2);
-    assert!(matches!(&ledger.pending[0].1, PendingInput::Key(key) if key == "x"));
-}
-
-#[test]
-fn reconnecting_to_the_same_server_preserves_the_deduplication_sequence() {
-    let mut ledger = InputLedger::new();
-    ledger.attach(ServerInstanceId("same".into()), 0).unwrap();
-    ledger.push(PendingInput::Key("i".into()));
-    ledger.push(PendingInput::Key("x".into()));
-    ledger.acknowledge(1);
-    ledger.attach(ServerInstanceId("same".into()), 2).unwrap();
-    assert!(ledger.pending.is_empty());
-    assert_eq!(ledger.push(PendingInput::Key("y".into())), 3);
-}
-
-#[test]
 fn a_peer_that_stops_reading_does_not_block_terminal_progress() {
     let (socket, listener) = listener();
     let mut connection = Connection::connect(
-        &mut LocalConnectionFactory(socket.clone()),
+        local_connection(&socket),
+        Arc::default(),
         "stalled",
         &[],
-        None,
         None,
         80,
         24,
     )
     .unwrap();
     let _peer = listener.accept().unwrap();
-    for sequence in 1..16 {
+    for id in 1..16 {
         connection
-            .send(&ClientMessage::Input {
-                sequence,
-                key: "x".repeat(512 * 1024),
-                context_epoch: 1,
+            .send(&ClientMessage::ClipboardResponse {
+                id,
+                text: Some("x".repeat(512 * 1024)),
+                error: None,
             })
             .unwrap();
     }
@@ -348,10 +534,10 @@ fn a_clipboard_response_completed_while_disconnected_is_reused_after_reconnect()
     }
     let (socket, listener) = listener();
     let mut connection = Connection::connect(
-        &mut LocalConnectionFactory(socket.clone()),
+        local_connection(&socket),
+        Arc::default(),
         "clipboard-response",
         &[],
-        None,
         None,
         80,
         24,
@@ -399,11 +585,12 @@ fn reconnecting_to_another_server_discards_the_previous_clipboard_response() {
 #[test]
 fn a_limit_sized_message_and_the_next_message_can_share_a_socket_read() {
     let (socket, listener) = listener();
+    let wake = Arc::new(WakeSignal::default());
     let mut connection = Connection::connect(
-        &mut LocalConnectionFactory(socket.clone()),
+        local_connection(&socket),
+        wake.clone(),
         "frame-limit",
         &[],
-        None,
         None,
         80,
         24,
@@ -417,7 +604,13 @@ fn a_limit_sized_message_and_the_next_message_can_share_a_socket_read() {
         .unwrap(),
     )
     .unwrap();
-    connection.poll().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while connection.pending_attach.is_some() {
+        connection.poll().unwrap();
+        if connection.pending_attach.is_some() {
+            assert!(wake.wait(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
     let envelope = framing::encode(&ServerMessage::ClipboardWrite {
         text: String::new(),
     })
@@ -436,7 +629,14 @@ fn a_limit_sized_message_and_the_next_message_can_share_a_socket_read() {
     let mut tail = message[split..].to_vec();
     tail.extend(framing::encode(&ServerMessage::Exited).unwrap());
     peer.write_all(&tail).unwrap();
-    let messages = connection.poll().unwrap();
+    let mut messages = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while messages.len() < 2 {
+        messages.extend(connection.poll().unwrap());
+        if messages.len() < 2 {
+            assert!(wake.wait(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
     assert_eq!(messages.len(), 2);
     assert!(
         matches!(&messages[0], ServerMessage::ClipboardWrite { text: actual } if actual == &text)

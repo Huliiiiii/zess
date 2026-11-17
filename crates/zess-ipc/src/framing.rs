@@ -38,18 +38,38 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn push(&mut self, bytes: &[u8], maximum: usize) -> anyhow::Result<()> {
-        self.bytes.extend_from_slice(bytes);
-        if self.bytes.len() > maximum {
+        if self.bytes.len().saturating_add(bytes.len()) > maximum {
             anyhow::bail!("input message exceeds limit");
         }
+        self.bytes.extend_from_slice(bytes);
         Ok(())
+    }
+
+    /// Consumes one fragment split at a newline, buffering only incomplete frames.
+    pub fn decode_fragment<T: DeserializeOwned>(
+        &mut self,
+        fragment: &[u8],
+        maximum: usize,
+    ) -> anyhow::Result<Option<T>> {
+        if self.bytes.is_empty() && fragment.last() == Some(&b'\n') {
+            anyhow::ensure!(fragment.len() <= maximum, "input message exceeds limit");
+            return Ok(Some(decode(fragment)?));
+        }
+        self.push(fragment, maximum)?;
+        if fragment.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        let result = decode(&self.bytes);
+        self.bytes.clear();
+        Ok(Some(result?))
     }
 
     pub fn decode_next<T: DeserializeOwned>(&mut self) -> serde_json::Result<Option<T>> {
         let Some(end) = self.bytes.iter().position(|byte| *byte == b'\n') else {
             return Ok(None);
         };
-        let line = self.bytes.drain(..=end).collect::<Vec<_>>();
-        decode(&line).map(Some)
+        let result = decode(&self.bytes[..=end]);
+        self.bytes.drain(..=end);
+        result.map(Some)
     }
 }
