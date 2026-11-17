@@ -1,12 +1,14 @@
 require-builtin zess/native
 
 provide
+  . tree-disclosure
   . request-action request-open-file request-open-buffer request-focus-text
   . request-layer request-file-layer request-mini-buffer request-mode request-message request-schedule
   . request-preview request-close request-yank configure-view
   . preview-surface preview-pane preview-pane-header preview-pane-scope preview-pane-loading
   . preview-layout-rows preview-layout-columns preview-layout-responsive request-preview-group
 
+define tree-disclosure %tree-disclosure
 define configure-view %configure-view
 define request-action %request-action
 define request-open-file %request-open-file

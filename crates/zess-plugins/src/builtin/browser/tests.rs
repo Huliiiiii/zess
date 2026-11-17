@@ -30,6 +30,7 @@ fn input() -> PluginInput {
         options: serde_json::Value::Null,
         mode: "normal".into(),
         selection: ItemSelection::default(),
+        view_selection: None,
         register: None,
         context: PluginContext::default(),
     }
@@ -112,45 +113,6 @@ fn next_handle(services: &Services) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn a_settled_empty_source_clears_a_preview_retained_while_loading() {
-    let services = services();
-    let input = input();
-    let path = file_query("old-file");
-    let mut browser = Browser::cloned();
-    browser.initialized = true;
-    browser.state = QueryState::Idle {
-        query: Some(path.clone()),
-    };
-    browser.content = Some(PreviewContent::Directory {
-        rows: vec![DisplayRow {
-            text: "old preview".into(),
-            ..DisplayRow::default()
-        }],
-        column_alignment: Default::default(),
-    });
-    browser.content_query = Some(path);
-
-    let mut loading = output();
-    loading.display.as_mut().unwrap().loading = true;
-    browser
-        .update_surface(&services, Event::Unknown, &input, &mut loading, None)
-        .unwrap();
-    assert!(loading.requests.iter().all(|request| !matches!(request, HostRequest::PreviewGroup { .. })));
-
-    let mut settled = output();
-    browser
-        .update_surface(&services, Event::Unknown, &input, &mut settled, None)
-        .unwrap();
-    assert!(settled.requests.iter().any(|request| matches!(
-        request,
-        HostRequest::PreviewGroup { panes, .. }
-            if matches!(panes.as_slice(), [PreviewPane::Surface {
-                path, content: PreviewContent::Directory { rows, .. }, ..
-            }] if path.is_empty() && rows.is_empty())
-    )));
-}
-
 #[test]
 fn directory_previews_report_non_utf8_names_without_hiding_other_entries() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};

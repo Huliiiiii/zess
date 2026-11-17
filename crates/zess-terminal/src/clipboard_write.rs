@@ -11,7 +11,7 @@ pub(super) struct ClipboardWrites<J> {
 }
 
 impl<J: ClipboardWriteJob> ClipboardWrites<J> {
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             server_instance: None,
             queue: VecDeque::new(),
@@ -32,7 +32,7 @@ impl<J: ClipboardWriteJob> ClipboardWrites<J> {
         replaced
     }
 
-    pub(super) fn is_idle(&self) -> bool {
+    pub(super) const fn is_idle(&self) -> bool {
         self.active.is_none() && self.queue.is_empty()
     }
 

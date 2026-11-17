@@ -46,7 +46,7 @@ define : outline-project symbols collapsed compiled-filter
               folded : and children : member id collapsed
               label
                 string-append
-                  if children (if folded "▸ " "▾ ") "  "
+                  if children (tree-disclosure (not folded)) "  "
                   symbol-kind symbol
                   . " "
                   symbol-name symbol
@@ -92,7 +92,7 @@ define : outline-update input
         selection
           if (equal? event "filter_changed")
             item-selection first (if first (list first) '()) first
-            . selection
+            . #f
       buffer-result
         outline-state (text-context-id text) : text-context-version text
         outline-view collapsed compiled-filter

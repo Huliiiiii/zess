@@ -22,6 +22,7 @@ fn input() -> PluginInput {
         options: serde_json::Value::Null,
         mode: "normal".into(),
         selection: ItemSelection::default(),
+        view_selection: None,
         register: None,
         context: PluginContext::default(),
     }
@@ -49,57 +50,6 @@ fn next_handle(services: &Services) -> u64 {
         .call("service.stats", serde_json::Value::Null)["next_handle"]
         .as_u64()
         .unwrap()
-}
-
-#[test]
-fn history_omits_totals_from_another_commit_while_loading() {
-    let first = commit("1111111111111111111111111111111111111111");
-    let second = commit("2222222222222222222222222222222222222222");
-    let mut history = Git::new(services(), Page::History);
-    let mut input = input();
-    input.selection = browser::single(Some(first.oid.clone()));
-    history.models.insert(
-        input.buffer_id,
-        Model {
-            commits: vec![commit(&first.oid), commit(&second.oid)],
-            result: LoadResult::Ready,
-            ..Model::default()
-        },
-    );
-    let totals = ChangeTotals::Ready(Counts {
-        additions: 23,
-        deletions: 7,
-        unknown_files: 0,
-    });
-    history.views.insert(
-        (input.buffer_id, input.view_id),
-        GitView {
-            history: HistoryPreview {
-                state: QueryState::Idle {
-                    query: Some(first.oid.clone()),
-                },
-                published: Some(HistorySummary {
-                    commit: first.oid.clone(),
-                    info: Vec::new(),
-                    summary: Vec::new(),
-                    files: None,
-                }),
-                totals,
-                ..HistoryPreview::default()
-            },
-            ..GitView::default()
-        },
-    );
-
-    let first_output = history.update(&input).unwrap();
-    assert_eq!(first_output.display.unwrap().status["git"]["additions"], 23);
-
-    input.selection = browser::single(Some(second.oid.clone()));
-    let next = history.update(&input).unwrap();
-    assert_eq!(next.selection.unwrap().primary, Some(second.oid));
-    let status = next.display.unwrap().status;
-    assert_eq!(status["git"]["state"], "loading");
-    assert!(status["git"]["additions"].is_null());
 }
 
 #[test]
@@ -138,6 +88,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
                         path_warning: Some("Skipped 1 Git entry with a non-UTF-8 path".into()),
                         line_count_error: Some("counts unavailable".into()),
                     }),
+                    totals: ChangeTotals::Failed("counts unavailable".into()),
                 }),
                 ..HistoryPreview::default()
             },
@@ -193,6 +144,56 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
 }
 
 #[test]
+fn history_omits_the_previous_commits_totals_while_the_selected_commit_loads() {
+    let first = commit("1111111111111111111111111111111111111111");
+    let second = commit("2222222222222222222222222222222222222222");
+    let mut history = Git::new(services(), Page::History);
+    let mut input = input();
+    input.selection = browser::single(Some(first.oid.clone()));
+    history.models.insert(
+        input.buffer_id,
+        Model {
+            commits: vec![commit(&first.oid), commit(&second.oid)],
+            result: LoadResult::Ready,
+            ..Model::default()
+        },
+    );
+    history.views.insert(
+        (input.buffer_id, input.view_id),
+        GitView {
+            history: HistoryPreview {
+                state: QueryState::Idle {
+                    query: Some(first.oid.clone()),
+                },
+                published: Some(HistorySummary {
+                    commit: first.oid,
+                    info: Vec::new(),
+                    summary: Vec::new(),
+                    files: None,
+                    totals: ChangeTotals::Ready(Counts {
+                        additions: 23,
+                        deletions: 7,
+                        unknown_files: 0,
+                    }),
+                }),
+                ..HistoryPreview::default()
+            },
+            ..GitView::default()
+        },
+    );
+
+    let first_output = history.update(&input).unwrap();
+    assert_eq!(first_output.display.unwrap().status["git"]["additions"], 23);
+
+    input.selection = browser::single(Some(second.oid.clone()));
+    let output = history.update(&input).unwrap();
+    assert_eq!(output.selection.unwrap().primary, Some(second.oid));
+    let display = output.display.unwrap();
+    assert!(display.status["git"].is_null());
+    assert!(!display.loading);
+}
+
+#[test]
 fn repeated_steps_at_the_same_commit_cancel_the_unpublished_summary() {
     let services = services();
     let input = input();
@@ -213,6 +214,7 @@ fn repeated_steps_at_the_same_commit_cancel_the_unpublished_summary() {
             commit: "previous".into(),
             files: None,
             info: Vec::new(),
+            totals: ChangeTotals::Unknown,
             summary: vec![DisplayRow {
                 text: "previous summary".into(),
                 ..DisplayRow::default()
@@ -269,6 +271,7 @@ fn navigation_keeps_the_previous_commit_visible_until_the_last_selection_settles
         published: Some(HistorySummary {
             commit: "previous commit".into(),
             files: None,
+            totals: ChangeTotals::Unknown,
             info: vec![DisplayRow {
                 text: "previous info".into(),
                 ..DisplayRow::default()
@@ -436,6 +439,7 @@ fn an_empty_completed_source_clears_the_previous_commit() {
         published: Some(HistorySummary {
             commit: "previous commit".into(),
             files: None,
+            totals: ChangeTotals::Unknown,
             info: vec![DisplayRow {
                 text: "previous info".into(),
                 ..DisplayRow::default()
@@ -476,7 +480,7 @@ fn an_empty_completed_source_clears_the_previous_commit() {
 
     assert!(preview.published.is_none());
     assert_eq!(
-        preview.totals.status(),
+        preview.status(None, false),
         json!({"git": {
             "state": "ready",
             "additions": 0,

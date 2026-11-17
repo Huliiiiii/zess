@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthStr;
 
-use crate::DisplayRow;
+use crate::{DisplayRow, rows::spans_width};
 
 #[cfg(test)]
 mod tests;
@@ -45,19 +45,16 @@ impl RowColumns {
             }
             columns.row_groups.push(columns.groups.len() - 1);
             let group = columns.groups.last_mut().unwrap();
-            group.text_width = group
-                .text_width
-                .max(row.depth.min(30) * 2 + UnicodeWidthStr::width(row.text.as_str()));
+            group.text_width = group.text_width.max(
+                row.depth.min(30) * 2
+                    + spans_width(&row.prefix)
+                    + UnicodeWidthStr::width(row.text.as_str()),
+            );
             group
                 .cell_widths
                 .resize(group.cell_widths.len().max(row.cells.len()), 0);
             for (width, cell) in group.cell_widths.iter_mut().zip(&row.cells) {
-                *width = (*width).max(
-                    cell.spans
-                        .iter()
-                        .map(|span| UnicodeWidthStr::width(span.text.as_str()))
-                        .sum(),
-                );
+                *width = (*width).max(spans_width(&cell.spans));
             }
         }
         columns

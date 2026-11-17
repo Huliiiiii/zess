@@ -1,5 +1,8 @@
 use std::{
     io::{self, Write},
+    pin::Pin,
+    sync::Arc,
+    task::{Context as TaskContext, Poll, Waker},
     time::Duration,
 };
 
@@ -8,11 +11,13 @@ use anyhow::{Context, Result};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::{
     cursor::{Hide, SetCursorStyle, Show},
-    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
+    event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream},
     execute,
     style::{Attribute, ResetColor, SetAttribute},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use futures_core::Stream;
+use zess_ipc::WakeSignal;
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +29,9 @@ pub trait TerminalIo {
     fn writer(&mut self) -> &mut Self::Writer;
     fn size(&self) -> Result<(u16, u16)>;
     fn poll_event(&mut self, timeout: Duration) -> Result<Option<Event>>;
+    fn wake_signal(&self) -> Arc<WakeSignal> {
+        Arc::default()
+    }
     fn mouse_capture(&self) -> bool;
     fn set_mouse_capture(&mut self, enabled: bool) -> Result<()>;
     fn suspend(&mut self) -> Result<()> {
@@ -147,6 +155,8 @@ pub struct CrosstermTerminal {
     mode: NativeMode,
     screen: ScreenState,
     suspended_mouse_capture: Option<bool>,
+    events: Option<EventStream>,
+    wake: Arc<WakeSignal>,
 }
 
 impl CrosstermTerminal {
@@ -156,6 +166,8 @@ impl CrosstermTerminal {
             mode: NativeMode::default(),
             screen: ScreenState::default(),
             suspended_mouse_capture: None,
+            events: None,
+            wake: Arc::default(),
         };
         terminal.activate()?;
         Ok(terminal)
@@ -167,6 +179,7 @@ impl CrosstermTerminal {
     }
 
     pub(super) fn restore(&mut self) -> Result<()> {
+        self.events.take();
         let screen = self.screen.restore(&mut self.writer);
         let mode = self.mode.restore().context("restore terminal input mode");
         screen.and(mode)
@@ -185,11 +198,23 @@ impl TerminalIo for CrosstermTerminal {
     }
 
     fn poll_event(&mut self, timeout: Duration) -> Result<Option<Event>> {
-        if event::poll(timeout).context("poll terminal input")? {
-            Ok(Some(event::read().context("read terminal input")?))
-        } else {
-            Ok(None)
+        let events = self.events.get_or_insert_with(EventStream::new);
+        let wake = Waker::from(self.wake.clone());
+        let mut context = TaskContext::from_waker(&wake);
+        match Pin::new(&mut *events).poll_next(&mut context) {
+            Poll::Ready(event) => return event.transpose().context("read terminal input"),
+            Poll::Pending => {
+                self.wake.wait(timeout);
+            }
         }
+        match Pin::new(events).poll_next(&mut context) {
+            Poll::Ready(event) => event.transpose().context("read terminal input"),
+            Poll::Pending => Ok(None),
+        }
+    }
+
+    fn wake_signal(&self) -> Arc<WakeSignal> {
+        self.wake.clone()
     }
 
     fn suspend(&mut self) -> Result<()> {

@@ -3,13 +3,15 @@ pub mod platform;
 
 mod path;
 mod transport;
+mod wake;
 
 pub use path::{ServerId, SocketPath};
 #[cfg(unix)]
 pub use transport::UnixLocalIpc;
 #[cfg(windows)]
 pub use transport::WindowsLocalIpc;
-pub use transport::{Listener, LocalIpc, NativeLocalIpc, Stream};
+pub use transport::{Interest, Listener, LocalIpc, NativeLocalIpc, ReadEvents, Readiness, Stream};
+pub use wake::WakeSignal;
 
 #[cfg(windows)]
 mod windows;

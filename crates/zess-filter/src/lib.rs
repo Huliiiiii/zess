@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, ops::Range};
 
 use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
@@ -115,6 +115,57 @@ impl Filter {
                 case: Case::Insensitive,
             } => matcher.is_match(candidate.to_lowercase()),
             Matcher::Regex(regex) => regex.is_match(candidate),
+        }
+    }
+
+    /// Returns the nonempty match ranges as byte offsets into the original candidate.
+    /// A glob, when it matches, covers the entire candidate.
+    pub fn match_ranges(&self, candidate: &str) -> Vec<Range<usize>> {
+        if self.is_empty() || candidate.is_empty() {
+            return Vec::new();
+        }
+
+        match &self.matcher {
+            Matcher::Substring {
+                text,
+                case: Case::Sensitive,
+            } => candidate
+                .match_indices(text)
+                .map(|(start, matched)| start..start + matched.len())
+                .collect(),
+            Matcher::Substring {
+                text,
+                case: Case::Insensitive,
+            } => {
+                let lowercase = candidate.to_lowercase();
+                let mut offsets = vec![(0, 0)];
+                let mut lowercase_end = 0;
+                for (start, ch) in candidate.char_indices() {
+                    // Context-sensitive lowercase sigma keeps the same byte length.
+                    lowercase_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                    offsets.push((lowercase_end, start + ch.len_utf8()));
+                }
+
+                lowercase
+                    .match_indices(text)
+                    .map(|(start, matched)| {
+                        let end = start + matched.len();
+                        let first = offsets.partition_point(|&(offset, _)| offset <= start) - 1;
+                        let last = offsets.partition_point(|&(offset, _)| offset < end);
+                        offsets[first].1..offsets[last].1
+                    })
+                    .collect()
+            }
+            Matcher::Glob { .. } => self
+                .is_match(candidate)
+                .then_some(0..candidate.len())
+                .into_iter()
+                .collect(),
+            Matcher::Regex(regex) => regex
+                .find_iter(candidate)
+                .map(|matched| matched.range())
+                .filter(|range| !range.is_empty())
+                .collect(),
         }
     }
 }

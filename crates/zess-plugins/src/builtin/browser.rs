@@ -87,7 +87,7 @@ pub(super) fn reconcile(event: Event, input: &PluginInput, output: &mut PluginOu
     let mut selection = output
         .selection
         .take()
-        .unwrap_or_else(|| input.selection.clone());
+        .unwrap_or_else(|| input.view_selection().clone());
     if event == Event::FilterChanged
         || !rows
             .iter()
@@ -273,6 +273,9 @@ impl Browser {
                 focus: false,
             });
             self.focus_on_ready = false;
+        }
+        if self.pending() {
+            output.display.as_mut().unwrap().loading = true;
         }
         Ok(())
     }
@@ -480,7 +483,6 @@ impl Browser {
             QueryState::Idle { .. } => None,
         };
         if let Some(after_ms) = after_ms {
-            output.display.as_mut().unwrap().loading = true;
             output.requests.push(HostRequest::Schedule { after_ms });
         }
         if let Some(query) = if matches!(self.state, QueryState::Waiting { .. }) {

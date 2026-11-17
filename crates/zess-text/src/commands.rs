@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::{Context, Result};
 use helix_core::{
     Range, Selection, SmallVec, Transaction, char_idx_at_visual_offset, comment,
@@ -15,7 +17,7 @@ use zess_ui::ScrollMode;
 
 use super::{
     ClipboardRead, InsertEvent, InsertPlayback, InsertRecording, InsertReplay, PendingInput,
-    TextBuffer, TextCommand, TextEffect, TextInput, TextMode, TextPromptKind,
+    TextBuffer, TextCommand, TextEffect, TextInput, TextMode, TextPromptKind, document,
     language::LanguageAttachment,
 };
 
@@ -384,6 +386,14 @@ impl TextBuffer {
             .cloned();
 
             if let Some(transaction) = transaction {
+                if let Some(steps) = &mut self.recorded_changes {
+                    let action = if command == TextCommand::Undo {
+                        zess_protocol::document::DocumentHistoryAction::Undo
+                    } else {
+                        zess_protocol::document::DocumentHistoryAction::Redo
+                    };
+                    steps.push(document::RecordedStep::History(action));
+                }
                 self.apply_without_history(Some(id), &transaction, None);
             } else {
                 break;
@@ -815,7 +825,11 @@ impl TextBuffer {
                     | TextCommand::SearchPrevious
             )
         {
+            static NEXT_CLIPBOARD_READ: AtomicU64 = AtomicU64::new(1);
+            let request_id = NEXT_CLIPBOARD_READ.fetch_add(1, Ordering::Relaxed);
+            self.views.get_mut(&id).unwrap().clipboard_read = Some(request_id);
             effect.clipboard_read = Some(ClipboardRead {
+                id: request_id,
                 register: read_register,
                 command,
                 count,

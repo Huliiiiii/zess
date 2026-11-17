@@ -27,6 +27,7 @@ fn closing_the_endpoint_does_not_mean_the_server_process_exited() {
                 .into(),
             cwd: Some(root.clone()),
             log_path: root.join("daemon.log"),
+            notify_startup: false,
         })
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -90,6 +91,7 @@ fn dropping_the_process_handle_keeps_the_daemon_running() {
                 .into(),
             cwd: Some(root.clone()),
             log_path: root.join("daemon.log"),
+            notify_startup: false,
         })
         .unwrap();
     assert!(daemon.try_wait().unwrap().is_none());
@@ -145,6 +147,7 @@ fn forced_stop_terminates_the_server_at_the_endpoint() {
                 .into(),
             cwd: Some(root.clone()),
             log_path: root.join("daemon.log"),
+            notify_startup: false,
         })
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -3,7 +3,7 @@ use std::{
     fs::OpenOptions,
     io,
     path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     time::Duration,
 };
 
@@ -19,12 +19,14 @@ mod backend;
 mod backend;
 
 pub use backend::detach;
+pub use backend::take_startup_pipe;
 
 pub struct DaemonSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub cwd: Option<PathBuf>,
     pub log_path: PathBuf,
+    pub notify_startup: bool,
 }
 
 pub struct DaemonHandle(Child);
@@ -36,6 +38,31 @@ impl DaemonHandle {
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.0.try_wait()
+    }
+
+    pub const fn take_startup_reader(&mut self) -> Option<ChildStdout> {
+        self.0.stdout.take()
+    }
+
+    pub fn reap(mut self) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name("zess-daemon-reaper".into())
+            .spawn(move || {
+                let _ = self.0.wait();
+            })
+            .map(drop)
+    }
+
+    pub fn terminate(&mut self) -> io::Result<()> {
+        if self.0.try_wait()?.is_none() {
+            if let Err(error) = self.0.kill()
+                && self.0.try_wait()?.is_none()
+            {
+                return Err(error);
+            }
+            self.0.wait()?;
+        }
+        Ok(())
     }
 }
 
@@ -92,7 +119,11 @@ impl DaemonControl for NativeDaemonControl {
         command
             .args(&specification.args)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
+            .stdout(if specification.notify_startup {
+                Stdio::piped()
+            } else {
+                Stdio::from(log.try_clone()?)
+            })
             .stderr(Stdio::from(log));
         if let Some(cwd) = &specification.cwd {
             command.current_dir(cwd);

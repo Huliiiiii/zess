@@ -20,15 +20,17 @@ expression: "session.views[&source].location.display.rows"
   {
     "id": "file:src/nested/b.rs",
     "text": "b.rs",
-    "cells": [
+    "prefix": [
       {
-        "spans": [
-          {
-            "text": "A",
-            "style": "git.added"
-          }
-        ]
+        "text": "A",
+        "style": "git.added"
       },
+      {
+        "text": " ",
+        "style": ""
+      }
+    ],
+    "cells": [
       {
         "spans": [
           {
@@ -52,15 +54,17 @@ expression: "session.views[&source].location.display.rows"
   {
     "id": "file:src/a.rs",
     "text": "a.rs",
-    "cells": [
+    "prefix": [
       {
-        "spans": [
-          {
-            "text": "A",
-            "style": "git.added"
-          }
-        ]
+        "text": "A",
+        "style": "git.added"
       },
+      {
+        "text": " ",
+        "style": ""
+      }
+    ],
+    "cells": [
       {
         "spans": [
           {
@@ -84,15 +88,17 @@ expression: "session.views[&source].location.display.rows"
   {
     "id": "file:root.txt",
     "text": "root.txt",
-    "cells": [
+    "prefix": [
       {
-        "spans": [
-          {
-            "text": "A",
-            "style": "git.added"
-          }
-        ]
+        "text": "A",
+        "style": "git.added"
       },
+      {
+        "text": " ",
+        "style": ""
+      }
+    ],
+    "cells": [
       {
         "spans": [
           {

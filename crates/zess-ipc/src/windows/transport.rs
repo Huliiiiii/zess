@@ -194,10 +194,11 @@ impl Stream {
             },
         )
     }
-}
+    pub(super) fn read_for_events(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.read_with_mode(buffer, false)
+    }
 
-impl Read for Stream {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+    fn read_with_mode(&self, buffer: &mut [u8], nonblocking: bool) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
@@ -216,7 +217,7 @@ impl Read for Stream {
             let read = operation(
                 handle.as_raw_handle(),
                 timeout,
-                self.0.nonblocking.load(Ordering::Acquire),
+                nonblocking,
                 Some(self.0.read_shutdown.as_raw_handle()),
                 |overlapped| {
                     // SAFETY: operation settles before the buffer/overlapped expire.
@@ -259,6 +260,12 @@ impl Read for Stream {
             *byte = input.pop_front().unwrap();
         }
         Ok(count)
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.read_with_mode(buffer, self.0.nonblocking.load(Ordering::Acquire))
     }
 }
 
@@ -317,11 +324,19 @@ impl Listener {
     }
 
     pub fn accept(&self) -> io::Result<Stream> {
+        self.accept_with_mode(None, self.nonblocking.load(Ordering::Acquire))
+    }
+
+    pub fn accept_timeout(&self, timeout: Duration) -> io::Result<Stream> {
+        self.accept_with_mode(Some(timeout), timeout.is_zero())
+    }
+
+    fn accept_with_mode(&self, timeout: Option<Duration>, nonblocking: bool) -> io::Result<Stream> {
         let mut handle = self.handle.lock().unwrap();
         let result = operation(
             handle.as_raw_handle(),
-            None,
-            self.nonblocking.load(Ordering::Acquire),
+            timeout,
+            nonblocking,
             None,
             |overlapped| {
                 // SAFETY: operation settles ConnectNamedPipe before overlapped expires.

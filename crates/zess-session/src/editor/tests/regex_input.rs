@@ -9,7 +9,7 @@ fn selection_patterns_preview_edits_and_cancel_back_to_the_original_selection() 
     let mut session = fixture.session(&[path]);
     let mut input = Input::new(&mut session);
     input.keys(&["%", "v", "s"]);
-    assert_eq!(input.session.frame().prompt, "select: ");
+    assert_eq!(prompt_text(input.session), "select: ");
     input.keys(&["a"]);
     input.assert_state(TextState {
         source: "ab ax ab\n".into(),
@@ -191,7 +191,7 @@ fn replacing_a_prompt_target_releases_its_old_text_view() {
     assert!(session.active_prompt().is_none());
     let text = session.buffers.get_mut(&buffer).unwrap().text().unwrap();
     assert_eq!(text.pending_prompt(source), None);
-    assert!(text.selections(source).is_empty());
+    assert_eq!(text.selections(source), [] as [zess_text::Cursor; 0]);
 }
 
 #[test]

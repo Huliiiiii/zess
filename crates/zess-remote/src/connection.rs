@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     io::{self, Read, Write},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::Context;
+use zess_ipc::WakeSignal;
 use zess_platform::{CancellationToken, OwnedProcess};
 
 use crate::{ProgressReporter, RemoteProgress};
@@ -28,11 +29,18 @@ pub struct SshConnection {
     nonblocking: AtomicBool,
     eof: bool,
     cancellation: Option<CancellationToken>,
+    wake: Arc<Mutex<Option<Arc<WakeSignal>>>>,
 }
 
 enum Outgoing {
     Bytes(Vec<u8>),
     Flush(mpsc::Sender<io::Result<()>>),
+}
+
+fn signal_activity(wake: &Mutex<Option<Arc<WakeSignal>>>) {
+    if let Some(wake) = &*wake.lock().unwrap() {
+        wake.signal();
+    }
 }
 
 impl SshConnection {
@@ -49,17 +57,21 @@ impl SshConnection {
         let mut stdout = process.take_stdout().context("SSH stdout unavailable")?;
         let mut stderr = process.take_stderr().context("SSH stderr unavailable")?;
         let (sender, received) = mpsc::sync_channel(16);
-        let (outgoing, writes) = mpsc::sync_channel(16);
+        let (outgoing_tx, outgoing_rx) = mpsc::sync_channel(16);
+        let wake = Arc::new(Mutex::new(None));
+        let writer_wake = wake.clone();
         let writer = thread::Builder::new()
             .name("zess-ssh-writer".into())
             .spawn(move || {
-                while let Ok(message) = writes.recv() {
+                while let Ok(message) = outgoing_rx.recv() {
+                    signal_activity(&writer_wake);
                     let result = match message {
                         Outgoing::Bytes(bytes) => stdin.write_all(&bytes),
                         Outgoing::Flush(response) => {
                             let result = stdin.flush();
                             let failed = result.is_err();
                             let _ = response.send(result);
+                            signal_activity(&writer_wake);
                             if failed {
                                 break;
                             }
@@ -70,7 +82,10 @@ impl SshConnection {
                         break;
                     }
                 }
+                drop(outgoing_rx);
+                signal_activity(&writer_wake);
             })?;
+        let reader_wake = wake.clone();
         let reader = match thread::Builder::new()
             .name("zess-ssh-reader".into())
             .spawn(move || {
@@ -86,14 +101,20 @@ impl SshConnection {
                         Err(error) => Err(error),
                     };
                     let failed = result.is_err();
-                    if sender.send(result).is_err() || failed {
+                    if sender.send(result).is_err() {
+                        break;
+                    }
+                    signal_activity(&reader_wake);
+                    if failed {
                         break;
                     }
                 }
+                drop(sender);
+                signal_activity(&reader_wake);
             }) {
             Ok(thread) => thread,
             Err(error) => {
-                drop(outgoing);
+                drop(outgoing_tx);
                 let _ = process.kill();
                 let _ = writer.join();
                 return Err(error.into());
@@ -119,7 +140,7 @@ impl SshConnection {
             Ok(thread) => thread,
             Err(error) => {
                 drop(received);
-                drop(outgoing);
+                drop(outgoing_tx);
                 let _ = process.kill();
                 let _ = reader.join();
                 let _ = writer.join();
@@ -129,7 +150,7 @@ impl SshConnection {
         Ok(Self {
             process,
             session_id: None,
-            outgoing: Some(outgoing),
+            outgoing: Some(outgoing_tx),
             writer: Some(writer),
             flushing: None,
             received: Some(received),
@@ -139,6 +160,7 @@ impl SshConnection {
             nonblocking: AtomicBool::new(false),
             eof: false,
             cancellation,
+            wake,
         })
     }
 
@@ -171,6 +193,11 @@ impl SshConnection {
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.nonblocking.store(nonblocking, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub fn wake_on_activity(&self, wake: Arc<WakeSignal>) {
+        *self.wake.lock().unwrap() = Some(wake.clone());
+        wake.signal();
     }
 
     pub(crate) fn release_console(&mut self) -> io::Result<()> {

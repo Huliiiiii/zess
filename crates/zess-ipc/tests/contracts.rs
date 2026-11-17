@@ -3,13 +3,16 @@ use std::{
     io::{self, Cursor, Read, Write},
     net::Shutdown,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
-use zess_ipc::{Listener, ServerId, SocketPath, Stream, framing};
+use zess_ipc::{Listener, ReadEvents, ServerId, SocketPath, Stream, WakeSignal, framing};
 
 struct SocketFixture {
     root: PathBuf,
@@ -83,6 +86,19 @@ fn message_limits_include_the_delimiter() {
     assert!(framing::read(&mut reader, 5).unwrap().is_none());
     let error = framing::read(&mut Cursor::new(b"null\n"), 4).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+    let mut decoder = framing::Decoder::default();
+    assert!(decoder.decode_fragment::<Value>(b"true\n", 4).is_err());
+    assert_eq!(decoder.decode_fragment::<Value>(b"tr", 5).unwrap(), None);
+    assert!(decoder.decode_fragment::<Value>(b"ue\n", 4).is_err());
+    assert_eq!(
+        decoder.decode_fragment::<Value>(b"ue\n", 5).unwrap(),
+        Some(json!(true))
+    );
+    assert_eq!(
+        decoder.decode_fragment::<Value>(b"1\n", 2).unwrap(),
+        Some(json!(1))
+    );
 }
 
 #[test]
@@ -292,6 +308,64 @@ fn shutting_down_a_clone_wakes_a_blocked_reader() {
         0
     );
     reading.join().unwrap();
+}
+
+#[test]
+fn read_events_deliver_queued_bytes_in_order_before_eof() {
+    let fixture = SocketFixture::new();
+    let listener = Listener::bind(&fixture.socket).unwrap();
+    let mut client = Stream::connect(&fixture.socket).unwrap();
+    let server = listener.accept().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let wake = Arc::new(WakeSignal::default());
+    let mut events = ReadEvents::new(&server, wake.clone()).unwrap();
+
+    assert_eq!(
+        events.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let expected = (0..112_000)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect::<Vec<_>>();
+    let sent = expected.clone();
+    let writer = thread::spawn(move || {
+        client.write_all(&sent).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut received = Vec::new();
+    let mut buffer = [0; 431];
+    assert!(wake.wait(Duration::from_secs(2)));
+    loop {
+        match events.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(wake.wait(deadline.saturating_duration_since(Instant::now())));
+            }
+            Err(error) => panic!("reading IPC events failed: {error}"),
+        }
+    }
+    writer.join().unwrap();
+    assert_eq!(received, expected);
+}
+
+#[test]
+fn dropping_read_events_finishes_while_the_peer_stays_idle() {
+    let fixture = SocketFixture::new();
+    let listener = Listener::bind(&fixture.socket).unwrap();
+    let _client = Stream::connect(&fixture.socket).unwrap();
+    let server = listener.accept().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let events = ReadEvents::new(&server, Arc::default()).unwrap();
+    let (done, dropped) = std::sync::mpsc::channel();
+    let dropping = thread::spawn(move || {
+        drop(events);
+        done.send(()).unwrap();
+    });
+    dropped.recv_timeout(Duration::from_secs(2)).unwrap();
+    dropping.join().unwrap();
 }
 
 #[test]
