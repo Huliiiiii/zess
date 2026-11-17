@@ -41,3 +41,33 @@ mod backend;
 #[cfg(unix)]
 pub(crate) use backend::SocketIdentity;
 pub use backend::SocketPath;
+
+impl SocketPath {
+    pub fn for_askpass() -> Result<(Self, tempfile::TempDir)> {
+        const PREFIX: &str = "zess-askpass-";
+        const RANDOM_BYTES: usize = 6;
+        const SOCKET_NAME: &str = "askpass.sock";
+
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(PREFIX).rand_bytes(RANDOM_BYTES);
+        #[cfg(unix)]
+        let directory = {
+            use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+            builder.permissions(Permissions::from_mode(backend::DIRECTORY_MODE));
+            let relative =
+                std::path::PathBuf::from(format!("{PREFIX}{}", "0".repeat(RANDOM_BYTES)))
+                    .join(SOCKET_NAME);
+            let base = std::path::absolute(tempfile::env::temp_dir())?;
+            if backend::socket_path_fits(&base, &relative) {
+                builder.tempdir_in(base)?
+            } else {
+                builder.tempdir_in(backend::SHORT_TEMP_DIR)?
+            }
+        };
+        #[cfg(windows)]
+        let directory = builder.tempdir()?;
+        let endpoint = Self::private(directory.path().join(SOCKET_NAME));
+        Ok((endpoint, directory))
+    }
+}

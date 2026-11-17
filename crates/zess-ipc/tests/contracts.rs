@@ -402,31 +402,43 @@ fn managed_sockets_remain_connectable_with_long_runtime_paths() {
 
     // Named sessions prepare their socket directory before any workspace session exists.
     let session = SocketPath::by_id(id.parse().unwrap()).unwrap();
+    let (askpass, askpass_directory) = SocketPath::for_askpass().unwrap();
     assert_eq!(session.as_path() == preferred_session, session_fits);
+    if !session_fits {
+        assert!(!askpass.as_path().starts_with(&runtime));
+    }
 
-    let parent = session.as_path().parent().unwrap();
-    assert_eq!(
-        fs::metadata(parent).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    for endpoint in [&session, &askpass] {
+        let parent = endpoint.as_path().parent().unwrap();
+        assert_eq!(
+            fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
 
-    let listener = Listener::bind(&session).unwrap();
-    let mut client = Stream::connect(&session).unwrap();
-    client.write_all(b"ready").unwrap();
-    let mut connected = listener.accept().unwrap();
-    connected
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut message = [0; 5];
-    connected.read_exact(&mut message).unwrap();
-    assert_eq!(&message, b"ready");
-    assert!(SocketPath::discover().unwrap().contains(&session));
-    drop(listener);
-    assert!(!session.is_present().unwrap());
+        let listener = Listener::bind(endpoint).unwrap();
+        let mut client = Stream::connect(endpoint).unwrap();
+        client.write_all(b"ready").unwrap();
+        let mut connected = listener.accept().unwrap();
+        connected
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut message = [0; 5];
+        connected.read_exact(&mut message).unwrap();
+        assert_eq!(&message, b"ready");
+        assert_eq!(
+            SocketPath::discover().unwrap().contains(endpoint),
+            endpoint == &session
+        );
+        drop(listener);
+        assert!(!endpoint.is_present().unwrap());
+    }
     assert!(SocketPath::discover().unwrap().is_empty());
     let workspace = SocketPath::for_workspace(&runtime).unwrap();
     assert_eq!(workspace.as_path().parent(), session.as_path().parent());
     assert!(SocketPath::by_id(workspace.server_id().unwrap()).unwrap() == workspace);
+    let askpass_parent = askpass_directory.path().to_path_buf();
+    drop(askpass_directory);
+    assert!(!askpass_parent.exists());
 
     if !session_fits {
         let session_directory = session.as_path().parent().unwrap();
