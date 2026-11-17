@@ -3952,7 +3952,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "zess-build",
  "zess-git",
  "zess-plugin",
  "zess-ui",
