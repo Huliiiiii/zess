@@ -13,14 +13,14 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::{ServerId, Stream};
 
-const SHORT_TEMP_DIR: &str = "/tmp";
+pub(super) const SHORT_TEMP_DIR: &str = "/tmp";
 
 fn effective_uid() -> libc::uid_t {
     // SAFETY: geteuid takes no arguments and has no memory safety preconditions.
     unsafe { libc::geteuid() }
 }
 
-fn socket_path_fits(directory: &Path, relative_path: &Path) -> bool {
+pub(super) fn socket_path_fits(directory: &Path, relative_path: &Path) -> bool {
     SocketAddr::from_pathname(directory.join(relative_path)).is_ok()
 }
 
@@ -58,7 +58,7 @@ fn check_directory_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-const DIRECTORY_MODE: u32 = 0o700;
+pub(super) const DIRECTORY_MODE: u32 = 0o700;
 
 fn ensure_private_directory(path: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(DIRECTORY_MODE).create(path) {
@@ -99,6 +99,10 @@ impl From<PathBuf> for SocketPath {
 }
 
 impl SocketPath {
+    pub fn private(path: PathBuf) -> Self {
+        Self(path)
+    }
+
     pub fn server_id(&self) -> Option<ServerId> {
         self.0.file_stem()?.to_str()?.parse().ok()
     }
