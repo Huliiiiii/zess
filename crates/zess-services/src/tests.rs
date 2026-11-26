@@ -502,14 +502,17 @@ fn git_status_lists_changes_when_the_palette_cannot_be_read() {
             spec: &ProcessSpec,
             input: Option<&[u8]>,
             cancellation: &dyn Cancellation,
-        ) -> anyhow::Result<std::process::Output> {
+        ) -> anyhow::Result<std::process::Output, zess_platform::ProcessError> {
             if spec.args.iter().any(|arg| arg == "--type=color") {
-                anyhow::bail!("reading the palette failed");
+                return Err(anyhow::anyhow!("reading the palette failed").into());
             }
             SystemProcessRunner.output(spec, input, cancellation)
         }
 
-        fn spawn(&self, spec: &ProcessSpec) -> anyhow::Result<OwnedProcess> {
+        fn spawn(
+            &self,
+            spec: &ProcessSpec,
+        ) -> anyhow::Result<OwnedProcess, zess_platform::ProcessError> {
             SystemProcessRunner.spawn(spec)
         }
     }

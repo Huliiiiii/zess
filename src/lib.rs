@@ -3,6 +3,7 @@ use std::{fs::File, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, bail};
 use zess_ipc::{LocalIpc, NativeLocalIpc, SocketPath, framing, platform::take_startup_pipe};
 use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
+use zess_protocol::ConnectionError;
 use zess_remote::{SshTarget, StopTarget};
 use zess_session::{Session, SessionLifetime};
 use zess_text::runtime::{GrammarToolchain, NativeGrammarToolchain};
@@ -38,15 +39,18 @@ impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
     fn connect(
         &mut self,
         context: &zess_terminal::ConnectionContext,
-    ) -> Result<Box<dyn zess_terminal::ConnectionStream>> {
+    ) -> Result<Box<dyn zess_terminal::ConnectionStream>, ConnectionError> {
         let manager = self
             .manager
             .clone()
             .with_cancellation(context.cancellation().clone());
         let (stream, session_id) = match &mut self.target {
-            LocalSessionTarget::Session { endpoint, id } => {
-                (manager.connect(endpoint)?, id.clone())
-            }
+            LocalSessionTarget::Session { endpoint, id } => (
+                manager
+                    .connect(endpoint)
+                    .map_err(ConnectionError::retryable)?,
+                id.clone(),
+            ),
             LocalSessionTarget::Workspace {
                 workspace,
                 endpoint,
@@ -56,8 +60,14 @@ impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
                 if let Some(id) = context.session_id() {
                     let endpoint = connected_endpoint
                         .as_ref()
-                        .context("missing endpoint for attached session")?;
-                    (manager.connect(endpoint)?, id.clone())
+                        .context("missing endpoint for attached session")
+                        .map_err(ConnectionError::non_retryable)?;
+                    (
+                        manager
+                            .connect(endpoint)
+                            .map_err(ConnectionError::retryable)?,
+                        id.clone(),
+                    )
                 } else {
                     let (stream, info) =
                         manager.open_workspace(workspace, endpoint, config.as_deref(), &[])?;
@@ -66,7 +76,7 @@ impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
                 }
             }
         };
-        let process = manager.watch(&stream)?;
+        let process = manager.watch(&stream).map_err(ConnectionError::retryable)?;
         Ok(Box::new(
             zess_terminal::LocalConnection::new(stream, process).with_session_id(session_id),
         ))
@@ -159,14 +169,12 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
         match argument.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nCtrl-z detaches; :q exits when only a clean scratch remains.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nA matching server is deployed automatically over SSH."
+                    "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nCtrl-z detaches; :q exits when only a clean scratch remains.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
                 );
                 return Ok(());
             }
             "--version" | "-V" => {
-                let version = zess_build::RELEASE_VERSION
-                    .unwrap_or(concat!(env!("CARGO_PKG_VERSION"), "-dev"));
-                println!("zess {version}");
+                println!("zess {}", zess_build::version());
                 return Ok(());
             }
             "--json" => json = true,
@@ -336,21 +344,23 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
         target.jump_host = ssh_jump;
         let filesystem = Arc::new(NativeFileSystem);
         let host = Arc::new(NativePlatform);
-        let artifacts = Arc::new(zess_remote::GithubReleaseArtifacts::new(
-            env!("CARGO_PKG_REPOSITORY")
-                .strip_prefix("https://github.com/")
-                .context("repository must be on GitHub")?
-                .trim_end_matches(".git"),
-            filesystem.clone(),
-            host.clone(),
-        ));
-        let remote = remote::RemoteOptions {
-            target,
-            bootstrap: Arc::new(zess_remote::SshBootstrap {
-                artifacts,
-                filesystem: filesystem.clone(),
-            }),
-        };
+        let bootstrap: Arc<dyn zess_remote::ServerBootstrap> =
+            if zess_build::RELEASE_VERSION.is_some() {
+                Arc::new(zess_remote::SshBootstrap {
+                    artifacts: Arc::new(zess_remote::GithubReleaseArtifacts::new(
+                        env!("CARGO_PKG_REPOSITORY")
+                            .strip_prefix("https://github.com/")
+                            .context("repository must be on GitHub")?
+                            .trim_end_matches(".git"),
+                        filesystem.clone(),
+                        host.clone(),
+                    )),
+                    filesystem: filesystem.clone(),
+                })
+            } else {
+                Arc::new(zess_remote::InstalledSshBootstrap)
+            };
+        let remote = remote::RemoteOptions { target, bootstrap };
         let remote_workspace_given = workspace_selected();
         if let Some(remote_workspace) = &remote_workspace
             && workspace
@@ -662,7 +672,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
                 [session] => session,
                 _ => select_session(&sessions)?,
             };
-            zess_protocol::check_version(zess_build::version(), &session.version)?;
+            manager.check_protocol(&session.version)?;
             LocalSessionTarget::Session {
                 endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),
                 id: session.session_id.clone(),
@@ -723,7 +733,7 @@ fn print_sessions(sessions: &[server::SessionInfo]) {
             session.name.as_deref().unwrap_or("-"),
             session.id,
             session.session_id.0,
-            session.version,
+            session.version.build_id,
             session.pid,
             if session.attached {
                 "attached"

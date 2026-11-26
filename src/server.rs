@@ -6,14 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use zess_ipc::platform::{
     DaemonControl, DaemonHandle, DaemonSpec, NativeDaemonControl, ProcessStop, ProcessWait,
 };
 use zess_ipc::{LocalIpc, NativeLocalIpc, ServerId, SocketPath, Stream, framing};
 use zess_platform::{CancellationToken, FileSystem, NativeFileSystem, NativePlatform, Platform};
-use zess_protocol::{ClientMessage, ServerInstanceId, ServerMessage, SessionId};
+use zess_protocol::{
+    ClientMessage, ConnectionError, ServerInstanceId, ServerMessage, SessionId, VersionInfo,
+};
 use zess_session::SessionLifetime;
 
 pub(crate) const STARTUP_NOTIFY_ARG: &str = "--startup-notify";
@@ -22,8 +24,8 @@ pub(crate) type DaemonStartup = Result<ServerMessage, String>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionInfo {
-    #[serde(rename = "build_id")]
-    pub version: String,
+    #[serde(flatten)]
+    pub version: VersionInfo,
     pub id: String,
     pub endpoint: String,
     pub session_id: SessionId,
@@ -56,13 +58,14 @@ impl SessionTarget {
         }
     }
 
-    fn check_identity(&self, info: &SessionInfo) -> Result<()> {
-        if let Self::Instance { id, .. } = self {
-            ensure!(
-                info.session_id == *id,
+    fn check_identity(&self, info: &SessionInfo) -> Result<(), ConnectionError> {
+        if let Self::Instance { id, .. } = self
+            && info.session_id != *id
+        {
+            return Err(ConnectionError::non_retryable(anyhow!(
                 "session {} is no longer available",
                 id.0
-            );
+            )));
         }
         Ok(())
     }
@@ -74,7 +77,7 @@ pub struct SessionManager {
     ipc: Arc<dyn LocalIpc>,
     daemons: Arc<dyn DaemonControl>,
     host: Arc<dyn Platform>,
-    development_version: Arc<OnceLock<String>>,
+    development_build_id: Arc<OnceLock<String>>,
     cancellation: Option<CancellationToken>,
 }
 
@@ -99,7 +102,7 @@ impl SessionManager {
             ipc,
             daemons,
             host,
-            development_version: Arc::default(),
+            development_build_id: Arc::default(),
             cancellation: None,
         }
     }
@@ -142,28 +145,35 @@ impl SessionManager {
         self.request_on(&mut stream, message)
     }
 
-    fn version(&self) -> Result<&str> {
-        if let Some(version) = zess_build::RELEASE_VERSION {
-            return Ok(version);
+    fn build_id(&self) -> Result<&str> {
+        if let Some(build_id) = zess_build::BUILD_VERSION {
+            return Ok(build_id);
         }
-        if let Some(version) = self.development_version.get() {
-            return Ok(version);
+        if let Some(build_id) = self.development_build_id.get() {
+            return Ok(build_id);
         }
-        let version = zess_build::development_version(&self.host.current_exe()?)?;
-        Ok(self.development_version.get_or_init(|| version))
+        let build_id = zess_build::development_version(&self.host.current_exe()?)?;
+        Ok(self.development_build_id.get_or_init(|| build_id))
+    }
+
+    pub(crate) fn check_protocol(&self, peer: &VersionInfo) -> Result<(), ConnectionError> {
+        Ok(
+            VersionInfo::new(self.build_id().map_err(ConnectionError::retryable)?)
+                .check_compatible(peer)?,
+        )
     }
 
     fn handshake(&self, stream: &mut Stream) -> Result<()> {
-        let expected = self.version()?;
+        let version = VersionInfo::new(self.build_id()?);
         self.request_on(
             stream,
             ClientMessage::Hello {
-                version: expected.to_owned(),
+                version: version.clone(),
             },
         )
         .and_then(|reply| match reply {
-            ServerMessage::Hello { version } => {
-                zess_protocol::check_version(expected, &version).map_err(Into::into)
+            ServerMessage::Hello { version: peer } => {
+                version.check_compatible(&peer).map_err(Into::into)
             }
             _ => Err(anyhow::anyhow!("unexpected server handshake")),
         })
@@ -381,17 +391,27 @@ impl SessionManager {
             .collect())
     }
 
-    pub fn resolve(&self, id: &str) -> Result<SessionTarget> {
-        self.check_cancellation()?;
-        let named = self.ipc.by_id(ServerId::for_name(id))?;
-        if self.ipc.is_present(&named)? {
+    pub fn resolve(&self, id: &str) -> Result<SessionTarget, ConnectionError> {
+        self.check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
+        let named = self
+            .ipc
+            .by_id(ServerId::for_name(id))
+            .map_err(ConnectionError::retryable)?;
+        if self
+            .ipc
+            .is_present(&named)
+            .map_err(ConnectionError::retryable)?
+        {
             return Ok(SessionTarget::Endpoint(named));
         }
         let mut first_error = None;
-        for endpoint in self.ipc.discover()? {
-            self.check_cancellation()?;
+        for endpoint in self.ipc.discover().map_err(ConnectionError::retryable)? {
+            self.check_cancellation()
+                .map_err(ConnectionError::non_retryable)?;
             let status = self.inspect_existing(&endpoint);
-            self.check_cancellation()?;
+            self.check_cancellation()
+                .map_err(ConnectionError::non_retryable)?;
             let info = match status {
                 Ok(Some(info)) if !info.pending => info,
                 Ok(_) => continue,
@@ -409,24 +429,32 @@ impl SessionManager {
                 ))));
             }
         }
-        self.check_cancellation()?;
+        self.check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
         if let Some(error) = first_error {
-            return Err(error);
+            return Err(ConnectionError::retryable(error));
         }
         if let Ok(id) = id.parse() {
-            return self.ipc.by_id(id).map(SessionTarget::Endpoint);
+            return self
+                .ipc
+                .by_id(id)
+                .map(SessionTarget::Endpoint)
+                .map_err(ConnectionError::retryable);
         }
-        bail!("unknown session: {id}")
+        Err(ConnectionError::non_retryable(anyhow!(
+            "unknown session: {id}"
+        )))
     }
 
-    fn check_workspace(&self, info: &SessionInfo, workspace: &Path) -> Result<()> {
-        self.check_cancellation()?;
+    fn check_workspace(&self, info: &SessionInfo, workspace: &Path) -> Result<(), ConnectionError> {
+        self.check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
         if Path::new(&info.workspace) != workspace {
-            bail!(
+            return Err(ConnectionError::non_retryable(anyhow!(
                 "server workspace is {}; refusing to use it in {}",
                 info.workspace,
                 workspace.display()
-            );
+            )));
         }
         Ok(())
     }
@@ -484,7 +512,6 @@ impl SessionManager {
 
     fn wait_for_daemon(
         &self,
-        workspace: &Path,
         endpoint: &SocketPath,
         server: &mut DaemonHandle,
     ) -> Result<SessionInfo> {
@@ -534,7 +561,6 @@ impl SessionManager {
                 Ok(status) => {
                     let info = Self::decode_status(endpoint, status)?;
                     ensure!(info.pid == server.id(), "unexpected daemon startup PID");
-                    self.check_workspace(&info, workspace)?;
                     return Ok(info);
                 }
                 Err(reason) => {
@@ -549,20 +575,29 @@ impl SessionManager {
         workspace: &Path,
         endpoint: &SocketPath,
         mut server: DaemonHandle,
-        on_ready: impl FnOnce(SessionInfo) -> Result<T>,
-    ) -> Result<T> {
+        on_ready: impl FnOnce(SessionInfo) -> Result<T, ConnectionError>,
+    ) -> Result<T, ConnectionError> {
         let opened = self
-            .wait_for_daemon(workspace, endpoint, &mut server)
-            .and_then(on_ready);
+            .wait_for_daemon(endpoint, &mut server)
+            .map_err(ConnectionError::retryable)
+            .and_then(|info| {
+                self.check_workspace(&info, workspace)?;
+                on_ready(info)
+            });
         match opened {
             Ok(session) => {
-                server.reap().context("watch daemon exit")?;
+                server
+                    .reap()
+                    .context("watch daemon exit")
+                    .map_err(ConnectionError::retryable)?;
                 Ok(session)
             }
             Err(error) => {
-                server.terminate().with_context(|| {
-                    format!("opening session failed ({error:#}); terminate newly started daemon")
-                })?;
+                if let Err(cleanup) = server.terminate() {
+                    return Err(
+                        error.context(format!("terminate newly started daemon: {cleanup:#}"))
+                    );
+                }
                 // The IPC backend checks whether another server now owns this endpoint.
                 let _ = self.ipc.remove_stale(endpoint);
                 Err(error)
@@ -587,6 +622,7 @@ impl SessionManager {
             SessionLifetime::Retained,
         )?;
         self.finish_start(workspace, endpoint, server, Ok)
+            .map_err(ConnectionError::into_cause)
     }
 
     pub fn open_workspace(
@@ -595,61 +631,83 @@ impl SessionManager {
         endpoint: &SocketPath,
         config: Option<&Path>,
         files: &[PathBuf],
-    ) -> Result<(Stream, SessionInfo)> {
-        self.check_cancellation()?;
+    ) -> Result<(Stream, SessionInfo), ConnectionError> {
+        self.check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
         let workspace = self
             .filesystem
             .canonicalize(workspace)
-            .context("open workspace directory")?;
-        let matches = self.workspace_sessions(&workspace)?;
+            .context("open workspace directory")
+            .map_err(ConnectionError::retryable)?;
+        let matches = self
+            .workspace_sessions(&workspace)
+            .map_err(ConnectionError::retryable)?;
         let existing = match matches.as_slice() {
             [info] => Some(info.clone()),
-            [] => self.inspect_existing(endpoint)?,
-            _ => bail!(
-                "multiple sessions exist for {}; select one explicitly",
-                workspace.display()
-            ),
+            [] => self
+                .inspect_existing(endpoint)
+                .map_err(ConnectionError::retryable)?,
+            _ => {
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "multiple sessions exist for {}; select one explicitly",
+                    workspace.display()
+                )));
+            }
         };
         if let Some(info) = existing {
             self.check_workspace(&info, &workspace)?;
-            zess_protocol::check_version(self.version()?, &info.version)?;
-            ensure!(
-                !info.pending,
-                "the workspace session is awaiting its first attach"
-            );
-            let stream = self.connect(&SocketPath::from(PathBuf::from(&info.endpoint)))?;
+            self.check_protocol(&info.version)?;
+            if info.pending {
+                return Err(ConnectionError::retryable(anyhow!(
+                    "the workspace session is awaiting its first attach"
+                )));
+            }
+            let stream = self
+                .connect(&SocketPath::from(PathBuf::from(&info.endpoint)))
+                .map_err(ConnectionError::retryable)?;
             return Ok((stream, info));
         }
 
-        let server = self.launch(
-            &workspace,
-            endpoint,
-            config,
-            files,
-            None,
-            SessionLifetime::Pending,
-        )?;
+        let server = self
+            .launch(
+                &workspace,
+                endpoint,
+                config,
+                files,
+                None,
+                SessionLifetime::Pending,
+            )
+            .map_err(ConnectionError::retryable)?;
         self.finish_start(&workspace, endpoint, server, |started| {
-            ensure!(
-                started.pending,
-                "the new session was published before its first attach"
-            );
-            zess_protocol::check_version(self.version()?, &started.version)?;
-            let mut stream = self.connect(endpoint)?;
+            if !started.pending {
+                return Err(ConnectionError::retryable(anyhow!(
+                    "the new session was published before its first attach"
+                )));
+            }
+            self.check_protocol(&started.version)?;
+            let mut stream = self.connect(endpoint).map_err(ConnectionError::retryable)?;
             let claimed = Self::decode_status(
                 endpoint,
                 self.request_on(
                     &mut stream,
                     ClientMessage::ClaimPendingSession { pid: started.pid },
-                )?,
-            )?;
-            ensure!(
-                claimed.pending && claimed.server_instance == started.server_instance,
-                "the provisional session changed while opening the workspace"
-            );
-            stream.set_read_timeout(None)?;
-            stream.set_write_timeout(None)?;
-            self.check_cancellation()?;
+                )
+                .map_err(ConnectionError::retryable)?,
+            )
+            .map_err(ConnectionError::retryable)?;
+            if !claimed.pending || claimed.server_instance != started.server_instance {
+                return Err(ConnectionError::retryable(anyhow!(
+                    "the provisional session changed while opening the workspace"
+                )));
+            }
+            stream
+                .set_read_timeout(None)
+                .map_err(ConnectionError::retryable)?;
+            stream
+                .set_write_timeout(None)
+                .map_err(ConnectionError::retryable)?;
+            self.check_cancellation()
+                .map_err(ConnectionError::non_retryable)?;
             Ok((stream, claimed))
         })
     }
@@ -708,12 +766,18 @@ impl SessionManager {
     pub(crate) fn connect_selected(
         &self,
         target: &SessionTarget,
-    ) -> Result<(Stream, SessionInfo, Box<dyn ProcessStop>)> {
+    ) -> Result<(Stream, SessionInfo, Box<dyn ProcessStop>), ConnectionError> {
         let endpoint = target.endpoint();
-        let (stream, process) = self.connect_with_peer(endpoint)?;
-        let info = self.status_on(endpoint, stream)?;
+        let (stream, process) = self
+            .connect_with_peer(endpoint)
+            .map_err(ConnectionError::retryable)?;
+        let info = self
+            .status_on(endpoint, stream)
+            .map_err(ConnectionError::retryable)?;
         target.check_identity(&info)?;
-        let stream = self.reconnect_peer(endpoint, process.as_ref(), "connect")?;
+        let stream = self
+            .reconnect_peer(endpoint, process.as_ref(), "connect")
+            .map_err(ConnectionError::retryable)?;
         Ok((stream, info, process))
     }
 

@@ -119,7 +119,7 @@ impl Server {
 
     fn status(&self) -> Value {
         let mut stream = connect(&self.socket);
-        send(&mut stream, json!({"type": "status"}));
+        send(&mut stream, &json!({"type": "status"}));
         receive(&mut BufReader::new(stream))
     }
 }
@@ -142,24 +142,28 @@ impl Drop for Server {
 
 fn connect(socket: &Path) -> UnixStream {
     static VERSION: LazyLock<String> = LazyLock::new(|| {
-        zess_build::RELEASE_VERSION
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                zess_build::development_version(Path::new(env!("CARGO_BIN_EXE_zess"))).unwrap()
-            })
+        zess_build::BUILD_VERSION.map_or_else(
+            || zess_build::development_version(Path::new(env!("CARGO_BIN_EXE_zess"))).unwrap(),
+            str::to_owned,
+        )
     });
     let mut stream = UnixStream::connect(socket).unwrap();
     send(
         &mut stream,
-        json!({"type": "hello", "build_id": VERSION.as_str()}),
+        &json!({
+            "type": "hello",
+            "protocol_version": zess_protocol::PROTOCOL_VERSION,
+            "build_id": VERSION.as_str(),
+        }),
     );
     let hello = receive(&mut BufReader::new(stream.try_clone().unwrap()));
     assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["protocol_version"], zess_protocol::PROTOCOL_VERSION);
     assert_eq!(hello["build_id"], VERSION.as_str());
     stream
 }
 
-fn send(stream: &mut UnixStream, message: Value) {
+fn send(stream: &mut UnixStream, message: &Value) {
     writeln!(stream, "{message}").unwrap();
 }
 
@@ -236,7 +240,7 @@ fn attach(server: &Server, client_id: &str) -> (BufReader<UnixStream>, Value) {
     let mut stream = connect(&server.socket);
     send(
         &mut stream,
-        json!({"type": "attach", "client_id": client_id, "width": 80, "height": 24}),
+        &json!({"type": "attach", "client_id": client_id, "width": 80, "height": 24}),
     );
     let mut reader = BufReader::new(stream);
     let attached = receive_type(&mut reader, "attached");
@@ -254,7 +258,7 @@ fn focused_document(reader: &mut BufReader<UnixStream>) -> Value {
         .unwrap();
     send(
         reader.get_mut(),
-        json!({"type":"document","kind":"read","buffer_id":view["buffer_id"]}),
+        &json!({"type":"document","kind":"read","buffer_id":view["buffer_id"]}),
     );
     let document = receive_type(reader, "document");
     assert_eq!(document["kind"], "snapshot");
@@ -266,8 +270,8 @@ fn insert_at_start(document: &Value, text: &str) -> Value {
         "base_version":document["version"], "changes":[{"start":0,"end":0,"insert":text}]})
 }
 
-fn document_receipt(reader: &mut BufReader<UnixStream>, request: Value, expected: &str) -> Value {
-    send(reader.get_mut(), request.clone());
+fn document_receipt(reader: &mut BufReader<UnixStream>, request: &Value, expected: &str) -> Value {
+    send(reader.get_mut(), request);
     let reply = receive_type(reader, "document");
     assert_eq!(reply["kind"], expected, "{reply}");
     assert_eq!(reply["sequence"], request["sequence"]);
@@ -277,7 +281,7 @@ fn document_receipt(reader: &mut BufReader<UnixStream>, request: Value, expected
 fn save_document(reader: &mut BufReader<UnixStream>, edit: &Value) {
     document_receipt(
         reader,
-        json!({"type":"document", "kind":"save", "buffer_id":edit["buffer_id"],
+        &json!({"type":"document", "kind":"save", "buffer_id":edit["buffer_id"],
         "sequence":2, "version":edit["version"]}),
         "saved",
     );
@@ -288,7 +292,7 @@ fn unsaved_changes_require_force_before_replacing_the_session() {
     let server = Server::new();
     let (mut client, _) = attach(&server, "restart-test");
     let document = focused_document(&mut client);
-    document_receipt(&mut client, insert_at_start(&document, "x"), "applied");
+    document_receipt(&mut client, &insert_at_start(&document, "x"), "applied");
     let before = server.status();
     assert_eq!(before["modified"], true);
     assert_eq!(before["attached"], true);
@@ -482,7 +486,7 @@ fn replaying_a_document_edit_after_reconnect_saves_it_once() {
     let (mut client, first) = attach(&server, "reconnect");
     let document = focused_document(&mut client);
     let request = insert_at_start(&document, "x");
-    let original_receipt = document_receipt(&mut client, request.clone(), "applied");
+    let original_receipt = document_receipt(&mut client, &request, "applied");
     drop(client);
     let deadline = Instant::now() + Duration::from_secs(3);
     while server.status()["attached"] == true {
@@ -491,7 +495,7 @@ fn replaying_a_document_edit_after_reconnect_saves_it_once() {
     }
     let (mut client, second) = attach(&server, "reconnect");
     assert_eq!(second["server_instance"], first["server_instance"]);
-    let replay_receipt = document_receipt(&mut client, request, "applied");
+    let replay_receipt = document_receipt(&mut client, &request, "applied");
     assert_eq!(replay_receipt, original_receipt);
     save_document(&mut client, &replay_receipt);
     assert_eq!(
@@ -505,7 +509,7 @@ fn replacing_a_crashed_server_starts_a_new_document_edit_sequence() {
     let mut server = Server::new();
     let (mut client, first) = attach(&server, "crash-reconnect");
     let document = focused_document(&mut client);
-    document_receipt(&mut client, insert_at_start(&document, "x"), "applied");
+    document_receipt(&mut client, &insert_at_start(&document, "x"), "applied");
     server.child.kill().unwrap();
     server.child.wait().unwrap();
     drop(client);
@@ -533,7 +537,7 @@ fn replacing_a_crashed_server_starts_a_new_document_edit_sequence() {
     assert_ne!(second["server_instance"], first["server_instance"]);
     let document = focused_document(&mut client);
     assert_eq!(document["text"], "saved\n");
-    let receipt = document_receipt(&mut client, insert_at_start(&document, "y"), "applied");
+    let receipt = document_receipt(&mut client, &insert_at_start(&document, "y"), "applied");
     save_document(&mut client, &receipt);
     assert_eq!(
         fs::read_to_string(server.workspace.join("saved.txt")).unwrap(),
@@ -547,7 +551,7 @@ fn a_rejected_attached_client_does_not_prevent_the_next_attachment() {
     let (mut client, _) = attach(&server, "rejected");
     send(
         client.get_mut(),
-        json!({"type": "resync", "session_id": "different-session", "state_revision": 0}),
+        &json!({"type": "resync", "session_id": "different-session", "state_revision": 0}),
     );
     loop {
         if receive(&mut client)["type"] == "rejected" {

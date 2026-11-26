@@ -12,7 +12,8 @@ use std::sync::{
 use zess_plugin::{CommandImplementation, PluginRegistrar, Registry};
 use zess_protocol::{
     BufferKind, BufferSummary, ClientWorkspace, CommandAction, CommandTarget, OperationResult,
-    SessionId, SessionSnapshot, ViewArea, ViewContent, ViewSelection, ViewSnapshot,
+    ProtocolMismatch, SessionId, SessionSnapshot, ViewArea, ViewContent, ViewSelection,
+    ViewSnapshot,
     document::{DocumentChange, DocumentEvent, DocumentRequest, DocumentSnapshot},
 };
 
@@ -82,7 +83,7 @@ impl ScriptedStream {
         let batches = std::iter::once((
             0,
             vec![ServerMessage::Hello {
-                version: zess_build::version().into(),
+                version: VersionInfo::new(zess_build::version()),
             }],
         ))
         .chain(messages)
@@ -181,8 +182,15 @@ impl ConnectionStream for ScriptedStream {
 struct ScriptedFactory(VecDeque<ScriptedStream>);
 
 impl ConnectionFactory for ScriptedFactory {
-    fn connect(&mut self, context: &ConnectionContext) -> Result<Box<dyn ConnectionStream>> {
-        let mut stream = self.0.pop_front().context("unexpected reconnect")?;
+    fn connect(
+        &mut self,
+        context: &ConnectionContext,
+    ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
+        let mut stream = self
+            .0
+            .pop_front()
+            .context("unexpected reconnect")
+            .map_err(ConnectionError::non_retryable)?;
         stream.cancellation = context.cancellation().clone();
         Ok(Box::new(stream))
     }
@@ -897,7 +905,10 @@ fn reconnect_queries_a_pending_command_without_executing_it_again() {
         second_output: Arc<Mutex<Vec<u8>>>,
     }
     impl ConnectionFactory for ReconnectFactory {
-        fn connect(&mut self, _: &ConnectionContext) -> Result<Box<dyn ConnectionStream>> {
+        fn connect(
+            &mut self,
+            _: &ConnectionContext,
+        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
             if let Some(first) = self.first.take() {
                 return Ok(Box::new(first));
             }
@@ -907,7 +918,8 @@ fn reconnect_queries_a_pending_command_without_executing_it_again() {
                     ClientMessage::Command { request_id, .. } => Some(request_id),
                     _ => None,
                 })
-                .context("missing tracked command")?;
+                .context("missing tracked command")
+                .map_err(ConnectionError::non_retryable)?;
             let result = ServerMessage::CommandResult {
                 request_id,
                 server_instance: ServerInstanceId("server".into()),
@@ -1396,7 +1408,10 @@ fn an_unknown_command_result_is_not_retried_automatically() {
         second_output: Arc<Mutex<Vec<u8>>>,
     }
     impl ConnectionFactory for ReconnectFactory {
-        fn connect(&mut self, _: &ConnectionContext) -> Result<Box<dyn ConnectionStream>> {
+        fn connect(
+            &mut self,
+            _: &ConnectionContext,
+        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
             if let Some(first) = self.first.take() {
                 return Ok(Box::new(first));
             }
@@ -1406,7 +1421,8 @@ fn an_unknown_command_result_is_not_retried_automatically() {
                     ClientMessage::Command { request_id, .. } => Some(request_id),
                     _ => None,
                 })
-                .context("missing review command")?;
+                .context("missing review command")
+                .map_err(ConnectionError::non_retryable)?;
             let unknown = ServerMessage::CommandResult {
                 request_id,
                 server_instance: ServerInstanceId("server".into()),
@@ -1558,12 +1574,17 @@ fn connection_retries_keep_the_terminal_active() {
         phase: Arc<Phase>,
     }
     impl ConnectionFactory for LifecycleFactory {
-        fn connect(&mut self, _: &ConnectionContext) -> Result<Box<dyn ConnectionStream>> {
+        fn connect(
+            &mut self,
+            _: &ConnectionContext,
+        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
             assert!(!self.suspended.load(Ordering::SeqCst));
             self.events.lock().unwrap().push("connect");
             self.calls += 1;
             if self.calls == 1 {
-                anyhow::bail!("authentication failed");
+                return Err(ConnectionError::retryable(anyhow::anyhow!(
+                    "authentication failed"
+                )));
             }
             Ok(Box::new(ScriptedStream::new(
                 self.phase.clone(),
@@ -1693,11 +1714,14 @@ fn frontends_scope_ordered_operation_ids_to_distinct_clients() {
 }
 
 #[test]
-fn a_different_build_is_rejected_before_attachment() {
+fn a_different_protocol_is_rejected_before_attachment_even_with_the_same_build() {
     let phase = Arc::new(Phase::default());
     let mut stream = ScriptedStream::new(phase.clone(), vec![], None);
+    let client_version = VersionInfo::new(zess_build::version());
+    let mut peer_version = client_version.clone();
+    peer_version.protocol_version += 1;
     stream.batches[0].1 = framing::encode(&ServerMessage::Hello {
-        version: "different-build".into(),
+        version: peer_version.clone(),
     })
     .unwrap()
     .into();
@@ -1712,16 +1736,160 @@ fn a_different_build_is_rejected_before_attachment() {
     };
     let error =
         run_connection_with_devices(factory, &[], &mut terminal, &mut UnusedClipboard).unwrap_err();
+    let mismatch = error.downcast_ref::<ProtocolMismatch>().unwrap();
+    assert_eq!(mismatch.expected, client_version);
+    assert_eq!(mismatch.actual, peer_version);
     assert!(
-        error
-            .downcast_ref::<zess_protocol::VersionMismatch>()
-            .is_some()
+        matches!(messages(&output).as_slice(), [ClientMessage::Hello { version }] if version == &client_version)
     );
+}
+
+#[test]
+fn reconnect_stops_after_the_transport_reports_a_protocol_mismatch() {
+    struct IncompatibleProxy {
+        initial: ScriptedFactory,
+        attempts: Arc<AtomicUsize>,
+        version: VersionInfo,
+    }
+
+    impl ConnectionFactory for IncompatibleProxy {
+        fn connect(
+            &mut self,
+            context: &ConnectionContext,
+        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return self.initial.connect(context);
+            }
+            assert_eq!(context.session_id(), Some(&SessionId("session".into())));
+            VersionInfo::new(zess_build::version())
+                .check_compatible(&self.version)
+                .map_err(|error| {
+                    ConnectionError::new(error)
+                        .context("cannot attach through incompatible SSH proxy")
+                })?;
+            unreachable!("the proxy advertises a different protocol")
+        }
+    }
+
+    let phase = Arc::new(Phase::default());
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![(0, vec![attached(), snapshot(1, SessionSnapshot::default())])],
+        Some(1),
+    );
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut version = VersionInfo::new("replacement-proxy");
+    version.protocol_version += 1;
+    let factory = IncompatibleProxy {
+        initial: ScriptedFactory(VecDeque::from([stream])),
+        attempts: attempts.clone(),
+        version: version.clone(),
+    };
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([None]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    let error =
+        run_connection_with_devices(factory, &[], &mut terminal, &mut UnusedClipboard).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ProtocolMismatch>().unwrap().actual,
+        version
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn connection_stops_when_a_factory_error_requires_intervention() {
+    #[derive(Debug)]
+    struct CredentialsExpired;
+
+    impl std::fmt::Display for CredentialsExpired {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("credentials expired")
+        }
+    }
+
+    impl std::error::Error for CredentialsExpired {}
+
+    impl Retriable for CredentialsExpired {
+        fn is_retriable(&self) -> bool {
+            false
+        }
+    }
+
+    struct Factory(Arc<AtomicUsize>);
+
+    impl ConnectionFactory for Factory {
+        fn connect(
+            &mut self,
+            _: &ConnectionContext,
+        ) -> Result<Box<dyn ConnectionStream>, ConnectionError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ConnectionError::new(CredentialsExpired).context("connect to remote session"))
+        }
+    }
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut terminal = ScriptedTerminal {
+        phase: Arc::default(),
+        events: VecDeque::new(),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    let error = run_connection_with_devices(
+        Factory(attempts.clone()),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(error.is::<CredentialsExpired>());
+    assert_eq!(
+        format!("{error:#}"),
+        "connect to remote session: credentials expired"
+    );
+}
+
+#[test]
+fn the_client_sends_attach_for_the_same_protocol_with_a_different_build() {
+    let phase = Arc::new(Phase::default());
+    let mut stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (0, vec![attached(), snapshot(1, SessionSnapshot::default())]),
+            (2, vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    stream.batches[0].1 = framing::encode(&ServerMessage::Hello {
+        version: VersionInfo::new(format!("{}-other-build", zess_build::version())),
+    })
+    .unwrap()
+    .into();
+    let output = stream.output.clone();
+    let factory = ScriptedFactory(VecDeque::from([stream]));
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([None, None]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(factory, &[], &mut terminal, &mut UnusedClipboard).unwrap();
     let sent = messages(&output);
-    assert_eq!(sent.len(), 1);
-    assert!(
-        matches!(&sent[0], ClientMessage::Hello { version } if version == zess_build::version())
-    );
+    assert!(matches!(
+        sent.as_slice(),
+        [
+            ClientMessage::Hello { .. },
+            ClientMessage::Attach { .. },
+            ..
+        ]
+    ));
 }
 
 #[test]
@@ -1797,7 +1965,10 @@ fn the_client_starts_using_a_pending_session_after_confirmation() {
     }
 
     impl ConnectionFactory for ObservedFactory {
-        fn connect(&mut self, context: &ConnectionContext) -> Result<Box<dyn ConnectionStream>> {
+        fn connect(
+            &mut self,
+            context: &ConnectionContext,
+        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
             self.attempts
                 .lock()
                 .unwrap()

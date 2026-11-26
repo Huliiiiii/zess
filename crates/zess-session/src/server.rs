@@ -10,7 +10,7 @@ use zess_platform::{NativePlatform, Platform};
 use zess_protocol::{
     ClientMessage, CommandAction, CommandOutcome, MAX_INPUT_BYTES, MAX_MESSAGE_BYTES,
     OperationResult, RequestId, ServerInstanceId, ServerMessage, SessionDelta, SessionId,
-    SessionSnapshot, resource::ResourceCacheInvalidation,
+    SessionSnapshot, VersionInfo, resource::ResourceCacheInvalidation,
 };
 
 use crate::Session;
@@ -324,12 +324,13 @@ impl PublishedState {
     fn status(
         &self,
         session: &Session,
+        version: &VersionInfo,
         pid: u32,
         attached: bool,
         pending: bool,
     ) -> ServerMessage {
         ServerMessage::Status {
-            version: zess_build::version().to_owned(),
+            version: version.clone(),
             session_id: self.session_id.clone(),
             name: session.name().map(str::to_owned),
             server_instance: self.server_instance.clone(),
@@ -580,6 +581,10 @@ pub fn serve_with_platform_on_ready(
     let mut previous_client = None::<String>;
     let mut workspace_view = None;
     let mut state = ServerState::Running;
+    let version = VersionInfo::new(zess_build::version());
+    let hello = ServerMessage::Hello {
+        version: version.clone(),
+    };
     let process_id = platform.process_id();
     let server_instance = ServerInstanceId(format!(
         "{}-{}",
@@ -599,7 +604,7 @@ pub fn serve_with_platform_on_ready(
         .as_nanos() as u64;
 
     if let Some(on_ready) = on_ready {
-        on_ready(published.status(&session, process_id, false, pending.is_some()))?;
+        on_ready(published.status(&session, &version, process_id, false, pending.is_some()))?;
     }
 
     loop {
@@ -673,7 +678,7 @@ pub fn serve_with_platform_on_ready(
                     {
                         connection.send(&ServerMessage::Rejected {
                             reason:
-                                "Hello with a matching build is required before session requests"
+                                "session requests require Hello with a matching protocol version"
                                     .into(),
                         })?;
                         connection.close_after_flush();
@@ -699,15 +704,11 @@ pub fn serve_with_platform_on_ready(
                         }
                     }
                     match message {
-                        ClientMessage::Hello { version }
+                        ClientMessage::Hello { version: peer }
                             if matches!(connection.role, ConnectionRole::AwaitHello { .. }) =>
                         {
-                            connection.send(&ServerMessage::Hello {
-                                version: zess_build::version().to_owned(),
-                            })?;
-                            if zess_protocol::check_version(zess_build::version(), &version)
-                                .is_err()
-                            {
+                            connection.send(&hello)?;
+                            if version.check_compatible(&peer).is_err() {
                                 connection.close_after_flush();
                                 break;
                             }
@@ -746,6 +747,7 @@ pub fn serve_with_platform_on_ready(
                             };
                             connection.send(&published.status(
                                 &session,
+                                &version,
                                 process_id,
                                 active.is_some(),
                                 pending.is_some(),

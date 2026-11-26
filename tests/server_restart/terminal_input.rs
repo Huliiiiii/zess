@@ -344,7 +344,7 @@ fn undo_after_reconnecting_returns_to_the_edit_saved_by_another_client() {
     assert_eq!(document["text"], "Xsaved\n");
     send(
         writer.get_mut(),
-        json!({
+        &json!({
             "type": "document",
             "kind": "save",
             "buffer_id": document["buffer_id"],
@@ -355,7 +355,7 @@ fn undo_after_reconnecting_returns_to_the_edit_saved_by_another_client() {
     assert_eq!(receive_type(&mut writer, "document")["kind"], "saved");
     let saved = fs::read_to_string(&path).unwrap();
     assert_eq!(saved, "Xsaved\n");
-    send(writer.get_mut(), json!({"type": "detach"}));
+    send(writer.get_mut(), &json!({"type": "detach"}));
     receive_type(&mut writer, "detached");
     terminal.wait_screen(|_| server.status()["attached"] == false);
 
