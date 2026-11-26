@@ -12,7 +12,7 @@ pub use artifact::{GithubReleaseArtifacts, ServerArtifact, ServerArtifacts, Serv
 pub use askpass::{
     AskpassBroker, AskpassConfig, SshPrompt, SshPromptHandler, SshPromptKind, run_askpass,
 };
-pub use bootstrap::{ServerBootstrap, SshBootstrap};
+pub use bootstrap::{InstalledSshBootstrap, ServerBootstrap, SshBootstrap};
 pub use connection::SshConnection;
 pub use progress::{ProgressReporter, RemoteProgress, RemoteStage};
 pub use ssh::{Connector, SshConnector, SshTarget};
@@ -20,12 +20,33 @@ pub use ssh::{Connector, SshConnector, SshTarget};
 use std::io::{BufRead, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use zess_protocol::Retriable;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyFailureRetry {
+    #[default]
+    Allowed,
+    RequiresIntervention,
+}
+
+impl Retriable for ProxyFailureRetry {
+    fn is_retriable(&self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProxyHandshake {
-    Ready { session_id: Option<String> },
-    Failed { message: String },
+    Ready {
+        session_id: Option<String>,
+    },
+    Failed {
+        message: String,
+        #[serde(default)]
+        retry: ProxyFailureRetry,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

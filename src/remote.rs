@@ -6,14 +6,15 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use zess_ipc::{LocalIpc, Stream, WakeSignal, platform::ProcessWait};
 use zess_platform::{Cancellation, FileSystem, Platform, SystemProcessRunner};
+use zess_protocol::{ClientMessage, ConnectionError, Retriable, ServerMessage, VersionInfo};
 use zess_remote::{
-    AskpassBroker, Connector, ProgressReporter, ProxyHandshake, ProxyOperation, ProxyRequest,
-    RemoteProgress, RemoteStage, SshConnection, SshConnector, SshPrompt, SshPromptHandler,
-    SshPromptKind, SshTarget, StopTarget,
+    AskpassBroker, Connector, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyOperation,
+    ProxyRequest, RemoteProgress, RemoteStage, SshConnection, SshConnector, SshPrompt,
+    SshPromptHandler, SshPromptKind, SshTarget, StopTarget,
 };
 use zess_terminal::{
     AuthenticationKind, AuthenticationPrompt, ByteProgress, ConnectionContext, ConnectionFactory,
@@ -131,6 +132,9 @@ impl ProgressReporter for ConnectionObserver {
         };
         let message = match stage {
             RemoteStage::DetectingPlatform => "Detecting remote platform…",
+            RemoteStage::CheckingInstalledServer => {
+                "Looking for installed Zess on the remote host…"
+            }
             RemoteStage::CheckingCache => "Checking for a matching server…",
             RemoteStage::Downloading => "Downloading matching server…",
             RemoteStage::Uploading => "Uploading server…",
@@ -212,15 +216,22 @@ impl ConnectionFactory for RemoteConnectionFactory {
         &self.display
     }
 
-    fn connect(&mut self, context: &ConnectionContext) -> Result<Box<dyn ConnectionStream>> {
-        context.cancellation().check()?;
+    fn connect(
+        &mut self,
+        context: &ConnectionContext,
+    ) -> Result<Box<dyn ConnectionStream>, ConnectionError> {
+        context
+            .cancellation()
+            .check()
+            .map_err(ConnectionError::non_retryable)?;
         let observer = Arc::new(ConnectionObserver(context.clone()));
         let broker = AskpassBroker::start(
             self.ipc.clone(),
             self.program.clone(),
             context.cancellation().clone(),
             observer.clone(),
-        )?;
+        )
+        .map_err(ConnectionError::retryable)?;
         let mut options = self.options.clone();
         options.target.cancellation = Some(context.cancellation().clone());
         options.target.progress = Some(observer);
@@ -235,7 +246,11 @@ impl ConnectionFactory for RemoteConnectionFactory {
         {
             let sessions = options.workspace_sessions(workspace.clone())?;
             let selected = match sessions.as_slice() {
-                [] if *attach_only => bail!("no session exists for the remote workspace"),
+                [] if *attach_only => {
+                    return Err(ConnectionError::non_retryable(anyhow!(
+                        "no session exists for the remote workspace"
+                    )));
+                }
                 [] => None,
                 [session] => Some(session),
                 _ => {
@@ -248,18 +263,21 @@ impl ConnectionFactory for RemoteConnectionFactory {
                         })
                         .collect();
                     let id = context
-                        .choose_session(candidates)?
-                        .context("session selection cancelled")?;
+                        .choose_session(candidates)
+                        .map_err(ConnectionError::retryable)?
+                        .context("session selection cancelled")
+                        .map_err(ConnectionError::non_retryable)?;
                     Some(
                         sessions
                             .iter()
                             .find(|session| session.session_id == id)
-                            .context("selected session is no longer available")?,
+                            .context("selected session is no longer available")
+                            .map_err(ConnectionError::non_retryable)?,
                     )
                 }
             };
             if let Some(session) = selected {
-                zess_protocol::check_version(zess_build::version(), &session.version)?;
+                VersionInfo::new(zess_build::version()).check_compatible(&session.version)?;
                 self.session_id = Some(session.session_id.clone());
             }
         }
@@ -282,20 +300,23 @@ impl ConnectionFactory for RemoteConnectionFactory {
                 },
             }
         };
-        let connection = options.connector(operation)?.connect()?;
+        let connection = options.connector(operation).connect()?;
         let id = zess_protocol::SessionId(
             connection
                 .session_id()
-                .context("remote proxy did not identify the session")?
+                .context("remote proxy did not identify the session")
+                .map_err(ConnectionError::non_retryable)?
                 .to_owned(),
         );
-        if let Some(pinned) = pinned_session {
-            anyhow::ensure!(
-                id == *pinned,
+        if pinned_session.is_some_and(|pinned| id != *pinned) {
+            return Err(ConnectionError::non_retryable(anyhow!(
                 "the original zess session is no longer available"
-            );
+            )));
         }
-        context.cancellation().check()?;
+        context
+            .cancellation()
+            .check()
+            .map_err(ConnectionError::non_retryable)?;
         if matches!(self.selection, RemoteSelection::Session(_)) {
             self.session_id = Some(id.clone());
         }
@@ -307,13 +328,13 @@ impl ConnectionFactory for RemoteConnectionFactory {
 }
 
 impl RemoteOptions {
-    fn connector(&self, operation: ProxyOperation) -> Result<ConnectorImpl> {
-        Ok(SshConnector {
+    fn connector(&self, operation: ProxyOperation) -> ConnectorImpl {
+        SshConnector {
             target: self.target.clone(),
             bootstrap: self.bootstrap.clone(),
             runner: SystemProcessRunner,
             request: ProxyRequest::new(operation),
-        })
+        }
     }
 
     pub fn connection_factory(
@@ -338,11 +359,12 @@ impl RemoteOptions {
         }
     }
 
-    pub fn request(&self, operation: ProxyOperation) -> Result<ProxyResponse> {
-        let mut connection = self.connector(operation)?.connect()?;
-        let response = zess_remote::read_request(&mut BufReader::new(&mut connection))?;
+    fn request(&self, operation: ProxyOperation) -> Result<ProxyResponse, ConnectionError> {
+        let mut connection = self.connector(operation).connect()?;
+        let response = zess_remote::read_request(&mut BufReader::new(&mut connection))
+            .map_err(ConnectionError::retryable)?;
         match response {
-            ProxyResponse::Failed { message } => bail!(message),
+            ProxyResponse::Failed { message } => Err(ConnectionError::retryable(anyhow!(message))),
             response => Ok(response),
         }
     }
@@ -354,10 +376,12 @@ impl RemoteOptions {
         }
     }
 
-    pub fn workspace_sessions(&self, workspace: String) -> Result<Vec<SessionInfo>> {
+    fn workspace_sessions(&self, workspace: String) -> Result<Vec<SessionInfo>, ConnectionError> {
         match self.request(ProxyOperation::WorkspaceSessions { workspace })? {
             ProxyResponse::Sessions { sessions } => Ok(sessions),
-            _ => bail!("remote manager did not return workspace sessions"),
+            _ => Err(ConnectionError::non_retryable(anyhow!(
+                "remote manager did not return workspace sessions"
+            ))),
         }
     }
 
@@ -418,22 +442,37 @@ fn workspace_path(
     workspace: &str,
     filesystem: &dyn FileSystem,
     host: &dyn Platform,
-) -> Result<PathBuf> {
+) -> Result<PathBuf, ConnectionError> {
     let path = if workspace == "~" {
-        host.user_dirs()?.home
+        host.user_dirs().map_err(ConnectionError::retryable)?.home
     } else if let Some(relative) = workspace.strip_prefix("~/") {
-        host.user_dirs()?.home.join(relative)
+        host.user_dirs()
+            .map_err(ConnectionError::retryable)?
+            .home
+            .join(relative)
     } else {
         PathBuf::from(workspace)
     };
     let path = if path.is_absolute() {
         path
     } else {
-        host.current_dir()?.join(path)
+        host.current_dir()
+            .map_err(ConnectionError::retryable)?
+            .join(path)
     };
-    filesystem
-        .canonicalize(&path)
-        .with_context(|| format!("open remote workspace {}", path.display()))
+    filesystem.canonicalize(&path).map_err(|error| {
+        let failure = if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::PermissionDenied
+        ) {
+            ConnectionError::non_retryable(error)
+        } else {
+            ConnectionError::retryable(error)
+        };
+        failure.context(format!("open remote workspace {}", path.display()))
+    })
 }
 
 pub fn serve_proxy(
@@ -442,26 +481,34 @@ pub fn serve_proxy(
     host: Arc<dyn Platform>,
 ) -> Result<()> {
     let mut input = BufReader::new(io::stdin());
-    let hello: zess_protocol::ClientMessage = zess_remote::read_request(&mut input)?;
-    let zess_protocol::ClientMessage::Hello { version } = hello else {
+    let hello: ClientMessage = zess_remote::read_request(&mut input)?;
+    let ClientMessage::Hello { version: peer } = hello else {
         bail!("remote proxy expected hello");
     };
+    let version = VersionInfo::new(zess_build::version());
     zess_remote::write_request(
         &mut io::stdout().lock(),
-        &zess_protocol::ServerMessage::Hello {
-            version: zess_build::version().into(),
+        &ServerMessage::Hello {
+            version: version.clone(),
         },
     )?;
-    zess_protocol::check_version(zess_build::version(), &version)?;
+    version.check_compatible(&peer)?;
     let prepared = zess_remote::read_request(&mut input)
+        .map_err(ConnectionError::retryable)
         .and_then(|request| prepare_proxy(request, &manager, filesystem.as_ref(), host.as_ref()));
     let output = match prepared {
         Ok(output) => output,
         Err(error) => {
+            let retry = if error.is_retriable() {
+                ProxyFailureRetry::Allowed
+            } else {
+                ProxyFailureRetry::RequiresIntervention
+            };
             return zess_remote::write_request(
                 &mut io::stdout().lock(),
                 &ProxyHandshake::Failed {
                     message: format!("{error:#}"),
+                    retry,
                 },
             );
         }
@@ -504,7 +551,7 @@ fn prepare_proxy(
     manager: &SessionManager,
     filesystem: &dyn FileSystem,
     host: &dyn Platform,
-) -> Result<ProxyOutput> {
+) -> Result<ProxyOutput, ConnectionError> {
     if let ProxyOperation::AttachSession {
         session_id: selector,
     } = &request.operation
@@ -514,20 +561,23 @@ fn prepare_proxy(
             SessionTarget::Instance { .. } => {
                 let (stream, info, peer) = manager
                     .connect_selected(&target)
-                    .with_context(|| format!("connect remote session {selector}"))?;
+                    .map_err(|error| error.context(format!("connect remote session {selector}")))?;
                 (stream, info, peer)
             }
             SessionTarget::Endpoint(endpoint) => {
                 let info = manager
                     .inspect(endpoint)
-                    .with_context(|| format!("inspect remote session {selector}"))?;
+                    .with_context(|| format!("inspect remote session {selector}"))
+                    .map_err(ConnectionError::retryable)?;
                 let stream = manager
                     .connect(endpoint)
-                    .with_context(|| format!("connect remote session {selector}"))?;
-                let peer = manager.watch(&stream)?;
+                    .with_context(|| format!("connect remote session {selector}"))
+                    .map_err(ConnectionError::retryable)?;
+                let peer = manager.watch(&stream).map_err(ConnectionError::retryable)?;
                 (stream, info, peer)
             }
         };
+        manager.check_protocol(&info.version)?;
         return Ok(ProxyOutput::Stream {
             stream,
             session_id: info.session_id.0,
@@ -545,10 +595,12 @@ fn prepare_proxy(
             .map(PathBuf::from)
             .or_else(|| crate::default_config(filesystem, host));
         let files = files.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-        let endpoint = manager.endpoint_for_workspace(&workspace)?;
+        let endpoint = manager
+            .endpoint_for_workspace(&workspace)
+            .map_err(ConnectionError::retryable)?;
         let (stream, info) =
             manager.open_workspace(&workspace, &endpoint, config.as_deref(), &files)?;
-        let peer = manager.watch(&stream)?;
+        let peer = manager.watch(&stream).map_err(ConnectionError::retryable)?;
         return Ok(ProxyOutput::Stream {
             stream,
             session_id: info.session_id.0,
@@ -582,7 +634,8 @@ fn prepare_proxy(
                 StopTarget::Session(id) => manager.resolve(&id)?,
                 StopTarget::Workspace(workspace) => SessionTarget::Endpoint(
                     manager
-                        .endpoint_for_workspace(&workspace_path(&workspace, filesystem, host)?)?,
+                        .endpoint_for_workspace(&workspace_path(&workspace, filesystem, host)?)
+                        .map_err(ConnectionError::retryable)?,
                 ),
             };
             manager
@@ -603,11 +656,14 @@ fn prepare_proxy(
                 manager.resolve(id)?
             } else {
                 SessionTarget::Endpoint(
-                    manager.endpoint_for_workspace(
-                        workspace
-                            .as_deref()
-                            .context("restart needs a workspace or session ID")?,
-                    )?,
+                    manager
+                        .endpoint_for_workspace(
+                            workspace
+                                .as_deref()
+                                .context("restart needs a workspace or session ID")
+                                .map_err(ConnectionError::non_retryable)?,
+                        )
+                        .map_err(ConnectionError::retryable)?,
                 )
             };
             let config = config
@@ -625,7 +681,9 @@ fn prepare_proxy(
         }
         ProxyOperation::Attach { .. } | ProxyOperation::AttachSession { .. } => unreachable!(),
     };
-    result.map(ProxyOutput::Response)
+    result
+        .map(ProxyOutput::Response)
+        .map_err(ConnectionError::retryable)
 }
 
 fn bridge(

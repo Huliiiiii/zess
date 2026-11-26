@@ -13,7 +13,7 @@ pub use filesystem::{
 pub use host::{HostInfo, NativePlatform, Platform, UserDirs};
 pub use process::{
     Cancellation, CancellationToken, ConsoleMode, InputProgress, OutputMode, OwnedProcess,
-    ProcessJob, ProcessRunner, ProcessSpec, SystemProcessRunner,
+    ProcessError, ProcessJob, ProcessRunner, ProcessSpec, SystemProcessRunner,
 };
 pub use watch::{NativeWatchBackend, WatchBackend, WatchEvent, WatchEventKind, WatchHandle};
 

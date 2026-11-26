@@ -1,5 +1,6 @@
 use std::{
     ffi::OsString,
+    fmt,
     io::{self, Read, Write},
     path::PathBuf,
     sync::Arc,
@@ -7,14 +8,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow};
 use serde::{Serialize, de::DeserializeOwned};
-use zess_platform::{Cancellation, CancellationToken, ConsoleMode, ProcessRunner, ProcessSpec};
-use zess_protocol::{ClientMessage, ServerMessage, check_version};
+use zess_platform::{
+    Cancellation, CancellationToken, ConsoleMode, ProcessError, ProcessRunner, ProcessSpec,
+};
+use zess_protocol::{ClientMessage, ConnectionError, Retriable, ServerMessage, VersionInfo};
 
 use crate::{
-    AskpassConfig, ProgressReporter, ProxyHandshake, RemoteProgress, RemoteStage, ServerBootstrap,
-    SshConnection,
+    AskpassConfig, ProgressReporter, ProxyFailureRetry, ProxyHandshake, RemoteProgress,
+    RemoteStage, ServerBootstrap, SshConnection,
 };
 
 #[derive(Clone)]
@@ -45,13 +48,15 @@ impl SshTarget {
         }
     }
 
-    pub fn command(&self, remote_command: &str) -> anyhow::Result<ProcessSpec> {
+    pub fn command(&self, remote_command: &str) -> Result<ProcessSpec, ConnectionError> {
         if self.host.is_empty()
             || self.host.starts_with('-')
             || self.host.chars().any(char::is_whitespace)
             || self.host.contains('\0')
         {
-            bail!("SSH host must be a host name or SSH config alias");
+            return Err(ConnectionError::non_retryable(anyhow!(
+                "SSH host must be a host name or SSH config alias"
+            )));
         }
         let mut spec = ProcessSpec::new("ssh");
         spec.args(["-T", "-o", "ClearAllForwardings=yes"]);
@@ -102,9 +107,44 @@ impl Cancellation for SshTarget {
     }
 }
 
+pub(crate) fn classify_process_error(error: ProcessError) -> ConnectionError {
+    let kind = error.command_start_kind();
+    let cause = error.into_cause();
+    if matches!(
+        kind,
+        Some(
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+        )
+    ) {
+        ConnectionError::non_retryable(cause)
+    } else {
+        ConnectionError::retryable(cause)
+    }
+}
+
 pub trait Connector {
     type Connection;
-    fn connect(&mut self) -> anyhow::Result<Self::Connection>;
+    fn connect(&mut self) -> Result<Self::Connection, ConnectionError>;
+}
+
+#[derive(Debug)]
+struct ProxyRejected {
+    message: String,
+    retry: ProxyFailureRetry,
+}
+
+impl fmt::Display for ProxyRejected {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "remote proxy: {}", self.message)
+    }
+}
+
+impl std::error::Error for ProxyRejected {}
+
+impl Retriable for ProxyRejected {
+    fn is_retriable(&self) -> bool {
+        self.retry.is_retriable()
+    }
 }
 
 pub struct SshConnector<R, Q> {
@@ -117,36 +157,58 @@ pub struct SshConnector<R, Q> {
 impl<R: ProcessRunner, Q: Serialize> Connector for SshConnector<R, Q> {
     type Connection = SshConnection;
 
-    fn connect(&mut self) -> anyhow::Result<Self::Connection> {
-        self.target.check_cancellation()?;
+    fn connect(&mut self) -> Result<Self::Connection, ConnectionError> {
+        self.target
+            .check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
         let command = self.bootstrap.prepare(&self.target, &self.runner)?;
         self.target
             .report(RemoteProgress::Stage(RemoteStage::Connecting));
         let spec = self.target.command(&command)?;
         let mut connection = SshConnection::with_cancellation(
-            self.runner.spawn(&spec)?,
+            self.runner.spawn(&spec).map_err(classify_process_error)?,
             self.target.cancellation.clone(),
             self.target.progress.clone(),
-        )?;
+        )
+        .map_err(ConnectionError::retryable)?;
+        let version = VersionInfo::new(zess_build::version());
         write_initial_request(
             &mut connection,
             &ClientMessage::Hello {
-                version: zess_build::version().into(),
+                version: version.clone(),
             },
             &self.target,
         )?;
         match read_initial::<ServerMessage>(&mut connection, &self.target)? {
-            ServerMessage::Hello { version } => check_version(zess_build::version(), &version)?,
-            _ => bail!("remote proxy did not send hello"),
+            ServerMessage::Hello { version: peer } => {
+                version.check_compatible(&peer).map_err(|error| {
+                    ConnectionError::new(error).context(
+                        "Use a Zess build with a matching protocol version on the remote host",
+                    )
+                })?;
+            }
+            _ => {
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "remote proxy did not send hello"
+                )));
+            }
         }
         write_initial_request(&mut connection, &self.request, &self.target)?;
         connection.session_id = match read_initial(&mut connection, &self.target)? {
             ProxyHandshake::Ready { session_id } => session_id,
-            ProxyHandshake::Failed { message } => bail!("remote proxy: {message}"),
+            ProxyHandshake::Failed { message, retry } => {
+                return Err(ConnectionError::new(ProxyRejected { message, retry }));
+            }
         };
-        connection.set_nonblocking(false)?;
-        self.target.check_cancellation()?;
-        connection.release_console()?;
+        connection
+            .set_nonblocking(false)
+            .map_err(ConnectionError::retryable)?;
+        self.target
+            .check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
+        connection
+            .release_console()
+            .map_err(ConnectionError::retryable)?;
         self.target
             .report(RemoteProgress::Stage(RemoteStage::Ready));
         Ok(connection)
@@ -157,36 +219,47 @@ fn write_initial_request(
     connection: &mut SshConnection,
     request: &impl Serialize,
     target: &SshTarget,
-) -> anyhow::Result<()> {
+) -> Result<(), ConnectionError> {
     let deadline = Deadline::new(target);
-    let bytes = zess_ipc::framing::encode(request)?;
-    anyhow::ensure!(
-        bytes.len() <= 1024 * 1024,
-        "remote proxy request exceeds limit"
-    );
-    connection.set_nonblocking(true)?;
+    let bytes = zess_ipc::framing::encode(request).map_err(ConnectionError::non_retryable)?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(ConnectionError::non_retryable(anyhow!(
+            "remote proxy request exceeds limit"
+        )));
+    }
+    connection
+        .set_nonblocking(true)
+        .map_err(ConnectionError::retryable)?;
     let mut written = 0;
     while written < bytes.len() {
-        deadline.check()?;
+        deadline.check().map_err(ConnectionError::retryable)?;
         match connection.write(&bytes[written..]) {
-            Ok(0) => bail!("remote proxy closed before receiving its initial request"),
+            Ok(0) => {
+                return Err(ConnectionError::retryable(anyhow!(
+                    "remote proxy closed before receiving its initial request"
+                )));
+            }
             Ok(size) => written += size,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10))
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error).context("send remote proxy request"),
+            Err(error) => {
+                return Err(ConnectionError::retryable(error).context("send remote proxy request"));
+            }
         }
     }
     loop {
-        deadline.check()?;
+        deadline.check().map_err(ConnectionError::retryable)?;
         match connection.flush() {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10))
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error).context("flush remote proxy request"),
+            Err(error) => {
+                return Err(ConnectionError::retryable(error).context("flush remote proxy request"));
+            }
         }
     }
 }
@@ -194,21 +267,28 @@ fn write_initial_request(
 fn read_initial<T: DeserializeOwned>(
     connection: &mut SshConnection,
     target: &SshTarget,
-) -> anyhow::Result<T> {
-    connection.set_nonblocking(true)?;
+) -> Result<T, ConnectionError> {
+    connection
+        .set_nonblocking(true)
+        .map_err(ConnectionError::retryable)?;
     let deadline = Deadline::new(target);
     let mut bytes = Vec::new();
     loop {
-        deadline.check()?;
+        deadline.check().map_err(ConnectionError::retryable)?;
         let mut byte = [0];
         match connection.read(&mut byte) {
-            Ok(0) => bail!("remote proxy closed during handshake"),
+            Ok(0) => {
+                return Err(ConnectionError::retryable(anyhow!(
+                    "remote proxy closed during handshake"
+                )));
+            }
             Ok(_) => {
                 bytes.push(byte[0]);
-                anyhow::ensure!(
-                    bytes.len() <= 1024 * 1024,
-                    "remote proxy handshake exceeds limit"
-                );
+                if bytes.len() > 1024 * 1024 {
+                    return Err(ConnectionError::non_retryable(anyhow!(
+                        "remote proxy handshake exceeds limit"
+                    )));
+                }
                 if byte[0] == b'\n' {
                     break;
                 }
@@ -218,11 +298,14 @@ fn read_initial<T: DeserializeOwned>(
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
-                return Err(error).context("wait for remote proxy authentication and readiness");
+                return Err(ConnectionError::retryable(error)
+                    .context("wait for remote proxy authentication and readiness"));
             }
         }
     }
-    serde_json::from_slice(&bytes).context("decode remote proxy handshake")
+    serde_json::from_slice(&bytes)
+        .context("decode remote proxy handshake")
+        .map_err(ConnectionError::non_retryable)
 }
 
 pub(crate) struct Deadline<'a> {

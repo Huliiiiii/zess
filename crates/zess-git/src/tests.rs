@@ -447,7 +447,9 @@ impl Execution for Execute {
     }
     fn output(&self, command: &zess_platform::ProcessSpec) -> anyhow::Result<std::process::Output> {
         use zess_platform::ProcessRunner;
-        zess_platform::SystemProcessRunner.output(command, None, self)
+        zess_platform::SystemProcessRunner
+            .output(command, None, self)
+            .map_err(zess_platform::ProcessError::into_cause)
     }
     fn output_with_input(
         &self,
@@ -455,7 +457,9 @@ impl Execution for Execute {
         input: &[u8],
     ) -> anyhow::Result<std::process::Output> {
         use zess_platform::ProcessRunner;
-        zess_platform::SystemProcessRunner.output(command, Some(input), self)
+        zess_platform::SystemProcessRunner
+            .output(command, Some(input), self)
+            .map_err(zess_platform::ProcessError::into_cause)
     }
 }
 

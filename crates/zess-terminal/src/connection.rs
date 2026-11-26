@@ -158,7 +158,7 @@ impl Interaction {
 
 type ConnectionResult = (
     Box<dyn ConnectionFactory>,
-    Result<Box<dyn ConnectionStream>>,
+    Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError>,
 );
 
 /// Owns one attempt, including cancellation and reclamation of its transport resources.
@@ -191,7 +191,7 @@ impl ConnectionTask {
                 let mut result = factory.connect(&worker_context);
                 if let Err(error) = worker_context.cancellation.check() {
                     // Drop a transport completed concurrently with cancellation on this worker.
-                    result = Err(error);
+                    result = Err(zess_protocol::ConnectionError::non_retryable(error));
                 }
                 let _ = send_result.send((factory, result));
                 worker_context.wake.signal();

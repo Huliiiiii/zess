@@ -49,11 +49,15 @@ impl Cancellation {
     }
 
     pub(crate) fn output(&self, spec: &ProcessSpec) -> Result<Output> {
-        self.processes.output(spec, None, self)
+        self.processes
+            .output(spec, None, self)
+            .map_err(zess_platform::ProcessError::into_cause)
     }
 
     fn output_with_input(&self, spec: &ProcessSpec, input: &[u8]) -> Result<Output> {
-        self.processes.output(spec, Some(input), self)
+        self.processes
+            .output(spec, Some(input), self)
+            .map_err(zess_platform::ProcessError::into_cause)
     }
 }
 

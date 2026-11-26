@@ -116,7 +116,8 @@ fn connection_failure_restores_console_modes_before_returning() {
                 fn connect(
                     &mut self,
                     _: &crate::ConnectionContext,
-                ) -> Result<Box<dyn crate::ConnectionStream>> {
+                ) -> Result<Box<dyn crate::ConnectionStream>, zess_protocol::ConnectionError>
+                {
                     // The failed connection remains in the UI until the user exits.
                     let console = OpenOptions::new()
                         .read(true)
@@ -144,7 +145,9 @@ fn connection_failure_restores_console_modes_before_returning() {
                         0
                     );
                     assert_eq!(written, 1);
-                    anyhow::bail!("connection unavailable")
+                    Err(zess_protocol::ConnectionError::retryable(anyhow::anyhow!(
+                        "connection unavailable"
+                    )))
                 }
             }
             enable_selection();

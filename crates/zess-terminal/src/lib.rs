@@ -26,9 +26,9 @@ use zess_ipc::{ReadEvents, SocketPath, Stream, WakeSignal, framing};
 use zess_platform::{NativePlatform, Platform};
 use zess_plugin::HostRequest;
 use zess_protocol::{
-    ClientActionKind, ClientMessage, CommandAction, CommandOutcome, CommandTarget, MAX_INPUT_BYTES,
-    MAX_MESSAGE_BYTES, RequestId, ServerInstanceId, ServerMessage, SessionId,
-    editor_events::EventSource,
+    ClientActionKind, ClientMessage, CommandAction, CommandOutcome, CommandTarget, ConnectionError,
+    MAX_INPUT_BYTES, MAX_MESSAGE_BYTES, RequestId, Retriable, ServerInstanceId, ServerMessage,
+    SessionId, VersionInfo, editor_events::EventSource,
 };
 use zess_ui::{
     CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, TextStyle, fitting_prefix,
@@ -89,7 +89,10 @@ pub fn run_files(socket: &SocketPath, files: &[PathBuf]) -> Result<()> {
 
 /// Creates a fresh transport for the first connection and each reconnect.
 pub trait ConnectionFactory: Send {
-    fn connect(&mut self, context: &ConnectionContext) -> Result<Box<dyn ConnectionStream>>;
+    fn connect(
+        &mut self,
+        context: &ConnectionContext,
+    ) -> Result<Box<dyn ConnectionStream>, ConnectionError>;
 
     /// Whether to show the connection page while opening the first session.
     fn show_initial_progress(&self) -> bool {
@@ -184,11 +187,20 @@ impl ConnectionFactory for LocalConnectionFactory {
         false
     }
 
-    fn connect(&mut self, context: &ConnectionContext) -> Result<Box<dyn ConnectionStream>> {
-        context.cancellation().check()?;
+    fn connect(
+        &mut self,
+        context: &ConnectionContext,
+    ) -> Result<Box<dyn ConnectionStream>, ConnectionError> {
+        context
+            .cancellation()
+            .check()
+            .map_err(ConnectionError::non_retryable)?;
         let stream = Stream::connect(&self.0)
-            .with_context(|| format!("connect to zess socket {}", self.0.display()))?;
-        let process = NativeDaemonControl.watch(&stream)?;
+            .with_context(|| format!("connect to zess socket {}", self.0.display()))
+            .map_err(ConnectionError::retryable)?;
+        let process = NativeDaemonControl
+            .watch(&stream)
+            .map_err(ConnectionError::retryable)?;
         Ok(Box::new(LocalConnection::new(stream, process)))
     }
 }
@@ -281,12 +293,16 @@ impl Connection {
         expected_session: Option<&SessionId>,
         width: u16,
         height: u16,
-    ) -> Result<Self> {
+    ) -> Result<Self, ConnectionError> {
         let expected_session = expected_session
             .cloned()
             .or_else(|| stream.session_id().cloned());
-        stream.set_nonblocking(true)?;
-        stream.wake_on_activity(wake.clone())?;
+        stream
+            .set_nonblocking(true)
+            .map_err(ConnectionError::retryable)?;
+        stream
+            .wake_on_activity(wake.clone())
+            .map_err(ConnectionError::retryable)?;
         let mut connection = Self {
             wake,
             stream,
@@ -305,9 +321,11 @@ impl Connection {
                 initial_documents: true,
             }),
         };
-        connection.send(&ClientMessage::Hello {
-            version: zess_build::version().to_owned(),
-        })?;
+        connection
+            .send(&ClientMessage::Hello {
+                version: VersionInfo::new(zess_build::version()),
+            })
+            .map_err(ConnectionError::non_retryable)?;
         Ok(connection)
     }
 
@@ -332,7 +350,7 @@ impl Connection {
         Ok(())
     }
 
-    fn poll(&mut self) -> Result<Vec<ServerMessage>> {
+    fn poll(&mut self) -> Result<Vec<ServerMessage>, ConnectionError> {
         // Limit work per UI turn even while the peer is continuously readable/writable.
         let mut budget = 64 * 1024;
         while budget > 0 {
@@ -341,7 +359,11 @@ impl Connection {
             };
             let end = message.len().min(self.written + budget);
             match self.stream.write(&message[self.written..end]) {
-                Ok(0) => anyhow::bail!("server closed the connection"),
+                Ok(0) => {
+                    return Err(ConnectionError::retryable(anyhow::anyhow!(
+                        "server closed the connection"
+                    )));
+                }
                 Ok(count) => {
                     budget -= count;
                     self.written += count;
@@ -352,7 +374,7 @@ impl Connection {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(ConnectionError::retryable(error)),
             }
         }
         if budget == 0 && !self.output.is_empty() {
@@ -364,35 +386,50 @@ impl Connection {
         for read in 1..=READS_PER_TURN {
             match self.stream.read(&mut bytes) {
                 Ok(0) if !messages.is_empty() => break,
-                Ok(0) => anyhow::bail!("server closed the connection"),
+                Ok(0) => {
+                    return Err(ConnectionError::retryable(anyhow::anyhow!(
+                        "server closed the connection"
+                    )));
+                }
                 Ok(count) => {
                     if read == READS_PER_TURN {
                         self.wake.signal();
                     }
                     self.last_read = Some(Instant::now());
                     for fragment in bytes[..count].split_inclusive(|byte| *byte == b'\n') {
-                        if let Some(message) =
-                            self.input.decode_fragment(fragment, MAX_MESSAGE_BYTES)?
+                        if let Some(message) = self
+                            .input
+                            .decode_fragment(fragment, MAX_MESSAGE_BYTES)
+                            .map_err(ConnectionError::non_retryable)?
                         {
                             if self.pending_attach.is_some() {
                                 match message {
                                     ServerMessage::Hello { version } => {
-                                        zess_protocol::check_version(
-                                            zess_build::version(),
-                                            &version,
-                                        )?;
+                                        VersionInfo::new(zess_build::version())
+                                            .check_compatible(&version)?;
                                         let attach = self.pending_attach.take().unwrap();
-                                        self.send(&attach)?;
+                                        self.send(&attach)
+                                            .map_err(ConnectionError::non_retryable)?;
                                     }
                                     ServerMessage::Rejected { reason } => {
-                                        anyhow::bail!("zess handshake rejected: {reason}")
+                                        return Err(ConnectionError::non_retryable(
+                                            anyhow::anyhow!("zess handshake rejected: {reason}"),
+                                        ));
                                     }
                                     _ => {
-                                        anyhow::bail!("expected zess Hello before server messages")
+                                        return Err(ConnectionError::non_retryable(
+                                            anyhow::anyhow!(
+                                                "expected zess Hello before server messages"
+                                            ),
+                                        ));
                                     }
                                 }
                             } else if let ServerMessage::Chunk { json, last } = message {
-                                if let Some(message) = self.message_stream.server(json, last)? {
+                                if let Some(message) = self
+                                    .message_stream
+                                    .server(json, last)
+                                    .map_err(ConnectionError::non_retryable)?
+                                {
                                     messages.push(message);
                                 }
                             } else {
@@ -403,7 +440,7 @@ impl Connection {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(ConnectionError::retryable(error)),
             }
         }
         Ok(messages)
@@ -479,14 +516,14 @@ impl ClientConnection {
         }
     }
 
-    fn retry_or_fail(&mut self, error: anyhow::Error) {
+    fn retry_or_fail(&mut self, error: ConnectionError) {
         let attempts = match self {
             Self::Connecting { attempts, .. } | Self::Attaching { attempts, .. } => *attempts,
             Self::Attached(_) => 0,
             Self::Disconnected { .. } | Self::Failed(_) => return,
         };
-        *self = if attempts >= MAX_CONNECT_ATTEMPTS {
-            Self::Failed(error)
+        *self = if attempts >= MAX_CONNECT_ATTEMPTS || !error.is_retriable() {
+            Self::Failed(error.into_cause())
         } else {
             Self::Disconnected {
                 retry_at: Instant::now() + RECONNECT_INTERVAL,
@@ -1089,15 +1126,8 @@ fn run_client<C: Clipboard>(
         let messages = match connection.active_mut().map(Connection::poll).transpose() {
             Ok(messages) => messages.unwrap_or_default(),
             Err(error) => {
-                if error
-                    .downcast_ref::<zess_protocol::VersionMismatch>()
-                    .is_some()
-                {
-                    connection = ClientConnection::Failed(error);
-                } else {
-                    ui.notice = Some(format!("Disconnected; reconnecting: {error}"));
-                    connection.retry_or_fail(error);
-                }
+                ui.notice = Some(format!("Disconnected; reconnecting: {error}"));
+                connection.retry_or_fail(error);
                 ui.dirty = true;
                 Vec::new()
             }
@@ -1199,8 +1229,10 @@ fn run_client<C: Clipboard>(
                                     ui.notice = Some(format!(
                                         "Could not synchronize pending session; reconnecting: {error}"
                                     ));
-                                    connection.retry_or_fail(anyhow::anyhow!(
-                                        "Could not synchronize pending session: {error}"
+                                    connection.retry_or_fail(ConnectionError::retryable(
+                                        anyhow::anyhow!(
+                                            "Could not synchronize pending session: {error}"
+                                        ),
                                     ));
                                     break;
                                 }
@@ -1632,11 +1664,13 @@ fn run_client<C: Clipboard>(
         {
             let error = anyhow::anyhow!("Timed out waiting for server attachment");
             ui.notice = Some(error.to_string());
-            connection.retry_or_fail(error);
+            connection.retry_or_fail(ConnectionError::retryable(error));
             ui.dirty = true;
         } else if read_idle && resync_deadline.is_some_and(|deadline| now >= deadline) {
             ui.notice = Some("Timed out synchronizing session state; reconnecting".into());
-            connection.retry_or_fail(anyhow::anyhow!("Timed out synchronizing session state"));
+            connection.retry_or_fail(ConnectionError::retryable(anyhow::anyhow!(
+                "Timed out synchronizing session state"
+            )));
             resync_deadline = None;
             ui.dirty = true;
         }

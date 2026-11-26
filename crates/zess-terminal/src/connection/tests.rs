@@ -167,7 +167,10 @@ fn startup_presents_the_ui_before_connecting_and_keeps_it_until_cancelled_work_i
         fn display_target(&self) -> &str {
             "remote workspace"
         }
-        fn connect(&mut self, context: &ConnectionContext) -> Result<Box<dyn ConnectionStream>> {
+        fn connect(
+            &mut self,
+            context: &ConnectionContext,
+        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
             assert!(self.flushed.load(Ordering::Acquire));
             assert!(
                 String::from_utf8_lossy(&self.output.lock().unwrap())
@@ -192,7 +195,8 @@ fn startup_presents_the_ui_before_connecting_and_keeps_it_until_cancelled_work_i
                         display: "second".into(),
                         workspace: "/two".into(),
                     },
-                ])?
+                ])
+                .map_err(zess_protocol::ConnectionError::non_retryable)?
                 .unwrap();
             assert_eq!(selected, SessionId("second".into()));
             assert_eq!(
@@ -200,7 +204,8 @@ fn startup_presents_the_ui_before_connecting_and_keeps_it_until_cancelled_work_i
                     .authenticate(AuthenticationPrompt {
                         message: "Key passphrase".into(),
                         kind: AuthenticationKind::Secret,
-                    })?
+                    })
+                    .map_err(zess_protocol::ConnectionError::non_retryable)?
                     .as_deref(),
                 Some("private-secret")
             );
@@ -215,7 +220,9 @@ fn startup_presents_the_ui_before_connecting_and_keeps_it_until_cancelled_work_i
                 thread::sleep(Duration::from_millis(1));
             }
             self.cleaned.store(true, Ordering::Release);
-            anyhow::bail!("cancelled")
+            Err(zess_protocol::ConnectionError::non_retryable(
+                anyhow::anyhow!("cancelled"),
+            ))
         }
     }
     let output = Arc::new(Mutex::new(Vec::new()));

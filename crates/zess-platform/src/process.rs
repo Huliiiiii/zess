@@ -110,6 +110,49 @@ pub trait InputProgress: Send + Sync {
     fn written(&self, completed: u64, total: u64);
 }
 
+#[derive(Debug)]
+pub struct ProcessError {
+    cause: anyhow::Error,
+    command_start_kind: Option<io::ErrorKind>,
+}
+
+impl ProcessError {
+    pub fn command_start_kind(&self) -> Option<io::ErrorKind> {
+        self.command_start_kind
+    }
+
+    pub fn into_cause(self) -> anyhow::Error {
+        self.cause
+    }
+}
+
+impl std::fmt::Display for ProcessError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.cause, formatter)
+    }
+}
+
+impl std::error::Error for ProcessError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.source()
+    }
+}
+
+impl From<anyhow::Error> for ProcessError {
+    fn from(cause: anyhow::Error) -> Self {
+        Self {
+            cause,
+            command_start_kind: None,
+        }
+    }
+}
+
+impl From<io::Error> for ProcessError {
+    fn from(cause: io::Error) -> Self {
+        Self::from(anyhow::Error::new(cause))
+    }
+}
+
 pub trait ProcessRunner: Send + Sync {
     /// Returns an environment value inherited by this runner's commands.
     fn environment(&self, _name: &OsStr) -> Option<OsString> {
@@ -121,17 +164,17 @@ pub trait ProcessRunner: Send + Sync {
         spec: &ProcessSpec,
         input: Option<&[u8]>,
         cancellation: &dyn Cancellation,
-    ) -> Result<Output>;
+    ) -> Result<Output, ProcessError>;
     fn output_with_progress(
         &self,
         spec: &ProcessSpec,
         input: Option<&[u8]>,
         cancellation: &dyn Cancellation,
         _progress: &dyn InputProgress,
-    ) -> Result<Output> {
+    ) -> Result<Output, ProcessError> {
         self.output(spec, input, cancellation)
     }
-    fn spawn(&self, spec: &ProcessSpec) -> Result<OwnedProcess>;
+    fn spawn(&self, spec: &ProcessSpec) -> Result<OwnedProcess, ProcessError>;
 }
 
 pub struct SystemProcessRunner;
@@ -146,10 +189,16 @@ impl ProcessRunner for SystemProcessRunner {
         spec: &ProcessSpec,
         input: Option<&[u8]>,
         cancellation: &dyn Cancellation,
-    ) -> Result<Output> {
+    ) -> Result<Output, ProcessError> {
         cancellation.check()?;
         let child = OwnedProcess::spawn(spec, input.is_some())?;
-        collect_output(child, input, cancellation, spec.output_limit, None)
+        Ok(collect_output(
+            child,
+            input,
+            cancellation,
+            spec.output_limit,
+            None,
+        )?)
     }
 
     fn output_with_progress(
@@ -158,19 +207,19 @@ impl ProcessRunner for SystemProcessRunner {
         input: Option<&[u8]>,
         cancellation: &dyn Cancellation,
         progress: &dyn InputProgress,
-    ) -> Result<Output> {
+    ) -> Result<Output, ProcessError> {
         cancellation.check()?;
         let child = OwnedProcess::spawn(spec, input.is_some())?;
-        collect_output(
+        Ok(collect_output(
             child,
             input,
             cancellation,
             spec.output_limit,
             Some(progress),
-        )
+        )?)
     }
 
-    fn spawn(&self, spec: &ProcessSpec) -> Result<OwnedProcess> {
+    fn spawn(&self, spec: &ProcessSpec) -> Result<OwnedProcess, ProcessError> {
         OwnedProcess::spawn(spec, true)
     }
 }
@@ -348,7 +397,7 @@ impl ProcessJob {
             deadline: Instant::now() + timeout,
         };
         cancellation.check()?;
-        let child = runner.spawn(&spec)?;
+        let child = runner.spawn(&spec).map_err(ProcessError::into_cause)?;
         let (sender, result) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("zess-process-job".into())
@@ -418,7 +467,7 @@ pub struct OwnedProcess {
 }
 
 impl OwnedProcess {
-    fn spawn(spec: &ProcessSpec, pipe_input: bool) -> Result<Self> {
+    fn spawn(spec: &ProcessSpec, pipe_input: bool) -> Result<Self, ProcessError> {
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
@@ -471,9 +520,11 @@ impl OwnedProcess {
             command.creation_flags(CREATE_SUSPENDED | console_flags);
             windows::ProcessTree::new()?
         };
-        let child = command
-            .spawn()
-            .with_context(|| format!("cannot start {}", spec.program.to_string_lossy()))?;
+        let child = command.spawn().map_err(|error| ProcessError {
+            command_start_kind: Some(error.kind()),
+            cause: anyhow::Error::new(error)
+                .context(format!("cannot start {}", spec.program.to_string_lossy())),
+        })?;
         let process = Self {
             child,
             stage: ProcessStage::Running,
