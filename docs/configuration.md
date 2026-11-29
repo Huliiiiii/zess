@@ -58,12 +58,15 @@ set-view-options! 'git : obj 'diff-pager : obj 'program "delta" 'args : list "--
 zess ssh my-host /path/to/project -- src/main.rs
 zess ssh --ssh-port 2222 alice@my-host 'project with spaces'
 zess ssh my-host --session review -- notes.txt
+zess ssh my-host --new review /path/to/project -- notes.txt
 zess session list --ssh my-host
 ```
 
 `zess ssh [USER@]HOST [DIR]` 按远端工作区选择会话。`DIR` 默认是 `.`，相对目录从远端 SSH 代理的工作目录解析。没有匹配的会话时创建新会话，有多个匹配时显示选择器。`--config FILE` 指向创建会话时读取的远端配置。
 
 `zess ssh [USER@]HOST --session NAME|ID` 连接指定的现有会话。可使用会话名称或 `zess session list --ssh HOST` 显示的标识。使用 `--session` 时省略 `DIR` 和 `--config`。`--` 后可列出要打开的远端文件，相对文件路径从该会话的工作区解析。路径含空格时请加引号。
+
+`zess ssh [USER@]HOST --new NAME [DIR]` 创建指定名称的会话并附着。远端已有同名会话时会报错，即使该会话位于另一个工作区。省略 `DIR` 时使用远端 SSH 代理的工作目录。
 
 HOST 可以是 SSH 配置别名。Zess 使用本机 `ssh` 及其有效配置、known_hosts 和认证方式。可用 `--ssh-config`、`--ssh-identity`、`--ssh-user`、`--ssh-port` 和 `--ssh-jump` 指定连接参数。主机密钥的确认与拒绝取决于该配置中的 [`StrictHostKeyChecking`](https://man.openbsd.org/ssh_config#StrictHostKeyChecking) 等选项。远端登录和 shell 启动脚本不得向标准输出打印 banner。
 

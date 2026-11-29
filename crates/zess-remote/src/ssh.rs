@@ -16,8 +16,8 @@ use zess_platform::{
 use zess_protocol::{ClientMessage, ConnectionError, Retriable, ServerMessage, VersionInfo};
 
 use crate::{
-    AskpassConfig, ProgressReporter, ProxyFailureRetry, ProxyHandshake, RemoteProgress,
-    RemoteStage, ServerBootstrap, SshConnection,
+    AskpassConfig, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello, ProxyOperation,
+    ProxyRequest, RemoteProgress, RemoteStage, ServerBootstrap, SshConnection,
 };
 
 #[derive(Clone)]
@@ -147,14 +147,14 @@ impl Retriable for ProxyRejected {
     }
 }
 
-pub struct SshConnector<R, Q> {
+pub struct SshConnector<R> {
     pub target: SshTarget,
     pub bootstrap: Arc<dyn ServerBootstrap>,
     pub runner: R,
-    pub request: Q,
+    pub request: ProxyRequest,
 }
 
-impl<R: ProcessRunner, Q: Serialize> Connector for SshConnector<R, Q> {
+impl<R: ProcessRunner> Connector for SshConnector<R> {
     type Connection = SshConnection;
 
     fn connect(&mut self) -> Result<Self::Connection, ConnectionError> {
@@ -179,19 +179,27 @@ impl<R: ProcessRunner, Q: Serialize> Connector for SshConnector<R, Q> {
             },
             &self.target,
         )?;
-        match read_initial::<ServerMessage>(&mut connection, &self.target)? {
-            ServerMessage::Hello { version: peer } => {
-                version.check_compatible(&peer).map_err(|error| {
-                    ConnectionError::new(error).context(
-                        "Use a Zess build with a matching protocol version on the remote host",
-                    )
-                })?;
-            }
-            _ => {
-                return Err(ConnectionError::non_retryable(anyhow!(
-                    "remote proxy did not send hello"
-                )));
-            }
+        let ProxyHello {
+            message: ServerMessage::Hello { version: peer },
+            create_and_attach,
+        } = read_initial(&mut connection, &self.target)?
+        else {
+            return Err(ConnectionError::non_retryable(anyhow!(
+                "remote proxy did not send hello"
+            )));
+        };
+        version.check_compatible(&peer).map_err(|error| {
+            ConnectionError::new(error)
+                .context("Use a Zess build with a matching protocol version on the remote host")
+        })?;
+        if matches!(
+            &self.request.operation,
+            ProxyOperation::CreateAndAttach { .. }
+        ) && !create_and_attach
+        {
+            return Err(ConnectionError::non_retryable(anyhow!(
+                "The remote Zess does not support --new. Update Zess on the SSH host and retry"
+            )));
         }
         write_initial_request(&mut connection, &self.request, &self.target)?;
         connection.session_id = match read_initial(&mut connection, &self.target)? {

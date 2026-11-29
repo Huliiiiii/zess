@@ -561,7 +561,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
         }
         Command::SshHelp => {
             println!(
-                "Usage: {SSH_USAGE}\n\nOptions: --ssh-port PORT, --ssh-user USER, --ssh-identity FILE, --ssh-config FILE, --ssh-jump HOST, --config FILE\nDIR defaults to . on the SSH host. --config applies when creating a session in DIR."
+                "Usage: {SSH_USAGE}\n\nOptions: --ssh-port PORT, --ssh-user USER, --ssh-identity FILE, --ssh-config FILE, --ssh-jump HOST, --config FILE\nDIR defaults to . on the SSH host. --config applies when creating a session in DIR.\n--new creates and attaches to a named session and fails if the name is already in use."
             );
             Ok(())
         }

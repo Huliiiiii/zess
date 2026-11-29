@@ -71,7 +71,7 @@ impl SshOptions {
     }
 }
 
-pub(super) const SSH_USAGE: &str = "zess ssh [OPTIONS] [USER@]HOST [DIR] [-- PATH...]\n       zess ssh [OPTIONS] [USER@]HOST --session NAME|ID [-- PATH...]";
+pub(super) const SSH_USAGE: &str = "zess ssh [OPTIONS] [USER@]HOST [DIR] [-- PATH...]\n       zess ssh [OPTIONS] [USER@]HOST --session NAME|ID [-- PATH...]\n       zess ssh [OPTIONS] [USER@]HOST --new NAME [DIR] [-- PATH...]";
 
 pub(super) struct SshCommand {
     pub(super) target: SshTarget,
@@ -84,6 +84,7 @@ fn parse_ssh_command(mut arguments: impl Iterator<Item = String>) -> Result<SshC
     let mut destination = None;
     let mut workspace = None;
     let mut session = None;
+    let mut new_session = None;
     let mut config = None;
     let mut selectors = arguments.by_ref().take_while(|argument| argument != "--");
     while let Some(argument) = selectors.next() {
@@ -92,6 +93,15 @@ fn parse_ssh_command(mut arguments: impl Iterator<Item = String>) -> Result<SshC
                 let selector = selectors.next().context("--session needs a name or ID")?;
                 if session.replace(selector).is_some() {
                     bail!("select a session once");
+                }
+            }
+            "--new" => {
+                let name = selectors
+                    .next()
+                    .filter(|name| !name.is_empty() && !name.starts_with("--"))
+                    .context("--new needs a session name")?;
+                if new_session.replace(name).is_some() {
+                    bail!("specify --new once");
                 }
             }
             "--config" => config = Some(selectors.next().context("--config needs a file")?),
@@ -133,6 +143,9 @@ fn parse_ssh_command(mut arguments: impl Iterator<Item = String>) -> Result<SshC
     }
 
     let selection = if let Some(session) = session {
+        if new_session.is_some() {
+            bail!("--new cannot be used with --session");
+        }
         if workspace.is_some() {
             bail!("select a remote workspace directory or use --session");
         }
@@ -140,6 +153,12 @@ fn parse_ssh_command(mut arguments: impl Iterator<Item = String>) -> Result<SshC
             bail!("--config cannot be used with --session");
         }
         remote::RemoteSelection::Session(session)
+    } else if let Some(name) = new_session {
+        remote::RemoteSelection::NewSession {
+            name,
+            workspace: workspace.unwrap_or_else(|| ".".to_owned()),
+            config,
+        }
     } else {
         remote::RemoteSelection::Workspace {
             workspace: workspace.unwrap_or_else(|| ".".to_owned()),

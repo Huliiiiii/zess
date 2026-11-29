@@ -91,6 +91,38 @@ fn ssh_uses_an_explicit_session_selector_verbatim() -> Result<()> {
 }
 
 #[test]
+fn ssh_accepts_a_new_session_name_with_or_without_a_workspace() -> Result<()> {
+    for (selectors, directory, config) in [
+        (&["--new", "team/review"][..], ".", None),
+        (
+            &["--new", "team/review", "project with spaces"],
+            "project with spaces",
+            None,
+        ),
+        (
+            &["~/project", "--new", "team/review", "--config", "init.w"],
+            "~/project",
+            Some("init.w"),
+        ),
+    ] {
+        let command = parse_ssh_command(
+            ["host"]
+                .into_iter()
+                .chain(selectors.iter().copied())
+                .chain(["--", "--notes"])
+                .map(str::to_owned),
+        )?;
+        assert!(matches!(
+            command.selection,
+            RemoteSelection::NewSession { name, workspace, config: path }
+                if name == "team/review" && workspace == directory && path.as_deref() == config
+        ));
+        assert_eq!(command.files[0].to_str(), Some("--notes"));
+    }
+    Ok(())
+}
+
+#[test]
 fn ssh_rejects_ambiguous_or_missing_selectors() -> Result<()> {
     for (arguments, expected) in [
         (&[][..], "usage: zess ssh"),
@@ -110,6 +142,19 @@ fn ssh_rejects_ambiguous_or_missing_selectors() -> Result<()> {
         (
             &["host", "--session", "--", "notes"],
             "--session needs a name or ID",
+        ),
+        (
+            &["host", "--session", "review", "--new", "main"],
+            "--new cannot be used with --session",
+        ),
+        (
+            &["host", "--new", "--", "notes"],
+            "--new needs a session name",
+        ),
+        (&["host", "--new", ""], "--new needs a session name"),
+        (
+            &["host", "--new", "review", "--new", "main"],
+            "specify --new once",
         ),
     ] {
         let Err(error) = parse_ssh_command(arguments.iter().map(|argument| (*argument).to_owned()))

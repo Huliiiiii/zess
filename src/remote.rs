@@ -12,9 +12,9 @@ use zess_ipc::{LocalIpc, Stream, WakeSignal, platform::ProcessWait};
 use zess_platform::{Cancellation, FileSystem, Platform, SystemProcessRunner};
 use zess_protocol::{ClientMessage, ConnectionError, Retriable, ServerMessage, VersionInfo};
 use zess_remote::{
-    AskpassBroker, Connector, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyOperation,
-    ProxyRequest, RemoteProgress, RemoteStage, SshConnection, SshConnector, SshPrompt,
-    SshPromptHandler, SshPromptKind, SshTarget, StopTarget,
+    AskpassBroker, Connector, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello,
+    ProxyOperation, ProxyRequest, RemoteProgress, RemoteStage, SshConnection, SshConnector,
+    SshPrompt, SshPromptHandler, SshPromptKind, SshTarget, StopTarget,
 };
 use zess_terminal::{
     AuthenticationKind, AuthenticationPrompt, ByteProgress, ConnectionContext, ConnectionFactory,
@@ -91,13 +91,18 @@ impl<'a> SshAddress<'a> {
     }
 }
 
-type ConnectorImpl = SshConnector<SystemProcessRunner, ProxyRequest>;
+type ConnectorImpl = SshConnector<SystemProcessRunner>;
 
 pub enum RemoteSelection {
     Workspace {
         workspace: String,
         config: Option<String>,
         attach_only: bool,
+    },
+    NewSession {
+        name: String,
+        workspace: String,
+        config: Option<String>,
     },
     Session(String),
 }
@@ -291,6 +296,15 @@ impl ConnectionFactory for RemoteConnectionFactory {
                 RemoteSelection::Session(selector) => ProxyOperation::AttachSession {
                     session_id: selector.clone(),
                 },
+                RemoteSelection::NewSession {
+                    name,
+                    workspace,
+                    config,
+                } => ProxyOperation::CreateAndAttach {
+                    name: name.clone(),
+                    workspace: workspace.clone(),
+                    config: config.clone(),
+                },
                 RemoteSelection::Workspace {
                     workspace, config, ..
                 } => ProxyOperation::Attach {
@@ -348,6 +362,9 @@ impl RemoteOptions {
                 format!("{}:{workspace}", self.target.host)
             }
             RemoteSelection::Session(id) => format!("{} (session {id})", self.target.host),
+            RemoteSelection::NewSession {
+                name, workspace, ..
+            } => format!("{}:{workspace} (new session {name})", self.target.host),
         };
         RemoteConnectionFactory {
             options: self,
@@ -488,8 +505,11 @@ pub fn serve_proxy(
     let version = VersionInfo::new(zess_build::version());
     zess_remote::write_request(
         &mut io::stdout().lock(),
-        &ServerMessage::Hello {
-            version: version.clone(),
+        &ProxyHello {
+            message: ServerMessage::Hello {
+                version: version.clone(),
+            },
+            create_and_attach: true,
         },
     )?;
     version.check_compatible(&peer)?;
@@ -584,22 +604,38 @@ fn prepare_proxy(
             peer,
         });
     }
-    if let ProxyOperation::Attach {
-        workspace,
-        files,
-        config,
-    } = request.operation
-    {
-        let workspace = workspace_path(&workspace, filesystem, host)?;
-        let config = config
-            .map(PathBuf::from)
-            .or_else(|| crate::default_config(filesystem, host));
-        let files = files.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-        let endpoint = manager
-            .endpoint_for_workspace(&workspace)
-            .map_err(ConnectionError::retryable)?;
-        let (stream, info) =
-            manager.open_workspace(&workspace, &endpoint, config.as_deref(), &files)?;
+    let opened = match &request.operation {
+        ProxyOperation::Attach {
+            workspace,
+            files,
+            config,
+        } => {
+            let workspace = workspace_path(workspace, filesystem, host)?;
+            let config = config
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| crate::default_config(filesystem, host));
+            let files = files.iter().map(PathBuf::from).collect::<Vec<_>>();
+            let endpoint = manager
+                .endpoint_for_workspace(&workspace)
+                .map_err(ConnectionError::retryable)?;
+            Some(manager.open_workspace(&workspace, &endpoint, config.as_deref(), &files)?)
+        }
+        ProxyOperation::CreateAndAttach {
+            name,
+            workspace,
+            config,
+        } => {
+            let workspace = workspace_path(workspace, filesystem, host)?;
+            let config = config
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| crate::default_config(filesystem, host));
+            Some(manager.create_named_for_attach(name, &workspace, config.as_deref())?)
+        }
+        _ => None,
+    };
+    if let Some((stream, info)) = opened {
         let peer = manager.watch(&stream).map_err(ConnectionError::retryable)?;
         return Ok(ProxyOutput::Stream {
             stream,
@@ -679,7 +715,9 @@ fn prepare_proxy(
                 )
                 .map(|session| ProxyResponse::Session { session })
         }
-        ProxyOperation::Attach { .. } | ProxyOperation::AttachSession { .. } => unreachable!(),
+        ProxyOperation::Attach { .. }
+        | ProxyOperation::AttachSession { .. }
+        | ProxyOperation::CreateAndAttach { .. } => unreachable!(),
     };
     result
         .map(ProxyOutput::Response)
