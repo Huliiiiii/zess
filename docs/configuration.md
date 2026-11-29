@@ -72,6 +72,8 @@ HOST 可以是 SSH 配置别名。Zess 使用本机 `ssh` 及其有效配置、k
 
 `zess ssh://[USER@]HOST[:PORT]/WORKSPACE`、`zess --ssh HOST --remote-workspace PATH` 和 `zess session attach --ssh HOST --session NAME|ID` 仍可使用。打开本地名为 `ssh` 的文件可用 `zess -- ssh`。
 
+首次连接时，已断开且没有未保存内容的旧协议 4 会话会自动重启。有终端连接或未保存内容时，可在连接界面确认强制重启。强制重启会断开其他终端并丢弃未保存内容。
+
 Zess 自动探测远端平台，支持 Linux x86-64 和 Windows x86-64。发布版客户端优先使用远端已校验的同版本服务端缓存。没有可用缓存时，客户端通过 HTTPS 下载对应的发布产物，再通过 SSH 上传和安装。
 
 可通过 Server release 工作流发布配对产物。预览版使用类似 `0.1.0-dev.42` 的版本，正式版使用 Cargo 工作区版本。

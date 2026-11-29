@@ -20,7 +20,7 @@ pub use ssh::{Connector, SshConnector, SshTarget};
 use std::io::{BufRead, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use zess_protocol::{Retriable, ServerMessage};
+use zess_protocol::{Retriable, ServerMessage, SessionId};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProxyHello {
@@ -28,6 +28,23 @@ pub struct ProxyHello {
     pub message: ServerMessage,
     #[serde(default)]
     pub create_and_attach: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionReplacement {
+    pub session_id: SessionId,
+    pub name: Option<String>,
+    pub workspace: String,
+    pub protocol_version: u32,
+    pub attached: bool,
+    pub modified: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum SessionReplacementDecision {
+    Replace { session_id: SessionId },
+    Cancel,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -49,23 +66,43 @@ impl Retriable for ProxyFailureRetry {
 pub enum ProxyHandshake {
     Ready {
         session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_protocol: Option<u32>,
     },
     Failed {
         message: String,
         #[serde(default)]
         retry: ProxyFailureRetry,
     },
+    ConfirmReplacement {
+        session: SessionReplacement,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProxyRequest {
     pub operation: ProxyOperation,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replacement_confirmation: bool,
 }
 
 impl ProxyRequest {
-    pub fn new(operation: ProxyOperation) -> Self {
-        Self { operation }
+    pub const fn new(operation: ProxyOperation) -> Self {
+        Self {
+            operation,
+            replacement_confirmation: false,
+        }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionOpening {
+    BySelector,
+    Selected {
+        endpoint: String,
+        config: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +110,8 @@ impl ProxyRequest {
 pub enum ProxyOperation {
     AttachSession {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opening: Option<SessionOpening>,
     },
     Attach {
         workspace: String,

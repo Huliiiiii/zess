@@ -443,6 +443,7 @@ impl RemoteSession {
     fn protocol(&self, session: &str) -> Result<RemoteWire> {
         let mut connection = self.connect_operation(ProxyOperation::AttachSession {
             session_id: session.to_owned(),
+            opening: None,
         })?;
         let version = VersionInfo::new(zess_build::version());
         zess_remote::write_request(

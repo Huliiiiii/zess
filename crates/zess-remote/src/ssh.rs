@@ -17,7 +17,8 @@ use zess_protocol::{ClientMessage, ConnectionError, Retriable, ServerMessage, Ve
 
 use crate::{
     AskpassConfig, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello, ProxyOperation,
-    ProxyRequest, RemoteProgress, RemoteStage, ServerBootstrap, SshConnection,
+    ProxyRequest, RemoteProgress, RemoteStage, ServerBootstrap, SessionReplacement,
+    SessionReplacementDecision, SshConnection,
 };
 
 #[derive(Clone)]
@@ -154,10 +155,11 @@ pub struct SshConnector<R> {
     pub request: ProxyRequest,
 }
 
-impl<R: ProcessRunner> Connector for SshConnector<R> {
-    type Connection = SshConnection;
-
-    fn connect(&mut self) -> Result<Self::Connection, ConnectionError> {
+impl<R: ProcessRunner> SshConnector<R> {
+    pub fn connect_with_replacement_confirmation(
+        &mut self,
+        confirm: impl FnOnce(&SessionReplacement) -> Result<bool, ConnectionError>,
+    ) -> Result<SshConnection, ConnectionError> {
         self.target
             .check_cancellation()
             .map_err(ConnectionError::non_retryable)?;
@@ -202,12 +204,40 @@ impl<R: ProcessRunner> Connector for SshConnector<R> {
             )));
         }
         write_initial_request(&mut connection, &self.request, &self.target)?;
-        connection.session_id = match read_initial(&mut connection, &self.target)? {
-            ProxyHandshake::Ready { session_id } => session_id,
+        let handshake = match read_initial(&mut connection, &self.target)? {
+            ProxyHandshake::ConfirmReplacement { session } => {
+                let decision = if confirm(&session)? {
+                    SessionReplacementDecision::Replace {
+                        session_id: session.session_id,
+                    }
+                } else {
+                    SessionReplacementDecision::Cancel
+                };
+                self.target
+                    .check_cancellation()
+                    .map_err(ConnectionError::non_retryable)?;
+                write_initial_request(&mut connection, &decision, &self.target)?;
+                read_initial(&mut connection, &self.target)?
+            }
+            handshake => handshake,
+        };
+        match handshake {
+            ProxyHandshake::Ready {
+                session_id,
+                replaced_protocol,
+            } => {
+                connection.session_id = session_id;
+                connection.replaced_protocol = replaced_protocol;
+            }
             ProxyHandshake::Failed { message, retry } => {
                 return Err(ConnectionError::new(ProxyRejected { message, retry }));
             }
-        };
+            ProxyHandshake::ConfirmReplacement { .. } => {
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "remote proxy repeated the session replacement confirmation"
+                )));
+            }
+        }
         connection
             .set_nonblocking(false)
             .map_err(ConnectionError::retryable)?;
@@ -220,6 +250,14 @@ impl<R: ProcessRunner> Connector for SshConnector<R> {
         self.target
             .report(RemoteProgress::Stage(RemoteStage::Ready));
         Ok(connection)
+    }
+}
+
+impl<R: ProcessRunner> Connector for SshConnector<R> {
+    type Connection = SshConnection;
+
+    fn connect(&mut self) -> Result<Self::Connection, ConnectionError> {
+        self.connect_with_replacement_confirmation(|_| Ok(false))
     }
 }
 
