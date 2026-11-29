@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn an_external_file_has_a_readable_title_and_keeps_its_canonical_path() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[]);
+    let canonical = r"\\?\C:\Users\Fox\.ssh\config";
+    let buffer = session.add_buffer(Buffer::Text(TextBuffer::new_with_path(
+        "content",
+        Path::new(canonical),
+    )));
+    session.switch_buffer(buffer).unwrap();
+    session.resize(100, 12);
+    let view = session.focus;
+    let view = view_snapshot(&mut session, view);
+    assert_eq!(view.title, r"C:\Users\Fox\.ssh\config");
+    assert_eq!(
+        session
+            .document_snapshot(view.buffer_id)
+            .unwrap()
+            .path
+            .as_deref(),
+        Some(canonical),
+    );
+}
+
+#[test]
 fn a_status_component_can_fail_and_be_replaced_without_losing_buffer_edits() {
     let fixture = Fixture::new();
     let config = fixture.write(

@@ -246,11 +246,10 @@ impl Session {
             Buffer::Text(text) => (
                 "text".to_owned(),
                 text.path()
-                    .map(|path| {
-                        path.strip_prefix(&self.workspace)
-                            .unwrap_or(path)
-                            .display()
-                            .to_string()
+                    .map(|path| match path.strip_prefix(&self.workspace) {
+                        Ok(relative) => relative.to_string_lossy().into_owned(),
+                        Err(_) => zess_platform::display_absolute_path(&path.to_string_lossy())
+                            .into_owned(),
                     })
                     .unwrap_or_else(|| match self.views.layer_content(id) {
                         Some(LayerContent::Draft { purpose }) => purpose.clone(),
