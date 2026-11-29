@@ -201,7 +201,7 @@ impl SshConnection {
         Ok(())
     }
 
-    pub fn wake_on_activity(&self, wake: Arc<WakeSignal>) {
+    pub fn wake_on_activity(&self, wake: &Arc<WakeSignal>) {
         *self.wake.lock().unwrap() = Some(wake.clone());
         wake.signal();
     }

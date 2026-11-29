@@ -24,7 +24,7 @@ pub(super) fn socket_path_fits(directory: &Path, relative_path: &Path) -> bool {
     SocketAddr::from_pathname(directory.join(relative_path)).is_ok()
 }
 
-fn session_directory() -> PathBuf {
+fn runtime_directory(namespace: &str, socket_name: &str) -> PathBuf {
     let uid = effective_uid();
     let root = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -34,9 +34,8 @@ fn session_directory() -> PathBuf {
             |runtime| runtime.join("zess"),
         );
 
-    let directory = root.join("run");
-    let socket_name = format!("{}.sock", ServerId(0));
-    if socket_path_fits(&directory, Path::new(&socket_name)) {
+    let directory = root.join(namespace);
+    if socket_path_fits(&directory, Path::new(socket_name)) {
         return directory;
     }
 
@@ -44,7 +43,11 @@ fn session_directory() -> PathBuf {
     let hash = xxh3_64(root.as_os_str().as_bytes());
     Path::new(SHORT_TEMP_DIR)
         .join(format!("zess-{uid}-{hash:016x}"))
-        .join("run")
+        .join(namespace)
+}
+
+fn session_directory() -> PathBuf {
+    runtime_directory("run", &format!("{}.sock", ServerId(0)))
 }
 
 fn check_directory_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
@@ -98,8 +101,15 @@ impl From<PathBuf> for SocketPath {
 }
 
 impl SocketPath {
-    pub fn private(path: PathBuf) -> Self {
+    pub const fn private(path: PathBuf) -> Self {
         Self(path)
+    }
+
+    pub fn for_ssh_transport(name: &str) -> Result<Self> {
+        let file_name = format!("{name}.sock");
+        let directory = runtime_directory("ssh", &file_name);
+        prepare_runtime_directory(&directory)?;
+        Ok(Self(directory.join(file_name)))
     }
 
     pub fn server_id(&self) -> Option<ServerId> {

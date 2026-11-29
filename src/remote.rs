@@ -3,22 +3,22 @@ use std::{
     net::Shutdown,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use zess_ipc::{LocalIpc, Stream, WakeSignal, platform::ProcessWait};
-use zess_platform::{Cancellation, FileSystem, Platform, SystemProcessRunner};
+use zess_ipc::{LocalIpc, NativeLocalIpc, ReadEvents, Stream, WakeSignal, platform::ProcessWait};
+use zess_platform::{Cancellation, FileSystem, Platform};
 use zess_protocol::{
     ClientMessage, ConnectionError, PROTOCOL_VERSION, Retriable, ServerMessage, SessionId,
     VersionInfo,
 };
 use zess_remote::{
-    AskpassBroker, Connector, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello,
-    ProxyOperation, ProxyRequest, RemoteProgress, RemoteStage, SessionOpening, SessionReplacement,
-    SessionReplacementDecision, SshConnection, SshConnector, SshPrompt, SshPromptHandler,
-    SshPromptKind, SshTarget, StopTarget,
+    AskpassBroker, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello, ProxyOperation,
+    ProxyRequest, RemoteProgress, RemoteStage, SessionOpening, SessionReplacement,
+    SessionReplacementDecision, SshPrompt, SshPromptHandler, SshPromptKind, SshTarget, StopTarget,
+    handshake_proxy,
 };
 use zess_terminal::{
     AuthenticationKind, AuthenticationPrompt, ByteProgress, ConnectionContext, ConnectionFactory,
@@ -29,6 +29,7 @@ use crate::server::{SessionInfo, SessionManager, SessionTarget};
 
 #[cfg(test)]
 mod tests;
+pub(crate) mod transport;
 
 #[derive(Clone)]
 pub struct RemoteOptions {
@@ -94,8 +95,6 @@ impl<'a> SshAddress<'a> {
         })
     }
 }
-
-type ConnectorImpl = SshConnector<SystemProcessRunner>;
 
 pub enum RemoteSelection {
     Workspace {
@@ -182,14 +181,18 @@ impl SshPromptHandler for ConnectionObserver {
 }
 
 struct RemoteStream {
-    connection: SshConnection,
+    connection: Stream,
+    input: Option<ReadEvents>,
     session_id: SessionId,
     attach_notice: Option<String>,
 }
 
 impl Read for RemoteStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.connection.read(bytes)
+        match &mut self.input {
+            Some(input) => input.read(bytes),
+            None => self.connection.read(bytes),
+        }
     }
 }
 
@@ -217,12 +220,30 @@ impl ConnectionStream for RemoteStream {
     }
 
     fn wake_on_activity(&mut self, wake: Arc<WakeSignal>) -> io::Result<()> {
-        self.connection.wake_on_activity(wake);
+        self.input = Some(ReadEvents::new(&self.connection, wake)?);
         Ok(())
     }
 
     fn wait_for_server_exit(&mut self, timeout: Duration) -> Result<bool> {
-        Ok(self.connection.wait_for_exit(timeout)?)
+        self.connection.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.read(&mut [0; 1024]) {
+                Ok(0) => return Ok(true),
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(10).min(remaining));
+        }
     }
 }
 
@@ -364,16 +385,17 @@ impl ConnectionFactory for RemoteConnectionFactory {
                 ),
             }
         };
-        let mut connector = options.connector(operation);
+        let mut request = ProxyRequest::new(operation);
         let replacement_confirmation = matches!(
-            &connector.request.operation,
+            &request.operation,
             ProxyOperation::AttachSession {
                 opening: Some(_),
                 ..
             }
         );
-        connector.request.replacement_confirmation = replacement_confirmation;
-        let connection = connector.connect_with_replacement_confirmation(|session| {
+        request.replacement_confirmation = replacement_confirmation;
+        let mut connection = transport::open(&options, self.ipc.clone(), &self.program)?;
+        let ready = handshake_proxy(&mut connection, &options.target, &request, |session| {
             if !replacement_confirmation
                 || self
                     .selected_session
@@ -387,13 +409,12 @@ impl ConnectionFactory for RemoteConnectionFactory {
             confirm_remote_replacement(context, session)
         })?;
         let id = SessionId(
-            connection
-                .session_id()
+            ready
+                .session_id
                 .context("remote proxy did not identify the session")
-                .map_err(ConnectionError::non_retryable)?
-                .to_owned(),
+                .map_err(ConnectionError::non_retryable)?,
         );
-        let replaced_protocol = connection.replaced_protocol();
+        let replaced_protocol = ready.replaced_protocol;
         let expected_session = pinned_session.or_else(|| {
             self.selected_session
                 .as_ref()
@@ -414,6 +435,7 @@ impl ConnectionFactory for RemoteConnectionFactory {
         }
         Ok(Box::new(RemoteStream {
             connection,
+            input: None,
             session_id: id,
             attach_notice: replaced_protocol.map(|previous| {
                 format!("Remote session restarted for protocol {PROTOCOL_VERSION} (previously {previous})")
@@ -423,15 +445,6 @@ impl ConnectionFactory for RemoteConnectionFactory {
 }
 
 impl RemoteOptions {
-    fn connector(&self, operation: ProxyOperation) -> ConnectorImpl {
-        SshConnector {
-            target: self.target.clone(),
-            bootstrap: self.bootstrap.clone(),
-            runner: SystemProcessRunner,
-            request: ProxyRequest::new(operation),
-        }
-    }
-
     pub fn connection_factory(
         self,
         selection: RemoteSelection,
@@ -459,9 +472,15 @@ impl RemoteOptions {
     }
 
     fn request(&self, operation: ProxyOperation) -> Result<ProxyResponse, ConnectionError> {
-        let mut connection = self.connector(operation).connect()?;
-        let response = zess_remote::read_request(&mut BufReader::new(&mut connection))
-            .map_err(ConnectionError::retryable)?;
+        let program = std::env::current_exe().map_err(ConnectionError::non_retryable)?;
+        let mut connection = transport::open(self, Arc::new(NativeLocalIpc), &program)?;
+        handshake_proxy(
+            &mut connection,
+            &self.target,
+            &ProxyRequest::new(operation),
+            |_| Ok(false),
+        )?;
+        let response = transport::read_response(&mut connection, &self.target)?;
         match response {
             ProxyResponse::Failed { message } => Err(ConnectionError::retryable(anyhow!(message))),
             response => Ok(response),
@@ -604,19 +623,21 @@ fn prompt_for_replacement(
     }
 }
 
-pub fn serve_proxy(
-    manager: SessionManager,
-    filesystem: Arc<dyn FileSystem>,
-    host: Arc<dyn Platform>,
+fn serve_proxy_stream(
+    input: impl Read + Send + 'static,
+    mut writer: impl Write,
+    manager: &SessionManager,
+    filesystem: &dyn FileSystem,
+    host: &dyn Platform,
 ) -> Result<()> {
-    let mut input = BufReader::new(io::stdin());
+    let mut input = BufReader::new(input);
     let hello: ClientMessage = zess_remote::read_request(&mut input)?;
     let ClientMessage::Hello { version: peer } = hello else {
         bail!("remote proxy expected hello");
     };
     let version = VersionInfo::new(zess_build::version());
     zess_remote::write_request(
-        &mut io::stdout().lock(),
+        &mut writer,
         &ProxyHello {
             message: ServerMessage::Hello {
                 version: version.clone(),
@@ -629,7 +650,7 @@ pub fn serve_proxy(
         .map_err(ConnectionError::retryable)
         .and_then(|request| {
             let replacement_confirmation = request.replacement_confirmation;
-            prepare_proxy(request, &manager, filesystem.as_ref(), host.as_ref(), |info| {
+            prepare_proxy(request, manager, filesystem, host, |info| {
                 if !replacement_confirmation {
                     let label = info.name.as_deref().unwrap_or(&info.id);
                     let protocol = info.version.protocol_version;
@@ -642,7 +663,7 @@ pub fn serve_proxy(
                         "Session {label} uses protocol {protocol} and {reason}"
                     )));
                 }
-                prompt_for_replacement(&mut input, &mut io::stdout().lock(), info)
+                prompt_for_replacement(&mut input, &mut writer, info)
             })
         });
     let output = match prepared {
@@ -654,7 +675,7 @@ pub fn serve_proxy(
                 ProxyFailureRetry::RequiresIntervention
             };
             return zess_remote::write_request(
-                &mut io::stdout().lock(),
+                &mut writer,
                 &ProxyHandshake::Failed {
                     message: format!("{error:#}"),
                     retry,
@@ -670,25 +691,57 @@ pub fn serve_proxy(
             replaced_protocol,
         } => {
             zess_remote::write_request(
-                &mut io::stdout().lock(),
+                &mut writer,
                 &ProxyHandshake::Ready {
                     session_id: Some(session_id),
                     replaced_protocol,
                 },
             )?;
-            bridge(input, stream, peer)
+            bridge(input, writer, stream, peer.as_ref())
         }
         ProxyOutput::Response(response) => {
             zess_remote::write_request(
-                &mut io::stdout().lock(),
+                &mut writer,
                 &ProxyHandshake::Ready {
                     session_id: None,
                     replaced_protocol: None,
                 },
             )?;
-            zess_remote::write_request(&mut io::stdout().lock(), &response)
+            zess_remote::write_request(&mut writer, &response)
         }
     }
+}
+
+pub fn serve_proxy(
+    manager: &SessionManager,
+    filesystem: &dyn FileSystem,
+    host: &dyn Platform,
+) -> Result<()> {
+    serve_proxy_stream(io::stdin(), io::stdout(), manager, filesystem, host)
+}
+
+pub fn serve_mux(
+    manager: &SessionManager,
+    filesystem: &Arc<dyn FileSystem>,
+    host: &Arc<dyn Platform>,
+) -> Result<()> {
+    let mux = zess_remote::open_server_mux(io::stdin(), io::stdout())?;
+    while let Some(stream) = mux.accept()? {
+        let manager = manager.clone();
+        let filesystem = filesystem.clone();
+        let host = host.clone();
+        std::thread::Builder::new()
+            .name("zess-remote-proxy".into())
+            .spawn(move || {
+                let (input, writer) = stream.split();
+                if let Err(error) =
+                    serve_proxy_stream(input, writer, &manager, filesystem.as_ref(), host.as_ref())
+                {
+                    eprintln!("Remote proxy stream: {error:#}");
+                }
+            })?;
+    }
+    Ok(())
 }
 
 enum ProxyOutput {
@@ -883,9 +936,10 @@ fn prepare_proxy(
 }
 
 fn bridge(
-    mut input: BufReader<io::Stdin>,
+    mut input: BufReader<impl Read + Send + 'static>,
+    mut output: impl Write,
     mut stream: Stream,
-    peer: Box<dyn ProcessWait>,
+    peer: &dyn ProcessWait,
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
     let mut outgoing = stream.try_clone()?;
@@ -895,28 +949,34 @@ fn bridge(
             let _ = io::copy(&mut input, &mut outgoing);
             let _ = outgoing.shutdown(Shutdown::Write);
         })?;
-    let mut reader = BufReader::new(&mut stream);
-    let mut stdout = io::stdout().lock();
-    while let Some(frame) = zess_ipc::framing::read(&mut reader, zess_protocol::MAX_MESSAGE_BYTES)?
-    {
-        stdout.write_all(&frame)?;
-        stdout.flush()?;
-        let message: zess_protocol::ServerMessage = zess_ipc::framing::decode(&frame)?;
-        if matches!(
-            message,
-            zess_protocol::ServerMessage::Detached {
-                disposition: zess_protocol::ClientExitDisposition::Stopping
-            } | zess_protocol::ServerMessage::Exited
-        ) {
-            anyhow::ensure!(
-                peer.wait(Duration::from_secs(10))?,
-                "remote session did not exit within 10 seconds"
+    let result = (|| {
+        let mut reader = BufReader::new(&mut stream);
+        while let Some(frame) =
+            zess_ipc::framing::read(&mut reader, zess_protocol::MAX_MESSAGE_BYTES)?
+        {
+            let message: zess_protocol::ServerMessage = zess_ipc::framing::decode(&frame)?;
+            let ending = matches!(
+                message,
+                zess_protocol::ServerMessage::Detached {
+                    disposition: zess_protocol::ClientExitDisposition::Stopping
+                } | zess_protocol::ServerMessage::Exited
             );
-            break;
+            if ending {
+                anyhow::ensure!(
+                    peer.wait(Duration::from_secs(10))?,
+                    "remote session did not exit within 10 seconds"
+                );
+            }
+            output.write_all(&frame)?;
+            output.flush()?;
+            if ending {
+                break;
+            }
         }
-    }
+        Ok(())
+    })();
     let _ = stream.shutdown(Shutdown::Both);
-    Ok(())
+    result
 }
 
 pub fn path_string(path: &Path) -> Result<String> {

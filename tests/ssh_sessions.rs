@@ -20,55 +20,83 @@ use zess_remote::{
 fn ssh_addresses_select_the_remote_workspace_and_connection() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    struct MockSshProcesses(Vec<PathBuf>);
+
+    impl Drop for MockSshProcesses {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                if let Ok(pid) = std::fs::read_to_string(path)
+                    && let Ok(pid) = pid.trim().parse::<u32>()
+                    && pid > 1
+                {
+                    let _ = Command::new("/bin/sh")
+                        .args(["-c", "kill -TERM \"$1\"", "sh", &pid.to_string()])
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
     let directory = tempfile::tempdir()?;
+    let runtime = directory.path().join("runtime");
+    std::fs::create_dir(&runtime)?;
+    let mut processes = MockSshProcesses(Vec::new());
     let executable = directory.path().join("ssh");
     std::fs::write(
         &executable,
         r#"#!/bin/sh
 for arg do command=$arg; done
+if [ "$1" = "-G" ]; then
+    printf 'hostname %s\nport 22\n' "$command"
+    exit 0
+fi
 case "$command" in
+    *"remote-proxy --multiplex"*) ;;
     *uname*) printf '%s\n' Linux x86_64; exit 0 ;;
     *sha256sum*) exit 0 ;;
     *"command -v zess"*) printf '%s\n' path; exit 0 ;;
-    *remote-proxy*) ;;
     *) printf '%s\n' 'unexpected SSH command' >&2; exit 1 ;;
 esac
 printf '%s\n' "$@" > "$ZESS_CAPTURE.args"
-IFS= read -r hello
-printf '%s\n' "$hello"
-IFS= read -r request
-printf '%s\n' "$request" > "$ZESS_CAPTURE.request"
-printf '%s\n' '{"status":"failed","message":"fixture stop"}'
+printf '%s\n' "$$" >> "$ZESS_CAPTURE.pid"
+unset ZESS_SSH_ASKPASS_ENDPOINT
+exec "$ZESS_BINARY" remote-proxy --multiplex
 "#,
     )?;
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
-    let capture = directory.path().join("capture");
-    for (uri, host, user, port, workspace) in [
-        ("ssh://pca:/path", "pca", None, None, "/path"),
-        (
-            "ssh://pca/目录 with space",
-            "pca",
-            None,
-            None,
-            "/目录 with space",
-        ),
-        (
-            "ssh://alice@pca:2222/work",
-            "pca",
-            Some("alice"),
-            Some("2222"),
-            "/work",
-        ),
-        ("ssh://[::1]:2200/work", "::1", None, Some("2200"), "/work"),
-    ] {
+    for (index, (authority, host, user, port, name)) in [
+        ("pca:", "pca", None, None, "path"),
+        ("pca", "pca", None, None, "目录 with space"),
+        ("alice@pca:2222", "pca", Some("alice"), Some("2222"), "work"),
+        ("[::1]:2200", "::1", None, Some("2200"), "work"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let workspace = directory.path().join(name);
+        let uri = format!("ssh://{authority}{}", workspace.display());
+        // The first two URIs describe the same SSH target and share its process.
+        let capture = directory
+            .path()
+            .join(format!("capture-{}", index.saturating_sub(1)));
+        let pid = capture.with_extension("pid");
+        if !processes.0.contains(&pid) {
+            processes.0.push(pid.clone());
+        }
         let output = Command::new(env!("CARGO_BIN_EXE_zess"))
-            .args(["session", "new", uri])
+            .args(["session", "new", &uri])
             .env("PATH", directory.path())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
             .env("ZESS_CAPTURE", &capture)
+            .env("ZESS_BINARY", env!("CARGO_BIN_EXE_zess"))
             .output()?;
         assert!(!output.status.success());
+        assert_eq!(std::fs::read_to_string(pid)?.lines().count(), 1);
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("fixture stop"),
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("open remote workspace {}", workspace.display())),
             "{uri}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -90,9 +118,6 @@ printf '%s\n' '{"status":"failed","message":"fixture stop"}'
                     .any(|pair| pair[0] == "-p" && pair[1] == port)
             );
         }
-        let request: Value =
-            serde_json::from_slice(&std::fs::read(capture.with_extension("request"))?)?;
-        assert_eq!(request["operation"]["workspace"], workspace);
     }
     Ok(())
 }

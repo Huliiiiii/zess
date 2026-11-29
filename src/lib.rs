@@ -86,7 +86,17 @@ impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
     }
 }
 
-fn remote_options(target: SshTarget) -> Result<remote::RemoteOptions> {
+fn remote_options(mut target: SshTarget) -> Result<remote::RemoteOptions> {
+    if let Some(identity) = &mut target.identity_file
+        && !identity.as_os_str().as_encoded_bytes().starts_with(b"~")
+    {
+        *identity = std::path::absolute(identity.as_path())?;
+    }
+    if let Some(config) = &mut target.config_file
+        && config.as_os_str() != "none"
+    {
+        *config = std::path::absolute(config.as_path())?;
+    }
     let bootstrap: Arc<dyn zess_remote::ServerBootstrap> = if zess_build::RELEASE_VERSION.is_some()
     {
         let filesystem = Arc::new(NativeFileSystem);
@@ -543,11 +553,19 @@ fn print_sessions(sessions: &[server::SessionInfo]) {
 fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
     match cli::parse(initial)? {
         Command::Clipboard(operation) => zess_terminal::run_clipboard_helper(&operation),
-        Command::Proxy => remote::serve_proxy(
-            server::SessionManager::native(),
-            Arc::new(NativeFileSystem),
-            Arc::new(NativePlatform),
-        ),
+        Command::Proxy(mode) => {
+            let manager = server::SessionManager::native();
+            match mode {
+                zess_remote::ProxyMode::Single => {
+                    remote::serve_proxy(&manager, &NativeFileSystem, &NativePlatform)
+                }
+                zess_remote::ProxyMode::Multiplexed => {
+                    let filesystem: Arc<dyn FileSystem> = Arc::new(NativeFileSystem);
+                    let host: Arc<dyn Platform> = Arc::new(NativePlatform);
+                    remote::serve_mux(&manager, &filesystem, &host)
+                }
+            }
+        }
         Command::Ssh(SshCommand {
             target,
             selection,
@@ -586,6 +604,15 @@ pub fn run() -> Result<()> {
         cfg!(any(target_os = "linux", windows)),
         "Zess supports Linux and Windows"
     );
+    let mut args = std::env::args_os().skip(1);
+    if std::env::var_os("ZESS_SSH_ASKPASS_ENDPOINT").is_none()
+        && args
+            .next()
+            .as_deref()
+            .is_some_and(remote::transport::is_command)
+    {
+        return remote::transport::serve(args);
+    }
     let mut initial = std::env::args().skip(1).collect::<Vec<_>>();
     if let Some(endpoint) = std::env::var_os("ZESS_SSH_ASKPASS_ENDPOINT") {
         let hint = std::env::var("SSH_ASKPASS_PROMPT").ok();

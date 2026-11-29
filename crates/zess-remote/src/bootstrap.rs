@@ -17,6 +17,21 @@ use crate::{
 #[cfg(all(test, unix))]
 mod tests;
 
+#[derive(Clone, Copy)]
+pub enum ProxyMode {
+    Single,
+    Multiplexed,
+}
+
+impl ProxyMode {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Single => "remote-proxy",
+            Self::Multiplexed => "remote-proxy --multiplex",
+        }
+    }
+}
+
 pub trait ServerBootstrap: Send + Sync {
     /// Returns a complete SSH command that starts the prepared proxy.
     fn prepare(
@@ -24,6 +39,16 @@ pub trait ServerBootstrap: Send + Sync {
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<String, ConnectionError>;
+
+    fn prepare_mux(
+        &self,
+        _target: &SshTarget,
+        _runner: &dyn ProcessRunner,
+    ) -> Result<String, ConnectionError> {
+        Err(ConnectionError::non_retryable(anyhow!(
+            "SSH bootstrap does not support multiplexing"
+        )))
+    }
 }
 
 fn powershell(script: &str) -> String {
@@ -111,6 +136,25 @@ impl ServerBootstrap for SshBootstrap {
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<String, ConnectionError> {
+        self.prepare_proxy(target, runner, ProxyMode::Single)
+    }
+
+    fn prepare_mux(
+        &self,
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+    ) -> Result<String, ConnectionError> {
+        self.prepare_proxy(target, runner, ProxyMode::Multiplexed)
+    }
+}
+
+impl SshBootstrap {
+    fn prepare_proxy(
+        &self,
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+        mode: ProxyMode,
+    ) -> Result<String, ConnectionError> {
         let platform = detect_platform(target, runner)?;
         let remote = RemotePlatform::new(platform);
         target.report(RemoteProgress::Stage(RemoteStage::CheckingCache));
@@ -121,7 +165,7 @@ impl ServerBootstrap for SshBootstrap {
             None,
             &super::ssh::Deadline::new(target),
         ) {
-            Ok(_) => return Ok(remote.proxy()),
+            Ok(_) => return Ok(remote.proxy(mode)),
             Err(error) if !error.is_retriable() => return Err(error),
             Err(_) => {}
         }
@@ -181,7 +225,7 @@ impl ServerBootstrap for SshBootstrap {
             &super::ssh::Deadline::new(target),
         )
         .map_err(|error| error.context("verify remote server cache"))?;
-        Ok(remote.proxy())
+        Ok(remote.proxy(mode))
     }
 }
 
@@ -270,9 +314,10 @@ fn execute_upload(
     Ok(())
 }
 
-fn windows_proxy(executable: &str) -> String {
+fn windows_proxy(executable: &str, mode: ProxyMode) -> String {
+    let command = mode.command();
     format!(
-        "$s=[Diagnostics.ProcessStartInfo]::new();$s.FileName={executable};$s.Arguments='remote-proxy';$s.UseShellExecute=$false;$p=[Diagnostics.Process]::Start($s);$p.WaitForExit();exit $p.ExitCode"
+        "$s=[Diagnostics.ProcessStartInfo]::new();$s.FileName={executable};$s.Arguments='{command}';$s.UseShellExecute=$false;$p=[Diagnostics.Process]::Start($s);$p.WaitForExit();exit $p.ExitCode"
     )
 }
 
@@ -314,15 +359,16 @@ impl RemotePlatform {
         self.command(&posix, &windows)
     }
 
-    fn proxy(&self) -> String {
+    fn proxy(&self, mode: ProxyMode) -> String {
         let posix = format!(
-            "exec \"$HOME/.cache/zess/servers/{}/current/zess\" remote-proxy",
-            zess_build::version()
+            "exec \"$HOME/.cache/zess/servers/{}/current/zess\" {}",
+            zess_build::version(),
+            mode.command()
         );
         let windows = format!(
             "{} {}",
             windows_dir(),
-            windows_proxy("Join-Path $d 'zess.exe'")
+            windows_proxy("Join-Path $d 'zess.exe'", mode)
         );
         self.command(&posix, &windows)
     }
@@ -335,6 +381,25 @@ impl ServerBootstrap for InstalledSshBootstrap {
         &self,
         target: &SshTarget,
         runner: &dyn ProcessRunner,
+    ) -> Result<String, ConnectionError> {
+        self.prepare_proxy(target, runner, ProxyMode::Single)
+    }
+
+    fn prepare_mux(
+        &self,
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+    ) -> Result<String, ConnectionError> {
+        self.prepare_proxy(target, runner, ProxyMode::Multiplexed)
+    }
+}
+
+impl InstalledSshBootstrap {
+    fn prepare_proxy(
+        &self,
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+        mode: ProxyMode,
     ) -> Result<String, ConnectionError> {
         let remote = RemotePlatform::new(detect_platform(target, runner)?);
         target.report(RemoteProgress::Stage(RemoteStage::CheckingInstalledServer));
@@ -372,8 +437,8 @@ impl ServerBootstrap for InstalledSshBootstrap {
             }
         };
         Ok(remote.command(
-            &format!("exec {posix} remote-proxy"),
-            &windows_proxy(windows),
+            &format!("exec {posix} {}", mode.command()),
+            &windows_proxy(windows, mode),
         ))
     }
 }

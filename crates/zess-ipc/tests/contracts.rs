@@ -470,19 +470,24 @@ fn managed_sockets_remain_connectable_with_long_runtime_paths() {
     };
 
     let id = "fedcba9876543210";
+    let ssh_name = "v2-0123456789abcdef0123456789abc";
     let preferred_session = runtime.join(format!("zess/run/{id}.sock"));
+    let preferred_ssh = runtime.join(format!("zess/ssh/{ssh_name}.sock"));
     let session_fits = SocketAddr::from_pathname(&preferred_session).is_ok();
     assert_eq!(session_fits, runtime.as_os_str().as_bytes().len() == 70);
+    assert!(SocketAddr::from_pathname(&preferred_ssh).is_err());
 
     // Named sessions prepare their socket directory before any workspace session exists.
     let session = SocketPath::by_id(id.parse().unwrap()).unwrap();
+    let ssh = SocketPath::for_ssh_transport(ssh_name).unwrap();
     let (askpass, askpass_directory) = SocketPath::for_askpass().unwrap();
     assert_eq!(session.as_path() == preferred_session, session_fits);
+    assert_ne!(ssh.as_path(), preferred_ssh);
     if !session_fits {
         assert!(!askpass.as_path().starts_with(&runtime));
     }
 
-    for endpoint in [&session, &askpass] {
+    for endpoint in [&session, &ssh, &askpass] {
         let parent = endpoint.as_path().parent().unwrap();
         assert_eq!(
             fs::metadata(parent).unwrap().permissions().mode() & 0o777,
@@ -492,7 +497,7 @@ fn managed_sockets_remain_connectable_with_long_runtime_paths() {
         let listener = Listener::bind(endpoint).unwrap();
         let mut client = Stream::connect(endpoint).unwrap();
         client.write_all(b"ready").unwrap();
-        let mut connected = listener.accept().unwrap();
+        let mut connected = listener.accept_timeout(Duration::from_secs(2)).unwrap();
         connected
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -514,15 +519,17 @@ fn managed_sockets_remain_connectable_with_long_runtime_paths() {
     drop(askpass_directory);
     assert!(!askpass_parent.exists());
 
+    let ssh_directory = ssh.as_path().parent().unwrap();
     if !session_fits {
         let session_directory = session.as_path().parent().unwrap();
         fs::remove_dir(session_directory).unwrap();
-        std::os::unix::fs::symlink(&runtime, session_directory).unwrap();
+        std::os::unix::fs::symlink(ssh_directory, session_directory).unwrap();
         assert!(SocketPath::by_id(id.parse().unwrap()).is_err());
         assert!(SocketPath::discover().is_err());
         fs::remove_file(session_directory).unwrap();
-        fs::remove_dir(session_directory.parent().unwrap()).unwrap();
     }
+    fs::remove_dir(ssh_directory).unwrap();
+    fs::remove_dir(ssh_directory.parent().unwrap()).unwrap();
 }
 
 #[test]
