@@ -145,6 +145,48 @@ fn document_status_uses_the_local_cursor_position_after_resize() {
 }
 
 #[test]
+fn document_status_displays_remote_paths_without_windows_verbatim_prefixes() {
+    let (mut workbench, mut state) = document();
+    set_status_config(&mut workbench, status_config());
+
+    for (workspace, path, expected) in [
+        (
+            r"\\?\C:\project",
+            r"\\?\C:\Users\Fox\.ssh\config",
+            r"C:\Users\Fox\.ssh\config",
+        ),
+        (
+            r"\\?\C:\project",
+            r"\\?\C:\project\src\main.rs",
+            r"src\main.rs",
+        ),
+        (
+            r"\\?\C:\project",
+            r"\\?\UNC\server\share\config",
+            r"\\server\share\config",
+        ),
+        (
+            r"\\?\C:\project",
+            r"\\?\Volume{abc}\config",
+            r"\\?\Volume{abc}\config",
+        ),
+        ("/project", r"/project/\\?\C:\config", r"\\?\C:\config"),
+    ] {
+        state.workspace_root = workspace.into();
+        state.buffers[0].kind = BufferKind::Text {
+            path: Some(path.into()),
+        };
+
+        let frame = workbench.render(&state, 80, 10).unwrap();
+        let status = &frame.rows.last().unwrap().spans;
+        assert!(
+            status.iter().any(|span| span.text == expected),
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
 fn a_configured_document_statusline_fits_the_pane_and_can_be_hidden() {
     let (mut workbench, mut state) = document();
     let mut config = status_config();

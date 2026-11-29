@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::time::Instant;
 
 use crate::presentation::{gutter_width, header_style};
 use crate::statusline::{Target, loading_text};
 use anyhow::Result;
 use serde_json::Value;
+use zess_platform::display_absolute_path;
 use zess_plugin::{PreviewArea, StatusContent, StatusContext, StatusPosition};
 use zess_protocol::{BufferKind, SessionSnapshot, workspace_view::DocumentPane};
 use zess_text::TextEffect;
@@ -35,12 +37,11 @@ fn span(text: impl Into<String>, style: &str) -> Span {
     }
 }
 
-fn relative_title<'a>(title: &'a str, workspace: &str) -> &'a str {
+fn relative_title<'a>(title: &'a str, workspace: &str) -> Option<&'a str> {
     let workspace = workspace.trim_end_matches(['/', '\\']);
     title
         .strip_prefix(workspace)
         .and_then(|suffix| suffix.strip_prefix(['/', '\\']))
-        .unwrap_or(title)
 }
 
 fn add_rows(frame: &mut Frame, area: PreviewArea, rows: Vec<FrameRow>) {
@@ -167,6 +168,9 @@ impl Workbench {
             let title = view
                 .map(|view| view.title.as_str())
                 .filter(|s| !s.is_empty())
+                .map(|title| {
+                    Cow::Borrowed(relative_title(title, &state.workspace_root).unwrap_or(title))
+                })
                 .or_else(|| {
                     state
                         .buffers
@@ -176,9 +180,12 @@ impl Workbench {
                             BufferKind::Text { path } => path.as_deref(),
                             _ => None,
                         })
+                        .map(|path| {
+                            relative_title(path, &state.workspace_root)
+                                .map_or_else(|| display_absolute_path(path), Cow::Borrowed)
+                        })
                 })
-                .map(|title| relative_title(title, &state.workspace_root))
-                .unwrap_or("[scratch]");
+                .unwrap_or(Cow::Borrowed("[scratch]"));
             let content = self.documents.position(buffer_id, view_id).map_or(
                 StatusContent::None,
                 |(row, column)| StatusContent::Text {
@@ -195,7 +202,7 @@ impl Workbench {
             );
             let context = StatusContext {
                 kind: kind.to_owned(),
-                title: title.to_owned(),
+                title: title.into_owned(),
                 view_id,
                 buffer_id,
                 active: focused && !self.editor.help_focused(),
