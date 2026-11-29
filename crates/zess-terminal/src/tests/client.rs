@@ -68,6 +68,7 @@ struct ScriptedStream {
     workspace_view_reply: Box<dyn FnMut() -> Option<ServerMessage> + Send>,
     output: Arc<Mutex<Vec<u8>>>,
     close_at: Option<usize>,
+    write_error_at: Option<usize>,
     waited: Arc<Phase>,
     exit_result: bool,
     session_id: Option<SessionId>,
@@ -103,6 +104,7 @@ impl ScriptedStream {
             workspace_view_reply: Box::new(|| Some(ServerMessage::WorkspaceViewSaved)),
             output: Arc::default(),
             close_at,
+            write_error_at: None,
             waited: Arc::default(),
             exit_result: true,
             session_id: None,
@@ -141,6 +143,12 @@ impl Read for ScriptedStream {
 impl Write for ScriptedStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.cancellation.check().map_err(io::Error::other)?;
+        if self
+            .write_error_at
+            .is_some_and(|phase| self.phase.load(Ordering::SeqCst) >= phase)
+        {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         self.output.lock().unwrap().extend_from_slice(bytes);
         self.input
             .push(bytes, MAX_INPUT_BYTES)
@@ -2130,6 +2138,42 @@ fn the_client_starts_using_a_pending_session_after_confirmation() {
         ClientMessage::ConfirmAttach,
     ] if id == &session));
     assert_eq!(invoked_commands(&retry), ["review.defer"]);
+}
+
+#[test]
+fn buffered_server_exit_is_delivered_when_the_result_ack_cannot_be_written() {
+    let phase = Arc::new(Phase::default());
+    let mut stream = ScriptedStream::new(
+        phase.clone(),
+        vec![(1, vec![ServerMessage::Exited])],
+        Some(1),
+    );
+    stream.write_error_at = Some(1);
+    let mut connection = Connection::connect(
+        Box::new(stream),
+        Arc::default(),
+        "server-exit",
+        &[],
+        None,
+        80,
+        24,
+    )
+    .unwrap();
+    connection.poll().unwrap();
+    connection.poll().unwrap();
+
+    connection
+        .send(&ClientMessage::ResultAck {
+            request_id: zess_protocol::RequestId(1),
+            server_instance: ServerInstanceId("same".into()),
+        })
+        .unwrap();
+    phase.store(1, Ordering::SeqCst);
+
+    assert!(matches!(
+        connection.poll().unwrap().as_slice(),
+        [ServerMessage::Exited]
+    ));
 }
 
 #[test]
