@@ -72,6 +72,21 @@ fn rendered_diff_width_counts_a_grapheme_across_ansi_styles() {
 }
 
 #[test]
+fn raw_diff_width_matches_display_columns_for_ascii_and_special_text() {
+    for (line, expected) in [
+        ("plain ASCII\n", 11),
+        ("A\tB\n", 5),
+        ("\x1b[31m\n", 5),
+        ("A\0B\n", 3),
+        ("界\n", 2),
+        ("e\u{301}\n", 1),
+    ] {
+        let diff = Diff::new(line.into());
+        assert_eq!(diff.display_width(Presentation::Raw), expected, "{line:?}");
+    }
+}
+
+#[test]
 fn rendered_changes_select_all_their_patch_lines_and_wrapped_rows_share_a_block() {
     let diff = rendered_diff(
         "diff --git a/file;name b/file;name\n--- a/file;name\n+++ b/file;name\n@@ -1,4 +1,4 @@\n first\n-old\n+new\n middle\n-last\n+next\n",

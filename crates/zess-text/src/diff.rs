@@ -147,6 +147,37 @@ impl RenderedTarget {
     }
 }
 
+fn display_line(raw: &str) -> String {
+    let mut text = String::new();
+    let mut column = 0;
+    for grapheme in raw.trim_end_matches(['\r', '\n']).graphemes(true) {
+        if grapheme == "\t" {
+            let width = 4 - column % 4;
+            text.extend(std::iter::repeat_n(' ', width));
+            column += width;
+        } else {
+            for ch in grapheme.chars() {
+                text.push(match ch {
+                    '\0'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).unwrap(),
+                    '\u{7f}' => '\u{2421}',
+                    ch if ch.is_control() => '\u{fffd}',
+                    ch => ch,
+                });
+            }
+            column += UnicodeWidthStr::width(grapheme).max(1);
+        }
+    }
+    text
+}
+
+fn display_width(raw: &str) -> usize {
+    let raw = raw.trim_end_matches(['\r', '\n']);
+    if raw.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return raw.len();
+    }
+    UnicodeWidthStr::width(display_line(raw).as_str())
+}
+
 impl Diff {
     pub fn index(&self, presentation: Presentation) -> &DiffIndex {
         if presentation == Presentation::Rendered
@@ -499,7 +530,7 @@ impl Diff {
             .collect();
         let width = rows
             .iter()
-            .map(|row| UnicodeWidthStr::width(display_line(&raw[row.bytes.clone()]).as_str()))
+            .map(|row| display_width(&raw[row.bytes.clone()]))
             .max()
             .unwrap_or(0);
         let line_number_width = rows
@@ -1363,27 +1394,4 @@ impl Selection {
             self.select_nearest_block(diff);
         }
     }
-}
-
-fn display_line(raw: &str) -> String {
-    let mut text = String::new();
-    let mut column = 0;
-    for grapheme in raw.trim_end_matches(['\r', '\n']).graphemes(true) {
-        if grapheme == "\t" {
-            let width = 4 - column % 4;
-            text.extend(std::iter::repeat_n(' ', width));
-            column += width;
-        } else {
-            for ch in grapheme.chars() {
-                text.push(match ch {
-                    '\0'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).unwrap(),
-                    '\u{7f}' => '\u{2421}',
-                    ch if ch.is_control() => '\u{fffd}',
-                    ch => ch,
-                });
-            }
-            column += UnicodeWidthStr::width(grapheme).max(1);
-        }
-    }
-    text
 }
