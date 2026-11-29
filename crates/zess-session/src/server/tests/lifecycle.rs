@@ -372,6 +372,8 @@ fn normal_quit_reports_whether_the_session_will_stop() {
         ("stop-if-unused", ClientExitDisposition::Stopping),
     ] {
         let mut server = Server::start(policy);
+        let path = server.root.join("note.txt");
+        fs::write(&path, "clean document").unwrap();
         let (mut stream, mut reader) = server.connect();
         hello(&mut stream, &mut reader);
         framing::write(
@@ -382,7 +384,7 @@ fn normal_quit_reports_whether_the_session_will_stop() {
                 width: 80,
                 height: 24,
                 initial_documents: false,
-                files: vec![],
+                files: vec![path.to_string_lossy().into_owned()],
             },
         )
         .unwrap();
@@ -411,17 +413,27 @@ fn normal_quit_reports_whether_the_session_will_stop() {
                 _ => {}
             }
         }
-        let action = &state.client_actions[0];
-        let zess_protocol::ClientActionKind::Close { buffer_id, .. } = action.kind else {
-            panic!("close expected")
-        };
+        let (action_id, buffer_id) = state
+            .client_actions
+            .iter()
+            .find_map(|action| match action.kind {
+                zess_protocol::ClientActionKind::Close {
+                    buffer_id,
+                    force: false,
+                } => Some((action.id, buffer_id)),
+                _ => None,
+            })
+            .expect("close expected");
+        assert!(state.buffers.iter().any(|buffer| buffer.id == buffer_id
+            && matches!(&buffer.kind, zess_protocol::BufferKind::Text { path: Some(open) }
+                    if std::path::Path::new(open) == path.as_path())));
         framing::write(
             &mut stream,
             &ClientMessage::Command {
                 request_id: RequestId(2),
                 server_instance,
                 action: CommandAction::ClientExit {
-                    action_id: action.id,
+                    action_id,
                     buffer_id,
                 },
             },

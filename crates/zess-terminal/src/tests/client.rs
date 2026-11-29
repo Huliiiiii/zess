@@ -485,25 +485,18 @@ fn a_large_snapshot_can_finish_attaching_while_data_keeps_arriving() {
 #[test]
 fn quitting_the_only_clean_scratch_exits_the_client() {
     let phase = Arc::new(Phase::default());
-    let state = SessionSnapshot {
-        buffers: vec![zess_protocol::BufferSummary {
-            id: 7,
-            kind: zess_protocol::BufferKind::Text { path: None },
-            modified: false,
-        }],
-        workspace: zess_protocol::ClientWorkspace {
-            buffers: vec![7],
-            current: Some(7),
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    state.client_actions.push(zess_protocol::ClientAction {
+        id: 9,
+        kind: zess_protocol::ClientActionKind::Close {
+            buffer_id: 7,
+            force: false,
         },
-        client_actions: vec![zess_protocol::ClientAction {
-            id: 9,
-            kind: zess_protocol::ClientActionKind::Close {
-                buffer_id: 7,
-                force: false,
-            },
-        }],
-        ..Default::default()
-    };
+    });
     let stream = ScriptedStream::new(
         phase.clone(),
         vec![
@@ -535,29 +528,22 @@ fn quitting_the_only_clean_scratch_exits_the_client() {
 }
 
 #[test]
-fn quitting_a_file_requests_a_replacement_scratch() {
+fn quitting_the_last_pane_exits_with_a_clean_file_open() {
     let phase = Arc::new(Phase::default());
-    let state = SessionSnapshot {
-        buffers: vec![zess_protocol::BufferSummary {
-            id: 7,
-            kind: zess_protocol::BufferKind::Text {
-                path: Some("note.txt".into()),
-            },
-            modified: false,
-        }],
-        workspace: zess_protocol::ClientWorkspace {
-            buffers: vec![7],
-            current: Some(7),
+    let mut state = view_state(
+        BufferKind::Text {
+            path: Some("note.txt".into()),
         },
-        client_actions: vec![zess_protocol::ClientAction {
-            id: 9,
-            kind: zess_protocol::ClientActionKind::Close {
-                buffer_id: 7,
-                force: false,
-            },
-        }],
-        ..Default::default()
-    };
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    state.client_actions.push(zess_protocol::ClientAction {
+        id: 9,
+        kind: zess_protocol::ClientActionKind::Close {
+            buffer_id: 7,
+            force: false,
+        },
+    });
     let stream = ScriptedStream::new(
         phase.clone(),
         vec![
@@ -579,11 +565,9 @@ fn quitting_a_file_requests_a_replacement_scratch() {
     assert!(messages(&output).iter().any(|message| matches!(
         message,
         ClientMessage::Command {
-            action: zess_protocol::CommandAction::CloseBuffer {
+            action: zess_protocol::CommandAction::ClientExit {
                 action_id: 9,
-                buffer_id: 7,
-                replacement: None,
-                force: false
+                buffer_id: 7
             },
             ..
         }
@@ -591,42 +575,33 @@ fn quitting_a_file_requests_a_replacement_scratch() {
 }
 
 #[test]
-fn workspace_events_change_the_client_quit_decision() {
+fn quitting_the_last_pane_exits_with_a_clean_hidden_buffer() {
     let phase = Arc::new(Phase::default());
-    let state = SessionSnapshot {
-        buffers: vec![
-            zess_protocol::BufferSummary {
-                id: 7,
-                kind: zess_protocol::BufferKind::Text { path: None },
-                modified: false,
-            },
-            zess_protocol::BufferSummary {
-                id: 8,
-                kind: zess_protocol::BufferKind::Text {
-                    path: Some("note.txt".into()),
-                },
-                modified: false,
-            },
-        ],
-        workspace: zess_protocol::ClientWorkspace {
-            buffers: vec![7],
-            current: Some(7),
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    state.buffers.push(BufferSummary {
+        id: 8,
+        kind: BufferKind::Text {
+            path: Some("note.txt".into()),
         },
-        client_actions: vec![
-            zess_protocol::ClientAction {
-                id: 1,
-                kind: zess_protocol::ClientActionKind::Open { buffer_id: 8 },
+        modified: false,
+    });
+    state.client_actions = vec![
+        zess_protocol::ClientAction {
+            id: 1,
+            kind: zess_protocol::ClientActionKind::Open { buffer_id: 8 },
+        },
+        zess_protocol::ClientAction {
+            id: 2,
+            kind: zess_protocol::ClientActionKind::Close {
+                buffer_id: 7,
+                force: false,
             },
-            zess_protocol::ClientAction {
-                id: 2,
-                kind: zess_protocol::ClientActionKind::Close {
-                    buffer_id: 7,
-                    force: false,
-                },
-            },
-        ],
-        ..Default::default()
-    };
+        },
+    ];
     let stream = ScriptedStream::new(
         phase.clone(),
         vec![
@@ -666,11 +641,9 @@ fn workspace_events_change_the_client_quit_decision() {
     assert!(messages(&output).iter().any(|message| matches!(
         message,
         ClientMessage::Command {
-            action: zess_protocol::CommandAction::CloseBuffer {
+            action: zess_protocol::CommandAction::ClientExit {
                 action_id: 2,
-                buffer_id: 7,
-                replacement: Some(8),
-                ..
+                buffer_id: 7
             },
             ..
         }
@@ -680,25 +653,18 @@ fn workspace_events_change_the_client_quit_decision() {
 #[test]
 fn an_unknown_workspace_action_is_submitted_again() {
     let phase = Arc::new(Phase::default());
-    let state = SessionSnapshot {
-        buffers: vec![zess_protocol::BufferSummary {
-            id: 7,
-            kind: zess_protocol::BufferKind::Text { path: None },
-            modified: false,
-        }],
-        workspace: zess_protocol::ClientWorkspace {
-            buffers: vec![7],
-            current: Some(7),
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    state.client_actions.push(zess_protocol::ClientAction {
+        id: 9,
+        kind: zess_protocol::ClientActionKind::Close {
+            buffer_id: 7,
+            force: false,
         },
-        client_actions: vec![zess_protocol::ClientAction {
-            id: 9,
-            kind: zess_protocol::ClientActionKind::Close {
-                buffer_id: 7,
-                force: false,
-            },
-        }],
-        ..Default::default()
-    };
+    });
     let stream = ScriptedStream::new(
         phase.clone(),
         vec![
@@ -757,25 +723,23 @@ fn resynchronization_restores_the_workspace_before_quitting() {
         },
         ..Default::default()
     };
-    let restored = SessionSnapshot {
-        buffers: vec![zess_protocol::BufferSummary {
-            id: 8,
-            kind: zess_protocol::BufferKind::Text { path: None },
-            modified: false,
-        }],
-        workspace: zess_protocol::ClientWorkspace {
-            buffers: vec![8],
-            current: Some(8),
+    let mut restored = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    restored.buffers[0].id = 8;
+    restored.views[0].buffer_id = 8;
+    restored.layout[0].buffer_id = 8;
+    restored.workspace.buffers = vec![8];
+    restored.workspace.current = Some(8);
+    restored.client_actions.push(zess_protocol::ClientAction {
+        id: 9,
+        kind: zess_protocol::ClientActionKind::Close {
+            buffer_id: 8,
+            force: false,
         },
-        client_actions: vec![zess_protocol::ClientAction {
-            id: 9,
-            kind: zess_protocol::ClientActionKind::Close {
-                buffer_id: 8,
-                force: false,
-            },
-        }],
-        ..Default::default()
-    };
+    });
     let delta = zess_protocol::SessionDelta::between(&initial, &restored);
     let stream = ScriptedStream::new(
         phase.clone(),

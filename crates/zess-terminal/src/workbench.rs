@@ -152,6 +152,15 @@ impl Workbench {
         .then_some(pane)
     }
 
+    pub(super) fn is_last_document_pane(&self, buffer_id: u64, state: &SessionSnapshot) -> bool {
+        self.active_document(state)
+            .is_some_and(|pane| pane.buffer_id == buffer_id)
+            && self
+                .panes
+                .as_ref()
+                .is_some_and(|panes| panes.panes().len() == 1)
+    }
+
     fn command_count(&self, state: &SessionSnapshot) -> CommandCount {
         if let Some(draft) = &self.draft {
             draft.text.view(layer::VIEW).command_count()
@@ -711,6 +720,22 @@ impl Workbench {
         }
         if self.close_pane(pane.view_id) {
             return Ok(());
+        }
+        if !force {
+            if let Some(notice) = self.documents.closed_notice() {
+                effects.push(Effect::Notice(notice));
+                return Ok(());
+            }
+            if state.buffers.iter().any(|buffer| {
+                self.documents
+                    .modified(buffer.id)
+                    .unwrap_or(buffer.modified)
+            }) {
+                effects.push(Effect::Notice(
+                    "unsaved buffers; save them before quitting".into(),
+                ));
+                return Ok(());
+            }
         }
         let target = state
             .views

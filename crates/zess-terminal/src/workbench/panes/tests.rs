@@ -776,6 +776,38 @@ fn open_document(state: &SessionSnapshot) -> Workbench {
 }
 
 #[test]
+fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
+    let state = state();
+    let mut registry = Registry::<()>::default();
+    for command in ["text.insert", "buffer-next", "quit"] {
+        registry.register_action(command, command, CommandImplementation::Native);
+    }
+    let mut workbench = open_document(&state);
+    workbench.editor.set_catalog(registry.binding_catalog());
+    let mut effects = Vec::new();
+    workbench
+        .command("text.insert".into(), Value::Null, &state, &mut effects)
+        .unwrap();
+    workbench.paste("edit", &state).unwrap();
+    workbench
+        .command("buffer-next".into(), Value::Null, &state, &mut effects)
+        .unwrap();
+    workbench
+        .apply_document(snapshot(8, "another document"), &state)
+        .unwrap();
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+
+    workbench
+        .command("quit".into(), Value::Null, &state, &mut effects)
+        .unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Notice(message)] if message.contains("unsaved buffers")
+    ));
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+}
+
+#[test]
 fn interrupting_a_counted_command_clears_its_count_and_register() {
     let mut registry = Registry::<()>::default();
     for command in [

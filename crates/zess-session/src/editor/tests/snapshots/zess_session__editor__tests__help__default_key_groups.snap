@@ -1,6 +1,6 @@
 ---
 source: crates/zess-session/src/editor/tests/help.rs
-expression: "view.location.display.rows.iter().map(|row|\n(&row.id, &row.text)).collect::<Vec<_>>()"
+expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
 ---
 [
   [
@@ -193,7 +193,7 @@ expression: "view.location.display.rows.iter().map(|row|\n(&row.id, &row.text)).
   ],
   [
     "C-w q",
-    "C-w q                Close the current view"
+    "C-w q                Close the current view or quit when the last editor pane closes"
   ],
   [
     "space ?",

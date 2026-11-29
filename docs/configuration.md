@@ -90,4 +90,4 @@ cargo run -- ssh my-host /path/to/project
 
 在 SSH 会话中，输入、选区和剪贴板由本地客户端处理。文本修改同步到远端 Session，保存写入远端文件，Git 命令在远端工作区执行。SSH 的连接选项参见 [OpenSSH ssh 手册](https://man.openbsd.org/ssh) 和 [ssh_config 手册](https://man.openbsd.org/ssh_config)。
 
-Windows PowerShell 中路径含空格时请引用，例如 `zess --workspace "C:\Users\Alice\My Project"`。终端界面需要可交互终端。默认 `Ctrl-z` 从终端断开，`:q` 关闭当前 Buffer，最后只剩未修改的无名草稿时退出客户端。
+Windows PowerShell 中路径含空格时请引用，例如 `zess --workspace "C:\Users\Alice\My Project"`。终端界面需要可交互终端。默认 `Ctrl-z` 从终端断开。`:q` 关闭当前编辑窗格，关闭最后一个编辑窗格时会检查整个会话是否有未保存内容。检查通过后退出客户端。

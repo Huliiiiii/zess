@@ -1239,13 +1239,17 @@ fn run_client<C: Clipboard>(
                             else {
                                 continue;
                             };
-                            if client_workspace.buffers == [*buffer_id]
-                                && matches!(
-                                    &buffer.kind,
-                                    zess_protocol::BufferKind::Text { path: None }
-                                )
-                                && !buffer.modified
-                            {
+                            let exit = if *force {
+                                client_workspace.buffers == [*buffer_id]
+                                    && matches!(
+                                        &buffer.kind,
+                                        zess_protocol::BufferKind::Text { path: None }
+                                    )
+                                    && !buffer.modified
+                            } else {
+                                workbench.is_last_document_pane(*buffer_id, state)
+                            };
+                            if exit {
                                 if workbench.documents.has_closed_edits() {
                                     continue;
                                 }

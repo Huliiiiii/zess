@@ -26,7 +26,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     Open => ("open", "Open a file"),
     Write => ("write", "Save the current buffer"),
     WriteQuit => ("write-quit", "Save and close the view"),
-    Quit => ("quit", "Close the current view"),
+    Quit => ("quit", "Close the current view or quit when the last editor pane closes"),
     QuitForce => ("quit!", "Close the view without saving"),
     Exit => ("exit", "Stop the server"),
     New => ("new", "Open a scratch buffer"),

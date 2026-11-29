@@ -3120,9 +3120,25 @@ impl Session {
     }
 
     fn client_exit(&mut self, action_id: u64, buffer: BufferId) -> Result<()> {
-        let index = self.client_actions.iter().position(|action| action.id == action_id && matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer)).context("quit request is no longer pending")?;
+        let (index, force) = self
+            .client_actions
+            .iter()
+            .enumerate()
+            .find_map(|(index, action)| match action.kind {
+                zess_protocol::ClientActionKind::Close { buffer_id, force }
+                    if action.id == action_id && buffer_id == buffer =>
+                {
+                    Some((index, force))
+                }
+                _ => None,
+            })
+            .context("quit request is no longer pending")?;
         self.client_actions.remove(index);
         self.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer));
+        anyhow::ensure!(
+            force || !self.modified(),
+            "unsaved buffers; save them before quitting"
+        );
         Ok(())
     }
 
