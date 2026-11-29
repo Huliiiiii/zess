@@ -621,6 +621,66 @@ impl Drop for RemoteSession {
     }
 }
 
+#[test]
+#[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG and tmux"]
+fn ssh_opens_relative_files_in_the_selected_session() -> Result<()> {
+    let mut fixture = RemoteSession::new()?;
+    let workspace = fixture.directory.path().join("项目 workspace");
+    std::fs::create_dir(&workspace)?;
+    let config = workspace.join("init.w");
+    std::fs::write(
+        &config,
+        "set-session-options! : obj 'on-client-exit 'keep\n",
+    )?;
+    let existing = fixture.json(&[
+        "new",
+        "team/review",
+        "--remote-workspace",
+        workspace.to_str().context("workspace is not UTF-8")?,
+        "--config",
+        config.to_str().context("config path is not UTF-8")?,
+        "--json",
+    ])?;
+    let id = existing["session_id"]
+        .as_str()
+        .context("session ID missing")?;
+    fixture.sessions.push(id.to_owned());
+
+    for (selector, file, content) in [
+        (
+            vec![workspace.as_os_str()],
+            "notes with space",
+            "WORKSPACE_FILE",
+        ),
+        (
+            vec!["--session".as_ref(), "team/review".as_ref()],
+            "--remote-notes",
+            "SESSION_FILE",
+        ),
+    ] {
+        std::fs::write(workspace.join(file), content)?;
+        let mut command = Command::new(&fixture.binary);
+        command
+            .args(["ssh", "--ssh-config"])
+            .arg(&fixture.ssh_config)
+            .arg(&fixture.host)
+            .args(selector)
+            .args(["--", file]);
+        fixture.connect_terminal(command)?;
+        fixture.wait_screen(|screen| screen.contains(file) && screen.contains(content))?;
+
+        let entries = fixture.entries()?;
+        let attached: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["attached"] == true)
+            .collect();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0]["session_id"], id);
+        fixture.detach()?;
+    }
+    Ok(())
+}
+
 /// The localhost fixture must use an isolated HOME, put a compatible server with a
 /// distinct build ID at ~/.cargo/bin/zess, expose a failing zess on PATH, and have no
 /// release server cache.
