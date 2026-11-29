@@ -114,6 +114,9 @@ pub trait ConnectionStream: Read + Write + Send {
     fn session_id(&self) -> Option<&zess_protocol::SessionId> {
         None
     }
+    fn take_attach_notice(&mut self) -> Option<String> {
+        None
+    }
 }
 
 pub struct LocalConnection {
@@ -1552,7 +1555,7 @@ fn run_client<C: Clipboard>(
                     ledger.attach(server_instance)?;
                     connection.finish_attach();
                     let active = connection.active_mut().unwrap();
-                    ui.notice = None;
+                    ui.notice = active.stream.take_attach_notice();
                     for (request_id, operation) in &ledger.operations {
                         active.send(&ClientMessage::QueryOperation {
                             request_id: *request_id,

@@ -1,5 +1,5 @@
 use std::{
-    io::{self, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,11 +10,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use zess_ipc::{LocalIpc, Stream, WakeSignal, platform::ProcessWait};
 use zess_platform::{Cancellation, FileSystem, Platform, SystemProcessRunner};
-use zess_protocol::{ClientMessage, ConnectionError, Retriable, ServerMessage, VersionInfo};
+use zess_protocol::{
+    ClientMessage, ConnectionError, PROTOCOL_VERSION, Retriable, ServerMessage, SessionId,
+    VersionInfo,
+};
 use zess_remote::{
     AskpassBroker, Connector, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello,
-    ProxyOperation, ProxyRequest, RemoteProgress, RemoteStage, SshConnection, SshConnector,
-    SshPrompt, SshPromptHandler, SshPromptKind, SshTarget, StopTarget,
+    ProxyOperation, ProxyRequest, RemoteProgress, RemoteStage, SessionOpening, SessionReplacement,
+    SessionReplacementDecision, SshConnection, SshConnector, SshPrompt, SshPromptHandler,
+    SshPromptKind, SshTarget, StopTarget,
 };
 use zess_terminal::{
     AuthenticationKind, AuthenticationPrompt, ByteProgress, ConnectionContext, ConnectionFactory,
@@ -110,7 +114,8 @@ pub enum RemoteSelection {
 pub struct RemoteConnectionFactory {
     options: RemoteOptions,
     selection: RemoteSelection,
-    session_id: Option<zess_protocol::SessionId>,
+    selected_session: Option<SessionInfo>,
+    session_id: Option<SessionId>,
     ipc: Arc<dyn LocalIpc>,
     program: PathBuf,
     display: String,
@@ -178,7 +183,8 @@ impl SshPromptHandler for ConnectionObserver {
 
 struct RemoteStream {
     connection: SshConnection,
-    session_id: Option<zess_protocol::SessionId>,
+    session_id: SessionId,
+    attach_notice: Option<String>,
 }
 
 impl Read for RemoteStream {
@@ -198,8 +204,12 @@ impl Write for RemoteStream {
 }
 
 impl ConnectionStream for RemoteStream {
-    fn session_id(&self) -> Option<&zess_protocol::SessionId> {
-        self.session_id.as_ref()
+    fn session_id(&self) -> Option<&SessionId> {
+        Some(&self.session_id)
+    }
+
+    fn take_attach_notice(&mut self) -> Option<String> {
+        self.attach_notice.take()
     }
 
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -214,6 +224,37 @@ impl ConnectionStream for RemoteStream {
     fn wait_for_server_exit(&mut self, timeout: Duration) -> Result<bool> {
         Ok(self.connection.wait_for_exit(timeout)?)
     }
+}
+
+fn confirm_remote_replacement(
+    context: &ConnectionContext,
+    session: &SessionReplacement,
+) -> Result<bool, ConnectionError> {
+    let label = session.name.as_ref().map_or_else(
+        || session.session_id.0.clone(),
+        |name| format!("{name} ({})", session.session_id.0),
+    );
+    let state = match (session.attached, session.modified) {
+        (true, true) => "The session has an attached terminal and unsaved changes.",
+        (true, false) => "The session has an attached terminal.",
+        (false, true) => "The session has unsaved changes.",
+        (false, false) => {
+            return Err(ConnectionError::non_retryable(anyhow!(
+                "Remote proxy requested force restart for an unprotected session"
+            )));
+        }
+    };
+    let prompt = AuthenticationPrompt {
+        message: format!(
+            "Force restart remote session {label}?\nWorkspace {}\nThe session uses protocol {}. {state}\nRestarting disconnects attached terminals and discards unsaved changes.",
+            session.workspace, session.protocol_version,
+        ),
+        kind: AuthenticationKind::Confirmation,
+    };
+    let answer = context
+        .authenticate(prompt)
+        .map_err(ConnectionError::non_retryable)?;
+    Ok(answer.as_deref() == Some("yes"))
 }
 
 impl ConnectionFactory for RemoteConnectionFactory {
@@ -243,6 +284,7 @@ impl ConnectionFactory for RemoteConnectionFactory {
         options.target.askpass = Some(broker.config().clone());
         if context.session_id().is_none()
             && self.session_id.is_none()
+            && self.selected_session.is_none()
             && let RemoteSelection::Workspace {
                 workspace,
                 attach_only,
@@ -281,20 +323,19 @@ impl ConnectionFactory for RemoteConnectionFactory {
                     )
                 }
             };
-            if let Some(session) = selected {
-                VersionInfo::new(zess_build::version()).check_compatible(&session.version)?;
-                self.session_id = Some(session.session_id.clone());
-            }
+            self.selected_session = selected.cloned();
         }
         let pinned_session = context.session_id().or(self.session_id.as_ref());
         let operation = if let Some(id) = pinned_session {
             ProxyOperation::AttachSession {
                 session_id: id.0.clone(),
+                opening: None,
             }
         } else {
             match &self.selection {
                 RemoteSelection::Session(selector) => ProxyOperation::AttachSession {
                     session_id: selector.clone(),
+                    opening: Some(SessionOpening::BySelector),
                 },
                 RemoteSelection::NewSession {
                     name,
@@ -307,22 +348,62 @@ impl ConnectionFactory for RemoteConnectionFactory {
                 },
                 RemoteSelection::Workspace {
                     workspace, config, ..
-                } => ProxyOperation::Attach {
-                    workspace: workspace.clone(),
-                    files: Vec::new(),
-                    config: config.clone(),
-                },
+                } => {
+                    if let Some(selected) = &self.selected_session {
+                        ProxyOperation::AttachSession {
+                            session_id: selected.session_id.0.clone(),
+                            opening: Some(SessionOpening::Selected {
+                                endpoint: selected.endpoint.clone(),
+                                config: config.clone(),
+                            }),
+                        }
+                    } else {
+                        ProxyOperation::Attach {
+                            workspace: workspace.clone(),
+                            files: Vec::new(),
+                            config: config.clone(),
+                        }
+                    }
+                }
             }
         };
-        let connection = options.connector(operation).connect()?;
-        let id = zess_protocol::SessionId(
+        let mut connector = options.connector(operation);
+        let replacement_confirmation = matches!(
+            &connector.request.operation,
+            ProxyOperation::AttachSession {
+                opening: Some(_),
+                ..
+            }
+        );
+        connector.request.replacement_confirmation = replacement_confirmation;
+        let connection = connector.connect_with_replacement_confirmation(|session| {
+            if !replacement_confirmation
+                || self
+                    .selected_session
+                    .as_ref()
+                    .is_some_and(|selected| selected.session_id != session.session_id)
+            {
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "Unexpected session restart confirmation from the remote proxy"
+                )));
+            }
+            confirm_remote_replacement(context, session)
+        })?;
+        let id = SessionId(
             connection
                 .session_id()
                 .context("remote proxy did not identify the session")
                 .map_err(ConnectionError::non_retryable)?
                 .to_owned(),
         );
-        if pinned_session.is_some_and(|pinned| id != *pinned) {
+        let replaced_protocol = connection.replaced_protocol();
+        let expected_session = pinned_session.or_else(|| {
+            self.selected_session
+                .as_ref()
+                .filter(|_| replaced_protocol.is_none())
+                .map(|selected| &selected.session_id)
+        });
+        if expected_session.is_some_and(|expected| id != *expected) {
             return Err(ConnectionError::non_retryable(anyhow!(
                 "the original zess session is no longer available"
             )));
@@ -331,12 +412,15 @@ impl ConnectionFactory for RemoteConnectionFactory {
             .cancellation()
             .check()
             .map_err(ConnectionError::non_retryable)?;
-        if matches!(self.selection, RemoteSelection::Session(_)) {
+        if !matches!(self.selection, RemoteSelection::NewSession { .. }) {
             self.session_id = Some(id.clone());
         }
         Ok(Box::new(RemoteStream {
             connection,
-            session_id: Some(id),
+            session_id: id,
+            attach_notice: replaced_protocol.map(|previous| {
+                format!("Remote session restarted for protocol {PROTOCOL_VERSION} (previously {previous})")
+            }),
         }))
     }
 }
@@ -372,6 +456,7 @@ impl RemoteOptions {
             ipc,
             program,
             display,
+            selected_session: None,
             session_id: None,
         }
     }
@@ -492,6 +577,36 @@ fn workspace_path(
     })
 }
 
+fn prompt_for_replacement(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    info: &SessionInfo,
+) -> Result<bool, ConnectionError> {
+    zess_remote::write_request(
+        output,
+        &ProxyHandshake::ConfirmReplacement {
+            session: SessionReplacement {
+                session_id: info.session_id.clone(),
+                name: info.name.clone(),
+                workspace: info.workspace.clone(),
+                protocol_version: info.version.protocol_version,
+                attached: info.attached,
+                modified: info.modified,
+            },
+        },
+    )
+    .map_err(ConnectionError::non_retryable)?;
+    match zess_remote::read_request(input).map_err(ConnectionError::non_retryable)? {
+        SessionReplacementDecision::Replace { session_id } if session_id == info.session_id => {
+            Ok(true)
+        }
+        SessionReplacementDecision::Cancel => Ok(false),
+        SessionReplacementDecision::Replace { .. } => Err(ConnectionError::non_retryable(anyhow!(
+            "Restart confirmation identified a different session"
+        ))),
+    }
+}
+
 pub fn serve_proxy(
     manager: SessionManager,
     filesystem: Arc<dyn FileSystem>,
@@ -513,9 +628,26 @@ pub fn serve_proxy(
         },
     )?;
     version.check_compatible(&peer)?;
-    let prepared = zess_remote::read_request(&mut input)
+    let prepared = zess_remote::read_request::<ProxyRequest>(&mut input)
         .map_err(ConnectionError::retryable)
-        .and_then(|request| prepare_proxy(request, &manager, filesystem.as_ref(), host.as_ref()));
+        .and_then(|request| {
+            let replacement_confirmation = request.replacement_confirmation;
+            prepare_proxy(request, &manager, filesystem.as_ref(), host.as_ref(), |info| {
+                if !replacement_confirmation {
+                    let label = info.name.as_deref().unwrap_or(&info.id);
+                    let protocol = info.version.protocol_version;
+                    let reason = if info.modified {
+                        "has unsaved changes. Save them with a matching client, detach, and retry"
+                    } else {
+                        "has an attached terminal. Detach it and retry"
+                    };
+                    return Err(ConnectionError::non_retryable(anyhow!(
+                        "Session {label} uses protocol {protocol} and {reason}"
+                    )));
+                }
+                prompt_for_replacement(&mut input, &mut io::stdout().lock(), info)
+            })
+        });
     let output = match prepared {
         Ok(output) => output,
         Err(error) => {
@@ -538,11 +670,13 @@ pub fn serve_proxy(
             stream,
             session_id,
             peer,
+            replaced_protocol,
         } => {
             zess_remote::write_request(
                 &mut io::stdout().lock(),
                 &ProxyHandshake::Ready {
                     session_id: Some(session_id),
+                    replaced_protocol,
                 },
             )?;
             bridge(input, stream, peer)
@@ -550,7 +684,10 @@ pub fn serve_proxy(
         ProxyOutput::Response(response) => {
             zess_remote::write_request(
                 &mut io::stdout().lock(),
-                &ProxyHandshake::Ready { session_id: None },
+                &ProxyHandshake::Ready {
+                    session_id: None,
+                    replaced_protocol: None,
+                },
             )?;
             zess_remote::write_request(&mut io::stdout().lock(), &response)
         }
@@ -562,6 +699,7 @@ enum ProxyOutput {
         stream: Stream,
         session_id: String,
         peer: Box<dyn ProcessWait>,
+        replaced_protocol: Option<u32>,
     },
     Response(ProxyResponse),
 }
@@ -571,11 +709,32 @@ fn prepare_proxy(
     manager: &SessionManager,
     filesystem: &dyn FileSystem,
     host: &dyn Platform,
+    confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
 ) -> Result<ProxyOutput, ConnectionError> {
     if let ProxyOperation::AttachSession {
         session_id: selector,
+        opening,
     } = &request.operation
     {
+        if let Some(opening) = opening {
+            let (target, config) = match opening {
+                SessionOpening::BySelector => (manager.resolve(selector)?, None),
+                SessionOpening::Selected { endpoint, config } => (
+                    manager.session_at(Path::new(endpoint), SessionId(selector.clone()))?,
+                    config.as_ref().map(PathBuf::from),
+                ),
+            };
+            let config = config.or_else(|| crate::default_config(filesystem, host));
+            let (stream, info, peer, replaced_protocol) = manager
+                .connect_or_replace_selected(&target, config.as_deref(), confirm)
+                .map_err(|error| error.context(format!("connect remote session {selector}")))?;
+            return Ok(ProxyOutput::Stream {
+                stream,
+                session_id: info.session_id.0,
+                peer,
+                replaced_protocol,
+            });
+        }
         let target = manager.resolve(selector)?;
         let (stream, info, peer): (_, _, Box<dyn ProcessWait>) = match &target {
             SessionTarget::Instance { .. } => {
@@ -602,6 +761,7 @@ fn prepare_proxy(
             stream,
             session_id: info.session_id.0,
             peer,
+            replaced_protocol: None,
         });
     }
     let opened = match &request.operation {
@@ -641,6 +801,7 @@ fn prepare_proxy(
             stream,
             session_id: info.session_id.0,
             peer,
+            replaced_protocol: None,
         });
     }
     let result = match request.operation {

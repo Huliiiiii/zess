@@ -78,10 +78,12 @@ fn attaching_a_remote_session_uses_the_managers_ipc_route() -> Result<()> {
     let output = prepare_proxy(
         ProxyRequest::new(ProxyOperation::AttachSession {
             session_id: "0123456789abcdef".into(),
+            opening: None,
         }),
         &manager,
         &NativeFileSystem,
         &NativePlatform,
+        |_| panic!("a compatible session does not require replacement"),
     )?;
     let ProxyOutput::Stream {
         mut stream,
@@ -94,5 +96,220 @@ fn attaching_a_remote_session_uses_the_managers_ipc_route() -> Result<()> {
     assert_eq!(session_id, "actual-session");
     stream.write_all(b"remote protocol\0\xff\r\n")?;
     worker.join().unwrap()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_that_gains_an_attached_terminal_is_not_stopped_for_replacement() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let endpoint = SocketPath::from(fixture.path().join("legacy.sock"));
+    let listener = NativeLocalIpc.bind(&endpoint)?;
+    let manager = SessionManager::new(
+        Arc::new(NativeFileSystem),
+        Arc::new(RoutedIpc {
+            logical: endpoint.clone(),
+            physical: endpoint,
+        }),
+        Arc::new(NativeDaemonControl),
+        Arc::new(NativePlatform),
+    );
+    let workspace = fixture.path().to_str().unwrap().to_owned();
+    let worker = std::thread::spawn(move || -> Result<()> {
+        let accept = || -> Result<Stream> {
+            let timeout = Duration::from_secs(3);
+            let stream = listener.accept_timeout(timeout)?;
+            stream.set_read_timeout(Some(timeout))?;
+            Ok(stream)
+        };
+        let version = VersionInfo {
+            protocol_version: 4,
+            build_id: "legacy".into(),
+        };
+        let session_id = SessionId("legacy-session".into());
+        let mut status = accept()?;
+        let request: ClientMessage = zess_remote::read_request(&mut BufReader::new(&mut status))?;
+        assert!(matches!(request, ClientMessage::Status));
+        zess_remote::write_request(
+            &mut status,
+            &ServerMessage::Status {
+                version: version.clone(),
+                session_id: session_id.clone(),
+                name: Some("legacy".into()),
+                server_instance: zess_protocol::ServerInstanceId("instance".into()),
+                state_revision: 0,
+                pid: std::process::id(),
+                workspace,
+                attached: false,
+                modified: false,
+                pending: false,
+            },
+        )?;
+        drop(status);
+
+        let mut guard = accept()?;
+        let mut management = accept()?;
+        for stream in [&mut management, &mut guard] {
+            let request: ClientMessage =
+                zess_remote::read_request(&mut BufReader::new(&mut *stream))?;
+            assert!(matches!(request, ClientMessage::Hello { version: peer }
+                if peer.protocol_version == version.protocol_version));
+            zess_remote::write_request(
+                stream,
+                &ServerMessage::Hello {
+                    version: version.clone(),
+                },
+            )?;
+        }
+        let request: ClientMessage = zess_remote::read_request(&mut BufReader::new(&mut guard))?;
+        assert!(
+            matches!(request, ClientMessage::Attach { expected_session: Some(expected), .. }
+            if expected == session_id)
+        );
+        zess_remote::write_request(
+            &mut guard,
+            &ServerMessage::Rejected {
+                reason: "another terminal is attached; detach it with Ctrl-z first".into(),
+            },
+        )?;
+        assert!(
+            zess_ipc::framing::read(&mut BufReader::new(management), 1024)?.is_none(),
+            "replacement sent a management request after the attach was rejected"
+        );
+        Ok(())
+    });
+    let outcome = prepare_proxy(
+        ProxyRequest::new(ProxyOperation::AttachSession {
+            session_id: "legacy".into(),
+            opening: Some(SessionOpening::BySelector),
+        }),
+        &manager,
+        &NativeFileSystem,
+        &NativePlatform,
+        |_| panic!("a session reported clean does not require confirmation"),
+    );
+    worker.join().unwrap()?;
+    let Err(error) = outcome else {
+        panic!("opening an incompatible session with an attached terminal must fail");
+    };
+    assert!(!error.is_retriable());
+    assert!(format!("{error:#}").contains("another terminal is attached"));
+    Ok(())
+}
+
+#[test]
+fn only_confirmation_for_the_displayed_session_authorizes_replacement() -> Result<()> {
+    let session: SessionInfo = serde_json::from_value(serde_json::json!({
+        "protocol_version": 4,
+        "build_id": "legacy",
+        "id": "0123456789abcdef",
+        "endpoint": "/run/legacy.sock",
+        "session_id": "legacy-session",
+        "name": "draft",
+        "server_instance": "instance",
+        "workspace": "/project",
+        "pid": 12345,
+        "attached": true,
+        "modified": true,
+    }))?;
+    for (reply, expected) in [
+        (
+            SessionReplacementDecision::Replace {
+                session_id: session.session_id.clone(),
+            },
+            Ok(true),
+        ),
+        (SessionReplacementDecision::Cancel, Ok(false)),
+        (
+            SessionReplacementDecision::Replace {
+                session_id: SessionId("unrelated-session".into()),
+            },
+            Err("Restart confirmation identified a different session"),
+        ),
+    ] {
+        let mut input = Vec::new();
+        zess_remote::write_request(&mut input, &reply)?;
+        let mut output = Vec::new();
+        let decision = prompt_for_replacement(&mut input.as_slice(), &mut output, &session);
+        assert_eq!(
+            decision.as_ref().copied().map_err(ToString::to_string),
+            expected.map_err(str::to_owned)
+        );
+        let prompt = zess_remote::read_request(&mut output.as_slice())?;
+        assert!(matches!(
+            prompt,
+            ProxyHandshake::ConfirmReplacement { session: displayed }
+                if displayed.session_id == session.session_id && displayed.attached && displayed.modified
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn declining_replacement_keeps_a_protected_session_running() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let endpoint = SocketPath::from(fixture.path().join("protected.sock"));
+    let listener = NativeLocalIpc.bind(&endpoint)?;
+    let manager = SessionManager::new(
+        Arc::new(NativeFileSystem),
+        Arc::new(RoutedIpc {
+            logical: endpoint.clone(),
+            physical: endpoint,
+        }),
+        Arc::new(NativeDaemonControl),
+        Arc::new(NativePlatform),
+    );
+    let workspace = fixture.path().to_str().unwrap().to_owned();
+    let worker = std::thread::spawn(move || -> Result<()> {
+        let timeout = Duration::from_secs(3);
+        let mut stream = listener.accept_timeout(timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        let request: ClientMessage = zess_remote::read_request(&mut BufReader::new(&mut stream))?;
+        assert!(matches!(request, ClientMessage::Status));
+        zess_remote::write_request(
+            &mut stream,
+            &ServerMessage::Status {
+                version: VersionInfo {
+                    protocol_version: 4,
+                    build_id: "legacy".into(),
+                },
+                session_id: SessionId("protected-session".into()),
+                name: Some("protected".into()),
+                server_instance: zess_protocol::ServerInstanceId("instance".into()),
+                state_revision: 0,
+                pid: std::process::id(),
+                workspace,
+                attached: true,
+                modified: true,
+                pending: false,
+            },
+        )?;
+        drop(stream);
+        let stream = listener.accept_timeout(timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        assert!(zess_ipc::framing::read(&mut BufReader::new(stream), 1024)?.is_none());
+        Ok(())
+    });
+    let outcome = prepare_proxy(
+        ProxyRequest::new(ProxyOperation::AttachSession {
+            session_id: "protected".into(),
+            opening: Some(SessionOpening::BySelector),
+        }),
+        &manager,
+        &NativeFileSystem,
+        &NativePlatform,
+        |session| {
+            assert_eq!(session.session_id.0, "protected-session");
+            assert!(session.attached && session.modified);
+            Ok(false)
+        },
+    );
+    worker.join().unwrap()?;
+    let Err(error) = outcome else {
+        panic!("declining restart must leave the session available to its original terminal");
+    };
+    assert!(!error.is_retriable());
+    assert!(format!("{error:#}").contains("Restart of session protected cancelled"));
     Ok(())
 }

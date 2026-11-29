@@ -19,6 +19,7 @@ use crate::{ProgressReporter, RemoteProgress};
 pub struct SshConnection {
     process: OwnedProcess,
     pub(crate) session_id: Option<String>,
+    pub(crate) replaced_protocol: Option<u32>,
     outgoing: Option<SyncSender<Outgoing>>,
     writer: Option<JoinHandle<()>>,
     flushing: Option<Receiver<io::Result<()>>>,
@@ -150,6 +151,7 @@ impl SshConnection {
         Ok(Self {
             process,
             session_id: None,
+            replaced_protocol: None,
             outgoing: Some(outgoing),
             writer: Some(writer),
             flushing: None,
@@ -166,6 +168,10 @@ impl SshConnection {
 
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    pub fn replaced_protocol(&self) -> Option<u32> {
+        self.replaced_protocol
     }
 
     pub fn wait_for_exit(&mut self, timeout: Duration) -> io::Result<bool> {

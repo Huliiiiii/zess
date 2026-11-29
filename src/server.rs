@@ -162,8 +162,7 @@ impl SessionManager {
         )
     }
 
-    fn handshake(&self, stream: &mut Stream) -> Result<()> {
-        let version = VersionInfo::new(self.build_id()?);
+    fn handshake_as(&self, stream: &mut Stream, version: &VersionInfo) -> Result<()> {
         self.request_on(
             stream,
             ClientMessage::Hello {
@@ -176,6 +175,11 @@ impl SessionManager {
             }
             _ => Err(anyhow::anyhow!("unexpected server handshake")),
         })
+    }
+
+    fn handshake(&self, stream: &mut Stream) -> Result<()> {
+        let version = VersionInfo::new(self.build_id()?);
+        self.handshake_as(stream, &version)
     }
 
     fn request_on(&self, stream: &mut Stream, message: ClientMessage) -> Result<ServerMessage> {
@@ -388,6 +392,23 @@ impl SessionManager {
             .into_iter()
             .filter(|info| Path::new(&info.workspace) == workspace)
             .collect())
+    }
+
+    pub(crate) fn session_at(
+        &self,
+        endpoint: &Path,
+        id: SessionId,
+    ) -> Result<SessionTarget, ConnectionError> {
+        let endpoint = self
+            .ipc
+            .discover()
+            .map_err(ConnectionError::retryable)?
+            .into_iter()
+            .find(|candidate| candidate.as_path() == endpoint)
+            .ok_or_else(|| {
+                ConnectionError::non_retryable(anyhow!("session {} is no longer available", id.0))
+            })?;
+        Ok(SessionTarget::Instance { endpoint, id })
     }
 
     pub fn resolve(&self, id: &str) -> Result<SessionTarget, ConnectionError> {
@@ -835,6 +856,139 @@ impl SessionManager {
         Ok((stream, info, process))
     }
 
+    fn wait_for_stop(&self, process: &dyn ProcessStop) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.check_cancellation()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("timed out waiting for server process to exit");
+            }
+            if process.wait(remaining.min(Duration::from_millis(50)))? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn stop_legacy_idle_session(
+        &self,
+        endpoint: &SocketPath,
+        mut guard: Stream,
+        info: &SessionInfo,
+        process: &dyn ProcessStop,
+        version: &VersionInfo,
+    ) -> Result<()> {
+        let mut stop = self.reconnect_peer(endpoint, process, "replace")?;
+        self.handshake_as(&mut stop, version)?;
+        self.handshake_as(&mut guard, version)?;
+        // Protocol 4 Stop checks for unsaved buffers but permits stopping an attached
+        // client. Hold its exclusive attachment until Stop has entered shutdown.
+        match self.request_on(
+            &mut guard,
+            ClientMessage::Attach {
+                expected_session: Some(info.session_id.clone()),
+                client_id: format!("zess-ssh-replacement-{}", self.host.process_id()),
+                width: 80,
+                height: 24,
+                files: Vec::new(),
+                initial_documents: false,
+            },
+        )? {
+            ServerMessage::Attached {
+                server_instance, ..
+            } if server_instance == info.server_instance => {}
+            ServerMessage::Rejected { reason } => bail!("{reason}"),
+            _ => bail!("unexpected attachment response from {}", endpoint.display()),
+        }
+        match self.request_on(&mut stop, ClientMessage::Stop { force: false })? {
+            ServerMessage::Exited => {}
+            ServerMessage::Rejected { .. } => {
+                bail!(
+                    "the session has unsaved changes. Save them with a protocol 4 client, detach, and retry"
+                )
+            }
+            _ => bail!("unexpected management response from {}", endpoint.display()),
+        }
+        drop(guard);
+        self.wait_for_stop(process)
+    }
+
+    fn force_stop_legacy_session(
+        &self,
+        endpoint: &SocketPath,
+        info: &SessionInfo,
+        process: &dyn ProcessStop,
+        version: &VersionInfo,
+    ) -> Result<()> {
+        let status = self.reconnect_peer(endpoint, process, "confirm replacement")?;
+        let current = self.status_on(endpoint, status)?;
+        ensure!(
+            current.session_id == info.session_id
+                && current.server_instance == info.server_instance,
+            "session {} changed while awaiting confirmation",
+            info.session_id.0
+        );
+        let mut stop = self.reconnect_peer(endpoint, process, "replace")?;
+        self.handshake_as(&mut stop, version)?;
+        match self.request_on(&mut stop, ClientMessage::Stop { force: true })? {
+            ServerMessage::Exited => self.wait_for_stop(process),
+            ServerMessage::Rejected { reason } => bail!("{reason}"),
+            _ => bail!("unexpected management response from {}", endpoint.display()),
+        }
+    }
+
+    pub(crate) fn connect_or_replace_selected(
+        &self,
+        target: &SessionTarget,
+        config: Option<&Path>,
+        confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
+    ) -> Result<(Stream, SessionInfo, Box<dyn ProcessStop>, Option<u32>), ConnectionError> {
+        let (stream, info, process) = self.connect_selected(target)?;
+        let local = VersionInfo::new(self.build_id().map_err(ConnectionError::retryable)?);
+        let Err(mismatch) = local.check_compatible(&info.version) else {
+            return Ok((stream, info, process, None));
+        };
+        let protocol = info.version.protocol_version;
+        let label = info.name.as_deref().unwrap_or(&info.id);
+        if protocol != 4 {
+            return Err(ConnectionError::from(mismatch).context(format!(
+                "Cannot automatically replace session {label}. Use a matching client to attach or stop it on the remote host"
+            )));
+        }
+        let workspace = self
+            .filesystem
+            .canonicalize(Path::new(&info.workspace))
+            .context("open server workspace")
+            .map_err(ConnectionError::non_retryable)?;
+        let endpoint = target.endpoint();
+        let version = VersionInfo {
+            protocol_version: protocol,
+            build_id: local.build_id,
+        };
+        let stopped = if info.attached || info.modified {
+            drop(stream);
+            if !confirm(&info)? {
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "Restart of session {label} cancelled"
+                )));
+            }
+            self.force_stop_legacy_session(endpoint, &info, process.as_ref(), &version)
+        } else {
+            self.stop_legacy_idle_session(endpoint, stream, &info, process.as_ref(), &version)
+        };
+        stopped
+            .with_context(|| format!("Could not replace session {label} using protocol {protocol}"))
+            .map_err(ConnectionError::non_retryable)?;
+        let replacement = self
+            .start_named(&workspace, endpoint, config, &[], info.name.as_deref())
+            .with_context(|| format!("Session {label} stopped. Could not start its replacement"))
+            .map_err(ConnectionError::non_retryable)?;
+        let (stream, replacement, process) =
+            self.connect_selected(&SessionTarget::instance(replacement))?;
+        self.check_protocol(&replacement.version)?;
+        Ok((stream, replacement, process, Some(protocol)))
+    }
+
     fn stop_on(
         &self,
         endpoint: &SocketPath,
@@ -859,17 +1013,7 @@ impl SessionManager {
             }
             Err(error) => return Err(error),
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            self.check_cancellation()?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!("timed out waiting for server process to exit");
-            }
-            if process.wait(remaining.min(Duration::from_millis(50)))? {
-                return Ok(());
-            }
-        }
+        self.wait_for_stop(process)
     }
 
     pub fn stop(&self, endpoint: &SocketPath, force: bool) -> Result<()> {
