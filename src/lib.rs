@@ -12,6 +12,7 @@ use crate::server::{DaemonStartup, STARTUP_NOTIFY_ARG, SessionTarget};
 
 mod remote;
 pub mod server;
+mod session_manager;
 
 enum LocalSessionTarget {
     Workspace {
@@ -114,6 +115,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
         Stop,
         Restart,
         New,
+        Manager,
         Grammar(GrammarAction),
     }
 
@@ -146,6 +148,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
             Some("attach") => Mode::Attach,
             Some("session") => match arguments.next().as_deref() {
                 Some("list") => Mode::List,
+                Some("manager") => Mode::Manager,
                 Some("new") => Mode::New,
                 Some("attach") => {
                     connect_by_id = true;
@@ -153,7 +156,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
                 }
                 Some("stop") => Mode::Stop,
                 Some("restart") => Mode::Restart,
-                _ => bail!("usage: zess session list|new|attach|stop|restart [OPTIONS]"),
+                _ => bail!("usage: zess session manager|list|new|attach|stop|restart [OPTIONS]"),
             },
             _ => unreachable!(),
         };
@@ -169,7 +172,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
         match argument.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nCtrl-z detaches; :q exits when only a clean scratch remains.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
+                    "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nCtrl-z detaches; :q exits when only a clean scratch remains.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
                 );
                 return Ok(());
             }
@@ -274,6 +277,29 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
             _ if argument.starts_with('-') => bail!("unknown option {argument}"),
             _ => files.push(PathBuf::from(argument)),
         }
+    }
+    if mode == Mode::Manager {
+        if json
+            || !files.is_empty()
+            || socket.is_some()
+            || session_id.is_some()
+            || ssh_address.is_some()
+            || ssh_host.is_some()
+            || ssh_port.is_some()
+            || ssh_user.is_some()
+            || ssh_identity.is_some()
+            || ssh_config.is_some()
+            || ssh_jump.is_some()
+            || remote_workspace.is_some()
+        {
+            bail!("usage: zess session manager [--workspace DIR] [--config FILE]");
+        }
+        let workspace = match workspace {
+            Some(path) => path,
+            None => NativePlatform.current_dir()?,
+        };
+        let config = config.or_else(|| default_config(&NativeFileSystem, &NativePlatform));
+        return session_manager::run(server::SessionManager::native(), workspace, config);
     }
     let workspace_given = workspace.is_some();
     if let Some(address) = ssh_address.as_deref() {
@@ -446,7 +472,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
                 );
                 zess_terminal::run_connection(factory, &files)
             }
-            Mode::Grammar(_) => unreachable!(),
+            Mode::Manager | Mode::Grammar(_) => unreachable!(),
         };
     }
     if ssh_port.is_some()

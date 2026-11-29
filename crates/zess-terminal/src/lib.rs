@@ -888,6 +888,203 @@ fn sanitize(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+struct TerminalRow<'a> {
+    spans: &'a [Span],
+    text: Vec<Cow<'a, str>>,
+    styles: &'a HashMap<String, TextStyle>,
+}
+
+impl<'a> TerminalRow<'a> {
+    fn new(row: Option<&'a FrameRow>, styles: &'a HashMap<String, TextStyle>) -> Self {
+        let spans = row.map_or(&[][..], |row| row.spans.as_slice());
+        let text = spans.iter().map(|span| sanitize(&span.text)).collect();
+        Self {
+            spans,
+            text,
+            styles,
+        }
+    }
+
+    fn style(&self, span: &Span) -> TextStyle {
+        let resolve = |role: &str| style::resolve_in(role, self.styles);
+        let base = span.base_style.as_deref().map(resolve).unwrap_or_default();
+        base.patch(&resolve(&span.style))
+    }
+
+    fn unchanged_prefix(&self, previous: &Self, width: u16, same_styles: bool) -> (usize, u16) {
+        let mut shared_bytes = 0;
+        for ((span, text), (old_span, old_text)) in self
+            .spans
+            .iter()
+            .zip(&self.text)
+            .zip(previous.spans.iter().zip(&previous.text))
+        {
+            let same_roles = span.style == old_span.style && span.base_style == old_span.base_style;
+            if !(same_styles && same_roles) && self.style(span) != previous.style(old_span) {
+                break;
+            }
+            if text == old_text {
+                shared_bytes += text.len();
+                continue;
+            }
+            shared_bytes += text
+                .bytes()
+                .zip(old_text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            break;
+        }
+        if shared_bytes == 0 {
+            return (0, 0);
+        }
+        if self
+            .text
+            .iter()
+            .chain(&previous.text)
+            .all(|part| part.is_ascii())
+        {
+            let columns = shared_bytes.min(usize::from(width));
+            return (columns, columns as u16);
+        }
+
+        let current = self.text.concat();
+        let previous = previous.text.concat();
+        let mut current = current.graphemes(true);
+        let mut previous = previous.graphemes(true);
+        let mut bytes = 0;
+        let mut columns = 0;
+        loop {
+            let current = current.next();
+            let previous = previous.next();
+            // A standalone zero-width grapheme can affect its preceding cell.
+            if current
+                .into_iter()
+                .chain(previous)
+                .any(|text| text.width() == 0)
+            {
+                return (0, 0);
+            }
+            let (Some(current), Some(previous)) = (current, previous) else {
+                break;
+            };
+            let size = current.width();
+            if current != previous
+                || bytes + current.len() > shared_bytes
+                || columns + size > usize::from(width)
+            {
+                break;
+            }
+            bytes += current.len();
+            columns += size;
+        }
+        (bytes, columns as u16)
+    }
+
+    fn write(&self, stdout: &mut impl Write, width: u16, skip: usize) -> Result<u16> {
+        let (bytes, columns) = fitting_prefix(
+            self.text.iter().map(|text| text.as_ref()),
+            usize::from(width),
+        );
+        let mut start = 0;
+        for (span, text) in self.spans.iter().zip(&self.text) {
+            if start >= bytes {
+                break;
+            }
+            let end = start + text.len();
+            let visible_start = start.max(skip);
+            let visible_end = end.min(bytes);
+            if visible_start < visible_end {
+                let span_start = visible_start - start;
+                let span_end = visible_end - start;
+                style::apply(stdout, &self.style(span))?;
+                queue!(stdout, Print(&text[span_start..span_end]))?;
+            }
+            start = end;
+        }
+        queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
+        Ok(columns as u16)
+    }
+}
+
+/// Incrementally presents rows within a fixed terminal area starting at the top left.
+#[derive(Default)]
+pub struct TerminalRows {
+    size: (u16, u16),
+    rows: Vec<FrameRow>,
+    styles: HashMap<String, TextStyle>,
+}
+
+impl TerminalRows {
+    fn write(
+        &mut self,
+        stdout: &mut impl Write,
+        rows: &[FrameRow],
+        styles: &HashMap<String, TextStyle>,
+        (width, height): (u16, u16),
+    ) -> Result<()> {
+        let same_size = self.size == (width, height);
+        let same_styles = same_size && self.styles == *styles;
+
+        for row in 0..height {
+            let current_row = rows.get(usize::from(row));
+            let old_row = self.rows.get(usize::from(row));
+            if same_styles && current_row == old_row {
+                continue;
+            }
+
+            let current = TerminalRow::new(current_row, styles);
+            let (skip, column) = if same_size {
+                let old = TerminalRow::new(old_row, &self.styles);
+                current.unchanged_prefix(&old, width, same_styles)
+            } else {
+                (0, 0)
+            };
+            if column == width && width != 0 {
+                continue;
+            }
+            queue!(stdout, MoveTo(column, row))?;
+            if column == 0 {
+                queue!(
+                    stdout,
+                    SetAttribute(Attribute::Reset),
+                    ResetColor,
+                    Clear(ClearType::CurrentLine)
+                )?;
+            }
+            let columns = current.write(stdout, width, skip)?;
+            if column != 0 && columns < width {
+                queue!(stdout, Clear(ClearType::UntilNewLine))?;
+            }
+        }
+
+        self.size = (width, height);
+        self.rows.clear();
+        self.rows.extend_from_slice(rows);
+        self.styles.clone_from(styles);
+        Ok(())
+    }
+
+    /// Presents a complete terminal screen using row styles.
+    pub fn present(
+        &mut self,
+        stdout: &mut impl Write,
+        rows: &[FrameRow],
+        styles: &HashMap<String, TextStyle>,
+        size: (u16, u16),
+    ) -> Result<()> {
+        if self.size == size && self.rows == rows && self.styles == *styles {
+            return Ok(());
+        }
+
+        let mut previous = std::mem::take(self);
+        stdout
+            .sync_update(|stdout| previous.write(stdout, rows, styles, size))
+            .context("flush terminal rows")??;
+        *self = previous;
+        Ok(())
+    }
+}
+
 #[derive(PartialEq)]
 struct TerminalFooter {
     left: String,
@@ -896,7 +1093,7 @@ struct TerminalFooter {
 
 struct PresentedFrame {
     size: (u16, u16),
-    frame: Frame,
+    body: TerminalRows,
     footer: TerminalFooter,
 }
 
@@ -2080,125 +2277,6 @@ fn encode_key(event: KeyEvent) -> Option<String> {
     Some(key)
 }
 
-struct TerminalRow<'a> {
-    spans: &'a [Span],
-    text: Vec<Cow<'a, str>>,
-    styles: &'a HashMap<String, TextStyle>,
-}
-
-impl<'a> TerminalRow<'a> {
-    fn new(row: Option<&'a FrameRow>, styles: &'a HashMap<String, TextStyle>) -> Self {
-        let spans = row.map_or(&[][..], |row| row.spans.as_slice());
-        let text = spans.iter().map(|span| sanitize(&span.text)).collect();
-        Self {
-            spans,
-            text,
-            styles,
-        }
-    }
-
-    fn style(&self, span: &Span) -> TextStyle {
-        let resolve = |role: &str| style::resolve_in(role, self.styles);
-        let base = span.base_style.as_deref().map(resolve).unwrap_or_default();
-        base.patch(&resolve(&span.style))
-    }
-
-    fn unchanged_prefix(&self, previous: &Self, width: u16, same_styles: bool) -> (usize, u16) {
-        let mut shared_bytes = 0;
-        for ((span, text), (old_span, old_text)) in self
-            .spans
-            .iter()
-            .zip(&self.text)
-            .zip(previous.spans.iter().zip(&previous.text))
-        {
-            let same_roles = span.style == old_span.style && span.base_style == old_span.base_style;
-            if !(same_styles && same_roles) && self.style(span) != previous.style(old_span) {
-                break;
-            }
-            if text == old_text {
-                shared_bytes += text.len();
-                continue;
-            }
-            shared_bytes += text
-                .bytes()
-                .zip(old_text.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            break;
-        }
-        if shared_bytes == 0 {
-            return (0, 0);
-        }
-        if self
-            .text
-            .iter()
-            .chain(&previous.text)
-            .all(|part| part.is_ascii())
-        {
-            let columns = shared_bytes.min(usize::from(width));
-            return (columns, columns as u16);
-        }
-
-        let current = self.text.concat();
-        let previous = previous.text.concat();
-        let mut current = current.graphemes(true);
-        let mut previous = previous.graphemes(true);
-        let mut bytes = 0;
-        let mut columns = 0;
-        loop {
-            let current = current.next();
-            let previous = previous.next();
-            // A standalone zero-width grapheme can affect its preceding cell.
-            if current
-                .into_iter()
-                .chain(previous)
-                .any(|text| text.width() == 0)
-            {
-                return (0, 0);
-            }
-            let (Some(current), Some(previous)) = (current, previous) else {
-                break;
-            };
-            let size = current.width();
-            if current != previous
-                || bytes + current.len() > shared_bytes
-                || columns + size > usize::from(width)
-            {
-                break;
-            }
-            bytes += current.len();
-            columns += size;
-        }
-        (bytes, columns as u16)
-    }
-
-    fn write(&self, stdout: &mut impl Write, width: u16, skip: usize) -> Result<u16> {
-        let (bytes, columns) = fitting_prefix(
-            self.text.iter().map(|text| text.as_ref()),
-            usize::from(width),
-        );
-        let mut start = 0;
-        for (span, text) in self.spans.iter().zip(&self.text) {
-            if start >= bytes {
-                break;
-            }
-            let end = start + text.len();
-            let visible_start = start.max(skip);
-            let visible_end = end.min(bytes);
-            if visible_start < visible_end {
-                style::apply(stdout, &self.style(span))?;
-                queue!(
-                    stdout,
-                    Print(&text[visible_start - start..visible_end - start])
-                )?;
-            }
-            start = end;
-        }
-        queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
-        Ok(columns as u16)
-    }
-}
-
 fn clip_to_width(text: &str, maximum: usize) -> (&str, usize) {
     let (bytes, columns) = fitting_prefix(std::iter::once(text), maximum);
     (&text[..bytes], columns)
@@ -2247,10 +2325,11 @@ fn render(
     notice: Option<&str>,
     presented: &mut Option<PresentedFrame>,
 ) -> Result<()> {
-    let previous = presented.take().filter(|old| old.size == (width, height));
-    let same_styles = previous
-        .as_ref()
-        .is_some_and(|old| old.frame.styles == frame.styles);
+    let mut previous = presented.take().filter(|old| old.size == (width, height));
+    let mut body = previous
+        .as_mut()
+        .map(|old| std::mem::take(&mut old.body))
+        .unwrap_or_default();
     let on_prompt = frame
         .cursor
         .is_some_and(|(_, y)| y == frame.height.saturating_sub(1));
@@ -2259,37 +2338,12 @@ fn render(
 
     stdout
         .sync_update(|mut stdout| {
-            let body_rows = height.saturating_sub(1) as usize;
-
-            for row in 0..body_rows {
-                let current_row = frame.rows.get(row);
-                let old_row = previous.as_ref().and_then(|old| old.frame.rows.get(row));
-                if same_styles && current_row == old_row {
-                    continue;
-                }
-
-                let current = TerminalRow::new(current_row, &frame.styles);
-                let (skip, column) = previous.as_ref().map_or((0, 0), |old| {
-                    let old = TerminalRow::new(old_row, &old.frame.styles);
-                    current.unchanged_prefix(&old, width, same_styles)
-                });
-                if column == width && width != 0 {
-                    continue;
-                }
-                queue!(stdout, MoveTo(column, row as u16))?;
-                if column == 0 {
-                    queue!(
-                        stdout,
-                        SetAttribute(Attribute::Reset),
-                        ResetColor,
-                        Clear(ClearType::CurrentLine)
-                    )?;
-                }
-                let columns = current.write(&mut stdout, width, skip)?;
-                if column != 0 && columns < width {
-                    queue!(stdout, Clear(ClearType::UntilNewLine))?;
-                }
-            }
+            body.write(
+                &mut stdout,
+                &frame.rows,
+                &frame.styles,
+                (width, height.saturating_sub(1)),
+            )?;
 
             if height > 0 && !same_footer {
                 queue!(
@@ -2333,7 +2387,7 @@ fn render(
 
     *presented = Some(PresentedFrame {
         size: (width, height),
-        frame: frame.clone(),
+        body,
         footer,
     });
     Ok(())
