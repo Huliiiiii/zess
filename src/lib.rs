@@ -5,11 +5,13 @@ use zess_ipc::{LocalIpc, NativeLocalIpc, SocketPath, framing, platform::take_sta
 use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
 use zess_protocol::ConnectionError;
 use zess_remote::{SshTarget, StopTarget};
-use zess_session::{Session, SessionLifetime};
+use zess_session::Session;
 use zess_text::runtime::{GrammarToolchain, NativeGrammarToolchain};
 
+use crate::cli::{Command, EditorArgs, GrammarAction, Mode, SSH_USAGE, SshCommand};
 use crate::server::{DaemonStartup, STARTUP_NOTIFY_ARG, SessionTarget};
 
+mod cli;
 mod remote;
 pub mod server;
 mod session_manager;
@@ -84,257 +86,58 @@ impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
     }
 }
 
-fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
-    match initial.first().map(String::as_str) {
-        Some(zess_terminal::CLIPBOARD_HELPER_ARG) => {
-            return zess_terminal::run_clipboard_helper(
-                initial.get(1).context("clipboard operation missing")?,
-            );
-        }
-        Some("remote-proxy") => {
-            return remote::serve_proxy(
-                server::SessionManager::native(),
-                Arc::new(NativeFileSystem),
+fn remote_options(target: SshTarget) -> Result<remote::RemoteOptions> {
+    let bootstrap: Arc<dyn zess_remote::ServerBootstrap> = if zess_build::RELEASE_VERSION.is_some()
+    {
+        let filesystem = Arc::new(NativeFileSystem);
+        Arc::new(zess_remote::SshBootstrap {
+            artifacts: Arc::new(zess_remote::GithubReleaseArtifacts::new(
+                env!("CARGO_PKG_REPOSITORY")
+                    .strip_prefix("https://github.com/")
+                    .context("repository must be on GitHub")?
+                    .trim_end_matches(".git"),
+                filesystem.clone(),
                 Arc::new(NativePlatform),
-            );
-        }
-        _ => {}
-    }
-    #[derive(PartialEq)]
-    enum GrammarAction {
-        Fetch,
-        Build,
-    }
+            )),
+            filesystem,
+        })
+    } else {
+        Arc::new(zess_remote::InstalledSshBootstrap)
+    };
+    Ok(remote::RemoteOptions { target, bootstrap })
+}
 
-    #[derive(PartialEq)]
-    enum Mode {
-        Edit,
-        Attach,
-        Server,
-        List,
-        Stop,
-        Restart,
-        New,
-        Manager,
-        Grammar(GrammarAction),
-    }
+fn connect_remote(
+    remote: remote::RemoteOptions,
+    selection: remote::RemoteSelection,
+    files: &[PathBuf],
+) -> Result<()> {
+    let factory = remote.connection_factory(
+        selection,
+        Arc::new(NativeLocalIpc),
+        NativePlatform.current_exe()?,
+    );
+    zess_terminal::run_connection(factory, files)
+}
 
-    let mut mode = Mode::Edit;
-    let mut workspace = None;
-    let mut socket = None;
-    let mut config = None;
-    let mut files = Vec::new();
-    let mut force = false;
-    let mut json = false;
-    let mut session_id = None;
-    let mut session_name = None;
-    let mut session_lifetime = SessionLifetime::Retained;
-    let mut connect_by_id = false;
-    let mut ssh_host = None;
-    let mut ssh_port = None;
-    let mut ssh_user = None;
-    let mut ssh_identity = None;
-    let mut ssh_config = None;
-    let mut ssh_jump = None;
-    let mut remote_workspace = None;
-    let mut ssh_address = None;
-    let mut arguments = initial.into_iter().peekable();
-    if arguments
-        .peek()
-        .is_some_and(|arg| matches!(arg.as_str(), "server" | "attach" | "session"))
-    {
-        mode = match arguments.next().as_deref() {
-            Some("server") => Mode::Server,
-            Some("attach") => Mode::Attach,
-            Some("session") => match arguments.next().as_deref() {
-                Some("list") => Mode::List,
-                Some("manager") => Mode::Manager,
-                Some("new") => Mode::New,
-                Some("attach") => {
-                    connect_by_id = true;
-                    Mode::Attach
-                }
-                Some("stop") => Mode::Stop,
-                Some("restart") => Mode::Restart,
-                _ => bail!("usage: zess session manager|list|new|attach|stop|restart [OPTIONS]"),
-            },
-            _ => unreachable!(),
-        };
-    }
-    if mode == Mode::Server
-        && arguments
-            .peek()
-            .is_some_and(|arg| matches!(arg.as_str(), "start" | "list" | "stop" | "restart"))
-    {
-        bail!("use zess session new|list|stop|restart");
-    }
-    while let Some(argument) = arguments.next() {
-        match argument.as_str() {
-            "--help" | "-h" => {
-                println!(
-                    "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nCtrl-z detaches; :q exits when only a clean scratch remains.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
-                );
-                return Ok(());
-            }
-            "--version" | "-V" => {
-                println!("zess {}", zess_build::version());
-                return Ok(());
-            }
-            "--json" => json = true,
-            "--session" => {
-                if session_id
-                    .replace(arguments.next().context("--session needs an ID")?)
-                    .is_some()
-                {
-                    bail!("select a session once, by ID or --session");
-                }
-            }
-            "--ssh" => {
-                ssh_host = Some(
-                    arguments
-                        .next()
-                        .context("--ssh needs a host or SSH alias")?,
-                )
-            }
-            "--ssh-port" => {
-                ssh_port = Some(
-                    arguments
-                        .next()
-                        .context("--ssh-port needs a port")?
-                        .parse()
-                        .context("invalid SSH port")?,
-                )
-            }
-            "--ssh-user" => ssh_user = Some(arguments.next().context("--ssh-user needs a user")?),
-            "--ssh-identity" => {
-                ssh_identity = Some(PathBuf::from(
-                    arguments.next().context("--ssh-identity needs a path")?,
-                ))
-            }
-            "--ssh-config" => {
-                ssh_config = Some(PathBuf::from(
-                    arguments.next().context("--ssh-config needs a path")?,
-                ))
-            }
-            "--ssh-jump" => ssh_jump = Some(arguments.next().context("--ssh-jump needs a host")?),
-            "--remote-workspace" => {
-                let path = arguments
-                    .next()
-                    .context("--remote-workspace needs a path")?;
-                if remote_workspace.replace(path).is_some() {
-                    bail!("select a remote workspace once");
-                }
-            }
-            "--pending-attach" if mode == Mode::Server => {
-                session_lifetime = SessionLifetime::Pending;
-            }
-            "--session-name" if mode == Mode::Server => {
-                session_name = Some(arguments.next().context("--session-name needs a name")?)
-            }
-            "--workspace" => {
-                if workspace.is_some() {
-                    bail!("select a workspace once");
-                }
-                workspace = Some(PathBuf::from(
-                    arguments.next().context("--workspace needs a directory")?,
-                ));
-            }
-            "--socket" => {
-                let path = arguments.next().context("--socket needs a path")?;
-                if socket
-                    .replace(SocketPath::from(PathBuf::from(path)))
-                    .is_some()
-                {
-                    bail!("select a socket once");
-                }
-            }
-            "--config" => {
-                config = Some(PathBuf::from(
-                    arguments.next().context("--config needs a file")?,
-                ))
-            }
-            "--grammar" => {
-                if mode != Mode::Edit {
-                    bail!("--grammar cannot be combined with another mode");
-                }
-                let action = match arguments.next().as_deref() {
-                    Some("fetch") => GrammarAction::Fetch,
-                    Some("build") => GrammarAction::Build,
-                    _ => bail!("usage: zess --grammar fetch|build [GRAMMARS...]"),
-                };
-                mode = Mode::Grammar(action);
-            }
-            "--force" if matches!(mode, Mode::Stop | Mode::Restart) => force = true,
-            "--" => {
-                files.extend(arguments.map(PathBuf::from));
-                break;
-            }
-            _ if argument.starts_with("ssh://") => {
-                if ssh_address.replace(argument).is_some() {
-                    bail!("only one SSH address may be specified");
-                }
-            }
-            _ if argument.starts_with('-') => bail!("unknown option {argument}"),
-            _ => files.push(PathBuf::from(argument)),
-        }
-    }
-    if mode == Mode::Manager {
-        if json
-            || !files.is_empty()
-            || socket.is_some()
-            || session_id.is_some()
-            || ssh_address.is_some()
-            || ssh_host.is_some()
-            || ssh_port.is_some()
-            || ssh_user.is_some()
-            || ssh_identity.is_some()
-            || ssh_config.is_some()
-            || ssh_jump.is_some()
-            || remote_workspace.is_some()
-        {
-            bail!("usage: zess session manager [--workspace DIR] [--config FILE]");
-        }
-        let workspace = match workspace {
-            Some(path) => path,
-            None => NativePlatform.current_dir()?,
-        };
-        let config = config.or_else(|| default_config(&NativeFileSystem, &NativePlatform));
-        return session_manager::run(server::SessionManager::native(), workspace, config);
-    }
+fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
+    let EditorArgs {
+        mode,
+        workspace,
+        socket,
+        config,
+        mut files,
+        force,
+        json,
+        session_id,
+        session_name,
+        session_lifetime,
+        ssh_host,
+        ssh_options,
+        remote_workspace,
+    } = args;
+
     let workspace_given = workspace.is_some();
-    if let Some(address) = ssh_address.as_deref() {
-        let address = remote::SshAddress::parse(address)?;
-        if ssh_host.as_deref().is_some_and(|host| host != address.host)
-            || ssh_user
-                .as_deref()
-                .zip(address.user)
-                .is_some_and(|(explicit, parsed)| explicit != parsed)
-            || ssh_port
-                .zip(address.port)
-                .is_some_and(|(explicit, parsed)| explicit != parsed)
-        {
-            bail!("SSH address conflicts with explicit SSH options");
-        }
-        if remote_workspace
-            .as_deref()
-            .is_some_and(|path| path != address.workspace)
-            || workspace
-                .as_ref()
-                .is_some_and(|path| path.to_str() != Some(address.workspace))
-        {
-            bail!("SSH address conflicts with the specified workspace");
-        }
-        ssh_host = Some(address.host.to_owned());
-        ssh_user = ssh_user.or_else(|| address.user.map(str::to_owned));
-        ssh_port = ssh_port.or(address.port);
-        remote_workspace = Some(address.workspace.to_owned());
-    }
-    if connect_by_id && session_id.is_none() && !files.is_empty() {
-        session_id = Some(remote::path_string(&files.remove(0))?);
-    }
-    if mode == Mode::Edit && session_id.is_some() {
-        mode = Mode::Attach;
-    }
     let workspace_selected = || workspace_given || remote_workspace.is_some();
     let management_id = if matches!(mode, Mode::Stop | Mode::Restart) {
         if files.len() > 1 || (session_id.is_some() && !files.is_empty()) {
@@ -362,31 +165,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
         if socket.is_some() || matches!(mode, Mode::Grammar(_)) {
             bail!("SSH sessions select their remote endpoint by workspace or --session");
         }
-        let mut target = SshTarget::new(ssh_host);
-        target.port = ssh_port;
-        target.user = ssh_user;
-        target.identity_file = ssh_identity;
-        target.config_file = ssh_config;
-        target.jump_host = ssh_jump;
-        let filesystem = Arc::new(NativeFileSystem);
-        let host = Arc::new(NativePlatform);
-        let bootstrap: Arc<dyn zess_remote::ServerBootstrap> =
-            if zess_build::RELEASE_VERSION.is_some() {
-                Arc::new(zess_remote::SshBootstrap {
-                    artifacts: Arc::new(zess_remote::GithubReleaseArtifacts::new(
-                        env!("CARGO_PKG_REPOSITORY")
-                            .strip_prefix("https://github.com/")
-                            .context("repository must be on GitHub")?
-                            .trim_end_matches(".git"),
-                        filesystem.clone(),
-                        host.clone(),
-                    )),
-                    filesystem: filesystem.clone(),
-                })
-            } else {
-                Arc::new(zess_remote::InstalledSshBootstrap)
-            };
-        let remote = remote::RemoteOptions { target, bootstrap };
+        let remote = remote_options(ssh_options.target(ssh_host))?;
         let remote_workspace_given = workspace_selected();
         if let Some(remote_workspace) = &remote_workspace
             && workspace
@@ -467,23 +246,12 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
                         attach_only: mode == Mode::Attach,
                     }
                 };
-                let factory = remote.connection_factory(
-                    selection,
-                    Arc::new(NativeLocalIpc),
-                    host.current_exe()?,
-                );
-                zess_terminal::run_connection(factory, &files)
+                connect_remote(remote, selection, &files)
             }
             Mode::Manager | Mode::Grammar(_) => unreachable!(),
         };
     }
-    if ssh_port.is_some()
-        || ssh_user.is_some()
-        || ssh_identity.is_some()
-        || ssh_config.is_some()
-        || ssh_jump.is_some()
-        || remote_workspace.is_some()
-    {
+    if !ssh_options.is_empty() || remote_workspace.is_some() {
         bail!("SSH connection options require --ssh HOST");
     }
     if let Mode::Grammar(action) = mode {
@@ -771,6 +539,47 @@ fn print_sessions(sessions: &[server::SessionInfo]) {
             if session.modified { "yes" } else { "no" },
             session.workspace
         );
+    }
+}
+
+fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
+    match cli::parse(initial)? {
+        Command::Clipboard(operation) => zess_terminal::run_clipboard_helper(&operation),
+        Command::Proxy => remote::serve_proxy(
+            server::SessionManager::native(),
+            Arc::new(NativeFileSystem),
+            Arc::new(NativePlatform),
+        ),
+        Command::Ssh(SshCommand {
+            target,
+            selection,
+            files,
+        }) => connect_remote(remote_options(target)?, selection, &files),
+        Command::Help => {
+            println!(
+                "Zess — terminal editor with Wisp plugins\n\nUsage: zess [OPTIONS] [FILES...]\n       {SSH_USAGE}\n       zess ssh://[USER@]HOST[:PORT]/WORKSPACE\n       zess session manager [--workspace DIR] [--config FILE]\n       zess session new [NAME] [OPTIONS]\n       zess session list [OPTIONS]\n       zess session attach [NAME|ID] [OPTIONS]\n       zess session stop [NAME|ID] [OPTIONS]\n       zess session restart [NAME|ID] [OPTIONS]\n\nOptions: --workspace DIR, --config FILE, --ssh HOST, --json\nSee zess ssh --help for SSH connection options.\nCtrl-z detaches; :q exits when only a clean scratch remains.\nRestart creates a fresh session and resets open buffers, layout and undo history.\nRelease clients deploy matching SSH servers. Development clients use a compatible Zess installed on the SSH host."
+            );
+            Ok(())
+        }
+        Command::SshHelp => {
+            println!(
+                "Usage: {SSH_USAGE}\n\nOptions: --ssh-port PORT, --ssh-user USER, --ssh-identity FILE, --ssh-config FILE, --ssh-jump HOST, --config FILE\nDIR defaults to . on the SSH host. --config applies when creating a session in DIR."
+            );
+            Ok(())
+        }
+        Command::Version => {
+            println!("zess {}", zess_build::version());
+            Ok(())
+        }
+        Command::SessionManager { workspace, config } => {
+            let workspace = match workspace {
+                Some(path) => path,
+                None => NativePlatform.current_dir()?,
+            };
+            let config = config.or_else(|| default_config(&NativeFileSystem, &NativePlatform));
+            session_manager::run(server::SessionManager::native(), workspace, config)
+        }
+        Command::Editor(args) => run_editor(args, startup),
     }
 }
 

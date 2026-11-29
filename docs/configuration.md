@@ -54,16 +54,20 @@ set-view-options! 'git : obj 'diff-pager : obj 'program "delta" 'args : list "--
 
 ## SSH
 
-以下编辑器启动与 attach 命令是互斥的连接方式；切换前先用 Ctrl-z 。
-
 ```sh
-zess ssh://my-host:/path/to/project
-zess ssh://my-host/path/to/project
+zess ssh my-host /path/to/project -- src/main.rs
+zess ssh --ssh-port 2222 alice@my-host 'project with spaces'
+zess ssh my-host --session review -- notes.txt
 zess session list --ssh my-host
-zess session attach --ssh my-host --session SESSION_ID
 ```
 
-SSH 地址接受 `ssh://[USER@]HOST[:PORT]/WORKSPACE`，HOST 可以是 SSH 配置别名。路径含空格时请为整个地址加引号。也可使用 `--ssh HOST --remote-workspace PATH`；两种方式使用本机 `ssh` 及其有效配置、known_hosts 和认证方式。主机密钥的确认与拒绝取决于该配置中的 [`StrictHostKeyChecking`](https://man.openbsd.org/ssh_config#StrictHostKeyChecking) 等选项。可用 `--ssh-config`、`--ssh-identity`、`--ssh-user`、`--ssh-port` 和 `--ssh-jump` 指定连接参数。远端登录和 shell 启动脚本不得向标准输出打印 banner。远端 workspace 默认是 `.`，文件参数和 `--config` 指向远端路径。
+`zess ssh [USER@]HOST [DIR]` 按远端工作区选择会话。`DIR` 默认是 `.`，相对目录从远端 SSH 代理的工作目录解析。没有匹配的会话时创建新会话，有多个匹配时显示选择器。`--config FILE` 指向创建会话时读取的远端配置。
+
+`zess ssh [USER@]HOST --session NAME|ID` 连接指定的现有会话。可使用会话名称或 `zess session list --ssh HOST` 显示的标识。使用 `--session` 时省略 `DIR` 和 `--config`。`--` 后可列出要打开的远端文件，相对文件路径从该会话的工作区解析。路径含空格时请加引号。
+
+HOST 可以是 SSH 配置别名。Zess 使用本机 `ssh` 及其有效配置、known_hosts 和认证方式。可用 `--ssh-config`、`--ssh-identity`、`--ssh-user`、`--ssh-port` 和 `--ssh-jump` 指定连接参数。主机密钥的确认与拒绝取决于该配置中的 [`StrictHostKeyChecking`](https://man.openbsd.org/ssh_config#StrictHostKeyChecking) 等选项。远端登录和 shell 启动脚本不得向标准输出打印 banner。
+
+`zess ssh://[USER@]HOST[:PORT]/WORKSPACE`、`zess --ssh HOST --remote-workspace PATH` 和 `zess session attach --ssh HOST --session NAME|ID` 仍可使用。打开本地名为 `ssh` 的文件可用 `zess -- ssh`。
 
 Zess 自动探测远端平台，支持 Linux x86-64 和 Windows x86-64。发布版客户端优先使用远端已校验的同版本服务端缓存。没有可用缓存时，客户端通过 HTTPS 下载对应的发布产物，再通过 SSH 上传和安装。
 
@@ -72,7 +76,7 @@ Zess 自动探测远端平台，支持 Linux x86-64 和 Windows x86-64。发布�
 从 Git 源码开发时，用 SSH 登录用户在远端 Zess 仓库根目录执行 `cargo install --path . --force`，然后在本地启动客户端。
 
 ```sh
-cargo run -- ssh://my-host/path/to/project
+cargo run -- ssh my-host /path/to/project
 ```
 
 开发版客户端优先查找远端的 `~/.cargo/bin/zess`（Windows 上是 `%USERPROFILE%\.cargo\bin\zess.exe`），再搜索非交互 SSH 命令的 PATH。自定义 Cargo 安装路径时，将其 bin 目录加入远端 SSH 的 PATH。
