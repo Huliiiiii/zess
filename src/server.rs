@@ -466,17 +466,34 @@ impl SessionManager {
         files: &[PathBuf],
         name: Option<&str>,
         lifetime: SessionLifetime,
-    ) -> Result<DaemonHandle> {
-        self.check_cancellation()?;
+    ) -> Result<DaemonHandle, ConnectionError> {
+        self.check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
         let workspace = self
             .filesystem
             .canonicalize(workspace)
-            .context("open workspace directory")?;
-        if self.inspect_existing(endpoint)?.is_some() {
-            bail!("session already exists at {}", endpoint.display());
+            .context("open workspace directory")
+            .map_err(ConnectionError::retryable)?;
+        if self
+            .inspect_existing(endpoint)
+            .map_err(ConnectionError::retryable)?
+            .is_some()
+        {
+            return Err(match (lifetime, name) {
+                (SessionLifetime::Pending, Some(name)) => {
+                    ConnectionError::non_retryable(anyhow!("a session named {name} already exists"))
+                }
+                _ => ConnectionError::retryable(anyhow!(
+                    "session already exists at {}",
+                    endpoint.display()
+                )),
+            });
         }
-        self.check_cancellation()?;
-        self.ipc.prepare(endpoint)?;
+        self.check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
+        self.ipc
+            .prepare(endpoint)
+            .map_err(ConnectionError::retryable)?;
         let mut args = vec![
             "server".into(),
             STARTUP_NOTIFY_ARG.into(),
@@ -497,16 +514,25 @@ impl SessionManager {
         args.push("--".into());
         args.extend(files.iter().map(|path| path.as_os_str().to_owned()));
         let specification = DaemonSpec {
-            program: self.host.current_exe()?,
+            program: self
+                .host
+                .current_exe()
+                .map_err(ConnectionError::retryable)?,
             args,
-            cwd: Some(self.host.current_dir()?),
+            cwd: Some(
+                self.host
+                    .current_dir()
+                    .map_err(ConnectionError::retryable)?,
+            ),
             log_path: self.ipc.log_path(endpoint),
             notify_startup: true,
         };
-        self.check_cancellation()?;
+        self.check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
         self.daemons
             .spawn(&specification)
             .context("start editor server")
+            .map_err(ConnectionError::retryable)
     }
 
     fn wait_for_daemon(
@@ -612,16 +638,68 @@ impl SessionManager {
         files: &[PathBuf],
         name: Option<&str>,
     ) -> Result<SessionInfo> {
+        let server = self
+            .launch(
+                workspace,
+                endpoint,
+                config,
+                files,
+                name,
+                SessionLifetime::Retained,
+            )
+            .map_err(ConnectionError::into_cause)?;
+        self.finish_start(workspace, endpoint, server, Ok)
+            .map_err(ConnectionError::into_cause)
+    }
+
+    fn start_pending(
+        &self,
+        workspace: &Path,
+        endpoint: &SocketPath,
+        config: Option<&Path>,
+        files: &[PathBuf],
+        name: Option<&str>,
+    ) -> Result<(Stream, SessionInfo), ConnectionError> {
         let server = self.launch(
             workspace,
             endpoint,
             config,
             files,
             name,
-            SessionLifetime::Retained,
+            SessionLifetime::Pending,
         )?;
-        self.finish_start(workspace, endpoint, server, Ok)
-            .map_err(ConnectionError::into_cause)
+        self.finish_start(workspace, endpoint, server, |started| {
+            if !started.pending {
+                return Err(ConnectionError::retryable(anyhow!(
+                    "the new session was published before its first attach"
+                )));
+            }
+            self.check_protocol(&started.version)?;
+            let mut stream = self.connect(endpoint).map_err(ConnectionError::retryable)?;
+            let claimed = Self::decode_status(
+                endpoint,
+                self.request_on(
+                    &mut stream,
+                    ClientMessage::ClaimPendingSession { pid: started.pid },
+                )
+                .map_err(ConnectionError::retryable)?,
+            )
+            .map_err(ConnectionError::retryable)?;
+            if !claimed.pending || claimed.server_instance != started.server_instance {
+                return Err(ConnectionError::retryable(anyhow!(
+                    "the provisional session changed while opening the workspace"
+                )));
+            }
+            stream
+                .set_read_timeout(None)
+                .map_err(ConnectionError::retryable)?;
+            stream
+                .set_write_timeout(None)
+                .map_err(ConnectionError::retryable)?;
+            self.check_cancellation()
+                .map_err(ConnectionError::non_retryable)?;
+            Ok((stream, claimed))
+        })
     }
 
     pub fn open_workspace(
@@ -667,48 +745,25 @@ impl SessionManager {
             return Ok((stream, info));
         }
 
-        let server = self
-            .launch(
-                &workspace,
-                endpoint,
-                config,
-                files,
-                None,
-                SessionLifetime::Pending,
-            )
+        self.start_pending(&workspace, endpoint, config, files, None)
+    }
+
+    pub fn create_named_for_attach(
+        &self,
+        name: &str,
+        workspace: &Path,
+        config: Option<&Path>,
+    ) -> Result<(Stream, SessionInfo), ConnectionError> {
+        if name.is_empty() {
+            return Err(ConnectionError::non_retryable(anyhow!(
+                "session name cannot be empty"
+            )));
+        }
+        let endpoint = self
+            .ipc
+            .by_id(ServerId::for_name(name))
             .map_err(ConnectionError::retryable)?;
-        self.finish_start(&workspace, endpoint, server, |started| {
-            if !started.pending {
-                return Err(ConnectionError::retryable(anyhow!(
-                    "the new session was published before its first attach"
-                )));
-            }
-            self.check_protocol(&started.version)?;
-            let mut stream = self.connect(endpoint).map_err(ConnectionError::retryable)?;
-            let claimed = Self::decode_status(
-                endpoint,
-                self.request_on(
-                    &mut stream,
-                    ClientMessage::ClaimPendingSession { pid: started.pid },
-                )
-                .map_err(ConnectionError::retryable)?,
-            )
-            .map_err(ConnectionError::retryable)?;
-            if !claimed.pending || claimed.server_instance != started.server_instance {
-                return Err(ConnectionError::retryable(anyhow!(
-                    "the provisional session changed while opening the workspace"
-                )));
-            }
-            stream
-                .set_read_timeout(None)
-                .map_err(ConnectionError::retryable)?;
-            stream
-                .set_write_timeout(None)
-                .map_err(ConnectionError::retryable)?;
-            self.check_cancellation()
-                .map_err(ConnectionError::non_retryable)?;
-            Ok((stream, claimed))
-        })
+        self.start_pending(workspace, &endpoint, config, &[], Some(name))
     }
 
     pub fn create(

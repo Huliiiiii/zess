@@ -20,7 +20,15 @@ pub use ssh::{Connector, SshConnector, SshTarget};
 use std::io::{BufRead, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use zess_protocol::Retriable;
+use zess_protocol::{Retriable, ServerMessage};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProxyHello {
+    #[serde(flatten)]
+    pub message: ServerMessage,
+    #[serde(default)]
+    pub create_and_attach: bool,
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +77,11 @@ pub enum ProxyOperation {
     Attach {
         workspace: String,
         files: Vec<String>,
+        config: Option<String>,
+    },
+    CreateAndAttach {
+        name: String,
+        workspace: String,
         config: Option<String>,
     },
     List,

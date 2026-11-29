@@ -216,6 +216,41 @@ fn ssh_rejects_a_proxy_without_an_advertised_protocol_version() -> Result<()> {
 }
 
 #[test]
+fn named_session_creation_requires_support_from_the_ssh_proxy() -> Result<()> {
+    let fixture = SshFixture::new()?;
+    let hello = serde_json::to_string(&ServerMessage::Hello {
+        version: VersionInfo::new("fixture-proxy"),
+    })?;
+    std::fs::write(
+        fixture.directory.path().join("zess"),
+        format!(
+            "#!/bin/sh\nset -eu\nIFS= read -r hello\nprintf '%s\\n' '{hello}'\nIFS= read -r request\nprintf '%s\\n' '{{\"status\":\"ready\",\"session_id\":\"fixture\"}}'\n"
+        ),
+    )?;
+    let mut connector = SshConnector {
+        bootstrap: std::sync::Arc::new(InstalledSshBootstrap),
+        target: fixture.target.clone(),
+        runner: SystemProcessRunner,
+        request: ProxyRequest::new(ProxyOperation::CreateAndAttach {
+            name: "review".to_owned(),
+            workspace: ".".to_owned(),
+            config: None,
+        }),
+    };
+    let error = connector
+        .connect()
+        .err()
+        .context("legacy proxy connected")?;
+    assert!(!error.is_retriable());
+    assert!(error.to_string().contains("Update Zess on the SSH host"));
+
+    connector.request = ProxyRequest::new(ProxyOperation::Status);
+    let connection = connector.connect()?;
+    assert_eq!(connection.session_id(), Some("fixture"));
+    Ok(())
+}
+
+#[test]
 fn ssh_preserves_the_retry_policy_reported_by_the_proxy() -> Result<()> {
     let fixture = SshFixture::new()?;
     let hello = serde_json::to_string(&ServerMessage::Hello {

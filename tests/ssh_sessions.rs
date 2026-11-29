@@ -172,8 +172,7 @@ fn an_ssh_address_after_double_dash_remains_a_positional_argument() -> Result<()
     Ok(())
 }
 
-#[test]
-fn a_disconnected_proxy_leaves_the_workspace_available_for_a_fresh_attach() -> Result<()> {
+fn check_first_attachment_cleanup(name: Option<&str>) -> Result<()> {
     let root = tempfile::tempdir()?;
     let runtime = root.path().join("runtime");
     let workspace = root.path().join("workspace");
@@ -220,23 +219,50 @@ fn a_disconnected_proxy_leaves_the_workspace_available_for_a_fresh_attach() -> R
         )?;
         let hello: ServerMessage = zess_remote::read_request(&mut output)?;
         ensure!(matches!(hello, ServerMessage::Hello { version: peer } if peer == version));
-        let operation = ProxyOperation::Attach {
-            workspace: workspace.to_str().unwrap().to_owned(),
-            files: Vec::new(),
-            config: None,
+        let workspace = workspace.to_str().unwrap().to_owned();
+        let operation = if let Some(name) = name {
+            ProxyOperation::CreateAndAttach {
+                name: name.to_owned(),
+                workspace,
+                config: None,
+            }
+        } else {
+            ProxyOperation::Attach {
+                workspace,
+                files: Vec::new(),
+                config: None,
+            }
         };
         zess_remote::write_request(&mut input, &ProxyRequest::new(operation))?;
+        let handshake = zess_remote::read_request(&mut output)?;
+        Ok((proxy, input, output, handshake))
+    };
+    let open_for_attach = || -> Result<_> {
+        let (proxy, input, output, handshake) = open()?;
         let zess_remote::ProxyHandshake::Ready {
             session_id: Some(id),
-        } = zess_remote::read_request(&mut output)?
+            ..
+        } = handshake
         else {
-            anyhow::bail!("proxy did not open the workspace");
+            anyhow::bail!("proxy did not create the session");
         };
         Ok((proxy, input, output, id))
     };
 
-    let (mut proxy, input, _output, abandoned_id) = open()?;
+    let (mut proxy, input, _output, abandoned_id) = open_for_attach()?;
     assert!(listed()?.is_empty());
+    if let Some(name) = name {
+        let (mut duplicate, duplicate_input, _output, handshake) = open()?;
+        drop(duplicate_input);
+        assert!(duplicate.wait()?.success());
+        assert!(matches!(
+            handshake,
+            zess_remote::ProxyHandshake::Failed {
+                message,
+                retry: zess_remote::ProxyFailureRetry::RequiresIntervention,
+            } if message == format!("a session named {name} already exists")
+        ));
+    }
     // SSH closes the proxy input when the client disconnects before editor Hello/Attach.
     drop(input);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -257,7 +283,7 @@ fn a_disconnected_proxy_leaves_the_workspace_available_for_a_fresh_attach() -> R
         entry.is_ok_and(|entry| entry.path().extension().is_none_or(|ext| ext != "sock"))
     }));
 
-    let (mut proxy, mut input, mut output, id) = open()?;
+    let (mut proxy, mut input, mut output, id) = open_for_attach()?;
     let attached = (|| -> Result<()> {
         ensure!(id != abandoned_id);
         zess_remote::write_request(
@@ -293,6 +319,7 @@ fn a_disconnected_proxy_leaves_the_workspace_available_for_a_fresh_attach() -> R
         ensure!(matches!(reply, ServerMessage::AttachConfirmed));
         let entries = listed()?;
         ensure!(entries.len() == 1 && entries[0]["session_id"] == id);
+        ensure!(entries[0]["name"] == json!(name));
         Ok(())
     })();
     drop(input);
@@ -307,6 +334,16 @@ fn a_disconnected_proxy_leaves_the_workspace_available_for_a_fresh_attach() -> R
     }
     proxy.wait()?;
     attached
+}
+
+#[test]
+fn a_disconnected_proxy_leaves_the_workspace_available_for_a_fresh_attach() -> Result<()> {
+    check_first_attachment_cleanup(None)
+}
+
+#[test]
+fn a_disconnected_proxy_releases_the_name_of_an_unconfirmed_session() -> Result<()> {
+    check_first_attachment_cleanup(Some("team/review"))
 }
 
 struct RemoteSession {
@@ -680,6 +717,70 @@ fn ssh_opens_relative_files_in_the_selected_session() -> Result<()> {
         fixture.detach()?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG and tmux"]
+fn ssh_creates_and_attaches_to_a_named_session() -> Result<()> {
+    let mut fixture = RemoteSession::new()?;
+    let workspace = fixture.directory.path().join("named workspace");
+    std::fs::create_dir(&workspace)?;
+    let name = "named-create-and-attach";
+    let path = "new notes.txt";
+    let text = "NAMED_SESSION_CONTENT";
+    std::fs::write(workspace.join(path), text)?;
+    let config = workspace.join("init.w");
+    std::fs::write(
+        &config,
+        "set-session-options! : obj 'on-client-exit 'keep\n",
+    )?;
+    fixture.sessions.push(name.to_owned());
+
+    let mut command = Command::new(&fixture.binary);
+    command
+        .args(["ssh", "--ssh-config"])
+        .arg(&fixture.ssh_config)
+        .arg(&fixture.host)
+        .arg(&workspace)
+        .args(["--new", name, "--config"])
+        .arg(&config)
+        .args(["--", path]);
+    fixture.connect_terminal(command)?;
+    fixture.wait_screen(|screen| screen.contains(path) && screen.contains(text))?;
+    let entry = fixture
+        .entries()?
+        .into_iter()
+        .find(|entry| entry["name"] == name)
+        .context("the newly attached session was not listed")?;
+    assert_eq!(entry["workspace"], workspace.to_str().unwrap());
+    assert_eq!(entry["attached"], true);
+
+    let duplicate = fixture.connect_operation(ProxyOperation::CreateAndAttach {
+        name: name.to_owned(),
+        workspace: fixture.directory.path().to_str().unwrap().to_owned(),
+        config: None,
+    });
+    let error = duplicate
+        .err()
+        .context("duplicate session name was accepted")?;
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("a session named {name} already exists")),
+        "{error:#}"
+    );
+
+    fixture.detach()?;
+    fixture.connect(name, None)?;
+    fixture.wait_screen(|screen| screen.contains(path) && screen.contains(text))?;
+    let reattached = fixture
+        .entries()?
+        .into_iter()
+        .find(|entry| entry["name"] == name)
+        .context("the reattached session was not listed")?;
+    assert_eq!(reattached["session_id"], entry["session_id"]);
+    assert_eq!(reattached["attached"], true);
+    fixture.detach()
 }
 
 /// The localhost fixture must use an isolated HOME, put a compatible server with a
