@@ -770,6 +770,38 @@ fn navigation_input_restarts_the_preview_delay_even_when_the_query_is_unchanged(
 }
 
 #[test]
+fn the_first_automatic_selection_loads_its_preview_without_waiting() {
+    let fixture = Fixture::new();
+    let services = fixture.services();
+    let mut browser = Browser::cloned();
+    let mut input = input();
+    input.event = "tick".into();
+    let event = Event::parse(&input.event);
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+    let preview = loop {
+        if let Some(preview) = browser
+            .advance(
+                &services,
+                event,
+                &input,
+                &mut output(),
+                Some(file_query("first")),
+                now,
+            )
+            .unwrap()
+            && !preview.path.is_empty()
+        {
+            break preview;
+        }
+        assert!(Instant::now() < deadline, "initial preview did not finish");
+        std::thread::yield_now();
+    };
+    assert_eq!(preview.path, "first");
+    assert!(matches!(preview.content, PreviewContent::Text { text } if text == "first"));
+}
+
+#[test]
 fn background_ticks_preserve_the_preview_deadline() {
     let services = services();
     let input = input();

@@ -367,6 +367,8 @@ impl Browser {
                     }
                 }));
         if query.as_ref() != self.state.query() || invalidated {
+            let initial_selection =
+                self.state.query().is_none() && input.view_selection().primary.is_none();
             let changed = query.as_ref() != self.state.query();
             if changed {
                 self.focus_on_ready = false;
@@ -378,7 +380,7 @@ impl Browser {
                         now
                     } else if let Some(ready_at) = ready_at {
                         ready_at
-                    } else if invalidated {
+                    } else if invalidated || initial_selection {
                         self.navigation.quiet_until(now)
                     } else {
                         now.checked_add(input.preview_debounce)
