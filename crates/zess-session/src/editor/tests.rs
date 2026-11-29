@@ -396,12 +396,11 @@ fn a_failed_scratch_save_does_not_leave_an_error_on_later_close_commands() {
 }
 
 #[test]
-fn closing_a_scratch_buffer_preserves_unsaved_hidden_buffers() {
+fn quitting_is_rejected_when_a_hidden_document_has_unsaved_changes() {
     let fixture = Fixture::new();
     let path = fixture.0.join("note.txt");
     fs::write(&path, "source").unwrap();
     let mut session = fixture.session(&[path]);
-    let original = session.views[&session.focus].location.buffer;
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
@@ -428,10 +427,18 @@ fn closing_a_scratch_buffer_preserves_unsaved_hidden_buffers() {
         .find(|action| matches!(action.kind, zess_protocol::ClientActionKind::Close { .. }))
         .unwrap()
         .id;
-    session
-        .close_client_buffer(action, scratch, Some(original), false)
-        .unwrap();
-    assert_eq!(session.views[&session.focus].location.buffer, original);
+    assert!(matches!(
+        session.begin_operation(
+            "quit",
+            &zess_protocol::CommandAction::ClientExit {
+                action_id: action,
+                buffer_id: scratch,
+            },
+        ),
+        Some(zess_protocol::CommandOutcome::Failed { message })
+            if message.contains("unsaved buffers")
+    ));
+    assert_eq!(session.views[&session.focus].location.buffer, scratch);
     assert!(session.modified());
 }
 
