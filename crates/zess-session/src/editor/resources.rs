@@ -59,13 +59,33 @@ impl Subscription {
     }
 }
 
+struct ResourcePublication {
+    update: ResourceUpdate,
+    replaceable: bool,
+}
+
+impl ResourcePublication {
+    const fn ordered(update: ResourceUpdate) -> Self {
+        Self {
+            update,
+            replaceable: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResourceDispatch {
+    Ordered,
+    BackgroundProjection,
+}
+
 #[derive(Default)]
 pub(super) struct Subscriptions {
     active: BTreeMap<u64, Subscription>,
     inactive: BTreeMap<PageId, Subscription>,
     modified_buffers: HashSet<BufferId>,
     pub(super) fullscreen_documents: HashSet<BufferId>,
-    updates: Vec<ResourceUpdate>,
+    updates: Vec<ResourcePublication>,
     cache: cache::CachePublications,
     pub(super) workspace_changed: bool,
 }
@@ -98,25 +118,26 @@ impl Subscriptions {
     }
 
     fn publish_error(&mut self, subscription_id: u64, generation: u64, error: anyhow::Error) {
-        self.updates.push(ResourceUpdate {
-            kind: ResourceUpdateKind::Page,
-            subscription_id,
-            generation,
-            document_scoped: self
-                .active
-                .get(&subscription_id)
-                .is_none_or(|page| page.text_source.is_some()),
-            patch_revision: None,
-            metadata: None,
-            document: None,
-            cache: Default::default(),
-            output: PluginOutput {
-                requests: vec![HostRequest::Message {
-                    text: format!("{error:#}"),
-                }],
-                ..PluginOutput::default()
-            },
-        });
+        self.updates
+            .push(ResourcePublication::ordered(ResourceUpdate {
+                kind: ResourceUpdateKind::Page,
+                subscription_id,
+                generation,
+                document_scoped: self
+                    .active
+                    .get(&subscription_id)
+                    .is_none_or(|page| page.text_source.is_some()),
+                patch_revision: None,
+                metadata: None,
+                document: None,
+                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                output: PluginOutput {
+                    requests: vec![HostRequest::Message {
+                        text: format!("{error:#}"),
+                    }],
+                    ..PluginOutput::default()
+                },
+            }));
     }
 
     fn page_outcome(
@@ -182,7 +203,8 @@ impl Session {
         let leaving = self.dispatch_page(id, "view_leaving", Value::Null);
         let mut page = self.resources.active.remove(&id).unwrap();
         let mut unpublished = Vec::new();
-        self.resources.updates.retain(|update| {
+        self.resources.updates.retain(|publication| {
+            let update = &publication.update;
             if update.subscription_id != id {
                 return true;
             }
@@ -319,6 +341,7 @@ impl Session {
             let display = self.resources.updates[start..]
                 .iter()
                 .rev()
+                .map(|publication| &publication.update)
                 .filter(|update| update.subscription_id == id)
                 .find_map(|update| update.output.display.as_ref());
             if display.is_none_or(|display| {
@@ -339,6 +362,7 @@ impl Session {
                 )?;
                 if let Some(update) = self.resources.updates[start..]
                     .iter_mut()
+                    .map(|publication| &mut publication.update)
                     .find(|update| update.subscription_id == id)
                 {
                     update
@@ -562,7 +586,7 @@ impl Session {
     }
 
     fn dispatch_page(&mut self, id: u64, event: &str, argument: Value) -> Result<()> {
-        self.dispatch_page_event(id, event, argument, None, None)
+        self.dispatch_page_event(id, event, argument, None, None, ResourceDispatch::Ordered)
     }
 
     fn dispatch_page_event(
@@ -572,6 +596,7 @@ impl Session {
         argument: Value,
         command: Option<&PageCommandInput>,
         prompt_query: Option<Query>,
+        dispatch: ResourceDispatch,
     ) -> Result<()> {
         let runtime = self
             .scripts
@@ -583,6 +608,9 @@ impl Session {
             .get(&id)
             .context("page subscription is closed")?;
         let kind = page.source.kind.clone();
+        let background_projection = matches!(dispatch, ResourceDispatch::BackgroundProjection)
+            && page.text_source.is_none()
+            && runtime.rebuilds_page_projection(&kind);
         let fields = runtime.context_fields(&kind, event);
         let refresh_fields = runtime.context_fields(&kind, "refresh");
         let refresh_context_current = refresh_fields
@@ -641,6 +669,25 @@ impl Session {
         }
         let changed_buffer = (output.changed && event != "render").then_some(input.buffer_id);
         let command_error = output.command_error.take();
+        let replaceable = background_projection
+            && self.pending_operations.is_empty()
+            && self.git_patch.is_none()
+            && output.pending_operations.is_empty()
+            && output.completed_operations.is_empty()
+            && command_error.is_none()
+            && output.modified.is_none_or(|modified| {
+                modified == self.resources.modified_buffers.contains(&input.buffer_id)
+            })
+            && output.requests.iter().all(|request| {
+                matches!(
+                    request,
+                    HostRequest::Preview { focus: false, .. }
+                        | HostRequest::PreviewGroup { focus: false, .. }
+                        | HostRequest::PreviewPending
+                        | HostRequest::Schedule { .. }
+                        | HostRequest::ConfigurePreview { .. }
+                )
+            });
         self.pending_operations
             .extend(std::mem::take(&mut output.pending_operations));
         let mut completed = std::mem::take(&mut output.completed_operations);
@@ -679,7 +726,10 @@ impl Session {
         {
             self.finish_operation(operation_id, outcome);
         }
-        self.resources.updates.push(update);
+        self.resources.updates.push(ResourcePublication {
+            update,
+            replaceable,
+        });
         if let Some(buffer) = changed_buffer {
             let siblings = self
                 .resources
@@ -714,6 +764,7 @@ impl Session {
             layer_result(purpose, text, cancelled, confirmation),
             Some(input),
             None,
+            ResourceDispatch::Ordered,
         )
     }
 
@@ -739,8 +790,14 @@ impl Session {
                     let page = self.resources.active.get_mut(&subscription_id).unwrap();
                     page.input.generation = page.input.generation.max(input.generation);
                 }
-                let result =
-                    self.dispatch_page_event(subscription_id, &event, argument, Some(input), None);
+                let result = self.dispatch_page_event(
+                    subscription_id,
+                    &event,
+                    argument,
+                    Some(input),
+                    None,
+                    ResourceDispatch::Ordered,
+                );
                 let current = &mut self
                     .resources
                     .active
@@ -812,7 +869,9 @@ impl Session {
                 {
                     self.operation_outcome = Some(outcome);
                 }
-                self.resources.updates.push(update);
+                self.resources
+                    .updates
+                    .push(ResourcePublication::ordered(update));
                 Ok(())
             }
         }
@@ -929,7 +988,14 @@ impl Session {
                 (
                     subscription_id,
                     generation,
-                    self.dispatch_page_event(subscription_id, name, argument, None, prompt_query),
+                    self.dispatch_page_event(
+                        subscription_id,
+                        name,
+                        argument,
+                        None,
+                        prompt_query,
+                        ResourceDispatch::Ordered,
+                    ),
                 )
             }
             ResourceRequest::Discard { page_id } => {
@@ -1039,27 +1105,74 @@ impl Session {
             }
         }
         for (id, name, argument) in events {
-            if let Err(error) = self.dispatch_page(id, name, argument) {
+            if let Err(error) = self.dispatch_page_event(
+                id,
+                name,
+                argument,
+                None,
+                None,
+                ResourceDispatch::BackgroundProjection,
+            ) {
                 let generation = self.resources.active[&id].input.generation;
                 self.resources.publish_error(id, generation, error);
             }
         }
     }
 
-    pub(crate) fn take_resource_updates(&mut self) -> Vec<ResourceUpdate> {
-        let mut updates = std::mem::take(&mut self.resources.updates);
-        for update in &mut updates {
-            if matches!(update.kind, ResourceUpdateKind::Page)
-                && let Some(page) = self.resources.active.get(&update.subscription_id)
-                && self
-                    .scripts
+    pub(crate) fn refresh_resource_projections(&mut self) {
+        self.resources.cache.poll();
+        let subscriptions = self
+            .resources
+            .active
+            .iter()
+            .filter(|(_, page)| {
+                self.scripts
                     .as_ref()
                     .is_some_and(|runtime| runtime.rebuilds_page_projection(&page.source.kind))
-            {
-                self.resources.cache.prepare(page, update);
+            })
+            .map(|(&id, page)| (id, page.input.generation))
+            .collect::<Vec<_>>();
+        for (id, generation) in subscriptions {
+            if let Err(error) = self.dispatch_page_event(
+                id,
+                "refresh",
+                Value::Null,
+                None,
+                None,
+                ResourceDispatch::BackgroundProjection,
+            ) {
+                self.resources.publish_error(id, generation, error);
             }
         }
-        updates
+    }
+
+    pub(crate) fn take_resource_publications(
+        &mut self,
+        suspend_projections: bool,
+    ) -> impl Iterator<Item = (bool, ResourceUpdate)> {
+        std::mem::take(&mut self.resources.updates)
+            .into_iter()
+            .filter(move |publication| !suspend_projections || !publication.replaceable)
+            .map(move |mut publication| {
+                let update = &mut publication.update;
+                if matches!(update.kind, ResourceUpdateKind::Page)
+                    && let Some(page) = self.resources.active.get(&update.subscription_id)
+                    && self
+                        .scripts
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.rebuilds_page_projection(&page.source.kind))
+                {
+                    self.resources.cache.prepare(page, update);
+                }
+                (publication.replaceable, publication.update)
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_resource_updates(&mut self) -> Vec<ResourceUpdate> {
+        self.take_resource_publications(false)
+            .map(|(_, update)| update)
+            .collect()
     }
 
     pub(crate) fn take_resource_invalidations(

@@ -672,6 +672,16 @@ impl Pages {
         }
     }
 
+    pub(crate) fn invalidate_patch_revision(&mut self) {
+        if let Some(subscription) = self
+            .stack
+            .last_mut()
+            .and_then(|page| page.subscription.as_mut())
+        {
+            subscription.patch_revision = None;
+        }
+    }
+
     pub(crate) fn cache_interest(&self) -> Option<ClientMessage> {
         let entries = self
             .file_cache_entries()

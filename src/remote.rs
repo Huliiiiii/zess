@@ -283,6 +283,10 @@ impl ConnectionFactory for RemoteConnectionFactory {
         &self.display
     }
 
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn connect(
         &mut self,
         context: &ConnectionContext,

@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use zess_plugin::{ItemNavigation, PreviewContent, PreviewPane};
+use zess_protocol::document::{DocumentEvent, DocumentRequest};
 use zess_protocol::resource::{
     PageCacheEntry, PageCacheKey, ResourceCacheInvalidation, ResourceEvent, ResourceUpdate,
 };
@@ -629,6 +630,104 @@ fn a_worktree_edit_republishes_only_file_directories_with_changed_decorations() 
         .unwrap();
     assert_eq!(unchanged.entry, sibling);
     assert!(unchanged.data.is_none());
+}
+
+#[test]
+fn an_unfocused_attachment_pauses_passive_projections_until_it_regains_focus() {
+    let server = Server::start("keep");
+    let other_server = Server::start("keep");
+    for server in [&server, &other_server] {
+        fs::write(server.root.join("alpha.txt"), "original\n").unwrap();
+    }
+    let (mut client, snapshot) = Client::attach(&server, "client");
+    let (mut other, _) = Client::attach(&other_server, "client");
+    let open_files = |client: &mut Client| {
+        let page = PageId {
+            context_epoch: client.epoch,
+            sequence: 1,
+        };
+        client.cache_interest(Vec::new());
+        client.open_cached_page("files", page, "alpha.txt", json!({}));
+        let preview = client
+            .cached_projection(0, settled_preview)
+            .cache
+            .preview
+            .unwrap();
+        client.cache_interest(vec![preview.entry.clone()]);
+        preview.entry
+    };
+    let old_preview = open_files(&mut client);
+    open_files(&mut other);
+
+    client.send(ClientMessage::TerminalFocus {
+        generation: 1,
+        focused: false,
+    });
+    client.send(ClientMessage::TerminalFocus {
+        generation: 1,
+        focused: true,
+    });
+    let buffer_id = snapshot.buffers[0].id;
+    client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+    loop {
+        if let ServerMessage::Document(DocumentEvent::Snapshot(document)) =
+            receive(&mut client.reader)
+        {
+            assert_eq!(document.buffer_id, buffer_id);
+            break;
+        }
+    }
+
+    let has_current_preview = |update: &ResourceUpdate| {
+        update
+            .cache
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.data.as_ref())
+            .is_some_and(|projection| {
+                projection.panes.iter().any(|pane| {
+                    matches!(pane, PreviewPane::Surface { content: PreviewContent::Text { text }, .. }
+                        if text == "edited\n")
+                })
+            })
+    };
+    for server in [&server, &other_server] {
+        fs::write(server.root.join("alpha.txt"), "edited\n").unwrap();
+    }
+    other.cached_projection(0, has_current_preview);
+    loop {
+        match receive(&mut client.reader) {
+            ServerMessage::ResourceForFocusGeneration {
+                replaceable: true, ..
+            } => panic!("the unfocused attachment received a passive projection"),
+            ServerMessage::ResourceCacheInvalidated { entries, reason }
+                if reason == ResourceCacheInvalidation::Changed
+                    && entries.contains(&old_preview) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    client.send(ClientMessage::TerminalFocus {
+        generation: 2,
+        focused: true,
+    });
+    loop {
+        if let ServerMessage::ResourceForFocusGeneration {
+            focus_generation,
+            replaceable,
+            update,
+        } = receive(&mut client.reader)
+            && has_current_preview(&update)
+        {
+            assert_eq!(focus_generation, 2);
+            assert!(replaceable);
+            assert_eq!(update.output.display.unwrap().right_inset, 1);
+            break;
+        }
+    }
 }
 
 #[test]

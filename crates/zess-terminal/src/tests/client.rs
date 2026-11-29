@@ -1197,6 +1197,92 @@ fn pasted_text_reaches_the_document_as_one_literal_edit() {
 }
 
 #[test]
+fn terminal_input_resumes_remote_updates_when_the_focus_event_is_missing() {
+    struct RemoteFactory(ScriptedFactory);
+
+    impl ConnectionFactory for RemoteFactory {
+        fn connect(
+            &mut self,
+            context: &ConnectionContext,
+        ) -> Result<Box<dyn ConnectionStream>, ConnectionError> {
+            self.0.connect(context)
+        }
+
+        fn is_remote(&self) -> bool {
+            true
+        }
+    }
+
+    let phase = Arc::new(Phase::default());
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![attached(), document_snapshot(1), document_contents()],
+            ),
+            (5, vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = stream.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([
+            Some(Event::FocusLost),
+            Some(Event::Resize(91, 24)),
+            Some(Event::Paste("input".into())),
+            Some(Event::FocusGained),
+            None,
+        ]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        RemoteFactory(ScriptedFactory(VecDeque::from([stream]))),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+    let sent = messages(&output);
+    let focus = sent
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| match message {
+            ClientMessage::TerminalFocus {
+                generation,
+                focused,
+            } => Some((index, *generation, *focused)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [
+        (initial, 0, true),
+        (suspended, 1, false),
+        (resumed, 2, true),
+    ] = focus.as_slice()
+    else {
+        panic!("expected one focus transition per change: {focus:?}");
+    };
+    let resize = sent
+        .iter()
+        .position(|message| matches!(message, ClientMessage::Resize { width: 91, .. }))
+        .unwrap();
+    let edit = sent
+        .iter()
+        .position(|message| {
+            matches!(
+                message,
+                ClientMessage::Document(DocumentRequest::Edit { .. })
+            )
+        })
+        .unwrap();
+    assert!(*initial < *suspended && *suspended < resize && resize < *resumed && *resumed < edit);
+}
+
+#[test]
 fn a_large_paste_is_sent_in_bounded_frames_without_losing_the_next_edit() {
     let phase = Arc::new(Phase::default());
     let mut stream = ScriptedStream::new(

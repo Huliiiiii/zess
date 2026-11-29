@@ -4,6 +4,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -100,6 +101,7 @@ struct TestDaemons {
     stops: Arc<AtomicUsize>,
     reject_watch: AtomicBool,
     cancel_after_spawn: std::sync::Mutex<Option<(CancellationToken, std::sync::mpsc::Sender<u32>)>>,
+    legacy_exit: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl TestDaemons {
@@ -118,10 +120,18 @@ impl TestDaemons {
 struct TestStopPeer {
     target: Box<dyn ProcessStop>,
     stops: Arc<AtomicUsize>,
+    legacy_exit: Option<mpsc::Receiver<()>>,
 }
 
 impl ProcessWait for TestStopPeer {
     fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        if let Some(exit) = &self.legacy_exit {
+            return match exit.recv_timeout(timeout) {
+                Ok(()) => Ok(true),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::ErrorKind::BrokenPipe.into()),
+            };
+        }
         self.target.wait(timeout)
     }
 }
@@ -132,6 +142,10 @@ impl ProcessStop for TestStopPeer {
     }
 
     fn terminate(&self) -> Result<()> {
+        assert!(
+            self.legacy_exit.is_none(),
+            "the test process serves the legacy endpoint"
+        );
         self.stops.fetch_add(1, Ordering::Relaxed);
         self.target.terminate()
     }
@@ -155,6 +169,7 @@ impl DaemonControl for TestDaemons {
             Box::new(TestStopPeer {
                 target,
                 stops: self.stops.clone(),
+                legacy_exit: self.legacy_exit.lock().unwrap().take(),
             }),
         ))
     }
@@ -195,6 +210,7 @@ impl Server {
             stops: Arc::default(),
             reject_watch: AtomicBool::new(false),
             cancel_after_spawn: Default::default(),
+            legacy_exit: Default::default(),
         });
         let ipc = Arc::new(ScopedIpc {
             endpoint: endpoint.clone(),
@@ -451,6 +467,99 @@ fn restarting_replaces_the_daemon_and_preserves_the_workspace_endpoint() {
     assert_eq!(after.workspace, before.workspace);
     assert_eq!(after.endpoint, before.endpoint);
     assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_a_clean_protocol_five_session_restarts_it_automatically() -> Result<()> {
+    let server = Server::new();
+    let listener = NativeLocalIpc.bind(&server.endpoint)?;
+    let (exited, legacy_exit) = mpsc::channel();
+    *server.daemons.legacy_exit.lock().unwrap() = Some(legacy_exit);
+    let workspace = server.workspace.clone();
+    let worker = thread::spawn(move || -> Result<()> {
+        use serde_json::{Value, json};
+
+        let accept = || -> Result<BufReader<Stream>> {
+            let timeout = Duration::from_secs(3);
+            let stream = listener.accept_timeout(timeout)?;
+            stream.set_read_timeout(Some(timeout))?;
+            Ok(BufReader::new(stream))
+        };
+        let request = |stream: &mut BufReader<Stream>| -> Result<Value> {
+            let frame = framing::read(stream, 1024)?.expect("legacy management request");
+            Ok(serde_json::from_slice(&frame)?)
+        };
+        let mut status = accept()?;
+        assert_eq!(request(&mut status)?, json!({"type": "status"}));
+        framing::write(
+            status.get_mut(),
+            &json!({
+                "type": "status",
+                "protocol_version": 5,
+                "build_id": "legacy-build",
+                "session_id": "legacy-session",
+                "name": "legacy",
+                "server_instance": "legacy-instance",
+                "state_revision": 0,
+                "pid": std::process::id(),
+                "workspace": workspace,
+                "attached": false,
+                "modified": false,
+                "pending": false,
+            }),
+        )?;
+        drop(status);
+
+        let mut guard = accept()?;
+        let mut management = accept()?;
+        for stream in [&mut management, &mut guard] {
+            let hello = request(stream)?;
+            assert_eq!(hello["type"], "hello");
+            assert_eq!(hello["protocol_version"], 5);
+            framing::write(
+                stream.get_mut(),
+                &json!({"type": "hello", "protocol_version": 5, "build_id": "legacy-build"}),
+            )?;
+        }
+        let attach = request(&mut guard)?;
+        assert_eq!(attach["type"], "attach");
+        assert_eq!(attach["expected_session"], "legacy-session");
+        framing::write(
+            guard.get_mut(),
+            &json!({"type": "attached", "server_instance": "legacy-instance", "context_epoch": 0}),
+        )?;
+        assert_eq!(
+            request(&mut management)?,
+            json!({"type": "stop", "force": false})
+        );
+        framing::write(management.get_mut(), &json!({"type": "exited"}))?;
+        drop(listener);
+        exited.send(())?;
+        Ok(())
+    });
+    let opened = server.manager.connect_or_replace_selected(
+        &server::SessionTarget::Instance {
+            endpoint: server.endpoint.clone(),
+            id: zess_protocol::SessionId("legacy-session".into()),
+        },
+        Some(&server.config),
+        |_| panic!("a clean detached session does not require confirmation"),
+    );
+    let (mut stream, replacement, _, previous_protocol) = opened?;
+    worker.join().unwrap()?;
+    assert_eq!(previous_protocol, Some(5));
+    assert_eq!(replacement.version.protocol_version, PROTOCOL_VERSION);
+    assert_ne!(replacement.session_id.0, "legacy-session");
+    assert_eq!(replacement.name.as_deref(), Some("legacy"));
+    assert_eq!(Path::new(&replacement.workspace), server.workspace);
+    assert_eq!(Path::new(&replacement.endpoint), server.endpoint.as_path());
+    framing::write(&mut stream, &ClientMessage::Status)?;
+    assert!(matches!(
+        receive_server_message(&mut BufReader::new(stream)),
+        ServerMessage::Status { session_id, .. } if session_id == replacement.session_id
+    ));
+    Ok(())
 }
 
 #[test]

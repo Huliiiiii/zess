@@ -57,10 +57,11 @@ impl crate::ClientMessage {
 }
 
 impl crate::ServerMessage {
-    pub fn can_chunk(&self) -> bool {
+    pub const fn can_chunk(&self) -> bool {
         matches!(
             self,
             Self::Resource { .. }
+                | Self::ResourceForFocusGeneration { .. }
                 | Self::ResourceCacheInvalidated { .. }
                 | Self::Attached { .. }
                 | Self::Snapshot { .. }

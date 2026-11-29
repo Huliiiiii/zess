@@ -99,6 +99,10 @@ pub trait ConnectionFactory: Send {
         true
     }
 
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     fn display_target(&self) -> &str {
         "zess"
     }
@@ -1100,6 +1104,93 @@ struct PresentedFrame {
     footer: TerminalFooter,
 }
 
+enum TerminalFocus {
+    Local,
+    Remote { generation: u64, focused: bool },
+}
+
+impl TerminalFocus {
+    fn new(remote: bool) -> Self {
+        if remote {
+            Self::Remote {
+                generation: 0,
+                focused: true,
+            }
+        } else {
+            Self::Local
+        }
+    }
+
+    const fn message(&self) -> Option<ClientMessage> {
+        let Self::Remote {
+            generation,
+            focused,
+        } = *self
+        else {
+            return None;
+        };
+        Some(ClientMessage::TerminalFocus {
+            generation,
+            focused,
+        })
+    }
+
+    fn observe(
+        &mut self,
+        focused: bool,
+        workbench: &mut workbench::Workbench,
+        connection: &mut ClientConnection,
+    ) -> Result<()> {
+        let Self::Remote {
+            generation,
+            focused: previous,
+        } = self
+        else {
+            return Ok(());
+        };
+        if *previous == focused {
+            return Ok(());
+        }
+        *generation += 1;
+        *previous = focused;
+        if !focused {
+            workbench.invalidate_page_patch_revisions();
+        }
+        if let ClientConnection::Attached(active) = connection
+            && let Some(message) = self.message()
+        {
+            active.send(&message)?;
+        }
+        Ok(())
+    }
+
+    fn filter_message(&self, message: ServerMessage) -> Option<ServerMessage> {
+        match message {
+            ServerMessage::ResourceForFocusGeneration {
+                focus_generation,
+                replaceable,
+                mut update,
+            } => {
+                let current = matches!(self, Self::Remote { generation, focused: true }
+                    if *generation == focus_generation);
+                if !current {
+                    if replaceable {
+                        return None;
+                    }
+                    update.patch_revision = None;
+                }
+                Some(ServerMessage::Resource { update })
+            }
+            ServerMessage::Resource { mut update } if matches!(self, Self::Remote { generation, .. } if *generation != 0) =>
+            {
+                update.patch_revision = None;
+                Some(ServerMessage::Resource { update })
+            }
+            message => Some(message),
+        }
+    }
+}
+
 fn run_client<C: Clipboard>(
     factory: impl ConnectionFactory + 'static,
     client_id: String,
@@ -1110,6 +1201,7 @@ fn run_client<C: Clipboard>(
     let wake = terminal.wake_signal();
     let (mut width, mut height) = terminal.size().unwrap_or((80, 24));
     let show_initial_progress = factory.show_initial_progress();
+    let mut terminal_focus = TerminalFocus::new(factory.is_remote());
     let mut page = ConnectionPage::new(factory.display_target().to_owned());
     let mut factory: Option<Box<dyn ConnectionFactory>> = Some(Box::new(factory));
     terminal.set_mouse_capture(false)?;
@@ -1338,6 +1430,9 @@ fn run_client<C: Clipboard>(
             }
         };
         for message in messages {
+            let Some(message) = terminal_focus.filter_message(message) else {
+                continue;
+            };
             let primary_write = matches!(&message, ServerMessage::ClipboardWritePrimary { .. });
             match message {
                 ServerMessage::Hello { .. } => anyhow::bail!("unexpected duplicate zess Hello"),
@@ -1560,6 +1655,9 @@ fn run_client<C: Clipboard>(
                     ledger.attach(server_instance)?;
                     connection.finish_attach();
                     let active = connection.active_mut().unwrap();
+                    if let Some(message) = terminal_focus.message() {
+                        active.send(&message)?;
+                    }
                     ui.notice = active.stream.take_attach_notice();
                     for (request_id, operation) in &ledger.operations {
                         active.send(&ClientMessage::QueryOperation {
@@ -1637,6 +1735,9 @@ fn run_client<C: Clipboard>(
                         .context("resource arrived before Session snapshot")?;
                     effects.extend(workbench.apply_resource(update, &state.state)?);
                     ui.dirty = true;
+                }
+                ServerMessage::ResourceForFocusGeneration { .. } => {
+                    unreachable!("resource focus generation was handled before dispatch")
                 }
                 ServerMessage::ResourceCacheInvalidated { entries, reason } => {
                     workbench.invalidate_resource_cache(&entries, reason);
@@ -2050,6 +2151,22 @@ fn run_client<C: Clipboard>(
         let Some(event) = terminal.poll_event(poll_timeout)? else {
             continue;
         };
+        let new_input = match &event {
+            Event::Paste(_) => true,
+            Event::Key(key) => key.kind != KeyEventKind::Release,
+            _ => false,
+        };
+        let observed_focus = match event {
+            Event::FocusGained => Some(true),
+            Event::FocusLost => Some(false),
+            _ => new_input.then_some(true),
+        };
+        if let Some(focused) = observed_focus {
+            terminal_focus.observe(focused, &mut workbench, &mut connection)?;
+        }
+        if matches!(event, Event::FocusGained | Event::FocusLost) {
+            continue;
+        }
         if !editing && !connection.attached() {
             let cancel = matches!(&event, Event::Key(key)
                 if key.kind != KeyEventKind::Release && (key.code == KeyCode::Esc
@@ -2087,11 +2204,6 @@ fn run_client<C: Clipboard>(
                 continue;
             }
         }
-        let new_input = match &event {
-            Event::Paste(_) => true,
-            Event::Key(key) => key.kind != KeyEventKind::Release,
-            _ => false,
-        };
         if synchronized && new_input && ui.notice.take().is_some() {
             ui.dirty = true;
         }
