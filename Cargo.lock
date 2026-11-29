@@ -3844,6 +3844,7 @@ name = "zess"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossterm",
  "fnv",
  "serde",
  "serde_json",
@@ -3856,6 +3857,7 @@ dependencies = [
  "zess-session",
  "zess-terminal",
  "zess-text",
+ "zess-ui",
 ]
 
 [[package]]

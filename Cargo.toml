@@ -68,6 +68,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zess-build.workspace = true
@@ -78,6 +79,7 @@ zess-ipc.workspace = true
 zess-session.workspace = true
 zess-terminal.workspace = true
 zess-text.workspace = true
+zess-ui.workspace = true
 
 [dev-dependencies]
 fnv.workspace = true
