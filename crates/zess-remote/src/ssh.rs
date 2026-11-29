@@ -2,14 +2,15 @@ use std::{
     ffi::OsString,
     fmt,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, anyhow};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use zess_platform::{
     Cancellation, CancellationToken, ConsoleMode, ProcessError, ProcessRunner, ProcessSpec,
 };
@@ -20,6 +21,86 @@ use crate::{
     ProxyRequest, RemoteProgress, RemoteStage, ServerBootstrap, SessionReplacement,
     SessionReplacementDecision, SshConnection,
 };
+
+fn configuration_value<'a>(configuration: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    configuration.split(|byte| *byte == b'\n').find_map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line.strip_prefix(prefix)
+    })
+}
+
+fn jump_command_args(
+    configuration: &[u8],
+    config_file: Option<&Path>,
+) -> anyhow::Result<Option<Vec<OsString>>> {
+    let Some(route) = configuration_value(configuration, b"proxyjump ") else {
+        return Ok(None);
+    };
+    let route = std::str::from_utf8(route)?;
+    if route.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    // OpenSSH inserts these arguments unquoted into the implicit ProxyCommand.
+    anyhow::ensure!(
+        !route.contains(|ch: char| ch.is_whitespace() || "%'\"\\`$;|&<>()*?~".contains(ch)),
+        "ProxyJump requires shell or token expansion"
+    );
+
+    // OpenSSH invokes the last jump with the preceding route as its own -J.
+    let (preceding, hop) = match route.rsplit_once(',') {
+        Some((preceding, hop)) => (Some(preceding), hop),
+        None => (None, route),
+    };
+    let (user, address) = match hop.rsplit_once('@') {
+        Some((user, address)) => (Some(user), address),
+        None => (None, hop),
+    };
+    let (host, port) = if let Some(address) = address.strip_prefix('[') {
+        let (host, suffix) = address
+            .split_once(']')
+            .context("invalid ProxyJump address")?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').context("invalid ProxyJump port")?)
+        };
+        (host, port)
+    } else {
+        match address.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (address, None),
+        }
+    };
+    anyhow::ensure!(
+        !host.is_empty() && !host.starts_with('-'),
+        "invalid ProxyJump host"
+    );
+
+    let destination_host =
+        configuration_value(configuration, b"hostname ").context("missing OpenSSH hostname")?;
+    let destination_port =
+        configuration_value(configuration, b"port ").context("missing OpenSSH port")?;
+    let destination = format!(
+        "[{}]:{}",
+        std::str::from_utf8(destination_host)?,
+        std::str::from_utf8(destination_port)?
+    );
+    let mut args = vec!["-G".into()];
+    if let Some(user) = user {
+        args.extend(["-l".into(), user.into()]);
+    }
+    if let Some(port) = port {
+        args.extend(["-p".into(), port.into()]);
+    }
+    if let Some(preceding) = preceding {
+        args.extend(["-J".into(), preceding.into()]);
+    }
+    if let Some(config) = config_file {
+        args.extend(["-F".into(), config.into()]);
+    }
+    args.extend(["-W".into(), destination.into(), "--".into(), host.into()]);
+    Ok(Some(args))
+}
 
 #[derive(Clone)]
 pub struct SshTarget {
@@ -49,7 +130,7 @@ impl SshTarget {
         }
     }
 
-    pub fn command(&self, remote_command: &str) -> Result<ProcessSpec, ConnectionError> {
+    fn command_for_target(&self) -> Result<ProcessSpec, ConnectionError> {
         if self.host.is_empty()
             || self.host.starts_with('-')
             || self.host.chars().any(char::is_whitespace)
@@ -84,8 +165,74 @@ impl SshTarget {
         } else {
             spec.console_mode = ConsoleMode::Inherit;
         }
-        spec.arg("--").arg(&self.host).arg(remote_command);
+        spec.arg("--").arg(&self.host);
         Ok(spec)
+    }
+
+    pub fn command(&self, remote_command: &str) -> Result<ProcessSpec, ConnectionError> {
+        let mut spec = self.command_for_target()?;
+        spec.arg(remote_command);
+        Ok(spec)
+    }
+
+    pub(crate) fn hash_effective_configuration(
+        &self,
+        hash: &mut Sha256,
+        runner: &dyn ProcessRunner,
+    ) -> Result<bool, ConnectionError> {
+        let mut spec = self.command_for_target()?;
+        spec.args.insert(0, "-G".into());
+        spec.console_mode = ConsoleMode::Hidden;
+        let deadline = Deadline::new(self);
+        let mut visited = Vec::new();
+        loop {
+            self.check_cancellation()
+                .map_err(ConnectionError::non_retryable)?;
+            let result = runner.output(&spec, None, &deadline);
+            self.check_cancellation()
+                .map_err(ConnectionError::non_retryable)?;
+            if !visited.is_empty() && deadline.expired() {
+                return Ok(false);
+            }
+            let host = spec
+                .args
+                .last()
+                .expect("the SSH destination is the final argument");
+            let host = host.to_string_lossy();
+            let output = result.map_err(|error| {
+                classify_process_error(error)
+                    .context(format!("read effective OpenSSH configuration for {host}"))
+            })?;
+            if !output.status.success() {
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "OpenSSH configuration for {host} failed ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            if output.stdout.is_empty() {
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "OpenSSH returned no configuration for {host}"
+                )));
+            }
+
+            let configuration = Sha256::digest(&output.stdout);
+            if visited.contains(&configuration) {
+                return Err(ConnectionError::non_retryable(anyhow!(
+                    "OpenSSH ProxyJump route loops through {host}"
+                )));
+            }
+            hash.update(configuration);
+            // OpenSSH can still connect when its implicit command requires shell expansion.
+            let Ok(next) = jump_command_args(&output.stdout, self.config_file.as_deref()) else {
+                return Ok(false);
+            };
+            let Some(next) = next else {
+                return Ok(true);
+            };
+            visited.push(configuration);
+            spec.args = next;
+        }
     }
 
     pub(crate) fn report(&self, event: RemoteProgress) {
@@ -181,63 +328,17 @@ impl<R: ProcessRunner> SshConnector<R> {
             },
             &self.target,
         )?;
-        let ProxyHello {
-            message: ServerMessage::Hello { version: peer },
-            create_and_attach,
-        } = read_initial(&mut connection, &self.target)?
-        else {
-            return Err(ConnectionError::non_retryable(anyhow!(
-                "remote proxy did not send hello"
-            )));
-        };
-        version.check_compatible(&peer).map_err(|error| {
-            ConnectionError::new(error)
-                .context("Use a Zess build with a matching protocol version on the remote host")
-        })?;
-        if matches!(
-            &self.request.operation,
-            ProxyOperation::CreateAndAttach { .. }
-        ) && !create_and_attach
-        {
-            return Err(ConnectionError::non_retryable(anyhow!(
-                "The remote Zess does not support --new. Update Zess on the SSH host and retry"
-            )));
-        }
-        write_initial_request(&mut connection, &self.request, &self.target)?;
-        let handshake = match read_initial(&mut connection, &self.target)? {
-            ProxyHandshake::ConfirmReplacement { session } => {
-                let decision = if confirm(&session)? {
-                    SessionReplacementDecision::Replace {
-                        session_id: session.session_id,
-                    }
-                } else {
-                    SessionReplacementDecision::Cancel
-                };
-                self.target
-                    .check_cancellation()
-                    .map_err(ConnectionError::non_retryable)?;
-                write_initial_request(&mut connection, &decision, &self.target)?;
-                read_initial(&mut connection, &self.target)?
-            }
-            handshake => handshake,
-        };
-        match handshake {
-            ProxyHandshake::Ready {
-                session_id,
-                replaced_protocol,
-            } => {
-                connection.session_id = session_id;
-                connection.replaced_protocol = replaced_protocol;
-            }
-            ProxyHandshake::Failed { message, retry } => {
-                return Err(ConnectionError::new(ProxyRejected { message, retry }));
-            }
-            ProxyHandshake::ConfirmReplacement { .. } => {
-                return Err(ConnectionError::non_retryable(anyhow!(
-                    "remote proxy repeated the session replacement confirmation"
-                )));
-            }
-        }
+        let hello = read_initial(&mut connection, &self.target)?;
+        let ready = complete_proxy_handshake(
+            &mut connection,
+            &self.target,
+            &self.request,
+            &version,
+            hello,
+            confirm,
+        )?;
+        connection.session_id = ready.session_id;
+        connection.replaced_protocol = ready.replaced_protocol;
         connection
             .set_nonblocking(false)
             .map_err(ConnectionError::retryable)?;
@@ -262,7 +363,7 @@ impl<R: ProcessRunner> Connector for SshConnector<R> {
 }
 
 fn write_initial_request(
-    connection: &mut SshConnection,
+    connection: &mut impl ProxyIo,
     request: &impl Serialize,
     target: &SshTarget,
 ) -> Result<(), ConnectionError> {
@@ -311,7 +412,7 @@ fn write_initial_request(
 }
 
 fn read_initial<T: DeserializeOwned>(
-    connection: &mut SshConnection,
+    connection: &mut impl ProxyIo,
     target: &SshTarget,
 ) -> Result<T, ConnectionError> {
     connection
@@ -354,6 +455,118 @@ fn read_initial<T: DeserializeOwned>(
         .map_err(ConnectionError::non_retryable)
 }
 
+trait ProxyIo: Read + Write {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+}
+
+impl ProxyIo for SshConnection {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        SshConnection::set_nonblocking(self, nonblocking)
+    }
+}
+
+impl ProxyIo for zess_ipc::Stream {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        zess_ipc::Stream::set_nonblocking(self, nonblocking)
+    }
+}
+
+pub struct ProxyReady {
+    pub session_id: Option<String>,
+    pub replaced_protocol: Option<u32>,
+}
+
+fn complete_proxy_handshake(
+    connection: &mut impl ProxyIo,
+    target: &SshTarget,
+    request: &ProxyRequest,
+    version: &VersionInfo,
+    hello: ProxyHello,
+    confirm: impl FnOnce(&SessionReplacement) -> Result<bool, ConnectionError>,
+) -> Result<ProxyReady, ConnectionError> {
+    let ProxyHello {
+        message: ServerMessage::Hello { version: peer },
+        create_and_attach,
+    } = hello
+    else {
+        return Err(ConnectionError::non_retryable(anyhow!(
+            "remote proxy did not send hello"
+        )));
+    };
+    version.check_compatible(&peer).map_err(|error| {
+        ConnectionError::new(error)
+            .context("Use a Zess build with a matching protocol version on the remote host")
+    })?;
+    if matches!(&request.operation, ProxyOperation::CreateAndAttach { .. }) && !create_and_attach {
+        return Err(ConnectionError::non_retryable(anyhow!(
+            "The remote Zess does not support --new. Update Zess on the SSH host and retry"
+        )));
+    }
+    write_initial_request(connection, request, target)?;
+    let handshake = match read_initial(connection, target)? {
+        ProxyHandshake::ConfirmReplacement { session } => {
+            let decision = if confirm(&session)? {
+                SessionReplacementDecision::Replace {
+                    session_id: session.session_id,
+                }
+            } else {
+                SessionReplacementDecision::Cancel
+            };
+            target
+                .check_cancellation()
+                .map_err(ConnectionError::non_retryable)?;
+            write_initial_request(connection, &decision, target)?;
+            read_initial(connection, target)?
+        }
+        handshake => handshake,
+    };
+    match handshake {
+        ProxyHandshake::Ready {
+            session_id,
+            replaced_protocol,
+        } => {
+            return Ok(ProxyReady {
+                session_id,
+                replaced_protocol,
+            });
+        }
+        ProxyHandshake::Failed { message, retry } => {
+            return Err(ConnectionError::new(ProxyRejected { message, retry }));
+        }
+        ProxyHandshake::ConfirmReplacement { .. } => {
+            return Err(ConnectionError::non_retryable(anyhow!(
+                "remote proxy repeated the session replacement confirmation"
+            )));
+        }
+    }
+}
+
+pub fn handshake_proxy(
+    connection: &mut zess_ipc::Stream,
+    target: &SshTarget,
+    request: &ProxyRequest,
+    confirm: impl FnOnce(&SessionReplacement) -> Result<bool, ConnectionError>,
+) -> Result<ProxyReady, ConnectionError> {
+    let version = VersionInfo::new(zess_build::version());
+    write_initial_request(
+        connection,
+        &ClientMessage::Hello {
+            version: version.clone(),
+        },
+        target,
+    )?;
+    let hello = read_initial(connection, target)?;
+    let ready = complete_proxy_handshake(connection, target, request, &version, hello, confirm)?;
+    connection
+        .set_nonblocking(false)
+        .map_err(ConnectionError::retryable)?;
+    target
+        .check_cancellation()
+        .map_err(ConnectionError::non_retryable)?;
+    target.report(RemoteProgress::Stage(RemoteStage::Ready));
+    Ok(ready)
+}
+
 pub(crate) struct Deadline<'a> {
     expires: Instant,
     cancellation: Option<&'a CancellationToken>,
@@ -366,6 +579,10 @@ impl<'a> Deadline<'a> {
             cancellation: target.cancellation.as_ref(),
         }
     }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.expires
+    }
 }
 
 impl Cancellation for Deadline<'_> {
@@ -373,7 +590,7 @@ impl Cancellation for Deadline<'_> {
         if let Some(cancellation) = self.cancellation {
             cancellation.check()?;
         }
-        anyhow::ensure!(Instant::now() < self.expires, "SSH connection timed out");
+        anyhow::ensure!(!self.expired(), "SSH connection timed out");
         Ok(())
     }
 }

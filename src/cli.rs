@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use zess_ipc::SocketPath;
-use zess_remote::SshTarget;
+use zess_remote::{ProxyMode, SshTarget};
 use zess_session::SessionLifetime;
 
 use crate::remote;
@@ -210,7 +210,7 @@ pub(super) struct EditorArgs {
 
 pub(super) enum Command {
     Clipboard(String),
-    Proxy,
+    Proxy(ProxyMode),
     Ssh(SshCommand),
     Help,
     SshHelp,
@@ -231,7 +231,14 @@ pub(super) fn parse(initial: Vec<String>) -> Result<Command> {
                 .context("clipboard operation missing")?;
             return Ok(Command::Clipboard(operation));
         }
-        Some("remote-proxy") => return Ok(Command::Proxy),
+        Some("remote-proxy") => {
+            let mode = if initial.get(1).is_some_and(|arg| arg == "--multiplex") {
+                ProxyMode::Multiplexed
+            } else {
+                ProxyMode::Single
+            };
+            return Ok(Command::Proxy(mode));
+        }
         Some("ssh") => {
             return match initial.get(1).map(String::as_str) {
                 Some("--help" | "-h") => Ok(Command::SshHelp),

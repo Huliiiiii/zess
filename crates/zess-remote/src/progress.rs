@@ -1,4 +1,6 @@
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum RemoteStage {
     DetectingPlatform,
     CheckingInstalledServer,
@@ -10,7 +12,7 @@ pub enum RemoteStage {
     Ready,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum RemoteProgress {
     Stage(RemoteStage),
     Transfer {

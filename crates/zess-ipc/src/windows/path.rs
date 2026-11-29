@@ -30,6 +30,12 @@ impl SocketPath {
         Self(path, Namespace::Private)
     }
 
+    pub fn for_ssh_transport(name: &str) -> Result<Self> {
+        let endpoint = Self::private(PathBuf::from(format!("ssh-{name}.pipe")));
+        endpoint.prepare_parent()?;
+        Ok(endpoint)
+    }
+
     pub fn server_id(&self) -> Option<ServerId> {
         self.0.file_stem()?.to_str()?.parse().ok()
     }

@@ -2,6 +2,8 @@ mod artifact;
 mod askpass;
 mod bootstrap;
 mod connection;
+mod multiplexed_ssh;
+mod mux;
 mod progress;
 mod ssh;
 
@@ -14,8 +16,10 @@ pub use askpass::{
 };
 pub use bootstrap::{InstalledSshBootstrap, ServerBootstrap, SshBootstrap};
 pub use connection::SshConnection;
+pub use multiplexed_ssh::{SshMux, open_server_mux, ssh_transport_profile};
+pub use mux::{Mux, MuxReader, MuxRole, MuxStream, MuxWriter};
 pub use progress::{ProgressReporter, RemoteProgress, RemoteStage};
-pub use ssh::{Connector, SshConnector, SshTarget};
+pub use ssh::{Connector, ProxyReady, SshConnector, SshTarget, handshake_proxy};
 
 use std::io::{BufRead, Write};
 
