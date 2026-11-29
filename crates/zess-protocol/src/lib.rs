@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -657,6 +657,11 @@ pub enum ClientMessage {
         width: u16,
         height: u16,
     },
+    /// Generation zero starts tracking an attached terminal whose focus is unknown.
+    TerminalFocus {
+        generation: u64,
+        focused: bool,
+    },
     SaveWorkspaceView {
         view: workspace_view::WorkspaceView,
     },
@@ -754,6 +759,12 @@ pub enum ServerMessage {
         result: Result<zess_plugin::StatusLine, String>,
     },
     Resource {
+        update: resource::ResourceUpdate,
+    },
+    /// An older projection may be discarded, but an ordered update may contain effects.
+    ResourceForFocusGeneration {
+        focus_generation: u64,
+        replaceable: bool,
         update: resource::ResourceUpdate,
     },
     ResourceCacheInvalidated {

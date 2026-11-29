@@ -57,6 +57,7 @@ impl crate::ServerMessage {
         matches!(
             self,
             Self::Resource { .. }
+                | Self::ResourceForFocusGeneration { .. }
                 | Self::ResourceCacheInvalidated { .. }
                 | Self::Attached { .. }
                 | Self::Snapshot { .. }

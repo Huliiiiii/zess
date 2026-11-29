@@ -127,5 +127,7 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
     let entered = output.matches("\x1b[?1049h").count();
     assert!(entered >= 3);
     assert_eq!(entered, output.matches("\x1b[?1049l").count());
+    assert_eq!(output.matches("\x1b[?1004h").count(), 3);
+    assert_eq!(output.matches("\x1b[?1004l").count(), 3);
     assert!(!output.contains("\x1b[<u"));
 }

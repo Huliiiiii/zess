@@ -76,6 +76,32 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRST_ATTACH_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
+enum TerminalFocus {
+    Unknown,
+    Focused { generation: u64, refresh: bool },
+    Unfocused { generation: u64 },
+}
+
+impl TerminalFocus {
+    fn generation(&self) -> Option<u64> {
+        match *self {
+            Self::Unknown => None,
+            Self::Focused { generation, .. } | Self::Unfocused { generation } => Some(generation),
+        }
+    }
+
+    fn suspended(&self) -> bool {
+        matches!(self, Self::Unfocused { .. })
+    }
+
+    fn take_refresh(&mut self) -> bool {
+        match self {
+            Self::Focused { refresh, .. } => std::mem::take(refresh),
+            _ => false,
+        }
+    }
+}
+
 struct Connection {
     read_events: Option<ReadEvents>,
     stream: Stream,
@@ -84,6 +110,7 @@ struct Connection {
     output: VecDeque<Vec<u8>>,
     written: usize,
     role: ConnectionRole,
+    terminal_focus: TerminalFocus,
     claimed_pending_session: bool,
     subscribed_documents: HashMap<u64, documents::DocumentState>,
     document_stream: zess_protocol::document::DocumentStream,
@@ -105,6 +132,7 @@ impl Connection {
             role: ConnectionRole::AwaitHello {
                 accepted: Instant::now(),
             },
+            terminal_focus: TerminalFocus::Unknown,
             claimed_pending_session: false,
             subscribed_documents: HashMap::new(),
             document_stream: Default::default(),
@@ -271,12 +299,22 @@ fn wait_for_io(
 }
 
 fn publish_resources(session: &mut Session, connection: Option<&mut Connection>) -> Result<()> {
-    let updates = session.take_resource_updates();
-    let invalidated = session.take_resource_invalidations();
     if let Some(connection) = connection {
-        for update in updates {
-            connection.send(&ServerMessage::Resource { update })?;
+        let suspended = connection.terminal_focus.suspended();
+        let focus_generation = connection.terminal_focus.generation();
+        for (replaceable, update) in session.take_resource_publications(suspended) {
+            let message = if let Some(focus_generation) = focus_generation {
+                ServerMessage::ResourceForFocusGeneration {
+                    focus_generation,
+                    replaceable,
+                    update,
+                }
+            } else {
+                ServerMessage::Resource { update }
+            };
+            connection.send(&message)?;
         }
+        let invalidated = session.take_resource_invalidations();
         let mut changed = Vec::new();
         let mut evicted = Vec::new();
         for (reason, entry) in invalidated {
@@ -293,6 +331,9 @@ fn publish_resources(session: &mut Session, connection: Option<&mut Connection>)
                 connection.send(&ServerMessage::ResourceCacheInvalidated { entries, reason })?;
             }
         }
+    } else {
+        drop(session.take_resource_publications(true));
+        session.take_resource_invalidations();
     }
     Ok(())
 }
@@ -893,6 +934,26 @@ pub fn serve_with_platform_on_ready(
                             session.resize(width, height);
                             published.publish(&mut session, connection)?;
                         }
+                        ClientMessage::TerminalFocus {
+                            generation,
+                            focused,
+                        } if matches!(connection.role, ConnectionRole::Attached { .. }) => {
+                            if connection
+                                .terminal_focus
+                                .generation()
+                                .is_some_and(|current| generation <= current)
+                            {
+                                continue;
+                            }
+                            connection.terminal_focus = if focused {
+                                TerminalFocus::Focused {
+                                    generation,
+                                    refresh: generation != 0,
+                                }
+                            } else {
+                                TerminalFocus::Unfocused { generation }
+                            };
+                        }
                         ClientMessage::ClipboardResponse { id, text, error }
                             if matches!(connection.role, ConnectionRole::Attached { .. }) =>
                         {
@@ -1153,9 +1214,15 @@ pub fn serve_with_platform_on_ready(
                 connection.send(&ServerMessage::Bindings(session.binding_catalog()))?;
             }
         }
-        let attached = connections
+        let mut attached = connections
             .iter_mut()
             .find(|connection| matches!(connection.role, ConnectionRole::Attached { .. }));
+        let refreshing_focus = attached
+            .as_mut()
+            .is_some_and(|connection| connection.terminal_focus.take_refresh());
+        if refreshing_focus {
+            session.refresh_resource_projections();
+        }
         publish_resources(&mut session, attached)?;
         let completed = session.take_operation_completions();
         let has_attached = connections
@@ -1181,7 +1248,7 @@ pub fn serve_with_platform_on_ready(
                 }
                 Ok(())
             });
-        if changed || copied || primary_copied || !completed.is_empty() {
+        if changed || refreshing_focus || copied || primary_copied || !completed.is_empty() {
             let delta = published.refresh(&mut session);
             for connection in &mut connections {
                 if matches!(connection.role, ConnectionRole::Attached { .. }) {

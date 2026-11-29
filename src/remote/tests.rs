@@ -271,7 +271,7 @@ fn declining_replacement_keeps_a_protected_session_running() -> Result<()> {
             &mut stream,
             &ServerMessage::Status {
                 version: VersionInfo {
-                    protocol_version: 4,
+                    protocol_version: 5,
                     build_id: "legacy".into(),
                 },
                 session_id: SessionId("protected-session".into()),
@@ -301,6 +301,7 @@ fn declining_replacement_keeps_a_protected_session_running() -> Result<()> {
         &NativePlatform,
         |session| {
             assert_eq!(session.session_id.0, "protected-session");
+            assert_eq!(session.version.protocol_version, 5);
             assert!(session.attached && session.modified);
             Ok(false)
         },

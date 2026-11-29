@@ -135,17 +135,19 @@ impl Session {
                 None
             }
         };
-        self.resources.updates.push(ResourceUpdate {
-            cache: Default::default(),
-            kind: ResourceUpdateKind::SourceNavigation,
-            subscription_id: id,
-            generation,
-            document_scoped: self.resources.active[&id].text_source.is_some(),
-            document,
-            patch_revision: None,
-            metadata: None,
-            output,
-        });
+        self.resources
+            .updates
+            .push(ResourcePublication::ordered(ResourceUpdate {
+                cache: Default::default(),
+                kind: ResourceUpdateKind::SourceNavigation,
+                subscription_id: id,
+                generation,
+                document_scoped: self.resources.active[&id].text_source.is_some(),
+                document,
+                patch_revision: None,
+                metadata: None,
+                output,
+            }));
     }
 
     pub(super) fn poll_page_sources(&mut self) {

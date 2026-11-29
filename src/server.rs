@@ -881,7 +881,7 @@ impl SessionManager {
         let mut stop = self.reconnect_peer(endpoint, process, "replace")?;
         self.handshake_as(&mut stop, version)?;
         self.handshake_as(&mut guard, version)?;
-        // Protocol 4 Stop checks for unsaved buffers but permits stopping an attached
+        // Legacy Stop checks for unsaved buffers but permits stopping an attached
         // client. Hold its exclusive attachment until Stop has entered shutdown.
         match self.request_on(
             &mut guard,
@@ -904,7 +904,8 @@ impl SessionManager {
             ServerMessage::Exited => {}
             ServerMessage::Rejected { .. } => {
                 bail!(
-                    "the session has unsaved changes. Save them with a protocol 4 client, detach, and retry"
+                    "the session has unsaved changes. Save them with a protocol {} client, detach, and retry",
+                    version.protocol_version
                 )
             }
             _ => bail!("unexpected management response from {}", endpoint.display()),
@@ -950,7 +951,9 @@ impl SessionManager {
         };
         let protocol = info.version.protocol_version;
         let label = info.name.as_deref().unwrap_or(&info.id);
-        if protocol != 4 {
+        // Protocol 6 retains the management messages and the exclusive Attach
+        // used to guard a non-forced Stop on protocol 4 and 5.
+        if !matches!((local.protocol_version, protocol), (6, 4 | 5)) {
             return Err(ConnectionError::from(mismatch).context(format!(
                 "Cannot automatically replace session {label}. Use a matching client to attach or stop it on the remote host"
             )));

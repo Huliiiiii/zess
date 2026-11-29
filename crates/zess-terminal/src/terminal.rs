@@ -11,7 +11,10 @@ use anyhow::{Context, Result};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::{
     cursor::{Hide, SetCursorStyle, Show},
-    event::{DisableBracketedPaste, EnableBracketedPaste, Event, EventStream},
+    event::{
+        DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event,
+        EventStream,
+    },
     execute,
     style::{Attribute, ResetColor, SetAttribute},
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
@@ -89,6 +92,7 @@ struct ScreenState {
     alternate_screen: bool,
     mouse_capture: bool,
     bracketed_paste: bool,
+    focus_reporting: bool,
 }
 
 impl ScreenState {
@@ -98,11 +102,22 @@ impl ScreenState {
         self.bracketed_paste = true;
         execute!(writer, Hide, Clear(ClearType::All), EnableBracketedPaste)
             .context("initialize terminal screen")?;
+        self.focus_reporting = true;
+        execute!(writer, EnableFocusChange).context("enable terminal focus reporting")?;
         Ok(())
     }
 
     fn restore(&mut self, writer: &mut impl Write) -> Result<()> {
         let mouse = self.set_mouse_capture(writer, false);
+        let focus = if self.focus_reporting {
+            let result = execute!(writer, DisableFocusChange);
+            if result.is_ok() {
+                self.focus_reporting = false;
+            }
+            result
+        } else {
+            Ok(())
+        };
         let paste = if self.bracketed_paste {
             let result = execute!(writer, DisableBracketedPaste);
             if result.is_ok() {
@@ -125,6 +140,7 @@ impl ScreenState {
             Ok(())
         };
         mouse
+            .and(focus.map_err(Into::into))
             .and(paste.map_err(Into::into))
             .and(screen.map_err(Into::into))
     }

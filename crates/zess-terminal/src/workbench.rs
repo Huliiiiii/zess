@@ -1212,6 +1212,12 @@ impl Workbench {
         }
     }
 
+    pub(super) fn invalidate_page_patch_revisions(&mut self) {
+        for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
+            pages.invalidate_patch_revision();
+        }
+    }
+
     pub(super) fn apply_resource(
         &mut self,
         update: ResourceUpdate,
