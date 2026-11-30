@@ -869,16 +869,26 @@ impl Pane {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+struct PendingPreviewLayout {
+    layout: PreviewLayout,
+    slots: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
 enum PreviewPublication {
     Ready,
     Pending,
-    Stale { expires_at: Instant },
+    Stale {
+        expires_at: Instant,
+        pending_layout: Option<PendingPreviewLayout>,
+    },
 }
 
 pub(super) struct Previews {
     panes: Vec<Pane>,
     layout: PreviewLayout,
+    area: Option<PreviewArea>,
     active: usize,
     focused: bool,
     dragging: Option<String>,
@@ -891,6 +901,7 @@ impl Default for Previews {
         Self {
             panes: Vec::new(),
             layout: PreviewLayout::Rows,
+            area: None,
             active: 0,
             focused: false,
             dragging: None,
@@ -909,9 +920,10 @@ impl Previews {
                 .map(Pane::split)
                 .collect::<anyhow::Result<_>>()?,
             layout: self.layout,
+            area: None,
             active: self.active,
             focused: self.focused,
-            publication: self.publication,
+            publication: self.publication.clone(),
             root: self.root.clone(),
             dragging: None,
         })
@@ -1134,6 +1146,9 @@ impl Previews {
             self.dragging = None;
         }
         let (x, y) = (usize::from(event.column), usize::from(event.row));
+        if self.retains_stale_content() {
+            return self.area.is_some_and(|area| area.contains(x, y));
+        }
         let Some(index) = self
             .panes
             .iter()
@@ -1141,9 +1156,6 @@ impl Previews {
         else {
             return extend && self.dragging.is_some();
         };
-        if self.retains_stale_content() {
-            return true;
-        }
         let pane = &mut self.panes[index];
         if matches!(event.kind, MouseKind::ScrollUp | MouseKind::ScrollDown) {
             let lines = isize::try_from(scroll_lines).unwrap_or(isize::MAX);
@@ -1327,22 +1339,36 @@ impl Previews {
     }
 
     pub(super) fn await_selection(&mut self, same_item: bool, now: Instant) {
-        if !same_item
+        if let PreviewPublication::Stale { pending_layout, .. } = &mut self.publication {
+            *pending_layout = None;
+        } else if !same_item
             && !self.panes.is_empty()
             && matches!(self.publication, PreviewPublication::Pending)
         {
             self.publication = PreviewPublication::Stale {
                 expires_at: now + STALE_GIT_PREVIEW_GRACE,
+                pending_layout: None,
             };
         }
     }
 
-    pub(super) fn retains_stale_content(&self) -> bool {
-        matches!(self.publication, PreviewPublication::Stale { .. })
+    pub(super) fn set_pending_layout(&mut self, panes: Vec<PreviewPane>, layout: PreviewLayout) {
+        let PreviewPublication::Stale { pending_layout, .. } = &mut self.publication else {
+            unreachable!("pending layout is shown in place of stale preview geometry");
+        };
+        let slots = panes
+            .into_iter()
+            .map(|pane| match pane {
+                PreviewPane::Surface { id, header, .. } | PreviewPane::View { id, header, .. } => {
+                    (id, header)
+                }
+            })
+            .collect();
+        *pending_layout = Some(PendingPreviewLayout { layout, slots });
     }
 
-    fn stale_expired(&self, now: Instant) -> bool {
-        matches!(self.publication, PreviewPublication::Stale { expires_at } if now >= expires_at)
+    pub(super) fn retains_stale_content(&self) -> bool {
+        matches!(self.publication, PreviewPublication::Stale { .. })
     }
 
     pub(super) fn ensure_loading_pane(&mut self) {
@@ -1586,14 +1612,21 @@ pub(super) fn render(
         }
         put_rows(frame, main, rows);
     }
+    previews.area = preview;
     if let Some(area) = preview {
         let now = statuslines.frame_time();
-        let expired = previews.stale_expired(now);
-        if let PreviewPublication::Stale { expires_at } = previews.publication
-            && now < expires_at
-        {
-            statuslines.wake_at(expires_at);
-        }
+        let (expired, pending_layout) = match &previews.publication {
+            PreviewPublication::Stale {
+                expires_at,
+                pending_layout,
+            } => {
+                if now < *expires_at {
+                    statuslines.wake_at(*expires_at);
+                }
+                (now >= *expires_at, pending_layout.as_ref())
+            }
+            _ => (false, None),
+        };
         let group_loading = git_preview.then(|| {
             let pending = !matches!(previews.publication, PreviewPublication::Ready)
                 || previews.panes.iter().any(|pane| pane.loading);
@@ -1602,23 +1635,40 @@ pub(super) fn render(
                 pending.then_some(LoadingScope::Preview),
             )
         });
-        let areas = previews.layout.rectangles(area, previews.panes.len());
+        let (layout, count) = pending_layout
+            .map_or((previews.layout, previews.panes.len()), |pending| {
+                (pending.layout, pending.slots.len())
+            });
+        let areas = layout.rectangles(area, count);
         let wrap = kind == "files"
             && options
                 .get("preview-wrap")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-        for (index, (pane, area)) in previews.panes.iter_mut().zip(areas).enumerate() {
+        for (index, area) in areas.into_iter().enumerate() {
             let loading = group_loading.map(|loading| loading && index == 0);
-            if expired {
-                pane.area = Some(area);
-                pane.cursor = None;
-                pane.text_body = None;
+            let (pane, target_header) = if let Some(pending) = pending_layout {
+                let (id, header) = &pending.slots[index];
+                let pane = previews
+                    .panes
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, pane)| &pane.id == id);
+                (pane, Some(header.as_str()))
+            } else {
+                (Some((index, &mut previews.panes[index])), None)
+            };
+            if expired || pane.is_none() {
+                let header = target_header
+                    .or_else(|| pane.as_ref().map(|(_, pane)| pane.header.as_str()))
+                    .unwrap_or_default();
                 let mut rows = Vec::new();
-                let options =
-                    config.and_then(|config| config.view_options.get(pane.content.view_kind()));
-                if !pane.header.is_empty() {
-                    rows.push(row(fit(&pane.header, area.width), header_style(options)));
+                let kind = pane
+                    .as_ref()
+                    .map_or("diff", |(_, pane)| pane.content.view_kind());
+                let options = config.and_then(|config| config.view_options.get(kind));
+                if !header.is_empty() {
+                    rows.push(row(fit(header, area.width), header_style(options)));
                 }
                 if loading == Some(true) {
                     let text = loading_text(config, options);
@@ -1630,9 +1680,12 @@ pub(super) fn render(
                 put_rows(frame, area, rows);
                 continue;
             }
+            let (pane_index, pane) = pane.unwrap();
+            let scroll = pane.viewport.scroll;
+            let horizontal_scroll = pane.viewport.horizontal_scroll;
             let rows = pane.render(
                 area,
-                focused && previews.focused && previews.active == index,
+                focused && previews.focused && previews.active == pane_index,
                 wrap,
                 &mut frame.styles,
                 config,
@@ -1641,7 +1694,12 @@ pub(super) fn render(
                 *generation,
                 loading,
             );
-            if focused && previews.focused && previews.active == index && pane.cursor.is_some() {
+            if pending_layout.is_some() {
+                pane.viewport.scroll = scroll;
+                pane.viewport.horizontal_scroll = horizontal_scroll;
+            }
+            if focused && previews.focused && previews.active == pane_index && pane.cursor.is_some()
+            {
                 frame.cursor = pane.cursor;
             }
             put_rows(frame, area, rows);

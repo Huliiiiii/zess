@@ -1745,6 +1745,15 @@ impl Pages {
                     let focus = focus && page.can_focus_preview(update.generation);
                     let loading = panes.iter().any(|pane| pane.loading());
                     let has_selected_preview = page.has_selected_preview(self.width, self.height);
+                    if loading && page.position.source.kind == "git" {
+                        if page.previews.retains_stale_content() {
+                            page.previews.set_pending_layout(panes, layout);
+                        } else if page.preview_primary != page.position.selection.primary {
+                            page.previews.replace(panes, layout, false);
+                        }
+                        page.preview_pending();
+                        continue;
+                    }
                     if loading && (has_selected_preview || page.previews.retains_stale_content()) {
                         if focus && has_selected_preview {
                             page.previews.focus();

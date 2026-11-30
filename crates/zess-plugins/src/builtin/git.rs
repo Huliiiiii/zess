@@ -2064,6 +2064,11 @@ impl BufferPlugin for Git {
                         view.tree.file_targets(primary.unwrap(), Some(side)),
                     )
                 });
+                let [(_, _, _, unstaged), (_, _, _, staged)] = &sides;
+                let shared_file_header = matches!(
+                    (unstaged.as_slice(), staged.as_slice()),
+                    ([unstaged], [staged]) if unstaged == staged
+                );
                 let layout = PreviewLayout::Responsive { min_pane_width: 60 };
                 let count = sides
                     .iter()
@@ -2086,7 +2091,8 @@ impl BufferPlugin for Git {
                             source: DiffSource::Changes { side },
                             files,
                             render: DiffRenderOptions {
-                                file_header: options.diff_file_header,
+                                file_header: options.diff_file_header
+                                    && (!shared_file_header || side == DiffSide::Unstaged),
                                 width: areas
                                     .next()
                                     .map(|area| area.width)
@@ -2137,6 +2143,29 @@ impl BufferPlugin for Git {
                         panes,
                         layout,
                         focus,
+                    });
+                } else if !panes.is_empty() {
+                    let panes = panes
+                        .into_iter()
+                        .map(|pane| {
+                            let PreviewPane::View { id, header, .. } = pane else {
+                                unreachable!("Git diff browser produces view panes");
+                            };
+                            PreviewPane::Surface {
+                                id,
+                                path: path.into(),
+                                header,
+                                loading: true,
+                                content: PreviewContent::Diff {
+                                    text: String::new(),
+                                },
+                            }
+                        })
+                        .collect();
+                    output.requests.push(HostRequest::PreviewGroup {
+                        panes,
+                        layout,
+                        focus: false,
                     });
                 } else {
                     output.requests.push(HostRequest::PreviewPending);
