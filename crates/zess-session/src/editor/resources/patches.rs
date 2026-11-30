@@ -84,14 +84,18 @@ impl PublishedPatches {
 }
 
 impl Session {
-    pub(in crate::editor) fn refresh_patch_page(&mut self, buffer: BufferId) -> Result<()> {
+    pub(in crate::editor) fn dispatch_patch_page(
+        &mut self,
+        buffer: BufferId,
+        event: &str,
+    ) -> Result<()> {
         if let Some((&id, _)) = self
             .resources
             .active
             .iter()
             .find(|(_, page)| page.buffer == buffer)
         {
-            self.dispatch_page(id, "refresh", Value::Null)?;
+            self.dispatch_page(id, event, Value::Null)?;
         }
         Ok(())
     }
@@ -112,6 +116,11 @@ impl Session {
                 buffer: page.buffer,
             },
             patch,
-        )
+        )?;
+        if let Err(error) = self.dispatch_page(id, "render", Value::Null) {
+            let generation = self.resources.active[&id].input.generation;
+            self.resources.publish_error(id, generation, error);
+        }
+        Ok(())
     }
 }

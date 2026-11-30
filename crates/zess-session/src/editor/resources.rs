@@ -572,6 +572,15 @@ impl Session {
         } else {
             None
         };
+        if let Some(patch) = self
+            .git_patch
+            .as_ref()
+            .filter(|patch| patch.targets_page(page.buffer))
+            && let Some(display) = &mut output.display
+        {
+            display.loading = true;
+            patch.publish_command(&mut display.status);
+        }
         Ok(ResourceUpdate {
             kind: ResourceUpdateKind::Page,
             subscription_id: id,

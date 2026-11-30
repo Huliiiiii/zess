@@ -1149,6 +1149,11 @@ fn a_started_write_reports_its_actual_failure_after_its_buffer_is_removed() {
     assert_eq!(output.pending_operations, ["blocked-stage"]);
     assert!(output.completed_operations.is_empty());
     gate.wait_until_entered();
+    input.event = "render".into();
+    assert_eq!(
+        git.update(&input).unwrap().display.unwrap().status["git"]["write_command"],
+        "git … add -A --pathspec-from-file=- --pathspec-file-nul"
+    );
     assert!(git.poll_operations().is_empty());
     let revision = git.services.borrow().fs_revision();
     git.remove_buffer(1);

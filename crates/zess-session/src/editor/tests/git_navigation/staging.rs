@@ -79,13 +79,14 @@ fn staging_the_selected_file_finishes_after_its_page_detaches() {
         ),
         None
     );
-    wait_until(&mut session, |session| {
+    assert!(
         session.take_resource_updates().into_iter().any(|update| {
             update.output.display.is_some_and(|display| {
                 display.loading && display.status["git"]["write_epoch"].is_u64()
             })
-        })
-    });
+        }),
+        "invoking Git stage should immediately publish the pending write"
+    );
     session.detach_resources(None, |_| false);
     let completion = std::cell::Cell::new(None);
     wait_until(&mut session, |session| {

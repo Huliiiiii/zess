@@ -111,7 +111,7 @@ impl Formatter<'_> {
     }
 
     fn git_pending(&self) -> bool {
-        self.context.plugin_status["git"]["write_epoch"].is_u64()
+        self.context.plugin_status["git"]["write_command"].is_string()
             || (self.context.plugin_status["error"].is_null()
                 || self.context.plugin_status["error"] == false)
                 && matches!(
@@ -120,64 +120,52 @@ impl Formatter<'_> {
                 )
     }
 
+    fn git_writing(&self, git: &Value) -> Option<String> {
+        if !self.context.loading {
+            return None;
+        }
+        let command = git["write_command"].as_str()?;
+        Some(self.template("git-writing", &[("command", command.into())]))
+    }
+
     fn git(&self) -> Vec<Span> {
         let status = &self.context.plugin_status;
         let git = &status["git"];
-        let writing = self.context.loading && git["write_epoch"].is_u64();
+        let writing = self.git_writing(git);
         if status
             .get("error")
             .is_some_and(|err| !err.is_null() && err != false)
             || !git.is_object()
         {
-            return plain(if writing {
-                self.template("git-writing", &[])
-            } else {
-                String::new()
-            });
+            return plain(writing.unwrap_or_default());
         }
         match git["state"].as_str() {
             Some("loading") => {
                 return plain(if self.context.loading {
-                    self.template(
-                        if writing {
-                            "git-writing"
-                        } else {
-                            "git-loading"
-                        },
-                        &[],
-                    )
+                    writing.unwrap_or_else(|| self.template("git-loading", &[]))
                 } else {
                     String::new()
                 });
             }
             Some("failed") => {
-                return plain(
-                    self.template(if writing { "git-writing" } else { "git-failed" }, &[]),
-                );
+                return plain(writing.unwrap_or_else(|| self.template("git-failed", &[])));
             }
             _ => {}
         }
         let (Some(added), Some(deleted)) = (git["additions"].as_u64(), git["deletions"].as_u64())
         else {
-            return plain(self.template(
-                if writing {
-                    "git-writing"
-                } else {
-                    "git-unavailable"
-                },
-                &[],
-            ));
+            return plain(writing.unwrap_or_else(|| self.template("git-unavailable", &[])));
         };
         let uncounted = git["unknown_files"].as_u64().unwrap_or(0);
         vec![
             span(
-                if writing {
-                    self.template("git-writing", &[])
-                } else if self.context.loading && git["state"] == "refreshing" {
-                    self.template("git-refreshing", &[])
-                } else {
-                    String::new()
-                },
+                writing.unwrap_or_else(|| {
+                    if self.context.loading && git["state"] == "refreshing" {
+                        self.template("git-refreshing", &[])
+                    } else {
+                        String::new()
+                    }
+                }),
                 "",
             ),
             span(

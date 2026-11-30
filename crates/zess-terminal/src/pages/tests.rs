@@ -45,7 +45,7 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
 }
 
 #[test]
-fn git_shows_one_loading_indicator_after_the_wait_threshold() {
+fn git_status_delays_queries_and_shows_writes_immediately() {
     use std::time::{Duration, Instant};
     use zess_protocol::resource::PageMetadata;
 
@@ -87,6 +87,19 @@ fn git_shows_one_loading_indicator_after_the_wait_threshold() {
         buffer_id: 7,
         options: json!({"status-formats": {"loading": "GENERIC", "git-refreshing": "WAIT "}}),
     });
+    update.output.requests.push(HostRequest::PreviewGroup {
+        panes: vec![PreviewPane::Surface {
+            id: "unstaged".into(),
+            path: "note.txt".into(),
+            header: "Unstaged".into(),
+            loading: false,
+            content: PreviewContent::Text {
+                text: "selected diff".into(),
+            },
+        }],
+        layout: PreviewLayout::Rows,
+        focus: false,
+    });
     pages.apply(update);
     let loaded = render(&mut pages, now + delay);
     assert!(loaded.contains("note.txt"));
@@ -120,11 +133,29 @@ fn git_shows_one_loading_indicator_after_the_wait_threshold() {
     }});
     pages.apply(replacement);
     assert!(!render(&mut pages, refresh_started + delay).contains("WAIT"));
+
+    let mut stage = rows(id, 0, &[]);
+    let display = stage.output.display.as_mut().unwrap();
+    display.loading = true;
+    display.status = json!({"git": {
+        "state": "ready", "write_command": "git … add -A --pathspec-from-file=- --pathspec-file-nul",
+        "additions": 2, "deletions": 1,
+    }});
+    pages.apply(stage);
+    let writing = render(&mut pages, refresh_started + delay);
+    assert_eq!(writing.matches("git … add -A").count(), 1);
+    assert!(writing.contains("note.txt"));
+    assert!(writing.contains("│Unstaged"));
+    assert!(writing.contains("selected diff"));
+    assert!(!writing.contains("WAIT"));
+    assert!(!writing.contains("GENERIC"));
+
     pages.apply(rows(id, 0, &["updated.txt"]));
-    let settled = render(&mut pages, refresh_started + delay * 2);
+    let settled = render(&mut pages, refresh_started + delay);
     assert!(settled.contains("updated.txt"));
     assert!(!settled.contains("WAIT"));
     assert!(!settled.contains("GENERIC"));
+    assert!(!settled.contains("git … add -A"));
 }
 
 #[test]
