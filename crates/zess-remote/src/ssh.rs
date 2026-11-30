@@ -20,6 +20,7 @@ use crate::{
     AskpassConfig, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello, ProxyOperation,
     ProxyRequest, RemoteProgress, RemoteStage, ServerBootstrap, SessionReplacement,
     SessionReplacementDecision, SshConnection,
+    bootstrap::{BootstrapCache, CachedProxyStatus, ProxyMode, launch_proxy},
 };
 
 fn configuration_value<'a>(configuration: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
@@ -113,6 +114,7 @@ pub struct SshTarget {
     pub cancellation: Option<CancellationToken>,
     pub progress: Option<Arc<dyn ProgressReporter>>,
     pub askpass: Option<AskpassConfig>,
+    pub(crate) bootstrap_cache: Option<PathBuf>,
 }
 
 impl SshTarget {
@@ -127,7 +129,14 @@ impl SshTarget {
             cancellation: None,
             progress: None,
             askpass: None,
+            bootstrap_cache: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_bootstrap_cache(mut self, cache_dir: PathBuf) -> Self {
+        self.bootstrap_cache = Some(cache_dir);
+        self
     }
 
     fn command_for_target(&self) -> Result<ProcessSpec, ConnectionError> {
@@ -302,25 +311,28 @@ pub struct SshConnector<R> {
     pub request: ProxyRequest,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CachedProxyHello {
+    Hello(ProxyHello),
+    Status(CachedProxyStatus),
+}
+
 impl<R: ProcessRunner> SshConnector<R> {
-    pub fn connect_with_replacement_confirmation(
-        &mut self,
-        confirm: impl FnOnce(&SessionReplacement) -> Result<bool, ConnectionError>,
+    fn start_proxy(
+        &self,
+        command: &str,
+        version: &VersionInfo,
     ) -> Result<SshConnection, ConnectionError> {
         self.target
-            .check_cancellation()
-            .map_err(ConnectionError::non_retryable)?;
-        let command = self.bootstrap.prepare(&self.target, &self.runner)?;
-        self.target
             .report(RemoteProgress::Stage(RemoteStage::Connecting));
-        let spec = self.target.command(&command)?;
+        let spec = self.target.command(command)?;
         let mut connection = SshConnection::with_cancellation(
             self.runner.spawn(&spec).map_err(classify_process_error)?,
             self.target.cancellation.clone(),
             self.target.progress.clone(),
         )
         .map_err(ConnectionError::retryable)?;
-        let version = VersionInfo::new(zess_build::version());
         write_initial_request(
             &mut connection,
             &ClientMessage::Hello {
@@ -328,8 +340,33 @@ impl<R: ProcessRunner> SshConnector<R> {
             },
             &self.target,
         )?;
-        let hello = read_initial(&mut connection, &self.target)?;
-        let ready = complete_proxy_handshake(
+        Ok(connection)
+    }
+
+    fn try_connect(
+        &self,
+        cache: Option<&BootstrapCache>,
+        confirm: impl FnOnce(&SessionReplacement) -> Result<bool, ConnectionError>,
+    ) -> Result<SshConnection, ConnectionError> {
+        self.target
+            .check_cancellation()
+            .map_err(ConnectionError::non_retryable)?;
+        let version = VersionInfo::new(zess_build::version());
+        let (plan, (mut connection, hello)) = launch_proxy(
+            &self.target,
+            self.bootstrap.as_ref(),
+            &self.runner,
+            ProxyMode::Single,
+            cache,
+            |command| {
+                let mut connection = self.start_proxy(command, &version)?;
+                match read_initial(&mut connection, &self.target)? {
+                    CachedProxyHello::Hello(hello) => Ok(Some((connection, hello))),
+                    CachedProxyHello::Status(CachedProxyStatus::StaleBootstrap) => Ok(None),
+                }
+            },
+        )?;
+        let (ready, peer) = complete_proxy_handshake(
             &mut connection,
             &self.target,
             &self.request,
@@ -348,9 +385,24 @@ impl<R: ProcessRunner> SshConnector<R> {
         connection
             .release_console()
             .map_err(ConnectionError::retryable)?;
+        plan.remember(cache, peer, None);
         self.target
             .report(RemoteProgress::Stage(RemoteStage::Ready));
         Ok(connection)
+    }
+
+    pub fn connect_with_replacement_confirmation(
+        &mut self,
+        confirm: impl FnOnce(&SessionReplacement) -> Result<bool, ConnectionError>,
+    ) -> Result<SshConnection, ConnectionError> {
+        let cache = BootstrapCache::new(&self.target, &self.runner)?;
+        let result = self.try_connect(cache.as_ref(), confirm);
+        if result.is_err()
+            && let Some(cache) = cache
+        {
+            cache.remove();
+        }
+        result
     }
 }
 
@@ -483,7 +535,7 @@ fn complete_proxy_handshake(
     version: &VersionInfo,
     hello: ProxyHello,
     confirm: impl FnOnce(&SessionReplacement) -> Result<bool, ConnectionError>,
-) -> Result<ProxyReady, ConnectionError> {
+) -> Result<(ProxyReady, VersionInfo), ConnectionError> {
     let ProxyHello {
         message: ServerMessage::Hello { version: peer },
         create_and_attach,
@@ -525,10 +577,13 @@ fn complete_proxy_handshake(
             session_id,
             replaced_protocol,
         } => {
-            return Ok(ProxyReady {
-                session_id,
-                replaced_protocol,
-            });
+            return Ok((
+                ProxyReady {
+                    session_id,
+                    replaced_protocol,
+                },
+                peer,
+            ));
         }
         ProxyHandshake::Failed { message, retry } => {
             return Err(ConnectionError::new(ProxyRejected { message, retry }));
@@ -556,7 +611,8 @@ pub fn handshake_proxy(
         target,
     )?;
     let hello = read_initial(connection, target)?;
-    let ready = complete_proxy_handshake(connection, target, request, &version, hello, confirm)?;
+    let (ready, _) =
+        complete_proxy_handshake(connection, target, request, &version, hello, confirm)?;
     connection
         .set_nonblocking(false)
         .map_err(ConnectionError::retryable)?;

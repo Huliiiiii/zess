@@ -1,14 +1,347 @@
 use std::{
     io::Write,
     os::unix::{fs::PermissionsExt, process::CommandExt},
-    process::{Command, Stdio},
+    path::Path,
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 use sha2::{Digest, Sha256};
+use zess_platform::{OwnedProcess, ProcessError, ProcessSpec, SystemProcessRunner};
+use zess_protocol::{PROTOCOL_VERSION, ServerMessage, VersionInfo};
 
 use super::*;
+use crate::{
+    Connector, ProxyOperation, ProxyRequest, SshConnection, SshConnector, SshMux,
+    ssh_transport_profile,
+};
+
+#[test]
+fn changing_an_included_destination_selects_new_ssh_profiles() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config");
+    let included = directory.path().join("target.conf");
+    fs::write(&config, format!("Include \"{}\"\n", included.display()))?;
+    fs::write(&included, "Host zess-test\n  HostName 192.0.2.1\n")?;
+    let mut target =
+        SshTarget::new("zess-test".into()).with_bootstrap_cache(directory.path().join("cache"));
+    target.config_file = Some(config);
+    let program = Path::new("zess");
+    let old_transport = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
+    let old_cache = BootstrapCache::new(&target, &SystemProcessRunner)?.unwrap();
+
+    fs::write(&included, "Host zess-test\n  HostName 192.0.2.2\n")?;
+    let new_transport = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
+    let new_cache = BootstrapCache::new(&target, &SystemProcessRunner)?.unwrap();
+    assert_ne!(old_transport, new_transport);
+    assert_ne!(old_cache.0, new_cache.0);
+    Ok(())
+}
+
+#[test]
+fn changing_a_nested_jump_destination_selects_new_ssh_profiles() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config");
+    let included = directory.path().join("jumps.conf");
+    fs::write(
+        &config,
+        format!(
+            "Include \"{}\"\n\
+             Host target\n HostName 192.0.2.1\n ProxyJump deploy@front:2222,relay\n\
+             Host relay\n HostName 192.0.2.2\n ProxyJump unused\n\
+             Host front\n HostName 192.0.2.3\n\
+             Match originalhost front user deploy\n ProxyJump ingress\n",
+            included.display(),
+        ),
+    )?;
+    fs::write(&included, "Host ingress\n HostName 192.0.2.4\n")?;
+    let mut target =
+        SshTarget::new("target".into()).with_bootstrap_cache(directory.path().join("cache"));
+    target.config_file = Some(config);
+    let program = Path::new("zess");
+
+    let mut destination = ProcessSpec::new("ssh");
+    destination
+        .args(["-G", "-T", "-o", "ClearAllForwardings=yes", "-F"])
+        .arg(target.config_file.as_ref().unwrap())
+        .arg(&target.host);
+    let original = SystemProcessRunner.output(&destination, None, &target)?;
+    assert!(original.status.success());
+    let old_transport = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
+    let old_cache = BootstrapCache::new(&target, &SystemProcessRunner)?.unwrap();
+
+    fs::write(&included, "Host ingress\n HostName 192.0.2.5\n")?;
+    let updated = SystemProcessRunner.output(&destination, None, &target)?;
+    assert!(updated.status.success());
+    assert_eq!(original.stdout, updated.stdout);
+    let new_transport = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
+    let new_cache = BootstrapCache::new(&target, &SystemProcessRunner)?.unwrap();
+    assert_ne!(old_transport, new_transport);
+    assert_ne!(old_cache.0, new_cache.0);
+    Ok(())
+}
+
+#[test]
+fn jump_routes_that_require_expansion_use_isolated_transports_without_a_bootstrap_cache()
+-> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let config = directory.path().join("config");
+    fs::write(&config, "Host target\n ProxyJump gate-%h\n")?;
+    let mut target =
+        SshTarget::new("target".into()).with_bootstrap_cache(directory.path().join("cache"));
+    target.config_file = Some(config);
+    let program = Path::new("zess");
+
+    let first = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
+    let second = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
+    assert_ne!(first, second);
+    assert!(BootstrapCache::new(&target, &SystemProcessRunner)?.is_none());
+    Ok(())
+}
+
+struct LocalShellRunner<'a> {
+    home: &'a Path,
+    probes: AtomicUsize,
+    launches: AtomicUsize,
+}
+
+impl LocalShellRunner<'_> {
+    fn shell(&self, ssh: &ProcessSpec) -> ProcessSpec {
+        let mut command = ProcessSpec::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(ssh.args.last().unwrap())
+            .env("HOME", self.home)
+            .env("PATH", self.home.join("bin"));
+        command
+    }
+}
+
+impl ProcessRunner for LocalShellRunner<'_> {
+    fn output(
+        &self,
+        ssh: &ProcessSpec,
+        input: Option<&[u8]>,
+        cancellation: &dyn Cancellation,
+    ) -> Result<Output, ProcessError> {
+        if ssh.args.first().is_some_and(|arg| arg == "-G") {
+            let mut configuration = ProcessSpec::new("/bin/sh");
+            configuration.args(["-c", "printf 'hostname test-host\\n'"]);
+            return SystemProcessRunner.output(&configuration, None, cancellation);
+        }
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        SystemProcessRunner.output(&self.shell(ssh), input, cancellation)
+    }
+
+    fn spawn(&self, ssh: &ProcessSpec) -> Result<OwnedProcess, ProcessError> {
+        self.launches.fetch_add(1, Ordering::Relaxed);
+        SystemProcessRunner.spawn(&self.shell(ssh))
+    }
+}
+
+fn install_local_server(home: &Path) -> Result<PathBuf> {
+    let tools = home.join("bin");
+    fs::create_dir(&tools)?;
+    std::os::unix::fs::symlink("/bin/sh", tools.join("sh"))?;
+    let uname = tools.join("uname");
+    fs::write(
+        &uname,
+        b"#!/bin/sh\ncase $1 in -s) echo Linux;; -m) echo x86_64;; esac\n",
+    )?;
+    fs::set_permissions(&uname, fs::Permissions::from_mode(0o700))?;
+
+    let cargo = home.join(".cargo/bin");
+    fs::create_dir_all(&cargo)?;
+    let server = cargo.join("zess");
+    let hello = serde_json::to_string(&ServerMessage::Hello {
+        version: VersionInfo::new("test-proxy"),
+    })?;
+    fs::write(
+        &server,
+        format!(
+            "#!/bin/sh\nIFS= read -r hello\nprintf '%s\\n' '{hello}'\nIFS= read -r operation\nprintf '%s\\n' '{{\"status\":\"ready\",\"session_id\":\"test-session\"}}'\n"
+        ),
+    )?;
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700))?;
+    Ok(server)
+}
+
+fn connect_to_local_server(
+    home: &Path,
+) -> (Result<SshConnection, ConnectionError>, (usize, usize)) {
+    let mut connector = SshConnector {
+        target: SshTarget::new("test-host".to_owned()).with_bootstrap_cache(home.join("cache")),
+        bootstrap: Arc::new(InstalledSshBootstrap),
+        runner: LocalShellRunner {
+            home,
+            probes: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
+        },
+        request: ProxyRequest::new(ProxyOperation::Status),
+    };
+    let connection = connector.connect();
+    let probes = connector.runner.probes.into_inner();
+    let launches = connector.runner.launches.into_inner();
+    (connection, (probes, launches))
+}
+
+#[test]
+fn cached_platform_skips_ssh_probes_until_the_installation_is_missing() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let home = directory.path();
+    let server = install_local_server(home)?;
+    let (cold, commands) = connect_to_local_server(home);
+    assert_eq!(cold?.session_id(), Some("test-session"));
+    assert_eq!(commands, (2, 1));
+
+    let (warm, commands) = connect_to_local_server(home);
+    assert_eq!(warm?.session_id(), Some("test-session"));
+    assert_eq!(commands, (0, 1));
+
+    fs::remove_file(server)?;
+    let (missing, commands) = connect_to_local_server(home);
+    assert!(matches!(
+        missing, Err(error) if error.to_string().contains("Zess was not found on the remote host")
+    ));
+    assert_eq!(commands, (2, 1));
+    Ok(())
+}
+
+#[test]
+fn failed_ssh_connection_clears_the_cached_platform() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let home = directory.path();
+    let server = install_local_server(home)?;
+    let original = fs::read(&server)?;
+    let cache = home.join("cache");
+    let (cold, _) = connect_to_local_server(home);
+    assert_eq!(cold?.session_id(), Some("test-session"));
+    assert_eq!(fs::read_dir(&cache)?.count(), 1);
+
+    fs::write(
+        &server,
+        b"#!/bin/sh\nIFS= read -r hello\nprintf 'invalid proxy hello\\n'\n",
+    )?;
+    let (failed, commands) = connect_to_local_server(home);
+    assert!(matches!(
+        failed, Err(error) if error.to_string().contains("decode remote proxy handshake")
+    ));
+    assert_eq!(commands, (0, 1));
+    assert_eq!(fs::read_dir(&cache)?.count(), 0);
+
+    fs::write(server, original)?;
+    let (retried, commands) = connect_to_local_server(home);
+    assert_eq!(retried?.session_id(), Some("test-session"));
+    assert_eq!(commands, (2, 1));
+    Ok(())
+}
+
+fn mux_server(path: &Path, version: &VersionInfo) -> Result<()> {
+    let hello = serde_json::json!({ "mux_version": 1, "version": version });
+    fs::write(
+        path,
+        format!("#!/bin/sh\nIFS= read -r hello\nprintf '%s\\n' '{hello}'\nIFS= read -r frame\n"),
+    )?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn connect_to_local_mux(
+    target: &SshTarget,
+    home: &Path,
+) -> (Result<SshMux, ConnectionError>, (usize, usize)) {
+    let runner = LocalShellRunner {
+        home,
+        probes: AtomicUsize::new(0),
+        launches: AtomicUsize::new(0),
+    };
+    let connection = SshMux::connect(target, &InstalledSshBootstrap, &runner);
+    (
+        connection,
+        (runner.probes.into_inner(), runner.launches.into_inner()),
+    )
+}
+
+#[test]
+fn new_mux_transport_refreshes_cache_from_the_validated_remote_hello() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let home = directory.path();
+    let server = install_local_server(home)?;
+    let target = SshTarget::new("test-host".to_owned()).with_bootstrap_cache(home.join("cache"));
+    let runner = LocalShellRunner {
+        home,
+        probes: AtomicUsize::new(0),
+        launches: AtomicUsize::new(0),
+    };
+    let cache = BootstrapCache::new(&target, &runner)?.unwrap();
+
+    let first = VersionInfo::new("first-remote-build");
+    mux_server(&server, &first)?;
+    let (connection, commands) = connect_to_local_mux(&target, home);
+    drop(connection?);
+    assert_eq!(commands, (2, 1));
+    let record = cache.read().context("missing first SSH bootstrap record")?;
+    assert_eq!(record.candidate.platform, ServerTarget::LinuxX86_64);
+    assert!(matches!(record.candidate.source, InstallationSource::Cargo));
+    assert_eq!(record.hello, first);
+    assert_eq!(record.mux_version, Some(1));
+
+    let updated = VersionInfo::new("updated-remote-build");
+    mux_server(&server, &updated)?;
+    let (connection, commands) = connect_to_local_mux(&target, home);
+    drop(connection?);
+    assert_eq!(commands, (0, 1));
+    assert_eq!(cache.read().unwrap().hello, updated);
+
+    mux_server(
+        &server,
+        &VersionInfo {
+            protocol_version: PROTOCOL_VERSION + 1,
+            build_id: "incompatible-remote-build".into(),
+        },
+    )?;
+    let (connection, commands) = connect_to_local_mux(&target, home);
+    assert!(
+        matches!(connection, Err(error) if format!("{error:#}").contains("incompatible-remote-build"))
+    );
+    assert_eq!(commands, (0, 1));
+    assert!(!cache.0.exists());
+    Ok(())
+}
+
+#[test]
+fn mux_reprobes_the_installed_source_after_cached_cargo_disappears() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let home = directory.path();
+    let cargo = install_local_server(home)?;
+    let target = SshTarget::new("test-host".to_owned()).with_bootstrap_cache(home.join("cache"));
+    let runner = LocalShellRunner {
+        home,
+        probes: AtomicUsize::new(0),
+        launches: AtomicUsize::new(0),
+    };
+    let cache = BootstrapCache::new(&target, &runner)?.unwrap();
+    mux_server(&cargo, &VersionInfo::new("cargo-build"))?;
+    let (connection, _) = connect_to_local_mux(&target, home);
+    drop(connection?);
+
+    fs::remove_file(cargo)?;
+    let path_build = VersionInfo::new("path-build");
+    mux_server(&home.join("bin/zess"), &path_build)?;
+    let (connection, commands) = connect_to_local_mux(&target, home);
+    drop(connection?);
+    assert_eq!(commands, (2, 2));
+    let record = cache.read().context("missing PATH bootstrap record")?;
+    assert!(matches!(record.candidate.source, InstallationSource::Path));
+    assert_eq!(record.hello, path_build);
+
+    let (connection, commands) = connect_to_local_mux(&target, home);
+    drop(connection?);
+    assert_eq!(commands, (0, 1));
+    Ok(())
+}
 
 fn package(directory: &std::path::Path) -> Vec<u8> {
     let source = directory.join("package");
