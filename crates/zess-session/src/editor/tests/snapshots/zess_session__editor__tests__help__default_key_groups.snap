@@ -196,6 +196,10 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     "C-w q                Close the current view or quit when the last editor pane closes"
   ],
   [
+    "space /",
+    "space /              Search workspace contents"
+  ],
+  [
     "space ?",
     "space ?              Show buffer keys"
   ],

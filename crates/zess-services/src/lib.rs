@@ -19,8 +19,9 @@ pub use mutations::FileMutationTask;
 mod patches;
 pub use patches::PatchTask;
 mod query;
-pub use query::{QueryPoll, QueryRequest, QueryResult, StatusProgress};
+pub use query::{QueryPoll, QueryRequest, QueryResult, SearchCursor, SearchMatch, StatusProgress};
 mod jobs;
+mod search;
 mod watcher;
 mod workspace;
 

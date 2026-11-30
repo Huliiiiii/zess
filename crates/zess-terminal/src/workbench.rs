@@ -61,6 +61,7 @@ impl From<DocumentPane> for TextTarget {
 enum PromptTarget {
     Text(TextTarget, TextPromptKind),
     Filter(Option<PageFilter>),
+    WorkspaceSearch,
     Page {
         purpose: String,
         confirmation: Option<String>,
@@ -880,6 +881,15 @@ impl Workbench {
                     }));
                 }
             },
+            PromptTarget::WorkspaceSearch => {
+                if matches!(event, PromptEvent::Submit) && !text.is_empty() {
+                    if let Err(error) = zess_filter::Filter::compile_smart_regex(&text) {
+                        self.editor.set_prompt_error(error.to_string());
+                        return Ok(());
+                    }
+                    self.pages.open("workspace-search", json!({"pattern":text}));
+                }
+            }
             PromptTarget::Page {
                 ref purpose,
                 ref confirmation,
@@ -1279,6 +1289,24 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         if self.layer_command(name, effects)? {
+            return Ok(());
+        }
+        if matches!(name, "workspace.search.open" | "workspace-search") {
+            self.prompt = Some(PromptTarget::WorkspaceSearch);
+            self.editor.open_prompt(
+                "workspace search:".into(),
+                String::new(),
+                vec!["global".into(), "minibuffer".into()],
+                None,
+            );
+            return Ok(());
+        }
+        if matches!(name, "workspace.search.close" | "workspace-search.close") {
+            ensure!(
+                self.pages.kind() == Some("workspace-search"),
+                "workspace search is not active"
+            );
+            self.pages.close(false);
             return Ok(());
         }
         let doc = self.active_document(state);

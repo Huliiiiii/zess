@@ -23,6 +23,7 @@ impl Prompt {
         }
         match &self.kind {
             PromptKind::Command => ":".into(),
+            PromptKind::WorkspaceSearch => "workspace search:".into(),
             PromptKind::Text(kind) => kind.prompt_label().into(),
             PromptKind::DiffSearch(search) => {
                 let kind = if search.forward {

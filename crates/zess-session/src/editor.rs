@@ -363,6 +363,7 @@ enum MiniBufferInput {
 
 enum PromptKind {
     Command,
+    WorkspaceSearch,
     Text(TextPromptKind),
     DiffSearch(diff::Search),
     Filter(QueryKind),
@@ -1373,7 +1374,10 @@ impl Session {
                 self.buffers.get(&prompt.target.buffer),
                 Some(Buffer::PreviewDiff { .. })
             ),
-            PromptKind::Command | PromptKind::Filter(_) | PromptKind::MiniBuffer { .. } => true,
+            PromptKind::Command
+            | PromptKind::WorkspaceSearch
+            | PromptKind::Filter(_)
+            | PromptKind::MiniBuffer { .. } => true,
         }
     }
 
@@ -1441,7 +1445,10 @@ impl Session {
                 "layer_result",
                 layer_result(purpose, &prompt.text, true, confirmation.as_deref()),
             ),
-            PromptKind::Command | PromptKind::Text(_) | PromptKind::DiffSearch(_) => Ok(()),
+            PromptKind::Command
+            | PromptKind::WorkspaceSearch
+            | PromptKind::Text(_)
+            | PromptKind::DiffSearch(_) => Ok(()),
         }
     }
 
@@ -1501,7 +1508,10 @@ impl Session {
                     search.restore(view);
                 }
             }
-            PromptKind::Command | PromptKind::Filter(_) | PromptKind::MiniBuffer { .. } => {}
+            PromptKind::Command
+            | PromptKind::WorkspaceSearch
+            | PromptKind::Filter(_)
+            | PromptKind::MiniBuffer { .. } => {}
         }
     }
 
@@ -1539,6 +1549,8 @@ impl Session {
                     scopes.push(scope.as_str());
                 }
                 (scopes, "prompt")
+            } else if matches!(prompt.kind, PromptKind::WorkspaceSearch) {
+                (smallvec!["global", "minibuffer"], "prompt")
             } else {
                 (smallvec!["global"], "prompt")
             };
@@ -2057,6 +2069,31 @@ impl Session {
                             prompt.text
                         };
                         self.command(&command)?;
+                    }
+                    PromptKind::WorkspaceSearch => {
+                        if prompt.text.is_empty() {
+                            return Ok(());
+                        }
+                        if let Err(error) = zess_filter::Filter::compile_smart_regex(&prompt.text) {
+                            prompt.error = Some(error.to_string());
+                            self.prompt = Some(prompt);
+                            return Err(error.into());
+                        }
+                        let origin = prompt.target.view;
+                        let source = self.preview_source(origin).unwrap_or(origin);
+                        self.focus_view(source)?;
+                        let argument = json!({"pattern":prompt.text});
+                        if self.views.page(source).navigation.plugin.is_some() {
+                            self.navigate(
+                                source,
+                                Navigation::Push {
+                                    kind: "workspace-search".into(),
+                                    argument,
+                                },
+                            )?;
+                        } else {
+                            self.open_plugin(source, "workspace-search", argument)?;
+                        }
                     }
                     PromptKind::Text(kind) => {
                         let buffer = prompt.target.buffer;

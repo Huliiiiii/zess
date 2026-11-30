@@ -3998,6 +3998,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "zess-filter",
  "zess-git",
  "zess-platform",
  "zess-plugin",

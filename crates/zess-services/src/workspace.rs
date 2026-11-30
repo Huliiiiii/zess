@@ -59,6 +59,9 @@ impl Workspace {
                 let (path, request) = Request::from_query(request)?;
                 self.read_fs(path, cancellation)?.response(path, request)
             }
+            QueryRequest::Search { pattern, start } => {
+                self.search(pattern, start.as_ref(), cancellation)
+            }
             QueryRequest::Status {} => {
                 let status =
                     self.repository()?

@@ -12,6 +12,7 @@ mod file_actions;
 mod files;
 mod git;
 mod schedule;
+mod search;
 
 type Services = Rc<RefCell<NativeServices>>;
 
@@ -83,6 +84,8 @@ enum Event {
     Page,
     PageChanges,
     PageHistory,
+    NextPage,
+    PreviousPage,
     Back,
     Unknown,
 }
@@ -130,6 +133,8 @@ impl Event {
             "page" => Self::Page,
             "page-changes" => Self::PageChanges,
             "page-history" => Self::PageHistory,
+            "next-page" => Self::NextPage,
+            "previous-page" => Self::PreviousPage,
             "back" => Self::Back,
             _ => Self::Unknown,
         }
@@ -141,6 +146,7 @@ pub struct BuiltinPlugins {
     changes: BufferPluginHandle,
     history: BufferPluginHandle,
     commit_files: BufferPluginHandle,
+    search: BufferPluginHandle,
 }
 
 impl BuiltinPlugins {
@@ -156,13 +162,15 @@ impl BuiltinPlugins {
                 git::Page::History,
             ))),
             commit_files: Rc::new(RefCell::new(git::Git::new(
-                services,
+                services.clone(),
                 git::Page::CommitFiles,
             ))),
+            search: Rc::new(RefCell::new(search::Search::new(services))),
         }
     }
 
     pub fn register(&self, registry: &mut dyn PluginRegistrar) {
+        search::register(registry, &self.search);
         registry.view_defaults(
             "files",
             [

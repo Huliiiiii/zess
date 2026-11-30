@@ -29,6 +29,7 @@ mod simulation;
 mod status;
 mod sync_state;
 mod text_input;
+mod workspace_search;
 
 struct Fixture(PathBuf);
 
