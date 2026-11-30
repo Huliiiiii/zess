@@ -2,6 +2,8 @@
 
 Zess 支持 Linux 和 Windows。
 
+Windows x64 用户可从发布页下载 `zess-client-x86_64-pc-windows-msvc.zip`，解压后将 `zess.exe` 和 `runtime` 目录留在同一目录下。该压缩包自带 Rust 的语法资源。
+
 ## 启动和管理会话
 
 `zess` 在当前 workspace 启动或连接会话，并打开终端界面。指定 `--workspace DIR` 可选择本地 workspace。
