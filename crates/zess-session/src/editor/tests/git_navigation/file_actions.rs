@@ -43,6 +43,38 @@ fn yank_operation(session: &mut Session, event: &str) -> Vec<String> {
 }
 
 #[test]
+fn yank_candidates_follow_the_focused_file_list() {
+    let (fixture, _) = repository();
+    let mut session = fixture.session(&[]);
+    session.command("git").unwrap();
+    settle(&mut session);
+
+    let candidates = |session: &Session| {
+        session
+            .command_candidates("yank-absolute-path")
+            .into_iter()
+            .map(|candidate| candidate.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(candidates(&session), ["git.yank-absolute-path"]);
+
+    session.command("git.page-history").unwrap();
+    settle(&mut session);
+    assert_eq!(candidates(&session), [] as [std::string::String; 0]);
+
+    session.input("Enter");
+    settle(&mut session);
+    assert_eq!(
+        candidates(&session),
+        ["git-commit-files.yank-absolute-path"]
+    );
+
+    session.command("files").unwrap();
+    settle(&mut session);
+    assert_eq!(candidates(&session), ["files.yank-absolute-path"]);
+}
+
+#[test]
 fn file_actions_follow_the_selected_worktree_or_commit() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);

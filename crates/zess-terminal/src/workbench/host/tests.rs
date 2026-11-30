@@ -7,6 +7,7 @@ fn review() -> SessionSnapshot {
         buffer_id: 7,
         kind: "review".into(),
         key_scopes: vec!["global".into(), "data".into(), "review".into()],
+        command_buffer_kind: Some("review".into()),
         title: "Review".into(),
         header: "Review queue".into(),
         tabs: vec![],

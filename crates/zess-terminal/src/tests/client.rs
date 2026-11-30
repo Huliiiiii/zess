@@ -311,6 +311,7 @@ fn view_state(kind: BufferKind, content: ViewContent, scopes: &[&str]) -> Sessio
         buffer_id: 7,
         kind: scopes.last().unwrap().to_string(),
         key_scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+        command_buffer_kind: None,
         mode: "normal".into(),
         title: String::new(),
         header: String::new(),

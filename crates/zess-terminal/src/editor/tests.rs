@@ -40,7 +40,16 @@ fn commands() -> Registry<()> {
 
 fn send(editor: &mut ClientEditor, key: &str) -> ClientInput {
     editor
-        .handle_key(key, &["global", "text"], "normal", 60, 10)
+        .handle_key(
+            key,
+            KeyContext {
+                scopes: &["global", "text"],
+                mode: "normal",
+                command_buffer_kind: None,
+            },
+            60,
+            10,
+        )
         .unwrap()
 }
 
@@ -66,6 +75,83 @@ fn frame_at_width(editor: &ClientEditor, width: u16) -> Frame {
 
 fn frame(editor: &ClientEditor) -> Frame {
     frame_at_width(editor, 60)
+}
+
+#[test]
+fn the_command_prompt_completes_only_commands_for_its_buffer() {
+    use zess_plugin::PluginRegistrar;
+
+    let mut registry = commands();
+    for kind in ["files", "git", "git-commit-files"] {
+        registry.buffer_command(
+            &format!("{kind}.yank-absolute-path"),
+            "Yank absolute paths",
+            kind,
+            "yank-absolute-path",
+        );
+    }
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog());
+    let key = |editor: &mut ClientEditor, key| {
+        editor
+            .handle_key(
+                key,
+                KeyContext {
+                    scopes: &["global", "data", "git"],
+                    mode: "normal",
+                    command_buffer_kind: Some("git"),
+                },
+                60,
+                10,
+            )
+            .unwrap()
+    };
+    assert!(matches!(key(&mut editor, ":"), ClientInput::Consumed));
+    for letter in ["y", "a", "n", "k"] {
+        assert!(matches!(key(&mut editor, letter), ClientInput::Consumed));
+    }
+    let rows = frame(&editor)
+        .rows
+        .iter()
+        .map(|row| {
+            row.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("git.yank-absolute-path"))
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("files.yank-absolute-path"))
+    );
+
+    assert!(matches!(key(&mut editor, "Tab"), ClientInput::Consumed));
+    assert!(matches!(
+        key(&mut editor, "Enter"),
+        ClientInput::Command { name, .. } if name == "git.yank-absolute-path"
+    ));
+}
+
+#[test]
+fn an_explicit_command_name_is_submitted_even_when_unavailable_in_the_buffer() {
+    use zess_plugin::PluginRegistrar;
+
+    let mut registry = commands();
+    registry.buffer_command("files.open", "Open source file", "files", "open");
+    registry.register_command_alias("al", "files.open");
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog());
+    assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
+    assert!(editor.paste("al"));
+    assert!(matches!(
+        send(&mut editor, "Enter"),
+        ClientInput::Command { name, .. } if name == "files.open"
+    ));
 }
 
 fn editor_with_help() -> ClientEditor {

@@ -2,13 +2,23 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::HostRequest;
+use crate::{HostRequest, Navigation};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommandInfo {
     pub id: String,
     pub description: String,
     pub command_line: Option<CommandLineEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    required_buffer_kind: Option<String>,
+}
+
+impl CommandInfo {
+    pub(super) fn available_in(&self, buffer_kind: Option<&str>) -> bool {
+        self.required_buffer_kind
+            .as_deref()
+            .is_none_or(|required| buffer_kind == Some(required))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -23,6 +33,23 @@ pub enum CommandImplementation<H> {
     Request(HostRequest),
     External(H),
     BufferEvent { kind: String, event: String },
+}
+
+impl<H> CommandImplementation<H> {
+    pub(super) fn required_buffer_kind(&self) -> Option<&str> {
+        match self {
+            Self::BufferEvent { kind, .. }
+            | Self::Request(HostRequest::BufferEvent { kind, .. }) => Some(kind),
+            Self::Request(HostRequest::Navigate {
+                navigation:
+                    Navigation::Page {
+                        source: Some(source),
+                        ..
+                    },
+            }) => Some(&source.kind),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -66,13 +93,19 @@ impl CommandCatalog {
             .map(|(command, _)| command)
     }
 
-    pub(super) fn register_action(&mut self, id: &str, description: &str) {
+    pub(super) fn register_action(
+        &mut self,
+        id: &str,
+        description: &str,
+        required_buffer_kind: Option<&str>,
+    ) {
         self.commands.insert(
             id.to_owned(),
             CommandInfo {
                 id: id.to_owned(),
                 description: description.to_owned(),
                 command_line: None,
+                required_buffer_kind: required_buffer_kind.map(str::to_owned),
             },
         );
     }

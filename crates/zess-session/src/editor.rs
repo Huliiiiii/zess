@@ -1511,6 +1511,18 @@ impl Session {
             .filter(|prompt| prompt.target.view == self.focus)
     }
 
+    fn buffer_event_target(&self, view: ViewId) -> ViewId {
+        if self.buffers[&self.views[&view].location.buffer].is_preview() {
+            return self.preview_source(view).unwrap_or(view);
+        }
+        view
+    }
+
+    fn command_buffer_kind(&self, view: ViewId) -> Option<&str> {
+        let target = self.buffer_event_target(view);
+        self.buffers[&self.views[&target].location.buffer].plugin_kind()
+    }
+
     fn key_context(&self) -> (SmallVec<[&str; 4]>, &str) {
         self.view_key_context(self.focus)
     }
@@ -2038,16 +2050,11 @@ impl Session {
                 }
                 match &prompt.kind {
                     PromptKind::Command => {
-                        let command = if prompt.completion.is_none()
-                            && !prompt.text.is_empty()
-                            && !prompt.text.contains(char::is_whitespace)
-                        {
-                            self.command_candidates(&prompt.text)
-                                .into_iter()
-                                .next()
-                                .map_or_else(|| prompt.text.clone(), |candidate| candidate.name)
+                        let command = if prompt.completion.is_none() {
+                            self.fuzzy_command_name(prompt.target.view, &prompt.text)
+                                .unwrap_or(prompt.text)
                         } else {
-                            prompt.text.clone()
+                            prompt.text
                         };
                         self.command(&command)?;
                     }
@@ -2118,9 +2125,11 @@ impl Session {
                     _ => CompletionDirection::Next,
                 };
                 if let Some(scripts) = &self.scripts {
+                    let buffer_kind = self.command_buffer_kind(prompt.target.view);
                     scripts.with_commands(|catalog| {
                         complete_command(
                             catalog,
+                            buffer_kind,
                             &mut prompt.text,
                             &mut prompt.completion,
                             direction,
@@ -2542,12 +2551,7 @@ impl Session {
                 event,
                 argument,
             } => {
-                let mut target = view;
-                if self.buffers[&self.views[&view].location.buffer].is_preview() {
-                    if let Some(source) = self.preview_source(view) {
-                        target = source;
-                    }
-                }
+                let target = self.buffer_event_target(view);
                 if !matches!(&self.buffers[&self.views[&target].location.buffer], Buffer::Data {kind:current,..} if *current==kind)
                 {
                     bail!("command requires a {kind} buffer");

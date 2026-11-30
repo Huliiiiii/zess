@@ -584,6 +584,12 @@ impl Pages {
         self.stack.last()?.command_target(register)
     }
 
+    pub(crate) fn command_buffer_kind(&self) -> Option<&str> {
+        let page = self.stack.last()?;
+        page.subscription_id()?;
+        Some(page.position.source.kind.as_str())
+    }
+
     pub(crate) fn verifying_file_rows(&self) -> bool {
         self.stack.last().is_some_and(Page::verifying_file_rows)
     }

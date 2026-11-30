@@ -46,7 +46,16 @@ impl CommandCandidate {
     }
 }
 
-pub fn command_candidates(catalog: &CommandCatalog, prefix: &str) -> Vec<CommandCandidate> {
+pub fn command_candidates(
+    catalog: &CommandCatalog,
+    buffer_kind: Option<&str>,
+    prefix: &str,
+) -> Vec<CommandCandidate> {
+    if let Some(command) = catalog.resolve_command_line(prefix)
+        && !command.available_in(buffer_kind)
+    {
+        return Vec::new();
+    }
     static MATCHER: LazyLock<Mutex<Matcher>> =
         LazyLock::new(|| Mutex::new(Matcher::new(Config::DEFAULT)));
     let pattern = Atom::new(
@@ -60,6 +69,7 @@ pub fn command_candidates(catalog: &CommandCatalog, prefix: &str) -> Vec<Command
     let mut buffer = Vec::new();
     let mut commands = catalog
         .command_line_entries()
+        .filter(|(command, _)| command.available_in(buffer_kind))
         .filter_map(|(command, entry)| {
             std::iter::once(entry.name.as_str())
                 .chain(entry.aliases.iter().map(String::as_str))
@@ -107,6 +117,23 @@ pub fn command_candidates(catalog: &CommandCatalog, prefix: &str) -> Vec<Command
         .collect()
 }
 
+pub fn fuzzy_command_name(
+    catalog: &CommandCatalog,
+    buffer_kind: Option<&str>,
+    input: &str,
+) -> Option<String> {
+    if input.is_empty()
+        || input.contains(char::is_whitespace)
+        || catalog.resolve_command_line(input).is_some()
+    {
+        return None;
+    }
+    command_candidates(catalog, buffer_kind, input)
+        .into_iter()
+        .next()
+        .map(|candidate| candidate.name)
+}
+
 fn grid_cell_width(entries: &[CommandCandidate], width: usize) -> usize {
     entries
         .iter()
@@ -127,6 +154,7 @@ pub enum CompletionDirection {
 
 pub fn complete_command(
     catalog: &CommandCatalog,
+    buffer_kind: Option<&str>,
     text: &mut String,
     completion: &mut Option<Completion>,
     direction: CompletionDirection,
@@ -138,7 +166,7 @@ pub fn complete_command(
     if prefix.contains(char::is_whitespace) {
         return;
     }
-    let candidates = command_candidates(catalog, prefix);
+    let candidates = command_candidates(catalog, buffer_kind, prefix);
     if candidates.is_empty() {
         return;
     }
@@ -220,6 +248,7 @@ pub struct CommandGrid {
 impl CommandGrid {
     pub fn new(
         catalog: &CommandCatalog,
+        buffer_kind: Option<&str>,
         text: &str,
         completion: Option<&Completion>,
         width: usize,
@@ -229,7 +258,7 @@ impl CommandGrid {
         let entries = if prefix.contains(char::is_whitespace) {
             Vec::new()
         } else {
-            command_candidates(catalog, prefix)
+            command_candidates(catalog, buffer_kind, prefix)
         };
         let selected =
             (!entries.is_empty()).then(|| completion.map_or(0, |completion| completion.index));
@@ -239,6 +268,9 @@ impl CommandGrid {
             .or_else(|| {
                 let name = text.split_whitespace().next()?;
                 let command = catalog.resolve_command_line(name)?;
+                if !command.available_in(buffer_kind) {
+                    return None;
+                }
                 Some(
                     CommandCandidate::new(command, command.command_line.as_ref()?, Vec::new())
                         .documentation(),

@@ -22,7 +22,7 @@ use zess_ui::{MouseEvent, MouseKind};
 
 use crate::{
     documents::{DocumentUpdate, Documents},
-    editor::{ClientEditor, ClientInput, PromptEvent},
+    editor::{ClientEditor, ClientInput, KeyContext, PromptEvent},
     pages::{PageMouseHit, Pages},
 };
 
@@ -1575,14 +1575,36 @@ impl Workbench {
             }
         }
         let (scopes, mode) = self.key_context(state);
-        match self.editor.handle_key(
+        let command_buffer_kind = if self.draft.is_some() || self.active_document(state).is_some() {
+            None
+        } else {
+            self.pages.command_buffer_kind().or_else(|| {
+                host_view(state)
+                    .map(|view| view.command_buffer_kind.as_deref().unwrap_or(&view.kind))
+            })
+        };
+        let command_prompt_was_active = self.editor.command_prompt_active();
+        let input = self.editor.handle_key(
             key,
-            &scopes.iter().map(String::as_str).collect::<Vec<_>>(),
-            &mode,
+            KeyContext {
+                scopes: &scopes.iter().map(String::as_str).collect::<Vec<_>>(),
+                mode: &mode,
+                command_buffer_kind,
+            },
             width,
             self.height,
-        )? {
-            ClientInput::Consumed if !editor_focused && self.editor.prompt_active() => {
+        );
+        let command_prompt_active = self.editor.command_prompt_active();
+        if command_prompt_was_active
+            && !command_prompt_active
+            && !matches!(&input, Ok(ClientInput::Command { .. }))
+        {
+            self.cancel_active_command(state);
+        }
+        match input? {
+            ClientInput::Consumed
+                if !editor_focused && self.editor.prompt_active() && !command_prompt_active =>
+            {
                 self.cancel_active_command(state);
             }
             ClientInput::CancelledKeySequence if !editor_focused => {
