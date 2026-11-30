@@ -1207,7 +1207,9 @@ impl TextBuffer {
             .line_to_char(line.min(self.rope.len_lines().saturating_sub(1)));
         let selection = Selection::point(pos).ensure_invariants(self.rope.slice(..));
 
-        self.views.get_mut(&id).unwrap().selection = selection;
+        let view = self.views.get_mut(&id).unwrap();
+        view.selection = selection;
+        view.scroll_mode = ScrollMode::FollowSelection;
         self.refresh_cursors();
     }
 

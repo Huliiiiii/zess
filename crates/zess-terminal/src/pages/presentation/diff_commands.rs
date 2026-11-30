@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffSource, patch::RawPatch};
-use zess_text::TextPromptKind;
+use zess_text::{TextPromptKind, diff::Presentation};
 
 use super::{Content, DiffPreview, Pane, PreviewPublication, Previews, Selection};
 
@@ -71,9 +71,32 @@ impl Previews {
         let Some(DiffSource::Changes { side }) = preview.diff.source else {
             anyhow::bail!("this diff cannot be staged")
         };
-        let (file, rows) = preview
-            .diff
-            .selected_patch_rows(preview.presentation, &preview.selection)?;
+        let (file, rows) = if let Some(text) = &preview.text
+            && !text.patch_selected()
+        {
+            let mut file = None;
+            let mut rows = Vec::new();
+            for cursor in text.buffer.selections(super::PREVIEW_VIEW) {
+                let selection = text
+                    .patch_selection_for(&preview.diff, &cursor)
+                    .context("selected rows have no patch identity")?;
+                let (candidate, selected) = preview
+                    .diff
+                    .selected_patch_rows(Presentation::Raw, &selection)?;
+                ensure!(
+                    file.is_none_or(|file: &zess_git::FileDiff| file.target == candidate.target),
+                    "cannot stage a selection across files"
+                );
+                file = Some(candidate);
+                rows.extend(selected);
+            }
+            rows.dedup();
+            (file.context("this diff has no selected text lines")?, rows)
+        } else {
+            preview
+                .diff
+                .selected_patch_rows(preview.presentation, &preview.selection)?
+        };
         RawPatch::parse(&file.raw)?.selection(side, &rows)?;
         Ok(zess_protocol::resource::PagePatch {
             revision,
@@ -112,11 +135,17 @@ impl Previews {
             }
             Content::Rows { .. } => anyhow::bail!("preview has no source"),
             Content::Diff(preview) => {
-                let row = preview
-                    .selection
-                    .row()
-                    .and_then(|row| preview.diff.raw_row(preview.presentation, row))
-                    .context("this diff has no selected source line")?;
+                let row = if let Some(text) = &preview.text
+                    && !text.patch_selected()
+                {
+                    text.cursor_raw_row()
+                } else {
+                    preview
+                        .selection
+                        .row()
+                        .and_then(|row| preview.diff.raw_row(preview.presentation, row))
+                }
+                .context("this diff has no selected source line")?;
                 let line = preview.diff.index.rows[row]
                     .source_line
                     .context("this diff has no selected source line")?;

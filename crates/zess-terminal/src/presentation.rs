@@ -42,8 +42,12 @@ impl DiffRowLayout {
         }
     }
 
-    pub(crate) fn body_width(&self) -> usize {
+    pub(crate) const fn body_width(&self) -> usize {
         self.body_width
+    }
+
+    pub(crate) fn body_start(&self) -> usize {
+        usize::from(self.edge_gutters) + self.number_width
     }
 
     pub(crate) fn render(

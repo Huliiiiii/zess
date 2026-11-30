@@ -201,6 +201,13 @@ impl Workbench {
             let mut scopes = vec!["global".into()];
             if kind == "preview-items" {
                 scopes.extend(["data".into(), "preview".into()]);
+            } else if kind == "diff-text" {
+                scopes.extend(["text".into(), "preview".into()]);
+                if scope != kind {
+                    scopes.push(scope.to_owned());
+                }
+                scopes.push(kind.to_owned());
+                return (scopes, self.pages.mode().unwrap_or("normal").into());
             } else if matches!(kind, "diff" | "preview" | "preview-rows") {
                 if kind == "preview" {
                     scopes.push("text".into());
@@ -1331,6 +1338,12 @@ impl Workbench {
                 return Ok(());
             }
             let count = std::mem::take(&mut self.page_count).value().unwrap_or(1);
+            if self.pages.kind() == Some("diff-text")
+                && TextCommand::parse(name).is_some()
+                && let Some((text, _)) = self.pages.preview_text()
+            {
+                text.set_registers(self.documents.registers());
+            }
             if let Some(result) = self.pages.text_command(name, count) {
                 self.text_effect(
                     TextTarget::Preview(self.pages.subscription().unwrap()),
