@@ -19,6 +19,7 @@ use zess_protocol::{
     },
     workspace_view::pages::{PagePosition, PageTabPosition, PageWorkspace},
 };
+use zess_text::TextPromptKind;
 use zess_ui::{Display, Frame, MouseEvent, MouseKind, RowColumns};
 
 use crate::statusline::Statuslines;
@@ -561,10 +562,8 @@ impl Pages {
         self.stack.last()?.previews.focused_slot()
     }
 
-    pub(crate) fn diff_search_active(&self) -> bool {
-        self.stack
-            .last()
-            .is_some_and(|page| page.previews.diff_search_active())
+    pub(crate) fn diff_search_kind(&self) -> Option<TextPromptKind> {
+        self.stack.last()?.previews.diff_search_kind()
     }
 
     pub(crate) fn event_selection(&self) -> Option<zess_protocol::editor_events::EditorSelection> {

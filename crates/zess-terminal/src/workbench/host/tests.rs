@@ -77,6 +77,42 @@ fn a_plugin_view_projects_the_selected_item_and_its_columns_at_the_terminal_widt
 }
 
 #[test]
+fn scrolled_diff_selections_stay_within_their_split() {
+    let mut state = review();
+    let view = &mut state.views[0];
+    view.kind = "diff".into();
+    view.header.clear();
+    let ViewContent::Items { rows } = &mut view.content else {
+        unreachable!();
+    };
+    rows[0].cells = vec![vec![span("abcdefg".into(), "ansi.diff")]];
+    let mut right = view.clone();
+    right.view_id = 5;
+    right.horizontal_scroll = 2;
+    state.views.push(right);
+    state.focused_view = Some(5);
+
+    let left_area = &mut state.layout[0];
+    left_area.width = 7;
+    let mut right_area = left_area.clone();
+    right_area.view_id = Some(5);
+    right_area.x = 8;
+    state.layout.push(right_area);
+
+    let frame = render(&state, 15, 5, None, &mut Statuslines::default()).unwrap();
+    let row = &frame.rows[0].spans;
+    assert_eq!(
+        row.iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>(),
+        " abcde │▏cdefg▕"
+    );
+    assert_eq!(&row[row.len() - 2], &span("cdefg".into(), "ansi.diff"));
+    let narrow = render(&state, 1, 5, None, &mut Statuslines::default()).unwrap();
+    assert_eq!(narrow.rows[0].spans, [span("c".into(), "ansi.diff")]);
+}
+
+#[test]
 fn a_layout_cannot_display_a_view_whose_buffer_has_been_replaced() {
     let mut state = review();
     state.layout[0].buffer_id = 8;

@@ -23,7 +23,8 @@ pub use columns::{ColumnAlignment, RowColumns, RowLayout};
 
 mod viewport;
 pub use viewport::{
-    HalfPageScroll, ScrollDirection, ScrollMode, scroll_limit_with_margin, scroll_with_margin,
+    HalfPageScroll, ScrollDirection, ScrollMode, diff_width_inside_gutters,
+    scroll_limit_with_margin, scroll_with_margin,
 };
 
 pub const fn tree_disclosure(expanded: bool) -> &'static str {

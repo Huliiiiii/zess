@@ -856,7 +856,7 @@ fn ranges_include_source_lines_and_exclude_the_metadata_between_them() {
 }
 
 #[test]
-fn clicking_keeps_the_selection_mode_and_moves_its_head() {
+fn clicking_selects_a_block_or_a_single_line() {
     let diff = Diff::new("@@ -1,3 +1,3 @@\n-old\n+new\n context\n-last\n+next\n".into());
     let index = &diff.index;
     let mut selection = index.initial_selection();
@@ -873,11 +873,15 @@ fn clicking_keeps_the_selection_mode_and_moves_its_head() {
     assert_eq!(selection.rows(index).unwrap(), 2..=2);
 
     selection.toggle_range();
-    assert!(selection.select_at(index, 5, false));
+    assert!(selection.select_at(index, 5, true));
     assert!(matches!(selection, Selection::Range { .. }));
     assert_eq!(selection.rows(index).unwrap(), 2..=5);
     assert!(selection.select_at(index, 1, false));
-    assert_eq!(selection.rows(index).unwrap(), 1..=2);
+    assert!(matches!(selection, Selection::Line { .. }));
+    assert_eq!(selection.rows(index).unwrap(), 1..=1);
+    assert!(selection.select_at(index, 4, true));
+    assert!(matches!(selection, Selection::Range { .. }));
+    assert_eq!(selection.rows(index).unwrap(), 1..=4);
 }
 
 #[test]

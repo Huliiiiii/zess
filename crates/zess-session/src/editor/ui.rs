@@ -1,4 +1,5 @@
 use zess_plugin::command_menu::{fuzzy_command_name, help_rows};
+use zess_text::TextPromptKind;
 
 #[cfg(test)]
 use zess_plugin::command_menu::{CommandCandidate, command_candidates};
@@ -22,8 +23,15 @@ impl Prompt {
         }
         match &self.kind {
             PromptKind::Command => ":".into(),
-            PromptKind::Text(kind) => format!("{}: ", kind.label()),
-            PromptKind::DiffSearch(search) => if search.forward { "/" } else { "?" }.into(),
+            PromptKind::Text(kind) => kind.prompt_label().into(),
+            PromptKind::DiffSearch(search) => {
+                let kind = if search.forward {
+                    TextPromptKind::SearchForward
+                } else {
+                    TextPromptKind::SearchBackward
+                };
+                kind.prompt_label().into()
+            }
             PromptKind::Filter(_) => unreachable!("filters have a query"),
             PromptKind::MiniBuffer { purpose, .. } => format!("{purpose}: "),
         }

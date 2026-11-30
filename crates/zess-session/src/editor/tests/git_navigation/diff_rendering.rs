@@ -949,7 +949,7 @@ fn browsing_scrolls_the_external_output_before_opening_its_current_file() {
     assert!(view.location.scroll > diff.index.rows.len());
     assert_eq!(
         view.location.horizontal_scroll,
-        rendered.width.saturating_sub(view.viewport_width)
+        rendered.width.saturating_sub(view.viewport_width - 2)
     );
     assert!(view.location.horizontal_scroll > 0);
 

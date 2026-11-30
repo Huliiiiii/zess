@@ -203,33 +203,51 @@ fn popup_secondary_text_and_selected_matches_keep_their_backgrounds() {
 }
 
 #[test]
-fn selected_rendered_diff_lines_keep_the_renderers_colors() {
+fn diff_gutter_markers_use_the_theme_alongside_pager_colors() {
     use std::collections::HashMap;
-    use zess_ui::{FrameRow, Span};
+    use zess_ui::Span;
 
     crossterm::style::force_color_output(true);
-    let styles = HashMap::from([(
-        "ansi.diff".into(),
-        TextStyle {
-            foreground: Some(StyleColor::Indexed(2)),
-            background: Some(StyleColor::Indexed(52)),
-            attributes: vec![StyleAttribute::Bold],
-            ..TextStyle::default()
-        },
-    )]);
-    let row = FrameRow {
-        spans: vec![Span {
+    let styles = HashMap::from([
+        (
+            "ansi.diff".into(),
+            TextStyle {
+                foreground: Some(StyleColor::Indexed(2)),
+                background: Some(StyleColor::Indexed(52)),
+                attributes: vec![StyleAttribute::Bold],
+                ..TextStyle::default()
+            },
+        ),
+        (
+            "diff.selection".into(),
+            TextStyle {
+                foreground: Some(StyleColor::Indexed(6)),
+                ..TextStyle::default()
+            },
+        ),
+    ]);
+    let row = crate::presentation::DiffRowLayout::new(8, None, None).render(
+        vec![Span {
             text: "change".into(),
-            style: "diff.selection".into(),
-            base_style: Some("ansi.diff".into()),
+            style: "ansi.diff".into(),
+            base_style: None,
         }],
-    };
+        "",
+        None,
+        0,
+        true,
+    );
     let mut output = Vec::new();
     TerminalRow::new(Some(&row), &styles)
-        .write(&mut output, 6, 0)
+        .write(&mut output, 8, 0)
         .unwrap();
     assert_eq!(
         output,
-        b"\x1b[0m\x1b[38;5;2m\x1b[48;5;52m\x1b[1m\x1b[4mchange\x1b[0m\x1b[0m"
+        concat!(
+            "\x1b[0m\x1b[38;5;6m\x1b[49m▏",
+            "\x1b[0m\x1b[38;5;2m\x1b[48;5;52m\x1b[1mchange",
+            "\x1b[0m\x1b[38;5;6m\x1b[49m▕\x1b[0m\x1b[0m",
+        )
+        .as_bytes()
     );
 }

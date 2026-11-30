@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffSource, patch::RawPatch};
+use zess_text::TextPromptKind;
 
 use super::{Content, DiffPreview, Pane, PreviewPublication, Previews, Selection};
 
@@ -24,6 +25,17 @@ pub(super) struct Search {
     scroll: usize,
     horizontal_scroll: usize,
     follow_selection: bool,
+    show_search_match: bool,
+}
+
+impl Search {
+    pub(super) fn kind(&self) -> TextPromptKind {
+        if self.forward {
+            TextPromptKind::SearchForward
+        } else {
+            TextPromptKind::SearchBackward
+        }
+    }
 }
 
 impl DiffPreview {
@@ -31,6 +43,7 @@ impl DiffPreview {
         if let Some(search) = self.search.take() {
             self.selection = search.selection;
             self.follow_selection = search.follow_selection;
+            self.show_search_match = search.show_search_match;
             viewport.scroll = search.scroll;
             viewport.horizontal_scroll = search.horizontal_scroll;
         }
@@ -173,6 +186,7 @@ impl Previews {
             scroll: viewport.scroll,
             horizontal_scroll: viewport.horizontal_scroll,
             follow_selection: diff.follow_selection,
+            show_search_match: diff.show_search_match,
         });
         true
     }
@@ -188,6 +202,7 @@ impl Previews {
         viewport.scroll = search.scroll;
         viewport.horizontal_scroll = search.horizontal_scroll;
         diff.follow_selection = search.follow_selection;
+        diff.show_search_match = false;
         if pattern.is_empty() {
             return Ok(false);
         }
@@ -200,6 +215,7 @@ impl Previews {
         if let Some(found) = found {
             diff.selection.set_head(Some(found));
             diff.follow_selection = true;
+            diff.show_search_match = true;
         }
         Ok(found.is_some())
     }
@@ -229,6 +245,7 @@ impl Previews {
         if let Some(found) = found {
             diff.selection.set_head(Some(found));
             diff.follow_selection = true;
+            diff.show_search_match = true;
         }
         Ok(found.is_some())
     }
