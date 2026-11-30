@@ -4,7 +4,10 @@ use unicode_width::UnicodeWidthStr;
 use zess_git::{
     DiffSide, DiffSource, DiffTarget, FileDiff, GitDiff, RenderedDiff, patch::PatchRow,
 };
-use zess_plugin::{ItemSelection, PluginOutput, PreviewContent, PreviewLayout, PreviewPane};
+use zess_plugin::{
+    CommandImplementation, ItemSelection, PluginOutput, PreviewContent, PreviewLayout, PreviewPane,
+    Registry,
+};
 use zess_protocol::{
     ClientMessage,
     resource::{PagePatch, ResourceEvent, ResourceRequest},
@@ -173,15 +176,30 @@ fn selected(frame: &Frame) -> Vec<&str> {
     frame
         .rows
         .iter()
-        .flat_map(|row| &row.spans)
-        .filter(|span| {
-            matches!(
-                span.style.as_str(),
-                "selection.git.added" | "selection.git.deleted" | "diff.selection"
-            )
+        .flat_map(|row| {
+            let edges: Vec<_> = row
+                .spans
+                .iter()
+                .enumerate()
+                .filter(|(_, span)| span.style == "diff.selection")
+                .collect();
+            assert_eq!(edges.len() % 2, 0);
+            edges
+                .chunks_exact(2)
+                .flat_map(|pair| {
+                    let [(left, start), (right, end)] = pair else {
+                        unreachable!()
+                    };
+                    assert_eq!(start.text, "▏");
+                    assert_eq!(end.text, "▕");
+                    row.spans[left + 1..*right]
+                        .iter()
+                        .filter(|span| span.style != "linenr")
+                        .map(|span| span.text.trim_end())
+                        .filter(|text| !text.is_empty())
+                })
+                .collect::<Vec<_>>()
         })
-        .map(|span| span.text.trim_end())
-        .filter(|text| !text.is_empty())
         .collect()
 }
 
@@ -250,6 +268,15 @@ fn clicking_a_raw_change_keeps_its_whole_block_selected() {
             "+third addition"
         ]
     );
+    for (text, style) in [("-before", "git.deleted"), ("+after  ␛", "git.added")] {
+        let (_, y) = hit(&frame, text);
+        assert!(
+            frame.rows[usize::from(y)]
+                .spans
+                .iter()
+                .any(|span| span.text == text && span.style == style)
+        );
+    }
     assert!(frame.cursor.is_none());
     assert!(!frame.rows.iter().flat_map(|row| &row.spans).any(|span| {
         span.text.contains('\x1b')
@@ -304,7 +331,7 @@ fn dragging_diff_rows_selects_a_range_that_survives_refresh() {
     let frame = workbench.render(&state, 100, 9).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Drag, "-before");
     let frame = workbench.render(&state, 100, 9).unwrap();
-    assert_eq!(selected(&frame), ["+after  ␛", "+second addition"]);
+    assert_eq!(selected(&frame), ["+second addition"]);
     assert_eq!(
         workbench.pages.snapshot().stack[0].preview.as_ref(),
         Some(&position)
@@ -312,7 +339,57 @@ fn dragging_diff_rows_selects_a_range_that_survives_refresh() {
     assert!(frame.cursor.is_none());
     assert_eq!(
         patch(&mut workbench, &state).rows,
-        [PatchRow(7)..=PatchRow(8)]
+        [PatchRow(8)..=PatchRow(8)]
+    );
+}
+
+#[test]
+fn clicking_a_scrolled_diff_with_a_range_selects_the_line_under_the_pointer() {
+    let (mut workbench, state) = browser();
+    let mut raw =
+        String::from("diff --git a/new b/new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1,30 @@\n");
+    raw.extend((0..30).map(|line| format!("+line {line:02}\n")));
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("new", &raw, None)]),
+        true,
+    );
+    command(&mut workbench, &state, "diff.range-selection");
+    command(&mut workbench, &state, "diff.move-next");
+    command(&mut workbench, &state, "preview.return");
+    let frame = workbench.render(&state, 100, 10).unwrap();
+    let (column, row) = hit(&frame, "Unstaged");
+    let scroll = MouseEvent {
+        kind: MouseKind::ScrollDown,
+        column,
+        row,
+    };
+    for _ in 0..4 {
+        workbench
+            .mouse(&scroll, &state, frame.width, frame.height)
+            .unwrap();
+    }
+    let frame = workbench.render(&state, 100, 10).unwrap();
+    assert_eq!(workbench.pages.scope(), Some("git"));
+    assert!(selected(&frame).is_empty());
+    let clicked = hit(&frame, "+line 12");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "+line 12");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Release,
+        "+line 12",
+    );
+
+    let frame = workbench.render(&state, 100, 10).unwrap();
+    assert_eq!(workbench.pages.scope(), Some("git-diff"));
+    assert_eq!(hit(&frame, "+line 12"), clicked);
+    assert_eq!(selected(&frame), ["+line 12"]);
+    assert_eq!(
+        patch(&mut workbench, &state).rows,
+        [PatchRow(16)..=PatchRow(16)]
     );
 }
 
@@ -660,6 +737,87 @@ fn a_binary_diff_has_no_text_selection_or_source_jump() {
 }
 
 #[test]
+fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
+    let (mut workbench, state) = browser();
+    let mut registry = Registry::<()>::default();
+    for (scope, mode, key, command) in [
+        ("diff", "normal", "/", "diff.search-forward"),
+        ("diff", "normal", "?", "diff.search-backward"),
+        ("diff", "normal", "n", "diff.search-next"),
+        ("diff", "normal", "N", "diff.search-previous"),
+        ("global", "prompt", "Enter", "prompt.submit"),
+        ("global", "prompt", "Esc", "prompt.cancel"),
+    ] {
+        registry.register_action(command, command, CommandImplementation::Native);
+        registry
+            .keymap
+            .map(scope, mode, vec![key.into()], Some(command.into()));
+    }
+    workbench.editor.set_catalog(registry.binding_catalog());
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", REPLACEMENT, None)]),
+        true,
+    );
+
+    let match_line = |workbench: &mut Workbench| {
+        let frame = workbench.render(&state, 100, 18).unwrap();
+        let selected = selected(&frame);
+        let line = frame
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .find(|span| span.style == "selection.match")
+            .map(|span| {
+                let line = span.text.trim_end();
+                assert!(selected.contains(&line));
+                line.to_owned()
+            });
+        (line, frame.prompt)
+    };
+    assert_eq!(match_line(&mut workbench), (None, String::new()));
+    let block = patch(&mut workbench, &state).rows;
+
+    for key in ["/", "a", "d", "d", "i", "t", "i", "o", "n"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(
+        match_line(&mut workbench),
+        (Some("+second addition".into()), "search:addition".into())
+    );
+    for key in ["Enter", "n"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(
+        match_line(&mut workbench),
+        (Some("+third addition".into()), String::new())
+    );
+    workbench.key("N", &state, 100).unwrap();
+    assert_eq!(
+        match_line(&mut workbench),
+        (Some("+second addition".into()), String::new())
+    );
+    assert_eq!(patch(&mut workbench, &state).rows, block);
+
+    for key in ["?", "a", "d", "d", "i", "t", "i", "o", "n"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(
+        match_line(&mut workbench),
+        (
+            Some("+third addition".into()),
+            "reverse search:addition".into()
+        )
+    );
+    workbench.key("Esc", &state, 100).unwrap();
+    assert_eq!(
+        match_line(&mut workbench),
+        (Some("+second addition".into()), String::new())
+    );
+}
+
+#[test]
 fn changing_a_mapped_diff_cancels_search_and_retains_the_presearch_selection() {
     let (mut workbench, state) = browser();
     workbench.editor.set_catalog(Default::default());
@@ -679,7 +837,7 @@ fn changing_a_mapped_diff_cancels_search_and_retains_the_presearch_selection() {
     command(&mut workbench, &state, "diff.search-forward");
     workbench.paste("replacement", &state).unwrap();
     let frame = workbench.render(&state, 100, 13).unwrap();
-    assert!(frame.prompt.contains("replacement"));
+    assert_eq!(frame.prompt, "search:replacement");
     assert_eq!(selected(&frame), ["replacement"]);
     publish(&mut workbench, &state, preview(&decorated), false);
     let frame = workbench.render(&state, 100, 13).unwrap();

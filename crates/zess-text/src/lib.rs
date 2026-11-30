@@ -213,6 +213,15 @@ impl TextPromptKind {
             Self::SearchBackward => "reverse search",
         }
     }
+
+    pub fn prompt_label(self) -> &'static str {
+        match self {
+            Self::Select => "select: ",
+            Self::Split => "split: ",
+            Self::SearchForward => "search:",
+            Self::SearchBackward => "reverse search:",
+        }
+    }
 }
 
 #[derive(Clone, Default)]

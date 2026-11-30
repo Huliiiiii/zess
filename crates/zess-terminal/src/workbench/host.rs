@@ -5,12 +5,12 @@ use zess_protocol::{
 };
 use zess_text::PreviewViewport;
 use zess_ui::{
-    ColumnAlignment, CursorShape, DisplayCell, DisplayRow, Frame, FrameRow, RowColumns,
-    SELECTION_STYLE, SelectionStyle, Span, clip_spans, fit, skip_columns, spans_width,
+    ColumnAlignment, CursorShape, DisplayCell, DisplayRow, Frame, FrameRow, RowColumns, Span,
+    clip_spans, fit, skip_columns, spans_width,
 };
 
 use crate::pages::item_rows;
-use crate::presentation::{gutter_width, header_style};
+use crate::presentation::{DiffRowLayout, gutter_width, header_style};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
 
 #[cfg(test)]
@@ -74,66 +74,31 @@ fn diff_rows(
     selected: &[String],
 ) -> Vec<FrameRow> {
     let rendered = rows.iter().any(|row| !row.cells.is_empty());
-    let gutter = if rendered {
-        0
-    } else {
-        let digits = rows
-            .iter()
+    let digits = (!rendered).then(|| {
+        rows.iter()
             .filter_map(|row| row.line_number)
             .max()
             .unwrap_or_default()
             .to_string()
-            .len();
-        gutter_width(view.options.as_ref(), digits, viewport.width)
-    };
+            .len()
+    });
+    let layout = DiffRowLayout::new(viewport.width, view.options.as_ref(), digits);
     rows.iter()
         .skip(viewport.scroll)
         .take(viewport.height)
         .map(|source| {
-            let selected = selected.contains(&source.id);
-            let mut spans = source
+            let spans = source
                 .cells
                 .first()
                 .cloned()
                 .unwrap_or_else(|| vec![span(source.text.clone(), &source.style)]);
-            if selected {
-                for span in &mut spans {
-                    if rendered {
-                        span.base_style = Some(std::mem::take(&mut span.style));
-                        span.style = "diff.selection".into();
-                    } else {
-                        span.style = SelectionStyle::scoped_role(&span.style);
-                    }
-                }
-            }
-            skip_columns(&mut spans, viewport.horizontal_scroll);
-            let used = spans_width(&spans);
-            let body_width = viewport.width - gutter;
-            if used < body_width {
-                let style = if selected && rendered {
-                    "diff.selection"
-                } else if selected {
-                    SELECTION_STYLE
-                } else {
-                    &source.style
-                };
-                spans.push(span(" ".repeat(body_width - used), style));
-            }
-            let mut spans = clip_spans(spans, body_width);
-            if gutter > 0 {
-                let number = source
-                    .line_number
-                    .map(|number| number.to_string())
-                    .unwrap_or_default();
-                spans.insert(
-                    0,
-                    span(
-                        fit(&format!("{number:>digits$} ", digits = gutter - 1), gutter),
-                        if selected { "linenr.current" } else { "linenr" },
-                    ),
-                );
-            }
-            FrameRow { spans }
+            layout.render(
+                spans,
+                &source.style,
+                source.line_number,
+                viewport.horizontal_scroll,
+                selected.contains(&source.id),
+            )
         })
         .collect()
 }

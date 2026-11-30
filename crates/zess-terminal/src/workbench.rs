@@ -793,7 +793,7 @@ impl Workbench {
         if let Some(kind) = effect.prompt {
             self.prompt = Some(PromptTarget::Text(target, kind));
             self.editor.open_prompt(
-                format!("{}: ", kind.label()),
+                kind.prompt_label().into(),
                 String::new(),
                 vec!["global".into()],
                 None,
@@ -934,6 +934,10 @@ impl Workbench {
         let query = (purpose == "find").then_some(QueryKind::Plain);
         let label = if query.is_some() {
             purpose.clone()
+        } else if purpose == "diff-search"
+            && let Some(kind) = self.pages.diff_search_kind()
+        {
+            kind.prompt_label().into()
         } else {
             format!("{purpose}: ")
         };
@@ -1227,12 +1231,12 @@ impl Workbench {
         let subscription_id = update.subscription_id;
         let searching_diff = self.pages.subscription() == Some(subscription_id)
             && matches!(&self.prompt, Some(PromptTarget::Page { purpose, .. }) if purpose == "diff-search")
-            && self.pages.diff_search_active();
+            && self.pages.diff_search_kind().is_some();
         let publication = match self.background_page(subscription_id) {
             Some(view) => self.other_pages.get_mut(&view).unwrap().apply(update),
             None => self.pages.apply(update),
         };
-        if searching_diff && !self.pages.diff_search_active() {
+        if searching_diff && self.pages.diff_search_kind().is_none() {
             self.prompt = None;
             self.editor.close_external_prompt();
         }

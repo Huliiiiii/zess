@@ -119,18 +119,18 @@ impl ViewBody {
             right_inset,
         }
     }
+}
 
-    fn gutter(&self, options: &Value, digits: usize) -> usize {
-        if options.get("gutter") == Some(&Value::Bool(false)) {
-            return 0;
-        }
-        let padding = options
-            .get("gutter-left-padding")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .min(self.width as u64) as usize;
-        (digits + padding + 1).min(self.width.saturating_sub(1))
+fn gutter_width(options: &Value, digits: usize, width: usize) -> usize {
+    if options.get("gutter") == Some(&Value::Bool(false)) {
+        return 0;
     }
+    let padding = options
+        .get("gutter-left-padding")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .min(width as u64) as usize;
+    (digits + padding + 1).min(width.saturating_sub(1))
 }
 
 fn layout_diff_view(view: &mut View, diff: &diff::Diff, body: &ViewBody, options: &Value) {
@@ -150,10 +150,11 @@ fn layout_diff_view(view: &mut View, diff: &diff::Diff, body: &ViewBody, options
             view.location.scroll = row + 1 - body.height;
         }
     }
+    let inside = zess_ui::diff_width_inside_gutters(body.width);
     let gutter = if presentation == diff::Presentation::Rendered && diff.rendered.is_some() {
         0
     } else {
-        body.gutter(options, diff.line_number_width)
+        gutter_width(options, diff.line_number_width, inside)
     };
     view.location.scroll = view.location.scroll.min(
         diff.display_rows(presentation)
@@ -161,7 +162,7 @@ fn layout_diff_view(view: &mut View, diff: &diff::Diff, body: &ViewBody, options
     );
     view.location.horizontal_scroll = view.location.horizontal_scroll.min(
         diff.display_width(presentation)
-            .saturating_sub(body.width - gutter),
+            .saturating_sub(inside - gutter),
     );
 }
 
@@ -318,7 +319,8 @@ impl Session {
         view.viewport_height = body.height;
         match self.buffers.get_mut(&view.location.buffer).unwrap() {
             Buffer::PreviewText { text, .. } => {
-                let gutter = body.gutter(&options, text.line_count().to_string().len());
+                let gutter =
+                    gutter_width(&options, text.line_count().to_string().len(), body.width);
                 text.layout_text_view(id, body.width - gutter, body.height);
             }
             Buffer::PreviewDiff { diff, .. } => layout_diff_view(view, diff, &body, &options),
@@ -400,7 +402,7 @@ impl Session {
             | Buffer::Snapshot { text, .. }
             | Buffer::PreviewText { text, .. } => {
                 let digits = text.line_count().to_string().len();
-                let gutter = body.gutter(&options, digits);
+                let gutter = gutter_width(&options, digits, body.width);
                 let lines = if area.is_some() {
                     text.view_source_lines(id, body.width - gutter, body.height)
                 } else {

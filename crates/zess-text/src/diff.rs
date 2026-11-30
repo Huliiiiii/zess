@@ -1045,6 +1045,8 @@ impl Selection {
                 },
                 head,
             };
+        } else if matches!(self, Self::Range { .. }) {
+            *self = Self::Line { head: Some(head) };
         } else {
             self.set_head(Some(head));
             if matches!(self, Self::Block { .. }) && diff.rows[head.0].block.is_none() {

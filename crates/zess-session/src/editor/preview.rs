@@ -892,7 +892,9 @@ impl Session {
                 if view.location.diff_presentation == diff::Presentation::Rendered {
                     view.location.horizontal_scroll = view.location.horizontal_scroll.min(
                         diff.display_width(view.location.diff_presentation)
-                            .saturating_sub(view.viewport_width),
+                            .saturating_sub(zess_ui::diff_width_inside_gutters(
+                                view.viewport_width,
+                            )),
                     );
                 }
                 view.location.scroll_mode = ScrollMode::UserControlled;

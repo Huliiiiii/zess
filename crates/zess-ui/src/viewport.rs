@@ -1,6 +1,10 @@
 #[cfg(test)]
 mod tests;
 
+pub fn diff_width_inside_gutters(width: usize) -> usize {
+    if width >= 3 { width - 2 } else { width }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum ScrollMode {
     FollowSelection,

@@ -78,12 +78,6 @@ pub(super) fn resolve(role: &str) -> TextStyle {
         }
         None => {}
     }
-    if role == "diff.selection" {
-        return TextStyle {
-            attributes: vec![StyleAttribute::Underline],
-            ..TextStyle::default()
-        };
-    }
     let popup_background = Some(StyleColor::Rgb {
         red: 37,
         green: 40,
@@ -97,6 +91,7 @@ pub(super) fn resolve(role: &str) -> TextStyle {
         "status.select" => (Some(0), Some(StyleColor::Indexed(13)), true, false),
         "status.inactive" => (Some(7), popup_background, false, false),
         "linenr.current" => (Some(15), None, false, false),
+        "diff.selection" => (Some(14), None, false, false),
         "popup.secondary" => (Some(7), popup_background, false, false),
         "popup.match" => (Some(11), popup_background, true, false),
         "popup" => (Some(15), popup_background, false, false),

@@ -322,17 +322,21 @@ fn prompt_terminal() -> Terminal {
     let mut registry = Registry::<()>::default();
     for command in [
         "command-prompt",
+        "prompt.cancel",
         "prompt.submit",
         "prompt.complete-next",
         "text.search-forward",
+        "text.search-backward",
     ] {
         registry.register_action(command, command, CommandImplementation::Native);
     }
     for (scope, mode, key, command) in [
         ("global", "normal", ":", "command-prompt"),
+        ("global", "prompt", "Esc", "prompt.cancel"),
         ("global", "prompt", "Enter", "prompt.submit"),
         ("global", "prompt", "Tab", "prompt.complete-next"),
         ("text", "normal", "/", "text.search-forward"),
+        ("text", "normal", "?", "text.search-backward"),
     ] {
         registry
             .keymap
@@ -371,6 +375,17 @@ fn type_prompt(terminal: &mut Terminal, text: &str) -> Frame {
     let frame = terminal.render();
     assert_eq!(frame.prompt, format!(":{text}"));
     frame
+}
+
+#[test]
+fn text_search_prompts_place_the_query_directly_after_the_colon() {
+    let mut terminal = prompt_terminal();
+    for (key, label) in [("/", "search:c"), ("?", "reverse search:c")] {
+        terminal.key(key);
+        terminal.key("c");
+        assert_eq!(terminal.render().prompt, label);
+        terminal.key("Esc");
+    }
 }
 
 #[test]

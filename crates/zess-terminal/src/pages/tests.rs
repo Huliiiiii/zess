@@ -722,7 +722,15 @@ fn raw_diff_preview_uses_the_configured_gutter() {
             })
             .find(|row| row.contains("-before"))
             .unwrap();
-        assert_eq!(row.split_once('│').unwrap().1.trim_end(), expected);
+        let body = row.split_once('│').unwrap().1;
+        assert_eq!(
+            body.strip_prefix('▏')
+                .unwrap()
+                .strip_suffix('▕')
+                .unwrap()
+                .trim_end(),
+            expected
+        );
     }
 }
 

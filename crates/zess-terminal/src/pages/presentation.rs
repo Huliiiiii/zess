@@ -14,14 +14,14 @@ use zess_plugin::{
 };
 use zess_protocol::workspace_view::pages::PreviewPosition;
 use zess_text::diff::{Diff, Presentation, Selection};
-use zess_text::{PreviewViewport, TextBuffer, TextCommand, TextEffect};
+use zess_text::{PreviewViewport, TextBuffer, TextCommand, TextEffect, TextPromptKind};
 use zess_ui::{
-    DisplayRow, Frame, FrameRow, RowColumns, RowStyle, ScrollDirection, SelectionStyle, Span,
-    TextStyle, align_row, clip_spans, fit, skip_columns, spans_width,
+    DisplayRow, Frame, FrameRow, RowColumns, RowStyle, SELECTION_MATCH_STYLE, ScrollDirection,
+    Span, TextStyle, align_row, clip_spans, fit, skip_columns, spans_width,
 };
 
 use super::Page;
-use crate::presentation::{gutter_width, header_style};
+use crate::presentation::{DiffRowLayout, gutter_width, header_style};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
 
 const STALE_GIT_PREVIEW_GRACE: Duration = Duration::from_millis(200);
@@ -76,6 +76,7 @@ struct DiffPreview {
     presentation: Presentation,
     selection: Selection,
     follow_selection: bool,
+    show_search_match: bool,
     search: Option<diff_commands::Search>,
 }
 
@@ -92,6 +93,7 @@ impl DiffPreview {
             presentation,
             selection,
             follow_selection: true,
+            show_search_match: false,
             search: None,
         }
     }
@@ -114,6 +116,7 @@ impl DiffPreview {
     }
 
     fn deactivate(&mut self, viewport: &mut PreviewViewport) {
+        self.show_search_match = false;
         if self.presentation == Presentation::Raw && self.diff.rendered.is_some() {
             viewport.scroll = self.diff.rendered_row_at_raw(viewport.scroll);
             self.presentation = Presentation::Rendered;
@@ -165,6 +168,7 @@ impl DiffPreview {
             _ => return false,
         }
         self.follow_selection = true;
+        self.show_search_match = false;
         true
     }
 
@@ -179,6 +183,11 @@ impl DiffPreview {
         let width = viewport.width;
         let height = viewport.height;
         let index = self.diff.index(self.presentation);
+        let search_match = if focused && self.show_search_match {
+            self.selection.row()
+        } else {
+            None
+        };
         if self.follow_selection
             && (self.presentation == Presentation::Raw || self.diff.mapped_rendering())
             && let Some(range) = self.selection.rows(index)
@@ -195,17 +204,17 @@ impl DiffPreview {
                 .display_rows(self.presentation)
                 .saturating_sub(height.max(1)),
         );
-        let gutter = if interactive && self.presentation == Presentation::Raw {
-            gutter_width(options, self.diff.line_number_width, width)
-        } else {
-            0
-        };
+        let line_numbers = interactive && self.presentation == Presentation::Raw;
+        let layout = DiffRowLayout::new(
+            width,
+            options,
+            line_numbers.then_some(self.diff.line_number_width),
+        );
         viewport.horizontal_scroll = viewport.horizontal_scroll.min(
             self.diff
                 .display_width(self.presentation)
-                .saturating_sub(width - gutter),
+                .saturating_sub(layout.body_width()),
         );
-        let columns = RowColumns::default();
         let range = viewport.scroll
             ..viewport
                 .scroll
@@ -218,65 +227,46 @@ impl DiffPreview {
             return range
                 .map(|index_row| {
                     let mut spans = rendered.rows[index_row].spans.clone();
-                    let selected = focused
-                        && self.diff.mapped_rendering()
-                        && self.selection.contains(index, index_row);
-                    if selected {
+                    let matched = search_match == Some(index_row);
+                    if matched {
                         for span in &mut spans {
                             span.base_style = Some(std::mem::take(&mut span.style));
-                            span.style = "diff.selection".into();
+                            span.style = SELECTION_MATCH_STYLE.into();
                         }
                     }
-                    skip_columns(&mut spans, viewport.horizontal_scroll);
-                    FrameRow {
-                        spans: align_row(
-                            spans,
-                            &[],
-                            &RowStyle::named(if selected { "diff.selection" } else { "" }),
-                            &columns.layout(0, width),
-                        ),
-                    }
+                    layout.render(
+                        spans,
+                        if matched { SELECTION_MATCH_STYLE } else { "" },
+                        None,
+                        viewport.horizontal_scroll,
+                        focused
+                            && self.diff.mapped_rendering()
+                            && self.selection.contains(index, index_row),
+                    )
                 })
                 .collect();
         }
         range
             .map(|i| {
                 let metadata = &self.diff.index.rows[i];
-                let selected = focused && self.selection.contains(index, i);
                 let base = match metadata.kind {
                     Some(LineKind::Addition) => "git.added",
                     Some(LineKind::Deletion) => "git.deleted",
                     None if metadata.hunk.is_some() => "keyword",
                     _ => "",
                 };
-                let style = if selected {
-                    SelectionStyle::scoped_role(base)
+                let style = if search_match == Some(i) {
+                    SELECTION_MATCH_STYLE
                 } else {
-                    base.into()
+                    base
                 };
-                let mut spans = vec![span(self.diff.display_line(i), &style)];
-                skip_columns(&mut spans, viewport.horizontal_scroll);
-                let mut spans = align_row(
-                    spans,
-                    &[],
-                    &RowStyle::named(&style),
-                    &columns.layout(0, width - gutter),
-                );
-                if gutter > 0 {
-                    let line = metadata
-                        .new_line
-                        .or(metadata.old_line)
-                        .map(|line| line.to_string())
-                        .unwrap_or_default();
-                    spans.insert(
-                        0,
-                        span(
-                            fit(&format!("{line:>digits$} ", digits = gutter - 1), gutter),
-                            if selected { "linenr.current" } else { "linenr" },
-                        ),
-                    );
-                }
-                FrameRow { spans }
+                layout.render(
+                    vec![span(self.diff.display_line(i), style)],
+                    style,
+                    metadata.new_line.or(metadata.old_line),
+                    viewport.horizontal_scroll,
+                    focused && self.selection.contains(index, i),
+                )
             })
             .collect()
     }
@@ -487,6 +477,7 @@ impl Pane {
                 presentation: diff.presentation,
                 selection: diff.selection.clone(),
                 follow_selection: diff.follow_selection,
+                show_search_match: false,
                 search: None,
             }),
         };
@@ -936,11 +927,13 @@ impl Previews {
             .map(|pane| pane.id.as_str())
     }
 
-    pub(super) fn diff_search_active(&self) -> bool {
-        self.focused
-            && self.panes.get(self.active).is_some_and(
-                |pane| matches!(&pane.content, Content::Diff(diff) if diff.search.is_some()),
-            )
+    pub(super) fn diff_search_kind(&self) -> Option<TextPromptKind> {
+        if self.focused
+            && let Content::Diff(diff) = &self.panes.get(self.active)?.content
+        {
+            return Some(diff.search.as_ref()?.kind());
+        }
+        None
     }
 
     pub(super) fn event_selection(&self) -> Option<zess_protocol::editor_events::EditorSelection> {
@@ -1179,14 +1172,17 @@ impl Previews {
             .checked_sub(body)
             .filter(|&row| row < pane.viewport.height)
             .map(|row| pane.viewport.scroll + row);
-        let diff_row = row.and_then(|row| match &pane.content {
+        let (diff_row, switches_to_raw) = match &pane.content {
             Content::Diff(diff)
                 if diff.presentation == Presentation::Rendered && !diff.diff.mapped_rendering() =>
             {
-                diff.diff.raw_selection_at_rendered(row).row()
+                (
+                    row.and_then(|row| diff.diff.raw_selection_at_rendered(row).row()),
+                    true,
+                )
             }
-            _ => Some(row),
-        });
+            _ => (row, false),
+        };
         if !extend {
             if self.active != index {
                 self.leave();
@@ -1221,7 +1217,8 @@ impl Previews {
                         .select_at(diff.diff.index(diff.presentation), row, extend)
                 });
                 if selected {
-                    diff.follow_selection = true;
+                    diff.follow_selection = extend || switches_to_raw;
+                    diff.show_search_match = false;
                 }
                 selected
             }
