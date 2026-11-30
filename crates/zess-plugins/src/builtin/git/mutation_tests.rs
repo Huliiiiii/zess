@@ -482,6 +482,45 @@ fn opening_after_staging_completes_focuses_the_refreshed_staged_diff() {
 }
 
 #[test]
+fn navigating_changes_requests_the_selected_files_panes_before_its_diff_is_ready() {
+    let workspace = Workspace::new();
+    fs::write(workspace.0.join("first"), "initial\n").unwrap();
+    fs::write(workspace.0.join("partial"), "index\n").unwrap();
+    fs::write(workspace.0.join("staged"), "index\n").unwrap();
+    workspace.git(&["add", "."]);
+    fs::write(workspace.0.join("partial"), "worktree\n").unwrap();
+    let mut git = workspace.plugin();
+    let mut input = input();
+    input.selection = browser::single(Some("file:first".into()));
+    input.event = "init".into();
+    git.update(&input).unwrap();
+    ready(&mut git, &mut input);
+    input.event = "select".into();
+    input.argument = json!({"navigation": "step"});
+    git.update(&input).unwrap();
+    for (path, slots) in [
+        ("partial", &["unstaged", "staged"][..]),
+        ("staged", &["staged"][..]),
+        ("partial", &["unstaged", "staged"][..]),
+    ] {
+        input.selection = browser::single(Some(format!("file:{path}")));
+        let output = git.update(&input).unwrap();
+        let panes = output
+            .requests
+            .iter()
+            .find_map(|request| match request {
+                HostRequest::PreviewGroup { panes, .. } => Some(panes),
+                _ => None,
+            })
+            .expect("the selected file's preview panes should be known during debounce");
+        assert_eq!(panes.iter().map(PreviewPane::id).collect::<Vec<_>>(), slots);
+        assert!(panes.iter().all(|pane| matches!(pane,
+            PreviewPane::Surface { path: target, loading: true, .. } if target == path
+        )));
+    }
+}
+
+#[test]
 fn navigation_during_a_mutation_refresh_keeps_the_previous_diff_until_settled() {
     let workspace = Workspace::new();
     fs::write(workspace.0.join("file"), "new\n").unwrap();
@@ -494,7 +533,9 @@ fn navigation_during_a_mutation_refresh_keeps_the_previous_diff_until_settled() 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(panes) = output.requests.iter().find_map(|request| match request {
-            HostRequest::PreviewGroup { panes, .. } => Some(panes),
+            HostRequest::PreviewGroup { panes, .. } if panes.iter().all(|pane| !pane.loading()) => {
+                Some(panes)
+            }
             _ => None,
         }) {
             assert!(
@@ -517,7 +558,7 @@ fn navigation_during_a_mutation_refresh_keeps_the_previous_diff_until_settled() 
         !output
             .requests
             .iter()
-            .any(|request| matches!(request, HostRequest::PreviewGroup { .. }))
+            .any(|request| matches!(request, HostRequest::PreviewGroup { panes, .. } if panes.iter().all(|pane| !pane.loading())))
     );
     input.event = "fs_changed".into();
     let mut output = git.update(&input).unwrap();
@@ -528,13 +569,14 @@ fn navigation_during_a_mutation_refresh_keeps_the_previous_diff_until_settled() 
             !output
                 .requests
                 .iter()
-                .any(|request| matches!(request, HostRequest::PreviewGroup { .. }))
+                .any(|request| matches!(request, HostRequest::PreviewGroup { panes, .. } if panes.iter().all(|pane| !pane.loading())))
         );
         assert!(
             output
                 .requests
                 .iter()
-                .any(|request| matches!(request, HostRequest::PreviewPending))
+                .any(|request| matches!(request, HostRequest::PreviewPending)
+                    || matches!(request, HostRequest::PreviewGroup { panes, .. } if panes.iter().any(PreviewPane::loading)))
         );
         if git.views[&(1, 1)].load.is_none() {
             break;

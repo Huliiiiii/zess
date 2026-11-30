@@ -322,6 +322,109 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
 }
 
 #[test]
+fn navigating_git_changes_uses_the_target_panes_while_the_diff_loads() {
+    let mut pages = Pages::default();
+    pages.resize(260, 12);
+    pages.command("git", 1);
+    pages.take_requests();
+    let id = pages.subscription().unwrap();
+    let layout = PreviewLayout::Responsive { min_pane_width: 60 };
+    let publish_group = |pages: &mut Pages, generation, files, panes| {
+        let mut update = rows(id, generation, files);
+        update.output.requests.push(HostRequest::PreviewGroup {
+            panes,
+            layout,
+            focus: false,
+        });
+        pages.apply(update);
+    };
+    let pending = |path: &str, titles: &[&str]| {
+        titles
+            .iter()
+            .map(|&title| PreviewPane::Surface {
+                id: title.into(),
+                path: path.into(),
+                header: title.into(),
+                loading: true,
+                content: PreviewContent::Diff {
+                    text: String::new(),
+                },
+            })
+            .collect()
+    };
+    let mut statuslines = Statuslines::default();
+    let config = StatusConfig {
+        status_formats: [("loading".into(), " PREVIEWWAIT".into())].into(),
+        ..Default::default()
+    };
+    let mut render = |pages: &mut Pages, at| {
+        statuslines.begin_frame(at);
+        let mut frame = Frame {
+            width: 260,
+            height: 12,
+            ..Frame::default()
+        };
+        assert!(pages.render(&mut frame, Some(&config), &mut statuslines, true));
+        statuslines.finish_frame();
+        frame
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.spans
+                    .into_iter()
+                    .map(|span| span.text)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let files = ["file:a", "file:b"];
+    let mut both = diff("a", "A").panes;
+    both.reverse();
+    publish_group(&mut pages, 0, &files, both);
+    let frame = render(&mut pages, Instant::now());
+    assert!(frame[0].contains("WORKTREE") && frame[0].contains("STAGED"));
+    let staged_split_column = frame[0].find("STAGED").unwrap();
+
+    let before_select = Instant::now();
+    let (_, generation) = select(&mut pages, "data.move-down", "file:b");
+    publish_group(
+        &mut pages,
+        generation,
+        &["file:b", "file:a"],
+        pending("b", &["STAGED"]),
+    );
+    let frame = render(&mut pages, before_select);
+    let staged_full_column = frame[0].find("STAGED").unwrap();
+    assert!(staged_full_column < staged_split_column);
+    assert!(frame.iter().any(|row| row.contains("A-STAGED")));
+    assert!(frame.iter().all(|row| !row.contains("WORKTREE")));
+    let frame = render(
+        &mut pages,
+        Instant::now() + std::time::Duration::from_millis(200),
+    );
+    assert_eq!(frame[0].find("STAGED"), Some(staged_full_column));
+    assert!(frame.iter().any(|row| row.contains("PREVIEWWAIT")));
+    assert!(frame.iter().all(|row| !row.contains("A-STAGED")));
+
+    let mut staged = diff("b", "B").panes;
+    staged.retain(|pane| pane.id() == "STAGED");
+    publish_group(&mut pages, generation, &["file:b", "file:a"], staged);
+    let before_select = Instant::now();
+    let (_, generation) = select(&mut pages, "data.move-down", "file:a");
+    publish_group(
+        &mut pages,
+        generation,
+        &files,
+        pending("a", &["WORKTREE", "STAGED"]),
+    );
+    let frame = render(&mut pages, before_select);
+    assert_eq!(frame[0].find("STAGED"), Some(staged_split_column));
+    assert!(frame[0].contains("WORKTREE"));
+    assert!(frame.iter().any(|row| row.contains("B-STAGED")));
+    assert!(frame.iter().all(|row| !row.contains("B-WORKTREE")));
+}
+
+#[test]
 fn requesting_a_commit_preview_focuses_the_cached_commit_while_confirmation_is_pending() {
     let mut pages = Pages::default();
     pages.resize(100, 24);
