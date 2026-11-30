@@ -87,13 +87,78 @@ struct FileView {
     git_status: git_status::GitStatus,
 }
 
-#[derive(Default)]
 enum DirectoryRequest {
-    #[default]
-    NotRequested,
     Running(Task),
     Settled,
     Failed,
+}
+
+fn message(text: &str) -> HostRequest {
+    HostRequest::Message { text: text.into() }
+}
+fn settle_directory(
+    model: &mut Model,
+    path: &str,
+    result: Result<QueryResult>,
+    output: &mut PluginOutput,
+) -> Result<DirectoryRequest> {
+    Ok(match result {
+        Ok(QueryResult::Directory {
+            entries,
+            path_warning,
+            ..
+        }) => {
+            if let Some(warning) = path_warning {
+                output.requests.push(message(&warning));
+            }
+            model.directories.insert(path.to_owned(), entries);
+            output.changed = true;
+            DirectoryRequest::Settled
+        }
+        Ok(_) => bail!("directory query returned another kind of result"),
+        Err(error) => {
+            model.directories.remove(path);
+            output.requests.push(message(&format!("{error:#}")));
+            DirectoryRequest::Failed
+        }
+    })
+}
+
+fn tree<'a>(model: &'a Model, view: &FileView) -> Vec<(Cow<'a, Entry>, usize)> {
+    fn visit<'a>(
+        model: &'a Model,
+        view: &FileView,
+        path: &str,
+        depth: usize,
+        out: &mut Vec<(Cow<'a, Entry>, usize)>,
+    ) {
+        if let Some(entries) = model.directories.get(path) {
+            for entry in entries {
+                if entry.ignored && !view.show_ignored {
+                    continue;
+                }
+                out.push((Cow::Borrowed(entry), depth));
+                if entry.kind == DirectoryEntryKind::Directory
+                    && view.expanded.contains(&entry.path)
+                {
+                    visit(model, view, &entry.path, depth + 1, out);
+                }
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    visit(model, view, "", 0, &mut entries);
+    entries
+}
+
+fn expanded_directories(model: &Model, view: &FileView) -> BTreeSet<String> {
+    let mut paths = BTreeSet::from([String::new()]);
+    for (entry, _) in tree(model, view) {
+        if entry.kind == DirectoryEntryKind::Directory && view.expanded.contains(&entry.path) {
+            paths.insert(entry.path.clone());
+        }
+    }
+    paths
 }
 
 impl FileView {
@@ -104,10 +169,74 @@ impl FileView {
         match self.directories.get(path) {
             Some(DirectoryRequest::Settled) => FileTreeListing::Ready,
             Some(DirectoryRequest::Failed) => FileTreeListing::Failed,
-            Some(DirectoryRequest::NotRequested | DirectoryRequest::Running(_)) | None => {
-                FileTreeListing::Loading
+            Some(DirectoryRequest::Running(_)) | None => FileTreeListing::Loading,
+        }
+    }
+
+    fn update_directories(
+        &mut self,
+        services: &Services,
+        model: &mut Model,
+        event: Event,
+        input: &PluginInput,
+        output: &mut PluginOutput,
+    ) -> Result<()> {
+        if matches!(event, Event::Refresh | Event::ViewLeaving) {
+            self.directories.clear();
+        }
+        if event == Event::ViewLeaving {
+            return Ok(());
+        }
+        let visible = (event == Event::ToggleIgnored && !self.show_ignored)
+            .then(|| expanded_directories(model, self));
+        let expanded = &self.expanded;
+        self.directories.retain(|path, _| {
+            if browser::changed(event, input, "fs.list", Some(path))
+                || visible.as_ref().is_some_and(|paths| !paths.contains(path))
+            {
+                return false;
+            }
+            let mut path = path.as_str();
+            while !path.is_empty() {
+                if !expanded.contains(path) {
+                    return false;
+                }
+                path = file_tree_parent(path);
+            }
+            true
+        });
+        for (path, job) in &mut self.directories {
+            let DirectoryRequest::Running(task) = job else {
+                continue;
+            };
+            if let Some(result) = task.poll().transpose() {
+                *job = settle_directory(model, path, result, output)?;
             }
         }
+        let paths = expanded_directories(model, self);
+        self.directories.retain(|path, _| paths.contains(path));
+        let mut running = self
+            .directories
+            .values()
+            .filter(|job| matches!(job, DirectoryRequest::Running(_)))
+            .count();
+        for path in paths {
+            if self.directories.contains_key(&path) {
+                continue;
+            }
+            let query = QueryRequest::List { path: path.clone() };
+            let cached = services.borrow().cached_query(&query);
+            let request = match cached.transpose() {
+                Some(result) => settle_directory(model, &path, result, output)?,
+                None if running < 4 => {
+                    running += 1;
+                    DirectoryRequest::Running(Task::cache_filesystem_read(services, query)?)
+                }
+                None => continue,
+            };
+            self.directories.insert(path, request);
+        }
+        Ok(())
     }
 }
 
@@ -640,71 +769,19 @@ impl BufferPlugin for Files {
         }
         if event == Event::Refresh {
             self.services.borrow_mut().invalidate_fs();
-            view.directories.clear();
         }
         if event == Event::ViewLeaving {
             view.find = None;
             view.rename = None;
-            view.directories.clear();
-        } else {
-            view.directories
-                .retain(|path, _| !browser::changed(event, input, "fs.list", Some(path)));
-            for (path, job) in &mut view.directories {
-                let DirectoryRequest::Running(task) = job else {
-                    continue;
-                };
-                match task.poll() {
-                    Ok(Some(QueryResult::Directory {
-                        entries,
-                        path_warning,
-                        ..
-                    })) => {
-                        if let Some(warning) = path_warning {
-                            output.requests.push(message(&warning));
-                        }
-                        model.directories.insert(path.clone(), entries);
-                        *job = DirectoryRequest::Settled;
-                        output.changed = true;
-                    }
-                    Ok(Some(_)) => bail!("directory query returned another kind of result"),
-                    Ok(None) => {}
-                    Err(error) => {
-                        model.directories.remove(path);
-                        *job = DirectoryRequest::Failed;
-                        output.requests.push(message(&format!("{error:#}")));
-                    }
-                }
-            }
-            let entries = tree(model, view);
-            let mut paths = BTreeSet::from([String::new()]);
-            for (entry, _) in &entries {
-                if entry.kind == DirectoryEntryKind::Directory
-                    && view.expanded.contains(&entry.path)
-                {
-                    paths.insert(entry.path.clone());
-                }
-            }
-            view.directories.retain(|path, _| paths.contains(path));
-            for path in paths {
-                if view
-                    .directories
-                    .values()
-                    .filter(|job| matches!(job, DirectoryRequest::Running(_)))
-                    .count()
-                    >= 4
-                {
-                    break;
-                }
-                let request = view.directories.entry(path.clone()).or_default();
-                if matches!(request, DirectoryRequest::NotRequested) {
-                    *request = DirectoryRequest::Running(Task::start(
-                        &self.services,
-                        QueryRequest::List { path },
-                    )?);
-                }
-            }
         }
+        view.update_directories(&self.services, model, event, input, &mut output)?;
         let mut entries = tree(model, view);
+        let tree_loading = event != Event::ViewLeaving
+            && (view.listing("") == FileTreeListing::Loading
+                || entries.iter().any(|(entry, _)| {
+                    entry.kind == DirectoryEntryKind::Directory
+                        && view.listing(&entry.path) == FileTreeListing::Loading
+                }));
         for operation in &model.pending {
             if let Operation::Create { path, directory } = operation {
                 entries.push((
@@ -764,10 +841,7 @@ impl BufferPlugin for Files {
         {
             output.selection = Some(browser::single(view.target.take()));
         }
-        let loading = view
-            .directories
-            .values()
-            .any(|request| matches!(request, DirectoryRequest::Running(_)))
+        let loading = tree_loading
             || view.find.as_ref().is_some_and(FindSession::loading)
             || view.git_status.loading();
         output.changed |= old_pending != model.pending;
@@ -884,33 +958,6 @@ impl BufferPlugin for Files {
     }
 }
 
-fn tree<'a>(model: &'a Model, view: &FileView) -> Vec<(Cow<'a, Entry>, usize)> {
-    fn visit<'a>(
-        model: &'a Model,
-        view: &FileView,
-        path: &str,
-        depth: usize,
-        out: &mut Vec<(Cow<'a, Entry>, usize)>,
-    ) {
-        if let Some(entries) = model.directories.get(path) {
-            for entry in entries {
-                if entry.ignored && !view.show_ignored {
-                    continue;
-                }
-                out.push((Cow::Borrowed(entry), depth));
-                if entry.kind == DirectoryEntryKind::Directory
-                    && view.expanded.contains(&entry.path)
-                {
-                    visit(model, view, &entry.path, depth + 1, out);
-                }
-            }
-        }
-    }
-    let mut entries = Vec::new();
-    visit(model, view, "", 0, &mut entries);
-    entries
-}
-
 fn row(entry: Cow<'_, Entry>, depth: usize, model: &Model, view: &FileView) -> DisplayRow {
     let directory = entry.kind == DirectoryEntryKind::Directory;
     let operation = model.pending.iter().find(|op| op.path() == entry.path);
@@ -950,9 +997,6 @@ fn row(entry: Cow<'_, Entry>, depth: usize, model: &Model, view: &FileView) -> D
 
 fn parent(path: &str) -> String {
     file_tree_parent(path).into()
-}
-fn message(text: &str) -> HostRequest {
-    HostRequest::Message { text: text.into() }
 }
 fn destination(model: &Model, path: &str) -> String {
     model

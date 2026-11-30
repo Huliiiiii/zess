@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Weak};
@@ -8,8 +8,10 @@ use anyhow::{Result, bail};
 
 use crate::filesystem::{Request, Snapshot};
 use crate::jobs::{Cancellation, Job, JobScheduler};
-use crate::watcher::{Query, Registration};
+use crate::watcher::{Query, QueryKey, Registration};
 use crate::workspace::Workspace;
+
+const RELEASED_SNAPSHOTS: usize = 32;
 
 type Outcome = Result<Arc<Snapshot>, String>;
 
@@ -68,6 +70,7 @@ struct Flight {
     job: Job<Outcome>,
     subscribers: HashSet<u64>,
     binding: CacheBinding,
+    retained_query: Option<Arc<Query>>,
 }
 
 #[derive(Default)]
@@ -106,7 +109,14 @@ impl Entry {
 pub(crate) struct FsCache {
     entries: HashMap<PathBuf, Entry>,
     subscriptions: HashMap<u64, Subscription>,
+    retained_queries: VecDeque<Arc<Query>>,
     revision: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Detach {
+    Cancel,
+    Retain,
 }
 
 impl FsCache {
@@ -160,6 +170,7 @@ impl FsCache {
         for subscription in self.subscriptions.values_mut() {
             subscription.state = SubscriptionState::Waiting;
         }
+        self.retained_queries.clear();
         self.revision += 1;
     }
 
@@ -167,6 +178,8 @@ impl FsCache {
         if let Some(mut entry) = self.entries.remove(path) {
             entry.invalidate();
         }
+        self.retained_queries
+            .retain(|query| !matches!(&query.key, QueryKey::Filesystem(key) if key == path));
         for subscription in self.subscriptions.values_mut() {
             if subscription.path == path {
                 subscription.state = SubscriptionState::Waiting;
@@ -181,10 +194,30 @@ impl FsCache {
             }
         }
         self.subscriptions.clear();
+        self.retained_queries.clear();
         self.remove_unused_entries();
     }
 
-    fn detach(&mut self, handle: u64) -> Option<(String, Request, SubscriptionState)> {
+    fn retain_query(&mut self, query: Arc<Query>) {
+        self.retained_queries
+            .retain(|retained| retained.key != query.key);
+        self.retained_queries.push_back(query);
+        if self.retained_queries.len() > RELEASED_SNAPSHOTS {
+            let evicted = self.retained_queries.pop_front().unwrap();
+            let QueryKey::Filesystem(path) = &evicted.key else {
+                unreachable!()
+            };
+            let path = path.clone();
+            drop(evicted);
+            self.remove_unused_entry(&path);
+        }
+    }
+
+    fn detach(
+        &mut self,
+        handle: u64,
+        action: Detach,
+    ) -> Option<(String, Request, SubscriptionState)> {
         let Subscription {
             path,
             relative,
@@ -193,12 +226,21 @@ impl FsCache {
             query,
             ..
         } = self.subscriptions.remove(&handle)?;
-        if let Some(entry) = self.entries.get_mut(&path)
-            && let Some(flight) = &mut entry.flight
-        {
-            flight.subscribers.remove(&handle);
-            if flight.subscribers.is_empty() {
-                entry.flight.take().unwrap().job.cancel();
+        if let Some(entry) = self.entries.get_mut(&path) {
+            if let Some(flight) = &mut entry.flight
+                && flight.subscribers.remove(&handle)
+            {
+                if matches!(action, Detach::Retain) {
+                    flight.retained_query = Some(query.clone());
+                }
+                if flight.subscribers.is_empty() && flight.retained_query.is_none() {
+                    entry.flight.take().unwrap().job.cancel();
+                }
+            } else if matches!(action, Detach::Retain)
+                && matches!(state, SubscriptionState::Ready(Ok(_)))
+                && entry.current_snapshot().is_some()
+            {
+                self.retain_query(query.clone());
             }
         }
         drop(query);
@@ -207,7 +249,11 @@ impl FsCache {
     }
 
     pub(crate) fn cancel(&mut self, handle: u64) {
-        self.detach(handle);
+        self.detach(handle, Detach::Cancel);
+    }
+
+    pub(crate) fn release(&mut self, handle: u64) {
+        self.detach(handle, Detach::Retain);
     }
 
     pub(crate) fn query(&self, handle: u64) -> Option<Arc<Query>> {
@@ -273,6 +319,7 @@ impl FsCache {
                     job,
                     subscribers: HashSet::from([handle]),
                     binding: CacheBinding::new(&subscription.query),
+                    retained_query: None,
                 });
                 subscription.state = SubscriptionState::Reading;
             }
@@ -284,7 +331,13 @@ impl FsCache {
         }
     }
 
-    fn publish(&mut self, path: &Path, outcome: Outcome, binding: CacheBinding) -> bool {
+    fn publish(
+        &mut self,
+        path: &Path,
+        outcome: Outcome,
+        binding: CacheBinding,
+        retained_query: Option<Arc<Query>>,
+    ) -> bool {
         if !binding.is_current() {
             self.invalidate_path(path);
             return false;
@@ -294,6 +347,9 @@ impl FsCache {
                 snapshot: snapshot.clone(),
                 binding,
             });
+            if let Some(query) = retained_query {
+                self.retain_query(query);
+            }
         }
         for subscription in self.subscriptions.values_mut() {
             if subscription.path == path
@@ -312,7 +368,7 @@ impl FsCache {
         true
     }
 
-    fn pump(&mut self, scheduler: &JobScheduler) {
+    pub(crate) fn pump_completed(&mut self) {
         let completed = self
             .entries
             .iter()
@@ -330,8 +386,12 @@ impl FsCache {
             .collect::<Vec<_>>();
         for (path, outcome) in completed {
             let flight = self.entries.get_mut(&path).unwrap().flight.take().unwrap();
-            self.publish(&path, outcome, flight.binding);
+            self.publish(&path, outcome, flight.binding, flight.retained_query);
         }
+    }
+
+    fn pump(&mut self, scheduler: &JobScheduler) {
+        self.pump_completed();
         let pending = self
             .subscriptions
             .iter()
@@ -359,7 +419,7 @@ impl FsCache {
             }
             SubscriptionState::Ready(_) | SubscriptionState::Failed(_) => {}
         }
-        let (relative, request, state) = self.detach(handle).unwrap();
+        let (relative, request, state) = self.detach(handle, Detach::Cancel).unwrap();
         let outcome = match state {
             SubscriptionState::Ready(outcome) => outcome,
             SubscriptionState::Failed(error) => Err(error),
@@ -381,9 +441,9 @@ impl FsCache {
     ) -> Result<Option<QueryResult>> {
         let (relative, request) = Request::from_query(query_request)?;
         let path = key(relative)?;
-        let (outcome, binding) =
+        let (outcome, binding, retained_query) =
             if let Some(cached) = self.entries.get(&path).and_then(Entry::current_snapshot) {
-                (Ok(cached.snapshot.clone()), cached.binding.clone())
+                (Ok(cached.snapshot.clone()), cached.binding.clone(), None)
             } else if let Some(flight) = self
                 .entries
                 .get_mut(&path)
@@ -398,16 +458,16 @@ impl FsCache {
                     flight.job.result.recv().unwrap_or_else(|_| {
                         Err("background service stopped without a result".into())
                     });
-                (outcome, flight.binding)
+                (outcome, flight.binding, flight.retained_query)
             } else {
                 let binding = CacheBinding::new(query);
                 let outcome = workspace
                     .read_fs(&path.to_string_lossy(), &Cancellation::default())
                     .map(Arc::new)
                     .map_err(|error| format!("{error:#}"));
-                (outcome, binding)
+                (outcome, binding, None)
             };
-        if !self.publish(&path, outcome.clone(), binding) {
+        if !self.publish(&path, outcome.clone(), binding, retained_query) {
             return Ok(None);
         }
         outcome

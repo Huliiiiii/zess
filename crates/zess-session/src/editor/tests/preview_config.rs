@@ -56,20 +56,18 @@ fn single_item_navigation_restarts_the_delay_at_the_boundary() {
             Buffer::PreviewText { text, .. } if text.text() == "b")
     });
     let previous = preview_buffer(&session, source);
-    for (key, expected) in [("j", "c"), ("j", "c"), ("k", "b"), ("k", "a"), ("k", "a")] {
+    for _ in 0..2 {
         let before = session.views[&source].wake_at;
-        session.input(key);
+        session.input("j");
         assert_eq!(
             session.views[&source].location.selection.primary.as_deref(),
-            Some(expected)
+            Some("c")
         );
-        if expected != "b" {
-            let after = session.views[&source].wake_at.unwrap();
-            if let Some(before) = before {
-                assert!(after > before);
-            }
-            assert!(after > Instant::now() + Duration::from_secs(50));
+        let after = session.views[&source].wake_at.unwrap();
+        if let Some(before) = before {
+            assert!(after > before);
         }
+        assert!(after > Instant::now() + Duration::from_secs(50));
         assert_eq!(preview_buffer(&session, source), previous);
         assert!(matches!(&session.buffers[&previous],
             Buffer::PreviewText { text, .. } if text.text() == "b"));
@@ -81,6 +79,37 @@ fn single_item_navigation_restarts_the_delay_at_the_boundary() {
             0
         );
     }
+}
+
+#[test]
+fn a_cached_preview_is_shown_immediately_on_a_single_item_step() {
+    let fixture = Fixture::new();
+    let mut session = delayed_file_browser(&fixture);
+    let source = session.focus;
+    let _observation = session
+        .services
+        .borrow_mut()
+        .observe("fs.preview", &json!({"path": "a"}))
+        .unwrap();
+    wait_until(&mut session, |session| {
+        matches!(&session.buffers[&preview_buffer(session, source)],
+            Buffer::PreviewText { text, .. } if text.text() == "a")
+    });
+    session.input("j");
+    wait_until(&mut session, |session| {
+        matches!(&session.buffers[&preview_buffer(session, source)],
+            Buffer::PreviewText { text, .. } if text.text() == "b")
+    });
+
+    session.input("k");
+    assert_eq!(
+        session.views[&source].location.selection.primary.as_deref(),
+        Some("a")
+    );
+    assert!(
+        matches!(&session.buffers[&preview_buffer(&session, source)],
+        Buffer::PreviewText { text, .. } if text.text() == "a")
+    );
 }
 
 #[test]

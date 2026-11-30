@@ -213,6 +213,85 @@ fn observed_files_publish_immediately_without_starting_queries() {
 }
 
 #[test]
+fn a_superseded_preview_is_reused_only_when_reselected() {
+    let fixture = Fixture::new();
+    let services = fixture.services();
+    let first = file_query("first");
+    let last = file_query("last");
+    let first_observation = warm(&services, &first);
+    services.borrow_mut().invalidate_fs();
+    let _last_observation = warm(&services, &last);
+
+    let task = Task::cache_filesystem_read(&services, first.request.clone()).unwrap();
+    drop(first_observation);
+    let mut browser = Browser {
+        state: QueryState::Running {
+            query: first.clone(),
+            task,
+        },
+        focus_on_ready: true,
+        ..Browser::cloned()
+    };
+    let now = Instant::now();
+    let input = input();
+    let selected = browser
+        .advance(
+            &services,
+            Event::Select,
+            &input,
+            &mut output(),
+            Some(last.clone()),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.path, "last");
+    assert!(!selected.focus);
+
+    let deadline = now + Duration::from_secs(5);
+    while services
+        .borrow()
+        .cached_query(&first.request)
+        .unwrap()
+        .is_none()
+    {
+        services.borrow_mut().poll_changes().unwrap();
+        assert!(Instant::now() < deadline, "released preview did not finish");
+        std::thread::yield_now();
+    }
+    let update = browser
+        .advance(
+            &services,
+            Event::Unknown,
+            &input,
+            &mut output(),
+            Some(last),
+            now,
+        )
+        .unwrap();
+    assert!(update.is_none());
+    assert!(matches!(
+        &browser.content,
+        Some(PreviewContent::Text { text }) if text == "last"
+    ));
+
+    let revisited = browser
+        .advance(
+            &services,
+            Event::Select,
+            &input,
+            &mut output(),
+            Some(first),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(revisited.path, "first");
+    assert!(matches!(revisited.content, PreviewContent::Text { text } if text == "first"));
+    assert!(!revisited.focus);
+}
+
+#[test]
 fn settled_cached_files_do_not_start_queries_for_unchanged_selection_or_notifications() {
     let fixture = Fixture::new();
     let services = fixture.services();

@@ -16,9 +16,15 @@ use zess_services::{DirectoryEntryKind, QueryPoll, QueryRequest, QueryResult, St
 #[cfg(test)]
 mod tests;
 
+enum OnDrop {
+    Cancel,
+    CacheFilesystemRead,
+}
+
 pub(super) struct Task {
     services: Services,
     handle: Option<u64>,
+    on_drop: OnDrop,
 }
 
 impl Task {
@@ -27,7 +33,17 @@ impl Task {
         Ok(Self {
             services: services.clone(),
             handle: Some(handle),
+            on_drop: OnDrop::Cancel,
         })
+    }
+
+    pub(super) fn cache_filesystem_read(
+        services: &Services,
+        request: QueryRequest,
+    ) -> Result<Self> {
+        let mut task = Self::start(services, request)?;
+        task.on_drop = OnDrop::CacheFilesystemRead;
+        Ok(task)
     }
 
     pub(super) fn poll(&mut self) -> Result<Option<QueryResult>> {
@@ -52,7 +68,11 @@ impl Task {
 impl Drop for Task {
     fn drop(&mut self) {
         if let Some(handle) = self.handle {
-            self.services.borrow_mut().cancel_query(handle);
+            let mut services = self.services.borrow_mut();
+            match self.on_drop {
+                OnDrop::Cancel => services.cancel_query(handle),
+                OnDrop::CacheFilesystemRead => services.release_filesystem_query(handle),
+            }
         }
     }
 }
@@ -429,9 +449,14 @@ impl Browser {
             && let QueryState::Waiting { query, ready_at } = &self.state
             && *ready_at <= now
         {
+            let task = if matches!(query.request, QueryRequest::Preview { .. }) {
+                Task::cache_filesystem_read(services, query.request.clone())?
+            } else {
+                Task::start(services, query.request.clone())?
+            };
             self.state = QueryState::Running {
                 query: query.clone(),
-                task: Task::start(services, query.request.clone())?,
+                task,
             };
         }
         let result = if let Some(value) = cached {

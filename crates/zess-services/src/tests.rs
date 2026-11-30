@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zess_platform::{NativeFileSystem, SystemProcessRunner, WatchBackend, WatchEvent, WatchHandle};
 
-use super::{NativeServices, Observation, QueryRequest};
+use super::{NativeServices, Observation, QueryRequest, QueryResult};
 
 mod git_queries;
 mod observations;
@@ -2509,6 +2509,50 @@ fn subscribing_after_the_last_cancellation_starts_a_fresh_read() {
     let cached = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
     assert_eq!(ready(&mut services, cached)["text"], "new");
     assert_eq!(probe.count(), 2);
+}
+
+#[test]
+fn a_released_directory_read_fills_the_cache_without_a_subscriber() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("folder")).unwrap();
+    fs::write(fixture.0.join("folder/child.txt"), "child").unwrap();
+    fs::write(fixture.0.join("selected.txt"), "selected").unwrap();
+    let mut services = fixture.services_without_watch_events();
+    let mut probe = ReadProbe::install(&mut services, 1);
+    let directory = QueryRequest::List {
+        path: "folder".into(),
+    };
+    let released = services.start_query(directory.clone()).unwrap();
+    assert_eq!(probe.wait_for_read(&mut services, released), "folder");
+    services.release_filesystem_query(released);
+    assert!(services.poll_query(released).is_err());
+    assert!(services.cached_query(&directory).unwrap().is_none());
+
+    let selected = start(&mut services, "fs.preview", json!({"path":"selected.txt"}));
+    assert_eq!(ready(&mut services, selected)["text"], "selected");
+    probe.release();
+
+    let deadline = Instant::now() + TIMEOUT;
+    let result = loop {
+        services.poll_changes().unwrap();
+        if let Some(result) = services.cached_query(&directory).unwrap() {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "released read did not populate the cache"
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    let QueryResult::Directory { entries, .. } = result else {
+        panic!("cached listing did not contain a directory");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, "folder/child.txt");
+    assert_eq!(probe.count(), 2);
+
+    services.invalidate_fs();
+    assert!(services.cached_query(&directory).unwrap().is_none());
 }
 
 #[test]
