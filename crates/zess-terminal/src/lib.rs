@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     io::{self, Read, Write},
+    ops::Range,
     path::PathBuf,
     sync::{
         Arc,
@@ -932,6 +933,11 @@ impl<'a> TerminalRow<'a> {
         base.patch(&resolve(&span.style))
     }
 
+    fn same_style(&self, span: &Span, previous: &Self, old_span: &Span, same_styles: bool) -> bool {
+        let same_roles = span.style == old_span.style && span.base_style == old_span.base_style;
+        (same_styles && same_roles) || self.style(span) == previous.style(old_span)
+    }
+
     fn unchanged_prefix(&self, previous: &Self, width: u16, same_styles: bool) -> (usize, u16) {
         let mut shared_bytes = 0;
         for ((span, text), (old_span, old_text)) in self
@@ -940,8 +946,7 @@ impl<'a> TerminalRow<'a> {
             .zip(&self.text)
             .zip(previous.spans.iter().zip(&previous.text))
         {
-            let same_roles = span.style == old_span.style && span.base_style == old_span.base_style;
-            if !(same_styles && same_roles) && self.style(span) != previous.style(old_span) {
+            if !self.same_style(span, previous, old_span, same_styles) {
                 break;
             }
             if text == old_text {
@@ -1001,19 +1006,71 @@ impl<'a> TerminalRow<'a> {
         (bytes, columns as u16)
     }
 
-    fn write(&self, stdout: &mut impl Write, width: u16, skip: usize) -> Result<u16> {
-        let (bytes, columns) = fitting_prefix(
+    fn fitted(&self, width: u16) -> (usize, usize) {
+        fitting_prefix(
             self.text.iter().map(|text| text.as_ref()),
             usize::from(width),
-        );
+        )
+    }
+
+    fn unchanged_suffix(
+        &self,
+        previous: &Self,
+        end: usize,
+        old_end: usize,
+        same_styles: bool,
+    ) -> usize {
+        if self.text.iter().map(|part| part.len()).sum::<usize>() != end
+            || previous.text.iter().map(|part| part.len()).sum::<usize>() != old_end
+        {
+            return end;
+        }
+
+        // Composed panes retain their own spans. Equal trailing spans in rows of
+        // equal visible width occupy the same columns.
+        let mut shared = 0;
+        for ((span, text), (old_span, old_text)) in self
+            .spans
+            .iter()
+            .zip(&self.text)
+            .rev()
+            .zip(previous.spans.iter().zip(&previous.text).rev())
+        {
+            if text != old_text || !self.same_style(span, previous, old_span, same_styles) {
+                break;
+            }
+            shared += text.len();
+        }
+        if shared == 0 {
+            return end;
+        }
+
+        // A style boundary can split a grapheme, and a zero-width grapheme
+        // needs its preceding cell to survive any update there.
+        let at_cell_start = |parts: &[Cow<'_, str>], offset| {
+            parts.iter().all(|part| part.is_ascii())
+                || parts
+                    .concat()
+                    .grapheme_indices(true)
+                    .any(|(index, grapheme)| index == offset && grapheme.width() != 0)
+        };
+        let start = end - shared;
+        if at_cell_start(&self.text, start) && at_cell_start(&previous.text, old_end - shared) {
+            start
+        } else {
+            end
+        }
+    }
+
+    fn write(&self, stdout: &mut impl Write, bytes: Range<usize>) -> Result<()> {
         let mut start = 0;
         for (span, text) in self.spans.iter().zip(&self.text) {
-            if start >= bytes {
+            if start >= bytes.end {
                 break;
             }
             let end = start + text.len();
-            let visible_start = start.max(skip);
-            let visible_end = end.min(bytes);
+            let visible_start = start.max(bytes.start);
+            let visible_end = end.min(bytes.end);
             if visible_start < visible_end {
                 let span_start = visible_start - start;
                 let span_end = visible_end - start;
@@ -1023,7 +1080,7 @@ impl<'a> TerminalRow<'a> {
             start = end;
         }
         queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
-        Ok(columns as u16)
+        Ok(())
     }
 }
 
@@ -1054,17 +1111,27 @@ impl TerminalRows {
             }
 
             let current = TerminalRow::new(current_row, styles);
-            let (skip, column) = if same_size {
+            let (end, columns) = current.fitted(width);
+            let (start, column, end, clear_tail) = if same_size {
                 let old = TerminalRow::new(old_row, &self.styles);
-                current.unchanged_prefix(&old, width, same_styles)
+                let (start, column) = current.unchanged_prefix(&old, width, same_styles);
+                let (old_end, old_columns) = old.fitted(width);
+                let end = if columns == old_columns && start < end {
+                    current.unchanged_suffix(&old, end, old_end, same_styles)
+                } else {
+                    end
+                };
+                let clear_tail = columns < old_columns;
+                if start >= end && !clear_tail {
+                    continue;
+                }
+                (start, column, end, clear_tail)
             } else {
-                (0, 0)
+                (0, 0, end, false)
             };
-            if column == width && width != 0 {
-                continue;
-            }
+
             queue!(stdout, MoveTo(column, row))?;
-            if column == 0 {
+            if !same_size {
                 queue!(
                     stdout,
                     SetAttribute(Attribute::Reset),
@@ -1072,8 +1139,8 @@ impl TerminalRows {
                     Clear(ClearType::CurrentLine)
                 )?;
             }
-            let columns = current.write(stdout, width, skip)?;
-            if column != 0 && columns < width {
+            current.write(stdout, start..end)?;
+            if clear_tail {
                 queue!(stdout, Clear(ClearType::UntilNewLine))?;
             }
         }

@@ -46,9 +46,8 @@ fn selected_rows_keep_semantic_foregrounds_and_attributes() {
         ],
     };
     let mut output = Vec::new();
-    TerminalRow::new(Some(&row), &styles)
-        .write(&mut output, 12, 0)
-        .unwrap();
+    let row = TerminalRow::new(Some(&row), &styles);
+    row.write(&mut output, 0..row.fitted(12).0).unwrap();
     assert_eq!(
         output,
         concat!(
@@ -170,9 +169,8 @@ fn spans_inherit_the_status_background_until_their_role_overrides_it() {
             ],
         };
         let mut output = Vec::new();
-        TerminalRow::new(Some(&row), &styles)
-            .write(&mut output, 30, 0)
-            .unwrap();
+        let row = TerminalRow::new(Some(&row), &styles);
+        row.write(&mut output, 0..row.fitted(30).0).unwrap();
         assert_eq!(
             output,
             format!(
@@ -238,9 +236,8 @@ fn diff_gutter_markers_use_the_theme_alongside_pager_colors() {
         true,
     );
     let mut output = Vec::new();
-    TerminalRow::new(Some(&row), &styles)
-        .write(&mut output, 8, 0)
-        .unwrap();
+    let row = TerminalRow::new(Some(&row), &styles);
+    row.write(&mut output, 0..row.fitted(8).0).unwrap();
     assert_eq!(
         output,
         concat!(
