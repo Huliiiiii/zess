@@ -42,6 +42,11 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     SetLanguage => ("set-language", "Set or show the current buffer language"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
+    SessionManager => ("session.manager.open", "Open Session Manager"),
+    AttachSession => ("session.manager.attach", "Attach to selected session"),
+    CreateSession => ("session.manager.create", "Create a session"),
+    StopSession => ("session.manager.stop", "Stop selected session"),
+    RestartSession => ("session.manager.restart", "Restart selected session"),
     WorkspaceSearch => ("workspace.search.open", "Search workspace contents"),
     CloseWorkspaceSearch => ("workspace.search.close", "Close workspace search"),
     Help => ("help", "Show buffer keys"),
@@ -235,6 +240,11 @@ pub(super) const ALIASES: &[(&str, &str)] = &[
     ("bprev", "buffer-previous"),
     ("rl", "reload"),
     ("lang", "set-language"),
+    ("session-manager", "session.manager.open"),
+    ("session-manager.attach", "session.manager.attach"),
+    ("session-manager.create", "session.manager.create"),
+    ("session-manager.stop", "session.manager.stop"),
+    ("session-manager.restart", "session.manager.restart"),
     ("workspace-search", "workspace.search.open"),
     ("workspace-search.close", "workspace.search.close"),
 ];
@@ -369,6 +379,11 @@ impl Session {
             .unwrap_or("")
             .trim();
         match command {
+            EditorCommand::SessionManager
+            | EditorCommand::AttachSession
+            | EditorCommand::CreateSession
+            | EditorCommand::StopSession
+            | EditorCommand::RestartSession => bail!("Session Manager requires a terminal client"),
             EditorCommand::KeepLocal | EditorCommand::UseWorkspace => {
                 bail!("conflict resolution requires a conflicting document in the client");
             }

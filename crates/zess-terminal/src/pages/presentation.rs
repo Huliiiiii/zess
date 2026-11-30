@@ -1449,7 +1449,7 @@ pub(super) fn render(
     page: &mut Page,
     config: Option<&StatusConfig>,
     statuslines: &mut Statuslines,
-    subscription: u64,
+    subscription: Option<u64>,
     focused: bool,
 ) {
     let item_area = page.item_rows(frame.height);
@@ -1540,7 +1540,6 @@ pub(super) fn render(
         ));
         rows.resize_with(main.height - usize::from(status), FrameRow::default);
         if status {
-            let status_target = Target::Page(subscription);
             let git = &display.status["git"];
             let writing = display.loading
                 && (git["write_command"].is_string() || git["write_epoch"].is_u64());
@@ -1560,14 +1559,19 @@ pub(super) fn render(
             } else {
                 None
             };
-            let loading = statuslines.show_loading(&status_target, pending) || writing;
+            let status_target = subscription.map(Target::Page);
+            let loading = status_target.as_ref().map_or(display.loading, |target| {
+                statuslines.show_loading(target, pending) || writing
+            });
             let active = focused && !previews.focused;
             let title = if display.title.is_empty() {
                 kind
             } else {
                 &display.title
             };
-            let mut spans = if let (Some(identity), Some(config)) = (identity.as_ref(), config) {
+            let mut spans = if let (Some(identity), Some(status_target), Some(config)) =
+                (identity.as_ref(), status_target, config)
+            {
                 let context = StatusContext {
                     kind: kind.into(),
                     title: title.into(),
@@ -1609,7 +1613,7 @@ pub(super) fn render(
         put_rows(frame, main, rows);
     }
     previews.area = preview;
-    if let Some(area) = preview {
+    if let (Some(area), Some(subscription)) = (preview, subscription) {
         let now = statuslines.frame_time();
         let (expired, pending_layout) = match &previews.publication {
             PreviewPublication::Stale {

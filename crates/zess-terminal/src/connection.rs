@@ -16,7 +16,7 @@ use zess_platform::{Cancellation, CancellationToken};
 use zess_protocol::SessionId;
 use zess_ui::{Frame, FrameRow, Span};
 
-use crate::{ConnectionFactory, ConnectionStream, clip_to_width, sanitize};
+use crate::{clip_to_width, sanitize};
 
 #[cfg(test)]
 mod tests;
@@ -156,24 +156,19 @@ impl Interaction {
     }
 }
 
-type ConnectionResult = (
-    Box<dyn ConnectionFactory>,
-    Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError>,
-);
-
-/// Owns one attempt, including cancellation and reclamation of its transport resources.
-pub(crate) struct ConnectionTask {
+/// Runs work that can request input without owning the terminal.
+pub struct ConnectionTask<T> {
     worker: Option<JoinHandle<()>>,
-    result: Receiver<ConnectionResult>,
+    result: Receiver<T>,
     context: ConnectionContext,
     requests: Receiver<Interaction>,
 }
 
-impl ConnectionTask {
-    pub(crate) fn start(
-        mut factory: Box<dyn ConnectionFactory>,
+impl<T: Send + 'static> ConnectionTask<T> {
+    pub fn start(
         session_id: Option<SessionId>,
         wake: Arc<WakeSignal>,
+        work: impl FnOnce(&ConnectionContext) -> T + Send + 'static,
     ) -> Result<Self> {
         let (send, requests) = mpsc::channel();
         let (send_result, result) = mpsc::channel();
@@ -188,12 +183,7 @@ impl ConnectionTask {
         let worker = thread::Builder::new()
             .name("zess-connect".into())
             .spawn(move || {
-                let mut result = factory.connect(&worker_context);
-                if let Err(error) = worker_context.cancellation.check() {
-                    // Drop a transport completed concurrently with cancellation on this worker.
-                    result = Err(zess_protocol::ConnectionError::non_retryable(error));
-                }
-                let _ = send_result.send((factory, result));
+                let _ = send_result.send(work(&worker_context));
                 worker_context.wake.signal();
             })
             .context("start connection worker")?;
@@ -205,7 +195,7 @@ impl ConnectionTask {
         })
     }
 
-    pub(crate) fn update(&self, page: &mut ConnectionPage) {
+    pub fn update(&self, page: &mut ConnectionPage) {
         let progress = self.context.progress.lock().unwrap().take();
         if let Some(progress) = progress {
             page.progress = progress;
@@ -228,11 +218,11 @@ impl ConnectionTask {
         }
     }
 
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         self.context.cancellation.cancel();
     }
 
-    pub(crate) fn finish(&mut self) -> Option<Result<ConnectionResult>> {
+    pub fn finish(&mut self) -> Option<Result<T>> {
         let result = match self.result.try_recv() {
             Ok(result) => Ok(result),
             Err(TryRecvError::Empty) => return None,
@@ -244,7 +234,7 @@ impl ConnectionTask {
     }
 }
 
-impl Drop for ConnectionTask {
+impl<T> Drop for ConnectionTask<T> {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             self.context.cancellation.cancel();
@@ -253,7 +243,7 @@ impl Drop for ConnectionTask {
     }
 }
 
-pub(crate) struct ConnectionPage {
+pub struct ConnectionPage {
     pub(crate) target: String,
     pub(crate) progress: ConnectionProgress,
     pub(crate) failed: bool,
@@ -264,7 +254,7 @@ pub(crate) struct ConnectionPage {
 }
 
 impl ConnectionPage {
-    pub(crate) fn new(target: String) -> Self {
+    pub fn new(target: String) -> Self {
         Self {
             target,
             progress: ConnectionProgress {
@@ -279,7 +269,7 @@ impl ConnectionPage {
         }
     }
 
-    pub(crate) fn awaiting_input(&self) -> bool {
+    pub fn awaiting_input(&self) -> bool {
         self.interaction.is_some()
     }
 
@@ -293,12 +283,12 @@ impl ConnectionPage {
         self.scroll = 0;
     }
 
-    pub(crate) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.cancelling = true;
         self.interaction = None;
     }
 
-    pub(crate) fn event(&mut self, event: &Event) -> bool {
+    pub fn event(&mut self, event: &Event) -> bool {
         if let Event::Key(key) = event
             && key.kind != KeyEventKind::Release
         {
@@ -399,7 +389,7 @@ impl ConnectionPage {
         true
     }
 
-    pub(crate) fn frame(&mut self, width: u16, height: u16, previous: Option<&Frame>) -> Frame {
+    pub fn frame(&mut self, width: u16, height: u16, previous: Option<&Frame>) -> Frame {
         self.animation = self.animation.wrapping_add(1);
         let mut lines = vec![format!("Connecting to {}", self.target), String::new()];
         if self.cancelling {

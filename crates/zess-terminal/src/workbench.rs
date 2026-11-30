@@ -43,6 +43,7 @@ pub(super) enum Effect {
     ClipboardRead { id: u64, primary: bool },
     ClipboardWrite { primary: bool, text: String },
     Notice(String),
+    OpenSessionManager,
 }
 
 #[derive(Clone, Copy)]
@@ -129,7 +130,7 @@ fn document_area(width: u16, height: u16) -> PreviewArea {
     }
 }
 
-fn page_count_digit(name: &str) -> Option<u8> {
+pub(super) fn page_count_digit(name: &str) -> Option<u8> {
     name.strip_prefix("data.count-")?.parse().ok()
 }
 
@@ -1289,6 +1290,10 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         if self.layer_command(name, effects)? {
+            return Ok(());
+        }
+        if matches!(name, "session.manager.open" | "session-manager") {
+            effects.push(Effect::OpenSessionManager);
             return Ok(());
         }
         if matches!(name, "workspace.search.open" | "workspace-search") {

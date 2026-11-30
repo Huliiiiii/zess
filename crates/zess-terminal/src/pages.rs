@@ -84,6 +84,7 @@ struct Page {
     visible_preview: Option<PageCacheEntry>,
     visible_rows: Option<PageCacheEntry>,
     subscription: Option<PageSubscription>,
+    local: bool,
     generation: u64,
     preview_focus: PreviewFocus,
     document_scoped: bool,
@@ -128,6 +129,7 @@ impl Page {
             visible_preview: None,
             visible_rows: None,
             subscription: None,
+            local: false,
             generation: 0,
             preview_focus: PreviewFocus::Automatic,
             document_scoped: true,
@@ -143,6 +145,10 @@ impl Page {
         self.subscription
             .as_ref()
             .map(|subscription| subscription.id)
+    }
+
+    fn ready(&self) -> bool {
+        self.local || self.subscription.is_some()
     }
 
     fn command_input(&self, register: Option<char>) -> PageCommandInput {
@@ -502,6 +508,75 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    pub(crate) fn local_items(kind: &str, title: &str, open_command: &str) -> Self {
+        let mut pages = Self::default();
+        let mut page = Page::new(
+            pages.transport.allocate_page(),
+            PageSource {
+                kind: kind.into(),
+                argument: Value::Null,
+            },
+            None,
+        );
+        page.local = true;
+        page.display.title = title.into();
+        page.options = json!({"double-click-command": open_command});
+        pages.stack.push(page);
+        pages
+    }
+
+    pub(crate) fn primary_item(&self) -> Option<&str> {
+        self.stack.last()?.position.selection.primary.as_deref()
+    }
+
+    pub(crate) fn publish_local_items(
+        &mut self,
+        rows: Vec<zess_ui::DisplayRow>,
+        preferred: Option<&str>,
+    ) {
+        let page = self.stack.last_mut().unwrap();
+        let selection = &mut page.position.selection;
+        let previously_selected_row = page
+            .display
+            .rows
+            .iter()
+            .position(|row| Some(&row.id) == selection.primary.as_ref());
+        let find = |id: &str| rows.iter().position(|row| row.id == id);
+        let selected_row = preferred
+            .and_then(find)
+            .or_else(|| selection.primary.as_deref().and_then(find))
+            .or_else(|| {
+                (!rows.is_empty()).then(|| previously_selected_row.unwrap_or(0).min(rows.len() - 1))
+            });
+        let primary = selected_row.map(|index| rows[index].id.clone());
+        let moved = selection.primary != primary;
+        page.display.rows = rows;
+        if moved {
+            page.position.selection = ItemSelection {
+                selected: primary.iter().cloned().collect(),
+                anchor: primary.clone(),
+                primary,
+            };
+        } else {
+            selection
+                .selected
+                .retain(|id| page.display.rows.iter().any(|row| &row.id == id));
+            if selection
+                .anchor
+                .as_ref()
+                .is_some_and(|id| !selection.selected.contains(id))
+            {
+                selection.anchor.clone_from(&selection.primary);
+            }
+        }
+        let height = page.item_rows(self.height).len();
+        page.position.scroll = selected_row.map_or(0, |index| {
+            zess_ui::scroll_with_margin(page.position.scroll, index, height, 5)
+        });
+        page.jump = None;
+        page.measure_display();
+    }
+
     pub(crate) fn sibling(&self) -> Self {
         Self {
             transport: self.transport.clone(),
@@ -729,7 +804,7 @@ impl Pages {
     pub(crate) fn mode(&self) -> Option<&str> {
         self.stack
             .last()
-            .filter(|page| page.subscription.is_some())
+            .filter(|page| page.ready())
             .map(|page| page.previews.mode().unwrap_or(page.position.mode.as_str()))
     }
 
@@ -1242,11 +1317,7 @@ impl Pages {
     }
 
     pub(crate) fn feed_key(&mut self, key: &str) -> bool {
-        let Some(page) = self
-            .stack
-            .last_mut()
-            .filter(|page| page.subscription.is_some())
-        else {
+        let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {
             return false;
         };
         if page.choosing_register {
@@ -1280,11 +1351,7 @@ impl Pages {
             self.open(name, json!({}));
             return true;
         }
-        let Some(page) = self
-            .stack
-            .last_mut()
-            .filter(|page| page.subscription.is_some())
-        else {
+        let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {
             return false;
         };
         let height = page.item_rows(self.height).len();
@@ -1296,7 +1363,7 @@ impl Pages {
             return true;
         }
         match name {
-            "diff.apply-selection" => {
+            "diff.apply-selection" if !page.local => {
                 let subscription = page.subscription.as_ref().unwrap();
                 match subscription
                     .patch_revision
@@ -1399,6 +1466,9 @@ impl Pages {
                     return true;
                 }
                 if page.position.mode == "normal" && page.position.selection.selected.len() <= 1 {
+                    if page.local {
+                        return true;
+                    }
                     return self.close(false);
                 }
                 page.position.mode = "normal".into();
@@ -1838,10 +1908,7 @@ impl Pages {
         {
             return None;
         }
-        let page = self
-            .stack
-            .last_mut()
-            .filter(|page| page.subscription.is_some())?;
+        let page = self.stack.last_mut().filter(|page| page.ready())?;
         let item_rows = page.item_rows(self.height);
         let height = item_rows.len();
         let register_cleared = if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
@@ -1930,9 +1997,10 @@ impl Pages {
         let Some(page) = self.stack.last_mut() else {
             return false;
         };
-        let Some(subscription) = page.subscription_id() else {
+        if !page.ready() {
             return false;
-        };
+        }
+        let subscription = page.subscription_id();
         presentation::render(frame, page, config, statuslines, subscription, focused);
         if focused {
             if let Some(jump) = &page.jump {

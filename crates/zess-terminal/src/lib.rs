@@ -44,6 +44,7 @@ mod documents;
 mod editor;
 mod pages;
 mod presentation;
+mod session_menu;
 mod state;
 mod statusline;
 mod style;
@@ -55,11 +56,9 @@ mod workspace_view;
 mod tests;
 
 use clipboard_actions::ClipboardActions;
-use connection::{ConnectionPage, ConnectionTask};
-
 pub use connection::{
-    AuthenticationKind, AuthenticationPrompt, ByteProgress, ConnectionContext, ConnectionProgress,
-    SessionCandidate,
+    AuthenticationKind, AuthenticationPrompt, ByteProgress, ConnectionContext, ConnectionPage,
+    ConnectionProgress, ConnectionTask, SessionCandidate,
 };
 
 pub use clipboard::{
@@ -67,6 +66,10 @@ pub use clipboard::{
     NoClipboardJob, Osc52Clipboard, TerminalClipboard,
 };
 pub use clipboard_helper::{CLIPBOARD_HELPER_ARG, run_clipboard_helper};
+pub use session_menu::{
+    SessionMenu, SessionMenuAction, SessionMenuCommand, SessionMenuEntries, SessionMenuEntry,
+    run_session_manager,
+};
 pub use state::RemoteStateCache;
 pub use style::resolve_in as resolve_style;
 pub use terminal::{CrosstermTerminal, TerminalIo};
@@ -107,6 +110,16 @@ pub trait ConnectionFactory: Send {
     fn display_target(&self) -> &str {
         "zess"
     }
+}
+
+/// Opens a session menu for the current attachment and its connection host.
+pub trait SessionMenuLauncher {
+    fn open(
+        &self,
+        session: &SessionId,
+        workspace: &str,
+        wake: Arc<WakeSignal>,
+    ) -> Result<Box<dyn SessionMenu>>;
 }
 
 /// Nonblocking byte transport consumed by the terminal event loop.
@@ -237,6 +250,25 @@ pub fn run_connection_with_platform(
     result.and(restored)
 }
 
+/// Runs sessions in one terminal, letting the user switch after a synchronized detach.
+pub fn run_with_session_menu(
+    factory: Box<dyn ConnectionFactory>,
+    files: &[PathBuf],
+    launcher: &dyn SessionMenuLauncher,
+) -> Result<()> {
+    let mut terminal = CrosstermTerminal::enter()?;
+    let result = run_sessions(
+        factory,
+        files,
+        &mut terminal,
+        &mut TerminalClipboard::default(),
+        &NativePlatform,
+        Some(launcher),
+    );
+    let restored = terminal.restore();
+    result.and(restored)
+}
+
 /// Runs with caller-owned terminal and clipboard devices.
 pub fn run_connection_with_devices(
     factory: impl ConnectionFactory + 'static,
@@ -255,6 +287,24 @@ pub fn run_connection_with_devices_and_platform(
     clipboard: &mut impl Clipboard,
     platform: &dyn Platform,
 ) -> Result<()> {
+    run_sessions(
+        Box::new(factory),
+        files,
+        terminal,
+        clipboard,
+        platform,
+        None,
+    )
+}
+
+fn run_sessions(
+    mut factory: Box<dyn ConnectionFactory>,
+    files: &[PathBuf],
+    terminal: &mut impl TerminalIo,
+    clipboard: &mut impl Clipboard,
+    platform: &dyn Platform,
+    launcher: Option<&dyn SessionMenuLauncher>,
+) -> Result<()> {
     let files = files
         .iter()
         .map(|path| {
@@ -263,7 +313,18 @@ pub fn run_connection_with_devices_and_platform(
                 .map(str::to_owned)
         })
         .collect::<Result<Vec<_>>>()?;
-    run_client(factory, client_id(platform)?, files, terminal, clipboard)
+    let mut files = files;
+    while let Some(next) = run_client(
+        factory,
+        client_id(platform)?,
+        std::mem::take(&mut files),
+        terminal,
+        clipboard,
+        launcher,
+    )? {
+        factory = next;
+    }
+    Ok(())
 }
 
 fn client_id(platform: &dyn Platform) -> Result<String> {
@@ -503,13 +564,18 @@ enum Attachment {
     },
 }
 
+type ConnectionResult = (
+    Box<dyn ConnectionFactory>,
+    Result<Box<dyn ConnectionStream>, ConnectionError>,
+);
+
 enum ClientConnection {
     Disconnected {
         retry_at: Instant,
         attempts: u8,
     },
     Connecting {
-        task: ConnectionTask,
+        task: ConnectionTask<ConnectionResult>,
         attempts: u8,
     },
     Failed(anyhow::Error),
@@ -1274,19 +1340,68 @@ impl TerminalFocus {
     }
 }
 
+struct EmbeddedSessionMenu {
+    layer: session_menu::SessionManagerLayer,
+    presented: Option<Frame>,
+}
+
+impl EmbeddedSessionMenu {
+    fn new(menu: Box<dyn SessionMenu>, catalog: zess_plugin::BindingCatalog) -> Self {
+        Self {
+            layer: session_menu::SessionManagerLayer::new(menu, catalog),
+            presented: None,
+        }
+    }
+
+    fn render(
+        &mut self,
+        terminal: &mut impl TerminalIo,
+        state: &zess_protocol::SessionSnapshot,
+        (width, height): (u16, u16),
+        notice: Option<&str>,
+        presented: &mut Option<PresentedFrame>,
+    ) -> Result<()> {
+        let frame = self.layer.frame(
+            width,
+            height,
+            state.styles.clone(),
+            state.editor_options.mouse,
+        );
+        terminal.set_mouse_capture(frame.mouse_enabled)?;
+        if self.presented.as_ref() != Some(&frame) {
+            render(terminal.writer(), &frame, width, height, notice, presented)?;
+            self.presented = Some(frame);
+        }
+        Ok(())
+    }
+
+    fn event(
+        &mut self,
+        event: Event,
+        clicks: &mut ClickTracker,
+        (width, height): (u16, u16),
+        scroll_lines: usize,
+    ) -> Result<SessionMenuAction> {
+        let action = self.layer.event(event, clicks, width, height, scroll_lines);
+        self.presented = None;
+        action
+    }
+}
+
 fn run_client<C: Clipboard>(
-    factory: impl ConnectionFactory + 'static,
+    factory: Box<dyn ConnectionFactory>,
     client_id: String,
     files: Vec<String>,
     terminal: &mut impl TerminalIo,
     provider: &mut C,
-) -> Result<()> {
+    launcher: Option<&dyn SessionMenuLauncher>,
+) -> Result<Option<Box<dyn ConnectionFactory>>> {
     let wake = terminal.wake_signal();
     let (mut width, mut height) = terminal.size().unwrap_or((80, 24));
     let show_initial_progress = factory.show_initial_progress();
     let mut terminal_focus = TerminalFocus::new(factory.is_remote());
     let mut page = ConnectionPage::new(factory.display_target().to_owned());
-    let mut factory: Option<Box<dyn ConnectionFactory>> = Some(Box::new(factory));
+    let mut factory = Some(factory);
     terminal.set_mouse_capture(false)?;
     let mut presented = None;
     if show_initial_progress {
@@ -1322,6 +1437,8 @@ fn run_client<C: Clipboard>(
     let mut interaction = 0_u64;
     let mut detaching = false;
     let mut detach_sent = false;
+    let mut session_manager: Option<EmbeddedSessionMenu> = None;
+    let mut next_session = None;
     let mut effects = VecDeque::<workbench::Effect>::new();
     let mut clipboard = ClipboardActions::new();
     let mut ui = ClientUiState {
@@ -1340,7 +1457,7 @@ fn run_client<C: Clipboard>(
                 factory = Some(returned_factory);
                 if page.cancelling {
                     drop(result);
-                    return Ok(());
+                    return Ok(None);
                 }
                 let attempt = result.and_then(|stream| {
                     Connection::connect(
@@ -1380,13 +1497,20 @@ fn run_client<C: Clipboard>(
         {
             resync_deadline = None;
             page.reset();
+            let mut connecting_factory = factory
+                .take()
+                .context("connection factory is unavailable")?;
             connection = ClientConnection::Connecting {
                 task: ConnectionTask::start(
-                    factory
-                        .take()
-                        .context("connection factory is unavailable")?,
                     attached_session.clone(),
                     wake.clone(),
+                    move |context| {
+                        let mut result = connecting_factory.connect(context);
+                        if let Err(error) = context.cancellation().check() {
+                            result = Err(ConnectionError::non_retryable(error));
+                        }
+                        (connecting_factory, result)
+                    },
                 )?,
                 attempts: attempts + 1,
             };
@@ -2010,7 +2134,7 @@ fn run_client<C: Clipboard>(
                             .context("server exit has no connection")?
                             .wait_for_server_exit()?;
                     }
-                    return Ok(());
+                    return Ok(next_session);
                 }
                 ServerMessage::ClipboardWrite { text }
                 | ServerMessage::ClipboardWritePrimary { text } => {
@@ -2036,7 +2160,7 @@ fn run_client<C: Clipboard>(
                         .active_mut()
                         .context("server exit has no connection")?
                         .wait_for_server_exit()?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 ServerMessage::Status { .. } => anyhow::bail!("unexpected server status response"),
             }
@@ -2125,6 +2249,27 @@ fn run_client<C: Clipboard>(
                     clipboard.copy(primary, text)
                 }
                 workbench::Effect::Notice(message) => ui.notice = Some(message),
+                workbench::Effect::OpenSessionManager => {
+                    if !detaching && let Some(state) = &remote_state {
+                        match launcher.context("Session Manager is unavailable").and_then(
+                            |launcher| {
+                                launcher.open(
+                                    &state.session_id,
+                                    &state.state.workspace_root,
+                                    wake.clone(),
+                                )
+                            },
+                        ) {
+                            Ok(menu) => {
+                                let catalog =
+                                    workbench.editor.catalog().cloned().unwrap_or_default();
+                                session_manager = Some(EmbeddedSessionMenu::new(menu, catalog));
+                                ui.clicks = ClickTracker::default();
+                            }
+                            Err(error) => ui.notice = Some(format!("{error:#}")),
+                        }
+                    }
+                }
             }
             ui.dirty = true;
         }
@@ -2169,7 +2314,15 @@ fn run_client<C: Clipboard>(
             }
         }
         ui.dirty |= workbench.poll_syntax() || workbench.statuslines.loading_due(now);
-        if ui.dirty || !connection.attached() {
+        if let (Some(manager), Some(remote)) = (&mut session_manager, &remote_state) {
+            manager.render(
+                terminal,
+                &remote.state,
+                (width, height),
+                ui.notice.as_deref(),
+                &mut presented,
+            )?;
+        } else if ui.dirty || !connection.attached() {
             if editing {
                 frame = workbench.render(&remote_state.as_ref().unwrap().state, width, height)?;
             }
@@ -2250,6 +2403,44 @@ fn run_client<C: Clipboard>(
         if matches!(event, Event::FocusGained | Event::FocusLost) {
             continue;
         }
+        if let Some(manager) = &mut session_manager
+            && !matches!(event, Event::Resize(..))
+        {
+            if matches!(event, Event::Mouse(_)) && !terminal.mouse_capture() {
+                continue;
+            }
+            let scroll_lines = remote_state.as_ref().map_or_else(
+                || {
+                    zess_protocol::SessionSnapshot::default()
+                        .editor_options
+                        .scroll_lines
+                },
+                |remote| remote.state.editor_options.scroll_lines,
+            );
+            if new_input {
+                ui.notice = None;
+            }
+            match manager.event(event, &mut ui.clicks, (width, height), scroll_lines) {
+                Ok(SessionMenuAction::Continue | SessionMenuAction::Prompt { .. }) => {}
+                Ok(SessionMenuAction::Close) => session_manager = None,
+                Ok(SessionMenuAction::Switch(factory)) => {
+                    let notice = if let Some(notice) = workbench.documents.closed_notice() {
+                        notice
+                    } else {
+                        session_manager = None;
+                        next_session = Some(factory);
+                        detaching = true;
+                        "Synchronizing before switching sessions…".into()
+                    };
+                    ui.notice = Some(notice);
+                }
+                Err(error) => {
+                    ui.notice = Some(format!("{error:#}"));
+                }
+            }
+            ui.dirty = true;
+            continue;
+        }
         if !editing && !connection.attached() {
             let cancel = matches!(&event, Event::Key(key)
                 if key.kind != KeyEventKind::Release && (key.code == KeyCode::Esc
@@ -2264,7 +2455,7 @@ fn run_client<C: Clipboard>(
                     return if let ClientConnection::Failed(error) = connection {
                         Err(error)
                     } else {
-                        Ok(())
+                        Ok(None)
                     };
                 }
                 continue;
@@ -2323,6 +2514,7 @@ fn run_client<C: Clipboard>(
                     Ok(Vec::new())
                 } else if detaching && key.code == KeyCode::Esc {
                     detaching = false;
+                    next_session = None;
                     ui.notice = None;
                     Ok(Vec::new())
                 } else {

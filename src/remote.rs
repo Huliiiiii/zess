@@ -295,18 +295,11 @@ impl ConnectionFactory for RemoteConnectionFactory {
             .cancellation()
             .check()
             .map_err(ConnectionError::non_retryable)?;
-        let observer = Arc::new(ConnectionObserver(context.clone()));
-        let broker = AskpassBroker::start(
+        let (options, _broker) = self.options.with_connection_context(
             self.ipc.clone(),
             self.program.clone(),
-            context.cancellation().clone(),
-            observer.clone(),
-        )
-        .map_err(ConnectionError::retryable)?;
-        let mut options = self.options.clone();
-        options.target.cancellation = Some(context.cancellation().clone());
-        options.target.progress = Some(observer);
-        options.target.askpass = Some(broker.config().clone());
+            context,
+        )?;
         if context.session_id().is_none()
             && self.session_id.is_none()
             && self.selected_session.is_none()
@@ -449,6 +442,27 @@ impl ConnectionFactory for RemoteConnectionFactory {
 }
 
 impl RemoteOptions {
+    pub(crate) fn with_connection_context(
+        &self,
+        ipc: Arc<dyn LocalIpc>,
+        program: PathBuf,
+        context: &ConnectionContext,
+    ) -> Result<(Self, AskpassBroker), ConnectionError> {
+        let observer = Arc::new(ConnectionObserver(context.clone()));
+        let broker = AskpassBroker::start(
+            ipc,
+            program,
+            context.cancellation().clone(),
+            observer.clone(),
+        )
+        .map_err(ConnectionError::retryable)?;
+        let mut options = self.clone();
+        options.target.cancellation = Some(context.cancellation().clone());
+        options.target.progress = Some(observer);
+        options.target.askpass = Some(broker.config().clone());
+        Ok((options, broker))
+    }
+
     pub fn connection_factory(
         self,
         selection: RemoteSelection,
@@ -473,6 +487,26 @@ impl RemoteOptions {
             selected_session: None,
             session_id: None,
         }
+    }
+
+    pub(crate) fn selected_connection_factory(
+        self,
+        session: &SessionInfo,
+        config: Option<String>,
+        ipc: Arc<dyn LocalIpc>,
+        program: PathBuf,
+    ) -> RemoteConnectionFactory {
+        let mut factory = self.connection_factory(
+            RemoteSelection::Workspace {
+                workspace: session.workspace.clone(),
+                config,
+                attach_only: true,
+            },
+            ipc,
+            program,
+        );
+        factory.selected_session = Some(session.clone());
+        factory
     }
 
     fn request(&self, operation: ProxyOperation) -> Result<ProxyResponse, ConnectionError> {
