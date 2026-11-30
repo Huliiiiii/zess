@@ -36,11 +36,14 @@ fn pending_line_counts_are_distinct_from_completed_unknown_counts() {
 
 #[test]
 fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
-    for (index, worktree, style) in [
-        ("M", " ", "modified"),
-        (" ", "M", "modified"),
-        ("M", "M", "modified"),
-        ("U", "U", "error"),
+    for (index, worktree, index_marker, worktree_marker, style) in [
+        ("M", " ", "✓", " ", "modified"),
+        (" ", "M", " ", " ", "modified"),
+        ("M", "M", "M", "M", "modified"),
+        ("A", "M", "A", "M", "git.added"),
+        (" ", "D", " ", "D", "git.deleted"),
+        (" ", "T", " ", "T", "modified"),
+        ("U", "U", "U", "U", "error"),
     ] {
         let mut tree = GitTree::default();
         tree.rebuild(
@@ -65,8 +68,8 @@ fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
         assert_eq!(row.depth, 1);
         assert_eq!(row.style, style);
         assert_eq!(row.cells.len(), 2);
-        assert_eq!(row.prefix[0].text, index);
-        assert_eq!(row.prefix[1].text, worktree);
+        assert_eq!(row.prefix[0].text, index_marker);
+        assert_eq!(row.prefix[1].text, worktree_marker);
         assert_eq!(
             row.prefix[0].style,
             if index == "U" { "error" } else { "git.added" }
@@ -90,7 +93,7 @@ fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
             &columns.layout(0, 8),
         );
         let visible: String = spans.into_iter().map(|span| span.text).collect();
-        assert_eq!(visible, format!("  {index}{worktree} not"));
+        assert_eq!(visible, format!("  {index_marker}{worktree_marker} not"));
     }
 }
 

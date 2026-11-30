@@ -236,17 +236,19 @@ impl TreeFile {
             }],
             Self::Changed(entry) => {
                 let conflict = entry.staging_status() == StagingStatus::Conflict;
-                [
-                    (&entry.index, "git.added"),
-                    (&entry.worktree, "git.deleted"),
-                ]
-                .into_iter()
-                .map(|(text, style)| zess_ui::Span {
-                    base_style: None,
-                    text: text.clone(),
-                    style: if conflict { "error" } else { style }.into(),
-                })
-                .collect()
+                let (index, worktree) = match (entry.index.as_str(), entry.worktree.as_str()) {
+                    ("M", " ") => ("✓", " "),
+                    (" ", "M") => (" ", " "),
+                    markers => markers,
+                };
+                [(index, "git.added"), (worktree, "git.deleted")]
+                    .into_iter()
+                    .map(|(text, style)| zess_ui::Span {
+                        base_style: None,
+                        text: text.into(),
+                        style: if conflict { "error" } else { style }.into(),
+                    })
+                    .collect()
             }
             Self::Committed(file) => vec![zess_ui::Span {
                 base_style: None,
