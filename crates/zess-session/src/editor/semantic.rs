@@ -676,6 +676,7 @@ impl Session {
         let prompt = self.active_prompt().map(|prompt| PromptSnapshot {
             kind: match &prompt.kind {
                 PromptKind::Command => "command".into(),
+                PromptKind::WorkspaceSearch => "workspace_search".into(),
                 PromptKind::Text(kind) => kind.label().into(),
                 PromptKind::DiffSearch(_) => "diff_search".into(),
                 PromptKind::Filter(_) => "filter".into(),

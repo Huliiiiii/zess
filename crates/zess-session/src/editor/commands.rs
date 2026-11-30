@@ -42,6 +42,8 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     SetLanguage => ("set-language", "Set or show the current buffer language"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
+    WorkspaceSearch => ("workspace.search.open", "Search workspace contents"),
+    CloseWorkspaceSearch => ("workspace.search.close", "Close workspace search"),
     Help => ("help", "Show buffer keys"),
     KeySequenceCancel => ("key-sequence-cancel", "Cancel key sequence"),
     FocusLeft => ("focus-left", "Focus left"),
@@ -145,7 +147,10 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
     EDITOR_COMMANDS.iter().copied().filter(|(id, _)| {
         !matches!(
             *id,
-            "command-prompt" | "key-sequence-cancel" | "browser.open-source"
+            "command-prompt"
+                | "key-sequence-cancel"
+                | "browser.open-source"
+                | "workspace.search.close"
         )
     })
 }
@@ -230,6 +235,8 @@ pub(super) const ALIASES: &[(&str, &str)] = &[
     ("bprev", "buffer-previous"),
     ("rl", "reload"),
     ("lang", "set-language"),
+    ("workspace-search", "workspace.search.open"),
+    ("workspace-search.close", "workspace.search.close"),
 ];
 
 impl Session {
@@ -344,6 +351,7 @@ impl Session {
             && matches!(
                 command,
                 EditorCommand::CommandPrompt
+                    | EditorCommand::WorkspaceSearch
                     | EditorCommand::Help
                     | EditorCommand::KeySequenceCancel
                     | EditorCommand::FocusLeft
@@ -364,9 +372,13 @@ impl Session {
             EditorCommand::KeepLocal | EditorCommand::UseWorkspace => {
                 bail!("conflict resolution requires a conflicting document in the client");
             }
-            EditorCommand::CommandPrompt => {
+            EditorCommand::CommandPrompt | EditorCommand::WorkspaceSearch => {
                 self.prompt = Some(Prompt {
-                    kind: PromptKind::Command,
+                    kind: if command == EditorCommand::WorkspaceSearch {
+                        PromptKind::WorkspaceSearch
+                    } else {
+                        PromptKind::Command
+                    },
                     text: String::new(),
                     target: super::PromptTarget {
                         view: self.focus,
@@ -377,6 +389,7 @@ impl Session {
                     cursor: 0,
                 })
             }
+            EditorCommand::CloseWorkspaceSearch => self.close_workspace_search(origin)?,
             EditorCommand::Help => self.show_help(),
             EditorCommand::KeySequenceCancel => {
                 self.key_sequence.clear();

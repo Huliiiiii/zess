@@ -127,6 +127,21 @@ impl Session {
         Ok(true)
     }
 
+    pub(super) fn close_workspace_search(&mut self, view: ViewId) -> Result<()> {
+        anyhow::ensure!(
+            self.buffers[&self.views[&view].location.buffer].plugin_kind()
+                == Some("workspace-search"),
+            "workspace search is not active"
+        );
+        let page = self.views.page_id(view);
+        if self.views.page(view).navigation.stack.is_empty() {
+            self.close_plugin_navigation(page, false)?;
+        } else {
+            self.navigate(view, Navigation::Back)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn navigate(&mut self, id: ViewId, navigation: Navigation) -> Result<()> {
         let id = if let Navigation::Page {
             current,

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -7,6 +9,12 @@ use crate::DirectoryEntry;
 use zess_git::{
     Commit, CommitFileList, DiffSide, DiffSource, DiffTarget, GitDecoration, GitDiff, GitEntry,
 };
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchCursor {
+    pub(crate) path: PathBuf,
+    pub(crate) line: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", content = "argument")]
@@ -23,6 +31,12 @@ pub enum QueryRequest {
         path: String,
         #[serde(default)]
         show_ignored: bool,
+    },
+    #[serde(rename = "fs.search")]
+    Search {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<SearchCursor>,
     },
     #[serde(rename = "git.status")]
     Status {},
@@ -61,6 +75,7 @@ impl QueryRequest {
             Self::ReadFile { .. } => "text.read-file",
             Self::List { .. } => "fs.list",
             Self::Preview { .. } => "fs.preview",
+            Self::Search { .. } => "fs.search",
             Self::Status {} => "git.status",
             Self::GitDecorations {} => "git.decorations",
             Self::Diff { .. } => "git.diff",
@@ -107,6 +122,13 @@ pub struct StatusProgress {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SearchMatch {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryResult {
     Directory {
@@ -124,6 +146,10 @@ pub enum QueryResult {
         #[serde(skip)]
         target: std::path::PathBuf,
         text: String,
+    },
+    Search {
+        matches: Vec<SearchMatch>,
+        next: Option<SearchCursor>,
     },
     Diff {
         path: String,

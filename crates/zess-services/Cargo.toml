@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 zess-platform.workspace = true
 zess-git.workspace = true
+zess-filter.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 serde.workspace = true

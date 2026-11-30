@@ -25,6 +25,7 @@ mod tests;
 pub(crate) enum QueryKey {
     OpenFile(PathBuf),
     Filesystem(PathBuf),
+    WorkspaceSearch,
     GitStatus,
     GitLog,
     GitCommitFiles {
@@ -63,6 +64,7 @@ impl QueryKey {
             QueryRequest::List { path } | QueryRequest::Preview { path, .. } => {
                 Self::filesystem(path)
             }
+            QueryRequest::Search { .. } => Ok(Self::WorkspaceSearch),
             QueryRequest::Status {} | QueryRequest::GitDecorations {} => Ok(Self::GitStatus),
             QueryRequest::Log {} => Ok(Self::GitLog),
             QueryRequest::CommitFiles { commit } => Ok(Self::GitCommitFiles {
@@ -789,7 +791,8 @@ impl<'a> Plan<'a> {
                     plan.exact(&target)?;
                 }
             }
-            QueryKey::GitCommitFiles { .. }
+            QueryKey::WorkspaceSearch
+            | QueryKey::GitCommitFiles { .. }
             | QueryKey::GitBlob { .. }
             | QueryKey::GitCommitDiff { .. }
             | QueryKey::GitDiffFiles {
@@ -888,6 +891,7 @@ impl<'a> Plan<'a> {
                     QueryKey::GitLog => {}
                     QueryKey::OpenFile(_)
                     | QueryKey::Filesystem(_)
+                    | QueryKey::WorkspaceSearch
                     | QueryKey::GitCommitFiles { .. }
                     | QueryKey::GitBlob { .. }
                     | QueryKey::GitCommitDiff { .. } => unreachable!(),

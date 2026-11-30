@@ -5,6 +5,47 @@ mod pointer;
 mod rendering;
 
 #[test]
+fn workspace_search_from_git_sends_the_submitted_pattern_to_the_server() {
+    use zess_plugin::{CommandImplementation, Registry};
+    use zess_protocol::{ClientMessage, resource::ResourceRequest};
+
+    let mut bindings = Registry::<()>::default();
+    for (scope, mode, keys, command) in [
+        (
+            "global",
+            "normal",
+            vec!["space", "/"],
+            "workspace.search.open",
+        ),
+        ("global", "prompt", vec!["Enter"], "prompt.submit"),
+        ("minibuffer", "prompt", vec!["Left"], "prompt.move-left"),
+    ] {
+        bindings.register_action(command, command, CommandImplementation::Native);
+        bindings.keymap.map(
+            scope,
+            mode,
+            keys.into_iter().map(str::to_owned).collect(),
+            Some(command.into()),
+        );
+    }
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench::default();
+    workbench.editor.set_catalog(bindings.binding_catalog());
+    workbench.pages.open("git", json!({}));
+    workbench.pages.take_requests();
+
+    for key in ["space", "/", "^", "$", "Left", "x", "Enter"] {
+        workbench.key(key, &state, 80).unwrap();
+    }
+
+    assert!(workbench.pages.take_requests().into_iter().any(|message| {
+        matches!(message, ClientMessage::Resource {
+            request: ResourceRequest::Subscribe { source, .. },
+        } if source.kind == "workspace-search" && source.argument == json!({"pattern":"^x$"}))
+    }));
+}
+
+#[test]
 fn restoring_a_closed_document_layer_returns_to_its_page() {
     let mut workbench = Workbench::default();
     workbench.panes = Some(DocumentPanes::new(1, 7));

@@ -48,6 +48,40 @@ fn alternative_keys_for_the_same_command_share_one_help_row() {
 }
 
 #[test]
+fn git_keeps_a_global_leader_binding_unless_unmapped() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        r#"map-key "global" "normal" (list "space" "/") "help"
+map-key "global" "select" (list "space" "/") "help"
+map-key "git" "normal" (list "space" "x") "git.refresh"
+unmap-key "git" "select" (list "space" "/")
+"#,
+    );
+    let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    assert!(session.generation > 0, "{}", session.message);
+    let keymap = session.binding_catalog().keymap();
+    let scopes = &["global", "data", "git"];
+    let keys = vec!["space".into(), "/".into()];
+    assert!(matches!(
+        keymap.resolve(scopes, "normal", &keys),
+        KeyResolution::Command("help")
+    ));
+    assert!(matches!(
+        keymap.resolve(scopes, "normal", &["space".into(), "x".into()]),
+        KeyResolution::Command("git.refresh")
+    ));
+    assert!(matches!(
+        keymap.resolve(&["global"], "select", &keys),
+        KeyResolution::Command("help")
+    ));
+    assert!(matches!(
+        keymap.resolve(scopes, "select", &keys),
+        KeyResolution::Unbound
+    ));
+}
+
+#[test]
 fn plugin_keys_are_grouped_before_shared_and_global_keys() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("note.txt"), "note").unwrap();
