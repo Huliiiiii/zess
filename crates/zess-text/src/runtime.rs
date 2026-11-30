@@ -10,19 +10,12 @@ use helix_loader::grammar::{GrammarConfiguration, GrammarSelection, GrammarSourc
 use serde::Deserialize;
 use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
 
+use crate::language::config::load_user_config;
+
 #[cfg(test)]
 mod tests;
 
-const QUERIES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/queries.rs"));
-
-fn bundled_query(path: &Path) -> Option<&'static [u8]> {
-    if path.parent() != Some(Path::new("queries/rust")) {
-        return None;
-    }
-    QUERIES
-        .iter()
-        .find_map(|(file, contents)| (Path::new(file) == path).then_some(*contents))
-}
+const INSTALLABLE_QUERIES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/queries.rs"));
 
 static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -91,16 +84,118 @@ impl GrammarToolchain for NativeGrammarToolchain {
     }
 }
 
-/// Selects Zess resources before the first language is loaded.
-pub fn initialize(directory: Option<&Path>) -> Result<PathBuf> {
-    initialize_with_filesystem(directory, &NativeFileSystem)
+fn absolute(path: &Path, platform: &dyn Platform) -> Result<PathBuf> {
+    Ok(helix_stdx::path::normalize(platform.absolute_path(path)?))
 }
 
-pub fn initialize_with_filesystem(
-    directory: Option<&Path>,
+fn bundled_wisp_source(directory: &Path) -> PathBuf {
+    directory.join("grammars/sources/wisp")
+}
+
+fn is_bundled_wisp(grammar: &GrammarConfiguration, directory: &Path) -> bool {
+    grammar.grammar_id == "wisp"
+        && matches!(&grammar.source, GrammarSource::Local { path }
+            if Path::new(path) == bundled_wisp_source(directory))
+}
+
+fn grammar_configs(
+    config: toml::Value,
+    directory: &Path,
+    names: &[String],
+) -> Result<Vec<GrammarConfiguration>> {
+    #[derive(Deserialize)]
+    struct Configuration {
+        #[serde(rename = "use-grammars")]
+        selection: Option<GrammarSelection>,
+        grammar: Vec<GrammarConfiguration>,
+    }
+
+    let Configuration {
+        selection,
+        mut grammar,
+    } = config.try_into().context("invalid grammar settings")?;
+    if !grammar.iter().any(|grammar| grammar.grammar_id == "wisp") {
+        grammar.push(GrammarConfiguration {
+            grammar_id: "wisp".into(),
+            source: GrammarSource::Local {
+                path: bundled_wisp_source(directory)
+                    .to_str()
+                    .context("Wisp grammar source path must be UTF-8")?
+                    .to_owned(),
+            },
+        });
+    }
+    for name in names {
+        ensure!(
+            grammar.iter().any(|grammar| grammar.grammar_id == *name),
+            "unknown grammar: {name}"
+        );
+    }
+    grammar.retain(|grammar| {
+        if !names.is_empty() {
+            return names.contains(&grammar.grammar_id);
+        }
+        match &selection {
+            Some(GrammarSelection::Only { only }) => only.contains(&grammar.grammar_id),
+            Some(GrammarSelection::Except { except }) => !except.contains(&grammar.grammar_id),
+            None => true,
+        }
+    });
+    Ok(grammar)
+}
+
+fn default_directories(
+    platform: &dyn Platform,
+    filesystem: &dyn FileSystem,
+) -> Result<Vec<PathBuf>> {
+    if let Some(directory) = platform.environment(std::ffi::OsStr::new("ZESS_RUNTIME")) {
+        ensure!(!directory.is_empty(), "ZESS_RUNTIME must name a directory");
+        return Ok(vec![absolute(Path::new(&directory), platform)?]);
+    }
+    let executable = platform.current_exe().context("locate Zess executable")?;
+    let executable = match filesystem.canonicalize(&executable) {
+        Ok(executable) => executable,
+        // A running daemon can outlive an executable replaced during installation.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => executable,
+        Err(error) => return Err(error).context("resolve Zess executable"),
+    };
+    let sibling = executable
+        .parent()
+        .context("executable has no parent directory")?
+        .join("runtime");
+    if filesystem
+        .metadata(&sibling)
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Ok(vec![sibling]);
+    }
+    let cache = platform
+        .user_dirs()
+        .context("locate Zess cache directory")?
+        .cache
+        .join("zess/runtime");
+    let mut directories = vec![cache];
+    if let Some(runtime) = option_env!("ZESS_CARGO_RUNTIME") {
+        directories.push(PathBuf::from(runtime));
+    }
+    Ok(directories)
+}
+
+/// Resolves the primary resource directory using the supplied host context.
+pub fn default_directory_with_platform(
+    platform: &dyn Platform,
     filesystem: &dyn FileSystem,
 ) -> Result<PathBuf> {
-    initialize_with_platform(directory, &NativePlatform, filesystem)
+    Ok(default_directories(platform, filesystem)?.remove(0))
+}
+
+pub fn default_directory_with_filesystem(filesystem: &dyn FileSystem) -> Result<PathBuf> {
+    default_directory_with_platform(&NativePlatform, filesystem)
+}
+
+/// Uses an explicit Zess directory, a packaged sibling runtime, or the Zess cache.
+pub fn default_directory() -> Result<PathBuf> {
+    default_directory_with_filesystem(&NativeFileSystem)
 }
 
 /// Selects the process-wide resource directory for the native Helix provider.
@@ -121,10 +216,13 @@ pub fn initialize_with_platform(
         return Ok(current.clone());
     }
 
-    let directory = directory
-        .map(|path| absolute(path, platform))
-        .unwrap_or_else(|| default_directory_with_platform(platform, filesystem))?;
-    helix_loader::initialize_runtime_dir(directory.clone(), bundled_query).map_err(|_| {
+    let directories = if let Some(directory) = directory {
+        vec![absolute(directory, platform)?]
+    } else {
+        default_directories(platform, filesystem)?
+    };
+    let directory = directories[0].clone();
+    helix_loader::initialize_runtime_dirs(directories).map_err(|_| {
         anyhow::anyhow!(
             "Helix runtime lookup was initialized before Zess selected {}",
             directory.display()
@@ -134,46 +232,16 @@ pub fn initialize_with_platform(
     Ok(directory)
 }
 
-/// Uses an explicit Zess directory, a packaged sibling runtime, or the Zess cache.
-pub fn default_directory() -> Result<PathBuf> {
-    default_directory_with_filesystem(&NativeFileSystem)
-}
-
-pub fn default_directory_with_filesystem(filesystem: &dyn FileSystem) -> Result<PathBuf> {
-    default_directory_with_platform(&NativePlatform, filesystem)
-}
-
-/// Resolves the native Helix resource directory using the supplied host context.
-pub fn default_directory_with_platform(
-    platform: &dyn Platform,
+pub fn initialize_with_filesystem(
+    directory: Option<&Path>,
     filesystem: &dyn FileSystem,
 ) -> Result<PathBuf> {
-    if let Some(directory) = platform.environment(std::ffi::OsStr::new("ZESS_RUNTIME")) {
-        ensure!(!directory.is_empty(), "ZESS_RUNTIME must name a directory");
-        return absolute(Path::new(&directory), platform);
-    }
-    let executable = platform.current_exe().context("locate Zess executable")?;
-    let executable = match filesystem.canonicalize(&executable) {
-        Ok(executable) => executable,
-        // A running daemon can outlive an executable replaced during installation.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => executable,
-        Err(error) => return Err(error).context("resolve Zess executable"),
-    };
-    let sibling = executable
-        .parent()
-        .context("executable has no parent directory")?
-        .join("runtime");
-    if filesystem
-        .metadata(&sibling)
-        .is_ok_and(|metadata| metadata.is_dir())
-    {
-        return Ok(sibling);
-    }
-    Ok(platform
-        .user_dirs()
-        .context("locate Zess cache directory")?
-        .cache
-        .join("zess/runtime"))
+    initialize_with_platform(directory, &NativePlatform, filesystem)
+}
+
+/// Selects Zess resources before the first language is loaded.
+pub fn initialize(directory: Option<&Path>) -> Result<PathBuf> {
+    initialize_with_filesystem(directory, &NativeFileSystem)
 }
 
 /// Fetches selected pinned grammar sources; an empty selection uses Helix's defaults.
@@ -199,10 +267,12 @@ fn native_fetch(
     let directory = directory
         .map(|path| absolute(path, platform))
         .unwrap_or_else(|| default_directory_with_platform(platform, filesystem))?;
-    let grammars = grammar_configs(&directory, names)?;
+    let grammars = load_user_config(platform, filesystem, |config| {
+        grammar_configs(config, &directory, names)
+    })?;
     let directory = initialize_with_platform(Some(&directory), platform, filesystem)?;
     run_grammars(grammars, "fetch", 8, progress, |grammar| {
-        if grammar.grammar_id == "wisp" {
+        if is_bundled_wisp(&grammar, &directory) {
             extract_wisp(&directory, filesystem)
         } else {
             helix_loader::grammar::fetch_grammar_source(grammar)
@@ -234,16 +304,18 @@ fn native_build(
     let directory = directory
         .map(|path| absolute(path, platform))
         .unwrap_or_else(|| default_directory_with_platform(platform, filesystem))?;
-    let grammars = grammar_configs(&directory, names)?;
+    let grammars = load_user_config(platform, filesystem, |config| {
+        grammar_configs(config, &directory, names)
+    })?;
     let directory = initialize_with_platform(Some(&directory), platform, filesystem)?;
     filesystem
         .create_dir_all(&directory.join("grammars"))
         .context("create grammar directory")?;
-    for (file, contents) in QUERIES {
+    for (file, contents) in INSTALLABLE_QUERIES {
         write_resource(&directory.join(file), contents, filesystem)?;
     }
     run_grammars(grammars, "build", 4, progress, |grammar| {
-        if grammar.grammar_id == "wisp" {
+        if is_bundled_wisp(&grammar, &directory) {
             extract_wisp(&directory, filesystem)?;
             write_resource(
                 &directory.join("grammars/LICENSE-wisp"),
@@ -316,51 +388,8 @@ fn run_grammars(
     Ok(())
 }
 
-fn grammar_configs(directory: &Path, names: &[String]) -> Result<Vec<GrammarConfiguration>> {
-    #[derive(Deserialize)]
-    struct Configuration {
-        #[serde(rename = "use-grammars")]
-        selection: Option<GrammarSelection>,
-        grammar: Vec<GrammarConfiguration>,
-    }
-
-    let Configuration {
-        selection,
-        mut grammar,
-    } = helix_loader::config::default_lang_config()
-        .try_into()
-        .context("parse bundled grammar configuration")?;
-    grammar.push(GrammarConfiguration {
-        grammar_id: "wisp".into(),
-        source: GrammarSource::Local {
-            path: directory
-                .join("grammars/sources/wisp")
-                .to_str()
-                .context("Wisp grammar source path must be UTF-8")?
-                .to_owned(),
-        },
-    });
-    for name in names {
-        ensure!(
-            grammar.iter().any(|grammar| grammar.grammar_id == *name),
-            "unknown grammar: {name}"
-        );
-    }
-    grammar.retain(|grammar| {
-        if !names.is_empty() {
-            return names.contains(&grammar.grammar_id);
-        }
-        match &selection {
-            Some(GrammarSelection::Only { only }) => only.contains(&grammar.grammar_id),
-            Some(GrammarSelection::Except { except }) => !except.contains(&grammar.grammar_id),
-            None => true,
-        }
-    });
-    Ok(grammar)
-}
-
 fn extract_wisp(directory: &Path, filesystem: &dyn FileSystem) -> Result<()> {
-    let source = directory.join("grammars/sources/wisp");
+    let source = bundled_wisp_source(directory);
     for (file, contents) in [
         (
             "src/parser.c",
@@ -402,8 +431,4 @@ fn write_resource(path: &Path, contents: &[u8], filesystem: &dyn FileSystem) -> 
     filesystem
         .write(path, contents)
         .with_context(|| format!("write {}", path.display()))
-}
-
-fn absolute(path: &Path, platform: &dyn Platform) -> Result<PathBuf> {
-    Ok(helix_stdx::path::normalize(platform.absolute_path(path)?))
 }

@@ -20,6 +20,12 @@ pub struct UserDirs {
     pub runtime: Option<PathBuf>,
 }
 
+impl UserDirs {
+    pub fn zess_config_dir(&self) -> PathBuf {
+        self.config.join("zess")
+    }
+}
+
 pub trait Platform: Send + Sync {
     fn host_info(&self) -> HostInfo;
     fn user_dirs(&self) -> Result<UserDirs>;

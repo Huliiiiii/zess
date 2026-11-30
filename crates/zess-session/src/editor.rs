@@ -558,14 +558,21 @@ impl Session {
             Arc::new(zess_platform::NativePlatform),
             services.file_system(),
         ));
-        Self::with_capabilities(
+        let mut session = Self::with_capabilities(
             workspace,
             files,
             config,
             services,
-            syntax_provider,
+            syntax_provider.clone(),
             Arc::new(NativeSteelCompiler),
-        )
+        )?;
+        if let Some(error) = syntax_provider.configuration_error() {
+            if !session.client_state.message.is_empty() {
+                session.client_state.message.push('\n');
+            }
+            session.client_state.message.push_str(error);
+        }
+        Ok(session)
     }
 
     pub fn with_capabilities(

@@ -2,9 +2,12 @@ use super::*;
 use etcetera::base_strategy::{BaseStrategy, choose_base_strategy};
 use std::env;
 
+use crate::language::config::bundled_config;
+
 #[test]
 fn a_failed_grammar_does_not_skip_the_remaining_selected_grammars() {
     let selected = grammar_configs(
+        bundled_config(),
         Path::new("runtime"),
         &["rust".into(), "python".into(), "wisp".into()],
     )
@@ -29,7 +32,7 @@ fn a_failed_grammar_does_not_skip_the_remaining_selected_grammars() {
 
 #[test]
 fn default_grammar_selection_preserves_the_upstream_exclusions() {
-    let grammars = grammar_configs(Path::new("runtime"), &[]).unwrap();
+    let grammars = grammar_configs(bundled_config(), Path::new("runtime"), &[]).unwrap();
     assert!(
         grammars
             .iter()
@@ -38,7 +41,8 @@ fn default_grammar_selection_preserves_the_upstream_exclusions() {
     assert!(grammars.iter().any(|grammar| grammar.grammar_id == "wisp"));
     for name in ["wren", "gemini"] {
         assert!(!grammars.iter().any(|grammar| grammar.grammar_id == name));
-        let selected = grammar_configs(Path::new("runtime"), &[name.into()]).unwrap();
+        let selected =
+            grammar_configs(bundled_config(), Path::new("runtime"), &[name.into()]).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].grammar_id, name);
     }
@@ -46,7 +50,12 @@ fn default_grammar_selection_preserves_the_upstream_exclusions() {
 
 #[test]
 fn selected_grammars_keep_the_pinned_sources_and_subdirectories() {
-    let grammars = grammar_configs(Path::new("runtime"), &["typescript".into()]).unwrap();
+    let grammars = grammar_configs(
+        bundled_config(),
+        Path::new("runtime"),
+        &["typescript".into()],
+    )
+    .unwrap();
     assert_eq!(grammars.len(), 1);
     assert_eq!(grammars[0].grammar_id, "typescript");
     let GrammarSource::Git {
@@ -63,6 +72,56 @@ fn selected_grammars_keep_the_pinned_sources_and_subdirectories() {
     );
     assert_eq!(revision, "75b3874edb2dc714fb1fd77a32013d0f8699989f");
     assert_eq!(subpath.as_deref(), Some("typescript"));
+}
+
+#[cfg(unix)]
+#[test]
+fn grammar_fetch_and_build_use_the_user_selection_and_source() {
+    const CHILD: &str = "ZESS_TEST_USER_GRAMMAR_SETTINGS";
+    if env::var_os(CHILD).is_some() {
+        let directory = fetch_grammars(None, &[]).unwrap();
+        assert!(!directory.join("grammars/sources").exists());
+        assert_eq!(build_grammars(None, &[]).unwrap(), directory);
+        assert!(
+            helix_loader::grammar::get_language("wisp")
+                .unwrap()
+                .is_some()
+        );
+        assert!(!directory.join("grammars/sources/wisp").exists());
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config/zess");
+    std::fs::create_dir_all(&config).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/tree-sitter-wisp");
+    let settings = format!(
+        r#"
+use-grammars = {{ only = ["wisp"] }}
+
+[[grammar]]
+name = "wisp"
+source = {{ path = {} }}
+"#,
+        toml::Value::String(source.to_str().unwrap().into())
+    );
+    std::fs::write(config.join("languages.toml"), settings).unwrap();
+    let output = std::process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::tests::grammar_fetch_and_build_use_the_user_selection_and_source",
+        ])
+        .env(CHILD, "1")
+        .env("XDG_CONFIG_HOME", config.parent().unwrap())
+        .env("ZESS_RUNTIME", directory.path().join("runtime"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

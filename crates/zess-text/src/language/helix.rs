@@ -1,9 +1,10 @@
 use std::{
     ops::Range,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
+use anyhow::{Context, Result};
 use helix_core::{
     ChangeSet, Language, Rope,
     syntax::{LanguageLoader, Loader, QueryMatchIterEvent, Syntax},
@@ -11,14 +12,23 @@ use helix_core::{
 use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
 use zess_plugin::OutlineSymbol;
 
-use super::SyntaxProvider;
+use super::{
+    SyntaxProvider,
+    config::{bundled_config, load_user_config},
+};
 
-/// Loads Helix grammars and queries from the host runtime, with a built-in Rust fallback.
+fn language_loader(config: toml::Value) -> Result<Loader> {
+    let config = config.try_into().context("invalid language settings")?;
+    Loader::new(config).context("invalid language file types")
+}
+
+/// Loads Helix grammars and queries from the host runtime.
 pub struct HelixSyntaxProvider {
     platform: Arc<dyn Platform>,
     filesystem: Arc<dyn FileSystem>,
     loader: Loader,
     registration: Mutex<()>,
+    configuration_error: Option<String>,
 }
 
 impl Default for HelixSyntaxProvider {
@@ -28,22 +38,34 @@ impl Default for HelixSyntaxProvider {
 }
 
 impl HelixSyntaxProvider {
-    /// Builds the catalog and retains the host context for lazy resource loading.
+    /// Loads the host's language configuration, falling back to the bundled catalog on error.
     pub fn with_platform(platform: Arc<dyn Platform>, filesystem: Arc<dyn FileSystem>) -> Self {
-        let config = helix_loader::merge_toml_values(
-            helix_loader::config::default_lang_config(),
-            toml::from_str(include_str!("../../languages.toml"))
-                .expect("bundled language configuration is valid"),
-            3,
-        )
-        .try_into()
-        .expect("bundled Helix language configuration is valid");
+        let (loader, configuration_error) =
+            match load_user_config(platform.as_ref(), filesystem.as_ref(), language_loader) {
+                Ok(loader) => (loader, None),
+                Err(error) => (
+                    language_loader(bundled_config())
+                        .expect("bundled language configuration is valid"),
+                    Some(format!("{error:#}")),
+                ),
+            };
         Self {
             platform,
             filesystem,
-            loader: Loader::new(config).expect("bundled language file types are valid"),
+            loader,
             registration: Mutex::new(()),
+            configuration_error,
         }
+    }
+
+    pub fn configuration_error(&self) -> Option<&str> {
+        self.configuration_error.as_deref()
+    }
+
+    /// Returns the language catalog shared by buffers on this host.
+    pub fn shared() -> Arc<Self> {
+        static PROVIDER: OnceLock<Arc<HelixSyntaxProvider>> = OnceLock::new();
+        PROVIDER.get_or_init(|| Arc::new(Self::default())).clone()
     }
 
     pub(crate) fn language_for_filename(&self, filename: &Path) -> Option<Language> {

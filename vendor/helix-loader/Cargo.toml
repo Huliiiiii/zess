@@ -27,8 +27,4 @@ log = "0.4"
 cc = "1.10"
 threadpool = "1.0"
 tempfile = "3.27.0"
-tree-house-bindings = { version = "0.3", features = ["tree-sitter-language"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Match the Rust grammar revision used by the bundled Helix queries.
-tree-sitter-rust = "=0.24.2"
+tree-house-bindings = "0.3"

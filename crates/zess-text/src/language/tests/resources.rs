@@ -22,7 +22,13 @@ impl Platform for ResourceHost {
         unreachable!()
     }
     fn user_dirs(&self) -> anyhow::Result<UserDirs> {
-        unreachable!()
+        Ok(UserDirs {
+            home: "injected-home".into(),
+            config: "injected-config".into(),
+            data: "injected-data".into(),
+            cache: "injected-cache".into(),
+            runtime: None,
+        })
     }
     fn current_dir(&self) -> io::Result<PathBuf> {
         unreachable!()
@@ -52,8 +58,12 @@ impl FileSystem for UnavailableResources {
         ))
     }
 
-    fn read(&self, _path: &Path) -> io::Result<Vec<u8>> {
-        unreachable!()
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        assert_eq!(
+            path,
+            Path::new("injected-config").join("zess/languages.toml")
+        );
+        Err(io::ErrorKind::NotFound.into())
     }
     fn open_read(&self, _path: &Path) -> io::Result<Box<dyn Read + Send>> {
         unreachable!()

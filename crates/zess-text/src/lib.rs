@@ -621,7 +621,7 @@ impl TextBuffer {
     }
 
     pub fn with_filesystem(text: &str, filesystem: Arc<dyn FileSystem>) -> Self {
-        Self::with_capabilities(text, filesystem, language::default_provider())
+        Self::with_capabilities(text, filesystem, HelixSyntaxProvider::shared())
     }
 
     pub fn with_capabilities(
@@ -666,7 +666,7 @@ impl TextBuffer {
         path: &Path,
         filesystem: Arc<dyn FileSystem>,
     ) -> Self {
-        Self::new_with_path_and_capabilities(text, path, filesystem, language::default_provider())
+        Self::new_with_path_and_capabilities(text, path, filesystem, HelixSyntaxProvider::shared())
     }
 
     pub fn new_with_path_and_capabilities(
@@ -683,7 +683,7 @@ impl TextBuffer {
 
     /// Matches a remote filename against the local syntax catalog without resolving the workspace path.
     pub fn new_remote_preview(text: &str, path: &Path) -> Self {
-        let provider = language::default_provider();
+        let provider = HelixSyntaxProvider::shared();
         let language = provider.language_for_filename(path);
         let mut buffer =
             Self::with_capabilities(text, Arc::new(NativeFileSystem), provider.clone());
@@ -702,7 +702,7 @@ impl TextBuffer {
             text,
             path,
             Arc::new(NativeFileSystem),
-            language::default_provider(),
+            HelixSyntaxProvider::shared(),
         )
     }
 
@@ -732,7 +732,7 @@ impl TextBuffer {
     }
 
     pub fn open_with_filesystem(path: &Path, filesystem: Arc<dyn FileSystem>) -> Result<Self> {
-        Self::open_with_capabilities(path, filesystem, language::default_provider())
+        Self::open_with_capabilities(path, filesystem, HelixSyntaxProvider::shared())
     }
 
     pub fn open_with_capabilities(

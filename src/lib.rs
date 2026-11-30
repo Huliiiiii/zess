@@ -544,10 +544,10 @@ fn select_session(sessions: &[server::SessionInfo]) -> Result<&server::SessionIn
 }
 
 fn default_config(filesystem: &dyn FileSystem, host: &dyn Platform) -> Option<PathBuf> {
-    let base = host.user_dirs().ok()?.config;
+    let directory = host.user_dirs().ok()?.zess_config_dir();
     ["init.w", "init.wisp"]
         .into_iter()
-        .map(|name| base.join("zess").join(name))
+        .map(|name| directory.join(name))
         .find(|path| {
             filesystem
                 .metadata(path)

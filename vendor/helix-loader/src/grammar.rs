@@ -39,7 +39,7 @@ pub enum GrammarSelection {
     Except { except: HashSet<String> },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrammarConfiguration {
     #[serde(rename = "name")]
@@ -47,7 +47,7 @@ pub struct GrammarConfiguration {
     pub source: GrammarSource,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", untagged)]
 pub enum GrammarSource {
     Local {
@@ -76,10 +76,7 @@ pub fn get_language(name: &str) -> Result<Option<Grammar>> {
     rel_library_path.set_extension(DYLIB_EXTENSION);
     let library_path = crate::runtime_file(&rel_library_path);
     if !library_path.exists() {
-        return match name {
-            "rust" => Ok(Some(Grammar::try_from(tree_sitter_rust::LANGUAGE)?)),
-            _ => Ok(None),
-        };
+        return Ok(None);
     }
 
     let grammar = unsafe { Grammar::new(name, &library_path) }?;
@@ -560,6 +557,19 @@ fn build_tree_sitter_library(
     grammar: GrammarConfiguration,
     target: Option<&str>,
 ) -> Result<BuildStatus> {
+    let target = target.unwrap_or(BUILD_TARGET);
+    let windows = target.split('-').any(|part| part == "windows");
+    let apple = target.split('-').any(|part| part == "apple");
+    let illumos = target.split('-').any(|part| part == "illumos");
+    let extension = if windows {
+        "dll"
+    } else if apple {
+        "dylib"
+    } else if target.starts_with("wasm32-") {
+        "wasm"
+    } else {
+        "so"
+    };
     let header_path = src_path;
     let parser_path = src_path.join("parser.c");
     let mut scanner_path = src_path.join("scanner.c");
@@ -574,39 +584,41 @@ fn build_tree_sitter_library(
             None
         }
     };
+    let cpp_scanner = scanner_path
+        .as_ref()
+        .is_some_and(|path| path.extension() == Some("cc".as_ref()));
     let parser_lib_path = crate::runtime_dirs()
         .first()
         .expect("No runtime directories provided") // guaranteed by post-condition
         .join("grammars");
     let mut library_path = parser_lib_path.join(&grammar.grammar_id);
-    library_path.set_extension(DYLIB_EXTENSION);
+    library_path.set_extension(extension);
 
-    // if we are running inside a buildscript emit cargo metadata
-    // to detect if we are running from a buildscript check some env variables
-    // that cargo only sets for build scripts
-    if std::env::var("OUT_DIR").is_ok() && std::env::var("CARGO").is_ok() {
+    let cargo_build = std::env::var_os("OUT_DIR").is_some() && std::env::var_os("CARGO").is_some();
+    if cargo_build {
         if let Some(scanner_path) = scanner_path.as_ref().and_then(|path| path.to_str()) {
             println!("cargo:rerun-if-changed={scanner_path}");
         }
         if let Some(parser_path) = parser_path.to_str() {
             println!("cargo:rerun-if-changed={parser_path}");
         }
-    }
-
-    let recompile = needs_recompile(&library_path, &parser_path, scanner_path.as_ref())
-        .context("Failed to compare source and binary timestamps")?;
-
-    if !recompile {
+    } else if !needs_recompile(&library_path, &parser_path, scanner_path.as_ref())
+        .context("Failed to compare source and binary timestamps")?
+    {
         return Ok(BuildStatus::AlreadyBuilt);
     }
 
     let mut config = cc::Build::new();
     config
-        .cpp(true)
+        .cpp(cpp_scanner)
         .opt_level(3)
-        .cargo_metadata(false)
+        .cargo_metadata(cargo_build)
         .host(BUILD_TARGET)
-        .target(target.unwrap_or(BUILD_TARGET));
+        .target(target);
+    if cargo_build && target.ends_with("-msvc") {
+        // Cargo-built DLLs ship with the Windows client and must carry their CRT.
+        config.static_crt(true);
+    }
     let compiler = config.get_compiler();
     let mut command = Command::new(compiler.path());
     command.current_dir(src_path);
@@ -625,7 +637,7 @@ fn build_tree_sitter_library(
             .arg("/utf-8")
             .arg("/std:c11");
         if let Some(scanner_path) = scanner_path.as_ref() {
-            if scanner_path.extension() == Some("c".as_ref()) {
+            if !cpp_scanner {
                 command.arg(scanner_path);
             } else {
                 let mut cpp_command = Command::new(compiler.path());
@@ -665,8 +677,9 @@ fn build_tree_sitter_library(
             .arg("/link")
             .arg(format!("/out:{}", library_path.to_str().unwrap()));
     } else {
-        #[cfg(not(windows))]
-        command.arg("-fPIC");
+        if !windows {
+            command.arg("-fPIC");
+        }
 
         command
             .arg("-shared")
@@ -677,7 +690,7 @@ fn build_tree_sitter_library(
             .arg(&library_path);
 
         if let Some(scanner_path) = scanner_path.as_ref() {
-            if scanner_path.extension() == Some("c".as_ref()) {
+            if !cpp_scanner {
                 command.arg("-xc").arg("-std=c11").arg(scanner_path);
             } else {
                 let mut cpp_command = Command::new(compiler.path());
@@ -689,8 +702,9 @@ fn build_tree_sitter_library(
                 let object_file =
                     library_path.with_file_name(format!("{}_scanner.o", &grammar.grammar_id));
 
-                #[cfg(not(windows))]
-                cpp_command.arg("-fPIC");
+                if !windows {
+                    cpp_command.arg("-fPIC");
+                }
 
                 cpp_command
                     .arg("-fno-exceptions")
@@ -717,10 +731,7 @@ fn build_tree_sitter_library(
             }
         }
         command.arg("-xc").arg("-std=c11").arg(parser_path);
-        if cfg!(all(
-            unix,
-            not(any(target_os = "macos", target_os = "illumos"))
-        )) {
+        if !windows && !apple && !illumos {
             command.arg("-Wl,-z,relro,-z,now");
         }
     }
@@ -763,19 +774,8 @@ fn mtime(path: &Path) -> Result<SystemTime> {
     Ok(fs::metadata(path)?.modified()?)
 }
 
-/// Reads a query from the runtime directory or the bundled fallback.
+/// Reads a query from the runtime directories.
 pub fn load_runtime_file(language: &str, filename: &str) -> Result<String, std::io::Error> {
     let relative_path = Path::new("queries").join(language).join(filename);
-    let path = crate::runtime_file(&relative_path);
-    let error = match fs::read_to_string(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => error,
-        result => return result,
-    };
-    let bundled_query = crate::runtime().bundled_query;
-    let Some(contents) = bundled_query(&relative_path) else {
-        return Err(error);
-    };
-    std::str::from_utf8(contents)
-        .map(str::to_owned)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    fs::read_to_string(crate::runtime_file(relative_path))
 }
