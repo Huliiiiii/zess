@@ -350,6 +350,7 @@ impl Session {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        let command_buffer_kind = self.command_buffer_kind(id).map(str::to_owned);
         let view = self.views.get_mut(&id).unwrap();
         let display = &view.location.display;
         let status_name = options
@@ -544,6 +545,7 @@ impl Session {
             text_metrics: metrics,
             options: Some(options),
             key_scopes,
+            command_buffer_kind,
             statusline,
             header: view.location.display.header.clone(),
             tabs: view.location.display.tabs.clone(),

@@ -1,7 +1,7 @@
 use super::*;
 use zess_plugin::{
-    BindingCatalog, ItemSelection, PluginOutput, PreviewContent, StatusConfig, StatusElement,
-    StatusLayout, StatusLine,
+    BindingCatalog, ItemSelection, PluginOutput, PluginRegistrar, PreviewContent, StatusConfig,
+    StatusElement, StatusLayout, StatusLine,
 };
 use zess_protocol::{
     BufferSummary, ClientMessage, ClientWorkspace,
@@ -534,5 +534,51 @@ fn a_file_page_prompts_for_the_register_until_a_name_or_cancellation() {
             _ => None,
         });
         assert_eq!(register, Some(expected));
+    }
+}
+
+#[test]
+fn a_git_yank_submitted_through_the_command_prompt_uses_the_selected_register_once() {
+    let (mut workbench, state) = document();
+    workbench.pages.open("git", json!({}));
+    publish_page(&mut workbench, &state, Display::default(), None);
+
+    let mut registry = zess_plugin::Registry::<()>::default();
+    registry.buffer_command("git.yank-absolute-path", "", "git", "yank-absolute-path");
+    for (scope, mode, key, command) in [
+        ("git", "normal", "\"", "data.select-register"),
+        ("global", "normal", ":", "command-prompt"),
+        ("global", "prompt", "Enter", "prompt.submit"),
+        ("global", "prompt", "Esc", "prompt.cancel"),
+    ] {
+        registry.register_action(command, "", zess_plugin::CommandImplementation::Native);
+        registry.binding(scope, mode, &[key], command);
+    }
+    workbench.editor.set_catalog(registry.binding_catalog());
+
+    for (keys, expected) in [
+        (&["\"", "*"][..], Some('*')),
+        (&[][..], None),
+        (&["\"", "*", ":", "Esc"][..], None),
+        (&["\"", "*", ":", "Enter"][..], None),
+    ] {
+        for key in keys {
+            workbench.key(key, &state, 80).unwrap();
+        }
+        workbench.key(":", &state, 80).unwrap();
+        workbench.paste("git.yank-absolute-path", &state).unwrap();
+        let effects = workbench.key("Enter", &state, 80).unwrap();
+        let [
+            Effect::Command(CommandAction::Invoke {
+                target: CommandTarget::Page { input, .. },
+                name,
+                ..
+            }),
+        ] = effects.as_slice()
+        else {
+            panic!("yank did not invoke the Git command");
+        };
+        assert_eq!(name, "git.yank-absolute-path");
+        assert_eq!(input.register, expected, "{keys:?}");
     }
 }

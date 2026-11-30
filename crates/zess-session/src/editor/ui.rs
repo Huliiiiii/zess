@@ -1,4 +1,7 @@
-use zess_plugin::command_menu::{CommandCandidate, command_candidates, help_rows};
+use zess_plugin::command_menu::{fuzzy_command_name, help_rows};
+
+#[cfg(test)]
+use zess_plugin::command_menu::{CommandCandidate, command_candidates};
 
 use super::commands::{DataCommand, HelpCommand};
 use super::{Buffer, DisplayRow, Prompt, PromptKind, Session};
@@ -54,11 +57,21 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn command_candidates(&self, prefix: &str) -> Vec<CommandCandidate> {
+        let buffer_kind = self.command_buffer_kind(self.focus);
         self.scripts
             .as_ref()
-            .map(|scripts| scripts.with_commands(|catalog| command_candidates(catalog, prefix)))
+            .map(|scripts| {
+                scripts.with_commands(|catalog| command_candidates(catalog, buffer_kind, prefix))
+            })
             .unwrap_or_default()
+    }
+
+    pub(super) fn fuzzy_command_name(&self, view: u64, input: &str) -> Option<String> {
+        let scripts = self.scripts.as_ref()?;
+        let buffer_kind = self.command_buffer_kind(view);
+        scripts.with_commands(|catalog| fuzzy_command_name(catalog, buffer_kind, input))
     }
 
     pub(super) fn show_help(&mut self) {

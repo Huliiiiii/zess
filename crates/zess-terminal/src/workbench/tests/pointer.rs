@@ -27,6 +27,7 @@ impl Terminal {
                 view_id: 1,
                 buffer_id: 7,
                 kind: "text".into(),
+                command_buffer_kind: None,
                 title: "note.txt".into(),
                 header: String::new(),
                 tabs: vec![],

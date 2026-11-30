@@ -96,6 +96,7 @@ fn applying_a_delta_updates_text_and_selection_together() {
                 statusline: None,
                 options: None,
                 key_scopes: vec!["global".into(), "text".into()],
+                command_buffer_kind: None,
                 view_id: 1,
                 buffer_id: 2,
                 kind: "text".into(),

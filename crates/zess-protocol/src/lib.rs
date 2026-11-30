@@ -286,6 +286,8 @@ pub struct ViewSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<serde_json::Value>,
     pub key_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_buffer_kind: Option<String>,
     pub view_id: u64,
     pub buffer_id: u64,
     pub kind: String,

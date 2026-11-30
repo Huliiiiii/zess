@@ -160,7 +160,8 @@ impl<H> Registry<H> {
         implementation: CommandImplementation<H>,
     ) {
         self.command_revision += 1;
-        self.catalog.register_action(id, description);
+        self.catalog
+            .register_action(id, description, implementation.required_buffer_kind());
         self.commands.insert(id.to_owned(), implementation);
     }
 

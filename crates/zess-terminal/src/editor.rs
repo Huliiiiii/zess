@@ -6,8 +6,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Query, QueryKind};
 use zess_plugin::command_menu::{
-    CommandGrid, Completion, CompletionDirection, binding_entries, command_candidates,
-    complete_command, render_key_hints,
+    CommandGrid, Completion, CompletionDirection, binding_entries, complete_command,
+    fuzzy_command_name, render_key_hints,
 };
 use zess_protocol::bindings::{
     BindingCatalog, BindingCommand, HostRequest, KeyResolution, KeyState, Keymap,
@@ -53,6 +53,7 @@ struct Prompt {
     text: String,
     cursor: usize,
     completion: Option<Completion>,
+    command_buffer_kind: Option<String>,
 }
 
 pub(crate) fn render_prompt(
@@ -191,6 +192,7 @@ impl Prompt {
                 }
                 complete_command(
                     &catalog.commands,
+                    self.command_buffer_kind.as_deref(),
                     &mut self.text,
                     &mut self.completion,
                     direction,
@@ -203,14 +205,13 @@ impl Prompt {
     }
 
     fn submit(self, catalog: &BindingCatalog) -> Result<ClientInput> {
-        let text = if self.completion.is_none()
-            && !self.text.is_empty()
-            && !self.text.contains(char::is_whitespace)
-        {
-            command_candidates(&catalog.commands, &self.text)
-                .into_iter()
-                .next()
-                .map_or(self.text, |candidate| candidate.name)
+        let text = if self.completion.is_none() {
+            fuzzy_command_name(
+                &catalog.commands,
+                self.command_buffer_kind.as_deref(),
+                &self.text,
+            )
+            .unwrap_or(self.text)
         } else {
             self.text
         };
@@ -260,6 +261,7 @@ impl Prompt {
     fn grid(&self, catalog: &BindingCatalog, width: u16, height: u16) -> CommandGrid {
         CommandGrid::new(
             &catalog.commands,
+            self.command_buffer_kind.as_deref(),
             &self.text,
             self.completion.as_ref(),
             width.into(),
@@ -299,6 +301,12 @@ fn key_context<'a>(
     }
 }
 
+pub(super) struct KeyContext<'a> {
+    pub scopes: &'a [&'a str],
+    pub mode: &'a str,
+    pub command_buffer_kind: Option<&'a str>,
+}
+
 #[derive(Default)]
 pub(super) struct ClientEditor {
     bindings: Option<Bindings>,
@@ -328,6 +336,12 @@ impl ClientEditor {
 
     pub(super) fn prompt_active(&self) -> bool {
         self.prompt.is_some()
+    }
+
+    pub(super) fn command_prompt_active(&self) -> bool {
+        self.prompt
+            .as_ref()
+            .is_some_and(|prompt| matches!(prompt.kind, PromptKind::Command))
     }
 
     pub(super) fn help_focused(&self) -> bool {
@@ -443,8 +457,7 @@ impl ClientEditor {
     pub(super) fn handle_key(
         &mut self,
         key: &str,
-        scopes: &[&str],
-        mode: &str,
+        context: KeyContext<'_>,
         width: u16,
         height: u16,
     ) -> Result<ClientInput> {
@@ -458,8 +471,12 @@ impl ClientEditor {
         let Some(bindings) = &self.bindings else {
             return Ok(ClientInput::Unbound);
         };
-        let (key_scopes, key_mode) =
-            key_context(self.prompt.as_ref(), self.help.as_ref(), scopes, mode);
+        let (key_scopes, key_mode) = key_context(
+            self.prompt.as_ref(),
+            self.help.as_ref(),
+            context.scopes,
+            context.mode,
+        );
         let key = if key == " " { "space" } else { key };
         if bindings
             .keymap
@@ -508,15 +525,14 @@ impl ClientEditor {
             .with_context(|| format!("unknown command: {command}"))?
             .id
             .clone();
-        self.dispatch(name, json!({}), scopes, mode, width, height)
+        self.dispatch(name, json!({}), context, width, height)
     }
 
     fn dispatch(
         &mut self,
         name: String,
         argument: Value,
-        scopes: &[&str],
-        mode: &str,
+        context: KeyContext<'_>,
         width: u16,
         height: u16,
     ) -> Result<ClientInput> {
@@ -529,7 +545,8 @@ impl ClientEditor {
         if native == Some("help") {
             if self.help.is_none() {
                 let Bindings { catalog, keymap } = self.bindings.as_ref().unwrap();
-                let (scopes, mode) = key_context(self.prompt.as_ref(), None, scopes, mode);
+                let (scopes, mode) =
+                    key_context(self.prompt.as_ref(), None, context.scopes, context.mode);
                 let title = keymap.scope_label(scopes.last().copied().unwrap_or("global"));
                 self.help = Some(OpenHelp {
                     page: Help::new(catalog, keymap, &scopes, mode, title),
@@ -561,7 +578,17 @@ impl ClientEditor {
             }
         }
         match native {
-            Some("command-prompt") => self.prompt = Some(Prompt::default()),
+            Some("command-prompt") => {
+                let command_buffer_kind = if self.help_focused() {
+                    None
+                } else {
+                    context.command_buffer_kind.map(str::to_owned)
+                };
+                self.prompt = Some(Prompt {
+                    command_buffer_kind,
+                    ..Prompt::default()
+                });
+            }
             Some("prompt.cancel")
                 if self
                     .prompt
@@ -582,7 +609,7 @@ impl ClientEditor {
             Some("prompt.submit") if self.prompt.is_some() => {
                 return match self.prompt.take().unwrap().submit(catalog)? {
                     ClientInput::Command { name, argument } => {
-                        self.dispatch(name, argument, scopes, mode, width, height)
+                        self.dispatch(name, argument, context, width, height)
                     }
                     input => Ok(input),
                 };
