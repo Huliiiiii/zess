@@ -11,7 +11,7 @@ fn an_external_file_has_a_readable_title_and_keeps_its_canonical_path() {
     )));
     session.switch_buffer(buffer).unwrap();
     session.resize(100, 12);
-    let view = session.focus;
+    let view = session.client_state.focus;
     let view = view_snapshot(&mut session, view);
     assert_eq!(view.title, r"C:\Users\Fox\.ssh\config");
     assert_eq!(
@@ -40,7 +40,7 @@ register-statusline-component 'dynamic-part
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.resize(80, 10);
-    let id = session.focus;
+    let id = session.client_state.focus;
     let line = view_snapshot(&mut session, id).statusline.unwrap();
     assert_eq!(line.right[0].text, "cached status");
     for key in ["i", "x", "Esc"] {
@@ -48,9 +48,9 @@ register-statusline-component 'dynamic-part
     }
     assert!(view_snapshot(&mut session, id).statusline.is_none());
     assert!(
-        session.message.contains("component failed"),
+        session.client_state.message.contains("component failed"),
         "{}",
-        session.message
+        session.client_state.message
     );
     fs::write(
         &config,
@@ -70,7 +70,10 @@ register-statusline-component 'dynamic-part
     session.command("config-reload").unwrap();
     let line = view_snapshot(&mut session, id).statusline.unwrap();
     assert_eq!(line.right[0].text, "reloaded status");
-    let Buffer::Text(text) = &session.buffers[&session.views[&session.focus].location.buffer]
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views
+        [&session.client_state.focus]
+        .location
+        .buffer]
     else {
         panic!("text buffer was replaced");
     };
@@ -86,7 +89,7 @@ fn global_status_formats_follow_the_current_config_after_reload() {
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.resize(80, 10);
-    let id = session.focus;
+    let id = session.client_state.focus;
     let line = view_snapshot(&mut session, id).statusline.unwrap();
     assert_eq!(line.right[0].text, "A:1:1");
     fs::write(
@@ -124,8 +127,8 @@ fn file_status_formats_reload_without_changing_legacy_status_text() {
     session.resize(100, 12);
     session.command("files").unwrap();
     settle(&mut session);
-    let id = session.focus;
-    let view = session.views.get_mut(&id).unwrap();
+    let id = session.client_state.focus;
+    let view = session.client_state.views.get_mut(&id).unwrap();
     view.location.selection = ItemSelection {
         primary: Some("note.txt".into()),
         selected: vec!["note.txt".into()],
@@ -134,7 +137,7 @@ fn file_status_formats_reload_without_changing_legacy_status_text() {
     session.command("files.delete").unwrap();
     session.command("files.toggle_ignored").unwrap();
     settle(&mut session);
-    let view = &session.views[&id];
+    let view = &session.client_state.views[&id];
     assert_eq!(view.location.display.status, "1 pending");
     assert_eq!(
         view.location.display.status_data,
@@ -155,7 +158,10 @@ fn file_status_formats_reload_without_changing_legacy_status_text() {
     settle(&mut session);
     let line = view_snapshot(&mut session, id).statusline.unwrap();
     assert_eq!(line.right[0].text, "P:1 · 1/2");
-    assert_eq!(session.views[&id].location.display.status, "1 pending");
+    assert_eq!(
+        session.client_state.views[&id].location.display.status,
+        "1 pending"
+    );
 
     fs::write(&config, r#"require "zess/status"
 register-statusline "legacy"

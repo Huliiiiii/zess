@@ -30,7 +30,10 @@ fn alternative_keys_for_the_same_command_share_one_help_row() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
     session.command("help").unwrap();
-    let rows = &session.views[&session.focus].location.display.rows;
+    let rows = &session.client_state.views[&session.client_state.focus]
+        .location
+        .display
+        .rows;
     let bindings = rows
         .iter()
         .filter(|row| row.id.split(", ").any(|key| key == "C-w h"))
@@ -59,7 +62,7 @@ unmap-key "git" "select" (list "space" "/")
 "#,
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     let keymap = session.binding_catalog().keymap();
     let scopes = &["global", "data", "git"];
     let keys = vec!["space".into(), "/".into()];
@@ -89,7 +92,7 @@ fn plugin_keys_are_grouped_before_shared_and_global_keys() {
     session.resize(120, 100);
     session.command("files").unwrap();
     session.input("?");
-    let id = session.focus;
+    let id = session.client_state.focus;
     let view = view_snapshot(&mut session, id);
     let rows = item_rows(&view.content);
     let headings = rows
@@ -112,7 +115,7 @@ fn plugin_keys_are_grouped_before_shared_and_global_keys() {
             .collect::<Vec<_>>()
     );
     session.input("%");
-    let view = &session.views[&session.focus];
+    let view = &session.client_state.views[&session.client_state.focus];
     assert_ne!(
         view.location.selection.selected,
         [] as [std::string::String; 0]
@@ -136,7 +139,7 @@ fn plugin_keys_are_grouped_before_shared_and_global_keys() {
     session.input("g");
     session.input("g");
     assert_ne!(
-        session.views[&session.focus]
+        session.client_state.views[&session.client_state.focus]
             .location
             .selection
             .primary
@@ -159,11 +162,11 @@ map-key "files" "normal" "z" "files.rename"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.resize(120, 100);
     session.command("files").unwrap();
     session.input("?");
-    let id = session.focus;
+    let id = session.client_state.focus;
     let view = view_snapshot(&mut session, id);
     let rows = item_rows(&view.content);
     assert_eq!(rows[0].text, "Project files");
@@ -173,8 +176,8 @@ map-key "files" "normal" "z" "files.rename"
     );
     assert!(!rows.iter().any(|row| row.id == "r"));
     session.input("p");
-    assert!(session.help.is_none());
-    let pinned = session.focus;
+    assert!(session.client_state.help.is_none());
+    let pinned = session.client_state.focus;
     fs::write(
         &config,
         r#"register-key-scope "files" "Workspace files"
@@ -184,8 +187,8 @@ map-key "files" "normal" "b" "files.rename"
     )
     .unwrap();
     session.command("config-reload").unwrap();
-    assert_eq!(session.generation, 2, "{}", session.message);
-    assert_eq!(session.focus, pinned);
+    assert_eq!(session.generation, 2, "{}", session.client_state.message);
+    assert_eq!(session.client_state.focus, pinned);
     let view = view_snapshot(&mut session, pinned);
     let rows = item_rows(&view.content);
     assert_eq!(rows[0].text, "Workspace files");
@@ -217,12 +220,12 @@ map-modal "project/custom" "z" "files.rename"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.resize(120, 100);
     session.command("files").unwrap();
     session.command("custom-scope").unwrap();
     session.input("?");
-    let id = session.focus;
+    let id = session.client_state.focus;
     let view = view_snapshot(&mut session, id);
     let rows = item_rows(&view.content);
     assert_eq!(
@@ -245,7 +248,7 @@ fn the_best_fuzzy_command_match_is_submitted_without_completion() {
         session.input(&key.to_string());
     }
     session.input("Enter");
-    assert!(session.help.is_some());
+    assert!(session.client_state.help.is_some());
 }
 
 #[test]
@@ -257,9 +260,15 @@ fn navigation_moves_from_the_first_matching_command() {
     let candidates = session.command_candidates("");
     assert!(candidates.len() > 1);
     session.input("Tab");
-    assert_eq!(session.prompt.as_ref().unwrap().text, candidates[1].name);
+    assert_eq!(
+        session.client_state.prompt.as_ref().unwrap().text,
+        candidates[1].name
+    );
     session.input("S-Tab");
-    assert_eq!(session.prompt.as_ref().unwrap().text, candidates[0].name);
+    assert_eq!(
+        session.client_state.prompt.as_ref().unwrap().text,
+        candidates[0].name
+    );
 }
 
 #[test]
@@ -268,14 +277,17 @@ fn empty_and_unmatched_commands_do_not_execute_a_candidate() {
     let mut session = fixture.session(&[]);
     session.input(":");
     session.input("Enter");
-    assert!(session.help.is_none());
+    assert!(session.client_state.help.is_none());
     session.input(":");
     for key in "zzzzzzzz".chars() {
         session.input(&key.to_string());
     }
     session.input("Enter");
-    assert_eq!(session.message, "error: unknown command: zzzzzzzz");
-    assert!(session.help.is_none());
+    assert_eq!(
+        session.client_state.message,
+        "error: unknown command: zzzzzzzz"
+    );
+    assert!(session.client_state.help.is_none());
 }
 
 #[test]
@@ -294,7 +306,7 @@ fn exact_command_takes_priority_over_an_alias_prefix() {
     }
     assert_eq!(session.command_candidates("help")[0].name, "help");
     session.input("Enter");
-    assert!(session.help.is_some());
+    assert!(session.client_state.help.is_some());
 }
 
 #[test]
@@ -307,7 +319,7 @@ fn command_arguments_are_submitted_without_completion() {
     }
     session.input("Enter");
     assert_eq!(
-        session.message,
+        session.client_state.message,
         "error: unknown language \"unknown-language\""
     );
 }
@@ -322,12 +334,15 @@ register-command-alias "dialect" "set-language"
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.input(":");
     session.input("语");
     assert_eq!(session.command_candidates("语").len(), 1);
     session.input("Tab");
-    assert_eq!(session.prompt.as_ref().unwrap().text, "set-language");
+    assert_eq!(
+        session.client_state.prompt.as_ref().unwrap().text,
+        "set-language"
+    );
 }
 
 #[test]
@@ -363,13 +378,13 @@ fn command_line_entries_exclude_internal_actions() {
         .execute_command("command-prompt", json!({}))
         .unwrap();
     assert!(matches!(
-        session.prompt.as_ref().unwrap().kind,
+        session.client_state.prompt.as_ref().unwrap().kind,
         PromptKind::Command
     ));
     session.input("Esc");
     session.input(":");
     assert!(matches!(
-        session.prompt.as_ref().unwrap().kind,
+        session.client_state.prompt.as_ref().unwrap().kind,
         PromptKind::Command
     ));
 }
@@ -397,16 +412,19 @@ fn command_line_names_complete_independently_of_action_ids() {
         session.input(&key.to_string());
     }
     session.input("Tab");
-    assert_eq!(session.prompt.as_ref().unwrap().text, "save-custom");
+    assert_eq!(
+        session.client_state.prompt.as_ref().unwrap().text,
+        "save-custom"
+    );
 }
 
 #[test]
 fn opening_a_draft_from_help_keeps_it_attached_to_the_original_source() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.command("help").unwrap();
-    let help = session.focus;
+    let help = session.client_state.focus;
     session
         .request(
             help,
@@ -417,17 +435,17 @@ fn opening_a_draft_from_help_keeps_it_attached_to_the_original_source() {
             },
         )
         .unwrap();
-    let draft = session.focus;
-    assert!(session.help.is_none());
-    assert!(!session.views.contains_key(&help));
-    assert_eq!(session.views.parent(draft), Some(source));
-    assert_eq!(session.views.child(source), Some(draft));
-    assert_eq!(session.focus, draft);
+    let draft = session.client_state.focus;
+    assert!(session.client_state.help.is_none());
+    assert!(!session.client_state.views.contains_key(&help));
+    assert_eq!(session.client_state.views.parent(draft), Some(source));
+    assert_eq!(session.client_state.views.child(source), Some(draft));
+    assert_eq!(session.client_state.focus, draft);
     session.command("write").unwrap();
-    assert_eq!(session.focus, source);
-    assert_eq!(session.views.child(source), None);
+    assert_eq!(session.client_state.focus, source);
+    assert_eq!(session.client_state.views.child(source), None);
     assert_eq!(
-        session.views[&source].location.memories["draft:draft"]["text"],
+        session.client_state.views[&source].location.memories["draft:draft"]["text"],
         "draft text"
     );
 }

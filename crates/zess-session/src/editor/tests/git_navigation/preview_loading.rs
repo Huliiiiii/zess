@@ -6,13 +6,14 @@ fn reading_a_refreshed_diff_focuses_the_preview_when_it_is_published() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     for key in ["g", "e"] {
         session.input(key);
     }
     settle(&mut session);
     assert_eq!(
         session
+            .client_state
             .views
             .page(source)
             .previews
@@ -29,6 +30,7 @@ fn reading_a_refreshed_diff_focuses_the_preview_when_it_is_published() {
 
     assert!(
         session
+            .client_state
             .views
             .page(source)
             .previews
@@ -36,12 +38,12 @@ fn reading_a_refreshed_diff_focuses_the_preview_when_it_is_published() {
             .unwrap()
             .members
             .iter()
-            .any(|member| member.view().unwrap().id == session.focus)
+            .any(|member| member.view().unwrap().id == session.client_state.focus)
     );
     session.input("Esc");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     session.dispatch(source, "tick", Value::Null).unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
 }
 
 #[test]
@@ -60,7 +62,7 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
         session.input(key);
     }
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .request(
             source,
@@ -73,6 +75,7 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
     assert_eq!(selected_row(&session, source).id, "file:dir/modified.txt");
     assert_eq!(
         session
+            .client_state
             .views
             .page(source)
             .previews
@@ -83,6 +86,7 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
         2
     );
     let previous = session
+        .client_state
         .views
         .page(source)
         .previews
@@ -91,7 +95,9 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
         .members
         .iter()
         .map(|member| {
-            let buffer = session.views[&member.view().unwrap().id].location.buffer;
+            let buffer = session.client_state.views[&member.view().unwrap().id]
+                .location
+                .buffer;
             let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
                 panic!("expected a diff preview");
             };
@@ -117,6 +123,7 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
         assert!(selected_row(&session, source).id.starts_with("file:"));
         assert_eq!(
             session
+                .client_state
                 .views
                 .page(source)
                 .previews
@@ -129,7 +136,7 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
             selected_row(&session, source).id,
         );
         for (view, buffer, text) in &previous {
-            assert_eq!(session.views[view].location.buffer, *buffer);
+            assert_eq!(session.client_state.views[view].location.buffer, *buffer);
             let Buffer::PreviewDiff { diff, .. } = &session.buffers[buffer] else {
                 panic!("navigation replaced the previous diff");
             };
@@ -143,5 +150,5 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
         .as_u64()
         .unwrap();
     assert_eq!(after, before + 1);
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
 }

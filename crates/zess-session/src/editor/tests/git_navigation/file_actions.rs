@@ -1,7 +1,7 @@
 use super::*;
 
 fn select(session: &mut Session, id: &str) {
-    let index = session.views[&session.focus]
+    let index = session.client_state.views[&session.client_state.focus]
         .item_ids()
         .iter()
         .position(|item| item == id)
@@ -27,7 +27,9 @@ fn yank(session: &mut Session, key: &str) -> Vec<String> {
 }
 
 fn yank_operation(session: &mut Session, event: &str) -> Vec<String> {
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Data { kind, .. } = &session.buffers[&buffer] else {
         panic!("expected a Git file list");
     };
@@ -85,7 +87,7 @@ fn file_actions_follow_the_selected_worktree_or_commit() {
             session.command("git.page-history").unwrap();
             settle(&mut session);
             session.input("y");
-            assert!(session.key_sequence.keys().is_empty());
+            assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
             session.input("Enter");
             settle(&mut session);
         }
@@ -98,7 +100,7 @@ fn file_actions_follow_the_selected_worktree_or_commit() {
                     zess_plugin::command_menu::binding_entries(
                         catalog,
                         keymap.effective_bindings(&scopes, &mode),
-                        session.key_sequence.keys(),
+                        session.client_state.key_sequence.keys(),
                     )
                 })
             })
@@ -177,7 +179,7 @@ fn file_actions_honor_the_configured_register_and_explicit_override() {
         }
         session
             .request(
-                session.focus,
+                session.client_state.focus,
                 HostRequest::ConfigureView {
                     options: json!({"default-yank-register":"*"}),
                 },
@@ -214,7 +216,11 @@ fn directories_and_deleted_files_keep_their_paths_without_fabricating_contents()
         ["dir/nested/deleted.txt"]
     );
     assert!(yank_operation(&mut session, "yank-content").is_empty());
-    assert!(session.message.contains("read "), "{}", session.message);
+    assert!(
+        session.client_state.message.contains("read "),
+        "{}",
+        session.client_state.message
+    );
 }
 
 #[test]
@@ -234,7 +240,10 @@ fn historical_yanks_do_not_read_a_worktree_replacement_for_a_deleted_file() {
         yank_operation(&mut session, "yank-content"),
         [] as [std::string::String; 0]
     );
-    assert_eq!(session.message, "This file does not exist in this commit");
+    assert_eq!(
+        session.client_state.message,
+        "This file does not exist in this commit"
+    );
     let diff = yank_operation(&mut session, "yank-diff");
     assert!(diff[0].contains("-historical\n"));
     assert!(!diff[0].contains("replacement"));

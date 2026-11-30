@@ -32,7 +32,7 @@ Unix 使用 Unix domain socket，Windows 使用 named pipe。Unix socket 放在�
 
 Windows 远端启动 daemon 时检查当前 Job 的限制；需要且允许时显式请求 breakaway，遇到禁止 breakaway 的关闭即终止 Job 则报告错误。Microsoft 的 [OpenSSH Windows 命令进程实现](https://github.com/PowerShell/openssh-portable/blob/274893f8d1fe86c4d128b514c3af4bc10cdc0c99/contrib/win32/win32compat/w32-doexec.c#L440-L457) 使用关闭 Job 时结束进程并允许 breakaway 的设置。当前检查针对当前 Job；自定义嵌套外层 Job 的限制不在该检查保证范围内。
 
-同一会话同时只允许一个活动交互客户端；另一个客户端附着会被拒绝。管理连接仍可查询会话。客户端或 SSH 断线不会结束 daemon；客户端自身退出后，其内存中尚未同步的编辑也会随之释放。daemon 崩溃或停止后，未保存内容、布局和撤销历史不能通过重连恢复。
+同一会话支持多个终端同时附着，各终端独立维护视图、焦点和选区。管理连接仍可查询会话。客户端或 SSH 断线不会结束 daemon；客户端自身退出后，其内存中尚未同步的编辑也会随之释放。daemon 崩溃或停止后，未保存内容、布局和撤销历史不能通过重连恢复。
 
 ## 连接和资源归属
 

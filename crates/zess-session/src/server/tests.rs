@@ -390,39 +390,6 @@ fn shutdown_stops_waiting_for_a_client_that_does_not_drain_output() {
 }
 
 #[test]
-fn disconnecting_a_rejected_attached_client_releases_the_attachment() {
-    let (server, peer) = stream_pair();
-    let mut connection = Connection::new(server, &Readiness::default()).unwrap();
-    connection.role = ConnectionRole::Attached {
-        client: "rejected".into(),
-    };
-    connection
-        .send(&ServerMessage::Rejected {
-            reason: "input context changed".into(),
-        })
-        .unwrap();
-    connection.close_after_flush();
-    peer.shutdown(Shutdown::Both).unwrap();
-    drop(peer);
-    assert!(connection.flush().is_err());
-    let root = std::env::temp_dir().join(format!(
-        "zess-rejected-client-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&root).unwrap();
-    let mut session = Session::new(root.clone(), &[], None).unwrap();
-    let mut active = Some("rejected".to_owned());
-    connection.disconnect(&mut session, &mut active, None, |_| false);
-    assert_eq!(active, None);
-    drop(session);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
     struct IdentityPlatform;
     impl Platform for IdentityPlatform {

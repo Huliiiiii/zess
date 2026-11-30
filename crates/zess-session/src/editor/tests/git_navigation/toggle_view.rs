@@ -10,12 +10,12 @@ fn toggle_uses_the_configured_flat_view_as_its_starting_point() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -24,9 +24,12 @@ fn toggle_uses_the_configured_flat_view_as_its_starting_point() {
     );
 
     session.command("git.toggle-view").unwrap();
-    assert_eq!(session.views[&source].location.options["git-view"], "tree");
+    assert_eq!(
+        session.client_state.views[&source].location.options["git-view"],
+        "tree"
+    );
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -41,7 +44,7 @@ fn changes_view_switches_between_tree_and_flat_without_losing_selection_or_filte
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .request(
             source,
@@ -58,7 +61,7 @@ fn changes_view_switches_between_tree_and_flat_without_losing_selection_or_filte
     let selected = selected_row(&session, source).id.clone();
     assert_eq!(selected, "file:dir/modified.txt");
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -67,23 +70,29 @@ fn changes_view_switches_between_tree_and_flat_without_losing_selection_or_filte
     );
 
     session.command("git.toggle-view").unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(selected_row(&session, source).id, selected);
-    assert_eq!(session.views[&source].location.options["git-view"], "flat");
     assert_eq!(
-        session.views[&source].location.options["stats-alignment"],
+        session.client_state.views[&source].location.options["git-view"],
+        "flat"
+    );
+    assert_eq!(
+        session.client_state.views[&source].location.options["stats-alignment"],
         "none"
     );
-    let rows = &session.views[&source].location.display.rows;
+    let rows = &session.client_state.views[&source].location.display.rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, selected);
     assert_eq!(rows[0].depth, 0);
 
     session.command("git.toggle-view").unwrap();
     assert_eq!(selected_row(&session, source).id, selected);
-    assert_eq!(session.views[&source].location.options["git-view"], "tree");
+    assert_eq!(
+        session.client_state.views[&source].location.options["git-view"],
+        "tree"
+    );
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -102,17 +111,17 @@ fn commit_files_view_switches_between_tree_and_flat() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.command("git").unwrap();
     settle(&mut session);
     for key in ["C-w", "2", "Enter"] {
         session.input(key);
         settle(&mut session);
     }
-    let source = session.focus;
+    let source = session.client_state.focus;
     let selected = selected_row(&session, source).id.clone();
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -121,15 +130,18 @@ fn commit_files_view_switches_between_tree_and_flat() {
     );
 
     session.command("git-commit-files.toggle-view").unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(selected_row(&session, source).id, selected);
-    assert_eq!(session.views[&source].location.options["git-view"], "flat");
     assert_eq!(
-        session.views[&source].location.options,
+        session.client_state.views[&source].location.options["git-view"],
+        "flat"
+    );
+    assert_eq!(
+        session.client_state.views[&source].location.options,
         json!({"git-view":"flat"})
     );
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -149,15 +161,18 @@ fn commit_files_view_switches_between_tree_and_flat() {
         "none"
     );
     assert_eq!(
-        session.views[&source].location.options,
+        session.client_state.views[&source].location.options,
         json!({"git-view":"flat"})
     );
 
     session.command("git-commit-files.toggle-view").unwrap();
     assert_eq!(selected_row(&session, source).id, selected);
-    assert_eq!(session.views[&source].location.options["git-view"], "tree");
+    assert_eq!(
+        session.client_state.views[&source].location.options["git-view"],
+        "tree"
+    );
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows

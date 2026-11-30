@@ -128,7 +128,10 @@ fn bounded_input_preserves_editor_bounds_and_recoverable_undo(tc: TestCase) {
         height: 24,
     };
     hegel::stateful::machine(editor).steps(48).run(tc.clone());
-    let (width, height) = (input.session.width, input.session.height);
+    let (width, height) = (
+        input.session.client_state.width,
+        input.session.client_state.height,
+    );
 
     input.keys(&["Esc", "Esc", ",", "g", "g", "g", "h"]);
     let before = input.text_state().source;

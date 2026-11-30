@@ -100,7 +100,7 @@ fn a_digit_in_a_pending_key_sequence_remains_a_binding() {
         input.trace()
     );
     assert!(
-        input.session.key_sequence.keys().is_empty(),
+        input.session.client_state.key_sequence.keys().is_empty(),
         "{}",
         input.trace()
     );

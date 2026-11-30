@@ -644,13 +644,13 @@ impl RemoteWire {
             while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
                 let message: Value =
                     serde_json::from_slice(&self.pending.drain(..=end).collect::<Vec<_>>())?;
+                if message["type"] == kind {
+                    return Ok(message);
+                }
                 ensure!(
                     message["type"] != "rejected",
                     "server rejected the protocol request: {message}"
                 );
-                if message["type"] == kind {
-                    return Ok(message);
-                }
             }
             let mut bytes = [0; 8192];
             match self.connection.read(&mut bytes) {
@@ -1047,8 +1047,8 @@ fn remote_sessions_keep_edits_and_undo_across_terminal_detachment() -> Result<()
 
 #[test]
 #[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG"]
-fn replaying_a_document_edit_after_an_ssh_disconnect_saves_it_once() -> Result<()> {
-    let mut fixture = RemoteSession::new_release()?;
+fn reconnecting_over_ssh_with_the_original_channel_open_preserves_unsaved_edits() -> Result<()> {
+    let mut fixture = RemoteSession::new()?;
     let workspace = fixture.directory.path().join("replay workspace");
     std::fs::create_dir(&workspace)?;
     let file = workspace.join("saved.txt");
@@ -1085,11 +1085,18 @@ fn replaying_a_document_edit_after_an_ssh_disconnect_saves_it_once() -> Result<(
     let applied = first.receive("document")?;
     assert_eq!(applied["kind"], "applied");
     assert_eq!(applied["sequence"], 1);
-    drop(first);
     let mut second = fixture.protocol(&session)?;
     second.send(json!({"type":"attach", "client_id":"ssh-replay", "expected_session":session, "width":80, "height":24}))?;
     let resumed = second.receive("attached")?;
     assert_eq!(resumed["server_instance"], attached["server_instance"]);
+    assert_eq!(resumed["context_epoch"], attached["context_epoch"]);
+    let rejected = first.receive("rejected")?;
+    assert!(
+        rejected["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("reconnected"))
+    );
+    drop(first);
     second.send(edit)?;
     assert_eq!(second.receive("document")?, applied);
     second.send(json!({"type":"document","kind":"save","sequence":2,"buffer_id":document["buffer_id"],"version":applied["version"]}))?;

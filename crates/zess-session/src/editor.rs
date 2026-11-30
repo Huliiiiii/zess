@@ -465,30 +465,15 @@ impl Drop for RuntimeHost {
     }
 }
 
-/// A session belongs to the server, independently of its terminal connection.
-pub struct Session {
-    syntax_provider: Arc<dyn SyntaxProvider>,
-    script_compiler: Arc<dyn ScriptCompiler>,
-    file_watches: BTreeMap<BufferId, files::FileWatch>,
-    workspace: PathBuf,
-    name: Option<String>,
-    config: Option<PathBuf>,
-    services: Rc<RefCell<NativeServices>>,
+#[derive(Default)]
+struct ClientState {
     fs_revision: u64,
-    registers: Registers,
-    insert_history: InsertHistory,
-    scripts: Option<ScriptRuntime>,
-    identities: IdentityRegistry,
-    builtins: BuiltinPlugins,
     resources: resources::Subscriptions,
-    generation: u64,
-    buffers: BTreeMap<BufferId, Buffer>,
     client_workspace: zess_protocol::ClientWorkspace,
     client_actions: Vec<zess_protocol::ClientAction>,
     views: pages::Store,
     layout: Option<Layout>,
     focus: ViewId,
-    next_id: u64,
     last_text: Option<BufferId>,
     git_patch: Option<git_patch::PendingPatch>,
     pending_diff_source: Option<preview::PendingDiffSource>,
@@ -501,11 +486,60 @@ pub struct Session {
     message: String,
     width: u16,
     height: u16,
-    exiting: bool,
     current_operation: Option<String>,
     pending_operations: HashSet<String>,
     operation_outcome: Option<zess_protocol::CommandOutcome>,
     operation_completions: Vec<(String, zess_protocol::CommandOutcome)>,
+    client_config_generation: u64,
+    client_replica: Option<u64>,
+    registers: Registers,
+    insert_history: InsertHistory,
+}
+
+/// A session belongs to the server, independently of its terminal connections.
+pub struct Session {
+    syntax_provider: Arc<dyn SyntaxProvider>,
+    script_compiler: Arc<dyn ScriptCompiler>,
+    file_watches: BTreeMap<BufferId, files::FileWatch>,
+    workspace: PathBuf,
+    name: Option<String>,
+    config: Option<PathBuf>,
+    services: Rc<RefCell<NativeServices>>,
+    scripts: Option<ScriptRuntime>,
+    identities: IdentityRegistry,
+    builtins: BuiltinPlugins,
+    generation: u64,
+    buffers: BTreeMap<BufferId, Buffer>,
+    next_id: u64,
+    exiting: bool,
+    client_state: ClientState,
+    active_client: Option<String>,
+    parked_clients: HashMap<String, ClientState>,
+}
+
+fn private_buffer(
+    views: &pages::Store,
+    resources: &resources::Subscriptions,
+    id: BufferId,
+) -> bool {
+    resources.fullscreen_documents.contains(&id)
+        || views
+            .values()
+            .any(|view| view.location.buffer == id && views.layer_content(view.id).is_some())
+        || views.pages().any(|page| {
+            page.navigation.plugin.as_ref().is_some_and(|plugin| {
+                plugin.buffers.contains(&id)
+                    || (plugin.origin.buffer == id
+                        && matches!(views.layer_content(page.main.id), Some(LayerContent::File)))
+            })
+        })
+}
+
+pub(crate) struct SharedChanges {
+    filesystem: u64,
+    file_changed: bool,
+    syntax_changed: bool,
+    watch_error: Option<String>,
 }
 
 impl Session {
@@ -555,42 +589,24 @@ impl Session {
             name: None,
             config,
             builtins: BuiltinPlugins::new(services.clone()),
-            resources: resources::Subscriptions::default(),
             services,
-            fs_revision: 0,
-            registers: Registers::default(),
-            insert_history: InsertHistory::default(),
             scripts: None,
             identities: IdentityRegistry::default(),
             generation: 0,
             buffers: BTreeMap::new(),
-            client_workspace: zess_protocol::ClientWorkspace::default(),
-            client_actions: Vec::new(),
-            views: pages::Store::default(),
-            layout: None,
-            focus: 0,
             next_id: 1,
-            last_text: None,
-            git_patch: None,
-            pending_diff_source: None,
-            prompt: None,
-            help: None,
-            key_sequence: KeySequence::default(),
-            clipboard_writes: Vec::new(),
-            primary_clipboard_writes: Vec::new(),
-            clipboard_read: None,
-            message: String::new(),
-            width: 80,
-            height: 24,
             exiting: false,
-            current_operation: None,
-            pending_operations: HashSet::new(),
-            operation_outcome: None,
-            operation_completions: Vec::new(),
+            active_client: None,
+            parked_clients: HashMap::new(),
+            client_state: ClientState {
+                width: 80,
+                height: 24,
+                ..ClientState::default()
+            },
         };
 
         if let Err(error) = session.reload() {
-            session.message = match session.build_runtime(false) {
+            session.client_state.message = match session.build_runtime(false) {
                 Ok(runtime) => {
                     session.scripts = Some(runtime);
                     format!("{error:#}")
@@ -619,17 +635,21 @@ impl Session {
         } else {
             for path in files {
                 let buffer = session.load_file(path)?;
-                if session.layout.is_none() {
+                if session.client_state.layout.is_none() {
                     session.add_initial_view(buffer);
                 }
             }
         }
-        session.client_workspace.buffers = session
+        session.client_state.client_workspace.buffers = session
             .buffers
             .iter()
             .filter_map(|(&id, buffer)| matches!(buffer, Buffer::Text(_)).then_some(id))
             .collect();
-        session.client_workspace.current = Some(session.views[&session.focus].location.buffer);
+        session.client_state.client_workspace.current = Some(
+            session.client_state.views[&session.client_state.focus]
+                .location
+                .buffer,
+        );
 
         if let Some(path) = directory {
             session.open_directory(path)?;
@@ -638,11 +658,82 @@ impl Session {
         Ok(session)
     }
 
-    pub fn resize(&mut self, width: u16, height: u16) {
-        self.width = width.clamp(10, 1000);
-        self.height = height.clamp(3, 500);
+    pub(crate) fn select_client(&mut self, client: &str, restore_buffer: Option<BufferId>) {
+        if self.active_client.as_deref() == Some(client) {
+            return;
+        }
+        let Some(previous) = self.active_client.replace(client.to_owned()) else {
+            self.client_state.client_replica = Some(self.id());
+            return;
+        };
+        let parked = self.parked_clients.remove(client);
+        let new_client = parked.is_none();
+        let previous_state = std::mem::replace(&mut self.client_state, parked.unwrap_or_default());
+        self.parked_clients.insert(previous, previous_state);
+        if new_client {
+            self.client_state.client_replica = Some(self.id());
+            self.client_state.width = 80;
+            self.client_state.height = 24;
+            self.client_state.client_config_generation = self.generation;
+            self.client_state.client_workspace.buffers = self
+                .buffers
+                .iter()
+                .filter_map(|(&id, buffer)| match buffer {
+                    Buffer::Text(text)
+                        if (text.path().is_some() || restore_buffer == Some(id))
+                            && self.is_switchable_buffer(id) =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let buffer = restore_buffer
+                .filter(|id| self.client_state.client_workspace.buffers.contains(id))
+                .or_else(|| self.client_state.client_workspace.buffers.first().copied())
+                .unwrap_or_else(|| {
+                    let id = self.add_scratch_buffer();
+                    self.client_state.client_workspace.buffers.push(id);
+                    id
+                });
+            self.client_state.client_workspace.current = Some(buffer);
+            self.add_initial_view(buffer);
+        }
+        for buffer in self.buffers.values_mut() {
+            if let Some(text) = buffer.text() {
+                text.set_registers(self.client_state.registers.clone());
+                text.set_insert_history(self.client_state.insert_history.clone());
+            }
+        }
+    }
 
-        if let Some(view) = self.views.get_mut(&self.focus) {
+    fn retained_by_other_client(&self, buffer: BufferId) -> bool {
+        self.parked_clients.values().any(|client| {
+            client.views.references_buffer(buffer)
+                || client.client_workspace.buffers.contains(&buffer)
+                || client.client_actions.iter().any(|action| {
+                    matches!(
+                        action.kind,
+                        zess_protocol::ClientActionKind::Open { buffer_id }
+                            | zess_protocol::ClientActionKind::Activate { buffer_id }
+                            if buffer_id == buffer
+                    )
+                })
+        })
+    }
+
+    pub(crate) fn document_visible_to_client(&self, buffer: BufferId) -> bool {
+        !self
+            .parked_clients
+            .values()
+            .any(|client| private_buffer(&client.views, &client.resources, buffer))
+    }
+
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.client_state.width = width.clamp(10, 1000);
+        self.client_state.height = height.clamp(3, 500);
+
+        if let Some(view) = self.client_state.views.get_mut(&self.client_state.focus) {
             view.jump = None;
         }
     }
@@ -673,7 +764,11 @@ impl Session {
     }
 
     pub fn modified(&self) -> bool {
-        self.resources.modified()
+        self.client_state.resources.modified()
+            || self
+                .parked_clients
+                .values()
+                .any(|client| client.resources.modified())
             || self.buffers.values().any(|buffer| match buffer {
                 Buffer::Text(text) => text.modified(),
                 Buffer::Data { modified, .. } => *modified,
@@ -702,7 +797,7 @@ impl Session {
     fn refresh_context_plugin(&mut self, id: ViewId) -> Result<bool> {
         let Buffer::Data {
             kind, text_source, ..
-        } = &self.buffers[&self.views[&id].location.buffer]
+        } = &self.buffers[&self.client_state.views[&id].location.buffer]
         else {
             return Ok(false);
         };
@@ -712,7 +807,11 @@ impl Session {
             .as_ref()
             .map_or_default(|scripts| scripts.context_fields(kind, "refresh"));
         let ready = self.syntax_ready_for_context(source, &fields);
-        self.views.get_mut(&id).unwrap().context_refresh_pending = !ready;
+        self.client_state
+            .views
+            .get_mut(&id)
+            .unwrap()
+            .context_refresh_pending = !ready;
         if ready && fields.iter().any(|field| field.starts_with("text.")) {
             self.dispatch(id, "refresh", Value::Null)?;
             return Ok(true);
@@ -721,79 +820,112 @@ impl Session {
     }
 
     pub fn tick(&mut self) -> bool {
-        let outputs = self
-            .scripts
-            .as_mut()
-            .map(|scripts| scripts.poll_operations())
-            .unwrap_or_default();
+        let outputs = self.poll_plugin_operations();
         let operations_changed = !outputs.is_empty();
         for output in outputs {
-            let mut completions = output.completed_operations;
-            for request in output.requests {
-                let result = match request {
-                    HostRequest::Message { text } => {
-                        self.message = text;
-                        Ok(())
-                    }
-                    HostRequest::Yank { values, register } => {
-                        self.yank(values, register.unwrap_or('"'))
-                    }
-                    _ => Err(anyhow::anyhow!("background operation requires a view")),
-                };
-                if let Err(error) = result {
-                    for completion in &mut completions {
-                        completion.result = zess_plugin::OperationResult::Failed {
-                            message: format!("{error:#}"),
-                        };
-                    }
-                    self.message = format!("operation: {error:#}");
-                    break;
-                }
-            }
-            self.complete_operations(completions);
+            self.apply_plugin_operation(output);
         }
-        let patch_changed = self.poll_git_patch();
-        let source_changed = self.poll_diff_source();
+        let changes = self.poll_shared_changes();
+        self.tick_client(&changes) || operations_changed
+    }
+
+    pub(crate) fn poll_plugin_operations(&mut self) -> Vec<zess_plugin::PluginOutput> {
+        self.scripts
+            .as_mut()
+            .map_or_default(ScriptRuntime::poll_operations)
+    }
+
+    pub(crate) fn apply_plugin_operation(&mut self, output: zess_plugin::PluginOutput) {
+        let mut completions = output.completed_operations;
+        for request in output.requests {
+            let result = match request {
+                HostRequest::Message { text } => {
+                    self.client_state.message = text;
+                    Ok(())
+                }
+                HostRequest::Yank { values, register } => {
+                    self.yank(values, register.unwrap_or('"'))
+                }
+                _ => Err(anyhow::anyhow!("background operation requires a view")),
+            };
+            if let Err(error) = result {
+                for completion in &mut completions {
+                    completion.result = zess_plugin::OperationResult::Failed {
+                        message: format!("{error:#}"),
+                    };
+                }
+                self.client_state.message = format!("operation: {error:#}");
+                break;
+            }
+        }
+        self.complete_operations(completions);
+    }
+
+    pub(crate) fn poll_shared_changes(&mut self) -> SharedChanges {
+        let watch_error = self
+            .services
+            .borrow_mut()
+            .poll_changes()
+            .err()
+            .map(|error| format!("workspace watcher: {error:#}"));
+        let file_changed = self.poll_file_changes();
         let mut syntax_changed = false;
         for buffer in self.buffers.values_mut() {
             if let Some(text) = buffer.text() {
                 syntax_changed |= text.poll_syntax();
             }
         }
+        SharedChanges {
+            filesystem: self.services.borrow().fs_revision(),
+            file_changed,
+            syntax_changed,
+            watch_error,
+        }
+    }
+
+    pub(crate) fn tick_client(&mut self, shared: &SharedChanges) -> bool {
+        let config_changed = self.client_state.client_config_generation != self.generation;
+        if config_changed {
+            self.client_state.client_config_generation = self.generation;
+            let refresh = self.refresh_client_config();
+            if let Err(error) = refresh {
+                self.client_state.message = format!("configuration refresh: {error:#}");
+            }
+        }
+        if let Some(error) = &shared.watch_error {
+            self.client_state.message.clone_from(error);
+        }
+        if shared.file_changed
+            && let Err(error) = self.refresh_context_plugins()
+        {
+            self.client_state.message = format!("context plugin: {error:#}");
+        }
+        let patch_changed = self.poll_git_patch();
+        let source_changed = self.poll_diff_source();
+        let mut syntax_changed = shared.syntax_changed;
         let pending = self
+            .client_state
             .views
             .iter()
             .filter_map(|(&id, view)| view.context_refresh_pending.then_some(id))
             .collect::<Vec<_>>();
         for id in pending {
-            if self.views.get(&id).is_some() {
+            if self.client_state.views.get(&id).is_some() {
                 match self.refresh_context_plugin(id) {
                     Ok(refreshed) => syntax_changed |= refreshed,
                     Err(error) => {
-                        self.message = format!("context plugin: {error:#}");
+                        self.client_state.message = format!("context plugin: {error:#}");
                         syntax_changed = true;
                     }
                 }
             }
         }
         let geometry_changed = self.update_plugin_geometry();
-        let watch_error = match self.services.borrow_mut().poll_changes() {
-            Ok(()) => false,
-            Err(error) => {
-                self.message = format!("workspace watcher: {error:#}");
-                true
-            }
-        };
-        let file_changed = self.poll_file_changes();
-        if file_changed && let Err(error) = self.refresh_context_plugins() {
-            self.message = format!("context plugin: {error:#}");
-        }
-        let revision = self.services.borrow().fs_revision();
-        let changed = revision != self.fs_revision;
-        self.fs_revision = revision;
+        let changed = shared.filesystem != self.client_state.fs_revision;
+        self.client_state.fs_revision = shared.filesystem;
         self.tick_resources(changed);
         let mut notifications = Vec::new();
-        for (id, view) in self.views.iter_mut() {
+        for (id, view) in self.client_state.views.iter_mut() {
             let Buffer::Data { kind, .. } = &self.buffers[&view.location.buffer] else {
                 continue;
             };
@@ -822,7 +954,7 @@ impl Session {
             };
             match self.dispatch(id, "fs_changed", argument) {
                 Ok(()) => {
-                    if let Some(view) = self.views.get_mut(&id) {
+                    if let Some(view) = self.client_state.views.get_mut(&id) {
                         for (query, observation) in &mut view.observations {
                             if queries.contains(query) {
                                 observation.acknowledge();
@@ -831,12 +963,13 @@ impl Session {
                     }
                 }
                 Err(error) => {
-                    self.message = format!("filesystem refresh: {error:#}");
+                    self.client_state.message = format!("filesystem refresh: {error:#}");
                 }
             }
         }
         let now = Instant::now();
         let due = self
+            .client_state
             .views
             .iter()
             .filter_map(|(&id, view)| match view.wake_at {
@@ -845,19 +978,19 @@ impl Session {
             })
             .collect::<Vec<_>>();
         for id in &due {
-            self.views.get_mut(id).unwrap().wake_at = None;
+            self.client_state.views.get_mut(id).unwrap().wake_at = None;
             if let Err(error) = self.dispatch(*id, "tick", Value::Null) {
-                self.message = format!("plugin task: {error:#}");
+                self.client_state.message = format!("plugin task: {error:#}");
             }
         }
-        std::mem::take(&mut self.resources.workspace_changed)
-            || operations_changed
+        std::mem::take(&mut self.client_state.resources.workspace_changed)
+            || config_changed
             || geometry_changed
             || patch_changed
             || source_changed
             || syntax_changed
-            || watch_error
-            || file_changed
+            || shared.watch_error.is_some()
+            || shared.file_changed
             || changed
             || notified
             || !due.is_empty()
@@ -885,7 +1018,12 @@ impl Session {
                 {
                     self.open_directory(path)
                 } else {
-                    while self.views.parent(self.focus).is_some() {
+                    while self
+                        .client_state
+                        .views
+                        .parent(self.client_state.focus)
+                        .is_some()
+                    {
                         self.close_view(false)?;
                     }
                     let buffer = self.load_file(path)?;
@@ -893,7 +1031,7 @@ impl Session {
                 }
             })();
             if let Err(error) = result {
-                self.message = format!("error: {error:#}");
+                self.client_state.message = format!("error: {error:#}");
                 break;
             }
         }
@@ -907,8 +1045,8 @@ impl Session {
 
     fn add_buffer(&mut self, mut buffer: Buffer) -> BufferId {
         if let Some(text) = buffer.text() {
-            text.set_registers(self.registers.clone());
-            text.set_insert_history(self.insert_history.clone());
+            text.set_registers(self.client_state.registers.clone());
+            text.set_insert_history(self.client_state.insert_history.clone());
         }
         let id = self.id();
         self.buffers.insert(id, buffer);
@@ -916,26 +1054,28 @@ impl Session {
     }
 
     fn add_initial_view(&mut self, buffer: BufferId) {
-        self.focus = self.create_page(buffer);
-        self.layout = Some(Layout::Leaf(self.views.page_id(self.focus)));
+        self.client_state.focus = self.create_page(buffer);
+        self.client_state.layout = Some(Layout::Leaf(
+            self.client_state.views.page_id(self.client_state.focus),
+        ));
         self.remember_text();
     }
 
     fn remember_text(&mut self) {
-        let previous = self.last_text;
-        if let Some(view) = self.views.get(&self.focus)
-            && self.views.layer_content(view.id).is_none()
+        let previous = self.client_state.last_text;
+        if let Some(view) = self.client_state.views.get(&self.client_state.focus)
+            && self.client_state.views.layer_content(view.id).is_none()
             && matches!(
                 self.buffers.get(&view.location.buffer),
                 Some(Buffer::Text(_))
             )
         {
-            self.last_text = Some(view.location.buffer);
+            self.client_state.last_text = Some(view.location.buffer);
         }
-        if previous != self.last_text
+        if previous != self.client_state.last_text
             && let Err(error) = self.refresh_context_plugins()
         {
-            self.message = format!("context plugin: {error:#}");
+            self.client_state.message = format!("context plugin: {error:#}");
         }
     }
 
@@ -948,24 +1088,11 @@ impl Session {
     }
 
     fn is_switchable_buffer(&self, id: BufferId) -> bool {
-        !self.resources.fullscreen_documents.contains(&id)
-            && self
-                .buffers
-                .get(&id)
-                .is_some_and(|buffer| !buffer.is_preview())
-            && !self.views.values().any(|view| {
-                view.location.buffer == id && self.views.layer_content(view.id).is_some()
-            })
-            && !self.views.pages().any(|page| {
-                page.navigation.plugin.as_ref().is_some_and(|plugin| {
-                    plugin.buffers.contains(&id)
-                        || (plugin.origin.buffer == id
-                            && matches!(
-                                self.views.layer_content(page.main.id),
-                                Some(LayerContent::File)
-                            ))
-                })
-            })
+        self.buffers
+            .get(&id)
+            .is_some_and(|buffer| !buffer.is_preview())
+            && !private_buffer(&self.client_state.views, &self.client_state.resources, id)
+            && self.document_visible_to_client(id)
     }
 
     fn load_file(&mut self, path: &Path) -> Result<BufferId> {
@@ -1003,10 +1130,12 @@ impl Session {
             .contains(&buffer_id)
         {
             let id = self.id();
-            self.client_actions.push(zess_protocol::ClientAction {
-                id,
-                kind: zess_protocol::ClientActionKind::Open { buffer_id },
-            });
+            self.client_state
+                .client_actions
+                .push(zess_protocol::ClientAction {
+                    id,
+                    kind: zess_protocol::ClientActionKind::Open { buffer_id },
+                });
         }
     }
 
@@ -1034,27 +1163,31 @@ impl Session {
             argument: json!({"path": zess_platform::slash_separated_path(&path.to_string_lossy())}),
         };
         let id = self.id();
-        self.client_actions.push(zess_protocol::ClientAction {
-            id,
-            kind: zess_protocol::ClientActionKind::OpenPage { source },
-        });
+        self.client_state
+            .client_actions
+            .push(zess_protocol::ClientAction {
+                id,
+                kind: zess_protocol::ClientActionKind::OpenPage { source },
+            });
         Ok(())
     }
 
     fn switch_buffer(&mut self, buffer: BufferId) -> Result<()> {
-        self.switch_buffer_with(self.focus, buffer, Value::Null)
+        self.switch_buffer_with(self.client_state.focus, buffer, Value::Null)
     }
 
     fn ensure_buffer_switch_allowed(&self, view: ViewId) -> Result<()> {
         self.ensure_focus_allowed(view)?;
-        let source = match &self.help {
-            Some(help) if help.view == view => {
-                self.views.resolve_focus(help.source).unwrap_or(view)
-            }
+        let source = match &self.client_state.help {
+            Some(help) if help.view == view => self
+                .client_state
+                .views
+                .resolve_focus(help.source)
+                .unwrap_or(view),
             _ => view,
         };
         let source = self.preview_source(source).unwrap_or(source);
-        if self.views.parent(source).is_some() {
+        if self.client_state.views.parent(source).is_some() {
             bail!("close the current layer before switching buffers");
         }
         Ok(())
@@ -1071,15 +1204,19 @@ impl Session {
             bail!("buffer {buffer} is not a selectable editor buffer");
         }
         let target = self.preview_source(origin).unwrap_or(origin);
-        if origin == self.focus && target != origin {
+        if origin == self.client_state.focus && target != origin {
             let source = target;
             self.focus_view(source)?;
         }
-        self.close_plugin_navigation(self.views.page_id(target), false)?;
-        self.leave_page(self.views.page_id(target))?;
-        *self.views.navigation_mut(target) = navigation::History::default();
+        self.close_plugin_navigation(self.client_state.views.page_id(target), false)?;
+        self.leave_page(self.client_state.views.page_id(target))?;
+        *self.client_state.views.navigation_mut(target) = navigation::History::default();
         let retain_text = matches!(self.buffers[&buffer], Buffer::Data { .. });
-        let view = self.views.get_mut(&target).context("no active view")?;
+        let view = self
+            .client_state
+            .views
+            .get_mut(&target)
+            .context("no active view")?;
         let previous = view.location.buffer;
 
         if let Some(text) = self
@@ -1113,25 +1250,33 @@ impl Session {
             Some(Buffer::Text(_) | Buffer::Data { .. })
         ) {
             self.register_workspace_buffer(buffer);
-            if target == self.focus && self.projected_client_workspace().current != Some(buffer) {
+            if target == self.client_state.focus
+                && self.projected_client_workspace().current != Some(buffer)
+            {
                 let id = self.id();
-                self.client_actions.push(zess_protocol::ClientAction {
-                    id,
-                    kind: zess_protocol::ClientActionKind::Activate { buffer_id: buffer },
-                });
+                self.client_state
+                    .client_actions
+                    .push(zess_protocol::ClientAction {
+                        id,
+                        kind: zess_protocol::ClientActionKind::Activate { buffer_id: buffer },
+                    });
             }
             if previous != buffer
                 && matches!(self.buffers.get(&previous), Some(Buffer::Text(text)) if text.path().is_none() && !text.modified())
-                && !self.views.references_buffer(previous)
+                && !self.client_state.views.references_buffer(previous)
             {
-                self.buffers.remove(&previous);
+                if !self.retained_by_other_client(previous) {
+                    self.buffers.remove(&previous);
+                }
                 let id = self.id();
-                self.client_actions.push(zess_protocol::ClientAction {
-                    id,
-                    kind: zess_protocol::ClientActionKind::Forget {
-                        buffer_id: previous,
-                    },
-                });
+                self.client_state
+                    .client_actions
+                    .push(zess_protocol::ClientAction {
+                        id,
+                        kind: zess_protocol::ClientActionKind::Forget {
+                            buffer_id: previous,
+                        },
+                    });
             }
         }
         self.remember_text();
@@ -1144,9 +1289,9 @@ impl Session {
     }
 
     fn input_result(&mut self, key: &str) -> Result<()> {
-        self.message.clear();
+        self.client_state.message.clear();
         if let Err(error) = self.invalidate_prompt() {
-            self.message = format!("prompt: {error:#}");
+            self.client_state.message = format!("prompt: {error:#}");
             return Err(error);
         }
         self.cancel_clipboard_read("clipboard read cancelled by later input");
@@ -1154,9 +1299,9 @@ impl Session {
         let result = self.handle_input(key);
         if let Err(error) = &result {
             if self.active_prompt().is_none() {
-                self.cancel_text_command(self.focus);
+                self.cancel_text_command(self.client_state.focus);
             }
-            self.message = format!("error: {error:#}");
+            self.client_state.message = format!("error: {error:#}");
         }
         if !self.exiting() {
             let result = (|| -> Result<()> {
@@ -1164,8 +1309,8 @@ impl Session {
                     "input",
                     json!({
                         "key": key,
-                        "view_id": self.focus,
-                        "buffer_id": self.views[&self.focus].location.buffer,
+                        "view_id": self.client_state.focus,
+                        "buffer_id": self.client_state.views[&self.client_state.focus].location.buffer,
                     }),
                 )?;
                 let after = self.selection_snapshot();
@@ -1175,7 +1320,7 @@ impl Session {
                 Ok(())
             })();
             if let Err(error) = result {
-                self.message = format!("event: {error:#}");
+                self.client_state.message = format!("event: {error:#}");
                 return Err(error);
             }
         }
@@ -1183,21 +1328,21 @@ impl Session {
     }
 
     fn selection_snapshot(&mut self) -> Value {
-        let view = &self.views[&self.focus];
+        let view = &self.client_state.views[&self.client_state.focus];
         if let Some(text) = self
             .buffers
             .get_mut(&view.location.buffer)
             .and_then(Buffer::text)
         {
-            json!({"view_id":self.focus,"buffer_id":view.location.buffer,"cursors":text.selections(self.focus)})
+            json!({"view_id":self.client_state.focus,"buffer_id":view.location.buffer,"cursors":text.selections(self.client_state.focus)})
         } else if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
             let range = view
                 .location
                 .diff_selection
                 .rows(diff.index(view.location.diff_presentation));
-            json!({"view_id":self.focus,"buffer_id":view.location.buffer,"diff_selection":{"row": view.location.diff_selection.row(),"start_row":range.as_ref().map(|range| range.start()),"end_row":range.as_ref().map(|range| range.end())}})
+            json!({"view_id":self.client_state.focus,"buffer_id":view.location.buffer,"diff_selection":{"row": view.location.diff_selection.row(),"start_row":range.as_ref().map(std::ops::RangeInclusive::start),"end_row":range.as_ref().map(std::ops::RangeInclusive::end)}})
         } else {
-            json!({"view_id":self.focus,"buffer_id":view.location.buffer,"selection":view.location.selection})
+            json!({"view_id":self.client_state.focus,"buffer_id":view.location.buffer,"selection":view.location.selection})
         }
     }
 
@@ -1207,14 +1352,14 @@ impl Session {
         {
             let result = runtime.event(name, &argument)?;
             if let Ok(request) = serde_json::from_value::<HostRequest>(result) {
-                self.request(self.focus, request)?;
+                self.request(self.client_state.focus, request)?;
             }
         }
         Ok(())
     }
 
     fn cancel_text_command(&mut self, view: ViewId) {
-        let buffer = self.views[&view].location.buffer;
+        let buffer = self.client_state.views[&view].location.buffer;
         if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
             text.cancel_pending_command(view);
         }
@@ -1224,27 +1369,40 @@ impl Session {
         self.cancel_suspended_prompt()?;
         self.cancel_clipboard_read("clipboard input context changed");
         self.cancel_prompt()?;
-        self.cancel_text_command(self.focus);
-        self.views.get_mut(&self.focus).unwrap().register = RegisterInput::None;
-        self.views.get_mut(&self.focus).unwrap().jump = None;
-        self.views.get_mut(&self.focus).unwrap().count.clear();
-        self.key_sequence.clear();
+        self.cancel_text_command(self.client_state.focus);
+        self.client_state
+            .views
+            .get_mut(&self.client_state.focus)
+            .unwrap()
+            .register = RegisterInput::None;
+        self.client_state
+            .views
+            .get_mut(&self.client_state.focus)
+            .unwrap()
+            .jump = None;
+        self.client_state
+            .views
+            .get_mut(&self.client_state.focus)
+            .unwrap()
+            .count
+            .clear();
+        self.client_state.key_sequence.clear();
         self.close_help_overlay()?;
         self.cancel_prompt()
     }
 
     fn fullscreen_layer(&self) -> Option<ViewId> {
-        let mut id = match &self.help {
-            Some(help) => self.views.resolve_focus(help.source)?,
-            None => self.focus,
+        let mut id = match &self.client_state.help {
+            Some(help) => self.client_state.views.resolve_focus(help.source)?,
+            None => self.client_state.focus,
         };
         id = self.preview_source(id).unwrap_or(id);
         loop {
-            let view = self.views.get(&id)?;
-            if self.views.presentation(view.id) == LayerPresentation::Fullscreen {
+            let view = self.client_state.views.get(&id)?;
+            if self.client_state.views.presentation(view.id) == LayerPresentation::Fullscreen {
                 return Some(id);
             }
-            id = self.views.parent(view.id)?;
+            id = self.client_state.views.parent(view.id)?;
         }
     }
 
@@ -1252,20 +1410,20 @@ impl Session {
         let area = Rect {
             x: 0,
             y: 0,
-            width: self.width as usize,
-            height: self.height.saturating_sub(1) as usize,
+            width: self.client_state.width as usize,
+            height: self.client_state.height.saturating_sub(1) as usize,
         };
         let mut rectangles = Vec::new();
         if let Some(layer) = self.fullscreen_layer() {
-            rectangles.push((self.views.page_id(layer), area));
-        } else if let Some(layout) = &self.layout {
+            rectangles.push((self.client_state.views.page_id(layer), area));
+        } else if let Some(layout) = &self.client_state.layout {
             layout.page_rectangles(area, &mut rectangles);
         }
         rectangles
     }
 
     fn preview_area(&self, view: ViewId) -> Option<Rect> {
-        let page = self.views.page_id(view);
+        let page = self.client_state.views.page_id(view);
         self.visible_pages()
             .into_iter()
             .find(|(id, _)| *id == page)
@@ -1275,14 +1433,16 @@ impl Session {
     fn visible_rectangles(&self) -> Vec<(RenderTarget, Rect)> {
         let mut rectangles = Vec::new();
         for (page, area) in self.visible_pages() {
-            self.views.rectangles(page, area, &mut rectangles);
+            self.client_state
+                .views
+                .rectangles(page, area, &mut rectangles);
         }
         rectangles
     }
 
     fn update_plugin_geometry(&mut self) -> bool {
         let mut pending = Vec::new();
-        for (&id, view) in self.views.iter() {
+        for (&id, view) in self.client_state.views.iter() {
             if !matches!(self.buffers[&view.location.buffer], Buffer::Data { .. }) {
                 continue;
             }
@@ -1294,10 +1454,11 @@ impl Session {
         let mut changed = false;
         for (id, area) in pending {
             if let Err(error) = self.dispatch(id, "render", Value::Null) {
-                self.message = format!("plugin geometry: {error:#}");
+                self.client_state.message = format!("plugin geometry: {error:#}");
                 changed = true;
             } else {
                 changed |= self
+                    .client_state
                     .views
                     .get(&id)
                     .is_none_or(|view| view.preview_area == area);
@@ -1313,7 +1474,7 @@ impl Session {
                 if target == layer {
                     break;
                 }
-                let Some(parent) = self.views.parent(target) else {
+                let Some(parent) = self.client_state.views.parent(target) else {
                     bail!("close the fullscreen layer before switching views");
                 };
                 target = parent;
@@ -1324,37 +1485,45 @@ impl Session {
 
     fn focus_view(&mut self, view: ViewId) -> Result<()> {
         self.ensure_focus_allowed(view)?;
-        if self.focus != view {
+        if self.client_state.focus != view {
             self.cancel_input_context()?;
-            self.blur_diff(self.focus);
+            self.blur_diff(self.client_state.focus);
         }
-        anyhow::ensure!(self.views.contains_key(&view), "view no longer exists");
+        anyhow::ensure!(
+            self.client_state.views.contains_key(&view),
+            "view no longer exists"
+        );
         self.activate_view(view);
         Ok(())
     }
 
     fn activate_view(&mut self, view: ViewId) {
-        if self.focus != view {
-            self.key_sequence.clear();
+        if self.client_state.focus != view {
+            self.client_state.key_sequence.clear();
         }
-        self.focus = view;
-        let buffer = self.views[&view].location.buffer;
+        self.client_state.focus = view;
+        let buffer = self.client_state.views[&view].location.buffer;
         let workspace = self.projected_client_workspace();
         if workspace.buffers.contains(&buffer) && workspace.current != Some(buffer) {
             let id = self.id();
-            self.client_actions.push(zess_protocol::ClientAction {
-                id,
-                kind: zess_protocol::ClientActionKind::Activate { buffer_id: buffer },
-            });
+            self.client_state
+                .client_actions
+                .push(zess_protocol::ClientAction {
+                    id,
+                    kind: zess_protocol::ClientActionKind::Activate { buffer_id: buffer },
+                });
         }
         self.focus_diff(view);
-        self.views.activate_preview(view);
+        self.client_state.views.activate_preview(view);
     }
 
     fn prompts(&self) -> impl Iterator<Item = &Prompt> {
-        self.prompt
-            .iter()
-            .chain(self.help.iter().flat_map(|help| &help.suspended))
+        self.client_state.prompt.iter().chain(
+            self.client_state
+                .help
+                .iter()
+                .flat_map(|help| &help.suspended),
+        )
     }
 
     fn prompt_target_is_valid(&self, prompt: &Prompt) -> bool {
@@ -1382,12 +1551,13 @@ impl Session {
     }
 
     fn invalidate_prompt(&mut self) -> Result<()> {
-        if self.prompt.as_ref().is_some_and(|prompt| {
-            self.focus != prompt.target.view || !self.prompt_target_is_valid(prompt)
+        if self.client_state.prompt.as_ref().is_some_and(|prompt| {
+            self.client_state.focus != prompt.target.view || !self.prompt_target_is_valid(prompt)
         }) {
             self.cancel_prompt()?;
         }
         if self
+            .client_state
             .help
             .as_ref()
             .and_then(|help| help.suspended.as_ref())
@@ -1399,7 +1569,7 @@ impl Session {
     }
 
     fn cancel_prompt(&mut self) -> Result<()> {
-        let Some(mut prompt) = self.prompt.take() else {
+        let Some(mut prompt) = self.client_state.prompt.take() else {
             return Ok(());
         };
         let result = self.cancel_prompt_effects(&prompt);
@@ -1407,29 +1577,33 @@ impl Session {
             && self.prompt_target_exists(&prompt)
         {
             prompt.error = Some(format!("{error:#}"));
-            self.prompt = Some(prompt);
+            self.client_state.prompt = Some(prompt);
         }
         result
     }
 
     fn prompt_target_exists(&self, prompt: &Prompt) -> bool {
-        self.views
+        self.client_state
+            .views
             .get(&prompt.target.view)
             .is_some_and(|view| view.location.buffer == prompt.target.buffer)
     }
 
     fn cancel_prompt_effects(&mut self, prompt: &Prompt) -> Result<()> {
-        self.key_sequence.clear();
+        self.client_state.key_sequence.clear();
         self.restore_prompt(prompt);
         if !self.prompt_target_exists(prompt) {
             return Ok(());
         }
         match &prompt.kind {
             PromptKind::Filter(_) => {
-                let previous = self.views[&prompt.target.view].location.mode.clone();
+                let previous = self.client_state.views[&prompt.target.view]
+                    .location
+                    .mode
+                    .clone();
                 let result = self.set_mode(prompt.target.view, "normal");
                 if result.is_err()
-                    && let Some(view) = self.views.get_mut(&prompt.target.view)
+                    && let Some(view) = self.client_state.views.get_mut(&prompt.target.view)
                     && view.location.buffer == prompt.target.buffer
                 {
                     view.location.mode = previous;
@@ -1453,7 +1627,12 @@ impl Session {
     }
 
     fn cancel_suspended_prompt(&mut self) -> Result<()> {
-        let Some(mut prompt) = self.help.as_mut().and_then(|help| help.suspended.take()) else {
+        let Some(mut prompt) = self
+            .client_state
+            .help
+            .as_mut()
+            .and_then(|help| help.suspended.take())
+        else {
             return Ok(());
         };
         let result = self.cancel_prompt_effects(&prompt);
@@ -1461,10 +1640,10 @@ impl Session {
             && self.prompt_target_exists(&prompt)
         {
             prompt.error = Some(format!("{error:#}"));
-            if let Some(help) = &mut self.help {
+            if let Some(help) = &mut self.client_state.help {
                 help.suspended = Some(prompt);
             } else {
-                self.prompt = Some(prompt);
+                self.client_state.prompt = Some(prompt);
             }
         }
         result
@@ -1472,6 +1651,7 @@ impl Session {
 
     fn cancel_prompt_for_view(&mut self, view: ViewId) -> Result<()> {
         if self
+            .client_state
             .prompt
             .as_ref()
             .is_some_and(|prompt| prompt.target.view == view)
@@ -1479,6 +1659,7 @@ impl Session {
             self.cancel_prompt()?;
         }
         if self
+            .client_state
             .help
             .as_ref()
             .and_then(|help| help.suspended.as_ref())
@@ -1502,7 +1683,7 @@ impl Session {
                 }
             }
             PromptKind::DiffSearch(search) => {
-                if let Some(view) = self.views.get_mut(&prompt.target.view)
+                if let Some(view) = self.client_state.views.get_mut(&prompt.target.view)
                     && view.location.buffer == prompt.target.buffer
                 {
                     search.restore(view);
@@ -1516,13 +1697,14 @@ impl Session {
     }
 
     fn active_prompt(&self) -> Option<&Prompt> {
-        self.prompt
+        self.client_state
+            .prompt
             .as_ref()
-            .filter(|prompt| prompt.target.view == self.focus)
+            .filter(|prompt| prompt.target.view == self.client_state.focus)
     }
 
     fn buffer_event_target(&self, view: ViewId) -> ViewId {
-        if self.buffers[&self.views[&view].location.buffer].is_preview() {
+        if self.buffers[&self.client_state.views[&view].location.buffer].is_preview() {
             return self.preview_source(view).unwrap_or(view);
         }
         view
@@ -1530,15 +1712,16 @@ impl Session {
 
     fn command_buffer_kind(&self, view: ViewId) -> Option<&str> {
         let target = self.buffer_event_target(view);
-        self.buffers[&self.views[&target].location.buffer].plugin_kind()
+        self.buffers[&self.client_state.views[&target].location.buffer].plugin_kind()
     }
 
     fn key_context(&self) -> (SmallVec<[&str; 4]>, &str) {
-        self.view_key_context(self.focus)
+        self.view_key_context(self.client_state.focus)
     }
 
     fn view_key_context(&self, id: ViewId) -> (SmallVec<[&str; 4]>, &str) {
         if let Some(prompt) = self
+            .client_state
             .prompt
             .as_ref()
             .filter(|prompt| prompt.target.view == id)
@@ -1555,7 +1738,7 @@ impl Session {
                 (smallvec!["global"], "prompt")
             };
         }
-        let view = &self.views[&id];
+        let view = &self.client_state.views[&id];
         let (mut scopes, mode) = match &self.buffers[&view.location.buffer] {
             Buffer::Text(text) | Buffer::Snapshot { text, .. } => {
                 (smallvec!["global", "text"], text.view(id).mode())
@@ -1588,20 +1771,22 @@ impl Session {
     }
 
     fn command_count(&self) -> CommandCount {
-        let view = &self.views[&self.focus];
+        let view = &self.client_state.views[&self.client_state.focus];
         match &self.buffers[&view.location.buffer] {
             Buffer::Text(text)
             | Buffer::Snapshot { text, .. }
-            | Buffer::PreviewText { text, .. } => text.view(self.focus).command_count(),
+            | Buffer::PreviewText { text, .. } => {
+                text.view(self.client_state.focus).command_count()
+            }
             _ => view.count,
         }
     }
 
     fn synchronize_key_sequence(&mut self) {
-        if self.key_sequence.keys().is_empty() {
+        if self.client_state.key_sequence.keys().is_empty() {
             return;
         }
-        let mut sequence = std::mem::take(&mut self.key_sequence);
+        let mut sequence = std::mem::take(&mut self.client_state.key_sequence);
         {
             let (scopes, mode) = self.key_context();
             if let Some(runtime) = &self.scripts {
@@ -1610,18 +1795,25 @@ impl Session {
                 sequence.clear();
             }
         }
-        self.key_sequence = sequence;
+        self.client_state.key_sequence = sequence;
     }
 
     fn handle_input(&mut self, key: &str) -> Result<()> {
-        if matches!(self.views[&self.focus].register, RegisterInput::Selecting) {
+        if matches!(
+            self.client_state.views[&self.client_state.focus].register,
+            RegisterInput::Selecting
+        ) {
             let key = if matches!(key, "space" | "Space") {
                 " "
             } else {
                 key
             };
             let mut characters = key.chars();
-            let view = self.views.get_mut(&self.focus).unwrap();
+            let view = self
+                .client_state
+                .views
+                .get_mut(&self.client_state.focus)
+                .unwrap();
             view.register = if let (Some(character), None) = (characters.next(), characters.next())
             {
                 RegisterInput::Selected(character)
@@ -1631,16 +1823,21 @@ impl Session {
             };
             return Ok(());
         }
-        if self.views[&self.focus].jump.is_some() {
+        if self.client_state.views[&self.client_state.focus]
+            .jump
+            .is_some()
+        {
             return self.item_jump_input(key);
         }
-        if self.help.is_none() && self.prompt.is_none() {
-            let buffer = self.views[&self.focus].location.buffer;
+        if self.client_state.help.is_none() && self.client_state.prompt.is_none() {
+            let buffer = self.client_state.views[&self.client_state.focus]
+                .location
+                .buffer;
             if self
                 .buffers
                 .get_mut(&buffer)
                 .and_then(Buffer::text)
-                .is_some_and(|text| text.has_pending_input(self.focus))
+                .is_some_and(|text| text.has_pending_input(self.client_state.focus))
             {
                 return self.text_input(key);
             }
@@ -1653,7 +1850,7 @@ impl Session {
             .filter(u8::is_ascii_digit)
             .map(|digit| digit - b'0');
         let match_key = if key == " " { "space" } else { key };
-        let mut sequence = std::mem::take(&mut self.key_sequence);
+        let mut sequence = std::mem::take(&mut self.client_state.key_sequence);
         let (allows_count, resolution, previous_state) = {
             let (scopes, mode) = self.key_context();
             let (resolution, previous) = sequence.advance(
@@ -1666,48 +1863,70 @@ impl Session {
             );
             (matches!(mode, "normal" | "select"), resolution, previous)
         };
-        self.key_sequence = sequence;
-        if self.help.is_none() && self.active_prompt().is_none() && allows_count {
-            if let Some(digit) = digit {
-                let continuation = !self.command_count().is_empty();
-                let starts_count = digit != 0 && matches!(&resolution, KeyResolution::Unbound);
-                if continuation || starts_count {
-                    self.key_sequence = previous_state;
-                    let buffer = self.views[&self.focus].location.buffer;
-                    if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
-                        text.push_command_count(self.focus, digit);
-                    } else {
-                        self.views.get_mut(&self.focus).unwrap().count.push(digit);
-                    }
-                    return Ok(());
+        self.client_state.key_sequence = sequence;
+        if self.client_state.help.is_none()
+            && self.active_prompt().is_none()
+            && allows_count
+            && let Some(digit) = digit
+        {
+            let continuation = !self.command_count().is_empty();
+            let starts_count = digit != 0 && matches!(&resolution, KeyResolution::Unbound);
+            if continuation || starts_count {
+                self.client_state.key_sequence = previous_state;
+                let buffer = self.client_state.views[&self.client_state.focus]
+                    .location
+                    .buffer;
+                if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
+                    text.push_command_count(self.client_state.focus, digit);
+                } else {
+                    self.client_state
+                        .views
+                        .get_mut(&self.client_state.focus)
+                        .unwrap()
+                        .count
+                        .push(digit);
                 }
+                return Ok(());
             }
         }
         match resolution {
             KeyResolution::Command(command) => {
-                self.key_sequence.clear();
+                self.client_state.key_sequence.clear();
                 self.execute_command(&command, json!({}))
             }
             KeyResolution::Prefix => Ok(()),
             KeyResolution::Unbound => {
                 let was_pending = !previous_state.keys().is_empty();
-                self.views.get_mut(&self.focus).unwrap().register = RegisterInput::None;
-                self.views.get_mut(&self.focus).unwrap().count.clear();
-                self.key_sequence.clear();
+                self.client_state
+                    .views
+                    .get_mut(&self.client_state.focus)
+                    .unwrap()
+                    .register = RegisterInput::None;
+                self.client_state
+                    .views
+                    .get_mut(&self.client_state.focus)
+                    .unwrap()
+                    .count
+                    .clear();
+                self.client_state.key_sequence.clear();
                 if was_pending {
-                    self.cancel_text_command(self.focus);
+                    self.cancel_text_command(self.client_state.focus);
                     return Ok(());
                 }
                 if self.active_prompt().is_some() {
                     return self.prompt_input(key);
                 }
-                self.cancel_text_command(self.focus);
-                let buffer = self.views[&self.focus].location.buffer;
+                self.cancel_text_command(self.client_state.focus);
+                let buffer = self.client_state.views[&self.client_state.focus]
+                    .location
+                    .buffer;
                 if self
                     .buffers
                     .get_mut(&buffer)
                     .and_then(Buffer::text)
-                    .is_some_and(|text| text.view(self.focus).text_mode() == TextMode::Insert)
+                    .is_some_and(|text| {
+                        text.view(self.client_state.focus).text_mode() == TextMode::Insert
+                    })
                 {
                     self.text_input(key)?;
                 }
@@ -1717,52 +1936,56 @@ impl Session {
     }
 
     fn text_input(&mut self, key: &str) -> Result<()> {
-        let buffer = self.views[&self.focus].location.buffer;
+        let buffer = self.client_state.views[&self.client_state.focus]
+            .location
+            .buffer;
         let effect = self
             .buffers
             .get_mut(&buffer)
             .and_then(Buffer::text)
             .context("command requires a text buffer")?
-            .input_text(self.focus, key)?;
+            .input_text(self.client_state.focus, key)?;
         self.text_effect(effect)
     }
 
     fn text_effect(&mut self, effect: TextEffect) -> Result<()> {
-        self.text_effect_for(self.focus, effect)
+        self.text_effect_for(self.client_state.focus, effect)
     }
 
     fn text_effect_for(&mut self, origin: ViewId, effect: TextEffect) -> Result<()> {
         if let Some(text) = effect.clipboard {
-            self.clipboard_writes.push(text);
+            self.client_state.clipboard_writes.push(text);
         }
         if let Some(text) = effect.primary_clipboard {
-            self.primary_clipboard_writes.push(text);
+            self.client_state.primary_clipboard_writes.push(text);
         }
         if let Some(read) = effect.clipboard_read {
             self.cancel_clipboard_read("clipboard read superseded");
             let id = self.id();
-            let operation_id = self.current_operation.clone();
+            let operation_id = self.client_state.current_operation.clone();
             if let Some(operation_id) = &operation_id {
-                self.pending_operations.insert(operation_id.clone());
+                self.client_state
+                    .pending_operations
+                    .insert(operation_id.clone());
             }
-            self.clipboard_read = Some(ClipboardReadRequest {
+            self.client_state.clipboard_read = Some(ClipboardReadRequest {
                 id,
                 view: origin,
-                buffer: self.views[&origin].location.buffer,
+                buffer: self.client_state.views[&origin].location.buffer,
                 operation: read,
                 operation_id,
             });
         }
         if let Some(message) = effect.message {
-            self.message = message;
+            self.client_state.message = message;
         }
         if let Some(prompt) = effect.prompt {
-            self.prompt = Some(Prompt {
+            self.client_state.prompt = Some(Prompt {
                 kind: PromptKind::Text(prompt),
                 text: String::new(),
                 target: PromptTarget {
                     view: origin,
-                    buffer: self.views[&origin].location.buffer,
+                    buffer: self.client_state.views[&origin].location.buffer,
                 },
                 completion: None,
                 error: None,
@@ -1777,7 +2000,7 @@ impl Session {
 
     fn yank(&mut self, values: Vec<String>, register: char) -> Result<()> {
         let count = values.len();
-        let clipboard = self.registers.write(register, values)?;
+        let clipboard = self.client_state.registers.write(register, values)?;
         let mut effect = TextEffect {
             message: Some(format!("yanked {count} selection(s)")),
             ..TextEffect::default()
@@ -1794,11 +2017,11 @@ impl Session {
         &mut self,
         mut write: impl FnMut(String) -> Result<()>,
     ) -> bool {
-        let writes = std::mem::take(&mut self.clipboard_writes);
+        let writes = std::mem::take(&mut self.client_state.clipboard_writes);
         let requested = !writes.is_empty();
         for text in writes {
             if let Err(error) = write(text) {
-                self.message = format!("clipboard: {error:#}");
+                self.client_state.message = format!("clipboard: {error:#}");
             }
         }
         requested
@@ -1808,18 +2031,19 @@ impl Session {
         &mut self,
         mut write: impl FnMut(String) -> Result<()>,
     ) -> bool {
-        let writes = std::mem::take(&mut self.primary_clipboard_writes);
+        let writes = std::mem::take(&mut self.client_state.primary_clipboard_writes);
         let requested = !writes.is_empty();
         for text in writes {
             if let Err(error) = write(text) {
-                self.message = format!("clipboard: {error:#}");
+                self.client_state.message = format!("clipboard: {error:#}");
             }
         }
         requested
     }
 
     pub(crate) fn clipboard_request(&self) -> Option<(u64, bool)> {
-        self.clipboard_read
+        self.client_state
+            .clipboard_read
             .as_ref()
             .map(|request| (request.id, request.operation.register == '*'))
     }
@@ -1830,11 +2054,11 @@ impl Session {
         text: Option<String>,
         error: Option<String>,
     ) {
-        let Some(request) = self.clipboard_read.take() else {
+        let Some(request) = self.client_state.clipboard_read.take() else {
             return;
         };
         if request.id != id {
-            self.clipboard_read = Some(request);
+            self.client_state.clipboard_read = Some(request);
             return;
         }
         let ClipboardReadRequest {
@@ -1850,8 +2074,9 @@ impl Session {
             }
             let text = text.context("no data returned")?;
             anyhow::ensure!(
-                self.focus == view
+                self.client_state.focus == view
                     && self
+                        .client_state
                         .views
                         .get(&view)
                         .is_some_and(|current| current.location.buffer == buffer),
@@ -1865,18 +2090,18 @@ impl Session {
                 .context("clipboard buffer no longer exists")?
                 .complete_clipboard_read(view, read, text)?;
             if let Err(error) = self.text_effect(effect) {
-                self.message = format!("clipboard applied; refresh: {error:#}");
+                self.client_state.message = format!("clipboard applied; refresh: {error:#}");
             }
             let after = self.selection_snapshot();
             if before != after
                 && let Err(error) = self.emit_event("selection-changed", after)
             {
-                self.message = format!("event: {error:#}");
+                self.client_state.message = format!("event: {error:#}");
             }
             Ok(())
         })();
         if let Err(error) = &result {
-            self.message = format!("clipboard: {error:#}");
+            self.client_state.message = format!("clipboard: {error:#}");
         }
         if let Some(operation_id) = operation_id {
             let outcome = match result {
@@ -1890,7 +2115,7 @@ impl Session {
     }
 
     fn cancel_clipboard_read(&mut self, reason: &str) {
-        if let Some(request) = self.clipboard_read.take()
+        if let Some(request) = self.client_state.clipboard_read.take()
             && let Some(operation_id) = request.operation_id
         {
             self.finish_operation(
@@ -1903,7 +2128,7 @@ impl Session {
     }
 
     fn prompt_input(&mut self, key: &str) -> Result<()> {
-        let prompt = self.prompt.as_mut().unwrap();
+        let prompt = self.client_state.prompt.as_mut().unwrap();
         let value = if key == "space" { " " } else { key };
         if value.chars().count() == 1 && !value.contains(['\n', '\r']) {
             prompt.insert_text(value);
@@ -1914,7 +2139,7 @@ impl Session {
     }
 
     fn update_prompt(&mut self) -> Result<()> {
-        if let Some(prompt) = &self.prompt
+        if let Some(prompt) = &self.client_state.prompt
             && let PromptKind::MiniBuffer { purpose, .. } = &prompt.kind
         {
             let query = prompt.query().is_some();
@@ -1924,13 +2149,13 @@ impl Session {
                 json!({"purpose":purpose,"text":prompt.text}),
             );
             if query {
-                self.prompt.as_mut().unwrap().error =
+                self.client_state.prompt.as_mut().unwrap().error =
                     result.err().map(|error| format!("{error:#}"));
                 return Ok(());
             }
             return result;
         }
-        if let Some(prompt) = &self.prompt
+        if let Some(prompt) = &self.client_state.prompt
             && let PromptKind::Text(kind) = &prompt.kind
         {
             let buffer = prompt.target.buffer;
@@ -1942,10 +2167,14 @@ impl Session {
                 .preview_prompt(prompt.target.view, *kind, &prompt.text)?;
             return self.text_effect(effect);
         }
-        if let Some(prompt) = &self.prompt
+        if let Some(prompt) = &self.client_state.prompt
             && let PromptKind::DiffSearch(search) = &prompt.kind
         {
-            let view = self.views.get_mut(&prompt.target.view).unwrap();
+            let view = self
+                .client_state
+                .views
+                .get_mut(&prompt.target.view)
+                .unwrap();
             search.restore(view);
             if !prompt.text.is_empty() {
                 let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
@@ -1963,7 +2192,7 @@ impl Session {
             }
             return Ok(());
         }
-        if let Some(prompt) = &self.prompt
+        if let Some(prompt) = &self.client_state.prompt
             && let PromptKind::Filter(kind) = prompt.kind
         {
             let view = prompt.target.view;
@@ -1971,10 +2200,12 @@ impl Session {
                 kind,
                 text: prompt.text.clone(),
             };
-            if prompt.error.is_some() || self.views[&view].location.filter.query() == &query {
+            if prompt.error.is_some()
+                || self.client_state.views[&view].location.filter.query() == &query
+            {
                 return Ok(());
             }
-            let buffer = self.views[&view].location.buffer;
+            let buffer = self.client_state.views[&view].location.buffer;
             let result = if let Buffer::Items {
                 display,
                 help_context,
@@ -1983,7 +2214,7 @@ impl Session {
             {
                 match zess_filter::Filter::compile(&query, zess_filter::Case::Insensitive) {
                     Ok(filter) => {
-                        let target = self.views.get_mut(&view).unwrap();
+                        let target = self.client_state.views.get_mut(&view).unwrap();
                         target.location.filter = filter;
                         target.location.selection = ItemSelection::default();
                         target.location.scroll = 0;
@@ -1998,13 +2229,18 @@ impl Session {
             match result {
                 Ok(()) => {
                     if !matches!(self.buffers[&buffer], Buffer::Items { .. }) {
-                        self.views.get_mut(&view).unwrap().location.filter =
+                        self.client_state
+                            .views
+                            .get_mut(&view)
+                            .unwrap()
+                            .location
+                            .filter =
                             zess_filter::Filter::compile(&query, zess_filter::Case::Sensitive)?;
                     }
-                    self.prompt.as_mut().unwrap().error = None;
+                    self.client_state.prompt.as_mut().unwrap().error = None;
                 }
                 Err(error) => {
-                    self.prompt.as_mut().unwrap().error = Some(format!("{error:#}"));
+                    self.client_state.prompt.as_mut().unwrap().error = Some(format!("{error:#}"));
                 }
             }
         }
@@ -2020,13 +2256,14 @@ impl Session {
                 .get("text")
                 .and_then(Value::as_str)
                 .context("prompt.insert-text requires text")?;
-            self.prompt
+            self.client_state
+                .prompt
                 .as_mut()
                 .context("prompt no longer exists")?
                 .insert_text(text);
             return self.update_prompt();
         }
-        let Some(mut prompt) = self.prompt.take() else {
+        let Some(mut prompt) = self.client_state.prompt.take() else {
             return Ok(());
         };
         let command = if prompt.query().is_some() {
@@ -2056,7 +2293,7 @@ impl Session {
                     );
                     if let Err(error) = &result {
                         prompt.error = Some(format!("{error:#}"));
-                        self.prompt = Some(prompt);
+                        self.client_state.prompt = Some(prompt);
                     }
                     return result;
                 }
@@ -2076,14 +2313,21 @@ impl Session {
                         }
                         if let Err(error) = zess_filter::Filter::compile_smart_regex(&prompt.text) {
                             prompt.error = Some(error.to_string());
-                            self.prompt = Some(prompt);
+                            self.client_state.prompt = Some(prompt);
                             return Err(error.into());
                         }
                         let origin = prompt.target.view;
                         let source = self.preview_source(origin).unwrap_or(origin);
                         self.focus_view(source)?;
                         let argument = json!({"pattern":prompt.text});
-                        if self.views.page(source).navigation.plugin.is_some() {
+                        if self
+                            .client_state
+                            .views
+                            .page(source)
+                            .navigation
+                            .plugin
+                            .is_some()
+                        {
                             self.navigate(
                                 source,
                                 Navigation::Push {
@@ -2107,14 +2351,18 @@ impl Session {
                             Ok(effect) => effect,
                             Err(error) => {
                                 prompt.error = Some(format!("{error:#}"));
-                                self.prompt = Some(prompt);
+                                self.client_state.prompt = Some(prompt);
                                 return Err(error);
                             }
                         };
                         self.text_effect(effect)?;
                     }
                     PromptKind::DiffSearch(search) => {
-                        let view = self.views.get_mut(&prompt.target.view).unwrap();
+                        let view = self
+                            .client_state
+                            .views
+                            .get_mut(&prompt.target.view)
+                            .unwrap();
                         let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer]
                         else {
                             bail!("search requires a diff")
@@ -2133,12 +2381,14 @@ impl Session {
                                 Ok(None) => {}
                                 Err(error) => {
                                     prompt.error = Some(format!("{error:#}"));
-                                    self.prompt = Some(prompt);
+                                    self.client_state.prompt = Some(prompt);
                                     return Err(error);
                                 }
                             }
                         }
-                        self.registers.set_search_pattern(prompt.text.clone());
+                        self.client_state
+                            .registers
+                            .set_search_pattern(prompt.text.clone());
                     }
                     PromptKind::Filter(_) => self.set_mode(prompt.target.view, "normal")?,
                     PromptKind::MiniBuffer { .. } => unreachable!(),
@@ -2170,7 +2420,7 @@ impl Session {
                             &mut prompt.text,
                             &mut prompt.completion,
                             direction,
-                            usize::from(self.width),
+                            usize::from(self.client_state.width),
                         );
                     });
                 }
@@ -2243,18 +2493,18 @@ impl Session {
             }
             _ => {}
         }
-        self.prompt = Some(prompt);
+        self.client_state.prompt = Some(prompt);
         self.update_prompt()
     }
 
     fn set_mode(&mut self, view: ViewId, mode: &str) -> Result<()> {
-        self.key_sequence.clear();
+        self.client_state.key_sequence.clear();
         self.cancel_prompt_for_view(view)?;
-        let buffer = self.views[&view].location.buffer;
+        let buffer = self.client_state.views[&view].location.buffer;
         if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
             text.set_mode(view, mode)?;
         }
-        let target = self.views.get_mut(&view).unwrap();
+        let target = self.client_state.views.get_mut(&view).unwrap();
         target.jump = None;
         target.count.clear();
         target.register = RegisterInput::None;
@@ -2268,7 +2518,7 @@ impl Session {
         if target.location.mode == ViewMode::Filter {
             let query = target.location.filter.query();
             let text = query.text.clone();
-            self.prompt = Some(Prompt {
+            self.client_state.prompt = Some(Prompt {
                 kind: PromptKind::Filter(query.kind),
                 cursor: text.len(),
                 text,
@@ -2284,7 +2534,7 @@ impl Session {
     }
 
     fn effective_view_options(&self, id: ViewId, kind: &str) -> Value {
-        let overrides = &self.views[&id].location.options;
+        let overrides = &self.client_state.views[&id].location.options;
         self.scripts.as_ref().map_or_else(
             || Value::Object(overrides.as_object().cloned().unwrap_or_default()),
             |runtime| runtime.view_options_with_overrides(kind, overrides.as_object()),
@@ -2338,7 +2588,7 @@ impl Session {
         argument: Value,
         propagate: bool,
     ) -> Result<()> {
-        let Some(view) = self.views.get(&id) else {
+        let Some(view) = self.client_state.views.get(&id) else {
             return Ok(());
         };
         let Buffer::Data {
@@ -2398,9 +2648,11 @@ impl Session {
             .as_mut()
             .context("plugin runtime unavailable; fix configuration and :config-reload")?
             .dispatch(&kind, &input)?;
-        self.pending_operations.extend(output.pending_operations);
+        self.client_state
+            .pending_operations
+            .extend(output.pending_operations);
         let mut completions = output.completed_operations;
-        let view = self.views.get_mut(&id).unwrap();
+        let view = self.client_state.views.get_mut(&id).unwrap();
         if matches!(event, "init" | "view_entered") {
             view.location.config_generation = Some(self.generation);
         }
@@ -2432,7 +2684,7 @@ impl Session {
         if let Some(queries) = output.watches {
             let observed = Self::observe_queries(
                 &mut self.services.borrow_mut(),
-                &mut self.views.get_mut(&id).unwrap().observations,
+                &mut self.client_state.views.get_mut(&id).unwrap().observations,
                 queries,
             );
             if let Err(error) = observed {
@@ -2447,6 +2699,7 @@ impl Session {
         }
         for request in output.requests {
             if self
+                .client_state
                 .views
                 .get(&id)
                 .is_none_or(|view| view.location.buffer != buffer)
@@ -2467,7 +2720,7 @@ impl Session {
         self.complete_operations(completions);
         if changed && propagate {
             let mut siblings = Vec::new();
-            for (&other, view) in self.views.iter() {
+            for (&other, view) in self.client_state.views.iter() {
                 if other != id && view.location.buffer == buffer {
                     siblings.push(other);
                 }
@@ -2483,7 +2736,7 @@ impl Session {
     }
 
     fn reinitialize_plugin_view(&mut self, id: ViewId) -> Result<()> {
-        let Some(view) = self.views.get_mut(&id) else {
+        let Some(view) = self.client_state.views.get_mut(&id) else {
             return Ok(());
         };
         let buffer = view.location.buffer;
@@ -2493,20 +2746,27 @@ impl Session {
         let argument = argument.clone();
         let selection = view.location.selection.clone();
         let filtered = !view.location.filter.is_empty();
-        if self.views.child(id).is_none() {
-            self.views.get_mut(&id).unwrap().location.memories.clear();
+        if self.client_state.views.child(id).is_none() {
+            self.client_state
+                .views
+                .get_mut(&id)
+                .unwrap()
+                .location
+                .memories
+                .clear();
         }
-        self.views.get_mut(&id).unwrap().location.mode = ViewMode::Normal;
+        self.client_state.views.get_mut(&id).unwrap().location.mode = ViewMode::Normal;
         self.dispatch(id, "init", argument)?;
         if filtered
             && self
+                .client_state
                 .views
                 .get(&id)
                 .is_some_and(|view| view.location.buffer == buffer)
         {
             self.dispatch(id, "filter_changed", Value::Null)?;
         }
-        if let Some(view) = self.views.get_mut(&id)
+        if let Some(view) = self.client_state.views.get_mut(&id)
             && view.location.buffer == buffer
             && selection != view.location.selection
             && view
@@ -2530,7 +2790,7 @@ impl Session {
     }
 
     fn enter_plugin_view(&mut self, id: ViewId, argument: Value) -> Result<()> {
-        let location = &self.views[&id].location;
+        let location = &self.client_state.views[&id].location;
         if location
             .config_generation
             .is_some_and(|generation| generation != self.generation)
@@ -2546,14 +2806,15 @@ impl Session {
     }
 
     fn request(&mut self, view: ViewId, request: HostRequest) -> Result<()> {
-        let page = self.views.page_id(view);
+        let page = self.client_state.views.page_id(view);
         let request = match request {
             HostRequest::PreviewGroup { ref panes, .. }
                 if !panes.is_empty()
                     && panes
                         .iter()
                         .all(|pane| matches!(pane, PreviewPane::Surface { loading: true, .. }))
-                    && self.buffers[&self.views[&view].location.buffer].plugin_kind()
+                    && self.buffers[&self.client_state.views[&view].location.buffer]
+                        .plugin_kind()
                         == Some("git") =>
             {
                 // The terminal uses these placeholders to lay out the pending resource preview.
@@ -2573,13 +2834,13 @@ impl Session {
                 focus,
             } => self.show_preview_group(page, panes, layout, focus)?,
             HostRequest::PreviewPending => {
-                let page = self.views.page_id(view);
-                if let Some(previews) = self.views.previews_mut(page) {
+                let page = self.client_state.views.page_id(view);
+                if let Some(previews) = self.client_state.views.previews_mut(page) {
                     previews.publication = pages::PreviewPublication::Pending;
                 }
             }
             HostRequest::ConfigurePreview { header, key_scope } => {
-                if let Some(previews) = self.views.previews_mut(page) {
+                if let Some(previews) = self.client_state.views.previews_mut(page) {
                     for slot in &mut previews.members {
                         match &mut slot.content {
                             pages::SlotContent::Surface(surface) => {
@@ -2603,14 +2864,14 @@ impl Session {
                 argument,
             } => {
                 let target = self.buffer_event_target(view);
-                if !matches!(&self.buffers[&self.views[&target].location.buffer], Buffer::Data {kind:current,..} if *current==kind)
+                if !matches!(&self.buffers[&self.client_state.views[&target].location.buffer], Buffer::Data {kind:current,..} if *current==kind)
                 {
                     bail!("command requires a {kind} buffer");
                 }
                 self.dispatch(target, &event, argument)?;
             }
             HostRequest::Schedule { after_ms } => {
-                self.views.get_mut(&view).unwrap().wake_at =
+                self.client_state.views.get_mut(&view).unwrap().wake_at =
                     Some(Instant::now() + Duration::from_millis(after_ms.clamp(10, 60_000)));
             }
             HostRequest::FocusText { buffer_id, line } => {
@@ -2620,8 +2881,10 @@ impl Session {
                 ) {
                     bail!("source text buffer no longer exists");
                 }
-                let existing = self.views.iter().find_map(|(&id, view)| {
-                    if view.location.buffer != buffer_id || self.views.parent(view.id).is_some() {
+                let existing = self.client_state.views.iter().find_map(|(&id, view)| {
+                    if view.location.buffer != buffer_id
+                        || self.client_state.views.parent(view.id).is_some()
+                    {
                         return None;
                     }
                     Some(id)
@@ -2636,20 +2899,22 @@ impl Session {
                     .get_mut(&buffer_id)
                     .and_then(Buffer::text)
                     .unwrap()
-                    .goto_line(self.focus, line);
+                    .goto_line(self.client_state.focus, line);
                 self.remember_text();
             }
-            HostRequest::Message { text } => self.message = text,
+            HostRequest::Message { text } => self.client_state.message = text,
             HostRequest::Yank { values, register } => {
-                let register = register.unwrap_or(match &self.views[&view].register {
-                    RegisterInput::Selected(register) => *register,
-                    RegisterInput::None | RegisterInput::Selecting => '"',
-                });
+                let register =
+                    register.unwrap_or_else(|| match &self.client_state.views[&view].register {
+                        RegisterInput::Selected(register) => *register,
+                        RegisterInput::None | RegisterInput::Selecting => '"',
+                    });
                 self.yank(values, register)?;
             }
             HostRequest::SetMode { mode } => self.set_mode(view, &mode)?,
             HostRequest::ConfigureView { options } => {
-                let kind = self.buffers[&self.views[&view].location.buffer].plugin_kind();
+                let kind =
+                    self.buffers[&self.client_state.views[&view].location.buffer].plugin_kind();
                 self.scripts
                     .as_ref()
                     .context("plugin runtime unavailable")?
@@ -2657,7 +2922,8 @@ impl Session {
                 let Value::Object(options) = options else {
                     unreachable!("view options were validated as an object");
                 };
-                self.views
+                self.client_state
+                    .views
                     .get_mut(&view)
                     .unwrap()
                     .location
@@ -2668,8 +2934,8 @@ impl Session {
             }
             HostRequest::OpenFile { path, line } => {
                 let path = self.plugin_file_path(&path)?;
-                let existing = self.views.iter().find_map(|(&id, view)| {
-                    if self.views.parent(view.id).is_some() {
+                let existing = self.client_state.views.iter().find_map(|(&id, view)| {
+                    if self.client_state.views.parent(view.id).is_some() {
                         return None;
                     }
                     match &self.buffers[&view.location.buffer] {
@@ -2679,7 +2945,7 @@ impl Session {
                 });
                 let buffer = if let Some(existing) = existing {
                     self.focus_view(existing)?;
-                    self.views[&existing].location.buffer
+                    self.client_state.views[&existing].location.buffer
                 } else {
                     self.ensure_buffer_switch_allowed(view)?;
                     let buffer = self.load_file(&path)?;
@@ -2688,7 +2954,7 @@ impl Session {
                     buffer
                 };
                 if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
-                    text.goto_line(self.focus, line);
+                    text.goto_line(self.client_state.focus, line);
                 }
                 self.remember_text();
             }
@@ -2706,13 +2972,16 @@ impl Session {
                 text,
                 inline,
             } => {
-                if self.views.child(view).is_some() {
+                if self.client_state.views.child(view).is_some() {
                     bail!("view already has a layer");
                 }
                 self.focus_view(view)?;
                 self.cancel_input_context()?;
-                let view = self.focus;
-                anyhow::ensure!(self.views.child(view).is_none(), "view already has a layer");
+                let view = self.client_state.focus;
+                anyhow::ensure!(
+                    self.client_state.views.child(view).is_none(),
+                    "view already has a layer"
+                );
                 let text = TextBuffer::with_capabilities(
                     &text,
                     self.services.borrow().file_system(),
@@ -2720,7 +2989,7 @@ impl Session {
                 );
                 let buffer = self.add_buffer(Buffer::Text(text));
                 let child = self.create_page(buffer);
-                self.views.attach_layer(
+                self.client_state.views.attach_layer(
                     child,
                     LayerAttachment {
                         parent: view,
@@ -2746,7 +3015,7 @@ impl Session {
                 confirmation,
             } => {
                 anyhow::ensure!(
-                    view == self.focus,
+                    view == self.client_state.focus,
                     "minibuffer input requires the focused view"
                 );
                 let input = if purpose == "find" {
@@ -2754,7 +3023,7 @@ impl Session {
                 } else {
                     MiniBufferInput::Text
                 };
-                self.prompt = Some(Prompt {
+                self.client_state.prompt = Some(Prompt {
                     kind: PromptKind::MiniBuffer {
                         purpose,
                         confirmation,
@@ -2765,12 +3034,12 @@ impl Session {
                     text,
                     target: PromptTarget {
                         view,
-                        buffer: self.views[&view].location.buffer,
+                        buffer: self.client_state.views[&view].location.buffer,
                     },
                     completion: None,
                     error: None,
                 });
-                self.key_sequence.clear();
+                self.client_state.key_sequence.clear();
             }
             HostRequest::Preview {
                 path,
@@ -2785,28 +3054,41 @@ impl Session {
     }
 
     fn open_plugin(&mut self, origin: ViewId, kind: &str, argument: Value) -> Result<()> {
-        if self.views.page(origin).navigation.root_kind.as_deref() == Some(kind)
+        if self
+            .client_state
+            .views
+            .page(origin)
+            .navigation
+            .root_kind
+            .as_deref()
+            == Some(kind)
             && (argument.is_null() || argument.as_object().is_some_and(serde_json::Map::is_empty))
         {
             return Ok(());
         }
         let text_source =
-            self.plugin_text_source(kind, Some(self.views[&origin].location.buffer))?;
+            self.plugin_text_source(kind, Some(self.client_state.views[&origin].location.buffer))?;
         let source = self.preview_source(origin).unwrap_or(origin);
-        if origin == self.focus && source != origin {
+        if origin == self.client_state.focus && source != origin {
             self.focus_view(source)?;
         }
         self.open_plugin_navigation(source, kind, argument, text_source)
     }
 
     fn split(&mut self, origin: ViewId, axis: Axis) -> Result<()> {
-        if self.help.as_ref().is_some_and(|help| help.view == origin) {
+        if self
+            .client_state
+            .help
+            .as_ref()
+            .is_some_and(|help| help.view == origin)
+        {
             return self.help_command(HelpCommand::Pin);
         }
         self.ensure_buffer_switch_allowed(origin)?;
         self.cancel_input_context()?;
         let source = origin;
         let view = self
+            .client_state
             .views
             .get(&source)
             .context("source view no longer exists")?;
@@ -2814,21 +3096,31 @@ impl Session {
         let location = view.location.clone();
         let buffer = location.buffer;
         let target = self.create_page(buffer);
-        if self.views.main(self.views.page_id(source)) == source {
-            self.views.navigation_mut(target).root_kind =
-                self.views.page(source).navigation.root_kind.clone();
+        if self
+            .client_state
+            .views
+            .main(self.client_state.views.page_id(source))
+            == source
+        {
+            self.client_state.views.navigation_mut(target).root_kind = self
+                .client_state
+                .views
+                .page(source)
+                .navigation
+                .root_kind
+                .clone();
         }
-        let view = self.views.get_mut(&target).unwrap();
+        let view = self.client_state.views.get_mut(&target).unwrap();
         view.location = location;
         if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
             text.clone_view(source, target);
         }
-        self.layout.as_mut().unwrap().split(
-            self.views.page_id(source),
-            self.views.page_id(target),
+        self.client_state.layout.as_mut().unwrap().split(
+            self.client_state.views.page_id(source),
+            self.client_state.views.page_id(target),
             axis,
         );
-        self.blur_diff(self.focus);
+        self.blur_diff(self.client_state.focus);
         self.activate_view(target);
         self.dispatch(target, "view_cloned", json!({"source_view":source}))?;
         Ok(())
@@ -2843,16 +3135,16 @@ impl Session {
                 RenderTarget::Surface { .. } => None,
             })
             .collect::<Vec<_>>();
-        let mut root = self.focus;
+        let mut root = self.client_state.focus;
         while !leaves.contains(&root)
-            && let Some(parent) = self.views.parent(root)
+            && let Some(parent) = self.client_state.views.parent(root)
         {
             root = parent;
         }
         let current = leaves.iter().position(|id| *id == root).unwrap_or(0);
         let mut target =
             leaves[(current as isize + delta).rem_euclid(leaves.len() as isize) as usize];
-        while let Some(layer) = self.views.child(target) {
+        while let Some(layer) = self.client_state.views.child(target) {
             target = layer;
         }
         self.focus_view(target)?;
@@ -2869,15 +3161,15 @@ impl Session {
                 RenderTarget::Surface { .. } => None,
             })
             .collect::<Vec<_>>();
-        let mut root = self.focus;
+        let mut root = self.client_state.focus;
         while !rectangles.iter().any(|(id, _)| *id == root)
-            && let Some(parent) = self.views.parent(root)
+            && let Some(parent) = self.client_state.views.parent(root)
         {
             root = parent;
         }
         let target = direction.adjacent(root, &rectangles);
         if let Some(mut target) = target {
-            while let Some(layer) = self.views.child(target) {
+            while let Some(layer) = self.client_state.views.child(target) {
                 target = layer;
             }
             self.focus_view(target)?;
@@ -2892,61 +3184,69 @@ impl Session {
             "view is not a workspace buffer"
         );
         let id = self.id();
-        self.client_actions.push(zess_protocol::ClientAction {
-            id,
-            kind: zess_protocol::ClientActionKind::Close {
-                buffer_id: buffer,
-                force,
-            },
-        });
+        self.client_state
+            .client_actions
+            .push(zess_protocol::ClientAction {
+                id,
+                kind: zess_protocol::ClientActionKind::Close {
+                    buffer_id: buffer,
+                    force,
+                },
+            });
         Ok(())
     }
 
     fn close_view(&mut self, force: bool) -> Result<()> {
-        if self.help.is_some() {
+        if self.client_state.help.is_some() {
             return self.help_command(HelpCommand::Close);
         }
-        let page = self.views.page_id(self.focus);
-        if let Some(mut child) = self.views.layer_in_page(page) {
-            while let Some(next) = self.views.child(child) {
+        let page = self.client_state.views.page_id(self.client_state.focus);
+        if let Some(mut child) = self.client_state.views.layer_in_page(page) {
+            while let Some(next) = self.client_state.views.child(child) {
                 child = next;
             }
             self.focus_view(child)?;
             return self.close_view(force);
         }
-        let id = self.views.main(page);
+        let id = self.client_state.views.main(page);
         if self.close_plugin_navigation(page, force)? {
             return Ok(());
         }
-        let buffer = self.views[&id].location.buffer;
-        if self.views.parent(id).is_none()
+        let buffer = self.client_state.views[&id].location.buffer;
+        if self.client_state.views.parent(id).is_none()
             && self.projected_client_workspace().buffers.contains(&buffer)
         {
             return self.request_workspace_close(buffer, force);
         }
-        let return_to = self.views[&id]
+        let return_to = self.client_state.views[&id]
             .return_to
-            .and_then(|target| self.views.resolve_focus(target))
+            .and_then(|target| self.client_state.views.resolve_focus(target))
             .map(|mut target| {
-                while let Some(parent) = self.views.parent(target) {
+                while let Some(parent) = self.client_state.views.parent(target) {
                     target = parent;
                 }
                 target
             });
-        let view = &self.views[&id];
-        if (self.views.parent(view.id).is_none()
-            || matches!(self.views.layer_content(view.id), Some(LayerContent::File)))
+        let view = &self.client_state.views[&id];
+        if (self.client_state.views.parent(view.id).is_none()
+            || matches!(
+                self.client_state.views.layer_content(view.id),
+                Some(LayerContent::File)
+            ))
             && !force
             && matches!(&self.buffers[&view.location.buffer], Buffer::Text(text) if text.modified())
         {
             bail!("unsaved buffer; :w or :q!");
         }
         self.leave_page(page)?;
-        let view = &self.views[&id];
+        let view = &self.client_state.views[&id];
         let buffer = view.location.buffer;
-        if let Some(parent) = self.views.parent(view.id) {
-            if matches!(self.views.layer_content(view.id), Some(LayerContent::File)) {
-                self.views.detach_layer(id);
+        if let Some(parent) = self.client_state.views.parent(view.id) {
+            if matches!(
+                self.client_state.views.layer_content(view.id),
+                Some(LayerContent::File)
+            ) {
+                self.client_state.views.detach_layer(id);
                 self.retire_page(page)?;
                 self.remove_file_watch(buffer);
                 self.buffers.remove(&buffer);
@@ -2954,7 +3254,7 @@ impl Session {
                 self.remember_text();
                 return Ok(());
             }
-            let purpose = match &self.views.layer_content(view.id) {
+            let purpose = match &self.client_state.views.layer_content(view.id) {
                 Some(LayerContent::Draft { purpose }) => purpose.clone(),
                 _ => unreachable!("a draft layer must have a purpose"),
             };
@@ -2964,7 +3264,8 @@ impl Session {
                 .and_then(Buffer::text)
                 .unwrap()
                 .text();
-            self.views
+            self.client_state
+                .views
                 .get_mut(&parent)
                 .unwrap()
                 .location
@@ -2981,7 +3282,7 @@ impl Session {
                     "plugin runtime unavailable; draft retained in the layer until :config-reload succeeds"
                 );
             }
-            self.views.detach_layer(id);
+            self.client_state.views.detach_layer(id);
             self.retire_page(page)?;
             self.remove_file_watch(buffer);
             self.buffers.remove(&buffer);
@@ -2989,8 +3290,12 @@ impl Session {
             return Ok(());
         }
         self.retire_page(page)?;
-        self.layout = self.layout.take().and_then(|layout| layout.remove(page));
-        if self.layout.is_none() {
+        self.client_state.layout = self
+            .client_state
+            .layout
+            .take()
+            .and_then(|layout| layout.remove(page));
+        if self.client_state.layout.is_none() {
             let buffer = self
                 .projected_client_workspace()
                 .current
@@ -2998,13 +3303,18 @@ impl Session {
             self.add_initial_view(buffer);
         } else {
             let mut leaves = Vec::new();
-            self.layout.as_ref().unwrap().leaves(&mut leaves);
+            self.client_state
+                .layout
+                .as_ref()
+                .unwrap()
+                .leaves(&mut leaves);
             let mut focus = return_to
                 .filter(|id| {
-                    self.views.contains_key(id) && leaves.contains(&self.views.page_id(*id))
+                    self.client_state.views.contains_key(id)
+                        && leaves.contains(&self.client_state.views.page_id(*id))
                 })
                 .unwrap_or_else(|| self.first_layout_view());
-            while let Some(layer) = self.views.child(focus) {
+            while let Some(layer) = self.client_state.views.child(focus) {
                 focus = layer;
             }
             self.activate_view(focus);
@@ -3014,40 +3324,53 @@ impl Session {
     }
 
     fn close_view_from(&mut self, origin: ViewId, force: bool) -> Result<()> {
-        if origin == self.focus {
+        if origin == self.client_state.focus {
             return self.close_view(force);
         }
-        let page = self.views.page_id(origin);
+        let page = self.client_state.views.page_id(origin);
         if self.close_plugin_navigation(page, force)? {
             return Ok(());
         }
-        let buffer = self.views[&origin].location.buffer;
+        let buffer = self.client_state.views[&origin].location.buffer;
         self.request_workspace_close(buffer, force)
     }
 
     fn forget_workspace_buffer(&mut self, buffer: BufferId, replacement: BufferId) {
-        let pages: Vec<_> = self.views.pages().map(|page| page.main.id).collect();
+        let pages: Vec<_> = self
+            .client_state
+            .views
+            .pages()
+            .map(|page| page.main.id)
+            .collect();
         for page in pages {
-            self.views
+            self.client_state
+                .views
                 .navigation_mut(page)
                 .replace_buffer(buffer, replacement);
         }
         let text_replacement =
             matches!(self.buffers.get(&replacement), Some(Buffer::Text(_))).then_some(replacement);
-        for value in self.buffers.values_mut() {
+        let retained = self.retained_by_other_client(buffer);
+        for (&id, value) in &mut self.buffers {
             if let Buffer::Data { text_source, .. } = value
                 && *text_source == Some(buffer)
+                && (!retained || self.client_state.views.references_buffer(id))
             {
                 *text_source = text_replacement;
             }
         }
-        self.client_workspace.buffers.retain(|id| *id != buffer);
-        self.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer));
-        if self.last_text == Some(buffer) {
-            self.last_text = text_replacement;
+        self.client_state
+            .client_workspace
+            .buffers
+            .retain(|id| *id != buffer);
+        self.client_state.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer));
+        if self.client_state.last_text == Some(buffer) {
+            self.client_state.last_text = text_replacement;
         }
-        self.remove_file_watch(buffer);
-        self.buffers.remove(&buffer);
+        if !retained {
+            self.remove_file_watch(buffer);
+            self.buffers.remove(&buffer);
+        }
     }
 
     fn discard_scratch(&mut self, buffer: BufferId, replacement: BufferId) -> Result<()> {
@@ -3065,7 +3388,7 @@ impl Session {
             "replacement document is no longer in the workspace"
         );
         let mut views = Vec::new();
-        for (id, view) in self.views.iter_mut() {
+        for (id, view) in self.client_state.views.iter_mut() {
             if view.location.buffer == buffer {
                 view.replace_location(ViewLocation::new(replacement));
                 views.push(id);
@@ -3079,14 +3402,15 @@ impl Session {
         for id in views {
             text.ensure_view(id);
         }
-        if self.client_workspace.current == Some(buffer) {
-            self.client_workspace
+        if self.client_state.client_workspace.current == Some(buffer) {
+            self.client_state
+                .client_workspace
                 .apply(&zess_protocol::ClientActionKind::Open {
                     buffer_id: replacement,
                 });
-            self.client_workspace.current = Some(replacement);
+            self.client_state.client_workspace.current = Some(replacement);
         }
-        self.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Open { buffer_id } | zess_protocol::ClientActionKind::Activate { buffer_id } if buffer_id == buffer));
+        self.client_state.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Open { buffer_id } | zess_protocol::ClientActionKind::Activate { buffer_id } if buffer_id == buffer));
         self.forget_workspace_buffer(buffer, replacement);
         Ok(())
     }
@@ -3099,6 +3423,7 @@ impl Session {
         force: bool,
     ) -> Result<BufferId> {
         let index = self
+            .client_state
             .client_actions
             .iter()
             .position(|action| {
@@ -3110,9 +3435,9 @@ impl Session {
                         })
             })
             .context("close request is no longer pending")?;
-        self.client_actions.remove(index);
+        self.client_state.client_actions.remove(index);
         anyhow::ensure!(
-            self.client_workspace.buffers.contains(&buffer),
+            self.client_state.client_workspace.buffers.contains(&buffer),
             "buffer is no longer in the workspace"
         );
         if !force
@@ -3124,36 +3449,38 @@ impl Session {
         {
             bail!("unsaved buffer; :w or :q!");
         }
-        let replacement = match replacement {
-            Some(id) => {
-                anyhow::ensure!(
-                    id != buffer && self.client_workspace.buffers.contains(&id),
-                    "replacement buffer is not in the workspace"
-                );
-                id
-            }
-            None => {
-                anyhow::ensure!(
-                    self.client_workspace.buffers.len() == 1,
-                    "replacement buffer is required"
-                );
-                let text = TextBuffer::with_capabilities(
-                    "",
-                    self.services.borrow().file_system(),
-                    self.syntax_provider.clone(),
-                );
-                let id = self.add_buffer(Buffer::Text(text));
-                self.client_workspace.buffers.push(id);
-                id
-            }
+        let replacement = if let Some(id) = replacement {
+            anyhow::ensure!(
+                id != buffer && self.client_state.client_workspace.buffers.contains(&id),
+                "replacement buffer is not in the workspace"
+            );
+            id
+        } else {
+            anyhow::ensure!(
+                self.client_state.client_workspace.buffers.len() == 1,
+                "replacement buffer is required"
+            );
+            let text = TextBuffer::with_capabilities(
+                "",
+                self.services.borrow().file_system(),
+                self.syntax_provider.clone(),
+            );
+            let id = self.add_buffer(Buffer::Text(text));
+            self.client_state.client_workspace.buffers.push(id);
+            id
         };
         let views: Vec<_> = self
+            .client_state
             .views
             .values()
             .filter(|view| {
                 view.location.buffer == buffer
-                    && self.views.parent(view.id).is_none()
-                    && self.views.main(self.views.page_id(view.id)) == view.id
+                    && self.client_state.views.parent(view.id).is_none()
+                    && self
+                        .client_state
+                        .views
+                        .main(self.client_state.views.page_id(view.id))
+                        == view.id
             })
             .map(|view| view.id)
             .collect();
@@ -3161,21 +3488,27 @@ impl Session {
             self.focus_view(view)?;
             self.switch_buffer(replacement)?;
         }
-        self.client_workspace.current = Some(replacement);
+        self.client_state.client_workspace.current = Some(replacement);
         self.forget_workspace_buffer(buffer, replacement);
         Ok(replacement)
     }
 
     fn projected_client_workspace(&self) -> zess_protocol::ClientWorkspace {
-        let mut workspace = self.client_workspace.clone();
-        for action in &self.client_actions {
+        let mut workspace = self.client_state.client_workspace.clone();
+        for action in &self.client_state.client_actions {
             workspace.apply(&action.kind);
         }
         workspace
     }
 
-    fn client_exit(&mut self, action_id: u64, buffer: BufferId) -> Result<()> {
+    fn client_exit(
+        &mut self,
+        action_id: u64,
+        buffer: BufferId,
+        policy: zess_plugin::OnClientExit,
+    ) -> Result<()> {
         let (index, force) = self
+            .client_state
             .client_actions
             .iter()
             .enumerate()
@@ -3188,19 +3521,24 @@ impl Session {
                 _ => None,
             })
             .context("quit request is no longer pending")?;
-        self.client_actions.remove(index);
-        self.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer));
+        self.client_state.client_actions.remove(index);
+        self.client_state.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer));
         anyhow::ensure!(
-            force || !self.modified(),
+            force || policy == zess_plugin::OnClientExit::Keep || !self.modified(),
             "unsaved buffers; save them before quitting"
         );
         Ok(())
     }
 
     fn refresh_context_plugins(&mut self) -> Result<()> {
-        let ids = self.views.iter().map(|(&id, _)| id).collect::<Vec<_>>();
+        let ids = self
+            .client_state
+            .views
+            .iter()
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
         for id in ids {
-            if self.views.get(&id).is_some() {
+            if self.client_state.views.get(&id).is_some() {
                 self.refresh_context_plugin(id)?;
             }
         }
@@ -3214,7 +3552,12 @@ impl Session {
                 Buffer::Data { kind, modified, .. } => Some((kind.as_str(), *modified)),
                 _ => None,
             })
-            .chain(self.resources.plugin_buffers())
+            .chain(self.client_state.resources.plugin_buffers())
+            .chain(
+                self.parked_clients
+                    .values()
+                    .flat_map(|client| client.resources.plugin_buffers()),
+            )
     }
 
     fn build_runtime(&self, with_config: bool) -> Result<ScriptRuntime> {
@@ -3268,25 +3611,32 @@ impl Session {
                 );
             }
         }
-        let locations = self.views.values().map(|view| &view.location).chain(
-            self.views
-                .pages()
-                .flat_map(|page| page.navigation.locations()),
-        );
-        for location in locations {
-            let kind = self.buffers[&location.buffer].plugin_kind();
-            if let Some(kind) = kind {
-                let overrides = location
-                    .options
-                    .as_object()
-                    .context("view options must be an object")?;
-                let options = runtime.view_options_with_overrides(kind, Some(overrides));
-                runtime.validate_view_options_value(Some(kind), &options)?;
-            } else {
-                runtime.validate_view_options_value(None, &location.options)?;
+        for (views, resources) in
+            std::iter::once((&self.client_state.views, &self.client_state.resources)).chain(
+                self.parked_clients
+                    .values()
+                    .map(|client| (&client.views, &client.resources)),
+            )
+        {
+            let locations = views
+                .values()
+                .map(|view| &view.location)
+                .chain(views.pages().flat_map(|page| page.navigation.locations()));
+            for location in locations {
+                let kind = self.buffers[&location.buffer].plugin_kind();
+                if let Some(kind) = kind {
+                    let overrides = location
+                        .options
+                        .as_object()
+                        .context("view options must be an object")?;
+                    let options = runtime.view_options_with_overrides(kind, Some(overrides));
+                    runtime.validate_view_options_value(Some(kind), &options)?;
+                } else {
+                    runtime.validate_view_options_value(None, &location.options)?;
+                }
             }
+            resources.validate_view_options(&runtime)?;
         }
-        self.resources.validate_view_options(&runtime)?;
         let mut modes = vec![
             "normal".to_owned(),
             "select".into(),
@@ -3319,17 +3669,64 @@ impl Session {
         self.close_help_overlay().context("reload failed")?;
         self.scripts = Some(runtime);
         self.generation += 1;
-        self.key_sequence.clear();
-        self.refresh_help_buffers();
-        for view in self.views.values_mut() {
-            view.wake_at = None;
-            view.observations.clear();
+        self.client_state.client_config_generation = self.generation;
+        self.reset_client_config();
+        Ok(())
+    }
+
+    fn refresh_client_config(&mut self) -> Result<()> {
+        self.close_help_overlay()?;
+        self.reset_client_config();
+        let resource_refresh = self.reload_resource_pages();
+        self.reconfigure_client_views()?;
+        resource_refresh
+    }
+
+    fn reconfigure_client_views(&mut self) -> Result<()> {
+        self.cancel_input_context()
+            .context("could not reset input after installing the configuration")?;
+        let ids = self
+            .client_state
+            .views
+            .iter()
+            .filter_map(|(&id, view)| {
+                matches!(self.buffers[&view.location.buffer], Buffer::Data { .. }).then_some(id)
+            })
+            .collect::<Vec<_>>();
+        for id in ids {
+            let Some(kind) = self
+                .client_state
+                .views
+                .get(&id)
+                .and_then(|view| self.buffers[&view.location.buffer].plugin_kind())
+            else {
+                continue;
+            };
+            let refreshed = if self
+                .scripts
+                .as_ref()
+                .is_some_and(|runtime| runtime.is_native_buffer(kind))
+            {
+                self.dispatch(id, "render", Value::Null)
+            } else {
+                self.reinitialize_plugin_view(id)
+            };
+            refreshed.context("could not refresh a view after installing the configuration")?;
         }
         Ok(())
     }
 
+    fn reset_client_config(&mut self) {
+        self.client_state.key_sequence.clear();
+        self.refresh_help_buffers();
+        for view in self.client_state.views.values_mut() {
+            view.wake_at = None;
+            view.observations.clear();
+        }
+    }
+
     pub fn command(&mut self, command: &str) -> Result<()> {
-        self.message.clear();
+        self.client_state.message.clear();
         let (name, argument) = command
             .trim()
             .split_once(char::is_whitespace)
@@ -3344,7 +3741,7 @@ impl Session {
             .resolve_command_line(name)
             .and_then(|name| self.execute_command(&name, json!({"argument":argument.trim()})));
         if result.is_err() && self.active_prompt().is_none() {
-            self.cancel_text_command(self.focus);
+            self.cancel_text_command(self.client_state.focus);
         }
         result
     }

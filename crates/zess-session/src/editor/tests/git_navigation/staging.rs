@@ -209,13 +209,14 @@ fn diff_side(
 }
 
 fn selected_diff_row(session: &mut Session, content: &str) {
-    let view = session.focus;
-    let buffer = session.views[&view].location.buffer;
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff")
     };
     let row = diff.raw.lines().position(|line| line == content).unwrap();
     let selection = &mut session
+        .client_state
         .views
         .get_mut(&view)
         .unwrap()
@@ -226,9 +227,9 @@ fn selected_diff_row(session: &mut Session, content: &str) {
 }
 
 fn finish_patch(session: &mut Session) {
-    wait_until(session, |session| session.git_patch.is_none());
+    wait_until(session, |session| session.client_state.git_patch.is_none());
     settle(session);
-    assert_eq!(session.message, "Git index updated");
+    assert_eq!(session.client_state.message, "Git index updated");
 }
 
 #[test]
@@ -237,10 +238,10 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("Enter");
     settle(&mut session);
-    assert_ne!(session.focus, source);
+    assert_ne!(session.client_state.focus, source);
     session
         .execute_command("diff.select-hunk", json!({}))
         .unwrap();
@@ -261,9 +262,10 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
     );
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
-    assert_ne!(session.focus, source);
+    assert_ne!(session.client_state.focus, source);
     assert!(
         session
+            .client_state
             .views
             .page(source)
             .previews
@@ -283,7 +285,7 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
     session.input("Esc");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
 }
 
 #[test]
@@ -329,19 +331,19 @@ fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
     settle(&mut session);
     session.input("Enter");
     settle(&mut session);
-    let target = session.focus;
-    let buffer = session.views[&target].location.buffer;
+    let target = session.client_state.focus;
+    let buffer = session.client_state.views[&target].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff")
     };
     let blocks = diff.index.blocks.clone();
     assert_eq!(blocks.len(), 2);
     assert!(matches!(
-        session.views[&target].location.diff_selection,
+        session.client_state.views[&target].location.diff_selection,
         diff::Selection::Block { .. }
     ));
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .rows(&diff.index)
@@ -350,7 +352,7 @@ fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
     );
     session.input("j");
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
@@ -359,7 +361,7 @@ fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
     );
     session.input("{");
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
@@ -368,12 +370,12 @@ fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
     );
     session.input("a");
     assert!(matches!(
-        session.views[&target].location.diff_selection,
+        session.client_state.views[&target].location.diff_selection,
         diff::Selection::Line { .. }
     ));
     session.input("l");
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
@@ -383,13 +385,13 @@ fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
     session.input("v");
     session.input("j");
     session.input("Esc");
-    assert_eq!(session.focus, target);
+    assert_eq!(session.client_state.focus, target);
     assert!(matches!(
-        session.views[&target].location.diff_selection,
+        session.client_state.views[&target].location.diff_selection,
         diff::Selection::Line { .. }
     ));
     session.input("Esc");
-    assert_ne!(session.focus, target);
+    assert_ne!(session.client_state.focus, target);
 }
 
 #[test]
@@ -407,10 +409,12 @@ fn a_failed_index_update_leaves_the_diff_available_for_retry() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
     assert_eq!(
-        session.message,
+        session.client_state.message,
         format!(
             "git apply: fatal: Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",
             fixture.0.join(".git/index.lock").display()
@@ -418,7 +422,9 @@ fn a_failed_index_update_leaves_the_diff_available_for_retry() {
     );
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert!(matches!(
-        session.buffers[&session.views[&session.focus].location.buffer],
+        session.buffers[&session.client_state.views[&session.client_state.focus]
+            .location
+            .buffer],
         Buffer::PreviewDiff { .. }
     ));
     fs::remove_file(fixture.0.join(".git/index.lock")).unwrap();
@@ -464,17 +470,19 @@ fn diff_source_edits_use_an_independent_file_layer_and_saving_keeps_it_open() {
     let (fixture, path) = repository();
     fs::write(&path, "historical\nfirst addition\nsecond addition\n").unwrap();
     let mut session = fixture.session(std::slice::from_ref(&path));
-    let original = session.views[&session.focus].location.buffer;
+    let original = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("Enter");
-    let diff_view = session.focus;
-    let diff_buffer = session.views[&diff_view].location.buffer;
+    let diff_view = session.client_state.focus;
+    let diff_buffer = session.client_state.views[&diff_view].location.buffer;
     selected_diff_row(&mut session, "+second addition");
     session.input("e");
-    let editor = session.focus;
-    let buffer = session.views[&editor].location.buffer;
+    let editor = session.client_state.focus;
+    let buffer = session.client_state.views[&editor].location.buffer;
     assert_ne!(editor, diff_view);
     assert_ne!(buffer, original);
     let Buffer::Text(text) = &session.buffers[&buffer] else {
@@ -485,16 +493,27 @@ fn diff_source_edits_use_an_independent_file_layer_and_saving_keeps_it_open() {
         session.input(key);
     }
     session.command("write").unwrap();
-    assert_eq!(session.focus, editor);
+    assert_eq!(session.client_state.focus, editor);
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "historical\nfirst addition\n!second addition\n"
     );
     session.command("quit").unwrap();
-    assert_eq!(session.focus, diff_view);
-    assert_eq!(session.views[&diff_view].location.buffer, diff_buffer);
+    assert_eq!(session.client_state.focus, diff_view);
+    assert_eq!(
+        session.client_state.views[&diff_view].location.buffer,
+        diff_buffer
+    );
     assert!(!session.buffers.contains_key(&buffer));
-    assert!(session.views.page(source).previews.as_ref().is_some());
+    assert!(
+        session
+            .client_state
+            .views
+            .page(source)
+            .previews
+            .as_ref()
+            .is_some()
+    );
     let Buffer::Text(text) = &session.buffers[&original] else {
         panic!("expected original editor")
     };
@@ -509,10 +528,10 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
     session.command("git").unwrap();
     settle(&mut session);
     session.input("Enter");
-    let target = session.focus;
-    let buffer = session.views[&target].location.buffer;
+    let target = session.client_state.focus;
+    let buffer = session.client_state.views[&target].location.buffer;
     selected_diff_row(&mut session, "+first addition");
-    let initial = session.views[&target]
+    let initial = session.client_state.views[&target]
         .location
         .diff_selection
         .row()
@@ -521,7 +540,7 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
         session.input(key);
     }
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
@@ -530,7 +549,7 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
     );
     session.input("Enter");
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
@@ -538,12 +557,12 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
         initial + 1
     );
     assert_eq!(
-        session.registers.search_pattern().as_deref(),
+        session.client_state.registers.search_pattern().as_deref(),
         Some("addition")
     );
     session.input("n");
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
@@ -552,7 +571,7 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
     );
     session.input("N");
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
@@ -560,12 +579,12 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
         initial + 1
     );
     session.snapshot();
-    let scroll = session.views[&target].location.scroll;
+    let scroll = session.client_state.views[&target].location.scroll;
     for key in ["?", "h", "i", "s", "t"] {
         session.input(key);
     }
     assert!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
@@ -574,26 +593,26 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
     );
     session.input("Esc");
     assert_eq!(
-        session.views[&target]
+        session.client_state.views[&target]
             .location
             .diff_selection
             .row()
             .unwrap(),
         initial + 1
     );
-    assert_eq!(session.views[&target].location.scroll, scroll);
+    assert_eq!(session.client_state.views[&target].location.scroll, scroll);
     assert_eq!(
-        session.registers.search_pattern().as_deref(),
+        session.client_state.registers.search_pattern().as_deref(),
         Some("addition")
     );
-    assert_eq!(session.views[&target].location.buffer, buffer);
+    assert_eq!(session.client_state.views[&target].location.buffer, buffer);
     for key in ["g", "f"] {
         session.input(key);
     }
-    let editor = session.focus;
+    let editor = session.client_state.focus;
     let text = session
         .buffers
-        .get_mut(&session.views[&editor].location.buffer)
+        .get_mut(&session.client_state.views[&editor].location.buffer)
         .unwrap()
         .text()
         .unwrap();
@@ -601,7 +620,7 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
     session.input("n");
     let text = session
         .buffers
-        .get_mut(&session.views[&editor].location.buffer)
+        .get_mut(&session.client_state.views[&editor].location.buffer)
         .unwrap()
         .text()
         .unwrap();
@@ -613,7 +632,7 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
     settle(&mut session);
     session.input("Enter");
     session.input("n");
-    let view = &session.views[&session.focus];
+    let view = &session.client_state.views[&session.client_state.focus];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         panic!("expected diff")
     };
@@ -632,8 +651,9 @@ fn removing_a_diff_pane_keeps_its_unsaved_file_layer_open_and_returns_to_changes
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let unstaged = session
+        .client_state
         .views
         .page(source)
         .previews
@@ -648,32 +668,32 @@ fn removing_a_diff_pane_keeps_its_unsaved_file_layer_open_and_returns_to_changes
         .id;
     session.focus_view(unstaged).unwrap();
     session.input("e");
-    let editor = session.focus;
-    let buffer = session.views[&editor].location.buffer;
+    let editor = session.client_state.focus;
+    let buffer = session.client_state.views[&editor].location.buffer;
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
     git(&fixture, &["add", "note.txt"]);
     wait_until(&mut session, |session| {
-        !session.views.contains_key(&unstaged)
+        !session.client_state.views.contains_key(&unstaged)
     });
-    assert_eq!(session.focus, editor);
-    assert_eq!(session.views[&editor].location.buffer, buffer);
-    assert_eq!(session.views.parent(editor), Some(source));
-    assert_eq!(session.views.child(source), Some(editor));
+    assert_eq!(session.client_state.focus, editor);
+    assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
+    assert_eq!(session.client_state.views.parent(editor), Some(source));
+    assert_eq!(session.client_state.views.child(source), Some(editor));
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("expected editor")
     };
     assert_eq!(text.text(), "!worktree\n");
     assert!(text.modified());
     assert!(session.command("quit").is_err());
-    assert_eq!(session.focus, editor);
+    assert_eq!(session.client_state.focus, editor);
     session.command("write").unwrap();
-    assert_eq!(session.focus, editor);
+    assert_eq!(session.client_state.focus, editor);
     assert_eq!(fs::read_to_string(&path).unwrap(), "!worktree\n");
     session.command("quit").unwrap();
-    assert_eq!(session.focus, source);
-    assert!(session.views.child(source).is_none());
+    assert_eq!(session.client_state.focus, source);
+    assert!(session.client_state.views.child(source).is_none());
     assert!(!session.buffers.contains_key(&buffer));
 }
 
@@ -689,8 +709,9 @@ fn staged_source_navigation_accounts_for_unstaged_insertions_before_the_selected
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let staged = session
+        .client_state
         .views
         .page(source)
         .previews
@@ -706,19 +727,21 @@ fn staged_source_navigation_accounts_for_unstaged_insertions_before_the_selected
     session.focus_view(staged).unwrap();
     selected_diff_row(&mut session, "+B*");
     session.input("e");
-    let editor = session.focus;
-    let Buffer::Text(text) = &session.buffers[&session.views[&editor].location.buffer] else {
+    let editor = session.client_state.focus;
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
+    else {
         panic!("expected editor")
     };
     assert_eq!(text.view(editor).cursor().0, 2);
     assert_eq!(text.text().lines().nth(2), Some("B*"));
     session.command("quit").unwrap();
-    assert_eq!(session.focus, staged);
+    assert_eq!(session.client_state.focus, staged);
     for key in ["g", "f"] {
         session.input(key);
     }
-    assert_eq!(session.focus, source);
-    let Buffer::Text(text) = &session.buffers[&session.views[&source].location.buffer] else {
+    assert_eq!(session.client_state.focus, source);
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views[&source].location.buffer]
+    else {
         panic!("expected source")
     };
     assert_eq!(text.view(source).cursor().0, 2);
@@ -734,8 +757,14 @@ fn staged_source_navigation_waits_while_the_unstaged_pane_is_loading() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
-    let group = session.views.page(source).previews.as_ref().unwrap();
+    let source = session.client_state.focus;
+    let group = session
+        .client_state
+        .views
+        .page(source)
+        .previews
+        .as_ref()
+        .unwrap();
     let staged = group
         .members
         .iter()
@@ -773,19 +802,24 @@ fn staged_source_navigation_waits_while_the_unstaged_pane_is_loading() {
         })
         .collect();
     session
-        .show_preview_group(session.views.page_id(source), panes, layout, false)
+        .show_preview_group(
+            session.client_state.views.page_id(source),
+            panes,
+            layout,
+            false,
+        )
         .unwrap();
-    assert!(!session.views[&source].location.display.loading);
-    assert!(!session.views[&staged].location.display.loading);
+    assert!(!session.client_state.views[&source].location.display.loading);
+    assert!(!session.client_state.views[&staged].location.display.loading);
     session.focus_view(staged).unwrap();
     for keys in [vec!["e"], vec!["g", "f"]] {
         for key in keys {
             session.input(key);
         }
-        assert_eq!(session.focus, staged);
-        assert!(session.views.child(staged).is_none());
+        assert_eq!(session.client_state.focus, staged);
+        assert!(session.client_state.views.child(staged).is_none());
         assert_eq!(
-            session.message,
+            session.client_state.message,
             "error: wait for Git previews to finish loading"
         );
     }
@@ -797,24 +831,28 @@ fn split_diffs_are_retained_until_their_last_view_or_browser_return_point_is_rel
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("Enter");
-    let original = session.focus;
-    let buffer = session.views[&original].location.buffer;
+    let original = session.client_state.focus;
+    let buffer = session.client_state.views[&original].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff")
     };
     let patch = diff.raw.clone();
     session.command("vsplit").unwrap();
-    let independent = session.focus;
-    assert_eq!(session.views[&independent].location.buffer, buffer);
+    let independent = session.client_state.focus;
+    assert_eq!(
+        session.client_state.views[&independent].location.buffer,
+        buffer
+    );
     session.command("git").unwrap();
     settle(&mut session);
     session.focus_view(source).unwrap();
     session.command("quit").unwrap();
-    assert!(!session.views.contains_key(&original));
+    assert!(!session.client_state.views.contains_key(&original));
     assert!(
         !session
+            .client_state
             .views
             .values()
             .any(|view| view.location.buffer == buffer)
@@ -822,8 +860,11 @@ fn split_diffs_are_retained_until_their_last_view_or_browser_return_point_is_rel
     assert!(session.buffers.contains_key(&buffer));
     session.focus_view(independent).unwrap();
     session.command("quit").unwrap();
-    assert_eq!(session.focus, independent);
-    assert_eq!(session.views[&independent].location.buffer, buffer);
+    assert_eq!(session.client_state.focus, independent);
+    assert_eq!(
+        session.client_state.views[&independent].location.buffer,
+        buffer
+    );
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected restored diff")
     };
@@ -843,10 +884,10 @@ fn a_diff_without_text_lines_has_no_selection_or_source_jump() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("f"), "source text\n").unwrap();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .show_preview(
-            session.views.page_id(source),
+            session.client_state.views.page_id(source),
             "f".into(),
             PreviewContent::Diff {
                 text: "diff --git a/f b/f\nBinary files a/f and b/f differ\n".into(),
@@ -854,7 +895,7 @@ fn a_diff_without_text_lines_has_no_selection_or_source_jump() {
             true,
         )
         .unwrap();
-    let target = session.focus;
+    let target = session.client_state.focus;
     for key in ["v", "j", "k", "g", "g", "g", "e"] {
         session.input(key);
     }
@@ -866,7 +907,7 @@ fn a_diff_without_text_lines_has_no_selection_or_source_jump() {
         .execute_command("diff.edit-source", json!({}))
         .unwrap_err();
     assert_eq!(error.to_string(), "this diff has no selected source line");
-    assert_eq!(session.focus, target);
+    assert_eq!(session.client_state.focus, target);
     let view = view_snapshot(&mut session, target);
     assert_eq!(
         item_rows(&view.content)[1].text,
@@ -885,10 +926,10 @@ fn a_diff_without_text_lines_has_no_selection_or_source_jump() {
 fn diff_boundary_navigation_preserves_ranges_and_skips_metadata() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .show_preview(
-            session.views.page_id(source),
+            session.client_state.views.page_id(source),
             "f".into(),
             PreviewContent::Diff {
                 text: "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n context\n-old\n+new\n@@ -10 +10 @@\n-last\n+end\n\\ No newline at end of file\n".into(),
@@ -896,23 +937,26 @@ fn diff_boundary_navigation_preserves_ranges_and_skips_metadata() {
             true,
         )
         .unwrap();
-    let target = session.focus;
+    let target = session.client_state.focus;
     session.input("a");
     for key in ["g", "g"] {
         session.input(key);
     }
     assert_eq!(
-        session.views[&target].location.diff_selection.row(),
+        session.client_state.views[&target]
+            .location
+            .diff_selection
+            .row(),
         Some(4)
     );
     for key in ["v", "g", "e"] {
         session.input(key);
     }
-    let buffer = session.views[&target].location.buffer;
+    let buffer = session.client_state.views[&target].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff")
     };
-    let selection = &session.views[&target].location.diff_selection;
+    let selection = &session.client_state.views[&target].location.diff_selection;
     assert_eq!(selection.row(), Some(9));
     assert_eq!(selection.rows(&diff.index).unwrap(), 4..=9);
     assert!(matches!(selection, diff::Selection::Range { .. }));
@@ -920,7 +964,7 @@ fn diff_boundary_navigation_preserves_ranges_and_skips_metadata() {
     for key in ["2", "g", "g"] {
         session.input(key);
     }
-    let view = &session.views[&target];
+    let view = &session.client_state.views[&target];
     assert_eq!(view.location.diff_selection.row(), Some(5));
     assert!(matches!(
         view.location.diff_selection,
@@ -930,7 +974,7 @@ fn diff_boundary_navigation_preserves_ranges_and_skips_metadata() {
     for key in ["a", "g", "e"] {
         session.input(key);
     }
-    let selection = &session.views[&target].location.diff_selection;
+    let selection = &session.client_state.views[&target].location.diff_selection;
     assert_eq!(selection.row(), Some(8));
     assert!(matches!(selection, diff::Selection::Block { .. }));
 }
@@ -940,13 +984,13 @@ fn diff_half_page_navigation_uses_the_viewport_and_preserves_line_mode() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
     session.resize(80, 12);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let lines = (0..40)
         .map(|line| format!("+line {line}\n"))
         .collect::<String>();
     session
         .show_preview(
-            session.views.page_id(source),
+            session.client_state.views.page_id(source),
             "f".into(),
             PreviewContent::Diff {
                 text: format!("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1,40 @@\n{lines}"),
@@ -954,12 +998,12 @@ fn diff_half_page_navigation_uses_the_viewport_and_preserves_line_mode() {
             true,
         )
         .unwrap();
-    let target = session.focus;
+    let target = session.client_state.focus;
     session.input("a");
     session.snapshot();
-    let half_page = (session.views[&target].viewport_height / 2).max(1);
+    let half_page = (session.client_state.views[&target].viewport_height / 2).max(1);
     session.input("C-d");
-    let view = &session.views[&target];
+    let view = &session.client_state.views[&target];
     assert_eq!(view.location.diff_selection.row(), Some(4 + half_page));
     assert!(view.location.scroll > 0);
     assert!(matches!(
@@ -969,13 +1013,13 @@ fn diff_half_page_navigation_uses_the_viewport_and_preserves_line_mode() {
     for key in ["2", "C-d"] {
         session.input(key);
     }
-    let view = &session.views[&target];
+    let view = &session.client_state.views[&target];
     assert_eq!(view.location.diff_selection.row(), Some(4 + 3 * half_page));
     assert!(view.count.is_empty());
     for key in ["3", "C-u"] {
         session.input(key);
     }
-    let view = &session.views[&target];
+    let view = &session.client_state.views[&target];
     assert_eq!(view.location.diff_selection.row(), Some(4));
     assert!(matches!(
         view.location.diff_selection,

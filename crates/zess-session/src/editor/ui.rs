@@ -68,7 +68,7 @@ impl Session {
 
     #[cfg(test)]
     pub(super) fn command_candidates(&self, prefix: &str) -> Vec<CommandCandidate> {
-        let buffer_kind = self.command_buffer_kind(self.focus);
+        let buffer_kind = self.command_buffer_kind(self.client_state.focus);
         self.scripts
             .as_ref()
             .map(|scripts| {
@@ -84,18 +84,18 @@ impl Session {
     }
 
     pub(super) fn show_help(&mut self) {
-        if self.help.is_some()
-            || matches!(&self.buffers[&self.views[&self.focus].location.buffer],Buffer::Items { kind,.. } if kind == "help")
+        if self.client_state.help.is_some()
+            || matches!(&self.buffers[&self.client_state.views[&self.client_state.focus].location.buffer],Buffer::Items { kind,.. } if kind == "help")
         {
             return;
         }
-        let source = self.focus;
+        let source = self.client_state.focus;
         let (scopes, mode) = self.key_context();
         let context = HelpContext {
             scopes: scopes.into_iter().map(str::to_owned).collect(),
             mode: mode.to_owned(),
         };
-        let source_view = &self.views[&source];
+        let source_view = &self.client_state.views[&source];
         let title = match &self.buffers[&source_view.location.buffer] {
             Buffer::Text(_) | Buffer::Snapshot { .. } => "Text".to_owned(),
             Buffer::PreviewText { .. } | Buffer::PreviewRows { .. } => "Preview".into(),
@@ -122,12 +122,12 @@ impl Session {
             help_context: Some(context),
         });
         let view = self.create_page(buffer);
-        let source = self.views.focus_target(source);
-        self.views.get_mut(&view).unwrap().return_to = Some(source);
-        self.key_sequence.clear();
-        let suspended = self.prompt.take();
+        let source = self.client_state.views.focus_target(source);
+        self.client_state.views.get_mut(&view).unwrap().return_to = Some(source);
+        self.client_state.key_sequence.clear();
+        let suspended = self.client_state.prompt.take();
         self.activate_view(view);
-        self.help = Some(Help {
+        self.client_state.help = Some(Help {
             view,
             source,
             suspended,
@@ -151,6 +151,7 @@ impl Session {
             if let Buffer::Items { display, .. } = self.buffers.get_mut(&id).unwrap() {
                 display.rows = rows;
                 for view in self
+                    .client_state
                     .views
                     .values_mut()
                     .filter(|view| view.location.buffer == id)
@@ -162,35 +163,37 @@ impl Session {
     }
 
     pub(super) fn close_help_overlay(&mut self) -> anyhow::Result<()> {
-        if let Some(help) = &self.help
+        if let Some(help) = &self.client_state.help
             && self
+                .client_state
                 .prompt
                 .as_ref()
                 .is_some_and(|prompt| prompt.target.view == help.view)
         {
             self.cancel_prompt()?;
         }
-        if let Some(mut help) = self.help.take() {
-            let buffer = self.views[&help.view].location.buffer;
-            let page = self.views.page_id(help.view);
+        if let Some(mut help) = self.client_state.help.take() {
+            let buffer = self.client_state.views[&help.view].location.buffer;
+            let page = self.client_state.views.page_id(help.view);
             let source = self
+                .client_state
                 .views
                 .resolve_focus(help.source)
                 .unwrap_or_else(|| self.first_layout_view());
-            while let Some(child) = self.views.layer_in_page(page) {
+            while let Some(child) = self.client_state.views.layer_in_page(page) {
                 self.reparent_layer_to_source(child, source);
             }
             self.retire_page(page)?;
             self.buffers.remove(&buffer);
-            if self.focus == help.view {
+            if self.client_state.focus == help.view {
                 let mut focus = source;
-                while let Some(child) = self.views.child(focus) {
+                while let Some(child) = self.client_state.views.child(focus) {
                     focus = child;
                 }
                 self.activate_view(focus);
             }
             if let Some(prompt) = help.suspended.take() {
-                self.prompt = Some(prompt);
+                self.client_state.prompt = Some(prompt);
                 self.invalidate_prompt()?;
             }
         }
@@ -200,9 +203,9 @@ impl Session {
     pub(super) fn help_command(&mut self, command: HelpCommand) -> anyhow::Result<()> {
         match command {
             HelpCommand::Close => {
-                if self.help.is_some() {
+                if self.client_state.help.is_some() {
                     self.close_help_overlay()?;
-                    self.key_sequence.clear();
+                    self.client_state.key_sequence.clear();
                 } else {
                     self.close_view(false)?;
                 }
@@ -211,41 +214,52 @@ impl Session {
                 if self.fullscreen_layer().is_some() {
                     anyhow::bail!("close the fullscreen layer before pinning help");
                 }
-                if let Some(help) = &self.help {
+                if let Some(help) = &self.client_state.help {
                     let view = help.view;
                     let mut root = self
+                        .client_state
                         .views
                         .resolve_focus(help.source)
                         .unwrap_or_else(|| self.first_layout_view());
-                    while let Some(parent) = self.views.parent(root) {
+                    while let Some(parent) = self.client_state.views.parent(root) {
                         root = parent;
                     }
-                    let source_page = self.views.page_id(root);
+                    let source_page = self.client_state.views.page_id(root);
                     let mut pages = Vec::new();
-                    self.layout.as_ref().unwrap().leaves(&mut pages);
+                    self.client_state
+                        .layout
+                        .as_ref()
+                        .unwrap()
+                        .leaves(&mut pages);
                     anyhow::ensure!(
                         pages.contains(&source_page),
                         "help source is no longer in the layout"
                     );
                     self.cancel_suspended_prompt()?;
                     anyhow::ensure!(
-                        self.layout.as_mut().unwrap().split(
+                        self.client_state.layout.as_mut().unwrap().split(
                             source_page,
-                            self.views.page_id(view),
+                            self.client_state.views.page_id(view),
                             super::Axis::Horizontal,
                         ),
                         "help source is no longer in the layout"
                     );
-                    self.help = None;
+                    self.client_state.help = None;
                     self.activate_view(view);
                 }
             }
-            HelpCommand::ScrollDown => self.data_command(self.focus, DataCommand::MoveDown)?,
-            HelpCommand::ScrollUp => self.data_command(self.focus, DataCommand::MoveUp)?,
-            HelpCommand::PageHalfDown => {
-                self.data_command(self.focus, DataCommand::PageHalfDown)?
+            HelpCommand::ScrollDown => {
+                self.data_command(self.client_state.focus, DataCommand::MoveDown)?;
             }
-            HelpCommand::PageHalfUp => self.data_command(self.focus, DataCommand::PageHalfUp)?,
+            HelpCommand::ScrollUp => {
+                self.data_command(self.client_state.focus, DataCommand::MoveUp)?;
+            }
+            HelpCommand::PageHalfDown => {
+                self.data_command(self.client_state.focus, DataCommand::PageHalfDown)?;
+            }
+            HelpCommand::PageHalfUp => {
+                self.data_command(self.client_state.focus, DataCommand::PageHalfUp)?;
+            }
         }
         Ok(())
     }

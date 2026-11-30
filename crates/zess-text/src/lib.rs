@@ -541,7 +541,10 @@ enum InsertPlayback {
 #[derive(Clone, Copy, PartialEq)]
 enum EditOwner {
     View(u64),
-    Replica(Option<u64>),
+    Replica {
+        client: Option<u64>,
+        view: Option<u64>,
+    },
 }
 
 impl EditOwner {
@@ -552,10 +555,14 @@ impl EditOwner {
             None
         }
     }
-    fn view(self) -> Option<u64> {
+    fn view_for_client(self, client: Option<u64>) -> Option<u64> {
         match self {
-            Self::View(id) => Some(id),
-            Self::Replica(id) => id,
+            Self::View(id) if client.is_none() => Some(id),
+            Self::Replica {
+                client: owner,
+                view,
+            } if owner == client => view,
+            _ => None,
         }
     }
 }

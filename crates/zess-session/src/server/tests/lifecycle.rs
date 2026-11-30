@@ -276,6 +276,58 @@ fn attaching_to_a_different_session_does_not_open_files() {
 }
 
 #[test]
+fn an_attached_terminal_requires_a_matching_session_id_to_reconnect() {
+    let server = Server::start("keep");
+    let (mut original, mut reader) = server.connect();
+    hello(&mut original, &mut reader);
+    let attach = |client: &str, expected_session| ClientMessage::Attach {
+        expected_session,
+        client_id: client.into(),
+        width: 80,
+        height: 24,
+        initial_documents: false,
+        files: vec![],
+    };
+    framing::write(&mut original, &attach("terminal", None)).unwrap();
+    assert!(matches!(
+        receive(&mut reader),
+        ServerMessage::Attached { .. }
+    ));
+    let ServerMessage::Snapshot { session_id, .. } = receive(&mut reader) else {
+        panic!("snapshot expected")
+    };
+
+    for (client, expected_session, rejection) in [
+        ("terminal", None, "session identity"),
+        (
+            "terminal",
+            Some(SessionId("gone".into())),
+            "session identity",
+        ),
+    ] {
+        let (mut candidate, mut reader) = server.connect();
+        hello(&mut candidate, &mut reader);
+        framing::write(&mut candidate, &attach(client, expected_session)).unwrap();
+        assert!(
+            matches!(receive(&mut reader), ServerMessage::Rejected { reason } if reason.contains(rejection))
+        );
+    }
+
+    framing::write(
+        &mut original,
+        &ClientMessage::Resync {
+            session_id,
+            state_revision: 0,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        receive(&mut reader),
+        ServerMessage::Snapshot { .. }
+    ));
+}
+
+#[test]
 fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
     use zess_protocol::workspace_view::{
         Axis, DocumentPanes, DocumentView, DocumentViewState, WorkspaceDraft, WorkspaceView,
@@ -367,9 +419,10 @@ fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
 
 #[test]
 fn normal_quit_reports_whether_the_session_will_stop() {
-    for (policy, expected) in [
-        ("keep", ClientExitDisposition::Retained),
-        ("stop-if-unused", ClientExitDisposition::Stopping),
+    for (policy, concurrent, expected) in [
+        ("keep", false, ClientExitDisposition::Retained),
+        ("stop-if-unused", false, ClientExitDisposition::Stopping),
+        ("stop-if-unused", true, ClientExitDisposition::Retained),
     ] {
         let mut server = Server::start(policy);
         let path = server.root.join("note.txt");
@@ -397,6 +450,31 @@ fn normal_quit_reports_whether_the_session_will_stop() {
         let ServerMessage::Snapshot { mut state, .. } = receive(&mut reader) else {
             panic!("snapshot expected")
         };
+        let other = concurrent.then(|| {
+            let (mut stream, mut reader) = server.connect();
+            hello(&mut stream, &mut reader);
+            framing::write(
+                &mut stream,
+                &ClientMessage::Attach {
+                    expected_session: None,
+                    client_id: "other-terminal".into(),
+                    width: 80,
+                    height: 24,
+                    initial_documents: false,
+                    files: vec![],
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                receive(&mut reader),
+                ServerMessage::Attached { .. }
+            ));
+            assert!(matches!(
+                receive(&mut reader),
+                ServerMessage::Snapshot { .. }
+            ));
+            (stream, reader)
+        });
         framing::write(
             &mut stream,
             &ClientMessage::Command {
@@ -452,11 +530,12 @@ fn normal_quit_reports_whether_the_session_will_stop() {
             assert!(matches!(
                 server.status(),
                 ServerMessage::Status {
-                    attached: false,
+                    attached,
                     ..
-                }
+                } if attached == concurrent
             ));
         }
+        drop(other);
     }
 }
 
@@ -565,4 +644,133 @@ fn file_page_updates_follow_the_subscribed_selection() {
             break;
         }
     }
+}
+
+#[test]
+fn each_terminal_keeps_its_own_layout_revision_and_focus() {
+    let server = Server::start("keep");
+    let attach = |client, width, height| {
+        let (mut stream, mut reader) = server.connect();
+        hello(&mut stream, &mut reader);
+        framing::write(
+            &mut stream,
+            &ClientMessage::Attach {
+                expected_session: None,
+                client_id: client,
+                width,
+                height,
+                initial_documents: false,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            receive(&mut reader),
+            ServerMessage::Attached { .. }
+        ));
+        let ServerMessage::Snapshot {
+            session_id,
+            server_instance,
+            state_revision,
+            state,
+            ..
+        } = receive(&mut reader)
+        else {
+            panic!("expected first terminal snapshot");
+        };
+        (
+            stream,
+            reader,
+            session_id,
+            server_instance,
+            state_revision,
+            state,
+        )
+    };
+    let (mut first, mut first_reader, session, instance, first_revision, mut first_state) =
+        attach("first".into(), 100, 30);
+    let (mut second, mut second_reader, second_session, _, second_revision, mut second_state) =
+        attach("second".into(), 60, 20);
+    assert_eq!(session, second_session);
+    assert_eq!(first_state.layout[0].width, 100);
+    assert_eq!(second_state.layout[0].width, 60);
+    let first_focus = first_state.focused_view;
+    let second_focus = second_state.focused_view;
+    assert_ne!(first_focus, second_focus);
+
+    framing::write(
+        &mut first,
+        &ClientMessage::Command {
+            request_id: RequestId(1),
+            server_instance: instance,
+            action: CommandAction::CommandLine {
+                text: "vsplit".into(),
+            },
+        },
+    )
+    .unwrap();
+    let mut revision = first_revision;
+    let mut split = false;
+    while !split {
+        match receive(&mut first_reader) {
+            ServerMessage::Delta {
+                base_revision,
+                state_revision,
+                delta,
+                ..
+            } => {
+                assert_eq!(base_revision, revision);
+                revision = state_revision;
+                delta.apply(&mut first_state);
+            }
+            ServerMessage::CommandResult {
+                result:
+                    OperationResult::Completed {
+                        outcome: CommandOutcome::Applied,
+                        state_revision,
+                    },
+                ..
+            } => {
+                assert_eq!(state_revision, revision);
+                split = true;
+            }
+            other => panic!("unexpected split response {other:?}"),
+        }
+    }
+    assert_eq!(first_state.layout.len(), 2);
+    assert_ne!(first_state.focused_view, first_focus);
+
+    framing::write(
+        &mut second,
+        &ClientMessage::Resize {
+            width: 70,
+            height: 25,
+        },
+    )
+    .unwrap();
+    let mut revision = second_revision;
+    loop {
+        let ServerMessage::Delta {
+            base_revision,
+            state_revision,
+            delta,
+            ..
+        } = receive(&mut second_reader)
+        else {
+            continue;
+        };
+        assert_eq!(base_revision, revision);
+        revision = state_revision;
+        delta.apply(&mut second_state);
+        assert_eq!(second_state.layout.len(), 1);
+        assert_eq!(second_state.focused_view, second_focus);
+        if second_state.layout[0].width == 70 {
+            break;
+        }
+        assert_eq!(second_state.layout[0].width, 60);
+    }
+    assert!(matches!(
+        server.status(),
+        ServerMessage::Status { attached: true, .. }
+    ));
 }

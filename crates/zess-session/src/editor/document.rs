@@ -34,7 +34,7 @@ impl Session {
             modified: text.modified(),
             language: text.language_id().map(str::to_owned),
             text: text.text(),
-            history: text.replica_history(),
+            history: text.replica_history(self.client_state.client_replica),
             readonly: text.readonly(),
             path: text.path().map(|p| p.to_string_lossy().into_owned()),
         })
@@ -46,8 +46,9 @@ impl Session {
         changes: &[DocumentChange],
         origin: Option<&DocumentOrigin>,
     ) -> Result<(u64, bool)> {
+        let client = self.client_state.client_replica;
         let document = self.editable_document(buffer)?;
-        document.apply_document_changes(changes, origin)?;
+        document.apply_document_changes(changes, origin, client)?;
         Ok((document.document_version(), document.modified()))
     }
 
@@ -68,7 +69,7 @@ impl Session {
             .and_then(Buffer::text)
             .context("command requires a text buffer")?;
         if argument.is_empty() {
-            self.message = text.language_id().unwrap_or("text").to_owned();
+            self.client_state.message = text.language_id().unwrap_or("text").to_owned();
         } else {
             text.set_language((argument != "text").then_some(argument))?;
         }
@@ -85,7 +86,7 @@ impl Session {
         text.reload_contents(target, &contents);
         self.rebind_file_watch(buffer)?;
         self.services.borrow_mut().invalidate_fs();
-        self.message = "File reloaded".into();
+        self.client_state.message = "File reloaded".into();
         self.refresh_context_plugins()
     }
 
@@ -105,7 +106,7 @@ impl Session {
         let saved = text.document_version();
         self.services.borrow_mut().invalidate_fs();
         if let Err(error) = self.rebind_file_watch(buffer) {
-            self.message = format!("buffer saved; file watch: {error:#}");
+            self.client_state.message = format!("buffer saved; file watch: {error:#}");
         }
         Ok(saved)
     }

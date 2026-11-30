@@ -2,8 +2,15 @@ use super::*;
 use zess_filter::QueryKind::{self, Glob, Plain, Regex};
 
 fn query(session: &mut Session, kind: QueryKind, value: &str) {
-    let previous = session.prompt.as_ref().unwrap().query().unwrap().0;
-    let prompt = session.prompt.as_mut().unwrap();
+    let previous = session
+        .client_state
+        .prompt
+        .as_ref()
+        .unwrap()
+        .query()
+        .unwrap()
+        .0;
+    let prompt = session.client_state.prompt.as_mut().unwrap();
     prompt.text = value.into();
     prompt.cursor = value.len();
     prompt.error = None;
@@ -50,13 +57,28 @@ fn file_filters_support_globs_and_regexes_without_changing_literal_case() {
     ] {
         query(&mut session, kind, value);
         assert!(
-            session.prompt.as_ref().unwrap().error.is_none(),
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none(),
             "{}",
-            session.message
+            session.client_state.message
         );
-        assert_eq!(session.views[&session.focus].item_ids(), expected);
+        assert_eq!(
+            session.client_state.views[&session.client_state.focus].item_ids(),
+            expected
+        );
         assert_eq!(prompt_text(&mut session), prompt);
-        assert_eq!(session.views[&session.focus].location.display.header, "");
+        assert_eq!(
+            session.client_state.views[&session.client_state.focus]
+                .location
+                .display
+                .header,
+            ""
+        );
     }
 }
 
@@ -86,12 +108,18 @@ fn invalid_filters_preserve_the_last_results_and_view_position_until_corrected_o
         session.input("/");
         query(&mut session, Regex, ".");
         session
+            .client_state
             .views
-            .get_mut(&session.focus)
+            .get_mut(&session.client_state.focus)
             .unwrap()
             .location
             .scroll = 3;
-        let location = &mut session.views.get_mut(&session.focus).unwrap().location;
+        let location = &mut session
+            .client_state
+            .views
+            .get_mut(&session.client_state.focus)
+            .unwrap()
+            .location;
         location.scroll_mode = ScrollMode::UserControlled;
         let id = location
             .display
@@ -111,9 +139,18 @@ fn invalid_filters_preserve_the_last_results_and_view_position_until_corrected_o
         let selection = serde_json::to_value(&location.selection).unwrap();
         for invalid_kind in [Regex, Glob] {
             query(&mut session, invalid_kind, "[");
-            assert!(session.prompt.as_ref().unwrap().error.is_some(), "{kind}");
+            assert!(
+                session
+                    .client_state
+                    .prompt
+                    .as_ref()
+                    .unwrap()
+                    .error
+                    .is_some(),
+                "{kind}"
+            );
             session.tick();
-            let location = &session.views[&session.focus].location;
+            let location = &session.client_state.views[&session.client_state.focus].location;
             assert_eq!(
                 serde_json::to_value(&location.display.rows).unwrap(),
                 rows,
@@ -127,24 +164,49 @@ fn invalid_filters_preserve_the_last_results_and_view_position_until_corrected_o
             assert_eq!(location.scroll, 3, "{kind}");
             assert!(location.filter.query().kind == Regex);
             assert_eq!(location.filter.query().text, ".");
-            assert!(session.prompt.as_ref().unwrap().error.is_some(), "{kind}");
+            assert!(
+                session
+                    .client_state
+                    .prompt
+                    .as_ref()
+                    .unwrap()
+                    .error
+                    .is_some(),
+                "{kind}"
+            );
             let error = session.snapshot().prompt.unwrap().error.unwrap();
             assert!(!error.contains('\n'));
             assert!(error.contains("unclosed"), "{kind}: {error}");
         }
         query(&mut session, Regex, ".*");
-        assert!(session.prompt.as_ref().unwrap().error.is_none());
+        assert!(
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none()
+        );
         for close in ["Esc", "Enter"] {
             query(&mut session, Regex, "[");
             session.input(close);
-            assert!(session.prompt.is_none());
-            assert!(session.views[&session.focus].location.mode == ViewMode::Normal);
-            let query = session.views[&session.focus].location.filter.query();
+            assert!(session.client_state.prompt.is_none());
+            assert!(
+                session.client_state.views[&session.client_state.focus]
+                    .location
+                    .mode
+                    == ViewMode::Normal
+            );
+            let query = session.client_state.views[&session.client_state.focus]
+                .location
+                .filter
+                .query();
             assert!(query.kind == Regex);
             assert_eq!(query.text, ".*");
             session.input("/");
             assert!(matches!(
-                session.prompt.as_ref().unwrap().query(),
+                session.client_state.prompt.as_ref().unwrap().query(),
                 Some((Regex, ".*"))
             ));
         }
@@ -161,18 +223,35 @@ fn help_filters_keep_case_insensitive_matching_across_refresh_and_split() {
     session.input("/");
     for (kind, value) in [(Plain, "RENAME"), (Glob, "*RENAME*"), (Regex, "RENAME")] {
         query(&mut session, kind, value);
-        assert!(session.prompt.as_ref().unwrap().error.is_none());
-        let rows = &session.views[&session.focus].location.display.rows;
+        assert!(
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none()
+        );
+        let rows = &session.client_state.views[&session.client_state.focus]
+            .location
+            .display
+            .rows;
         assert_eq!(rows[0].text, "Files");
         assert_eq!(rows.iter().filter(|row| !row.id.is_empty()).count(), 1);
         assert!(rows.iter().any(|row| row.text.contains("Rename")));
     }
     session.input("Enter");
     session.command("vsplit").unwrap();
-    let rows = &session.views[&session.focus].location.display.rows;
+    let rows = &session.client_state.views[&session.client_state.focus]
+        .location
+        .display
+        .rows;
     assert_eq!(rows.iter().filter(|row| !row.id.is_empty()).count(), 1);
     session.command("config-reload").unwrap();
-    let rows = &session.views[&session.focus].location.display.rows;
+    let rows = &session.client_state.views[&session.client_state.focus]
+        .location
+        .display
+        .rows;
     assert_eq!(rows.iter().filter(|row| !row.id.is_empty()).count(), 1);
 }
 
@@ -191,37 +270,92 @@ fn outline_filters_match_symbol_names_and_preserve_valid_state_after_invalid_inp
     ] {
         query(&mut session, kind, value);
         assert!(
-            session.prompt.as_ref().unwrap().error.is_none(),
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none(),
             "{}",
-            session.message
+            session.client_state.message
         );
-        let rows = &session.views[&session.focus].location.display.rows;
+        let rows = &session.client_state.views[&session.client_state.focus]
+            .location
+            .display
+            .rows;
         assert_eq!(rows.len(), usize::from(!expected.is_empty()));
         if !expected.is_empty() {
             assert!(rows[0].text.ends_with(expected));
         }
-        assert_eq!(session.views[&session.focus].location.display.header, "");
+        assert_eq!(
+            session.client_state.views[&session.client_state.focus]
+                .location
+                .display
+                .header,
+            ""
+        );
     }
-    let before =
-        serde_json::to_value(&session.views[&session.focus].location.display.rows).unwrap();
-    let selection =
-        serde_json::to_value(&session.views[&session.focus].location.selection).unwrap();
+    let before = serde_json::to_value(
+        &session.client_state.views[&session.client_state.focus]
+            .location
+            .display
+            .rows,
+    )
+    .unwrap();
+    let selection = serde_json::to_value(
+        &session.client_state.views[&session.client_state.focus]
+            .location
+            .selection,
+    )
+    .unwrap();
     query(&mut session, Regex, "[");
-    assert!(session.prompt.as_ref().unwrap().error.is_some());
+    assert!(
+        session
+            .client_state
+            .prompt
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some()
+    );
     session.tick();
     assert_eq!(
-        serde_json::to_value(&session.views[&session.focus].location.display.rows).unwrap(),
+        serde_json::to_value(
+            &session.client_state.views[&session.client_state.focus]
+                .location
+                .display
+                .rows
+        )
+        .unwrap(),
         before
     );
     assert_eq!(
-        serde_json::to_value(&session.views[&session.focus].location.selection).unwrap(),
+        serde_json::to_value(
+            &session.client_state.views[&session.client_state.focus]
+                .location
+                .selection
+        )
+        .unwrap(),
         selection
     );
     session.input("Enter");
-    assert_eq!(session.views[&session.focus].location.display.header, "/^é");
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .display
+            .header,
+        "/^é"
+    );
     session.command("vsplit").unwrap();
     assert_eq!(
-        serde_json::to_value(&session.views[&session.focus].location.display.rows).unwrap(),
+        serde_json::to_value(
+            &session.client_state.views[&session.client_state.focus]
+                .location
+                .display
+                .rows
+        )
+        .unwrap(),
         before
     );
 }
@@ -243,7 +377,7 @@ fn configuration_reload_restores_the_outline_filter_and_selection_when_returning
     session
         .execute_command("data.move-down", json!({}))
         .unwrap();
-    let view = session.focus;
+    let view = session.client_state.focus;
     let before = view_snapshot(&mut session, view);
     let rows = item_rows(&before.content);
     assert!(rows[0].text.ends_with("bravo"));
@@ -321,12 +455,16 @@ fn git_filters_keep_status_paths_and_commit_rows_as_their_matching_fields() {
         (Regex, "^src/École\\.rs$"),
     ] {
         query(&mut session, kind, value);
-        let ids = session.views[&session.focus].item_ids();
+        let ids = session.client_state.views[&session.client_state.focus].item_ids();
         assert!(ids.iter().any(|id| id == "file:src/École.rs"), "{value}");
         assert!(!ids.iter().any(|id| id == "file:other.txt"), "{value}");
     }
     query(&mut session, Plain, "école");
-    assert!(session.views[&session.focus].item_ids().is_empty());
+    assert!(
+        session.client_state.views[&session.client_state.focus]
+            .item_ids()
+            .is_empty()
+    );
     session.input("Enter");
     session.command("git.page-history").unwrap();
     settle(&mut session);
@@ -337,7 +475,13 @@ fn git_filters_keep_status_paths_and_commit_rows_as_their_matching_fields() {
         (Regex, "^[0-9a-f]{8} Add École$"),
     ] {
         query(&mut session, kind, value);
-        assert_eq!(session.views[&session.focus].item_ids().len(), 1, "{value}");
+        assert_eq!(
+            session.client_state.views[&session.client_state.focus]
+                .item_ids()
+                .len(),
+            1,
+            "{value}"
+        );
     }
     session.input("Enter");
     session.input("Enter");
@@ -351,18 +495,18 @@ fn git_filters_keep_status_paths_and_commit_rows_as_their_matching_fields() {
         (Regex, "^src/École\\.rs$"),
     ] {
         query(&mut session, kind, value);
-        let ids = session.views[&session.focus].item_ids();
+        let ids = session.client_state.views[&session.client_state.focus].item_ids();
         assert!(ids.iter().any(|id| id == "file:src/École.rs"), "{value}");
         assert!(!ids.iter().any(|id| id == "file:other.txt"), "{value}");
         assert!(
-            session.views[&session.focus]
+            session.client_state.views[&session.client_state.focus]
                 .location
                 .display
                 .header
                 .starts_with("Commit › ")
         );
         assert!(
-            !session.views[&session.focus]
+            !session.client_state.views[&session.client_state.focus]
                 .location
                 .display
                 .header
@@ -379,26 +523,26 @@ fn closing_help_restores_the_filter_draft_and_allows_input_to_continue() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("/");
     query(&mut session, Plain, "Alpha");
     query(&mut session, Regex, "[");
     session.command("help").unwrap();
     session.execute_command("help.close", json!({})).unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     let prompt = session.active_prompt().unwrap();
     assert!(matches!(prompt.query(), Some((Regex, "["))));
     assert!(prompt.error.is_some());
-    assert!(session.views[&source].location.mode == ViewMode::Filter);
-    assert_eq!(session.views[&source].item_ids(), ["Alpha.rs"]);
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Filter);
+    assert_eq!(session.client_state.views[&source].item_ids(), ["Alpha.rs"]);
     session.input("C-u");
     for key in ["b", "e", "t", "a"] {
         session.input(key);
     }
-    assert_eq!(session.views[&source].item_ids(), ["beta.rs"]);
+    assert_eq!(session.client_state.views[&source].item_ids(), ["beta.rs"]);
     session.input("Enter");
-    assert!(session.prompt.is_none());
-    assert!(session.views[&source].location.mode == ViewMode::Normal);
+    assert!(session.client_state.prompt.is_none());
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
 }
 
 #[test]
@@ -412,9 +556,9 @@ fn splitting_after_filter_input_clones_normal_mode_and_the_last_valid_filter() {
     session.input("/");
     query(&mut session, Plain, "Alpha");
     session.command("vsplit").unwrap();
-    assert!(session.prompt.is_none());
-    assert_eq!(session.views.values().count(), 2);
-    for view in session.views.values() {
+    assert!(session.client_state.prompt.is_none());
+    assert_eq!(session.client_state.views.values().count(), 2);
+    for view in session.client_state.views.values() {
         assert!(view.location.mode == ViewMode::Normal);
         assert_eq!(view.item_ids(), ["Alpha.rs"]);
     }

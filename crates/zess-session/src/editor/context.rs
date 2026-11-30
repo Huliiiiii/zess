@@ -25,7 +25,7 @@ impl Session {
     }
 
     pub(super) fn context(&mut self, id: ViewId, fields: &[String]) -> PluginContext {
-        let source = match &self.buffers[&self.views[&id].location.buffer] {
+        let source = match &self.buffers[&self.client_state.views[&id].location.buffer] {
             Buffer::Data { text_source, .. } => *text_source,
             _ => None,
         };
@@ -51,7 +51,7 @@ impl Session {
             _ => None,
         });
         PluginContext {
-            operation_id: self.current_operation.clone(),
+            operation_id: self.client_state.current_operation.clone(),
             workspace: self.workspace.to_string_lossy().into_owned(),
             text,
             filesystem_revision: if fields.iter().any(|field| field == "fs.revision") {

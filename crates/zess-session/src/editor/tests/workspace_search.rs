@@ -29,15 +29,18 @@ fn workspace_search_from_files_opens_the_selected_matching_line() {
     session.input("Enter");
     settle(&mut session);
 
-    let rows = &session.views[&session.focus].location.display.rows;
+    let rows = &session.client_state.views[&session.client_state.focus]
+        .location
+        .display
+        .rows;
     assert_eq!(
         rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
         ["found.txt:1  Needle 1", "found.txt:3  needle 2"]
     );
     session.input("Down");
     session.input("Enter");
-    let view = session.focus;
-    let buffer = session.views[&view].location.buffer;
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("expected to open the matching file");
     };
@@ -61,7 +64,7 @@ fn workspace_search_pages_through_matches_without_skipping_or_repeating_lines() 
     session.input("Enter");
     settle(&mut session);
 
-    let view = session.focus;
+    let view = session.client_state.focus;
     let expected = [
         ("a.txt", 0..1000),
         ("a.txt", 1000..1001),
@@ -74,7 +77,7 @@ fn workspace_search_pages_through_matches_without_skipping_or_repeating_lines() 
     session.input("Down");
 
     for (index, expected) in expected.chunks(1000).enumerate() {
-        let location = &session.views[&view].location;
+        let location = &session.client_state.views[&view].location;
         assert!(
             location
                 .display
@@ -94,7 +97,11 @@ fn workspace_search_pages_through_matches_without_skipping_or_repeating_lines() 
             session.input("s");
             settle(&mut session);
             assert_eq!(
-                session.views[&view].location.selection.primary.as_deref(),
+                session.client_state.views[&view]
+                    .location
+                    .selection
+                    .primary
+                    .as_deref(),
                 Some("a.txt:1")
             );
         }
@@ -105,8 +112,8 @@ fn workspace_search_pages_through_matches_without_skipping_or_repeating_lines() 
 
     session.input("Down");
     session.input("Enter");
-    let view = session.focus;
-    let buffer = session.views[&view].location.buffer;
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("expected to open a match from the last search page");
     };
@@ -119,7 +126,9 @@ fn closing_workspace_search_returns_to_the_git_page() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
-    let origin = session.views[&session.focus].location.buffer;
+    let origin = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
 
     session.input("space");
     session.input("/");
@@ -133,10 +142,15 @@ fn closing_workspace_search_returns_to_the_git_page() {
     session.input("x");
     session.input("Enter");
     assert_eq!(
-        session.command_buffer_kind(session.focus),
+        session.command_buffer_kind(session.client_state.focus),
         Some("workspace-search")
     );
     session.input("Esc");
-    assert_eq!(session.views[&session.focus].location.buffer, origin);
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .buffer,
+        origin
+    );
     assert!(session.snapshot().prompt.is_none());
 }

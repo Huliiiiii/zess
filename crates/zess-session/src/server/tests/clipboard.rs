@@ -84,6 +84,14 @@ struct Client {
 
 impl Client {
     fn attach(server: &Server, client_id: &str) -> (Self, SessionSnapshot) {
+        Self::attach_to(server, client_id, None)
+    }
+
+    fn attach_to(
+        server: &Server,
+        client_id: &str,
+        expected_session: Option<SessionId>,
+    ) -> (Self, SessionSnapshot) {
         let mut stream = UnixStream::connect(&server.socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -105,7 +113,7 @@ impl Client {
         framing::write(
             &mut stream,
             &ClientMessage::Attach {
-                expected_session: None,
+                expected_session,
                 client_id: client_id.into(),
                 width: 80,
                 height: 24,
@@ -229,7 +237,7 @@ fn document(state: &SessionSnapshot) -> &ViewContent {
 }
 
 #[test]
-fn changing_clients_cancels_a_clipboard_read_while_the_same_client_can_resume_it() {
+fn a_second_terminal_cannot_take_over_a_pending_clipboard_read() {
     let server = Server::start();
     let (mut first, original) = Client::attach(&server, "A");
     first.send(first.command(RequestId(1), "text.paste-after"));
@@ -249,7 +257,6 @@ fn changing_clients_cancels_a_clipboard_read_while_the_same_client_can_resume_it
             break;
         }
     }
-    resumed.detach();
     let (mut second, _) = Client::attach(&server, "B");
     assert_ne!(second.epoch, first_epoch);
     second.snapshot_without_device_requests();
@@ -268,10 +275,85 @@ fn changing_clients_cancels_a_clipboard_read_while_the_same_client_can_resume_it
     assert_eq!(document(&state), document(&original));
     assert!(!state.modified);
     second.detach();
-    let (mut first, _) = Client::attach(&server, "A");
-    assert!(
-        matches!(first.result(RequestId(1)), CommandOutcome::Failed { message } if message.contains("another client attached"))
-    );
+    resumed.send(ClientMessage::ClipboardResponse {
+        id: read_id,
+        text: Some("A clipboard".into()),
+        error: None,
+    });
+    assert_eq!(resumed.result(RequestId(1)), CommandOutcome::Applied);
+    let state = resumed.snapshot_without_device_requests();
+    let ViewContent::Text { lines } = document(&state) else {
+        panic!("expected text content");
+    };
+    assert!(lines.iter().any(|line| line.text.contains("A clipboard")));
+}
+
+#[test]
+fn reconnecting_while_the_old_transport_is_open_preserves_the_pending_clipboard_command() {
+    let server = Server::start();
+    let (mut old, state) = Client::attach(&server, "clipboard-reconnect");
+    let request_id = RequestId(1);
+    old.send(old.command(request_id, "text.paste-after"));
+    let read_id = loop {
+        if let ServerMessage::ClipboardRead { id, .. } = old.receive() {
+            break id;
+        }
+    };
+
+    let (mut resumed, current) =
+        Client::attach_to(&server, "clipboard-reconnect", Some(old.session.clone()));
+    assert_eq!(resumed.epoch, old.epoch);
+    assert_eq!(resumed.instance, old.instance);
+    assert_eq!(document(&current), document(&state));
+    assert!(matches!(resumed.receive(), ServerMessage::CommandResult {
+        request_id: received, result: OperationResult::Pending, ..
+    } if received == request_id));
+    assert!(matches!(resumed.receive(), ServerMessage::ClipboardRead { id, .. } if id == read_id));
+
+    loop {
+        let mut line = String::new();
+        assert!(old.reader.read_line(&mut line).unwrap() > 0);
+        if matches!(serde_json::from_str::<ServerMessage>(&line).unwrap(),
+            ServerMessage::Rejected { reason } if reason.contains("reconnected"))
+        {
+            break;
+        }
+    }
+    let stale_response = framing::encode(&ClientMessage::ClipboardResponse {
+        id: read_id,
+        text: Some("from the old transport".into()),
+        error: None,
+    })
+    .unwrap();
+    match old.stream.write_all(&stale_response) {
+        Ok(()) => {}
+        Err(error) => assert!(matches!(
+            error.kind(),
+            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+        )),
+    }
+    match old.reader.read(&mut [0; 1]) {
+        Ok(count) => assert_eq!(count, 0),
+        Err(error) => assert_eq!(error.kind(), ErrorKind::ConnectionReset),
+    }
+    drop(old);
+
+    resumed.send(ClientMessage::QueryOperation {
+        request_id,
+        server_instance: resumed.instance.clone(),
+    });
+    assert!(matches!(resumed.receive(), ServerMessage::CommandResult {
+        request_id: received, result: OperationResult::Pending, ..
+    } if received == request_id));
+    resumed.send(ClientMessage::ClipboardResponse {
+        id: read_id,
+        text: Some("from the replacement".into()),
+        error: None,
+    });
+    assert_eq!(resumed.result(request_id), CommandOutcome::Applied);
+    let state = resumed.snapshot_without_device_requests();
+    assert!(state.modified);
+    resumed.detach();
 }
 
 #[test]

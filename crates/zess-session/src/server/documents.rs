@@ -42,6 +42,9 @@ impl Connection {
         session: &mut Session,
         buffer_id: u64,
     ) -> Option<DocumentSnapshot> {
+        if !session.document_visible_to_client(buffer_id) {
+            return None;
+        }
         let buffer = session.document(buffer_id)?;
         self.subscribed_documents
             .insert(buffer_id, DocumentState::from_buffer(buffer));
@@ -58,6 +61,9 @@ impl Connection {
     pub(super) fn publish_documents(&mut self, session: &mut Session) -> Result<()> {
         let mut changed = Vec::new();
         self.subscribed_documents.retain(|&id, known| {
+            if !session.document_visible_to_client(id) {
+                return false;
+            }
             let Some(buffer) = session.document(id) else {
                 return false;
             };
@@ -229,6 +235,13 @@ impl DocumentOperations {
                 unreachable!("chunks are assembled by the connection decoder")
             }
         };
+        if !session.document_visible_to_client(buffer_id) {
+            return connection.send_document(DocumentEvent::Failed {
+                buffer_id,
+                sequence,
+                message: format!("document {buffer_id} is no longer open"),
+            });
+        }
         let client = connection.role.client().unwrap();
         let documents = self.clients.entry(client.clone()).or_default();
         let mut hasher = DefaultHasher::new();

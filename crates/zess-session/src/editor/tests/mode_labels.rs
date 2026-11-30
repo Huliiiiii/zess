@@ -42,7 +42,7 @@ fn configured_labels_override_defaults_and_keep_their_full_length() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     for (mode, label) in [
         ("normal", " Editing "),
         ("custom", " Custom "),

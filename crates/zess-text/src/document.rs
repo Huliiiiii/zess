@@ -209,11 +209,14 @@ impl TextBuffer {
         &mut self,
         changes: &[DocumentChange],
         origin: Option<&DocumentOrigin>,
+        client: Option<u64>,
     ) -> Result<()> {
         ensure!(!self.readonly, "buffer is read-only");
         let transaction = transaction(&self.rope, changes)?;
-        if !matches!(self.group, EditTransaction::Active(ref group) if group.owner.local().is_none())
-        {
+        let continues_group = origin.is_none()
+            && matches!(self.group, EditTransaction::Active(ref group)
+                if matches!(group.owner, EditOwner::Replica { client: owner, .. } if owner == client));
+        if !continues_group {
             let selection = if let Some(origin) = origin {
                 selection_from_state(&origin.selection, self.rope.len_chars())?
             } else {
@@ -226,7 +229,10 @@ impl TextBuffer {
                     selection,
                 },
                 transaction: Transaction::new(&self.rope),
-                owner: EditOwner::Replica(origin.map(|o| o.view_id)),
+                owner: EditOwner::Replica {
+                    client,
+                    view: origin.map(|origin| origin.view_id),
+                },
             });
         }
         self.apply_without_history(None, &transaction, None);
@@ -329,7 +335,11 @@ impl TextBuffer {
         );
         if mode == "insert"
             && let EditTransaction::Active(group) = &mut self.group
-            && group.owner == EditOwner::Replica(Some(id))
+            && group.owner
+                == (EditOwner::Replica {
+                    client: None,
+                    view: Some(id),
+                })
         {
             group.owner = EditOwner::View(id);
         }

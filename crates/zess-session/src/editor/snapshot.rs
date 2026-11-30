@@ -37,11 +37,13 @@ impl Session {
     }
 
     pub(super) fn finish_operation(&mut self, operation_id: String, outcome: CommandOutcome) {
-        self.pending_operations.remove(&operation_id);
-        if self.current_operation.as_deref() == Some(operation_id.as_str()) {
-            self.operation_outcome = Some(outcome);
+        self.client_state.pending_operations.remove(&operation_id);
+        if self.client_state.current_operation.as_deref() == Some(operation_id.as_str()) {
+            self.client_state.operation_outcome = Some(outcome);
         } else {
-            self.operation_completions.push((operation_id, outcome));
+            self.client_state
+                .operation_completions
+                .push((operation_id, outcome));
         }
     }
 
@@ -50,8 +52,17 @@ impl Session {
         operation_id: &str,
         action: &CommandAction,
     ) -> Option<CommandOutcome> {
-        self.current_operation = Some(operation_id.to_owned());
-        self.operation_outcome = None;
+        self.begin_client_operation(operation_id, action, self.on_client_exit())
+    }
+
+    pub(crate) fn begin_client_operation(
+        &mut self,
+        operation_id: &str,
+        action: &CommandAction,
+        exit_policy: zess_plugin::OnClientExit,
+    ) -> Option<CommandOutcome> {
+        self.client_state.current_operation = Some(operation_id.to_owned());
+        self.client_state.operation_outcome = None;
         if !matches!(
             action,
             CommandAction::Invoke { .. }
@@ -60,9 +71,9 @@ impl Session {
         ) {
             self.cancel_clipboard_read("clipboard read cancelled by a later command");
         }
-        let outcome = self.operation(action);
-        self.current_operation = None;
-        if self.pending_operations.contains(operation_id) {
+        let outcome = self.operation(action, exit_policy);
+        self.client_state.current_operation = None;
+        if self.client_state.pending_operations.contains(operation_id) {
             None
         } else {
             Some(
@@ -70,7 +81,10 @@ impl Session {
                     outcome,
                     CommandOutcome::Applied | CommandOutcome::Message { .. }
                 ) {
-                    self.operation_outcome.take().unwrap_or(outcome)
+                    self.client_state
+                        .operation_outcome
+                        .take()
+                        .unwrap_or(outcome)
                 } else {
                     outcome
                 },
@@ -79,7 +93,7 @@ impl Session {
     }
 
     pub fn take_operation_completions(&mut self) -> Vec<(String, CommandOutcome)> {
-        std::mem::take(&mut self.operation_completions)
+        std::mem::take(&mut self.client_state.operation_completions)
     }
 
     fn target_command(
@@ -90,7 +104,8 @@ impl Session {
         use zess_protocol::CommandTarget;
         match target {
             CommandTarget::View { view_id, buffer_id } => anyhow::ensure!(
-                self.views
+                self.client_state
+                    .views
                     .get(view_id)
                     .is_some_and(|view| view.location.buffer == *buffer_id),
                 "command target no longer displays buffer {buffer_id}"
@@ -141,9 +156,9 @@ impl Session {
                 | commands::EditorCommand::Buffers,
             ) = NativeAction::resolve(name)?
         {
-            let previous = std::mem::take(&mut self.message);
+            let previous = std::mem::take(&mut self.client_state.message);
             let result = self.native_command(self.first_layout_view(), action, argument.clone());
-            let message = std::mem::replace(&mut self.message, previous);
+            let message = std::mem::replace(&mut self.client_state.message, previous);
             result?;
             return Ok(if message.is_empty() {
                 CommandOutcome::Applied
@@ -155,16 +170,17 @@ impl Session {
             CommandTarget::View { view_id, .. } => {
                 let view_id = *view_id;
                 if self
+                    .client_state
                     .clipboard_read
                     .as_ref()
                     .is_some_and(|read| read.view == view_id)
                 {
                     self.cancel_clipboard_read("clipboard read cancelled by a later command");
                 }
-                let previous = std::mem::take(&mut self.message);
+                let previous = std::mem::take(&mut self.client_state.message);
                 let result =
                     self.execute_view_command(view_id, Ok(CommandOutput::Request(request)));
-                let message = std::mem::replace(&mut self.message, previous);
+                let message = std::mem::replace(&mut self.client_state.message, previous);
                 result?;
                 Ok(if message.is_empty() {
                     CommandOutcome::Applied
@@ -297,7 +313,11 @@ impl Session {
         })
     }
 
-    fn operation(&mut self, action: &CommandAction) -> CommandOutcome {
+    fn operation(
+        &mut self,
+        action: &CommandAction,
+        exit_policy: zess_plugin::OnClientExit,
+    ) -> CommandOutcome {
         let result = match action {
             CommandAction::Observe { source, event } => self.observe(source, event),
             CommandAction::ClosePageDocument { buffer_id, force } => self
@@ -330,6 +350,7 @@ impl Session {
                 .map(|()| CommandOutcome::Applied),
             CommandAction::AcknowledgeClientAction { action_id } => (|| {
                 let index = self
+                    .client_state
                     .client_actions
                     .iter()
                     .position(|action| {
@@ -337,8 +358,8 @@ impl Session {
                             && !matches!(action.kind, zess_protocol::ClientActionKind::Close { .. })
                     })
                     .context("workspace action is no longer pending")?;
-                let action = self.client_actions.remove(index);
-                self.client_workspace.apply(&action.kind);
+                let action = self.client_state.client_actions.remove(index);
+                self.client_state.client_workspace.apply(&action.kind);
                 Ok(CommandOutcome::Applied)
             })(),
             CommandAction::CloseBuffer {
@@ -356,7 +377,7 @@ impl Session {
                 action_id,
                 buffer_id,
             } => self
-                .client_exit(*action_id, *buffer_id)
+                .client_exit(*action_id, *buffer_id, exit_policy)
                 .map(|()| CommandOutcome::Applied),
             CommandAction::CommandLine { text } => {
                 self.command(text).map(|()| CommandOutcome::Applied)
@@ -406,17 +427,21 @@ impl Session {
     fn paste_text(&mut self, text: &str) -> Result<()> {
         self.invalidate_prompt()?;
         self.cancel_clipboard_read("clipboard read cancelled by paste");
-        self.key_sequence.clear();
-        if let Some(prompt) = self.prompt.as_mut() {
+        self.client_state.key_sequence.clear();
+        if let Some(prompt) = self.client_state.prompt.as_mut() {
             prompt.insert_text(text);
             self.update_prompt()
         } else {
             let effect = self
                 .buffers
-                .get_mut(&self.views[&self.focus].location.buffer)
+                .get_mut(
+                    &self.client_state.views[&self.client_state.focus]
+                        .location
+                        .buffer,
+                )
                 .and_then(Buffer::text)
                 .context("paste requires an editable text buffer")?
-                .paste_text(self.focus, text)?;
+                .paste_text(self.client_state.focus, text)?;
             self.text_effect(effect)
         }
     }

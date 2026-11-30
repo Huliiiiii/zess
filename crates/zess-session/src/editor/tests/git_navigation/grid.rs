@@ -8,20 +8,26 @@ fn diff_selection_survives_changes_in_focus() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let preview = session.preview_target(source).unwrap();
-    let selection = session.views[&preview].location.diff_selection.clone();
+    let selection = session.client_state.views[&preview]
+        .location
+        .diff_selection
+        .clone();
     assert!(selection.row().is_some());
     for focus in [preview, source] {
         session.focus_view(focus).unwrap();
         let snapshot = session.snapshot();
         assert_eq!(snapshot.focused_view, Some(focus));
         assert_eq!(
-            session.views[&preview].location.diff_selection.row(),
+            session.client_state.views[&preview]
+                .location
+                .diff_selection
+                .row(),
             selection.row()
         );
         assert_eq!(
-            std::mem::discriminant(&session.views[&preview].location.diff_selection),
+            std::mem::discriminant(&session.client_state.views[&preview].location.diff_selection),
             std::mem::discriminant(&selection)
         );
     }
@@ -61,14 +67,17 @@ fn reloading_alignment_updates_the_tree_without_rebuilding_rows() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     for key in ["g", "g"] {
         session.input(key);
     }
     settle(&mut session);
     assert_eq!(selected_row(&session, source).text, "▾ dir");
     let target = session.preview_target(source).unwrap();
-    let revision = session.views[&source].location.display.rows_revision;
+    let revision = session.client_state.views[&source]
+        .location
+        .display
+        .rows_revision;
 
     for (alignment, expected) in [
         ("all", ColumnAlignment::All),
@@ -82,7 +91,10 @@ fn reloading_alignment_updates_the_tree_without_rebuilding_rows() {
         .unwrap();
         session.command("config-reload").unwrap();
         assert_eq!(
-            session.views[&source].location.display.rows_revision,
+            session.client_state.views[&source]
+                .location
+                .display
+                .rows_revision,
             revision
         );
         assert_eq!(session.preview_target(source), Some(target));
@@ -90,7 +102,7 @@ fn reloading_alignment_updates_the_tree_without_rebuilding_rows() {
             view_snapshot(&mut session, source).column_alignment,
             expected
         );
-        assert_eq!(session.focus, source);
+        assert_eq!(session.client_state.focus, source);
     }
 }
 
@@ -105,12 +117,12 @@ fn invalid_alignment_keeps_the_builtin_configuration_at_startup() {
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert_eq!(
-        session.message,
+        session.client_state.message,
         "reload failed: view options for git: stats-alignment must be \"none\", \"consecutive\", or \"all\""
     );
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(
         view_snapshot(&mut session, source).column_alignment,
         ColumnAlignment::All
@@ -129,9 +141,9 @@ fn invalid_reload_preserves_the_open_views_and_their_alignment() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.command("vsplit").unwrap();
-    let split = session.focus;
+    let split = session.client_state.focus;
     session
         .request(
             split,
@@ -142,7 +154,10 @@ fn invalid_reload_preserves_the_open_views_and_their_alignment() {
         .unwrap();
     session.command("git.refresh").unwrap();
     settle(&mut session);
-    let selection = session.views[&split].location.selection.clone();
+    let selection = session.client_state.views[&split]
+        .location
+        .selection
+        .clone();
     let preview = session.preview_target(split).unwrap();
 
     fs::write(
@@ -154,18 +169,27 @@ fn invalid_reload_preserves_the_open_views_and_their_alignment() {
     let error = format!("{error:#}");
     assert!(error.contains("reload failed: view options for git"));
     assert!(error.contains("stats-alignment must be"));
-    assert_eq!(session.focus, split);
+    assert_eq!(session.client_state.focus, split);
     assert_eq!(session.preview_target(split), Some(preview));
-    assert_eq!(session.views[&split].location.selection, selection);
+    assert_eq!(
+        session.client_state.views[&split].location.selection,
+        selection
+    );
 
     session.command("git.refresh").unwrap();
     settle(&mut session);
     assert_eq!(
-        session.views[&source].location.display.column_alignment,
+        session.client_state.views[&source]
+            .location
+            .display
+            .column_alignment,
         ColumnAlignment::Consecutive
     );
     assert_eq!(
-        session.views[&split].location.display.column_alignment,
+        session.client_state.views[&split]
+            .location
+            .display
+            .column_alignment,
         ColumnAlignment::None
     );
 }
@@ -188,7 +212,7 @@ fn commit_files_use_their_own_alignment() {
         session.input(key);
         settle(&mut session);
     }
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(
         view_snapshot(&mut session, source).column_alignment,
         ColumnAlignment::Consecutive
@@ -207,7 +231,7 @@ fn unaligned_counts_are_republished_after_file_changes() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let before = view_snapshot(&mut session, source);
     fs::write(fixture.0.join("dir/beta/d.txt"), "new\n".repeat(1000)).unwrap();
     session.command("git.refresh").unwrap();

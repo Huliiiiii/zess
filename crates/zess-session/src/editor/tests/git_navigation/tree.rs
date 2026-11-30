@@ -16,9 +16,9 @@ fn directory_navigation_keeps_tree_selection_and_opens_leaf_diffs() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -31,7 +31,7 @@ fn directory_navigation_keeps_tree_selection_and_opens_leaf_diffs() {
     session.input("h");
     assert_eq!(selected_row(&session, source).text, "▸ nested");
     assert!(
-        !session.views[&source]
+        !session.client_state.views[&source]
             .location
             .display
             .rows
@@ -39,8 +39,8 @@ fn directory_navigation_keeps_tree_selection_and_opens_leaf_diffs() {
             .any(|row| row.id == "file:src/nested/b.rs")
     );
     session.input("e");
-    assert_eq!(session.focus, source);
-    assert!(session.views.child(source).is_none());
+    assert_eq!(session.client_state.focus, source);
+    assert!(session.client_state.views.child(source).is_none());
     session.input("l");
     assert_eq!(selected_row(&session, source).text, "▾ nested");
     session.input("l");
@@ -48,9 +48,9 @@ fn directory_navigation_keeps_tree_selection_and_opens_leaf_diffs() {
     session.input("Enter");
     settle(&mut session);
     let target = session.preview_target(source).unwrap();
-    assert_eq!(session.focus, target);
+    assert_eq!(session.client_state.focus, target);
     let Buffer::PreviewDiff { diff, .. } =
-        &session.buffers[&session.views[&target].location.buffer]
+        &session.buffers[&session.client_state.views[&target].location.buffer]
     else {
         panic!("expected diff")
     };
@@ -63,16 +63,19 @@ fn directory_navigation_keeps_tree_selection_and_opens_leaf_diffs() {
         )
     );
     session.input("Esc");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     session.input("h");
     session.input("Enter");
     settle(&mut session);
     assert_eq!(selected_row(&session, source).text, "▾ nested");
-    assert_eq!(session.focus, session.preview_target(source).unwrap());
+    assert_eq!(
+        session.client_state.focus,
+        session.preview_target(source).unwrap()
+    );
     session.input("Esc");
     session.input("h");
     assert_eq!(selected_row(&session, source).text, "▸ nested");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     session.input("h");
     assert_eq!(selected_row(&session, source).text, "▾ src");
 }
@@ -83,12 +86,12 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("h");
     session.input("h");
     assert_eq!(selected_row(&session, source).text, "▸ nested");
     session.command("vsplit").unwrap();
-    let flat = session.focus;
+    let flat = session.client_state.focus;
     session
         .request(
             flat,
@@ -100,7 +103,7 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
     session.command("git.refresh").unwrap();
     settle(&mut session);
     assert!(
-        session.views[&flat]
+        session.client_state.views[&flat]
             .location
             .display
             .rows
@@ -108,7 +111,7 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
             .all(|row| row.depth == 0 && row.style != "directory")
     );
     assert!(
-        session.views[&flat]
+        session.client_state.views[&flat]
             .location
             .display
             .rows
@@ -116,7 +119,7 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
             .any(|row| row.id == "file:src/nested/b.rs")
     );
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -125,9 +128,12 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
     );
     session.command("config-reload").unwrap();
     settle(&mut session);
-    assert_eq!(session.views[&flat].location.options["git-view"], "flat");
+    assert_eq!(
+        session.client_state.views[&flat].location.options["git-view"],
+        "flat"
+    );
     assert!(
-        session.views[&flat]
+        session.client_state.views[&flat]
             .location
             .display
             .rows
@@ -135,7 +141,7 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
             .all(|row| row.depth == 0 && row.style != "directory")
     );
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -159,12 +165,12 @@ fn changes_can_be_configured_flat_while_commit_files_keep_the_default_tree() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -172,7 +178,7 @@ fn changes_can_be_configured_flat_while_commit_files_keep_the_default_tree() {
             .all(|row| row.depth == 0 && row.style != "directory")
     );
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -184,7 +190,7 @@ fn changes_can_be_configured_flat_while_commit_files_keep_the_default_tree() {
         settle(&mut session);
     }
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -192,7 +198,7 @@ fn changes_can_be_configured_flat_while_commit_files_keep_the_default_tree() {
             .any(|row| row.text == "▾ src")
     );
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -214,10 +220,10 @@ fn commit_file_counts_follow_tree_and_flat_projections() {
         session.input(key);
         settle(&mut session);
     }
-    let source = session.focus;
+    let source = session.client_state.focus;
     insta::assert_json_snapshot!(
         "commit_files_tree",
-        session.views[&source].location.display.rows
+        session.client_state.views[&source].location.display.rows
     );
     session
         .request(
@@ -231,7 +237,7 @@ fn commit_file_counts_follow_tree_and_flat_projections() {
     settle(&mut session);
     insta::assert_json_snapshot!(
         "commit_files_flat",
-        session.views[&source].location.display.rows
+        session.client_state.views[&source].location.display.rows
     );
 }
 
@@ -241,11 +247,11 @@ fn external_file_changes_refresh_line_counts_in_both_projections() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(selected_row(&session, source).text, "note.txt");
     assert_eq!(trailing_text(selected_row(&session, source)), "+1 -1");
     session.command("vsplit").unwrap();
-    let flat = session.focus;
+    let flat = session.client_state.focus;
     session
         .request(
             flat,
@@ -258,7 +264,7 @@ fn external_file_changes_refresh_line_counts_in_both_projections() {
     fs::write(&path, "historical\nextra\nsecond\n").unwrap();
     wait_until(&mut session, |session| {
         [source, flat].into_iter().all(|view| {
-            session.views[&view]
+            session.client_state.views[&view]
                 .location
                 .display
                 .rows
@@ -281,13 +287,13 @@ fn invalid_projection_configuration_keeps_the_builtin_tree_at_startup() {
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert_eq!(
-        session.message,
+        session.client_state.message,
         "reload failed: view options for git: git-view must be \"tree\" or \"flat\""
     );
     session.command("git").unwrap();
     settle(&mut session);
     assert!(
-        session.views[&session.focus]
+        session.client_state.views[&session.client_state.focus]
             .location
             .display
             .rows
@@ -331,7 +337,7 @@ fn configured_git_colors_are_shared_by_counts_and_diff_lines() {
         assert_eq!(selected.attributes, snapshot.styles[role].attributes);
         assert_eq!(selected.background, Some(StyleColor::Indexed(8)));
     }
-    let source = session.focus;
+    let source = session.client_state.focus;
     let view = snapshot
         .views
         .iter()
@@ -350,7 +356,7 @@ fn configured_git_colors_are_shared_by_counts_and_diff_lines() {
         );
     }
     let target = session.preview_target(source).unwrap();
-    session.focus_preview(session.focus).unwrap();
+    session.focus_preview(session.client_state.focus).unwrap();
     session
         .execute_command("diff.select-hunk", serde_json::json!({}))
         .unwrap();
@@ -363,7 +369,7 @@ fn configured_git_colors_are_shared_by_counts_and_diff_lines() {
         );
     }
     let Buffer::PreviewDiff { diff, .. } =
-        &session.buffers[&session.views[&target].location.buffer]
+        &session.buffers[&session.client_state.views[&target].location.buffer]
     else {
         panic!("expected Git diff");
     };

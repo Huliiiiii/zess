@@ -7,7 +7,7 @@ fn synchronize(replica: &mut TextBuffer, workspace: &mut TextBuffer) {
     for step in replica.take_document_steps() {
         match step {
             DocumentStep::Edit { changes, origin } => workspace
-                .apply_document_changes(&changes, origin.as_ref())
+                .apply_document_changes(&changes, origin.as_ref(), None)
                 .unwrap(),
             DocumentStep::History(action) => workspace.apply_document_history(&action).unwrap(),
         }
@@ -25,7 +25,7 @@ fn the_restored_insert_view_continues_its_open_undo_group() {
     synchronize(&mut first, &mut workspace);
     let mut second = TextBuffer::new(&workspace.text());
     second
-        .restore_history(&workspace.replica_history())
+        .restore_history(&workspace.replica_history(None))
         .unwrap();
     // Restoring the other pane must preserve the active edit group's owner.
     second
@@ -47,7 +47,9 @@ fn the_restored_insert_view_continues_its_open_undo_group() {
     assert_eq!(second.text(), "one two");
 
     let mut third = TextBuffer::new(&workspace.text());
-    third.restore_history(&workspace.replica_history()).unwrap();
+    third
+        .restore_history(&workspace.replica_history(None))
+        .unwrap();
     third.execute(8, TextCommand::Redo).unwrap();
     assert_eq!(third.text(), "one two猫犬");
 }
@@ -63,17 +65,18 @@ fn a_failed_redo_leaves_the_open_undo_group_intact() {
                 insert: "b".into(),
             }],
             None,
+            None,
         )
         .unwrap();
     let version = workspace.document_version();
-    let history = workspace.replica_history();
+    let history = workspace.replica_history(None);
     assert!(
         workspace
             .apply_document_history(&DocumentHistoryAction::Redo)
             .is_err()
     );
     assert_eq!(workspace.document_version(), version);
-    assert_eq!(workspace.replica_history(), history);
+    assert_eq!(workspace.replica_history(None), history);
 }
 
 #[test]
@@ -91,7 +94,9 @@ fn committing_cancelled_edits_creates_no_undo_revision() {
             insert: String::new(),
         },
     ] {
-        workspace.apply_document_changes(&[change], None).unwrap();
+        workspace
+            .apply_document_changes(&[change], None, None)
+            .unwrap();
     }
     let version = workspace.document_version();
     let cursor = selection_state(&Selection::point(0));
@@ -103,5 +108,5 @@ fn committing_cancelled_edits_creates_no_undo_revision() {
         .unwrap();
     assert_eq!(workspace.document_version(), version);
     assert_eq!(workspace.text(), "a");
-    assert_eq!(workspace.replica_history(), DocumentHistory::default());
+    assert_eq!(workspace.replica_history(None), DocumentHistory::default());
 }

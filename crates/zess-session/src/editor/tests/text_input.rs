@@ -28,8 +28,10 @@ fn a_mode_change_does_not_consume_the_first_inserted_character_as_an_old_prefix(
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
     session.input("g");
-    session.set_mode(session.focus, "insert").unwrap();
-    assert!(session.key_sequence.keys().is_empty());
+    session
+        .set_mode(session.client_state.focus, "insert")
+        .unwrap();
+    assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
     session.input("x");
     assert_eq!(Input::new(&mut session).text_state().source, "x");
 }
@@ -41,10 +43,14 @@ fn a_count_in_another_mode_cannot_restore_a_previous_modes_prefix() {
     fs::write(&path, "first\nsecond\n").unwrap();
     let mut session = fixture.session(&[path]);
     session.input("g");
-    session.set_mode(session.focus, "select").unwrap();
+    session
+        .set_mode(session.client_state.focus, "select")
+        .unwrap();
     session.input("2");
-    assert!(session.key_sequence.keys().is_empty());
-    session.set_mode(session.focus, "normal").unwrap();
+    assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
+    session
+        .set_mode(session.client_state.focus, "normal")
+        .unwrap();
     session.input("e");
     assert_eq!(
         Input::new(&mut session).text_state().cursors,
@@ -124,7 +130,7 @@ fn script_commands_can_forward_counted_text_actions() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     let mut input = Input::new(&mut session);
     input.keys(&["2", "z"]);
     assert_eq!(
@@ -146,7 +152,9 @@ fn cancelling_a_clipboard_read_rejects_its_later_reply() {
     session.input("Esc");
     assert!(session.clipboard_request().is_none());
     session.complete_clipboard_read(request, Some("stale".into()), None);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("clipboard target is no longer a text buffer");
     };
@@ -167,7 +175,7 @@ fn item_jump_waits_for_both_letters_and_can_be_cancelled() {
         session.input(key);
     }
     assert_eq!(
-        session.views[&session.focus]
+        session.client_state.views[&session.client_state.focus]
             .jump
             .as_ref()
             .unwrap()
@@ -176,7 +184,7 @@ fn item_jump_waits_for_both_letters_and_can_be_cancelled() {
     );
     session.input("a");
     assert_eq!(
-        session.views[&session.focus]
+        session.client_state.views[&session.client_state.focus]
             .jump
             .as_ref()
             .unwrap()
@@ -184,13 +192,27 @@ fn item_jump_waits_for_both_letters_and_can_be_cancelled() {
         "Goto item: a_ · type the second letter · Esc to cancel"
     );
     session.input("Esc");
-    assert!(session.views[&session.focus].jump.is_none());
-    assert_eq!(selected_row(&session, session.focus).id, "a.txt");
+    assert!(
+        session.client_state.views[&session.client_state.focus]
+            .jump
+            .is_none()
+    );
+    assert_eq!(
+        selected_row(&session, session.client_state.focus).id,
+        "a.txt"
+    );
     for key in ["g", "w", "a", "b"] {
         session.input(key);
     }
-    assert!(session.views[&session.focus].jump.is_none());
-    assert_eq!(selected_row(&session, session.focus).id, "b.txt");
+    assert!(
+        session.client_state.views[&session.client_state.focus]
+            .jump
+            .is_none()
+    );
+    assert_eq!(
+        selected_row(&session, session.client_state.focus).id,
+        "b.txt"
+    );
 }
 
 #[test]
@@ -206,9 +228,9 @@ fn counts_and_key_prefixes_remain_separate_until_cancelled() {
             session.input(key);
         }
         assert_eq!(session.command_count().value(), Some(2));
-        assert_eq!(session.key_sequence.keys(), ["C-w"]);
+        assert_eq!(session.client_state.key_sequence.keys(), ["C-w"]);
         session.input("Esc");
-        assert!(session.key_sequence.keys().is_empty());
+        assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
         assert!(session.command_count().is_empty());
     }
 }
@@ -219,7 +241,7 @@ fn publishing_updated_bindings_clears_the_previous_prefix() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
     session.input("g");
-    assert_eq!(session.key_sequence.keys(), ["g"]);
+    assert_eq!(session.client_state.key_sequence.keys(), ["g"]);
     session
         .scripts
         .as_mut()
@@ -230,5 +252,5 @@ fn publishing_updated_bindings_clears_the_previous_prefix() {
         ))
         .unwrap();
     session.snapshot();
-    assert!(session.key_sequence.keys().is_empty());
+    assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
 }

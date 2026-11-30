@@ -57,7 +57,7 @@ impl Fixture {
 
     fn session(&self, files: &[PathBuf]) -> Session {
         let session = Session::new(self.0.clone(), files, None).unwrap();
-        assert!(session.generation > 0, "{}", session.message);
+        assert!(session.generation > 0, "{}", session.client_state.message);
         session
     }
 }
@@ -71,18 +71,26 @@ impl Drop for Fixture {
 fn settle(session: &mut Session) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        for view in session.views.values_mut() {
+        for view in session.client_state.views.values_mut() {
             if view.wake_at.is_some() {
                 view.wake_at = Some(Instant::now());
             }
         }
         session.tick();
-        if session.pending_diff_source.is_none()
-            && session.views.values().all(|view| view.wake_at.is_none())
+        if session.client_state.pending_diff_source.is_none()
+            && session
+                .client_state
+                .views
+                .values()
+                .all(|view| view.wake_at.is_none())
         {
             break;
         }
-        assert!(Instant::now() < deadline, "{}", session.message);
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            session.client_state.message
+        );
         thread::yield_now();
     }
 }
@@ -95,7 +103,10 @@ fn wait_until(session: &mut Session, condition: impl Fn(&mut Session) -> bool) {
             return;
         }
         if Instant::now() >= deadline {
-            panic!("timed out waiting for an update: {}", session.message);
+            panic!(
+                "timed out waiting for an update: {}",
+                session.client_state.message
+            );
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -133,7 +144,7 @@ fn prompt_text(session: &mut Session) -> String {
 }
 
 fn selected_row(session: &Session, id: ViewId) -> &DisplayRow {
-    let view = &session.views[&id];
+    let view = &session.client_state.views[&id];
     let primary = view.location.selection.primary.as_ref().unwrap();
     view.location
         .display
@@ -144,7 +155,13 @@ fn selected_row(session: &Session, id: ViewId) -> &DisplayRow {
 }
 
 fn preview_buffer(session: &Session, source: ViewId) -> BufferId {
-    let group = session.views.page(source).previews.as_ref().unwrap();
+    let group = session
+        .client_state
+        .views
+        .page(source)
+        .previews
+        .as_ref()
+        .unwrap();
     group
         .members
         .iter()
@@ -157,7 +174,7 @@ fn preview_surface(session: &Session, source: ViewId) -> &pages::PreviewSurface 
     let RenderTarget::Surface { page, slot } = session.active_preview(source).unwrap() else {
         panic!("expected a passive preview")
     };
-    session.views.surface(page, &slot).unwrap()
+    session.client_state.views.surface(page, &slot).unwrap()
 }
 
 fn preview_text(session: &Session, source: ViewId) -> String {
@@ -172,7 +189,7 @@ fn preview_surface_snapshot(session: &mut Session, source: ViewId) -> SurfaceSna
     let RenderTarget::Surface { page, slot } = session.active_preview(source).unwrap() else {
         panic!("expected a passive preview")
     };
-    let page_id = session.views.main(page);
+    let page_id = session.client_state.views.main(page);
     session
         .snapshot()
         .surfaces
@@ -183,6 +200,7 @@ fn preview_surface_snapshot(session: &mut Session, source: ViewId) -> SurfaceSna
 
 fn preview_groups(session: &Session) -> impl Iterator<Item = &pages::PreviewSlots> {
     session
+        .client_state
         .views
         .pages()
         .filter_map(|page| page.previews.as_ref())
@@ -191,17 +209,25 @@ fn preview_groups(session: &Session) -> impl Iterator<Item = &pages::PreviewSlot
 fn panes(session: &Session) -> Vec<(ViewId, usize, usize, usize, usize)> {
     let mut panes = Vec::new();
     let mut pages = Vec::new();
-    session.layout.as_ref().unwrap().page_rectangles(
-        Rect {
-            x: 0,
-            y: 0,
-            width: session.width as usize,
-            height: session.height.saturating_sub(1) as usize,
-        },
-        &mut pages,
-    );
+    session
+        .client_state
+        .layout
+        .as_ref()
+        .unwrap()
+        .page_rectangles(
+            Rect {
+                x: 0,
+                y: 0,
+                width: session.client_state.width as usize,
+                height: session.client_state.height.saturating_sub(1) as usize,
+            },
+            &mut pages,
+        );
     for (page, area) in pages {
-        session.views.rectangles(page, area, &mut panes);
+        session
+            .client_state
+            .views
+            .rectangles(page, area, &mut panes);
     }
     panes
         .into_iter()
@@ -231,7 +257,7 @@ fn system_copy_uses_the_same_command_for_default_and_custom_bindings() {
             if custom { Some(config.clone()) } else { None },
         )
         .unwrap();
-        assert!(session.generation > 0, "{}", session.message);
+        assert!(session.generation > 0, "{}", session.client_state.message);
         session.input("%");
         if !custom {
             session.input("y");
@@ -295,7 +321,9 @@ fn file_reload_and_its_alias_restore_disk_content_with_undo() {
     }
     fs::write(&path, "new").unwrap();
     session.command("rl").unwrap();
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let text = session.buffers.get_mut(&buffer).unwrap().text().unwrap();
     assert_eq!(text.text(), "new");
     assert!(!text.modified());
@@ -344,7 +372,9 @@ fn clipboard_reply_is_applied_to_the_requested_buffer() {
     let (id, primary) = session.clipboard_request().unwrap();
     assert!(primary);
     session.complete_clipboard_read(id, Some("external".into()), None);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     assert_eq!(
         session
             .buffers
@@ -368,7 +398,9 @@ fn later_input_cancels_an_outstanding_clipboard_reply() {
     session.input("i");
     session.input("x");
     session.complete_clipboard_read(id, Some("stale".into()), None);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     assert_eq!(
         session
             .buffers
@@ -388,10 +420,13 @@ fn a_failed_scratch_save_does_not_leave_an_error_on_later_close_commands() {
         let mut session = fixture.session(&[]);
         input_command(&mut session, "new");
         input_command(&mut session, "w");
-        assert_eq!(session.message, "error: buffer has no file name");
+        assert_eq!(
+            session.client_state.message,
+            "error: buffer has no file name"
+        );
         input_command(&mut session, command);
         assert!(!session.exiting());
-        assert!(session.message.is_empty());
+        assert!(session.client_state.message.is_empty());
         assert!(session.active_prompt().is_none());
     }
 }
@@ -406,8 +441,11 @@ fn quitting_is_rejected_when_a_hidden_document_has_unsaved_changes() {
         session.input(key);
     }
     input_command(&mut session, "new");
-    let scratch = session.views[&session.focus].location.buffer;
+    let scratch = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     for id in session
+        .client_state
         .client_actions
         .iter()
         .map(|action| action.id)
@@ -423,6 +461,7 @@ fn quitting_is_rejected_when_a_hidden_document_has_unsaved_changes() {
     }
     input_command(&mut session, "q");
     let action = session
+        .client_state
         .client_actions
         .iter()
         .find(|action| matches!(action.kind, zess_protocol::ClientActionKind::Close { .. }))
@@ -439,7 +478,12 @@ fn quitting_is_rejected_when_a_hidden_document_has_unsaved_changes() {
         Some(zess_protocol::CommandOutcome::Failed { message })
             if message.contains("unsaved buffers")
     ));
-    assert_eq!(session.views[&session.focus].location.buffer, scratch);
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .buffer,
+        scratch
+    );
     assert!(session.modified());
 }
 
@@ -452,11 +496,11 @@ fn rejected_buffer_switches_do_not_create_buffers_inside_file_layers() {
     session.command("files").unwrap();
     settle(&mut session);
     session.input("e");
-    let layer = session.focus;
+    let layer = session.client_state.focus;
     let buffers = session.snapshot().buffers;
     for command in ["new", "edit other.txt"] {
         assert!(session.command(command).is_err());
-        assert_eq!(session.focus, layer);
+        assert_eq!(session.client_state.focus, layer);
         assert_eq!(session.snapshot().buffers, buffers);
     }
     assert!(
@@ -470,7 +514,7 @@ fn rejected_buffer_switches_do_not_create_buffers_inside_file_layers() {
             )
             .is_err()
     );
-    assert_eq!(session.focus, layer);
+    assert_eq!(session.client_state.focus, layer);
     assert_eq!(session.snapshot().buffers, buffers);
 }
 
@@ -478,7 +522,7 @@ fn rejected_buffer_switches_do_not_create_buffers_inside_file_layers() {
 fn draft_layers_reject_plugin_buffer_switches() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .request(
             source,
@@ -489,11 +533,11 @@ fn draft_layers_reject_plugin_buffer_switches() {
             },
         )
         .unwrap();
-    let layer = session.focus;
+    let layer = session.client_state.focus;
     let buffers = session.snapshot().buffers;
     for command in ["files", "git", "outline"] {
         assert!(session.command(command).is_err());
-        assert_eq!(session.focus, layer);
+        assert_eq!(session.client_state.focus, layer);
         assert_eq!(session.snapshot().buffers, buffers);
     }
 }
@@ -502,7 +546,7 @@ fn draft_layers_reject_plugin_buffer_switches() {
 fn closing_a_parent_finishes_its_draft_layer_and_keeps_the_parent_open() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .request(
             source,
@@ -513,18 +557,18 @@ fn closing_a_parent_finishes_its_draft_layer_and_keeps_the_parent_open() {
             },
         )
         .unwrap();
-    let layer = session.focus;
-    let buffer = session.views[&layer].location.buffer;
+    let layer = session.client_state.focus;
+    let buffer = session.client_state.views[&layer].location.buffer;
     session.focus_view(source).unwrap();
     session.command("quit").unwrap();
     assert!(!session.exiting());
-    assert_eq!(session.focus, source);
-    assert_eq!(session.views.values().count(), 1);
-    assert_eq!(session.views.child(source), None);
-    assert_eq!(session.views.parent(layer), None);
+    assert_eq!(session.client_state.focus, source);
+    assert_eq!(session.client_state.views.values().count(), 1);
+    assert_eq!(session.client_state.views.child(source), None);
+    assert_eq!(session.client_state.views.parent(layer), None);
     assert!(!session.buffers.contains_key(&buffer));
     assert_eq!(
-        session.views[&source].location.memories["draft:draft"]["text"],
+        session.client_state.views[&source].location.memories["draft:draft"]["text"],
         "draft text"
     );
 }
@@ -536,10 +580,11 @@ fn refreshing_files_updates_the_preview_without_changing_the_layout_or_selection
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(preview_text(&session, source), "before preview");
     let target = session.active_preview(source).unwrap();
-    let selection = serde_json::to_value(&session.views[&source].location.selection).unwrap();
+    let selection =
+        serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap();
     let rectangles = panes(&session);
     fs::write(fixture.0.join("note.txt"), "after preview").unwrap();
     fs::write(fixture.0.join("new.txt"), "new").unwrap();
@@ -550,7 +595,7 @@ fn refreshing_files_updates_the_preview_without_changing_the_layout_or_selection
     settle(&mut session);
     assert_eq!(preview_text(&session, source), "after preview");
     assert_eq!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -559,10 +604,10 @@ fn refreshing_files_updates_the_preview_without_changing_the_layout_or_selection
             .collect::<Vec<_>>(),
         ["new.txt", "note.txt"]
     );
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_preview(source).unwrap(), target);
     assert_eq!(
-        serde_json::to_value(&session.views[&source].location.selection).unwrap(),
+        serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap(),
         selection
     );
     assert_eq!(panes(&session), rectangles);
@@ -583,7 +628,7 @@ fn saving_text_invalidates_cached_previews_and_directory_metadata() {
         .services
         .borrow_mut()
         .call("fs.list", json!({"path":""}));
-    let editor = session.focus;
+    let editor = session.client_state.focus;
     session.command("vsplit").unwrap();
     session.command("files").unwrap();
     settle(&mut session);
@@ -631,16 +676,16 @@ fn closing_one_file_view_keeps_the_other_views_requests_alive() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("l");
     session.command("vsplit").unwrap();
-    let clone = session.focus;
+    let clone = session.client_state.focus;
     assert_ne!(clone, source);
     session.command("quit").unwrap();
     session.focus_view(source).unwrap();
     settle(&mut session);
     assert_eq!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .display
             .rows
@@ -691,13 +736,14 @@ fn refreshing_files_keeps_an_open_outline_unchanged() {
     let mut session = fixture.session(&[path]);
     session.resize(160, 30);
     session.command("outline").unwrap();
-    let outline = session.focus;
-    let display = serde_json::to_value(&session.views[&outline].location.display).unwrap();
+    let outline = session.client_state.focus;
+    let display =
+        serde_json::to_value(&session.client_state.views[&outline].location.display).unwrap();
     session.command("vsplit").unwrap();
     session.command("files").unwrap();
     settle(&mut session);
     assert_eq!(
-        session.views[&outline]
+        session.client_state.views[&outline]
             .location
             .display
             .rows
@@ -710,7 +756,7 @@ fn refreshing_files_keeps_an_open_outline_unchanged() {
     session.input("R");
     settle(&mut session);
     assert_eq!(
-        serde_json::to_value(&session.views[&outline].location.display).unwrap(),
+        serde_json::to_value(&session.client_state.views[&outline].location.display).unwrap(),
         display
     );
     assert_eq!(
@@ -755,9 +801,11 @@ fn attaching_with_a_directory_requests_its_tree_and_keeps_the_open_document() {
                     if source.kind == "files" && source.argument == json!({"path": "folder"})
             ))
     );
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
-        panic!("{}", session.message)
+        panic!("{}", session.client_state.message)
     };
     assert_eq!(text.path(), Some(path.as_path()));
 }
@@ -775,18 +823,18 @@ fn rejecting_an_outside_directory_keeps_the_open_file_layer() {
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
-    let focus = session.focus;
-    let buffer = session.views[&focus].location.buffer;
+    let focus = session.client_state.focus;
+    let buffer = session.client_state.views[&focus].location.buffer;
 
     session.open_paths(&[outside.0.to_string_lossy().into_owned()]);
 
     assert_eq!(
-        session.message,
+        session.client_state.message,
         "error: directory must remain within the session workspace: prefix not found"
     );
-    assert_eq!(session.focus, focus);
-    assert_eq!(session.views[&focus].location.buffer, buffer);
-    assert!(session.views.parent(focus).is_some());
+    assert_eq!(session.client_state.focus, focus);
+    assert_eq!(session.client_state.views[&focus].location.buffer, buffer);
+    assert!(session.client_state.views.parent(focus).is_some());
     let Buffer::Text(text) = session.buffers.get_mut(&buffer).unwrap() else {
         panic!("expected a text file layer")
     };
@@ -805,7 +853,7 @@ fn opening_files_uses_the_same_action_for_default_and_custom_bindings() {
         let mut session = fixture.session(&[]);
         session.command("files").unwrap();
         settle(&mut session);
-        let source = session.focus;
+        let source = session.client_state.focus;
         session
             .scripts
             .as_mut()
@@ -815,12 +863,17 @@ fn opening_files_uses_the_same_action_for_default_and_custom_bindings() {
         for key in keys {
             session.input(key);
         }
-        assert_eq!(session.focus, source);
-        assert_eq!(session.views.values().count(), 1, "{}", session.message);
+        assert_eq!(session.client_state.focus, source);
+        assert_eq!(
+            session.client_state.views.values().count(),
+            1,
+            "{}",
+            session.client_state.message
+        );
         assert!(preview_groups(&session).next().is_none());
-        let buffer = session.views[&source].location.buffer;
+        let buffer = session.client_state.views[&source].location.buffer;
         let Buffer::Text(text) = &session.buffers[&buffer] else {
-            panic!("{}", session.message)
+            panic!("{}", session.client_state.message)
         };
         assert_eq!(text.path(), Some(path.as_path()));
         assert_eq!(
@@ -843,20 +896,21 @@ fn leaving_a_browser_closes_its_preview_and_preserves_other_editors() {
     fs::write(&path, "source").unwrap();
     for command in ["quit", "new", "edit note.txt"] {
         let mut session = fixture.session(std::slice::from_ref(&path));
-        let editor = session.focus;
+        let editor = session.client_state.focus;
         session.command("vsplit").unwrap();
         session.command("files").unwrap();
         settle(&mut session);
-        assert_eq!(session.views.values().count(), 2);
+        assert_eq!(session.client_state.views.values().count(), 2);
         session.command(command).unwrap();
         assert!(preview_groups(&session).next().is_none());
         assert!(
             session
+                .client_state
                 .views
                 .values()
                 .all(|view| !session.buffers[&view.location.buffer].is_preview())
         );
-        let buffer = session.views[&editor].location.buffer;
+        let buffer = session.client_state.views[&editor].location.buffer;
         assert_eq!(
             session
                 .buffers
@@ -884,7 +938,7 @@ fn preview_horizontal_scroll_stops_at_the_content_edges() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     for key in ["L", "H"] {
         session.input(key);
         let surface = preview_surface_snapshot(&mut session, source);
@@ -932,7 +986,7 @@ fn directory_preview_horizontal_scroll_stops_at_the_content_edges() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("L");
     assert_eq!(
         preview_surface_snapshot(&mut session, source).horizontal_scroll,
@@ -981,12 +1035,12 @@ fn directory_previews_show_contents_without_browser_selection_or_status() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let surface = preview_surface_snapshot(&mut session, source);
     assert_eq!(surface.scroll, 0);
     assert_eq!(item_rows(&surface.content)[0].text, "00.txt");
     session.command("files.preview").unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     session.input("J");
     let surface = preview_surface_snapshot(&mut session, source);
     let rows = item_rows(&surface.content);
@@ -1001,10 +1055,10 @@ fn directory_previews_show_contents_without_browser_selection_or_status() {
 fn diff_previews_show_one_source_line_number_per_row() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .show_preview(
-            session.views.page_id(source),
+            session.client_state.views.page_id(source),
             "note.txt".into(),
             PreviewContent::Diff {
                 text: "@@ -5,2 +8,2 @@\n context\n-before\n+after\n".into(),
@@ -1032,7 +1086,7 @@ fn diff_previews_show_one_source_line_number_per_row() {
 fn cloned_directory_previews_keep_scroll_on_refresh_and_reset_for_a_new_path() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let directory = |name: &str, count| PreviewContent::Directory {
         column_alignment: zess_ui::ColumnAlignment::default(),
         rows: (0..count)
@@ -1045,7 +1099,7 @@ fn cloned_directory_previews_keep_scroll_on_refresh_and_reset_for_a_new_path() {
     };
     session
         .show_preview(
-            session.views.page_id(source),
+            session.client_state.views.page_id(source),
             "A".into(),
             directory("A", 40),
             false,
@@ -1060,14 +1114,14 @@ fn cloned_directory_previews_keep_scroll_on_refresh_and_reset_for_a_new_path() {
     }
     session.focus_view(target).unwrap();
     session.command("vsplit").unwrap();
-    let clone = session.focus;
+    let clone = session.client_state.focus;
     let first_line = |session: &mut Session, id| {
         let view = view_snapshot(session, id);
         item_rows(&view.content)[view.scroll].text.clone()
     };
     session
         .show_preview(
-            session.views.page_id(source),
+            session.client_state.views.page_id(source),
             "A".into(),
             directory("A", 40),
             false,
@@ -1078,7 +1132,7 @@ fn cloned_directory_previews_keep_scroll_on_refresh_and_reset_for_a_new_path() {
     }
     session
         .show_preview(
-            session.views.page_id(source),
+            session.client_state.views.page_id(source),
             "B".into(),
             directory("B", 3),
             false,
@@ -1094,7 +1148,7 @@ fn directory_preview_does_not_scroll_past_the_last_visible_row() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
     session.resize(80, 8);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let rows = (0..12)
         .map(|index| DisplayRow {
             id: index.to_string(),
@@ -1104,7 +1158,7 @@ fn directory_preview_does_not_scroll_past_the_last_visible_row() {
         .collect();
     session
         .show_preview(
-            session.views.page_id(source),
+            session.client_state.views.page_id(source),
             "dir".into(),
             PreviewContent::Directory {
                 rows,
@@ -1120,7 +1174,7 @@ fn directory_preview_does_not_scroll_past_the_last_visible_row() {
             .execute_command("preview.move-down", serde_json::json!({}))
             .unwrap();
     }
-    let view = &session.views[&target];
+    let view = &session.client_state.views[&target];
     assert_eq!(
         view.location.scroll,
         view.location.display.rows.len() - view.viewport_height
@@ -1164,7 +1218,7 @@ fn git_publishes_file_status_styles_alongside_the_selection() {
     session.command("git").unwrap();
     settle(&mut session);
     session.input("%");
-    let source = session.focus;
+    let source = session.client_state.focus;
     let view = view_snapshot(&mut session, source);
     let zess_protocol::ViewSelection::Items { ids, .. } = &view.selection else {
         panic!("expected a file selection");
@@ -1193,16 +1247,17 @@ fn saving_a_fullscreen_file_layer_keeps_it_open_until_explicitly_closed() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let layout = panes(&session);
-    let selection = serde_json::to_value(&session.views[&source].location.selection).unwrap();
+    let selection =
+        serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap();
     session.input("3");
     session.input("e");
-    let layer = session.focus;
-    assert_ne!(layer, source, "{}", session.message);
-    assert_eq!(session.views.parent(layer), Some(source));
+    let layer = session.client_state.focus;
+    assert_ne!(layer, source, "{}", session.client_state.message);
+    assert_eq!(session.client_state.views.parent(layer), Some(source));
     assert_eq!(panes(&session), layout);
-    let buffer = session.views[&layer].location.buffer;
+    let buffer = session.client_state.views[&layer].location.buffer;
     assert_eq!(
         session
             .buffers
@@ -1229,7 +1284,7 @@ fn saving_a_fullscreen_file_layer_keeps_it_open_until_explicitly_closed() {
     );
     session.input("C-w");
     session.input("l");
-    assert_eq!(session.focus, layer);
+    assert_eq!(session.client_state.focus, layer);
     session.command("help").unwrap();
     assert!(
         session
@@ -1237,30 +1292,30 @@ fn saving_a_fullscreen_file_layer_keeps_it_open_until_explicitly_closed() {
             .is_err()
     );
     assert!(session.command("edit note.txt").is_err());
-    assert!(session.help.is_some());
-    assert_eq!(session.views.child(source), Some(layer));
-    assert_eq!(session.views.parent(layer), Some(source));
+    assert!(session.client_state.help.is_some());
+    assert_eq!(session.client_state.views.child(source), Some(layer));
+    assert_eq!(session.client_state.views.parent(layer), Some(source));
     session
         .execute_command("help.close", serde_json::json!({}))
         .unwrap();
-    assert_eq!(session.focus, layer);
+    assert_eq!(session.client_state.focus, layer);
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
     session.command("write").unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), format!("!{original}"));
-    assert_eq!(session.focus, layer);
-    assert_eq!(session.views.child(source), Some(layer));
+    assert_eq!(session.client_state.focus, layer);
+    assert_eq!(session.client_state.views.child(source), Some(layer));
     assert_eq!(panes(&session), layout);
     session.command("quit").unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(panes(&session), layout);
     assert_eq!(
-        serde_json::to_value(&session.views[&source].location.selection).unwrap(),
+        serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap(),
         selection
     );
-    assert!(!session.views.contains_key(&layer));
-    assert!(session.views[&source].count.is_empty());
+    assert!(!session.client_state.views.contains_key(&layer));
+    assert!(session.client_state.views[&source].count.is_empty());
     let saved = format!("!{original}");
     wait_until(&mut session, |session| {
         preview_text(session, source) == saved
@@ -1273,35 +1328,37 @@ fn closing_a_file_layer_discards_its_edits_without_changing_the_open_file() {
     let path = fixture.0.join("note.txt");
     fs::write(&path, "source").unwrap();
     let mut session = fixture.session(&[path]);
-    let editor = session.focus;
-    let buffer = session.views[&editor].location.buffer;
+    let editor = session.client_state.focus;
+    let buffer = session.client_state.views[&editor].location.buffer;
     for key in ["i", "?", "Esc"] {
         session.input(key);
     }
     session.command("vsplit").unwrap();
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("e");
-    let layer = session.focus;
-    let temporary = session.views[&layer].location.buffer;
+    let layer = session.client_state.focus;
+    let temporary = session.client_state.views[&layer].location.buffer;
     assert_ne!(temporary, buffer);
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
     assert!(session.command("quit").is_err());
-    assert_eq!(session.focus, layer);
+    assert_eq!(session.client_state.focus, layer);
     session.command("quit!").unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     let Buffer::Text(text) = session.buffers.get_mut(&buffer).unwrap() else {
         panic!()
     };
     assert_eq!(text.text(), "?source");
     assert!(text.modified());
     assert!(!session.buffers.contains_key(&temporary));
-    assert_eq!(session.views[&editor].location.buffer, buffer);
+    assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
     session.input("e");
-    let reopened = session.views[&session.focus].location.buffer;
+    let reopened = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let text = session.buffers.get_mut(&reopened).unwrap().text().unwrap();
     assert_eq!(text.text(), "source");
     assert!(!text.modified());
@@ -1318,15 +1375,15 @@ fn a_failed_file_layer_save_keeps_the_editor_and_its_changes() {
     session.command("files").unwrap();
     settle(&mut session);
     session.input("e");
-    let layer = session.focus;
+    let layer = session.client_state.focus;
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(session.command("write").is_err());
-    assert_eq!(session.focus, layer);
-    let buffer = session.views[&layer].location.buffer;
+    assert_eq!(session.client_state.focus, layer);
+    let buffer = session.client_state.views[&layer].location.buffer;
     assert_eq!(
         session
             .buffers
@@ -1344,7 +1401,7 @@ fn a_failed_file_layer_save_keeps_the_editor_and_its_changes() {
 fn saving_a_draft_layer_still_returns_its_text_to_parent_memory() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .request(
             source,
@@ -1356,12 +1413,12 @@ fn saving_a_draft_layer_still_returns_its_text_to_parent_memory() {
         )
         .unwrap();
     session.command("write").unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(
-        session.views[&source].location.memories["draft:draft"]["text"],
+        session.client_state.views[&source].location.memories["draft:draft"]["text"],
         "draft text"
     );
-    assert_eq!(session.views.values().count(), 1);
+    assert_eq!(session.client_state.views.values().count(), 1);
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
 }
 
@@ -1379,11 +1436,17 @@ fn git_uses_the_shared_file_layer_action_and_closes_its_diff_with_the_browser() 
     session.command("vsplit").unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(selected_row(&session, source).id, "file:note.txt");
     session.input("e");
-    assert_ne!(session.focus, source, "{}", session.message);
-    let buffer = session.views[&session.focus].location.buffer;
+    assert_ne!(
+        session.client_state.focus, source,
+        "{}",
+        session.client_state.message
+    );
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     assert_eq!(
         session
             .buffers
@@ -1395,12 +1458,21 @@ fn git_uses_the_shared_file_layer_action_and_closes_its_diff_with_the_browser() 
         "source"
     );
     session.command("quit").unwrap();
-    assert_eq!(session.focus, source);
-    assert!(session.views.page(source).previews.as_ref().is_some());
+    assert_eq!(session.client_state.focus, source);
+    assert!(
+        session
+            .client_state
+            .views
+            .page(source)
+            .previews
+            .as_ref()
+            .is_some()
+    );
     session.command("quit").unwrap();
     assert!(preview_groups(&session).next().is_none());
     assert!(
         session
+            .client_state
             .views
             .values()
             .all(|view| !session.buffers[&view.location.buffer].is_preview())
@@ -1424,26 +1496,31 @@ fn opening_git_source_finishes_browsing_even_when_the_file_already_has_a_view() 
         (false, vec!["g", "f"]),
     ] {
         let mut session = fixture.session(std::slice::from_ref(&path));
-        let editor = session.focus;
-        let buffer = session.views[&editor].location.buffer;
+        let editor = session.client_state.focus;
+        let buffer = session.client_state.views[&editor].location.buffer;
         session.command("vsplit").unwrap();
         session.command("git").unwrap();
         settle(&mut session);
-        let browser = session.focus;
+        let browser = session.client_state.focus;
         if read_diff {
             session.command("git.preview").unwrap();
-            assert_ne!(session.focus, browser);
+            assert_ne!(session.client_state.focus, browser);
         }
         for key in keys {
             session.input(key);
         }
-        assert_eq!(session.focus, browser, "{}", session.message);
-        assert_eq!(session.views[&editor].location.buffer, buffer);
-        assert_eq!(session.views[&browser].location.buffer, buffer);
-        assert_eq!(session.views.values().count(), 2);
+        assert_eq!(
+            session.client_state.focus, browser,
+            "{}",
+            session.client_state.message
+        );
+        assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
+        assert_eq!(session.client_state.views[&browser].location.buffer, buffer);
+        assert_eq!(session.client_state.views.values().count(), 2);
         assert!(preview_groups(&session).next().is_none());
         assert!(
             session
+                .client_state
                 .views
                 .values()
                 .all(|view| !session.buffers[&view.location.buffer].is_preview())
@@ -1464,12 +1541,17 @@ fn external_file_changes_refresh_browsing_without_disrupting_selection_or_layout
     settle(&mut session);
     session.input("j");
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(preview_text(&session, source), "before preview");
     let target = session.active_preview(source).unwrap();
-    let selection = serde_json::to_value(&session.views[&source].location.selection).unwrap();
+    let selection =
+        serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap();
     assert_eq!(
-        session.views[&source].location.selection.primary.as_deref(),
+        session.client_state.views[&source]
+            .location
+            .selection
+            .primary
+            .as_deref(),
         Some("folder/note.txt")
     );
     let rectangles = panes(&session);
@@ -1478,7 +1560,7 @@ fn external_file_changes_refresh_browsing_without_disrupting_selection_or_layout
     fs::write(fixture.0.join("folder/added.txt"), "added").unwrap();
     wait_until(&mut session, |session| {
         preview_text(session, source) == "after! preview"
-            && session.views[&source]
+            && session.client_state.views[&source]
                 .location
                 .display
                 .rows
@@ -1486,10 +1568,10 @@ fn external_file_changes_refresh_browsing_without_disrupting_selection_or_layout
                 .any(|row| row.id == "folder/added.txt")
     });
 
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_preview(source).unwrap(), target);
     assert_eq!(
-        serde_json::to_value(&session.views[&source].location.selection).unwrap(),
+        serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap(),
         selection
     );
     assert_eq!(panes(&session), rectangles);
@@ -1526,9 +1608,9 @@ fn an_external_commit_removes_committed_changes_and_clears_the_diff() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let target = session.preview_target(source).unwrap();
-    let buffer = session.views[&target].location.buffer;
+    let buffer = session.client_state.views[&target].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected staged diff")
     };
@@ -1543,23 +1625,33 @@ fn an_external_commit_removes_committed_changes_and_clears_the_diff() {
     git(&["commit", "--quiet", "-m", "external commit"]);
     wait_until(&mut session, |session| {
         let target = session.preview_target(source).unwrap();
-        let buffer = session.views[&target].location.buffer;
-        session.views[&source].location.display.rows.is_empty()
+        let buffer = session.client_state.views[&target].location.buffer;
+        session.client_state.views[&source]
+            .location
+            .display
+            .rows
+            .is_empty()
             && matches!(&session.buffers[&buffer], Buffer::PreviewRows {
                 kind: PreviewRowKind::Directory, path, display,
             } if path.is_empty() && display.rows.is_empty())
     });
 
     assert_eq!(fs::read_to_string(&path).unwrap(), "after commit\n");
-    assert!(session.views[&source].location.selection.primary.is_none());
     assert!(
-        session.views[&source]
+        session.client_state.views[&source]
             .location
             .selection
-            .selected
-            .is_empty()
+            .primary
+            .is_none()
     );
-    assert_eq!(session.focus, source);
+    assert_eq!(
+        session.client_state.views[&source]
+            .location
+            .selection
+            .selected,
+        [] as [std::string::String; 0]
+    );
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(session.preview_target(source).unwrap(), target);
     assert_eq!(panes(&session), rectangles);
 }
@@ -1577,7 +1669,7 @@ fn file_browser_observations_are_shared_until_the_last_view_leaves() {
     assert_eq!(stats["watched_paths"], 0);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let active = session
         .services
         .borrow_mut()
@@ -1619,9 +1711,17 @@ fn leaving_files_releases_browser_observations_and_reopening_reads_current_conte
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.command("new").unwrap();
-    assert!(!session.views.page(source).previews.as_ref().is_some());
+    assert!(
+        session
+            .client_state
+            .views
+            .page(source)
+            .previews
+            .as_ref()
+            .is_some()
+    );
     let stats = session
         .services
         .borrow_mut()
@@ -1635,8 +1735,16 @@ fn leaving_files_releases_browser_observations_and_reopening_reads_current_conte
     session.command("files.preview").unwrap();
     settle(&mut session);
     assert_eq!(preview_text(&session, source), "new preview");
-    assert_eq!(session.focus, source);
-    assert!(session.views.page(source).previews.as_ref().is_some());
+    assert_eq!(session.client_state.focus, source);
+    assert!(
+        session
+            .client_state
+            .views
+            .page(source)
+            .previews
+            .as_ref()
+            .is_some()
+    );
     let stats = session
         .services
         .borrow_mut()
@@ -1656,13 +1764,13 @@ fn closing_one_git_view_keeps_the_other_views_requests_and_observations_alive() 
     fs::write(fixture.0.join("note.txt"), "git preview").unwrap();
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.command("vsplit").unwrap();
     session.command("quit").unwrap();
     session.focus_view(source).unwrap();
     settle(&mut session);
     let target = session.preview_target(source).unwrap();
-    let buffer = session.views[&target].location.buffer;
+    let buffer = session.client_state.views[&target].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected untracked diff")
     };

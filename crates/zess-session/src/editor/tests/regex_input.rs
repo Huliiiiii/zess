@@ -92,7 +92,7 @@ fn script_commands_that_return_count_actions_preserve_the_count_for_the_next_mot
     let mut input = Input::new(&mut session);
     input.keys(&["z", "j"]);
     assert_eq!(
-        input.session.views[&input.session.focus]
+        input.session.client_state.views[&input.session.client_state.focus]
             .location
             .selection
             .primary
@@ -157,9 +157,9 @@ fn leaving_a_search_restores_the_original_selection_before_focusing_another_view
     fs::write(&path, "red blue red blue\n").unwrap();
     let mut session = fixture.session(&[path]);
     session.command("vsplit").unwrap();
-    let other = session.focus;
+    let other = session.client_state.focus;
     session.focus_next(1).unwrap();
-    let source = session.focus;
+    let source = session.client_state.focus;
     let mut input = Input::new(&mut session);
     input.keys(&["v", "/", "b"]);
     assert_eq!(input.text_state().cursors, [(0, 0, 0, 0), (0, 4, 0, 4)]);
@@ -181,8 +181,8 @@ fn replacing_a_prompt_target_releases_its_old_text_view() {
     let path = fixture.0.join("note.txt");
     fs::write(&path, "red blue red blue\n").unwrap();
     let mut session = fixture.session(&[path]);
-    let source = session.focus;
-    let buffer = session.views[&source].location.buffer;
+    let source = session.client_state.focus;
+    let buffer = session.client_state.views[&source].location.buffer;
     for key in ["/", "b"] {
         session.input(key);
     }
@@ -213,5 +213,5 @@ fn closing_help_restores_search_input_and_preserves_its_original_selection() {
     assert_eq!(input.text_state().cursors, [(0, 4, 0, 7)]);
     input.keys(&["Esc"]);
     assert_eq!(input.text_state().cursors, [(0, 0, 0, 0)]);
-    assert!(input.session.prompt.is_none());
+    assert!(input.session.client_state.prompt.is_none());
 }
