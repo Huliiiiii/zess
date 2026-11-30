@@ -127,12 +127,23 @@ fn connect_remote(
     selection: remote::RemoteSelection,
     files: &[PathBuf],
 ) -> Result<()> {
-    let factory = remote.connection_factory(
-        selection,
-        Arc::new(NativeLocalIpc),
-        NativePlatform.current_exe()?,
-    );
-    zess_terminal::run_connection(factory, files)
+    let config = match &selection {
+        remote::RemoteSelection::Workspace { config, .. }
+        | remote::RemoteSelection::NewSession { config, .. } => config.clone(),
+        remote::RemoteSelection::Session(_) => None,
+    };
+    let ipc = Arc::new(NativeLocalIpc);
+    let program = NativePlatform.current_exe()?;
+    let factory = remote
+        .clone()
+        .connection_factory(selection, ipc.clone(), program.clone());
+    let launcher = session_manager::Target::Remote {
+        options: remote,
+        config,
+        ipc,
+        program,
+    };
+    zess_terminal::run_with_session_menu(Box::new(factory), files, &launcher)
 }
 
 fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
@@ -457,6 +468,10 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         return Ok(());
     }
 
+    let launcher = session_manager::Target::Local {
+        manager: manager.clone(),
+        config: config.clone(),
+    };
     let target = if let Some(id) = selected_session {
         LocalSessionTarget::Session {
             endpoint: socket,
@@ -500,7 +515,11 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
             }
         })
         .collect::<Vec<_>>();
-    zess_terminal::run_connection(SessionConnectionFactory { manager, target }, &files)
+    zess_terminal::run_with_session_menu(
+        Box::new(SessionConnectionFactory { manager, target }),
+        &files,
+        &launcher,
+    )
 }
 
 fn select_session(sessions: &[server::SessionInfo]) -> Result<&server::SessionInfo> {

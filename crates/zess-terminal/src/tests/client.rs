@@ -388,6 +388,105 @@ fn review_snapshot(revision: u64) -> ServerMessage {
     snapshot_with_bindings(revision, state, registry.binding_catalog())
 }
 
+#[derive(Default)]
+struct ScriptedSessionMenu {
+    published: bool,
+    selected: Arc<Mutex<Vec<SessionId>>>,
+}
+
+impl SessionMenuLauncher for ScriptedSessionMenu {
+    fn open(
+        &self,
+        session: &SessionId,
+        _: &str,
+        _: Arc<WakeSignal>,
+    ) -> Result<Box<dyn SessionMenu>> {
+        assert_eq!(session.0, "session");
+        Ok(Box::new(Self::default()))
+    }
+}
+
+impl SessionMenu for ScriptedSessionMenu {
+    fn update(&mut self) -> Option<SessionMenuEntries> {
+        if std::mem::replace(&mut self.published, true) {
+            return None;
+        }
+        Some(SessionMenuEntries {
+            rows: vec![
+                SessionMenuEntry {
+                    id: SessionId("alpha-id".into()),
+                    label: "alpha".into(),
+                },
+                SessionMenuEntry {
+                    id: SessionId("beta-id".into()),
+                    label: "beta".into(),
+                },
+            ],
+            preferred: None,
+        })
+    }
+
+    fn status(&self) -> &str {
+        ""
+    }
+
+    fn command(
+        &mut self,
+        command: SessionMenuCommand<'_>,
+        selected: Option<&SessionId>,
+    ) -> Result<SessionMenuAction> {
+        if matches!(command, SessionMenuCommand::Attach)
+            && let Some(selected) = selected
+        {
+            self.selected.lock().unwrap().push(selected.clone());
+        }
+        Ok(SessionMenuAction::Continue)
+    }
+}
+
+fn session_menu_registry() -> Registry<()> {
+    let mut registry = Registry::default();
+    registry.register_action(
+        "session.manager.open",
+        "Open Session Manager",
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "normal", &["space", "m"], "session.manager.open");
+    for (command, scope, mode, key) in [
+        ("command-prompt", "global", "normal", ":"),
+        ("prompt.submit", "global", "prompt", "Enter"),
+        ("prompt.cancel", "global", "prompt", "Esc"),
+        ("data.escape", "data", "normal", "Esc"),
+        ("data.filter", "data", "normal", "/"),
+        (
+            "session.manager.attach",
+            "session-manager",
+            "normal",
+            "Enter",
+        ),
+    ] {
+        registry.register_action(command, "", CommandImplementation::Native);
+        registry.binding(scope, mode, &[key], command);
+    }
+    registry.register_command("quit", "", CommandImplementation::Native);
+    registry.register_command_alias("q", "quit");
+    registry
+}
+
+fn session_menu_snapshot() -> ServerMessage {
+    let mut registry = session_menu_registry();
+    registry.register_command("review.archive", "", CommandImplementation::External(()));
+    registry.binding("global", "normal", &["x"], "review.archive");
+    let state = view_state(
+        BufferKind::Data {
+            name: "review".into(),
+        },
+        ViewContent::Items { rows: Vec::new() },
+        &["global", "data", "review"],
+    );
+    snapshot_with_bindings(1, state, registry.binding_catalog())
+}
+
 fn invoked_commands(messages: &[ClientMessage]) -> Vec<&str> {
     messages
         .iter()
@@ -448,6 +547,93 @@ fn messages(output: &Arc<Mutex<Vec<u8>>>) -> Vec<ClientMessage> {
 }
 
 #[test]
+fn session_manager_accepts_quit_and_keeps_ordinary_keys_local() {
+    let phase = Arc::new(Phase::default());
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (0, vec![attached(), session_menu_snapshot()]),
+            (11, vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = stream.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([
+            key(KeyCode::Char(' ')),
+            key(KeyCode::Char('m')),
+            key(KeyCode::Esc),
+            key(KeyCode::Char('x')),
+            key(KeyCode::Char('q')),
+            key(KeyCode::Char('x')),
+            key(KeyCode::Char(':')),
+            key(KeyCode::Char('q')),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('x')),
+            None,
+        ]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_client(
+        Box::new(ScriptedFactory(VecDeque::from([stream]))),
+        "client".into(),
+        Vec::new(),
+        &mut terminal,
+        &mut UnusedClipboard,
+        Some(&ScriptedSessionMenu::default()),
+    )
+    .unwrap();
+    let sent = messages(&output);
+    assert!(String::from_utf8_lossy(&terminal.output).contains("Session Manager"));
+    assert_eq!(invoked_commands(&sent), ["review.archive"]);
+    assert!(
+        !sent
+            .iter()
+            .any(|message| matches!(message, ClientMessage::Detach))
+    );
+}
+
+#[test]
+fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
+    let mut terminal = ScriptedTerminal {
+        phase: Arc::default(),
+        events: VecDeque::from([
+            key(KeyCode::Enter),
+            key(KeyCode::Char('/')),
+            Some(Event::Paste("beta".into())),
+            key(KeyCode::Enter),
+            key(KeyCode::Enter),
+            key(KeyCode::Char(':')),
+            key(KeyCode::Char('q')),
+            key(KeyCode::Enter),
+        ]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    terminal.phase.transport_ready.store(true, Ordering::SeqCst);
+    let menu = ScriptedSessionMenu::default();
+    let selected = Arc::clone(&menu.selected);
+    let action = run_session_manager(
+        Box::new(menu),
+        &mut terminal,
+        session_menu_registry().binding_catalog(),
+        Default::default(),
+        false,
+        3,
+    )
+    .unwrap();
+    assert!(matches!(action, SessionMenuAction::Close));
+    assert_eq!(
+        *selected.lock().unwrap(),
+        [SessionId("alpha-id".into()), SessionId("beta-id".into())]
+    );
+}
+
+#[test]
 fn a_large_snapshot_can_finish_attaching_while_data_keeps_arriving() {
     let phase = Arc::new(Phase::default());
     let state = SessionSnapshot {
@@ -477,11 +663,12 @@ fn a_large_snapshot_can_finish_attaching_while_data_keeps_arriving() {
         mouse: false,
     };
     run_client(
-        ScriptedFactory(VecDeque::from([stream])),
+        Box::new(ScriptedFactory(VecDeque::from([stream]))),
         "client".into(),
         Vec::new(),
         &mut terminal,
         &mut UnusedClipboard,
+        None,
     )
     .unwrap();
     assert!(
@@ -640,11 +827,12 @@ fn quitting_the_last_pane_exits_with_a_clean_hidden_buffer() {
         mouse: false,
     };
     run_client(
-        factory,
+        Box::new(factory),
         "client".into(),
         Vec::new(),
         &mut terminal,
         &mut UnusedClipboard,
+        None,
     )
     .unwrap();
     assert!(messages(&output).iter().any(|message| matches!(
@@ -700,11 +888,12 @@ fn an_unknown_workspace_action_is_submitted_again() {
         mouse: false,
     };
     run_client(
-        factory,
+        Box::new(factory),
         "client".into(),
         Vec::new(),
         &mut terminal,
         &mut UnusedClipboard,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -779,11 +968,12 @@ fn resynchronization_restores_the_workspace_before_quitting() {
         mouse: false,
     };
     run_client(
-        factory,
+        Box::new(factory),
         "client".into(),
         Vec::new(),
         &mut terminal,
         &mut UnusedClipboard,
+        None,
     )
     .unwrap();
     assert!(messages(&output).iter().any(|message| matches!(

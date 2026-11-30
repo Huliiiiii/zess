@@ -210,5 +210,9 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   [
     "space g",
     "space g              Open Git changes"
+  ],
+  [
+    "space m",
+    "space m              Open Session Manager"
   ]
 ]

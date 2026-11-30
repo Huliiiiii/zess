@@ -1,4 +1,5 @@
 use super::*;
+use crate::{ConnectionFactory, ConnectionStream};
 
 #[test]
 fn an_authentication_broker_can_cancel_a_prompt_without_cancelling_the_connection() {
