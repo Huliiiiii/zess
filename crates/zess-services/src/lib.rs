@@ -134,6 +134,7 @@ impl NativeServices {
                 self.filesystem.invalidate_path(&path);
             }
         }
+        self.filesystem.pump_completed();
         self.filesystem.remove_unused_entries();
         result
     }
@@ -340,6 +341,11 @@ impl NativeServices {
         if let Some(job) = self.jobs.remove(&handle) {
             job.cancel();
         }
+    }
+
+    /// Releases the consumer of a filesystem read. An enqueued read can still populate the cache.
+    pub fn release_filesystem_query(&mut self, handle: u64) {
+        self.filesystem.release(handle);
     }
 
     pub fn call(&mut self, operation: &str, args: Value) -> Value {
