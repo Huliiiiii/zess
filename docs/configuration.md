@@ -36,7 +36,13 @@ set-session-options! : obj 'on-client-exit 'stop-if-unused
 
 原 `on-quit` 和 `on-last-view` 编辑器选项已移除，请从配置中删除。
 
-`ZESS_RUNTIME` 可指定语法资源目录。语法能力首次需要加载该目录时才检查它；路径无效会在该能力加载时报错，纯文本仍可正常使用。
+## 语法资源
+
+从源码执行 `cargo run -- src/main.rs` 时，Cargo 会准备 Rust 语法资源。首次构建需要 Git、网络和目标平台的 C/C++ 工具链。设置 `ZESS_DISABLE_AUTO_GRAMMAR_BUILD=1` 可跳过这一步。
+
+Zess 优先使用 `ZESS_RUNTIME` 指定的目录。未设置时，Zess 使用可执行文件旁的 `runtime` 目录。如果该目录也不存在，Zess 先查找用户缓存中的资源，再查找 Cargo 构建生成的资源。语法资源按需加载，缺失时文件仍可作为纯文本编辑。
+
+使用 `zess --grammar fetch GRAMMAR` 获取其他语法，再用 `zess --grammar build GRAMMAR` 生成动态库并安装查询文件。语法工具使用 `ZESS_RUNTIME`、可执行文件旁的 `runtime` 或用户缓存目录作为安装位置。
 
 ## 剪贴板
 
@@ -77,6 +83,8 @@ HOST 可以是 SSH 配置别名。Zess 使用本机 `ssh` 及其有效配置、k
 协议 7 客户端连接已断开且没有未保存内容的协议 4 至 6 会话时，会自动重启会话并继续连接。有终端连接或未保存内容时，可在连接界面确认强制重启。强制重启会断开其他终端并丢弃未保存内容。
 
 Zess 自动探测远端平台，支持 Linux x86-64 和 Windows x86-64。发布版客户端优先使用远端已校验的同版本服务端缓存。没有可用缓存时，客户端通过 HTTPS 下载对应的发布产物，再通过 SSH 上传和安装。
+
+Linux 服务端压缩包附带 Rust 语法资源。Windows 服务端产物为单独的可执行文件，远端的大纲和语法上下文需要在该主机上准备语法资源。终端的语法高亮使用客户端所在主机的语法资源。
 
 可通过 Server release 工作流发布配对产物。预览版使用类似 `0.1.0-dev.42` 的版本，正式版使用 Cargo 工作区版本。
 

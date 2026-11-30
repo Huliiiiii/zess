@@ -1259,7 +1259,7 @@ enum TerminalFocus {
 }
 
 impl TerminalFocus {
-    fn new(remote: bool) -> Self {
+    const fn new(remote: bool) -> Self {
         if remote {
             Self::Remote {
                 generation: 0,
@@ -1268,6 +1268,10 @@ impl TerminalFocus {
         } else {
             Self::Local
         }
+    }
+
+    const fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
     }
 
     const fn message(&self) -> Option<ClientMessage> {
@@ -1865,7 +1869,15 @@ fn run_client<C: Clipboard>(
                     if let Some(message) = terminal_focus.message() {
                         active.send(&message)?;
                     }
-                    ui.notice = active.stream.take_attach_notice();
+                    ui.notice = active.stream.take_attach_notice().or_else(|| {
+                        if terminal_focus.is_remote() {
+                            zess_text::HelixSyntaxProvider::shared()
+                                .configuration_error()
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    });
                     for (request_id, operation) in &ledger.operations {
                         active.send(&ClientMessage::QueryOperation {
                             request_id: *request_id,

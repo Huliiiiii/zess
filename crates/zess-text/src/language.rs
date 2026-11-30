@@ -14,6 +14,7 @@ use zess_plugin::OutlineSymbol;
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod config;
 mod helix;
 
 pub use helix::HelixSyntaxProvider;
@@ -43,13 +44,6 @@ pub trait SyntaxProvider: Send + Sync {
     ) -> Vec<(Range<usize>, usize)>;
     fn outline(&self, syntax: &Syntax, rope: &Rope) -> Vec<OutlineSymbol>;
     fn scopes(&self) -> Arc<Vec<String>>;
-}
-
-pub(crate) fn default_provider() -> Arc<HelixSyntaxProvider> {
-    static PROVIDER: OnceLock<Arc<HelixSyntaxProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| Arc::new(HelixSyntaxProvider::default()))
-        .clone()
 }
 
 struct SyntaxEdits {

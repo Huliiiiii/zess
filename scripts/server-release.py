@@ -42,6 +42,48 @@ def debian_owners(output, candidate):
     return owners
 
 
+def record_build_runtime():
+    runtime = binary = None
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message["reason"] == "build-script-executed":
+            directory = dict(message["env"]).get("ZESS_CARGO_RUNTIME")
+            if directory is not None:
+                runtime = directory
+        elif (
+            message["reason"] == "compiler-artifact"
+            and message["target"]["name"] == "zess"
+            and message["executable"] is not None
+        ):
+            binary = Path(message["executable"])
+    if binary is None:
+        raise ValueError("Cargo build did not produce the Zess binary")
+    runtime_path = binary.with_name("zess-runtime-path")
+    if runtime is None:
+        runtime_path.unlink(missing_ok=True)
+        raise ValueError("Cargo build did not produce the Zess binary and its grammar runtime")
+    runtime_path.write_text(runtime + "\n", encoding="utf-8")
+
+
+def runtime_files(binary, extension):
+    runtime = Path(binary.with_name("zess-runtime-path").read_text(encoding="utf-8").strip())
+    queries = sorted(
+        Path("queries/rust") / path.name for path in (runtime / "queries/rust").glob("*.scm")
+    )
+    files = [
+        Path(f"grammars/rust.{extension}"),
+        Path("grammars/LICENSE-rust"),
+        Path("queries/LICENSE"),
+        Path("queries/NOTICE"),
+        *queries,
+    ]
+    for query in ("highlights.scm", "tags.scm"):
+        if Path("queries/rust") / query not in queries:
+            raise ValueError(f"Cargo runtime is missing the Rust query {query}")
+    for path in files:
+        yield runtime / path, Path("runtime") / path
+
+
 def linux_bundle(binary, destination, patchelf, licenses):
     program_headers = subprocess.check_output(["readelf", "-l", str(binary)], text=True)
     match = re.search(r"Requesting program interpreter:\s*(\S+)\]", program_headers)
@@ -73,6 +115,10 @@ def linux_bundle(binary, destination, patchelf, licenses):
         for name, path in libraries.items():
             shutil.copy2(path.resolve(), root / "lib" / name)
         shutil.copytree(licenses, root / "licenses")
+        for path, relative in runtime_files(binary, "so"):
+            destination_path = root / relative
+            destination_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, destination_path)
         if os.environ.get("ZESS_DEBIAN_LICENSES") == "1":
             for path in libraries.values():
                 for candidate in (path, path.resolve()):
@@ -167,28 +213,10 @@ def package_windows_client(binary, output):
     output.mkdir(parents=True, exist_ok=True)
     version = os.environ["ZESS_RELEASE_VERSION"]
     destination = output / WINDOWS_CLIENT
-    with tempfile.TemporaryDirectory(prefix="zess-client-package-") as temporary:
-        runtime = Path(temporary) / "runtime"
-        environment = {
-            **os.environ,
-            "ZESS_RUNTIME": str(runtime),
-            # Link the grammar CRT into the DLLs for use without a separate VC++ runtime install.
-            "CXXFLAGS_x86_64_pc_windows_msvc": "/MT",
-        }
-        for action in ("fetch", "build"):
-            subprocess.run(
-                [str(binary.resolve()), "--grammar", action, "rust"],
-                env=environment,
-                check=True,
-            )
-        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.write(binary, "zess.exe")
-            archive.write(runtime / "grammars/rust.dll", "runtime/grammars/rust.dll")
-            archive.write(runtime / "grammars/sources/rust/LICENSE", "runtime/grammars/LICENSE-rust")
-            archive.write(runtime / "queries/LICENSE", "runtime/queries/LICENSE")
-            archive.write(runtime / "queries/NOTICE", "runtime/queries/NOTICE")
-            for query in sorted((runtime / "queries/rust").glob("*.scm")):
-                archive.write(query, f"runtime/queries/rust/{query.name}")
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.write(binary, "zess.exe")
+        for path, relative in runtime_files(binary, "dll"):
+            archive.write(path, relative)
     smoke_windows_client(destination, version)
     write_metadata(destination, WINDOWS_TARGET, version, WINDOWS_CLIENT_METADATA)
 
@@ -220,7 +248,9 @@ def manifest(artifacts, output, version):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (5, 7) and sys.argv[1] == "package":
+    if sys.argv[1:] == ["record-build-runtime"]:
+        record_build_runtime()
+    elif len(sys.argv) in (5, 7) and sys.argv[1] == "package":
         extra = [Path(value) for value in sys.argv[5:]]
         package(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), *extra)
     elif len(sys.argv) == 4 and sys.argv[1] == "package-windows-client":
@@ -229,6 +259,7 @@ if __name__ == "__main__":
         manifest(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     else:
         sys.exit(
-            "usage: server-release.py package TARGET BINARY OUTPUT [PATCHELF LICENSES]"
+            "usage: server-release.py record-build-runtime"
+            " | package TARGET BINARY OUTPUT [PATCHELF LICENSES]"
             " | package-windows-client BINARY OUTPUT | manifest ARTIFACTS OUTPUT VERSION"
         )
