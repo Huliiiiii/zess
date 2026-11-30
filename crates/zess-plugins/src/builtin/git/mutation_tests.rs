@@ -1063,7 +1063,8 @@ fn another_view_waits_for_status_after_a_write_before_unstaging() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, "file:file");
     assert_eq!(rows[0].prefix[0].text, " ");
-    assert_eq!(rows[0].prefix[1].text, "M");
+    assert_eq!(rows[0].prefix[1].text, " ");
+    assert_eq!(rows[0].style, "modified");
 }
 
 #[test]
