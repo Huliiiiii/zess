@@ -78,8 +78,8 @@ fn starting_a_process_job_reports_missing_executable_immediately() {
     let directory = tempfile::tempdir().unwrap();
     let spec = ProcessSpec::new(directory.path().join("missing-command"));
     let result = ProcessJob::start(
-        Arc::new(SystemProcessRunner),
-        spec,
+        &SystemProcessRunner,
+        &spec,
         None,
         Duration::from_secs(3),
         1024,
@@ -101,8 +101,8 @@ fn dropping_a_process_job_releases_its_running_process() {
     let mut spec = shell("sleep 1; touch \"$MARKER\"");
     spec.env("MARKER", &marker);
     let job = ProcessJob::start(
-        Arc::new(SystemProcessRunner),
-        spec,
+        &SystemProcessRunner,
+        &spec,
         None,
         Duration::from_secs(5),
         1024,

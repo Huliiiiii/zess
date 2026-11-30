@@ -385,8 +385,8 @@ pub struct ProcessJob {
 
 impl ProcessJob {
     pub fn start(
-        runner: Arc<dyn ProcessRunner>,
-        spec: ProcessSpec,
+        runner: &dyn ProcessRunner,
+        spec: &ProcessSpec,
         input: Option<Vec<u8>>,
         timeout: Duration,
         output_limit: usize,
@@ -397,7 +397,7 @@ impl ProcessJob {
             deadline: Instant::now() + timeout,
         };
         cancellation.check()?;
-        let child = runner.spawn(&spec).map_err(ProcessError::into_cause)?;
+        let child = runner.spawn(spec).map_err(ProcessError::into_cause)?;
         let (sender, result) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("zess-process-job".into())

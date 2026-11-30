@@ -95,6 +95,8 @@ impl Clipboard for Osc52Clipboard {
 
 pub struct NativeClipboard {
     runner: Arc<dyn ProcessRunner>,
+    #[cfg(windows)]
+    primary: String,
 }
 
 impl Default for NativeClipboard {
@@ -105,7 +107,11 @@ impl Default for NativeClipboard {
 
 impl NativeClipboard {
     pub fn new(runner: Arc<dyn ProcessRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            #[cfg(windows)]
+            primary: String::new(),
+        }
     }
 }
 
@@ -142,25 +148,16 @@ impl Clipboard for TerminalClipboard {
     }
 }
 
-pub struct ClipboardJob {
+struct ClipboardProcess {
     process: Option<ProcessJob>,
-    pub(crate) deadline: Instant,
+    deadline: Instant,
 }
 
-impl ClipboardJob {
+impl ClipboardProcess {
     fn start(
-        runner: Arc<dyn ProcessRunner>,
-        spec: ProcessSpec,
+        runner: &dyn ProcessRunner,
+        spec: &ProcessSpec,
         input: Option<Vec<u8>>,
-    ) -> Result<Self> {
-        Self::start_with_limit(runner, spec, input, MAX_INPUT_BYTES)
-    }
-
-    fn start_with_limit(
-        runner: Arc<dyn ProcessRunner>,
-        spec: ProcessSpec,
-        input: Option<Vec<u8>>,
-        output_limit: usize,
     ) -> Result<Self> {
         Ok(Self {
             process: Some(ProcessJob::start(
@@ -168,17 +165,10 @@ impl ClipboardJob {
                 spec,
                 input,
                 Duration::from_secs(3),
-                output_limit,
+                MAX_INPUT_BYTES,
             )?),
             deadline: Instant::now() + Duration::from_secs(3),
         })
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn spawn(program: &str, args: &[&str]) -> Result<Self> {
-        let mut spec = ProcessSpec::new(program);
-        spec.args(args);
-        Self::start(Arc::new(SystemProcessRunner), spec, None)
     }
 
     fn output(&mut self) -> Option<Result<std::process::Output>> {
@@ -198,14 +188,48 @@ impl ClipboardJob {
     }
 }
 
-impl ClipboardReadJob for ClipboardJob {
-    fn poll(&mut self) -> Option<Result<String>> {
-        self.output()
-            .map(|result| String::from_utf8(result?.stdout).context("clipboard is not UTF-8"))
+enum ClipboardSource {
+    Process(ClipboardProcess),
+    #[cfg(windows)]
+    Primary(Option<String>),
+}
+
+pub struct ClipboardJob(ClipboardSource);
+
+impl ClipboardJob {
+    fn start(runner: &dyn ProcessRunner, spec: &ProcessSpec) -> Result<Self> {
+        Ok(Self(ClipboardSource::Process(ClipboardProcess::start(
+            runner, spec, None,
+        )?)))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn spawn(program: &str, args: &[&str]) -> Result<Self> {
+        let mut spec = ProcessSpec::new(program);
+        spec.args(args);
+        Self::start(&SystemProcessRunner, &spec)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn expire(&mut self) {
+        let ClipboardSource::Process(process) = &mut self.0;
+        process.deadline = Instant::now();
     }
 }
 
-pub struct ClipboardWrite(ClipboardJob);
+impl ClipboardReadJob for ClipboardJob {
+    fn poll(&mut self) -> Option<Result<String>> {
+        match &mut self.0 {
+            ClipboardSource::Process(process) => process
+                .output()
+                .map(|result| String::from_utf8(result?.stdout).context("clipboard is not UTF-8")),
+            #[cfg(windows)]
+            ClipboardSource::Primary(text) => text.take().map(Ok),
+        }
+    }
+}
+
+pub struct ClipboardWrite(ClipboardProcess);
 
 impl ClipboardWriteJob for ClipboardWrite {
     fn poll(&mut self) -> Option<Result<()>> {
@@ -221,16 +245,14 @@ impl Clipboard for NativeClipboard {
         #[cfg(windows)]
         {
             if primary {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Windows has no PRIMARY selection",
-                )
-                .into());
+                return Ok(ClipboardJob(ClipboardSource::Primary(Some(
+                    self.primary.clone(),
+                ))));
             }
             let mut spec =
                 ProcessSpec::new(std::env::current_exe().context("locate clipboard helper")?);
             spec.args([CLIPBOARD_HELPER_ARG, "read"]);
-            ClipboardJob::start(self.runner.clone(), spec, None)
+            ClipboardJob::start(self.runner.as_ref(), &spec)
         }
         #[cfg(not(windows))]
         {
@@ -238,7 +260,7 @@ impl Clipboard for NativeClipboard {
             for (program, args) in candidates {
                 let mut spec = ProcessSpec::new(program);
                 spec.args(args);
-                match ClipboardJob::start(self.runner.clone(), spec, None) {
+                match ClipboardJob::start(self.runner.as_ref(), &spec) {
                     Ok(job) => return Ok(job),
                     Err(error)
                         if error
@@ -261,16 +283,13 @@ impl Clipboard for NativeClipboard {
         {
             let _ = writer;
             if primary {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Windows has no PRIMARY selection",
-                )
-                .into());
+                self.primary = text;
+                return Ok(None);
             }
             let mut spec =
                 ProcessSpec::new(std::env::current_exe().context("locate clipboard helper")?);
             spec.args([CLIPBOARD_HELPER_ARG, "write"]);
-            Ok(Some(ClipboardWrite(ClipboardJob::start(
+            Ok(Some(ClipboardWrite(ClipboardProcess::start(
                 self.runner.as_ref(),
                 &spec,
                 Some(text.into_bytes()),

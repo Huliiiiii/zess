@@ -18,7 +18,7 @@
 
 客户端维护分屏布局，每个分屏有自己的页面栈和选区。从命令行打开目录和在编辑器中打开 Files 使用同一条订阅路径。分屏复制数据页时，两个 View 共享插件 Buffer，分别接收各自的预览和选区更新。Session 用页面 ID 恢复对应 View，重连时可以按任意顺序重新订阅。
 
-剪贴板属于客户端能力。`*` 寄存器请求 PRIMARY selection；具有相应 provider 的终端环境支持该选择，Windows 返回不支持。普通 `space-y` 使用 `+` 系统剪贴板。远端会话需要剪贴板操作时，由连接的客户端执行相应本地能力。
+剪贴板属于客户端能力。Linux 上的 `*` 寄存器使用本机 PRIMARY selection，Windows 客户端在进程内保存 `*` 的值。普通 `space-y` 使用 `+` 系统剪贴板。远端会话需要剪贴板操作时，由连接的客户端执行相应本地能力。
 
 Unix 使用 Unix domain socket，Windows 使用 named pipe。Unix socket 放在私有运行目录并设置为仅所有者可访问；Windows 管道名包含用户 SID，访问控制授予当前用户。Windows 的 `--socket` 是逻辑端点名，日志位于 `%LOCALAPPDATA%\zess\run`（缺少该变量时使用临时目录）。实现见 [IPC](../crates/zess-ipc/src) 和 [Microsoft named pipes 文档](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipes)。
 

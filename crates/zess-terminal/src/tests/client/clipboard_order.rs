@@ -126,3 +126,102 @@ fn clipboard_replies_follow_received_writes_and_reads_in_order() {
     assert_eq!(*provider.value.lock().unwrap(), "second");
     assert!(messages(&output).iter().any(|message| matches!(message, ClientMessage::ClipboardResponse { id: 7, text: Some(text), error: None } if text == "first")));
 }
+
+#[cfg(windows)]
+#[test]
+fn local_editor_and_server_share_the_windows_primary_selection() {
+    let mut registry = Registry::<()>::default();
+    for (key, command) in [
+        ("\"", "text.select-register"),
+        ("p", "text.paste-after"),
+        ("y", "text.yank"),
+    ] {
+        registry.register_action(command, "", CommandImplementation::Native);
+        registry.binding("text", "normal", &[key], command);
+    }
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    state.views[0].selection = ViewSelection::Text {
+        ranges: vec![zess_protocol::TextRange { anchor: 0, head: 1 }],
+        primary: 0,
+    };
+    let document = DocumentSnapshot {
+        buffer_id: 7,
+        version: 1,
+        modified: false,
+        readonly: false,
+        language: None,
+        path: None,
+        history: Default::default(),
+        text: "原".into(),
+    };
+
+    let phase = Arc::new(Phase::default());
+    let mut stream = ScriptedStream::new(
+        phase.clone(),
+        vec![(
+            0,
+            vec![
+                attached(),
+                snapshot_with_bindings(1, state, registry.binding_catalog()),
+                ServerMessage::Document(DocumentEvent::Snapshot(document)),
+            ],
+        )],
+        None,
+    );
+    stream.reply = Box::new(|message| match message {
+        ClientMessage::Resize { width: 81, .. } => Some(ServerMessage::ClipboardRead {
+            id: 7,
+            primary: true,
+        }),
+        ClientMessage::ClipboardResponse { id: 7, text, error } => {
+            assert_eq!(error, None);
+            assert_eq!(text.as_deref(), Some("原"));
+            Some(ServerMessage::ClipboardWritePrimary {
+                text: "remote\n".into(),
+            })
+        }
+        ClientMessage::Document(DocumentRequest::Edit {
+            buffer_id: 7,
+            changes,
+            ..
+        }) => {
+            let [change] = changes.as_slice() else {
+                panic!("paste did not produce one change");
+            };
+            assert_eq!(change.insert, "remote\n");
+            Some(ServerMessage::Exited)
+        }
+        _ => None,
+    });
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: [
+            key(KeyCode::Char('"')),
+            key(KeyCode::Char('*')),
+            key(KeyCode::Char('y')),
+            Some(Event::Resize(81, 24)),
+            None,
+            None,
+            key(KeyCode::Char('"')),
+            key(KeyCode::Char('*')),
+            key(KeyCode::Char('p')),
+            None,
+            None,
+        ]
+        .into(),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut TerminalClipboard::default(),
+    )
+    .unwrap();
+}
