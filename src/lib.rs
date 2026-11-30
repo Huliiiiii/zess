@@ -97,6 +97,11 @@ fn remote_options(mut target: SshTarget) -> Result<remote::RemoteOptions> {
     {
         *config = std::path::absolute(config.as_path())?;
     }
+    let target = if let Ok(dirs) = NativePlatform.user_dirs() {
+        target.with_bootstrap_cache(dirs.cache.join("zess/ssh"))
+    } else {
+        target
+    };
     let bootstrap: Arc<dyn zess_remote::ServerBootstrap> = if zess_build::RELEASE_VERSION.is_some()
     {
         let filesystem = Arc::new(NativeFileSystem);

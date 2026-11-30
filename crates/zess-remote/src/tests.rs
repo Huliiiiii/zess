@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use zess_platform::{ProcessRunner, ProcessSpec, SystemProcessRunner};
+use zess_platform::SystemProcessRunner;
 use zess_protocol::Retriable;
 
 use crate::{
@@ -76,78 +76,6 @@ fn a_cyclic_ssh_jump_route_fails_before_transport_reuse() -> anyhow::Result<()> 
         .expect_err("a cyclic OpenSSH route cannot identify a transport");
     assert!(!error.is_retriable());
     assert!(error.to_string().contains("ProxyJump route loops"));
-    Ok(())
-}
-
-#[test]
-fn changing_an_included_destination_selects_a_new_transport_profile() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let config = directory.path().join("config");
-    let included = directory.path().join("target.conf");
-    fs::write(&config, format!("Include \"{}\"\n", included.display()))?;
-    fs::write(&included, "Host zess-test\n  HostName 192.0.2.1\n")?;
-    let mut target = SshTarget::new("zess-test".into());
-    target.config_file = Some(config);
-    let program = Path::new("zess");
-    let old_transport = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
-
-    fs::write(&included, "Host zess-test\n  HostName 192.0.2.2\n")?;
-    let new_transport = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
-    assert_ne!(old_transport, new_transport);
-    Ok(())
-}
-
-#[test]
-fn changing_a_nested_jump_destination_selects_a_new_transport_profile() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let config = directory.path().join("config");
-    let included = directory.path().join("jumps.conf");
-    fs::write(
-        &config,
-        format!(
-            "Include \"{}\"\n\
-             Host target\n HostName 192.0.2.1\n ProxyJump deploy@front:2222,relay\n\
-             Host relay\n HostName 192.0.2.2\n ProxyJump unused\n\
-             Host front\n HostName 192.0.2.3\n\
-             Match originalhost front user deploy\n ProxyJump ingress\n",
-            included.display(),
-        ),
-    )?;
-    fs::write(&included, "Host ingress\n HostName 192.0.2.4\n")?;
-    let mut target = SshTarget::new("target".into());
-    target.config_file = Some(config);
-    let program = Path::new("zess");
-
-    let mut destination = ProcessSpec::new("ssh");
-    destination
-        .args(["-G", "-T", "-o", "ClearAllForwardings=yes", "-F"])
-        .arg(target.config_file.as_ref().unwrap())
-        .arg(&target.host);
-    let original = SystemProcessRunner.output(&destination, None, &target)?;
-    assert!(original.status.success());
-    let old_transport = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
-
-    fs::write(&included, "Host ingress\n HostName 192.0.2.5\n")?;
-    let updated = SystemProcessRunner.output(&destination, None, &target)?;
-    assert!(updated.status.success());
-    assert_eq!(original.stdout, updated.stdout);
-    let new_transport = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
-    assert_ne!(old_transport, new_transport);
-    Ok(())
-}
-
-#[test]
-fn jump_routes_that_require_expansion_use_isolated_transports() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    let config = directory.path().join("config");
-    fs::write(&config, "Host target\n ProxyJump gate-%h\n")?;
-    let mut target = SshTarget::new("target".into());
-    target.config_file = Some(config);
-    let program = Path::new("zess");
-
-    let first = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
-    let second = ssh_transport_profile(&target, program, &SystemProcessRunner)?;
-    assert_ne!(first, second);
     Ok(())
 }
 

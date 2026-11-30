@@ -1,24 +1,28 @@
 use std::{
+    fs,
+    io::{self, Write},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zess_platform::{Cancellation, FileSystem, InputProgress, ProcessRunner};
-use zess_protocol::{ConnectionError, Retriable};
+use zess_protocol::{ConnectionError, Retriable, VersionInfo};
 
 use crate::{
     ProgressReporter, RemoteProgress, RemoteStage, ServerArtifacts, ServerTarget, SshTarget,
-    ssh::classify_process_error,
+    multiplexed_ssh::hash_ssh_target, ssh::classify_process_error,
 };
 
 #[cfg(all(test, unix))]
 mod tests;
 
 #[derive(Clone, Copy)]
-enum ProxyMode {
+pub enum ProxyMode {
     Single,
     Multiplexed,
 }
@@ -28,6 +32,112 @@ impl ProxyMode {
         match self {
             Self::Single => "remote-proxy",
             Self::Multiplexed => "remote-proxy --multiplex",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CachedProxyStatus {
+    StaleBootstrap,
+}
+
+// Read the client's hello before reporting a stale installation, so the SSH
+// input pipe remains open for the same initial exchange as a live proxy.
+const STALE_POSIX: &str = r#"IFS= read -r hello && printf '%s\n' '"stale_bootstrap"'"#;
+const STALE_WINDOWS: &str =
+    r#"$null=[Console]::ReadLine();[Console]::WriteLine('"stale_bootstrap"')"#;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum InstallationSource {
+    Cargo,
+    Path,
+    Release { version: String },
+}
+
+#[derive(Deserialize, Serialize)]
+struct BootstrapCandidate {
+    platform: ServerTarget,
+    source: InstallationSource,
+}
+
+#[derive(Deserialize, Serialize)]
+struct BootstrapRecord {
+    #[serde(flatten)]
+    candidate: BootstrapCandidate,
+    hello: VersionInfo,
+    mux_version: Option<u32>,
+}
+
+pub struct BootstrapCache(PathBuf);
+
+impl BootstrapCache {
+    pub(crate) fn new(
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+    ) -> Result<Option<Self>, ConnectionError> {
+        let Some(directory) = &target.bootstrap_cache else {
+            return Ok(None);
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"zess ssh bootstrap profile\0");
+        if !hash_ssh_target(&mut hash, target, runner)? {
+            return Ok(None);
+        }
+        let key: String = hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Some(Self(directory.join(format!("{key}.json")))))
+    }
+
+    fn read(&self) -> Option<BootstrapRecord> {
+        let file = fs::File::open(&self.0).ok()?;
+        serde_json::from_reader(io::BufReader::new(file)).ok()
+    }
+
+    fn write(&self, record: &BootstrapRecord) -> io::Result<()> {
+        let directory = self.0.parent().expect("bootstrap cache directory");
+        fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut file, record)?;
+        file.flush()?;
+        file.persist(&self.0)?;
+        Ok(())
+    }
+
+    pub(crate) fn remove(&self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub struct ProxyLaunch {
+    pub(crate) command: String,
+    candidate: Option<BootstrapCandidate>,
+}
+
+impl ProxyLaunch {
+    fn from_command(command: String) -> Self {
+        Self {
+            command,
+            candidate: None,
+        }
+    }
+
+    pub(crate) fn remember(
+        self,
+        cache: Option<&BootstrapCache>,
+        hello: VersionInfo,
+        mux_version: Option<u32>,
+    ) {
+        if let (Some(candidate), Some(cache)) = (self.candidate, cache) {
+            let _ = cache.write(&BootstrapRecord {
+                candidate,
+                hello,
+                mux_version,
+            });
         }
     }
 }
@@ -49,6 +159,43 @@ pub trait ServerBootstrap: Send + Sync {
             "SSH bootstrap does not support multiplexing"
         )))
     }
+
+    #[doc(hidden)]
+    fn plan_launch(
+        &self,
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+        mode: ProxyMode,
+        _cache: Option<&BootstrapCache>,
+    ) -> Result<ProxyLaunch, ConnectionError> {
+        let command = match mode {
+            ProxyMode::Single => self.prepare(target, runner)?,
+            ProxyMode::Multiplexed => self.prepare_mux(target, runner)?,
+        };
+        Ok(ProxyLaunch::from_command(command))
+    }
+}
+
+pub(crate) fn launch_proxy<T>(
+    target: &SshTarget,
+    bootstrap: &dyn ServerBootstrap,
+    runner: &dyn ProcessRunner,
+    mode: ProxyMode,
+    cache: Option<&BootstrapCache>,
+    mut launch: impl FnMut(&str) -> Result<Option<T>, ConnectionError>,
+) -> Result<(ProxyLaunch, T), ConnectionError> {
+    let plan = bootstrap.plan_launch(target, runner, mode, cache)?;
+    if let Some(connection) = launch(&plan.command)? {
+        return Ok((plan, connection));
+    }
+    if let Some(cache) = cache {
+        cache.remove();
+    }
+    let plan = bootstrap.plan_launch(target, runner, mode, None)?;
+    let connection = launch(&plan.command)?.ok_or_else(|| {
+        ConnectionError::retryable(anyhow!("remote server installation became unavailable"))
+    })?;
+    Ok((plan, connection))
 }
 
 fn powershell(script: &str) -> String {
@@ -136,7 +283,10 @@ impl ServerBootstrap for SshBootstrap {
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<String, ConnectionError> {
-        self.prepare_proxy(target, runner, ProxyMode::Single)
+        Ok(self
+            .prepare_candidate(target, runner)?
+            .launch(ProxyMode::Single)
+            .command)
     }
 
     fn prepare_mux(
@@ -144,19 +294,52 @@ impl ServerBootstrap for SshBootstrap {
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<String, ConnectionError> {
-        self.prepare_proxy(target, runner, ProxyMode::Multiplexed)
+        Ok(self
+            .prepare_candidate(target, runner)?
+            .launch(ProxyMode::Multiplexed)
+            .command)
     }
-}
 
-impl SshBootstrap {
-    fn prepare_proxy(
+    fn plan_launch(
         &self,
         target: &SshTarget,
         runner: &dyn ProcessRunner,
         mode: ProxyMode,
-    ) -> Result<String, ConnectionError> {
+        cache: Option<&BootstrapCache>,
+    ) -> Result<ProxyLaunch, ConnectionError> {
+        if let Some(record) = cache.and_then(BootstrapCache::read)
+            && matches!(&record.candidate.source, InstallationSource::Release { version } if version == zess_build::version())
+        {
+            return Ok(record.candidate.cached_launch(mode));
+        }
+        Ok(self.prepare_candidate(target, runner)?.launch(mode))
+    }
+}
+
+impl SshBootstrap {
+    fn prepare_candidate(
+        &self,
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+    ) -> Result<BootstrapCandidate, ConnectionError> {
         let platform = detect_platform(target, runner)?;
         let remote = RemotePlatform::new(platform);
+        self.prepare_release(target, runner, platform, &remote)?;
+        Ok(BootstrapCandidate {
+            platform,
+            source: InstallationSource::Release {
+                version: zess_build::version().to_owned(),
+            },
+        })
+    }
+
+    fn prepare_release(
+        &self,
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+        platform: ServerTarget,
+        remote: &RemotePlatform,
+    ) -> Result<(), ConnectionError> {
         target.report(RemoteProgress::Stage(RemoteStage::CheckingCache));
         match execute(
             runner,
@@ -165,7 +348,7 @@ impl SshBootstrap {
             None,
             &super::ssh::Deadline::new(target),
         ) {
-            Ok(_) => return Ok(remote.proxy(mode)),
+            Ok(_) => return Ok(()),
             Err(error) if !error.is_retriable() => return Err(error),
             Err(_) => {}
         }
@@ -225,7 +408,7 @@ impl SshBootstrap {
             &super::ssh::Deadline::new(target),
         )
         .map_err(|error| error.context("verify remote server cache"))?;
-        Ok(remote.proxy(mode))
+        Ok(())
     }
 }
 
@@ -329,16 +512,21 @@ impl RemotePlatform {
         }
     }
 
-    fn check(&self) -> String {
+    fn check_scripts(&self) -> (String, String) {
         let posix = format!(
-            "set -eu; d=\"$HOME/.cache/zess/servers/{}/current\"; test -x \"$d/zess\"; test -f \"$d/source.sha256\"; test -f \"$d/installed.sha256\"; cd \"$d\"; sha256sum -c --status installed.sha256",
+            "d=\"$HOME/.cache/zess/servers/{}/current\"; test -x \"$d/zess\" && test -f \"$d/source.sha256\" && test -f \"$d/installed.sha256\" && cd \"$d\" && sha256sum -c --status installed.sha256",
             zess_build::version()
         );
         let windows = format!(
-            "$ErrorActionPreference='Stop';{} $p=Join-Path $d 'zess.exe';$h=Join-Path $d 'sha256';if(!(Test-Path -LiteralPath $p) -or !(Test-Path -LiteralPath $h) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant() -ne ([IO.File]::ReadAllText($h)).Trim()){{exit 1}}",
+            "$ErrorActionPreference='Stop';{} $p=Join-Path $d 'zess.exe';$h=Join-Path $d 'sha256';$verified=(Test-Path -LiteralPath $p) -and (Test-Path -LiteralPath $h) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant() -eq ([IO.File]::ReadAllText($h)).Trim());",
             windows_dir()
         );
-        self.command(&posix, &windows)
+        (posix, windows)
+    }
+
+    fn check(&self) -> String {
+        let (posix, windows) = self.check_scripts();
+        self.command(&posix, &format!("{windows}if(!$verified){{exit 1}}"))
     }
 
     fn install(&self, hash: &str, length: usize) -> String {
@@ -353,7 +541,7 @@ impl RemotePlatform {
         self.command(&posix, &windows)
     }
 
-    fn proxy(&self, mode: ProxyMode) -> String {
+    fn proxy_scripts(&self, mode: ProxyMode) -> (String, String) {
         let posix = format!(
             "exec \"$HOME/.cache/zess/servers/{}/current/zess\" {}",
             zess_build::version(),
@@ -364,7 +552,76 @@ impl RemotePlatform {
             windows_dir(),
             windows_proxy("Join-Path $d 'zess.exe'", mode)
         );
+        (posix, windows)
+    }
+
+    fn proxy(&self, mode: ProxyMode) -> String {
+        let (posix, windows) = self.proxy_scripts(mode);
         self.command(&posix, &windows)
+    }
+
+    fn cached_proxy(&self, mode: ProxyMode) -> String {
+        let (posix_check, windows_check) = self.check_scripts();
+        let (posix_proxy, windows_proxy) = self.proxy_scripts(mode);
+        self.command(
+            &format!("if ({posix_check}); then {posix_proxy}; else {STALE_POSIX}; fi"),
+            &format!(
+                "try{{{windows_check}}}catch{{$verified=$false}};if($verified){{{windows_proxy}}}else{{{STALE_WINDOWS}}}"
+            ),
+        )
+    }
+}
+
+const FIND_INSTALLED_POSIX: &str = r#"p="$HOME/.cargo/bin/zess"; if [ -f "$p" ] && [ -x "$p" ]; then location=cargo; elif command -v zess >/dev/null 2>&1; then location=path; else location=missing; fi;"#;
+const FIND_INSTALLED_WINDOWS: &str = "$p=Join-Path $HOME '.cargo/bin/zess.exe';if(Test-Path -LiteralPath $p -PathType Leaf){$location='cargo'}elseif(Get-Command zess.exe -CommandType Application -ErrorAction SilentlyContinue){$location='path'}else{$location='missing'};";
+
+impl BootstrapCandidate {
+    fn launch(self, mode: ProxyMode) -> ProxyLaunch {
+        let remote = RemotePlatform::new(self.platform);
+        let command = match self.source {
+            InstallationSource::Cargo => remote.command(
+                &format!(r#"exec "$HOME/.cargo/bin/zess" {}"#, mode.command()),
+                &windows_proxy("Join-Path $HOME '.cargo/bin/zess.exe'", mode),
+            ),
+            InstallationSource::Path => remote.command(
+                &format!("exec zess {}", mode.command()),
+                &windows_proxy(
+                    "(Get-Command zess.exe -CommandType Application -ErrorAction Stop).Path",
+                    mode,
+                ),
+            ),
+            InstallationSource::Release { .. } => remote.proxy(mode),
+        };
+        ProxyLaunch {
+            command,
+            candidate: Some(self),
+        }
+    }
+
+    fn cached_launch(self, mode: ProxyMode) -> ProxyLaunch {
+        let remote = RemotePlatform::new(self.platform);
+        let proxy = mode.command();
+        let command = match self.source {
+            InstallationSource::Cargo => remote.command(
+                &format!(r#"p="$HOME/.cargo/bin/zess"; if [ -f "$p" ] && [ -x "$p" ]; then exec "$p" {proxy}; else {STALE_POSIX}; fi"#),
+                &format!(
+                    "$p=Join-Path $HOME '.cargo/bin/zess.exe';if(Test-Path -LiteralPath $p -PathType Leaf){{{}}}else{{{STALE_WINDOWS}}}",
+                    windows_proxy("$p", mode),
+                ),
+            ),
+            InstallationSource::Path => remote.command(
+                &format!("if command -v zess >/dev/null 2>&1; then exec zess {proxy}; else {STALE_POSIX}; fi"),
+                &format!(
+                    "$p=Get-Command zess.exe -CommandType Application -ErrorAction SilentlyContinue;if($p){{{}}}else{{{STALE_WINDOWS}}}",
+                    windows_proxy("$p.Path", mode),
+                ),
+            ),
+            InstallationSource::Release { .. } => remote.cached_proxy(mode),
+        };
+        ProxyLaunch {
+            command,
+            candidate: Some(self),
+        }
     }
 }
 
@@ -376,7 +633,10 @@ impl ServerBootstrap for InstalledSshBootstrap {
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<String, ConnectionError> {
-        self.prepare_proxy(target, runner, ProxyMode::Single)
+        Ok(self
+            .prepare_candidate(target, runner)?
+            .launch(ProxyMode::Single)
+            .command)
     }
 
     fn prepare_mux(
@@ -384,22 +644,43 @@ impl ServerBootstrap for InstalledSshBootstrap {
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<String, ConnectionError> {
-        self.prepare_proxy(target, runner, ProxyMode::Multiplexed)
+        Ok(self
+            .prepare_candidate(target, runner)?
+            .launch(ProxyMode::Multiplexed)
+            .command)
     }
-}
 
-impl InstalledSshBootstrap {
-    fn prepare_proxy(
+    fn plan_launch(
         &self,
         target: &SshTarget,
         runner: &dyn ProcessRunner,
         mode: ProxyMode,
-    ) -> Result<String, ConnectionError> {
-        let remote = RemotePlatform::new(detect_platform(target, runner)?);
+        cache: Option<&BootstrapCache>,
+    ) -> Result<ProxyLaunch, ConnectionError> {
+        if let Some(record) = cache.and_then(BootstrapCache::read)
+            && matches!(
+                record.candidate.source,
+                InstallationSource::Cargo | InstallationSource::Path
+            )
+        {
+            return Ok(record.candidate.cached_launch(mode));
+        }
+        Ok(self.prepare_candidate(target, runner)?.launch(mode))
+    }
+}
+
+impl InstalledSshBootstrap {
+    fn prepare_candidate(
+        &self,
+        target: &SshTarget,
+        runner: &dyn ProcessRunner,
+    ) -> Result<BootstrapCandidate, ConnectionError> {
+        let platform = detect_platform(target, runner)?;
+        let remote = RemotePlatform::new(platform);
         target.report(RemoteProgress::Stage(RemoteStage::CheckingInstalledServer));
         let probe = remote.command(
-            r#"p="$HOME/.cargo/bin/zess"; if [ -f "$p" ] && [ -x "$p" ]; then printf 'cargo\n'; elif command -v zess >/dev/null 2>&1; then printf 'path\n'; else printf 'missing\n'; fi"#,
-            "$p=Join-Path $HOME '.cargo/bin/zess.exe';if(Test-Path -LiteralPath $p -PathType Leaf){[Console]::WriteLine('cargo')}elseif(Get-Command zess.exe -CommandType Application -ErrorAction SilentlyContinue){[Console]::WriteLine('path')}else{[Console]::WriteLine('missing')}",
+            &format!(r#"{FIND_INSTALLED_POSIX} printf '%s\n' "$location""#),
+            &format!("{FIND_INSTALLED_WINDOWS}[Console]::WriteLine($location)"),
         );
         let output = execute(
             runner,
@@ -410,15 +691,9 @@ impl InstalledSshBootstrap {
         )
         .map_err(|error| error.context("find installed Zess on the remote host"))?;
         let output = String::from_utf8_lossy(&output);
-        let (posix, windows) = match output.trim_start_matches('\u{feff}').trim() {
-            "cargo" => (
-                r#""$HOME/.cargo/bin/zess""#,
-                "Join-Path $HOME '.cargo/bin/zess.exe'",
-            ),
-            "path" => (
-                "zess",
-                "(Get-Command zess.exe -CommandType Application -ErrorAction Stop).Path",
-            ),
+        let source = match output.trim_start_matches('\u{feff}').trim() {
+            "cargo" => InstallationSource::Cargo,
+            "path" => InstallationSource::Path,
             "missing" => {
                 return Err(ConnectionError::non_retryable(anyhow!(
                     "Zess was not found on the remote host. Install a compatible Zess build with `cargo install --path . --force` as the SSH user, or put a compatible executable on the SSH user's PATH."
@@ -430,10 +705,7 @@ impl InstalledSshBootstrap {
                 )));
             }
         };
-        Ok(remote.command(
-            &format!("exec {posix} {}", mode.command()),
-            &windows_proxy(windows, mode),
-        ))
+        Ok(BootstrapCandidate { platform, source })
     }
 }
 

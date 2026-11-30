@@ -602,7 +602,10 @@ fn ssh_deploys_and_reuses_a_verified_server() -> Result<()> {
     }
     let fixture = SshFixture::new()?;
     let reporter = std::sync::Arc::new(Reporter(std::sync::Mutex::new(Vec::new())));
-    let mut target = fixture.target.clone();
+    let mut target = fixture
+        .target
+        .clone()
+        .with_bootstrap_cache(fixture.directory.path().join("local-ssh-cache"));
     target.progress = Some(reporter.clone());
     let wrapper = fixture.directory.path().join("wrapper.sh");
     let tools = standard_tools(fixture.directory.path())?;
@@ -672,23 +675,26 @@ fn ssh_deploys_and_reuses_a_verified_server() -> Result<()> {
         .join(".cache/zess/servers")
         .join(zess_build::version())
         .join("current");
-    std::fs::write(installed.join("lib/ld-linux-x86-64.so.2"), "corrupt")?;
-    assert_eq!(bootstrap.prepare(&target, &SystemProcessRunner)?, command);
-    assert_eq!(
-        artifacts.requests.load(std::sync::atomic::Ordering::SeqCst),
-        2
-    );
     let mut connector = SshConnector {
         target,
         bootstrap: std::sync::Arc::new(bootstrap),
         runner: SystemProcessRunner,
         request: ProxyRequest::new(ProxyOperation::Status),
     };
-    let connection = connector.connect()?;
-    let mut reader = BufReader::new(connection);
+    let mut reader = BufReader::new(connector.connect()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     assert!(line.contains("status"));
+
+    std::fs::write(installed.join("lib/ld-linux-x86-64.so.2"), "corrupt")?;
+    let mut reader = BufReader::new(connector.connect()?);
+    line.clear();
+    reader.read_line(&mut line)?;
+    assert!(line.contains("status"));
+    assert_eq!(
+        artifacts.requests.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
     Ok(())
 }
 

@@ -17,6 +17,7 @@ use zess_protocol::{ClientMessage, ConnectionError, VersionInfo};
 
 use crate::{
     Mux, MuxRole, ProxyHello, RemoteProgress, RemoteStage, ServerBootstrap, SshTarget,
+    bootstrap::{BootstrapCache, CachedProxyStatus, ProxyMode, launch_proxy},
     ssh::{Deadline, classify_process_error},
 };
 
@@ -35,7 +36,7 @@ fn hash_field(hash: &mut Sha256, field: Option<&OsStr>) {
     }
 }
 
-fn hash_ssh_target(
+pub(crate) fn hash_ssh_target(
     hash: &mut Sha256,
     target: &SshTarget,
     runner: &dyn ProcessRunner,
@@ -135,6 +136,7 @@ impl MuxHello {
 #[serde(untagged)]
 enum BootstrapReply {
     Hello(MuxHello),
+    Status(CachedProxyStatus),
     Legacy(ProxyHello),
 }
 
@@ -179,8 +181,26 @@ impl SshMux {
         bootstrap: &dyn ServerBootstrap,
         runner: &dyn ProcessRunner,
     ) -> Result<Self, ConnectionError> {
-        let command = bootstrap.prepare_mux(target, runner)?;
-        Self::launch(target, &command, runner)
+        let cache = BootstrapCache::new(target, runner)?;
+        match launch_proxy(
+            target,
+            bootstrap,
+            runner,
+            ProxyMode::Multiplexed,
+            cache.as_ref(),
+            |command| Self::launch(target, command, runner),
+        ) {
+            Ok((plan, (connection, hello))) => {
+                plan.remember(cache.as_ref(), hello.version, Some(hello.mux_version));
+                Ok(connection)
+            }
+            Err(error) => {
+                if let Some(cache) = cache {
+                    cache.remove();
+                }
+                Err(error)
+            }
+        }
     }
 
     pub fn mux(&self) -> &Mux {
@@ -191,7 +211,7 @@ impl SshMux {
         target: &SshTarget,
         command: &str,
         runner: &dyn ProcessRunner,
-    ) -> Result<Self, ConnectionError> {
+    ) -> Result<Option<(Self, MuxHello)>, ConnectionError> {
         let result = (|| -> Result<_, ConnectionError> {
             target
                 .check_cancellation()
@@ -274,6 +294,7 @@ impl SshMux {
             let (reader, writer, reply) = result.map_err(ConnectionError::retryable)?;
             let hello = match reply {
                 BootstrapReply::Hello(hello) => hello,
+                BootstrapReply::Status(CachedProxyStatus::StaleBootstrap) => return Ok(None),
                 BootstrapReply::Legacy(ProxyHello {
                     message: zess_protocol::ServerMessage::Hello { version },
                     ..
@@ -303,7 +324,7 @@ impl SshMux {
                 .map_err(ConnectionError::retryable)?;
             let mux =
                 Mux::new(reader, writer, MuxRole::Client).map_err(ConnectionError::retryable)?;
-            Ok(Self { mux, _ssh: ssh })
+            Ok(Some((Self { mux, _ssh: ssh }, hello)))
         })();
         result.map_err(|error| error.context(
             "Start the Zess SSH transport. Use a compatible Zess build with SSH multiplexing on the remote host"

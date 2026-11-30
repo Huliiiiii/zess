@@ -14,6 +14,8 @@ pub use artifact::{GithubReleaseArtifacts, ServerArtifact, ServerArtifacts, Serv
 pub use askpass::{
     AskpassBroker, AskpassConfig, SshPrompt, SshPromptHandler, SshPromptKind, run_askpass,
 };
+#[doc(hidden)]
+pub use bootstrap::{BootstrapCache, ProxyLaunch, ProxyMode};
 pub use bootstrap::{InstalledSshBootstrap, ServerBootstrap, SshBootstrap};
 pub use connection::SshConnection;
 pub use multiplexed_ssh::{SshMux, open_server_mux, ssh_transport_profile};
