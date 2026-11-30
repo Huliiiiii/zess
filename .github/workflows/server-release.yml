@@ -99,6 +99,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: bash scripts/server-build.sh package '${{ matrix.target }}' '${{ matrix.binary }}'
+      - name: Package and smoke-test Windows client
+        if: runner.os == 'Windows'
+        run: python scripts/server-release.py package-windows-client '${{ matrix.binary }}' dist
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.target }}

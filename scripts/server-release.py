@@ -7,12 +7,16 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
+import zipfile
 from pathlib import Path
 
-
+WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+WINDOWS_CLIENT = f"zess-client-{WINDOWS_TARGET}.zip"
+WINDOWS_CLIENT_METADATA = "client-metadata.json"
 TARGETS = {
     "x86_64-unknown-linux-gnu": "zess-server-x86_64-unknown-linux-gnu.tar.gz",
-    "x86_64-pc-windows-msvc": "zess-server-x86_64-pc-windows-msvc.exe",
+    WINDOWS_TARGET: f"zess-server-{WINDOWS_TARGET}.exe",
 }
 
 
@@ -93,12 +97,26 @@ def linux_bundle(binary, destination, patchelf, licenses):
                 archive.add(path, arcname=path.name)
 
 
-def package(target, binary, output, patchelf=None, licenses=None):
-    output.mkdir(parents=True, exist_ok=True)
+def verify_binary_version(binary, expected_version):
     version = subprocess.check_output([str(binary.resolve()), "--version"], text=True).strip()
-    expected_version = os.environ["ZESS_RELEASE_VERSION"]
     if version != f"zess {expected_version}":
         raise ValueError(f"expected zess {expected_version}, got {version!r}")
+
+
+def write_metadata(destination, target, version, metadata_file):
+    metadata = {
+        "version": version,
+        "target": target,
+        "file": destination.name,
+        "sha256": sha256(destination),
+    }
+    destination.with_name(metadata_file).write_text(json.dumps(metadata) + "\n", encoding="utf-8")
+
+
+def package(target, binary, output, patchelf=None, licenses=None):
+    output.mkdir(parents=True, exist_ok=True)
+    expected_version = os.environ["ZESS_RELEASE_VERSION"]
+    verify_binary_version(binary, expected_version)
     file = TARGETS[target]
     destination = output / file
     if target == "x86_64-unknown-linux-gnu":
@@ -107,25 +125,94 @@ def package(target, binary, output, patchelf=None, licenses=None):
         linux_bundle(binary, destination, patchelf, licenses)
     else:
         shutil.copyfile(binary, destination)
-    metadata = {"version": expected_version, "target": target, "file": file, "sha256": sha256(destination)}
-    (output / "metadata.json").write_text(json.dumps(metadata) + "\n", encoding="utf-8")
+    write_metadata(destination, target, expected_version, "metadata.json")
+
+
+def smoke_windows_client(destination, version):
+    with tempfile.TemporaryDirectory(prefix="zess-client-smoke-") as temporary:
+        root = Path(temporary)
+        runtime = root / "runtime"
+        with zipfile.ZipFile(destination) as archive:
+            archive.extractall(root)
+        verify_binary_version(root / "zess.exe", version)
+        for relative_path in (
+            "queries/LICENSE",
+            "queries/NOTICE",
+            "queries/rust/highlights.scm",
+            "queries/rust/tags.scm",
+            "grammars/LICENSE-rust",
+        ):
+            if not (runtime / relative_path).stat().st_size:
+                raise ValueError(f"empty runtime file: {relative_path}")
+
+        # Load DLLs in a child process so Windows releases their file handles before cleanup.
+        load_grammar = textwrap.dedent("""\
+            import ctypes
+            import sys
+
+            library = ctypes.CDLL(sys.argv[1])
+            entry = library.tree_sitter_rust
+            entry.argtypes = ()
+            entry.restype = ctypes.c_void_p
+            if not entry():
+                raise ValueError("Rust grammar export returned a null pointer")
+            """)
+        subprocess.run(
+            [sys.executable, "-c", load_grammar, str(runtime / "grammars/rust.dll")],
+            check=True,
+        )
+
+
+def package_windows_client(binary, output):
+    output.mkdir(parents=True, exist_ok=True)
+    version = os.environ["ZESS_RELEASE_VERSION"]
+    destination = output / WINDOWS_CLIENT
+    with tempfile.TemporaryDirectory(prefix="zess-client-package-") as temporary:
+        runtime = Path(temporary) / "runtime"
+        environment = {
+            **os.environ,
+            "ZESS_RUNTIME": str(runtime),
+            # Link the grammar CRT into the DLLs for use without a separate VC++ runtime install.
+            "CXXFLAGS_x86_64_pc_windows_msvc": "/MT",
+        }
+        for action in ("fetch", "build"):
+            subprocess.run(
+                [str(binary.resolve()), "--grammar", action, "rust"],
+                env=environment,
+                check=True,
+            )
+        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.write(binary, "zess.exe")
+            archive.write(runtime / "grammars/rust.dll", "runtime/grammars/rust.dll")
+            archive.write(runtime / "grammars/sources/rust/LICENSE", "runtime/grammars/LICENSE-rust")
+            archive.write(runtime / "queries/LICENSE", "runtime/queries/LICENSE")
+            archive.write(runtime / "queries/NOTICE", "runtime/queries/NOTICE")
+            for query in sorted((runtime / "queries/rust").glob("*.scm")):
+                archive.write(query, f"runtime/queries/rust/{query.name}")
+    smoke_windows_client(destination, version)
+    write_metadata(destination, WINDOWS_TARGET, version, WINDOWS_CLIENT_METADATA)
+
+
+def release_asset(artifacts, output, version, target, filename, metadata_file):
+    directory = artifacts / target
+    metadata = json.loads((directory / metadata_file).read_text(encoding="utf-8"))
+    if metadata["target"] != target or metadata["file"] != filename:
+        raise ValueError(f"artifact metadata does not match {filename} for {target}")
+    if metadata["version"] != version:
+        raise ValueError(f"expected version {version} for {filename}, got {metadata['version']}")
+    asset = directory / filename
+    if sha256(asset) != metadata["sha256"]:
+        raise ValueError(f"SHA-256 mismatch for {filename}")
+    shutil.copyfile(asset, output / filename)
+    return {"target": target, "file": filename, "sha256": metadata["sha256"]}
 
 
 def manifest(artifacts, output, version):
     output.mkdir(parents=True, exist_ok=True)
     entries = []
     for target, filename in TARGETS.items():
-        directory = artifacts / target
-        metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
-        if metadata["target"] != target or metadata["file"] != filename:
-            raise ValueError(f"artifact metadata does not match {target}")
-        if metadata["version"] != version:
-            raise ValueError(f"expected version {version} for {target}, got {metadata['version']}")
-        binary = directory / filename
-        if sha256(binary) != metadata["sha256"]:
-            raise ValueError(f"SHA-256 mismatch for {filename}")
-        shutil.copyfile(binary, output / filename)
-        entries.append({"target": target, "file": filename, "sha256": metadata["sha256"]})
+        entries.append(release_asset(artifacts, output, version, target, filename, "metadata.json"))
+    release_asset(artifacts, output, version, WINDOWS_TARGET, WINDOWS_CLIENT, WINDOWS_CLIENT_METADATA)
     (output / "manifest.json").write_text(
         json.dumps({"version": version, "artifacts": entries}, indent=2) + "\n",
         encoding="utf-8",
@@ -136,7 +223,12 @@ if __name__ == "__main__":
     if len(sys.argv) in (5, 7) and sys.argv[1] == "package":
         extra = [Path(value) for value in sys.argv[5:]]
         package(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), *extra)
+    elif len(sys.argv) == 4 and sys.argv[1] == "package-windows-client":
+        package_windows_client(Path(sys.argv[2]), Path(sys.argv[3]))
     elif len(sys.argv) == 5 and sys.argv[1] == "manifest":
         manifest(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
     else:
-        sys.exit("usage: server-release.py package TARGET BINARY OUTPUT [PATCHELF LICENSES] | manifest ARTIFACTS OUTPUT VERSION")
+        sys.exit(
+            "usage: server-release.py package TARGET BINARY OUTPUT [PATCHELF LICENSES]"
+            " | package-windows-client BINARY OUTPUT | manifest ARTIFACTS OUTPUT VERSION"
+        )
