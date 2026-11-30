@@ -43,6 +43,10 @@ impl DiffRowLayout {
         self.body_width
     }
 
+    pub(crate) fn body_start(&self) -> usize {
+        usize::from(self.edge_gutters) + self.number_width
+    }
+
     pub(crate) fn render(
         &self,
         mut spans: Vec<Span>,

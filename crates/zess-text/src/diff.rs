@@ -810,6 +810,18 @@ impl Diff {
             .unwrap_or("")
     }
 
+    pub fn source_text(&self, row: usize) -> Option<&str> {
+        let metadata = self.index.rows.get(row)?;
+        if !metadata.is_selectable() {
+            return None;
+        }
+        let line = &self.raw[metadata.bytes.start + 1..metadata.bytes.end];
+        if self.index.rows.get(row + 1).and_then(|row| row.kind) == Some(LineKind::NoNewline) {
+            return Some(line.trim_end_matches('\n'));
+        }
+        Some(line)
+    }
+
     pub fn display_line(&self, row: usize) -> String {
         display_line(self.line(row))
     }

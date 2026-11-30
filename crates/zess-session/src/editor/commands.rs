@@ -105,6 +105,7 @@ native_commands!(PreviewCommand, PREVIEW_COMMANDS, {
     DiffHunkNext => ("diff.hunk-next", "Next change block"),
     DiffHunkPrevious => ("diff.hunk-previous", "Previous change block"),
     DiffEditSource => ("diff.edit-source", "Edit source at this line"),
+    DiffToggleText => ("diff.toggle-text", "Switch between formatted diff and source text"),
     MoveLeft => ("preview.move-left", "Scroll preview left"),
     MoveDown => ("preview.move-down", "Scroll preview down"),
     MoveUp => ("preview.move-up", "Scroll preview up"),
@@ -332,6 +333,9 @@ impl Session {
                     PreviewCommand::DiffHunkNext => self.move_diff(origin, true, true),
                     PreviewCommand::DiffHunkPrevious => self.move_diff(origin, false, true),
                     PreviewCommand::DiffEditSource => self.edit_diff_source(origin),
+                    PreviewCommand::DiffToggleText => {
+                        bail!("switching diff presentation requires a terminal preview")
+                    }
                     PreviewCommand::OpenSource => self.open_preview_source(origin),
                     PreviewCommand::MoveLeft => self.move_preview(origin, ViewDirection::Left),
                     PreviewCommand::MoveRight => self.move_preview(origin, ViewDirection::Right),

@@ -291,6 +291,10 @@ fn conflict_notice(buffer: u64) -> String {
 }
 
 impl Documents {
+    pub(super) fn registers(&self) -> Registers {
+        self.registers.clone()
+    }
+
     pub(crate) fn draft(&self, value: &str) -> TextBuffer {
         let mut text = TextBuffer::new(value);
         text.set_registers(self.registers.clone());

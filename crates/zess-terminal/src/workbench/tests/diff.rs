@@ -5,8 +5,8 @@ use zess_git::{
     DiffSide, DiffSource, DiffTarget, FileDiff, GitDiff, RenderedDiff, patch::PatchRow,
 };
 use zess_plugin::{
-    CommandImplementation, ItemSelection, PluginOutput, PreviewContent, PreviewLayout, PreviewPane,
-    Registry,
+    CommandImplementation, ItemSelection, PluginOutput, PluginRegistrar, PreviewContent,
+    PreviewLayout, PreviewPane, Registry,
 };
 use zess_protocol::{
     ClientMessage,
@@ -143,12 +143,13 @@ fn git_diff(files: Vec<FileDiff>) -> PreviewContent {
 
 fn hit(frame: &Frame, marker: &str) -> (u16, u16) {
     for (row, line) in frame.rows.iter().enumerate() {
-        let mut column = 0;
-        for span in &line.spans {
-            if let Some(offset) = span.text.find(marker) {
-                return ((column + span.text[..offset].width()) as u16, row as u16);
-            }
-            column += span.text.width();
+        let text = line
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        if let Some(offset) = text.find(marker) {
+            return (text[..offset].width() as u16, row as u16);
         }
     }
     panic!("expected a displayed row containing {marker:?}");
@@ -172,7 +173,7 @@ fn mouse(
         .unwrap();
 }
 
-fn selected(frame: &Frame) -> Vec<&str> {
+fn selected(frame: &Frame) -> Vec<String> {
     frame
         .rows
         .iter()
@@ -186,17 +187,19 @@ fn selected(frame: &Frame) -> Vec<&str> {
             assert_eq!(edges.len() % 2, 0);
             edges
                 .chunks_exact(2)
-                .flat_map(|pair| {
+                .filter_map(|pair| {
                     let [(left, start), (right, end)] = pair else {
                         unreachable!()
                     };
                     assert_eq!(start.text, "▏");
                     assert_eq!(end.text, "▕");
-                    row.spans[left + 1..*right]
+                    let text = row.spans[left + 1..*right]
                         .iter()
                         .filter(|span| span.style != "linenr")
-                        .map(|span| span.text.trim_end())
-                        .filter(|text| !text.is_empty())
+                        .map(|span| span.text.as_str())
+                        .collect::<String>();
+                    let text = text.trim_end();
+                    (!text.is_empty()).then(|| text.to_owned())
                 })
                 .collect::<Vec<_>>()
         })
@@ -238,6 +241,143 @@ const REPLACEMENT: &str = concat!(
     "+third addition\n",
 );
 
+fn text_bindings(workbench: &mut Workbench) {
+    let mut registry = Registry::<()>::default();
+    for mode in ["normal", "select"] {
+        for (scope, keys, command) in [
+            ("text", &["h"][..], "text.move-left"),
+            ("text", &["l"][..], "text.move-right"),
+            ("text", &["v"][..], "text.select-mode"),
+            ("text", &["m", "i"][..], "text.textobject-inside"),
+            ("text", &["y"][..], "text.yank"),
+            ("text", &["space", "y"][..], "text.yank-to-clipboard"),
+            ("diff", &["space", "t"][..], "diff.toggle-text"),
+            ("diff-text", &["space", "t"][..], "diff.toggle-text"),
+        ] {
+            registry.register_action(command, command, CommandImplementation::Native);
+            registry.binding(scope, mode, keys, command);
+        }
+    }
+    workbench.editor.set_catalog(registry.binding_catalog());
+}
+
+#[test]
+fn built_in_diff_yanks_source_text_with_ordinary_selections() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let raw = concat!(
+        "diff --git a/note.txt b/note.txt\n",
+        "--- /dev/null\n",
+        "+++ b/note.txt\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+\tlet café = 1;\n",
+        "+next\n",
+    );
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", raw, None)]),
+        true,
+    );
+
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "café");
+    for key in ["m", "i", "w", "y"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let mut document = workbench.documents.draft("");
+    document.execute(1, TextCommand::PasteBefore).unwrap();
+    assert_eq!(document.text(), "café");
+
+    let (column, row) = hit(&frame, "let");
+    workbench
+        .mouse(
+            &MouseEvent {
+                kind: MouseKind::Press,
+                column: column - 1,
+                row,
+            },
+            &state,
+            frame.width,
+            frame.height,
+        )
+        .unwrap();
+    for key in ["v", "l", "l", "l", "space"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let effects = workbench.key("y", &state, 100).unwrap();
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "\tlet"
+    )));
+    assert_eq!(
+        patch(&mut workbench, &state).rows,
+        [PatchRow(4)..=PatchRow(4)]
+    );
+
+    let refreshed = raw.replace("+next", "+updated");
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", &refreshed, None)]),
+        false,
+    );
+    assert_eq!(
+        patch(&mut workbench, &state).rows,
+        [PatchRow(4)..=PatchRow(4)]
+    );
+}
+
+#[test]
+fn switching_a_delta_row_to_source_text_preserves_patch_identity() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let rendered = concat!(
+        "\x1b]1717;1;a;2;;note.txt\x07first formatted addition\n",
+        "\x1b]1717;1;a;3;;note.txt\x07second formatted addition\n",
+        "\x1b]1717;1;a;4;;note.txt\x07third formatted addition\n",
+    );
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", REPLACEMENT, Some(rendered))]),
+        true,
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    command(&mut workbench, &state, "diff.toggle-selection");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "second formatted addition",
+    );
+    for key in ["space", "t"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(
+        frame.cursor.map(|(_, row)| row),
+        Some(hit(&frame, "second").1)
+    );
+    for key in ["m", "i", "w", "y"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let mut document = workbench.documents.draft("");
+    document.execute(1, TextCommand::PasteBefore).unwrap();
+    assert_eq!(document.text(), "second");
+    assert_eq!(
+        patch(&mut workbench, &state).rows,
+        [PatchRow(8)..=PatchRow(8)]
+    );
+
+    for key in ["space", "t"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(selected(&frame), ["second formatted addition"]);
+}
+
 #[test]
 fn clicking_a_raw_change_keeps_its_whole_block_selected() {
     let (mut workbench, state) = browser();
@@ -263,12 +403,12 @@ fn clicking_a_raw_change_keeps_its_whole_block_selected() {
         selected(&frame),
         [
             "-before",
-            "+after  ␛",
+            "+after   ␛",
             "+second addition",
             "+third addition"
         ]
     );
-    for (text, style) in [("-before", "git.deleted"), ("+after  ␛", "git.added")] {
+    for (text, style) in [("-before", "git.deleted"), ("+after   ␛", "git.added")] {
         let (_, y) = hit(&frame, text);
         assert!(
             frame.rows[usize::from(y)]
@@ -277,7 +417,7 @@ fn clicking_a_raw_change_keeps_its_whole_block_selected() {
                 .any(|span| span.text == text && span.style == style)
         );
     }
-    assert!(frame.cursor.is_none());
+    assert!(frame.cursor.is_some());
     assert!(!frame.rows.iter().flat_map(|row| &row.spans).any(|span| {
         span.text.contains('\x1b')
             || span.text.contains("selected file") && span.style.starts_with("selection")
@@ -313,9 +453,9 @@ fn dragging_diff_rows_selects_a_range_that_survives_refresh() {
         mouse(&mut workbench, &state, &frame, kind, marker);
     }
     let frame = workbench.render(&state, 100, 18).unwrap();
-    assert_eq!(selected(&frame), ["+after  ␛", "+second addition"]);
+    assert_eq!(selected(&frame), ["+after   ␛", "+second addition"]);
 
-    let frame = workbench.render(&state, 100, 9).unwrap();
+    let frame = workbench.render(&state, 100, 6).unwrap();
     let position = workbench.pages.snapshot().stack[0].preview.clone().unwrap();
     assert!(position.scroll > 0);
 
@@ -328,15 +468,15 @@ fn dragging_diff_rows_selects_a_range_that_survives_refresh() {
     );
     let changed = REPLACEMENT.replace("+third addition", "+updated addition");
     publish(&mut workbench, &state, content(&changed), false);
-    let frame = workbench.render(&state, 100, 9).unwrap();
+    let frame = workbench.render(&state, 100, 6).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Drag, "-before");
-    let frame = workbench.render(&state, 100, 9).unwrap();
+    let frame = workbench.render(&state, 100, 6).unwrap();
     assert_eq!(selected(&frame), ["+second addition"]);
     assert_eq!(
         workbench.pages.snapshot().stack[0].preview.as_ref(),
         Some(&position)
     );
-    assert!(frame.cursor.is_none());
+    assert!(frame.cursor.is_some());
     assert_eq!(
         patch(&mut workbench, &state).rows,
         [PatchRow(8)..=PatchRow(8)]
@@ -561,7 +701,7 @@ fn clicking_a_scrolled_external_preview_focuses_the_clicked_file() {
     );
     let frame = workbench.render(&state, 100, 10).unwrap();
     assert_eq!(workbench.pages.scope(), Some("git-diff"));
-    assert!(selected(&frame).contains(&"-second before"));
+    assert!(selected(&frame).iter().any(|row| row == "-second before"));
     assert!(
         frame
             .rows
@@ -699,7 +839,7 @@ fn raw_diff_starts_at_the_hunk_when_patch_headers_do_not_fit() {
         let frame = workbench.render(&state, 100, height).unwrap();
         let (_, header) = hit(&frame, "Unstaged");
         assert_eq!(hit(&frame, first_visible).1, header + 1);
-        assert!(selected(&frame).contains(&"+line 0"));
+        assert!(selected(&frame).iter().any(|row| row == "+line 0"));
     }
 }
 
@@ -757,7 +897,11 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file("note.txt", REPLACEMENT, None)]),
+        git_diff(vec![file(
+            "note.txt",
+            REPLACEMENT,
+            Some("formatted diff without row metadata\n"),
+        )]),
         true,
     );
 
@@ -771,7 +915,7 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
             .find(|span| span.style == "selection.match")
             .map(|span| {
                 let line = span.text.trim_end();
-                assert!(selected.contains(&line));
+                assert!(selected.iter().any(|selected| selected == line));
                 line.to_owned()
             });
         (line, frame.prompt)
