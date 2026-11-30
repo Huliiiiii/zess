@@ -201,29 +201,34 @@ fn theme_changes_redraw_affected_cells_even_when_the_text_matches() {
 
 #[test]
 fn updates_within_a_grapheme_redraw_it_from_its_start() {
-    let mut decoded = zess_ui::AnsiText::parse("a\x1b[31m👩\x1b[32m\u{200d}💻X");
-    let mut frame = Frame {
+    let decoded = zess_ui::AnsiText::parse("a\x1b[31m👩\x1b[32m\u{200d}💻X");
+    let frame = Frame {
         width: 20,
         height: 3,
-        rows: std::mem::take(&mut decoded.rows),
+        rows: decoded.rows,
         styles: decoded.styles,
         ..Default::default()
     };
-    let mut presented = None;
-    render(&mut Vec::new(), &frame, 20, 3, None, &mut presented).unwrap();
 
-    frame.rows[0].spans[2].text = "\u{200d}🔬X".into();
-    let mut output = Vec::new();
-    render(&mut output, &frame, 20, 3, None, &mut presented).unwrap();
-    let output = String::from_utf8(output).unwrap();
-    assert!(output.contains("\x1b[1;2H"), "{output:?}");
-    let printed = zess_ui::AnsiText::parse(&output);
-    let text = printed.rows[0]
-        .spans
-        .iter()
-        .map(|span| span.text.as_str())
-        .collect::<String>();
-    assert_eq!(text, "👩‍🔬X");
+    for (span, text, expected) in [(1, "👨", "👨‍💻X"), (2, "\u{200d}🔬X", "👩‍🔬X")]
+    {
+        let mut presented = None;
+        render(&mut Vec::new(), &frame, 20, 3, None, &mut presented).unwrap();
+
+        let mut changed = frame.clone();
+        changed.rows[0].spans[span].text = text.into();
+        let mut output = Vec::new();
+        render(&mut output, &changed, 20, 3, None, &mut presented).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\x1b[1;2H"), "{output:?}");
+        let printed = zess_ui::AnsiText::parse(&output);
+        let text = printed.rows[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert_eq!(text, expected);
+    }
 }
 
 #[test]
@@ -267,9 +272,9 @@ fn narrow_rows_keep_joined_emoji_and_following_cells_visible() {
         (7, "\x1b[0m\x1b[39m\x1b[49ma👩‍👩‍👧‍👦bcde\x1b[0m\x1b[0m"),
     ] {
         let mut output = Vec::new();
-        TerminalRow::new(Some(&row), &Default::default())
-            .write(&mut output, width, 0)
-            .unwrap();
+        let styles = HashMap::default();
+        let row = TerminalRow::new(Some(&row), &styles);
+        row.write(&mut output, 0..row.fitted(width).0).unwrap();
         assert_eq!(output, expected.as_bytes());
     }
 }
@@ -283,9 +288,8 @@ fn terminal_rows_keep_graphemes_whole_across_style_changes() {
     let row = decoded.rows.pop().unwrap();
     for (width, expected) in [(0, ""), (2, "a"), (3, "a👩‍💻"), (4, "a👩‍💻X")] {
         let mut output = Vec::new();
-        TerminalRow::new(Some(&row), &decoded.styles)
-            .write(&mut output, width, 0)
-            .unwrap();
+        let row = TerminalRow::new(Some(&row), &decoded.styles);
+        row.write(&mut output, 0..row.fitted(width).0).unwrap();
 
         let printed = AnsiText::parse(std::str::from_utf8(&output).unwrap());
         let text = printed
@@ -319,9 +323,9 @@ fn terminal_rows_fit_control_character_escapes_into_the_available_columns() {
         }],
     };
     let mut output = Vec::new();
-    TerminalRow::new(Some(&row), &Default::default())
-        .write(&mut output, 2, 0)
-        .unwrap();
+    let styles = HashMap::default();
+    let row = TerminalRow::new(Some(&row), &styles);
+    row.write(&mut output, 0..row.fitted(2).0).unwrap();
 
     let printed = zess_ui::AnsiText::parse(std::str::from_utf8(&output).unwrap());
     assert_eq!(printed.rows[0].spans[0].text, "\\n");

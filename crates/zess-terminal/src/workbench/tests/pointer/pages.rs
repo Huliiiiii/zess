@@ -323,6 +323,83 @@ fn file_list() -> Terminal {
 }
 
 #[test]
+fn scrolling_the_git_file_tree_leaves_the_preview_untouched() {
+    let mut terminal = Terminal::document("source\n");
+    terminal
+        .workbench
+        .apply_request(
+            HostRequest::OpenBuffer {
+                kind: "git".into(),
+                argument: json!({}),
+            },
+            &terminal.state,
+        )
+        .unwrap();
+    let subscription = terminal.workbench.pages.subscription().unwrap();
+    let preview = (0..60).map(|line| format!("預覽行 {line:02}\n")).collect();
+    terminal.publish(
+        subscription,
+        0,
+        PluginOutput {
+            display: Some(Display {
+                rows: file_rows(),
+                ..Default::default()
+            }),
+            selection: Some(single_selection("file-00.txt")),
+            requests: vec![text_preview(preview)],
+            ..Default::default()
+        },
+    );
+    let frame = terminal.render();
+    terminal.mouse(MouseKind::ScrollDown, cell(&frame, "預覽行 00"));
+    let frame = terminal.render();
+    let tree = cell(&frame, "file-00.txt");
+    let preview = cell(&frame, "預覽行 03");
+    let before = terminal.active_page();
+    terminal.updates(subscription);
+    let mut presented = None;
+    crate::render(
+        &mut Vec::new(),
+        &frame,
+        terminal.width,
+        terminal.height,
+        None,
+        &mut presented,
+    )
+    .unwrap();
+
+    terminal.mouse(MouseKind::ScrollDown, tree);
+    let frame = terminal.render();
+    assert_eq!(cell(&frame, "file-03.txt"), tree);
+    assert_eq!(cell(&frame, "預覽行 03"), preview);
+    let after = terminal.active_page();
+    assert_eq!(after.selection, before.selection);
+    assert_eq!(after.preview, before.preview);
+    assert!(terminal.updates(subscription).is_empty());
+
+    let mut update = Vec::new();
+    crate::render(
+        &mut update,
+        &frame,
+        terminal.width,
+        terminal.height,
+        None,
+        &mut presented,
+    )
+    .unwrap();
+    let update = String::from_utf8(update).unwrap();
+    assert!(
+        update.contains("file-03.txt") || update.contains("3.txt"),
+        "{update:?}"
+    );
+    assert!(!update.contains("預覽行"), "{update:?}");
+    assert!(
+        !update.contains("\x1b[2K") && !update.contains("\x1b[K"),
+        "{update:?}"
+    );
+}
+
+#[test]
 fn repeated_file_list_wheel_ticks_preserve_selection_across_refreshes() {
     let mut terminal = file_list();
     let active = terminal.active_view();
