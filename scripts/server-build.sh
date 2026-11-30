@@ -23,6 +23,7 @@ case "$action" in
       curl -fsSL https://github.com/NixOS/patchelf/releases/download/0.19.3/patchelf-0.19.3-x86_64.tar.gz | tar -xz -C patchelf
       curl -fsSL https://raw.githubusercontent.com/NixOS/patchelf/0.19.3/COPYING -o licenses/patchelf-GPL-3.0
       curl -fsSL https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT -o licenses/musl-COPYRIGHT
+      curl -fsSL https://raw.githubusercontent.com/tree-sitter/tree-sitter-rust/77a3747266f4d621d0757825e6b11edcbf991ca5/LICENSE -o licenses/tree-sitter-rust-MIT
       cp /usr/share/doc/libc6/copyright licenses/glibc-copyright
       cp /usr/share/doc/libgcc-s1/copyright licenses/gcc-copyright
       ZESS_DEBIAN_LICENSES=1 python scripts/server-release.py package "$target" "$binary" dist patchelf/bin/patchelf licenses
