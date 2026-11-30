@@ -70,6 +70,9 @@ pub trait Execution {
     fn check(&self) -> Result<()>;
     fn output(&self, command: &ProcessSpec) -> Result<Output>;
     fn output_with_input(&self, command: &ProcessSpec, input: &[u8]) -> Result<Output>;
+    fn output_mutation(&self, command: &ProcessSpec, input: &[u8]) -> Result<Output> {
+        self.output_with_input(command, input)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -1111,7 +1114,7 @@ impl Repository {
             .current_dir(repository)
             .env("GIT_TERMINAL_PROMPT", "0");
         let output = cancellation
-            .output_with_input(&command, patch.as_bytes())
+            .output_mutation(&command, patch.as_bytes())
             .context("cannot apply selected Git patch")?;
         if !output.status.success() {
             bail!(

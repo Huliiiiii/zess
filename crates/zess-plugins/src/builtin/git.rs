@@ -2372,9 +2372,12 @@ impl BufferPlugin for Git {
         if let Some(load) = &view.load {
             display.status["git"]["query_id"] = load.generation.into();
         }
-        if let MutationState::Writing { epoch, .. } = &model.mutation {
+        if let MutationState::Writing { epoch, mutation } = &model.mutation {
             display.loading = true;
             display.status["git"]["write_epoch"] = (*epoch).into();
+            if let Some(command) = mutation.task.command() {
+                display.status["git"]["write_command"] = command.into();
+            }
         }
         if view.load.is_some() || matches!(model.mutation, MutationState::Writing { .. }) {
             output.requests.push(HostRequest::Schedule { after_ms: 50 });

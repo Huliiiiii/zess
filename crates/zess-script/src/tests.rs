@@ -274,7 +274,19 @@ fn git_status_formats_keep_the_counts_and_their_semantic_styles() {
             serde_json::json!({"state": "ready", "write_epoch": 0, "additions": 12, "deletions": 3}),
             true,
             serde_json::json!({"status-formats": {"git-writing": "Writing "}}),
-            "Writing +12  -3",
+            "+12  -3",
+        ),
+        (
+            serde_json::json!({"state": "ready", "write_epoch": 0, "write_command": "git add -A", "additions": 12, "deletions": 3}),
+            true,
+            serde_json::json!({}),
+            "git add -A…  +12  -3",
+        ),
+        (
+            serde_json::json!({"state": "ready", "write_command": "git reset --quiet HEAD", "additions": 12, "deletions": 3}),
+            true,
+            serde_json::json!({"status-formats": {"git-writing": "<{command}> "}}),
+            "<git reset --quiet HEAD> +12  -3",
         ),
     ] {
         let context = zess_plugin::StatusContext {
@@ -291,7 +303,10 @@ fn git_status_formats_keep_the_counts_and_their_semantic_styles() {
                 .format_local("default", &context)
                 .unwrap(),
         ] {
-            assert!(line.left.iter().all(|span| !span.text.contains('…')));
+            assert_eq!(
+                line.left.iter().any(|span| span.text.contains('…')),
+                status.get("write_epoch").is_some() && status.get("write_command").is_none()
+            );
             assert_eq!(
                 line.right
                     .iter()

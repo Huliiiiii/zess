@@ -1543,16 +1543,15 @@ pub(super) fn render(
         rows.resize_with(main.height - usize::from(status), FrameRow::default);
         if status {
             let status_target = Target::Page(subscription);
-            let pending = if identity.is_none() {
+            let git = &display.status["git"];
+            let writing = display.loading
+                && (git["write_command"].is_string() || git["write_epoch"].is_u64());
+            let pending = if writing {
+                None
+            } else if identity.is_none() {
                 Some(LoadingScope::View(*generation))
             } else if display.loading {
-                let git = &display.status["git"];
-                Some(if let Some(epoch) = git["write_epoch"].as_u64() {
-                    LoadingScope::GitWrite {
-                        generation: *generation,
-                        epoch,
-                    }
-                } else if let Some(query) = git["query_id"].as_u64() {
+                Some(if let Some(query) = git["query_id"].as_u64() {
                     LoadingScope::GitQuery {
                         generation: *generation,
                         query,
@@ -1563,7 +1562,7 @@ pub(super) fn render(
             } else {
                 None
             };
-            let loading = statuslines.show_loading(&status_target, pending);
+            let loading = statuslines.show_loading(&status_target, pending) || writing;
             let active = focused && !previews.focused;
             let title = if display.title.is_empty() {
                 kind

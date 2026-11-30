@@ -17,10 +17,20 @@ const QUEUED_JOBS: usize = 32;
 #[cfg(all(test, unix))]
 mod tests;
 
+#[derive(Clone, Default)]
+pub(crate) struct MutationCommand(Arc<Mutex<Option<String>>>);
+
+impl MutationCommand {
+    pub(crate) fn current(&self) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Cancellation {
     cancelled: Arc<AtomicBool>,
     processes: Arc<dyn ProcessRunner>,
+    mutation_command: Option<MutationCommand>,
 }
 
 impl Default for Cancellation {
@@ -34,7 +44,13 @@ impl Cancellation {
         Self {
             cancelled: Arc::default(),
             processes,
+            mutation_command: None,
         }
+    }
+
+    pub(crate) fn track_mutation(mut self, command: MutationCommand) -> Self {
+        self.mutation_command = Some(command);
+        self
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -229,5 +245,43 @@ impl zess_git::Execution for Cancellation {
     }
     fn output_with_input(&self, spec: &ProcessSpec, input: &[u8]) -> Result<Output> {
         Cancellation::output_with_input(self, spec, input)
+    }
+
+    fn output_mutation(&self, spec: &ProcessSpec, input: &[u8]) -> Result<Output> {
+        let Some(command) = &self.mutation_command else {
+            return self.output_with_input(spec, input);
+        };
+        let mut args = spec.args.as_slice();
+        loop {
+            args = match args {
+                [option, ..] if option == "--no-pager" || option == "--literal-pathspecs" => {
+                    &args[1..]
+                }
+                [option, _, ..] if option == "-c" => &args[2..],
+                _ => break,
+            };
+        }
+        let omission = (args.len() != spec.args.len()).then(|| "…".into());
+        let argv = std::iter::once(&spec.program)
+            .chain(&omission)
+            .chain(args)
+            .map(|arg| {
+                let text = arg.to_string_lossy();
+                if !text.is_empty()
+                    && text
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "-._=/:,+…".contains(c))
+                {
+                    text.into_owned()
+                } else {
+                    format!("{arg:?}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        *command.0.lock().unwrap() = Some(argv);
+        let result = self.output_with_input(spec, input);
+        *command.0.lock().unwrap() = None;
+        result
     }
 }

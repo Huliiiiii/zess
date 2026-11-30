@@ -146,7 +146,7 @@ define : status-git-pending? context
     : plugin-status : status-get context 'plugin_status #f
       changes : status-get plugin-status 'git #f
       state : status-get changes 'state ""
-    or (number? (status-get changes 'write_epoch #f))
+    or (string? (status-get changes 'write_command #f))
       and (not (status-get plugin-status 'error #f))
         or (equal? state "loading") (equal? state "refreshing")
 
@@ -156,16 +156,19 @@ define : status-git context
       changes : status-get plugin-status 'git #f
       state : status-get changes 'state ""
       loading : status-get context 'loading #f
-      writing : and loading (number? (status-get changes 'write_epoch #f))
+      command : status-get changes 'write_command #f
+      writing
+        and loading (string? command)
+          status-format context 'git-writing : hash 'command command
     cond
       : status-get plugin-status 'error #f
-        if writing (status-format context 'git-writing) ""
+        or writing ""
       : equal? state "loading"
         if loading
-          status-format context : if writing 'git-writing 'git-loading
+          or writing : status-format context 'git-loading
           . ""
       : equal? state "failed"
-        status-format context : if writing 'git-writing 'git-failed
+        or writing : status-format context 'git-failed
       : hash? changes
         let
           : added : status-get changes 'additions #f
@@ -175,7 +178,7 @@ define : status-git context
             list->vector
               list
                 cond
-                  . (writing (status-format context 'git-writing))
+                  . (writing writing)
                   : and loading (equal? state "refreshing")
                     status-format context 'git-refreshing
                   else
@@ -190,7 +193,7 @@ define : status-git context
                 if (> uncounted 0)
                   status-format context 'git-uncounted : hash 'count uncounted
                   . ""
-            status-format context : if writing 'git-writing 'git-unavailable
+            or writing : status-format context 'git-unavailable
       else
         . ""
 

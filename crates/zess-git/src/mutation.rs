@@ -256,7 +256,7 @@ impl Repository {
             .iter()
             .flat_map(|path| path.bytes().chain([0]))
             .collect::<Vec<_>>();
-        let output = execution.output_with_input(&command, &input)?;
+        let output = execution.output_mutation(&command, &input)?;
         if !output.status.success() {
             bail!(
                 "git {}: {}",

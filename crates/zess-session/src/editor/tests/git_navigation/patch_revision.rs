@@ -1,13 +1,50 @@
 use super::*;
+use std::sync::{Mutex, mpsc};
 use zess_git::patch::PatchRow;
+use zess_platform::{
+    Cancellation, NativeFileSystem, NativeWatchBackend, OwnedProcess, ProcessError, ProcessRunner,
+    ProcessSpec, SystemProcessRunner,
+};
 use zess_protocol::resource::{PageInput, PagePatch, PageSource, ResourceRequest};
 use zess_protocol::{CommandAction, CommandOutcome};
+
+struct PauseGitApply(Mutex<mpsc::Receiver<()>>);
+
+impl ProcessRunner for PauseGitApply {
+    fn output(
+        &self,
+        spec: &ProcessSpec,
+        input: Option<&[u8]>,
+        cancellation: &dyn Cancellation,
+    ) -> std::result::Result<std::process::Output, ProcessError> {
+        if spec.program == "git" && spec.args.iter().any(|arg| arg == "apply") {
+            self.0
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(anyhow::Error::from)?;
+        }
+        SystemProcessRunner.output(spec, input, cancellation)
+    }
+
+    fn spawn(&self, spec: &ProcessSpec) -> std::result::Result<OwnedProcess, ProcessError> {
+        SystemProcessRunner.spawn(spec)
+    }
+}
 
 #[test]
 fn staging_rows_requires_the_published_diff_revision() {
     let (fixture, path) = repository();
     fs::write(&path, "historical\nfirst addition\nsecond addition\n").unwrap();
-    let mut session = fixture.session(&[]);
+    let (release, pause) = mpsc::channel();
+    let services = NativeServices::with_backends(
+        fixture.0.clone(),
+        Arc::new(NativeFileSystem),
+        Arc::new(PauseGitApply(Mutex::new(pause))),
+        Arc::new(NativeWatchBackend),
+    )
+    .unwrap();
+    let mut session = Session::with_services(fixture.0.clone(), &[], None, services).unwrap();
     session.handle_resource(ResourceRequest::Subscribe {
         subscription_id: 7,
         page_id: zess_protocol::resource::PageId {
@@ -89,10 +126,27 @@ fn staging_rows_requires_the_published_diff_revision() {
     };
     assert_eq!(session.begin_operation("apply", &apply), None);
     wait_until(&mut session, |session| {
+        session.take_resource_updates().into_iter().any(|update| {
+            update.output.display.is_some_and(|display| {
+                display.loading
+                    && display.status["git"]["write_command"]
+                        == "git … apply --cached --whitespace=nowarn -"
+            })
+        })
+    });
+    release.send(()).unwrap();
+    wait_until(&mut session, |session| {
         session
             .take_operation_completions()
             .contains(&("apply".into(), CommandOutcome::Applied))
     });
+    let updated = session
+        .take_resource_updates()
+        .into_iter()
+        .filter_map(|update| update.output.display)
+        .last()
+        .unwrap();
+    assert!(updated.status["git"]["write_command"].is_null());
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
         "historical\nsecond addition"

@@ -44,7 +44,7 @@ pub const DEFAULT_STATUS_FORMATS: &[(&str, &str)] = &[
     ("git-loading", "Loading changes…"),
     ("git-failed", "Could not load changes"),
     ("git-refreshing", "Refreshing…  "),
-    ("git-writing", "Git file operation is running…  "),
+    ("git-writing", "{command}…  "),
     ("git-unavailable", "Line counts unavailable"),
     ("git-added", "+{count}"),
     ("git-deleted", "-{count}"),

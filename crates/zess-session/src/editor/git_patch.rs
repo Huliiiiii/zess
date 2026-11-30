@@ -12,6 +12,25 @@ pub(super) struct PendingPatch {
     operation_id: Option<String>,
     target: PatchTarget,
     task: zess_services::PatchTask,
+    command: Option<String>,
+}
+
+impl PendingPatch {
+    pub(super) fn targets_page(&self, buffer: BufferId) -> bool {
+        matches!(self.target, PatchTarget::Subscription { buffer: target } if target == buffer)
+    }
+
+    pub(super) fn targets_view(&self, view: ViewId, buffer: BufferId) -> bool {
+        matches!(self.target, PatchTarget::View { source, buffer: target } if source == view && target == buffer)
+    }
+
+    pub(super) fn publish_command(&self, status: &mut Value) {
+        if let Some(command) = &self.command
+            && status["git"]["write_command"].is_null()
+        {
+            status["git"]["write_command"] = command.clone().into();
+        }
+    }
 }
 
 impl Session {
@@ -24,33 +43,37 @@ impl Session {
             self.git_patch.is_none(),
             "a Git index update is already running"
         );
-        let side = request.side;
         // Reject unsupported or empty selections before starting an index operation.
-        zess_git::patch::RawPatch::parse(&request.raw)?.selection(side, &request.rows)?;
+        zess_git::patch::RawPatch::parse(&request.raw)?.selection(request.side, &request.rows)?;
         let task = self.services.borrow().start_patch(request)?;
         self.git_patch = Some(PendingPatch {
             operation_id: self.current_operation.clone(),
             target,
+            command: task.command(),
             task,
         });
         if let Some(operation_id) = &self.current_operation {
             self.pending_operations.insert(operation_id.clone());
         }
-        self.message = match side {
-            zess_git::DiffSide::Staged => "Unstaging selected changes…",
-            zess_git::DiffSide::Unstaged => "Staging selected changes…",
-        }
-        .into();
         Ok(())
     }
 
     pub(super) fn poll_git_patch(&mut self) -> bool {
-        let Some(result) = self
-            .git_patch
-            .as_ref()
-            .and_then(|pending| pending.task.poll())
-        else {
+        let Some(pending) = &mut self.git_patch else {
             return false;
+        };
+        let Some(result) = pending.task.poll() else {
+            let command = pending.task.command();
+            if command == pending.command {
+                return false;
+            }
+            pending.command = command;
+            if let PatchTarget::Subscription { buffer } = pending.target
+                && let Err(error) = self.dispatch_patch_page(buffer, "render")
+            {
+                self.message = format!("Git patch status: {error:#}");
+            }
+            return true;
         };
         let pending = self.git_patch.take().unwrap();
         if let Some(operation_id) = pending.operation_id {
@@ -75,7 +98,7 @@ impl Session {
             {
                 self.dispatch(source, "refresh", Value::Null)
             }
-            PatchTarget::Subscription { buffer } => self.refresh_patch_page(buffer),
+            PatchTarget::Subscription { buffer } => self.dispatch_patch_page(buffer, "refresh"),
             PatchTarget::View { .. } => Ok(()),
         };
         if let Err(error) = refresh {

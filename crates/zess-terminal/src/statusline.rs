@@ -48,7 +48,6 @@ pub(crate) enum LoadingScope {
     View(u64),
     Preview,
     GitQuery { generation: u64, query: u64 },
-    GitWrite { generation: u64, epoch: u64 },
 }
 
 impl Entry {
