@@ -9,14 +9,25 @@ use std::path::{Path, PathBuf};
 
 pub const VERSION_AND_GIT_HASH: &str = env!("VERSION_AND_GIT_HASH");
 
-static RUNTIME_DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+struct Runtime {
+    dirs: Vec<PathBuf>,
+    bundled_query: fn(&Path) -> Option<&'static [u8]>,
+}
 
-/// Sets the only runtime directory before the first grammar or query is loaded.
+static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
+
+/// Sets the only runtime directory and the fallback for missing query files.
 /// Returns the supplied directory if runtime lookup has already been initialized.
-pub fn initialize_runtime_dir(directory: PathBuf) -> Result<(), PathBuf> {
-    RUNTIME_DIRS
-        .set(vec![directory])
-        .map_err(|mut paths| paths.remove(0))
+pub fn initialize_runtime_dir(
+    directory: PathBuf,
+    bundled_query: fn(&Path) -> Option<&'static [u8]>,
+) -> Result<(), PathBuf> {
+    RUNTIME
+        .set(Runtime {
+            dirs: vec![directory],
+            bundled_query,
+        })
+        .map_err(|mut runtime| runtime.dirs.remove(0))
 }
 
 static CONFIG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -84,13 +95,20 @@ fn prioritize_runtime_dirs() -> Vec<PathBuf> {
     rt_dirs
 }
 
+fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(|| Runtime {
+        dirs: prioritize_runtime_dirs(),
+        bundled_query: |_| None,
+    })
+}
+
 /// Runtime directories ordered from highest to lowest priority
 ///
 /// All directories should be checked when looking for files.
 ///
 /// Postcondition: returns at least one path (it might not exist).
 pub fn runtime_dirs() -> &'static [PathBuf] {
-    RUNTIME_DIRS.get_or_init(prioritize_runtime_dirs)
+    &runtime().dirs
 }
 
 /// Find file with path relative to runtime directory

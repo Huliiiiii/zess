@@ -13,7 +13,7 @@ use zess_plugin::OutlineSymbol;
 
 use super::SyntaxProvider;
 
-/// Loads Helix grammars and queries from the selected host runtime directory.
+/// Loads Helix grammars and queries from the host runtime, with a built-in Rust fallback.
 pub struct HelixSyntaxProvider {
     platform: Arc<dyn Platform>,
     filesystem: Arc<dyn FileSystem>,

@@ -15,6 +15,15 @@ mod tests;
 
 const QUERIES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/queries.rs"));
 
+fn bundled_query(path: &Path) -> Option<&'static [u8]> {
+    if path.parent() != Some(Path::new("queries/rust")) {
+        return None;
+    }
+    QUERIES
+        .iter()
+        .find_map(|(file, contents)| (Path::new(file) == path).then_some(*contents))
+}
+
 static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Fetches and builds grammars using a host toolchain and its native resource APIs.
@@ -115,7 +124,7 @@ pub fn initialize_with_platform(
     let directory = directory
         .map(|path| absolute(path, platform))
         .unwrap_or_else(|| default_directory_with_platform(platform, filesystem))?;
-    helix_loader::initialize_runtime_dir(directory.clone()).map_err(|_| {
+    helix_loader::initialize_runtime_dir(directory.clone(), bundled_query).map_err(|_| {
         anyhow::anyhow!(
             "Helix runtime lookup was initialized before Zess selected {}",
             directory.display()

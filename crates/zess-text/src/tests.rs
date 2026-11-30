@@ -1890,12 +1890,50 @@ fn scrolling_into_a_multiline_comment_preserves_its_highlight() {
 }
 
 #[test]
+fn rust_highlighting_and_outline_work_without_a_runtime_directory() {
+    if std::env::var_os("ZESS_TEST_BUILTIN_RUST_SYNTAX").is_some() {
+        let mut buffer = TextBuffer::new_with_path("\nfn example() {}\n", Path::new("example.rs"));
+        wait_for_highlight_refresh(&mut buffer);
+        assert_eq!(
+            styled_text(&buffer.render(1, 40, 3, false), "keyword.function"),
+            "fn"
+        );
+        assert!(buffer.has_outline());
+        let outline = buffer.outline();
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].name, "example");
+        assert_eq!(outline[0].kind, "function_item");
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = directory.path().join("runtime");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::rust_highlighting_and_outline_work_without_a_runtime_directory",
+            "--nocapture",
+        ])
+        .env("ZESS_TEST_BUILTIN_RUST_SYNTAX", "1")
+        .env("ZESS_RUNTIME", &runtime)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!runtime.exists());
+}
+
+#[test]
 fn missing_runtime_keeps_text_editable() {
     if std::env::var_os("ZESS_TEST_MISSING_RUNTIME").is_some() {
-        let mut buffer = TextBuffer::new_with_path("\nfn original() {}\n", Path::new("missing.rs"));
+        let mut buffer = TextBuffer::new_with_path("\ndefine : original\n", Path::new("missing.w"));
         wait_for_highlight_refresh(&mut buffer);
         let frame = buffer.render(1, 40, 3, false);
-        assert_eq!(rendered_text(&frame), "\nfn original() {}\n");
+        assert_eq!(rendered_text(&frame), "\ndefine : original\n");
         assert!(
             frame
                 .rows
@@ -1910,7 +1948,7 @@ fn missing_runtime_keeps_text_editable() {
             buffer.input_text(1, &ch.to_string()).unwrap();
         }
         buffer.execute(1, TextCommand::Escape).unwrap();
-        assert_eq!(buffer.text(), "hello\nfn original() {}\n");
+        assert_eq!(buffer.text(), "hello\ndefine : original\n");
         return;
     }
 

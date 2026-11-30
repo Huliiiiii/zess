@@ -11,7 +11,7 @@ use std::{
     sync::mpsc::channel,
 };
 use tempfile::TempPath;
-use tree_house::tree_sitter::Grammar;
+use tree_house_bindings::Grammar;
 
 #[cfg(target_os = "macos")]
 const DYLIB_EXTENSION: &str = "dylib";
@@ -76,7 +76,10 @@ pub fn get_language(name: &str) -> Result<Option<Grammar>> {
     rel_library_path.set_extension(DYLIB_EXTENSION);
     let library_path = crate::runtime_file(&rel_library_path);
     if !library_path.exists() {
-        return Ok(None);
+        return match name {
+            "rust" => Ok(Some(Grammar::try_from(tree_sitter_rust::LANGUAGE)?)),
+            _ => Ok(None),
+        };
     }
 
     let grammar = unsafe { Grammar::new(name, &library_path) }?;
@@ -760,9 +763,19 @@ fn mtime(path: &Path) -> Result<SystemTime> {
     Ok(fs::metadata(path)?.modified()?)
 }
 
-/// Gives the contents of a file from a language's `runtime/queries/<lang>`
-/// directory
+/// Reads a query from the runtime directory or the bundled fallback.
 pub fn load_runtime_file(language: &str, filename: &str) -> Result<String, std::io::Error> {
-    let path = crate::runtime_file(PathBuf::new().join("queries").join(language).join(filename));
-    std::fs::read_to_string(path)
+    let relative_path = Path::new("queries").join(language).join(filename);
+    let path = crate::runtime_file(&relative_path);
+    let error = match fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => error,
+        result => return result,
+    };
+    let bundled_query = crate::runtime().bundled_query;
+    let Some(contents) = bundled_query(&relative_path) else {
+        return Err(error);
+    };
+    std::str::from_utf8(contents)
+        .map(str::to_owned)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
