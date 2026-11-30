@@ -173,15 +173,21 @@ impl Workbench {
         &mut self,
         event: &MouseEvent,
         scroll_lines: usize,
-    ) -> Option<PageMouseHit> {
+    ) -> Result<Option<PageMouseHit>> {
         let dragging = matches!(event.kind, MouseKind::Drag | MouseKind::Release);
         if dragging && self.hits.drag.is_some() {
-            return None;
+            return Ok(None);
         }
         let height = self.editor.source_height(self.height);
         let areas = self.pane_rectangles(self.width, height);
         if areas.is_empty() {
-            return self.pages.mouse(event, scroll_lines);
+            if self
+                .pages
+                .mouse_live_diff(event, scroll_lines, &mut self.documents)?
+            {
+                return Ok(Some(PageMouseHit::Handled));
+            }
+            return Ok(self.pages.mouse(event, scroll_lines));
         }
         let x = usize::from(event.column);
         let y = usize::from(event.row);
@@ -195,24 +201,40 @@ impl Workbench {
         if event.kind == MouseKind::Release {
             self.page_drag = None;
         }
-        let (pane, area) = hit?;
+        let Some((pane, area)) = hit else {
+            return Ok(None);
+        };
         let pressing = matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick);
         if pressing
             && self.active_pane() != Some(pane)
             && (self.prompt.is_some() || self.draft.is_some())
         {
-            return Some(PageMouseHit::Handled);
+            return Ok(Some(PageMouseHit::Handled));
         }
         let local = MouseEvent {
             kind: event.kind,
             column: x.saturating_sub(area.x).min(area.width.saturating_sub(1)) as u16,
             row: y.saturating_sub(area.y).min(area.height.saturating_sub(1)) as u16,
         };
-        let hit = self.pages_mut(pane.view_id)?.mouse(&local, scroll_lines)?;
+        let pages = if self.active_pane() == Some(pane) {
+            Some(&mut self.pages)
+        } else {
+            self.other_pages.get_mut(&pane.view_id)
+        };
+        let Some(pages) = pages else {
+            return Ok(None);
+        };
+        let hit = if pages.mouse_live_diff(&local, scroll_lines, &mut self.documents)? {
+            PageMouseHit::Handled
+        } else if let Some(hit) = pages.mouse(&local, scroll_lines) {
+            hit
+        } else {
+            return Ok(None);
+        };
         if pressing {
             self.focus_pane(pane.view_id);
             self.page_drag = Some(pane.view_id);
         }
-        Some(hit)
+        Ok(Some(hit))
     }
 }

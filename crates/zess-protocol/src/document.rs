@@ -105,6 +105,12 @@ pub enum DocumentRequest {
         version: u64,
         path: Option<String>,
     },
+    Stage {
+        buffer_id: u64,
+        sequence: u64,
+        version: u64,
+        request: crate::resource::DocumentStage,
+    },
     Chunk {
         json: String,
         last: bool,
@@ -130,6 +136,13 @@ pub enum DocumentEvent {
         sequence: u64,
         /// The version after the save.
         version: u64,
+    },
+    Staged {
+        buffer_id: u64,
+        sequence: u64,
+        version: u64,
+        index: zess_git::IndexIdentity,
+        text: String,
     },
     Conflict {
         buffer_id: u64,

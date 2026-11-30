@@ -7,6 +7,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use zess_git::IndexSnapshot;
 use zess_plugin::{
     HostRequest, ItemNavigation, ItemSelection, Navigation, PageNavigationSource, StatusConfig,
 };
@@ -17,15 +18,19 @@ use zess_protocol::{
         PageId, PageInput, PageSource, PageSplit, ResourceCacheInvalidation, ResourceEvent,
         ResourceRequest, ResourceUpdate, ResourceUpdateKind,
     },
-    workspace_view::pages::{PagePosition, PageTabPosition, PageWorkspace},
+    workspace_view::{
+        DocumentPane,
+        pages::{PagePosition, PageTabPosition, PageWorkspace},
+    },
 };
 use zess_text::TextPromptKind;
 use zess_ui::{Display, Frame, MouseEvent, MouseKind, RowColumns};
 
-use crate::statusline::Statuslines;
+use crate::{documents::Documents, statusline::Statuslines};
 
 mod cache;
 mod files;
+mod live_diff;
 mod presentation;
 mod render_cache;
 #[cfg(test)]
@@ -80,6 +85,8 @@ struct Page {
     identity: Option<PageIdentity>,
     options: Value,
     previews: Previews,
+    live_diff: Option<live_diff::Editor>,
+    live_diff_request: Option<(String, Option<u64>)>,
     preview_primary: Option<String>,
     visible_preview: Option<PageCacheEntry>,
     visible_rows: Option<PageCacheEntry>,
@@ -125,6 +132,8 @@ impl Page {
             identity: None,
             options: json!({}),
             previews: Previews::default(),
+            live_diff: None,
+            live_diff_request: None,
             preview_primary: None,
             visible_preview: None,
             visible_rows: None,
@@ -149,6 +158,13 @@ impl Page {
 
     fn ready(&self) -> bool {
         self.local || self.subscription.is_some()
+    }
+
+    fn live_diff_visible(&self) -> bool {
+        self.live_diff.as_ref().is_some_and(|editor| {
+            !editor.fallback && self.position.selection.primary.as_ref() == Some(&editor.primary)
+        }) && self.previews.has_live_diff_slot()
+            && !self.previews.retains_stale_content()
     }
 
     fn command_input(&self, register: Option<char>) -> PageCommandInput {
@@ -329,6 +345,12 @@ impl Page {
                     fullscreen,
                 });
             }
+            ResourceEvent::OpenLiveDiff { .. } => {
+                subscription.source_navigation = Some(PendingSourceNavigation {
+                    generation: self.generation,
+                    fullscreen: false,
+                });
+            }
             _ if event.supersedes_source_navigation() => subscription.source_navigation = None,
             _ => {}
         }
@@ -454,6 +476,7 @@ struct PageTransport {
     context_epoch: Cell<u64>,
     page_watermarks: RefCell<BTreeMap<u64, u64>>,
     subscription: Cell<u64>,
+    diff_view: Cell<u64>,
     requests: RefCell<Vec<ClientMessage>>,
     file_cache: RefCell<DirectoryCache>,
     render_cache: RefCell<RenderCache>,
@@ -508,6 +531,206 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    fn request_live_diff(&mut self, explicit: bool) -> bool {
+        let Some(page) = self
+            .stack
+            .last_mut()
+            .filter(|page| page.position.source.kind == "git" && page.subscription.is_some())
+        else {
+            return false;
+        };
+        if explicit
+            && page
+                .previews
+                .focused_slot()
+                .is_some_and(|slot| slot != "unstaged")
+        {
+            return false;
+        }
+        let Some((path, line, external)) = page.previews.live_diff_candidate() else {
+            return false;
+        };
+        let path = path.to_owned();
+        if !page
+            .position
+            .selection
+            .primary
+            .as_deref()
+            .is_some_and(|id| id.strip_prefix("file:") == Some(path.as_str()))
+        {
+            return false;
+        }
+        if explicit {
+            let before = page.previews.focused_slot().map(str::to_owned);
+            page.previews.focus_live_diff();
+            if let Some(editor) = &mut page.live_diff
+                && Some(&editor.primary) == page.position.selection.primary.as_ref()
+            {
+                editor.fallback = false;
+                if page.previews.focused_slot() != before.as_deref() {
+                    self.focus_changed();
+                }
+                return true;
+            }
+        } else if external && !page.live_diff_visible() {
+            return false;
+        }
+        let identity = (
+            path,
+            page.subscription
+                .as_ref()
+                .and_then(|sub| sub.patch_revision),
+        );
+        if !explicit && page.live_diff_request.as_ref() == Some(&identity) {
+            return false;
+        }
+        let path = identity.0.clone();
+        page.live_diff_request = Some(identity);
+        self.update(ResourceEvent::OpenLiveDiff { path, line });
+        true
+    }
+
+    pub(crate) fn bind_live_diff(
+        &mut self,
+        buffer_id: u64,
+        baseline: IndexSnapshot,
+    ) -> Option<(DocumentPane, bool)> {
+        let page = self.stack.last_mut()?;
+        let primary = page.position.selection.primary.clone()?;
+        if let Some(editor) = &mut page.live_diff
+            && editor.primary == primary
+            && editor.pane.buffer_id == buffer_id
+        {
+            editor.set_baseline(baseline);
+            return Some((editor.pane, false));
+        }
+        let pane = DocumentPane {
+            buffer_id,
+            view_id: page.live_diff.as_ref().map_or_else(
+                || u64::MAX - allocate_id(&self.transport.diff_view),
+                |editor| editor.pane.view_id,
+            ),
+        };
+        page.live_diff = Some(live_diff::Editor::new(pane, primary, baseline));
+        Some((pane, true))
+    }
+
+    pub(crate) fn live_document(&self) -> Option<DocumentPane> {
+        let page = self.stack.last()?;
+        (page.subscription.is_some()
+            && page.live_diff_visible()
+            && page.previews.focused_slot() == Some("unstaged"))
+        .then(|| page.live_diff.as_ref().unwrap().pane)
+    }
+
+    pub(crate) fn poll_live_diff(&mut self, documents: &Documents) -> bool {
+        let Some(page) = self
+            .stack
+            .last_mut()
+            .filter(|page| page.live_diff_visible())
+        else {
+            return false;
+        };
+        page.live_diff.as_mut().unwrap().poll_comparison(documents)
+    }
+
+    pub(crate) fn update_live_diff(&mut self, buffer: u64, baseline: Option<&IndexSnapshot>) {
+        let Some(page) = self.stack.last_mut() else {
+            return;
+        };
+        if let Some(editor) = &mut page.live_diff
+            && editor.pane.buffer_id == buffer
+        {
+            if let Some(baseline) = baseline {
+                editor.set_baseline(baseline.clone());
+            } else if page.live_diff_visible() {
+                // Retry after the index changed outside this editor.
+                page.live_diff_request = None;
+                self.request_live_diff(false);
+            }
+        }
+    }
+
+    pub(crate) fn live_diff_command(
+        &mut self,
+        name: &str,
+        documents: &mut Documents,
+    ) -> anyhow::Result<bool> {
+        let Some(pane) = self.live_document() else {
+            return Ok(false);
+        };
+        let page = self.stack.last_mut().unwrap();
+        let editor = page.live_diff.as_mut().unwrap();
+        match name {
+            "diff.apply-selection" => editor.stage(documents)?,
+            "diff.hunk-next" | "diff.hunk-previous" => {
+                editor.move_hunk(name == "diff.hunk-next", documents)?;
+            }
+            "diff.toggle-text"
+                if page
+                    .previews
+                    .live_diff_candidate()
+                    .is_some_and(|(_, _, external)| external) =>
+            {
+                editor.fallback = true;
+            }
+            "preview.open-source" => {
+                let path = editor.primary.strip_prefix("file:").unwrap().to_owned();
+                let line = documents
+                    .position(pane.buffer_id, pane.view_id)
+                    .unwrap_or_default()
+                    .0;
+                self.update(ResourceEvent::OpenSource {
+                    path,
+                    line,
+                    fullscreen: false,
+                });
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn mouse_live_diff(
+        &mut self,
+        event: &MouseEvent,
+        scroll_lines: usize,
+        documents: &mut Documents,
+    ) -> anyhow::Result<bool> {
+        let Some(page) = self
+            .stack
+            .last_mut()
+            .filter(|page| page.live_diff_visible())
+        else {
+            return Ok(false);
+        };
+        let editor = page.live_diff.as_mut().unwrap();
+        let worktree = editor.mouse(event, scroll_lines, documents)?;
+        let index = editor.index_hit(event);
+        if !worktree && !index {
+            return Ok(false);
+        }
+        if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
+            let before = page.previews.focused_slot().map(str::to_owned);
+            if worktree {
+                page.previews.focus_live_diff();
+            } else {
+                page.previews.leave();
+            }
+            page.dragging = false;
+            page.jump = None;
+            page.choosing_register = false;
+            let register_cleared = page.register.take().is_some();
+            if page.previews.focused_slot() != before.as_deref() {
+                self.focus_changed();
+            }
+            if register_cleared {
+                self.update(ResourceEvent::Register);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn local_items(kind: &str, title: &str, open_command: &str) -> Self {
         let mut pages = Self::default();
         let mut page = Page::new(
@@ -845,6 +1068,7 @@ impl Pages {
         let Some(page) = self.stack.last_mut() else {
             return;
         };
+        page.live_diff_request = None;
         page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
         let subscription_id = allocate_id(&self.transport.subscription);
         let first_id = page
@@ -1349,6 +1573,21 @@ impl Pages {
         let count = count.max(1);
         if matches!(name, "git" | "files") {
             self.open(name, json!({}));
+            return true;
+        }
+        if name == "diff.edit-source" && self.request_live_diff(true) {
+            return true;
+        }
+        if name == "diff.toggle-text"
+            && self.stack.last().is_some_and(|page| {
+                page.previews.focused_slot() == Some("unstaged")
+                    && page
+                        .live_diff
+                        .as_ref()
+                        .is_some_and(|editor| editor.fallback)
+            })
+            && self.request_live_diff(true)
+        {
             return true;
         }
         let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {
@@ -1888,6 +2127,8 @@ impl Pages {
                 self.update(ResourceEvent::Refresh);
             } else if retry_rows {
                 self.update(ResourceEvent::Resize);
+            } else if show_preview {
+                self.request_live_diff(false);
             }
         }
         let mut document = update.document;
@@ -1995,6 +2236,17 @@ impl Pages {
         statuslines: &mut Statuslines,
         focused: bool,
     ) -> bool {
+        self.render_with_documents(frame, config, statuslines, focused, None)
+    }
+
+    pub(crate) fn render_with_documents(
+        &mut self,
+        frame: &mut Frame,
+        config: Option<&StatusConfig>,
+        statuslines: &mut Statuslines,
+        focused: bool,
+        documents: Option<&mut Documents>,
+    ) -> bool {
         let Some(page) = self.stack.last_mut() else {
             return false;
         };
@@ -2002,7 +2254,15 @@ impl Pages {
             return false;
         }
         let subscription = page.subscription_id();
-        presentation::render(frame, page, config, statuslines, subscription, focused);
+        presentation::render(
+            frame,
+            page,
+            config,
+            statuslines,
+            subscription,
+            focused,
+            documents,
+        );
         if focused {
             if let Some(jump) = &page.jump {
                 frame.prompt = jump.prompt();

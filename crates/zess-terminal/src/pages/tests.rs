@@ -900,6 +900,7 @@ fn late_results_for_a_closed_page_release_its_fullscreen_document() {
         buffer_id: 8,
         line: 0,
         fullscreen: true,
+        live_diff: None,
     });
     let publication = pages.apply(update);
 
@@ -971,6 +972,7 @@ fn source_navigation_tracks_its_target_across_local_interaction() {
                 buffer_id,
                 line: 0,
                 fullscreen,
+                live_diff: None,
             }),
             patch_revision: None,
             output: PluginOutput::default(),

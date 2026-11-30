@@ -10,6 +10,7 @@ use zess_plugin::{
 };
 use zess_protocol::{
     ClientMessage,
+    document::{DocumentRequest, DocumentSnapshot},
     resource::{PagePatch, ResourceEvent, ResourceRequest},
 };
 use zess_ui::{Display, DisplayRow, Frame, MouseKind, StyleColor};
@@ -62,6 +63,16 @@ fn publish(
     content: PreviewContent,
     focus: bool,
 ) {
+    publish_file(workbench, state, content, focus, "file");
+}
+
+fn publish_file(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    content: PreviewContent,
+    focus: bool,
+    id: &str,
+) {
     let subscription_id = workbench.pages.subscription().unwrap();
     let generation = workbench
         .pages
@@ -99,16 +110,16 @@ fn publish(
                 output: PluginOutput {
                     display: Some(Display {
                         rows: vec![DisplayRow {
-                            id: "file".into(),
+                            id: id.into(),
                             text: "selected file".into(),
                             ..Default::default()
                         }],
                         ..Default::default()
                     }),
                     selection: Some(ItemSelection {
-                        primary: Some("file".into()),
-                        selected: vec!["file".into()],
-                        anchor: Some("file".into()),
+                        primary: Some(id.into()),
+                        selected: vec![id.into()],
+                        anchor: Some(id.into()),
                     }),
                     requests: vec![HostRequest::PreviewGroup {
                         panes: vec![PreviewPane::View {
@@ -259,6 +270,177 @@ fn text_bindings(workbench: &mut Workbench) {
         }
     }
     workbench.editor.set_catalog(registry.binding_catalog());
+}
+
+#[test]
+fn live_diff_stages_the_selected_document_version_before_later_edits() {
+    let (mut workbench, state) = browser();
+    let mut registry = Registry::<()>::default();
+    for (scope, mode, keys, name) in [
+        ("text", "normal", &["i"][..], "text.insert"),
+        ("text", "insert", &["Esc"][..], "text.escape"),
+        (
+            "git-diff-editor",
+            "normal",
+            &["space", "s"][..],
+            "diff.apply-selection",
+        ),
+    ] {
+        registry.register_action(name, name, CommandImplementation::Native);
+        registry.binding(scope, mode, keys, name);
+    }
+    workbench.editor.set_catalog(registry.binding_catalog());
+    let raw = concat!(
+        "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n",
+        "@@ -1 +1 @@\n-baseline\n+working\n",
+    );
+    publish_file(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", raw, None)]),
+        false,
+        "file:note.txt",
+    );
+    let requests = workbench.pages.take_requests();
+    let [
+        ClientMessage::Resource {
+            request:
+                ResourceRequest::Update {
+                    subscription_id,
+                    input,
+                    event: ResourceEvent::OpenLiveDiff { path, line },
+                },
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected the selected worktree comparison to open");
+    };
+    assert_eq!((path.as_str(), *line), ("note.txt", 0));
+    let index: zess_git::IndexIdentity = serde_json::from_value(json!({
+        "index": "/repo/.git/index",
+        "path": "note.txt",
+        "entry": null,
+    }))
+    .unwrap();
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                cache: Default::default(),
+                kind: zess_protocol::resource::ResourceUpdateKind::SourceNavigation,
+                document_scoped: false,
+                subscription_id: *subscription_id,
+                generation: input.generation,
+                metadata: None,
+                document: Some(PageDocument {
+                    buffer_id: 7,
+                    line: 0,
+                    fullscreen: false,
+                    live_diff: Some(zess_git::IndexSnapshot {
+                        index: index.clone(),
+                        text: "baseline\n".into(),
+                    }),
+                }),
+                patch_revision: None,
+                output: PluginOutput::default(),
+            },
+            &state,
+        )
+        .unwrap();
+    assert_eq!(
+        workbench.documents.requests(),
+        [DocumentRequest::Read { buffer_id: 7 }]
+    );
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 7,
+                version: 18,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: Some("/repo/note.txt".into()),
+                text: "working\n".into(),
+                history: Default::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    hit(&frame, "selected file");
+    assert!(hit(&frame, "baseline").0 < hit(&frame, "working").0);
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "baseline");
+    assert!(workbench.active_document(&state).is_none());
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "working");
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+    assert_eq!(workbench.pages.subscription(), Some(*subscription_id));
+    assert!(workbench.workspace_view(&state).page_document.is_none());
+    for key in ["i", "X", "Esc", "space", "s", "i", "Y"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Edit {
+            buffer_id: 7,
+            sequence: 1,
+            changes,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected the edit made before staging");
+    };
+    assert_eq!(changes[0].insert, "X");
+    for sequence in [1, 2] {
+        workbench
+            .apply_document(
+                DocumentEvent::Applied {
+                    buffer_id: 7,
+                    sequence,
+                    version: 18 + sequence,
+                    modified: true,
+                },
+                &state,
+            )
+            .unwrap();
+        if sequence == 1 {
+            assert!(matches!(
+                workbench.documents.requests().as_slice(),
+                [DocumentRequest::History {
+                    buffer_id: 7,
+                    sequence: 2,
+                    ..
+                }]
+            ));
+        }
+    }
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 7, sequence: 3, version: 20, request }]
+            if request.index == index && request.lines == [0..=0]
+    ));
+    assert!(workbench.documents.requests().is_empty());
+    assert!(workbench.documents.text(7).unwrap().text().contains('Y'));
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id: 7,
+                sequence: 3,
+                version: 20,
+                index,
+                text: "Xworking\n".into(),
+            },
+            &state,
+        )
+        .unwrap();
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Edit { buffer_id: 7, sequence: 4, base_version: 20, changes, .. }]
+            if changes[0].insert == "Y"
+    ));
+    assert_eq!(workbench.documents.modified(7), Some(true));
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert!(hit(&frame, "Xworking").0 < hit(&frame, "Y").0);
+    hit(&frame, "Working Tree [+]");
 }
 
 #[test]

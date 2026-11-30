@@ -21,6 +21,7 @@ use zess_ui::{
 };
 
 use super::Page;
+use crate::documents::Documents;
 use crate::presentation::{DiffRowLayout, gutter_width, header_style};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
 
@@ -1206,6 +1207,55 @@ impl Previews {
             .map(|pane| pane.id.as_str())
     }
 
+    pub(super) fn live_diff_candidate(&self) -> Option<(&str, usize, bool)> {
+        if !matches!(self.publication, PreviewPublication::Ready) {
+            return None;
+        }
+        let pane = self
+            .panes
+            .iter()
+            .find(|pane| pane.id == "unstaged" && !pane.loading)?;
+        let Content::Diff(preview) = &pane.content else {
+            return None;
+        };
+        let [file] = preview.diff.files.as_slice() else {
+            return None;
+        };
+        if preview.diff.source
+            != Some(zess_git::DiffSource::Changes {
+                side: zess_git::DiffSide::Unstaged,
+            })
+        {
+            return None;
+        }
+        let rows = &preview.diff.index.rows;
+        if !rows.iter().any(|row| row.new_line.is_some()) {
+            return None;
+        }
+        let line = preview
+            .diff
+            .index
+            .rows
+            .iter()
+            .filter(|row| matches!(row.kind, Some(LineKind::Addition | LineKind::Deletion)))
+            .find_map(|row| row.source_line)?;
+        Some((&file.target.path, line, preview.diff.rendered.is_some()))
+    }
+
+    pub(super) fn focus_live_diff(&mut self) {
+        if let Some(index) = self.panes.iter().position(|pane| pane.id == "unstaged")
+            && (!self.focused || self.active != index)
+        {
+            self.leave();
+            self.active = index;
+            self.focus();
+        }
+    }
+
+    pub(super) fn has_live_diff_slot(&self) -> bool {
+        self.panes.iter().any(|pane| pane.id == "unstaged")
+    }
+
     pub(super) fn diff_search_kind(&self) -> Option<TextPromptKind> {
         if self.focused
             && let Content::Diff(diff) = &self.panes.get(self.active)?.content
@@ -1760,7 +1810,7 @@ impl Previews {
     }
 }
 
-fn put_rows(frame: &mut Frame, area: PreviewArea, pane: Vec<FrameRow>) {
+pub(super) fn put_rows(frame: &mut Frame, area: PreviewArea, pane: Vec<FrameRow>) {
     for (offset, row) in pane.into_iter().take(area.height).enumerate() {
         let Some(out) = frame.rows.get_mut(area.y + offset) else {
             break;
@@ -1783,9 +1833,11 @@ pub(super) fn render(
     statuslines: &mut Statuslines,
     subscription: Option<u64>,
     focused: bool,
+    mut documents: Option<&mut Documents>,
 ) {
     let item_area = page.item_rows(frame.height);
     let git_preview = page.is_git();
+    let live_diff_visible = page.live_diff_visible();
     let Page {
         position,
         display,
@@ -1797,6 +1849,7 @@ pub(super) fn render(
         modified,
         jump,
         generation,
+        live_diff,
         ..
     } = page;
     let kind = position.source.kind.as_str();
@@ -2013,6 +2066,31 @@ pub(super) fn render(
                 continue;
             }
             let (pane_index, pane) = pane.unwrap();
+            if live_diff_visible
+                && pane.id == "unstaged"
+                && let (Some(editor), Some(documents)) =
+                    (live_diff.as_mut(), documents.as_deref_mut())
+            {
+                pane.area = Some(area);
+                let loading = statuslines.show_document_loading(
+                    editor.pane,
+                    documents.is_waiting_for_document(editor.pane.buffer_id),
+                );
+                let loading = if loading {
+                    let options = config.and_then(|config| config.view_options.get("diff"));
+                    loading_text(config, options)
+                } else {
+                    ""
+                };
+                editor.render(
+                    frame,
+                    area,
+                    focused && previews.focused && previews.active == pane_index,
+                    documents,
+                    loading,
+                );
+                continue;
+            }
             let scroll = pane.viewport.scroll;
             let horizontal_scroll = pane.viewport.horizontal_scroll;
             let rows = pane.render(

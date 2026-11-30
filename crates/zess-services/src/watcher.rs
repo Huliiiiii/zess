@@ -27,6 +27,7 @@ pub(crate) enum QueryKey {
     Filesystem(PathBuf),
     WorkspaceSearch,
     GitStatus,
+    GitIndexDocument(PathBuf),
     GitLog,
     GitCommitFiles {
         commit: String,
@@ -75,6 +76,7 @@ impl QueryKey {
                 commit: commit.clone(),
                 path: Some(path.clone()),
             }),
+            QueryRequest::IndexDocument { path } => Ok(Self::GitIndexDocument(path.clone())),
             QueryRequest::CommitDiff {
                 commit,
                 path,
@@ -792,6 +794,7 @@ impl<'a> Plan<'a> {
                 }
             }
             QueryKey::WorkspaceSearch
+            | QueryKey::GitIndexDocument(_)
             | QueryKey::GitCommitFiles { .. }
             | QueryKey::GitBlob { .. }
             | QueryKey::GitCommitDiff { .. }
@@ -892,6 +895,7 @@ impl<'a> Plan<'a> {
                     QueryKey::OpenFile(_)
                     | QueryKey::Filesystem(_)
                     | QueryKey::WorkspaceSearch
+                    | QueryKey::GitIndexDocument(_)
                     | QueryKey::GitCommitFiles { .. }
                     | QueryKey::GitBlob { .. }
                     | QueryKey::GitCommitDiff { .. } => unreachable!(),

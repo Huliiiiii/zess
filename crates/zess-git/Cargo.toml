@@ -7,5 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 git2.workspace = true
 gix.workspace = true
+imara-diff = "0.2.0"
 serde.workspace = true
+tempfile.workspace = true
 zess-platform.workspace = true

@@ -136,8 +136,11 @@ pub(super) fn page_count_digit(name: &str) -> Option<u8> {
 
 impl Workbench {
     fn active_document(&self, state: &SessionSnapshot) -> Option<DocumentPane> {
-        if state.prompt.is_some() || self.pages.scope().is_some() {
+        if state.prompt.is_some() {
             return None;
+        }
+        if self.pages.scope().is_some() {
+            return self.pages.live_document();
         }
         if host_view(state).is_some()
             && self.host_document.is_none()
@@ -195,6 +198,15 @@ impl Workbench {
     fn key_context(&self, state: &SessionSnapshot) -> (Vec<String>, String) {
         if let Some(draft) = &self.draft {
             return (vec!["global".into(), "text".into()], draft.mode().into());
+        }
+        if let Some(pane) = self.pages.live_document() {
+            return (
+                vec!["global".into(), "text".into(), "git-diff-editor".into()],
+                self.documents
+                    .mode(pane.buffer_id, pane.view_id)
+                    .unwrap_or("normal")
+                    .into(),
+            );
         }
         if let Some(scope) = self.pages.scope() {
             let kind = self.pages.kind().unwrap_or(scope);
@@ -256,7 +268,9 @@ impl Workbench {
             !self.pages.verifying_file_rows(),
             "wait for Files to finish loading"
         );
-        if let Some(target) = self.pages.command_target(register) {
+        if self.pages.live_document().is_none()
+            && let Some(target) = self.pages.command_target(register)
+        {
             return Ok(target);
         }
         self.view_target(state)
@@ -662,9 +676,11 @@ impl Workbench {
     }
 
     pub(super) fn poll_syntax(&mut self) -> bool {
-        let mut changed = self.documents.poll_syntax() | self.pages.poll_syntax();
+        let mut changed = self.documents.poll_syntax()
+            | self.pages.poll_syntax()
+            | self.pages.poll_live_diff(&self.documents);
         for pages in self.other_pages.values_mut() {
-            changed |= pages.poll_syntax();
+            changed |= pages.poll_syntax() | pages.poll_live_diff(&self.documents);
         }
         changed
     }
@@ -674,8 +690,23 @@ impl Workbench {
         event: DocumentEvent,
         state: &SessionSnapshot,
     ) -> Result<Vec<Effect>> {
-        let DocumentUpdate { notice, close } = self.documents.receive(event);
+        let DocumentUpdate {
+            notice,
+            close,
+            staged,
+            stage_failed,
+        } = self.documents.receive(event);
         let mut effects = notice.map(Effect::Notice).into_iter().collect::<Vec<_>>();
+        if let Some((buffer, baseline)) = staged {
+            for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
+                pages.update_live_diff(buffer, Some(&baseline));
+            }
+        }
+        if let Some(buffer) = stage_failed {
+            for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
+                pages.update_live_diff(buffer, None);
+            }
+        }
         for ((buffer, view), position) in std::mem::take(&mut self.positions) {
             if self.documents.contains(buffer) {
                 if let Err(error) = self.documents.restore_view(buffer, view, &position) {
@@ -698,10 +729,11 @@ impl Workbench {
             }
         }
         if let Some(pane) = close
-            && self
-                .panes
-                .as_ref()
-                .is_some_and(|panes| panes.panes().contains(&pane))
+            && (self.pages.live_document() == Some(pane)
+                || self
+                    .panes
+                    .as_ref()
+                    .is_some_and(|panes| panes.panes().contains(&pane)))
         {
             self.close_document(pane, false, state, &mut effects)?;
         }
@@ -716,6 +748,10 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        if self.pages.live_document() == Some(pane) {
+            self.pages.command("preview.return", 1);
+            return Ok(());
+        }
         if self
             .page_document
             .as_ref()
@@ -1149,6 +1185,26 @@ impl Workbench {
         {
             return Ok(false);
         }
+        if let Some(baseline) = &document.live_diff {
+            let pages = owner
+                .and_then(|id| self.other_pages.get_mut(&id))
+                .unwrap_or(&mut self.pages);
+            let Some((pane, new)) = pages.bind_live_diff(document.buffer_id, baseline.clone())
+            else {
+                return Ok(false);
+            };
+            self.documents.open(pane.buffer_id);
+            if new && self.documents.contains(pane.buffer_id) {
+                self.documents.edit(pane.buffer_id, pane.view_id, |text| {
+                    text.goto_line(pane.view_id, document.line);
+                    Ok(TextEffect::default())
+                })?;
+            } else if new {
+                self.initial_lines
+                    .insert((pane.buffer_id, pane.view_id), document.line);
+            }
+            return Ok(true);
+        }
         let view = host_view(state).map_or(1, |view| view.view_id);
         let panes = self
             .panes
@@ -1326,6 +1382,9 @@ impl Workbench {
             return Ok(());
         }
         let doc = self.active_document(state);
+        if self.pages.live_diff_command(name, &mut self.documents)? {
+            return Ok(());
+        }
         if let Some(pane) = doc
             && let Some(command) = TextCommand::parse(name)
         {
@@ -1610,10 +1669,11 @@ impl Workbench {
                 self.text_effect(pane, effect, &mut effects);
                 return Ok(effects);
             }
-            if self
-                .pages
-                .preview_text()
-                .is_some_and(|(text, id)| text.has_pending_input(id))
+            if self.pages.live_document().is_none()
+                && self
+                    .pages
+                    .preview_text()
+                    .is_some_and(|(text, id)| text.has_pending_input(id))
                 && let Some(effect) = self.pages.text_input(key)
             {
                 self.text_effect(
@@ -1735,15 +1795,15 @@ impl Workbench {
             }
         } else if self.layer_paste(text, &mut effects)? {
             return Ok(effects);
+        } else if let Some(pane) = self.active_document(state) {
+            let effect = self.documents.paste(pane.buffer_id, pane.view_id, text)?;
+            self.text_effect(pane, effect, &mut effects);
         } else if let Some(result) = self.pages.paste(text) {
             self.text_effect(
                 TextTarget::Preview(self.pages.subscription().unwrap()),
                 result?,
                 &mut effects,
             );
-        } else if let Some(pane) = self.active_document(state) {
-            let effect = self.documents.paste(pane.buffer_id, pane.view_id, text)?;
-            self.text_effect(pane, effect, &mut effects);
         } else if state.prompt.is_some() {
             self.native(
                 "prompt.insert-text",
@@ -1771,7 +1831,7 @@ impl Workbench {
         if !self.editor.mouse(event, width, height)
             && !self.layer_mouse(event, state.editor_options.scroll_lines)
         {
-            if let Some(hit) = self.page_mouse(event, state.editor_options.scroll_lines) {
+            if let Some(hit) = self.page_mouse(event, state.editor_options.scroll_lines)? {
                 if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
                     self.page_count.clear();
                 }

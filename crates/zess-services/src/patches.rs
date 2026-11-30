@@ -1,5 +1,7 @@
+use std::{ops::RangeInclusive, path::PathBuf};
+
 use anyhow::Result;
-use zess_git::PatchRequest;
+use zess_git::{IndexIdentity, IndexSnapshot, PatchRequest};
 
 use crate::jobs::{Cancellation, MutationCommand};
 
@@ -26,6 +28,22 @@ impl PatchTask {
     }
 }
 
+pub struct DocumentStageTask {
+    result: std::sync::mpsc::Receiver<Result<IndexSnapshot, String>>,
+}
+
+impl DocumentStageTask {
+    pub fn poll(&self) -> Option<Result<IndexSnapshot, String>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Git staging worker stopped".into()))
+            }
+        }
+    }
+}
+
 impl crate::NativeServices {
     pub fn start_patch(&self, request: PatchRequest) -> Result<PatchTask> {
         let workspace = self.workspace.clone();
@@ -43,5 +61,30 @@ impl crate::NativeServices {
                 let _ = sender.send(outcome);
             })?;
         Ok(PatchTask { result, command })
+    }
+
+    pub fn start_document_stage(
+        &self,
+        path: PathBuf,
+        contents: String,
+        index: IndexIdentity,
+        lines: Vec<RangeInclusive<usize>>,
+    ) -> Result<DocumentStageTask> {
+        let workspace = self.workspace.clone();
+        let execution = Cancellation::new(workspace.processes.clone());
+        let (sender, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("zess-git-stage-document".into())
+            .spawn(move || {
+                let outcome = workspace
+                    .validate_index_document(&path)
+                    .and_then(|()| workspace.repository())
+                    .and_then(|repository| {
+                        repository.stage_document_lines(&path, &contents, index, &lines, &execution)
+                    })
+                    .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(outcome);
+            })?;
+        Ok(DocumentStageTask { result })
     }
 }

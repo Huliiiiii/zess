@@ -19,6 +19,16 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    pub(crate) fn validate_index_document(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            path.starts_with(&self.root)
+                && self.filesystem.canonicalize(path)? == path
+                && self.filesystem.symlink_metadata(path)?.is_file(),
+            "Git comparison requires a regular file in the workspace"
+        );
+        Ok(())
+    }
+
     pub(crate) fn repository(&self) -> Result<zess_git::Repository> {
         zess_git::Repository::with_backends(
             &self.root,
@@ -51,6 +61,11 @@ impl Workspace {
                     .with_context(|| format!("read {}", path.display()))?;
                 cancellation.check()?;
                 Ok(QueryResult::FileRead { target, text })
+            }
+            QueryRequest::IndexDocument { path } => {
+                self.validate_index_document(path)?;
+                let snapshot = self.repository()?.index_snapshot(path, cancellation)?;
+                Ok(QueryResult::IndexDocument { snapshot })
             }
             QueryRequest::List { .. } | QueryRequest::Preview { .. } => {
                 let (path, request) = Request::from_query(request)?;

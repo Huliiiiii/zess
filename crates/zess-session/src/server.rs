@@ -1255,6 +1255,7 @@ pub fn serve_with_platform_on_ready(
             &mut operations,
             refresh_documents,
         )?;
+        document_operations.poll_stages(&mut session, &mut connections)?;
         if !connections.is_empty() {
             wait_for_io(&readiness, Some(&listener), &connections)?;
         }

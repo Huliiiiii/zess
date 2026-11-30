@@ -120,6 +120,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
                     buffer_id: 8,
                     line: 1,
                     fullscreen: true,
+                    live_diff: None,
                 }),
             },
             state_revision: 2,

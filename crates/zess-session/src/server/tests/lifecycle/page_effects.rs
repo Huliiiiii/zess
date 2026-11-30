@@ -144,6 +144,121 @@ impl Client {
 }
 
 #[test]
+fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
+    use super::documents::event;
+    use cache::{git, page_input};
+    use zess_protocol::{
+        document::{DocumentChange, DocumentEvent, DocumentRequest},
+        resource::{DocumentStage, ResourceEvent, ResourceUpdateKind},
+    };
+
+    let server = Server::start("keep");
+    git(&server, &["init", "--quiet"]);
+    let path = server.root.join("note.txt");
+    fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    git(&server, &["add", "note.txt"]);
+    git(&server, &["commit", "--quiet", "-m", "baseline"]);
+    let disk = "one\nTWO ON DISK\nthree\n";
+    fs::write(&path, disk).unwrap();
+    let (mut client, _) = Client::attach(&server, "editor");
+    let page_id = PageId {
+        context_epoch: client.epoch,
+        sequence: 1,
+    };
+    client.subscribe(1, page_id, "git", "file:note.txt");
+    client.send(ClientMessage::Resource {
+        request: ResourceRequest::Update {
+            subscription_id: 1,
+            input: page_input(1, "file:note.txt"),
+            event: ResourceEvent::OpenLiveDiff {
+                path: "note.txt".into(),
+                line: 0,
+            },
+        },
+    });
+    let comparison = loop {
+        if let ServerMessage::Resource { update } = receive(&mut client.reader)
+            && matches!(update.kind, ResourceUpdateKind::SourceNavigation)
+        {
+            break update.document.expect("open Git comparison");
+        }
+    };
+    let buffer_id = comparison.buffer_id;
+    let index = comparison.live_diff.expect("comparison Index snapshot");
+    assert_eq!(index.text, "one\ntwo\nthree\n");
+    assert!(!comparison.fullscreen);
+
+    client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+    let DocumentEvent::Snapshot(original) = event(&mut client.reader) else {
+        panic!("expected the worktree document");
+    };
+    assert_eq!(original.text, disk);
+    let edit = "ONE FROM EDITOR\nTWO ON DISK\nTHREE FROM EDITOR\n";
+    client.send(ClientMessage::Document(DocumentRequest::Edit {
+        buffer_id,
+        sequence: 1,
+        base_version: original.version,
+        changes: vec![DocumentChange {
+            start: 0,
+            end: disk.chars().count(),
+            insert: edit.into(),
+        }],
+        origin: None,
+    }));
+    let DocumentEvent::Applied {
+        version,
+        modified: true,
+        ..
+    } = event(&mut client.reader)
+    else {
+        panic!("expected dirty document at the edited revision");
+    };
+    client.send(ClientMessage::Document(DocumentRequest::Stage {
+        buffer_id,
+        sequence: 2,
+        version: original.version,
+        request: DocumentStage {
+            index: index.index.clone(),
+            lines: vec![0..=0],
+        },
+    }));
+    assert!(
+        matches!(event(&mut client.reader), DocumentEvent::Conflict { current, .. } if current.version == version)
+    );
+    assert_eq!(git(&server, &["show", ":note.txt"]), "one\ntwo\nthree");
+
+    let stage = DocumentRequest::Stage {
+        buffer_id,
+        sequence: 3,
+        version,
+        request: DocumentStage {
+            index: index.index,
+            lines: vec![0..=0],
+        },
+    };
+    client.send(ClientMessage::Document(stage.clone()));
+    let receipt = event(&mut client.reader);
+    assert!(
+        matches!(&receipt, DocumentEvent::Staged { version: staged_version, text, .. }
+        if *staged_version == version && text == "ONE FROM EDITOR\ntwo\nthree\n")
+    );
+    assert_eq!(
+        git(&server, &["show", ":note.txt"]),
+        "ONE FROM EDITOR\ntwo\nthree"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), disk);
+    client.send(ClientMessage::Document(stage));
+    assert_eq!(event(&mut client.reader), receipt);
+    client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+    let DocumentEvent::Snapshot(current) = event(&mut client.reader) else {
+        panic!("expected the dirty worktree document after staging")
+    };
+    assert_eq!(current.version, version);
+    assert!(current.modified);
+    assert_eq!(current.text, edit);
+}
+
+#[test]
 fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
     for save_view in [false, true] {
         let server = Server::start("keep");

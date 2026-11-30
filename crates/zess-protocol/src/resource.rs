@@ -144,6 +144,10 @@ pub enum ResourceEvent {
         line: usize,
         fullscreen: bool,
     },
+    OpenLiveDiff {
+        path: String,
+        line: usize,
+    },
     CommitSource {
         commit: String,
         path: String,
@@ -168,6 +172,7 @@ impl ResourceEvent {
                 | Self::FilterChanged
                 | Self::MiniBufferChanged { .. }
                 | Self::OpenSource { .. }
+                | Self::OpenLiveDiff { .. }
                 | Self::CommitSource { .. }
         )
     }
@@ -208,11 +213,19 @@ pub struct PagePatch {
     pub rows: Vec<std::ops::RangeInclusive<zess_git::patch::PatchRow>>,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct DocumentStage {
+    pub index: zess_git::IndexIdentity,
+    pub lines: Vec<std::ops::RangeInclusive<usize>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PageDocument {
     pub buffer_id: u64,
     pub line: usize,
     pub fullscreen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_diff: Option<zess_git::IndexSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

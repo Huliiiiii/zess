@@ -17,7 +17,7 @@ mod git_colors;
 mod mutations;
 pub use mutations::FileMutationTask;
 mod patches;
-pub use patches::PatchTask;
+pub use patches::{DocumentStageTask, PatchTask};
 mod query;
 pub use query::{QueryPoll, QueryRequest, QueryResult, SearchCursor, SearchMatch, StatusProgress};
 mod jobs;
