@@ -371,3 +371,78 @@ fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
         assert!(matches!(result, OperationResult::Completed { .. }));
     }
 }
+
+#[test]
+fn detaching_a_terminal_keeps_other_terminals_page_subscriptions_active() {
+    let server = Server::start("keep");
+    fs::write(server.root.join("first.txt"), "first").unwrap();
+    fs::write(server.root.join("second.txt"), "second").unwrap();
+    let (mut first, _) = Client::attach(&server, "first");
+    let (mut second, _) = Client::attach(&server, "second");
+    let first_page = PageId {
+        context_epoch: first.epoch,
+        sequence: 1,
+    };
+    let second_page = PageId {
+        context_epoch: second.epoch,
+        sequence: 1,
+    };
+    let first_input = first.subscribe(1, first_page, "files", "first.txt");
+    let second_input = second.subscribe(1, second_page, "files", "second.txt");
+    let open = |input| CommandAction::Invoke {
+        target: CommandTarget::Page {
+            subscription_id: 1,
+            input,
+        },
+        name: "files.edit-layer".into(),
+        argument: json!({}),
+    };
+
+    first.command(1, open(first_input));
+    let OperationResult::Completed {
+        outcome:
+            CommandOutcome::PageApplied {
+                page_id,
+                document: Some(first_document),
+                ..
+            },
+        ..
+    } = first.result(1)
+    else {
+        panic!("expected the first terminal's page document");
+    };
+    assert_eq!(page_id, first_page);
+    first.detach();
+
+    second.command(1, open(second_input));
+    let OperationResult::Completed {
+        outcome:
+            CommandOutcome::PageApplied {
+                page_id,
+                document: Some(second_document),
+                ..
+            },
+        ..
+    } = second.result(1)
+    else {
+        panic!("expected the second terminal's page document");
+    };
+    assert_eq!(page_id, second_page);
+    assert_ne!(first_document.buffer_id, second_document.buffer_id);
+
+    second.send(ClientMessage::Document(
+        zess_protocol::document::DocumentRequest::Read {
+            buffer_id: first_document.buffer_id,
+        },
+    ));
+    loop {
+        if let ServerMessage::Document(event) = receive(&mut second.reader) {
+            assert!(matches!(
+                event,
+                zess_protocol::document::DocumentEvent::Failed { buffer_id, .. }
+                    if buffer_id == first_document.buffer_id
+            ));
+            break;
+        }
+    }
+}

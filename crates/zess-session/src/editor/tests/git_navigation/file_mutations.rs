@@ -9,7 +9,7 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(
         session.begin_operation(
             "unstage-file",
@@ -30,12 +30,12 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
     );
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     session.execute_command("git.stage", json!({})).unwrap();
     settle(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "worktree");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
 }
 
 #[test]
@@ -46,8 +46,8 @@ fn the_selected_file_can_be_staged_when_line_counts_fail() {
     session.command("git").unwrap();
     settle(&mut session);
 
-    let source = session.focus;
-    let status = &session.views[&source].location.display.status;
+    let source = session.client_state.focus;
+    let status = &session.client_state.views[&source].location.display.status;
     assert_eq!(status["git"]["state"], "failed");
     let error = status["error"].as_str().unwrap();
     assert!(
@@ -86,10 +86,10 @@ fn ignore_keys_apply_to_the_selected_directory_and_refresh_the_tree() {
         session.input("g");
         session.input("g");
         session.input("i");
-        assert_eq!(session.key_sequence.keys(), ["i"]);
+        assert_eq!(session.client_state.key_sequence.keys(), ["i"]);
         session.input(key);
         settle(&mut session);
-        assert_eq!(session.message, message);
+        assert_eq!(session.client_state.message, message);
         let mut expected = before;
         expected.extend_from_slice(b"/build\\ cache/\n");
         assert_eq!(fs::read(fixture.0.join(destination)).unwrap(), expected);
@@ -98,13 +98,13 @@ fn ignore_keys_apply_to_the_selected_directory_and_refresh_the_tree() {
             "build cache/result"
         );
         assert!(
-            session.views[&session.focus]
+            session.client_state.views[&session.client_state.focus]
                 .item_ids()
                 .iter()
                 .all(|id| id != "directory:build cache")
         );
         assert!(
-            session.views[&session.focus]
+            session.client_state.views[&session.client_state.focus]
                 .item_ids()
                 .iter()
                 .any(|id| id == "file:keep.txt")
@@ -155,7 +155,7 @@ fn history_has_no_file_mutation_bindings() {
     for key in ["s", "u", "d", "i", "g", "i", "l"] {
         session.input(key);
     }
-    assert!(session.prompt.is_none());
+    assert!(session.client_state.prompt.is_none());
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
 }

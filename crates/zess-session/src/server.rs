@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io::{ErrorKind, Read, Write},
     time::{Duration, Instant},
 };
@@ -11,13 +11,17 @@ use zess_protocol::{
     ClientMessage, CommandAction, CommandOutcome, MAX_INPUT_BYTES, MAX_MESSAGE_BYTES,
     OperationResult, RequestId, ServerInstanceId, ServerMessage, SessionDelta, SessionId,
     SessionSnapshot, VersionInfo, resource::ResourceCacheInvalidation,
+    workspace_view::WorkspaceView,
 };
 
 use crate::Session;
 
 mod documents;
+mod terminals;
 #[cfg(all(test, unix))]
 mod tests;
+
+use terminals::Terminals;
 
 enum ConnectionRole {
     AwaitHello {
@@ -39,12 +43,23 @@ enum ConnectionRole {
 }
 
 impl ConnectionRole {
+    fn closing(client: Option<String>) -> Self {
+        Self::Closing {
+            client,
+            deadline: Instant::now() + DRAIN_TIMEOUT,
+        }
+    }
+
     fn client(&self) -> Option<&String> {
         match self {
             Self::Attached { client } | Self::ConfirmingAttach { client } => Some(client),
             Self::Closing { client, .. } => client.as_ref(),
             Self::Unidentified { .. } | Self::AwaitHello { .. } => None,
         }
+    }
+
+    fn attached(&self) -> bool {
+        matches!(self, Self::Attached { .. } | Self::ConfirmingAttach { .. })
     }
 
     fn receives_messages(&self) -> bool {
@@ -115,7 +130,7 @@ struct Connection {
     subscribed_documents: HashMap<u64, documents::DocumentState>,
     document_stream: zess_protocol::document::DocumentStream,
     eof: bool,
-    exit_disposition: Option<zess_protocol::ClientExitDisposition>,
+    last_clipboard_read: Option<u64>,
 }
 
 impl Connection {
@@ -137,30 +152,24 @@ impl Connection {
             subscribed_documents: HashMap::new(),
             document_stream: Default::default(),
             eof: false,
-            exit_disposition: None,
+            last_clipboard_read: None,
         })
     }
 
-    fn disconnect(
-        self,
+    fn detach_resources(
+        &self,
         session: &mut Session,
-        active: &mut Option<String>,
-        workspace_view: Option<&zess_protocol::workspace_view::WorkspaceView>,
+        workspace_view: Option<&WorkspaceView>,
         awaiting_delivery: impl Fn(u64) -> bool,
     ) {
         if self.role.client().is_some() {
             session.detach_resources(workspace_view, |id| {
                 self.owns_page_document(id, workspace_view) || awaiting_delivery(id)
             });
-            *active = None;
         }
     }
 
-    fn owns_page_document(
-        &self,
-        id: u64,
-        workspace_view: Option<&zess_protocol::workspace_view::WorkspaceView>,
-    ) -> bool {
+    fn owns_page_document(&self, id: u64, workspace_view: Option<&WorkspaceView>) -> bool {
         self.subscribed_documents.contains_key(&id)
             || workspace_view
                 .and_then(|view| view.page_document)
@@ -168,10 +177,7 @@ impl Connection {
     }
 
     fn close_after_flush(&mut self) {
-        self.role = ConnectionRole::Closing {
-            client: self.role.client().cloned(),
-            deadline: Instant::now() + DRAIN_TIMEOUT,
-        };
+        self.role = ConnectionRole::closing(self.role.client().cloned());
     }
 
     fn send(&mut self, message: &ServerMessage) -> Result<()> {
@@ -201,15 +207,27 @@ impl Connection {
         Ok(())
     }
 
-    fn send_clipboard_effects(&mut self, session: &mut Session) -> Result<()> {
-        session.flush_clipboard_writes(|text| self.send(&ServerMessage::ClipboardWrite { text }));
-        session.flush_primary_clipboard_writes(|text| {
+    fn supersede(&mut self) -> Result<()> {
+        self.send(&ServerMessage::Rejected {
+            reason: "this terminal reconnected on a new connection".into(),
+        })?;
+        self.role = ConnectionRole::closing(None);
+        Ok(())
+    }
+
+    fn send_clipboard_effects(&mut self, session: &mut Session) -> Result<bool> {
+        let copied = session
+            .flush_clipboard_writes(|text| self.send(&ServerMessage::ClipboardWrite { text }));
+        let primary_copied = session.flush_primary_clipboard_writes(|text| {
             self.send(&ServerMessage::ClipboardWritePrimary { text })
         });
-        if let Some((id, primary)) = session.clipboard_request() {
+        if let Some((id, primary)) = session.clipboard_request()
+            && self.last_clipboard_read != Some(id)
+        {
             self.send(&ServerMessage::ClipboardRead { id, primary })?;
+            self.last_clipboard_read = Some(id);
         }
-        Ok(())
+        Ok(copied || primary_copied)
     }
 
     fn flush(&mut self) -> Result<bool> {
@@ -467,6 +485,7 @@ impl OperationTable {
         action: CommandAction,
         session: &mut Session,
         published: &mut PublishedState,
+        exit_policy: zess_plugin::OnClientExit,
     ) -> (OperationResult, Option<ServerMessage>) {
         let operations = self.clients.entry(client.to_owned()).or_default();
         if let Some(operation) = operations.unacknowledged.get(&request_id) {
@@ -491,7 +510,7 @@ impl OperationTable {
         }
         operations.last_started = request_id.0;
         let token = format!("{client}:{}", request_id.0);
-        let outcome = session.begin_operation(&token, &action);
+        let outcome = session.begin_client_operation(&token, &action, exit_policy);
         let delta = published.refresh(session);
         let operation = Operation {
             action,
@@ -620,10 +639,6 @@ pub fn serve_with_platform_on_ready(
         }),
     };
     let mut connections = Vec::<Connection>::new();
-    let mut active = None::<String>;
-    let mut clients_with_open_paths = HashSet::new();
-    let mut previous_client = None::<String>;
-    let mut workspace_view = None;
     let mut state = ServerState::Running;
     let version = VersionInfo::new(zess_build::version());
     let hello = ServerMessage::Hello {
@@ -638,14 +653,14 @@ pub fn serve_with_platform_on_ready(
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     ));
-    let mut published = PublishedState::new(&mut session, server_instance.clone());
-    let mut binding_revision = session.binding_revision();
+    let published = PublishedState::new(&mut session, server_instance.clone());
     let mut operations = OperationTable::default();
     let mut document_operations = documents::DocumentOperations::default();
-    let mut context_epoch = platform
+    let context_epoch = platform
         .system_time()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos() as u64;
+    let mut terminals = Terminals::new(&session, context_epoch);
 
     if let Some(on_ready) = on_ready {
         on_ready(published.status(&session, &version, process_id, false, pending.is_some()))?;
@@ -686,9 +701,11 @@ pub fn serve_with_platform_on_ready(
                 Err(error) => return Err(error.into()),
             }
         }
+        let mut refresh_documents = false;
         let mut index = 0;
         while index < connections.len() {
-            let connection = &mut connections[index];
+            let (earlier, remaining) = connections.split_at_mut(index);
+            let (connection, later) = remaining.split_first_mut().unwrap();
             let messages = if connection.role.receives_messages() {
                 connection.receive()
             } else {
@@ -747,6 +764,11 @@ pub fn serve_with_platform_on_ready(
                             break;
                         }
                     }
+                    let owner = connection.role.client().cloned();
+                    if let Some(owner) = &owner {
+                        session.select_client(owner, None);
+                    }
+                    let terminal = owner.as_ref().and_then(|owner| terminals.get_mut(owner));
                     match message {
                         ClientMessage::Hello { version: peer }
                             if matches!(connection.role, ConnectionRole::AwaitHello { .. }) =>
@@ -789,11 +811,15 @@ pub fn serve_with_platform_on_ready(
                             } else {
                                 false
                             };
+                            let attached = earlier
+                                .iter()
+                                .chain(later.iter())
+                                .any(|other| other.role.attached());
                             connection.send(&published.status(
                                 &session,
                                 &version,
                                 process_id,
-                                active.is_some(),
+                                attached,
                                 pending.is_some(),
                             ))?;
                             if !claim {
@@ -824,73 +850,79 @@ pub fn serve_with_platform_on_ready(
                             files,
                             initial_documents,
                         } if matches!(connection.role, ConnectionRole::Unidentified { .. }) => {
+                            let another_attached = earlier
+                                .iter()
+                                .chain(later.iter())
+                                .any(|other| other.role.attached());
+                            let attachment = earlier
+                                .iter_mut()
+                                .chain(later.iter_mut())
+                                .find(|other| other.role.client() == Some(&client_id));
                             if expected_session
                                 .as_ref()
                                 .is_some_and(|expected| expected != &published.session_id)
                             {
                                 connection.send(&ServerMessage::Rejected { reason: "session identity changed; the original session is no longer available".into() })?;
                                 connection.close_after_flush();
-                            } else if active.is_some() {
+                            } else if attachment.is_some()
+                                && (pending.is_some() || expected_session.is_none())
+                            {
                                 connection.send(&ServerMessage::Rejected {
-                                    reason:
-                                        "another terminal is attached; detach it with Ctrl-z first"
-                                            .into(),
+                                    reason: "the terminal is already attached; reconnect with its session identity".into(),
                                 })?;
                                 connection.close_after_flush();
                             } else if client_id.is_empty() || client_id.len() > 128 {
                                 disconnected = true;
                             } else {
-                                if previous_client
-                                    .as_ref()
-                                    .is_some_and(|previous| previous != &client_id)
-                                {
-                                    session.cancel_clipboard_operations(
-                                        "clipboard operation cancelled: another client attached",
+                                let terminal = terminals.attach(
+                                    &mut session,
+                                    &client_id,
+                                    &server_instance,
+                                    another_attached,
+                                );
+                                session.select_client(&client_id, None);
+                                if let Some(attached) = attachment {
+                                    attached.detach_resources(
+                                        &mut session,
+                                        terminal.workspace_view.as_ref(),
+                                        |id| operations.retains_page_document(id),
                                     );
-                                    published.refresh(&mut session);
-                                    for (token, outcome) in session.take_operation_completions() {
-                                        operations.complete(&token, outcome, published.revision);
-                                    }
-                                    context_epoch += 1;
+                                    attached.supersede()?;
                                 }
-                                previous_client = Some(client_id.clone());
-                                active = Some(client_id.clone());
                                 connection.role = ConnectionRole::Attached {
                                     client: client_id.clone(),
                                 };
                                 session.resize(width, height);
-                                if !files.is_empty()
-                                    && clients_with_open_paths.insert(client_id.clone())
-                                {
+                                if !files.is_empty() && !terminal.opened_paths {
+                                    terminal.opened_paths = true;
                                     session.open_paths(&files);
+                                    refresh_documents = true;
                                 }
                                 if pending.is_some() {
                                     connection.send(&ServerMessage::AttachPending)?;
                                 }
+                                let published = &mut terminal.published;
                                 published.refresh(&mut session);
                                 let documents = if initial_documents {
                                     document_operations.subscribe_initial_documents(
                                         &mut session,
                                         connection,
                                         &published.semantic,
-                                        workspace_view.as_ref(),
+                                        terminal.workspace_view.as_ref(),
                                     )
                                 } else {
                                     Vec::new()
                                 };
                                 connection.send(&ServerMessage::Attached {
                                     server_instance: server_instance.clone(),
-                                    context_epoch,
-                                    workspace_view: workspace_view.clone(),
+                                    context_epoch: terminal.context_epoch,
+                                    workspace_view: terminal.workspace_view.clone(),
                                     documents,
                                 })?;
                                 connection.send(&published.snapshot(&session))?;
                                 operations.resend(&client_id, &server_instance, connection)?;
-                                if pending.is_none()
-                                    && let Some((id, primary)) = session.clipboard_request()
-                                {
-                                    connection
-                                        .send(&ServerMessage::ClipboardRead { id, primary })?;
+                                if pending.is_none() {
+                                    connection.send_clipboard_effects(&mut session)?;
                                 }
                             }
                         }
@@ -912,7 +944,11 @@ pub fn serve_with_platform_on_ready(
                             if matches!(connection.role, ConnectionRole::Attached { .. }) =>
                         {
                             document_operations.request(&mut session, connection, request)?;
-                            published.publish(&mut session, connection)?;
+                            terminal
+                                .unwrap()
+                                .published
+                                .publish(&mut session, connection)?;
+                            refresh_documents = true;
                         }
                         ClientMessage::FormatStatusline { id, name, context }
                             if matches!(connection.role, ConnectionRole::Attached { .. }) =>
@@ -925,14 +961,17 @@ pub fn serve_with_platform_on_ready(
                         ClientMessage::SaveWorkspaceView { view }
                             if matches!(connection.role, ConnectionRole::Attached { .. }) =>
                         {
-                            workspace_view = Some(view);
+                            terminal.unwrap().workspace_view = Some(view);
                             connection.send(&ServerMessage::WorkspaceViewSaved)?;
                         }
                         ClientMessage::Resize { width, height }
                             if matches!(connection.role, ConnectionRole::Attached { .. }) =>
                         {
                             session.resize(width, height);
-                            published.publish(&mut session, connection)?;
+                            terminal
+                                .unwrap()
+                                .published
+                                .publish(&mut session, connection)?;
                         }
                         ClientMessage::TerminalFocus {
                             generation,
@@ -959,7 +998,11 @@ pub fn serve_with_platform_on_ready(
                         {
                             session.complete_clipboard_read(id, text, error);
                             connection.send_clipboard_effects(&mut session)?;
-                            published.publish(&mut session, connection)?;
+                            terminal
+                                .unwrap()
+                                .published
+                                .publish(&mut session, connection)?;
+                            refresh_documents = true;
                         }
                         ClientMessage::Resync { session_id, .. }
                             if matches!(connection.role, ConnectionRole::Attached { .. }) =>
@@ -973,6 +1016,7 @@ pub fn serve_with_platform_on_ready(
                                     break;
                                 }
                             } else {
+                                let published = &mut terminal.unwrap().published;
                                 published.refresh(&mut session);
                                 connection.send(&published.snapshot(&session))?;
                                 let client = connection.role.client().unwrap().clone();
@@ -989,8 +1033,19 @@ pub fn serve_with_platform_on_ready(
                             server_instance: expected,
                             action,
                         } if matches!(connection.role, ConnectionRole::Attached { .. }) => {
+                            let published = &mut terminal.unwrap().published;
                             let client_exit =
                                 matches!(&action, zess_protocol::CommandAction::ClientExit { .. });
+                            let exit_policy = if earlier
+                                .iter()
+                                .chain(later.iter())
+                                .any(|other| other.role.attached())
+                            {
+                                zess_plugin::OnClientExit::Keep
+                            } else {
+                                session.on_client_exit()
+                            };
+                            refresh_documents = true;
                             let result = if expected != server_instance {
                                 OperationResult::Unknown
                             } else {
@@ -1000,13 +1055,17 @@ pub fn serve_with_platform_on_ready(
                                     request_id,
                                     action,
                                     &mut session,
-                                    &mut published,
+                                    published,
+                                    exit_policy,
                                 );
                                 if let Some(delta) = delta {
                                     connection.send(&delta)?;
                                 }
                                 result
                             };
+                            if matches!(&result, OperationResult::Pending) {
+                                connection.last_clipboard_read = None;
+                            }
                             connection.send_clipboard_effects(&mut session)?;
                             published.publish(&mut session, connection)?;
                             if matches!(
@@ -1032,10 +1091,9 @@ pub fn serve_with_platform_on_ready(
                                 result,
                             })?;
                             if exited {
-                                let disposition = if active.as_ref() == connection.role.client()
+                                let disposition = if exit_policy
+                                    == zess_plugin::OnClientExit::StopIfUnused
                                     && !session.modified()
-                                    && session.on_client_exit()
-                                        == zess_plugin::OnClientExit::StopIfUnused
                                 {
                                     zess_protocol::ClientExitDisposition::Stopping
                                 } else {
@@ -1043,7 +1101,12 @@ pub fn serve_with_platform_on_ready(
                                 };
                                 connection.send(&ServerMessage::Detached { disposition })?;
                                 connection.close_after_flush();
-                                connection.exit_disposition = Some(disposition);
+                                if disposition == zess_protocol::ClientExitDisposition::Stopping {
+                                    state = ServerState::Draining {
+                                        deadline: Instant::now() + DRAIN_TIMEOUT,
+                                    };
+                                }
+                                break;
                             }
                         }
                         ClientMessage::QueryOperation {
@@ -1065,14 +1128,16 @@ pub fn serve_with_platform_on_ready(
                             request_id,
                             server_instance: expected,
                         } if matches!(connection.role, ConnectionRole::Attached { .. }) => {
+                            let terminal = terminal.unwrap();
                             if expected == server_instance
                                 && let Some(id) = operations
                                     .acknowledge(connection.role.client().unwrap(), request_id)
-                                && !connection.owns_page_document(id, workspace_view.as_ref())
+                                && !connection
+                                    .owns_page_document(id, terminal.workspace_view.as_ref())
                                 && !operations.retains_page_document(id)
                             {
                                 let _ = session.close_page_document(id, false);
-                                published.publish(&mut session, connection)?;
+                                terminal.published.publish(&mut session, connection)?;
                             }
                         }
                         ClientMessage::Detach
@@ -1097,15 +1162,7 @@ pub fn serve_with_platform_on_ready(
                     if pending.is_none()
                         && matches!(connection.role, ConnectionRole::Attached { .. })
                     {
-                        let copied = session.flush_clipboard_writes(|text| {
-                            connection.send(&ServerMessage::ClipboardWrite { text })
-                        });
-                        let primary_copied = session.flush_primary_clipboard_writes(|text| {
-                            connection.send(&ServerMessage::ClipboardWritePrimary { text })
-                        });
-                        if copied || primary_copied {
-                            published.publish(&mut session, connection)?;
-                        }
+                        connection.send_clipboard_effects(&mut session)?;
                         connection.publish_documents(&mut session)?;
                     }
                     if session.exiting() || matches!(state, ServerState::Draining { .. }) {
@@ -1137,9 +1194,8 @@ pub fn serve_with_platform_on_ready(
                 connection.role = ConnectionRole::Attached {
                     client: client.clone(),
                 };
-                if let Some((id, primary)) = session.clipboard_request() {
-                    connection.send(&ServerMessage::ClipboardRead { id, primary })?;
-                }
+                session.select_client(connection.role.client().unwrap(), None);
+                connection.send_clipboard_effects(&mut session)?;
             }
             if matches!(connection.role, ConnectionRole::Closing { .. })
                 && connection.output.is_empty()
@@ -1162,19 +1218,9 @@ pub fn serve_with_platform_on_ready(
                 if pending.is_some() && connection.claimed_pending_session {
                     return Ok(());
                 }
-                let stopping = connection.exit_disposition
-                    == Some(zess_protocol::ClientExitDisposition::Stopping);
-                connections.remove(index).disconnect(
-                    &mut session,
-                    &mut active,
-                    workspace_view.as_ref(),
-                    |id| operations.retains_page_document(id),
-                );
-                if stopping {
-                    state = ServerState::Draining {
-                        deadline: Instant::now() + DRAIN_TIMEOUT,
-                    };
-                }
+                let connection = connections.remove(index);
+                refresh_documents |=
+                    terminals.disconnect(connection, &mut session, &operations, &connections);
             } else {
                 index += 1;
             }
@@ -1203,94 +1249,12 @@ pub fn serve_with_platform_on_ready(
             }
             continue;
         }
-        let changed = session.tick();
-        let revision = session.binding_revision();
-        if revision != binding_revision {
-            binding_revision = revision;
-            if let Some(connection) = connections
-                .iter_mut()
-                .find(|connection| matches!(connection.role, ConnectionRole::Attached { .. }))
-            {
-                connection.send(&ServerMessage::Bindings(session.binding_catalog()))?;
-            }
-        }
-        let mut attached = connections
-            .iter_mut()
-            .find(|connection| matches!(connection.role, ConnectionRole::Attached { .. }));
-        let refreshing_focus = attached
-            .as_mut()
-            .is_some_and(|connection| connection.terminal_focus.take_refresh());
-        if refreshing_focus {
-            session.refresh_resource_projections();
-        }
-        publish_resources(&mut session, attached)?;
-        let completed = session.take_operation_completions();
-        let has_attached = connections
-            .iter()
-            .any(|connection| matches!(connection.role, ConnectionRole::Attached { .. }));
-        let copied = has_attached
-            && session.flush_clipboard_writes(|text| {
-                if let Some(connection) = connections
-                    .iter_mut()
-                    .find(|connection| matches!(connection.role, ConnectionRole::Attached { .. }))
-                {
-                    connection.send(&ServerMessage::ClipboardWrite { text })?;
-                }
-                Ok(())
-            });
-        let primary_copied = has_attached
-            && session.flush_primary_clipboard_writes(|text| {
-                if let Some(connection) = connections
-                    .iter_mut()
-                    .find(|connection| matches!(connection.role, ConnectionRole::Attached { .. }))
-                {
-                    connection.send(&ServerMessage::ClipboardWritePrimary { text })?;
-                }
-                Ok(())
-            });
-        if changed || refreshing_focus || copied || primary_copied || !completed.is_empty() {
-            let delta = published.refresh(&mut session);
-            for connection in &mut connections {
-                if matches!(connection.role, ConnectionRole::Attached { .. }) {
-                    if let Some(delta) = &delta {
-                        connection.send(delta)?;
-                    }
-                    connection.publish_documents(&mut session)?;
-                }
-            }
-            for (token, outcome) in completed {
-                if let Some((client, request_id, result)) =
-                    operations.complete(&token, outcome, published.revision)
-                    && let Some(connection) = connections.iter_mut().find(|connection| {
-                        connection
-                            .role
-                            .client()
-                            .is_some_and(|owner| owner == client)
-                    })
-                {
-                    connection.send(&ServerMessage::CommandResult {
-                        request_id,
-                        server_instance: server_instance.clone(),
-                        result,
-                    })?;
-                }
-            }
-            // A failed flush can detach the terminal and reclaim fullscreen documents.
-            let mut index = 0;
-            while index < connections.len() {
-                let connection = &mut connections[index];
-                if connection.flush().is_err() {
-                    connections.remove(index).disconnect(
-                        &mut session,
-                        &mut active,
-                        workspace_view.as_ref(),
-                        |id| operations.retains_page_document(id),
-                    );
-                } else {
-                    index += 1;
-                }
-            }
-        }
+        terminals.publish_updates(
+            &mut session,
+            &mut connections,
+            &mut operations,
+            refresh_documents,
+        )?;
         if !connections.is_empty() {
             wait_for_io(&readiness, Some(&listener), &connections)?;
         }
@@ -1309,7 +1273,7 @@ pub fn serve_with_platform(
     serve_with_platform_on_ready(ipc, socket, session, platform, lifetime, None)
 }
 
-/// Serve a single active terminal while retaining all session state on detach.
+/// Serve independently attached terminals and retain their session on detach.
 pub fn serve(ipc: &dyn LocalIpc, socket: &SocketPath, session: Session) -> Result<()> {
     serve_with_platform(
         ipc,

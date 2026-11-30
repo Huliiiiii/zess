@@ -59,22 +59,31 @@ impl Session {
         text_source: Option<BufferId>,
     ) -> Result<()> {
         self.ensure_focus_allowed(id)?;
-        if !matches!(self.views.layer_content(id), Some(LayerContent::File)) {
+        if !matches!(
+            self.client_state.views.layer_content(id),
+            Some(LayerContent::File)
+        ) {
             self.ensure_buffer_switch_allowed(id)?;
         }
         self.require_buffer_kind(kind)?;
-        self.close_plugin_navigation(self.views.page_id(id), false)?;
-        let origin_root_kind = self.views.page(id).navigation.root_kind.clone();
-        self.leave_page(self.views.page_id(id))?;
+        self.close_plugin_navigation(self.client_state.views.page_id(id), false)?;
+        let origin_root_kind = self
+            .client_state
+            .views
+            .page(id)
+            .navigation
+            .root_kind
+            .clone();
+        self.leave_page(self.client_state.views.page_id(id))?;
         let buffer = self.add_buffer(Buffer::Data {
             kind: kind.into(),
             argument: argument.clone(),
             modified: false,
             text_source,
         });
-        let view = self.views.get_mut(&id).unwrap();
+        let view = self.client_state.views.get_mut(&id).unwrap();
         let origin = view.replace_location(ViewLocation::new(buffer));
-        *self.views.navigation_mut(id) = History {
+        *self.client_state.views.navigation_mut(id) = History {
             root_kind: Some(kind.into()),
             plugin: Some(PluginNavigation {
                 origin,
@@ -87,8 +96,8 @@ impl Session {
     }
 
     pub(super) fn close_plugin_navigation(&mut self, page: PageId, force: bool) -> Result<bool> {
-        let id = self.views.main(page);
-        let Some(plugin) = self.views.page(id).navigation.plugin.as_ref() else {
+        let id = self.client_state.views.main(page);
+        let Some(plugin) = self.client_state.views.page(id).navigation.plugin.as_ref() else {
             return Ok(false);
         };
         if !force
@@ -101,11 +110,12 @@ impl Session {
         {
             bail!("unsaved browser buffers; :w or :q!");
         }
-        self.leave_page(self.views.page_id(id))?;
-        let history = std::mem::take(self.views.navigation_mut(id));
+        self.leave_page(self.client_state.views.page_id(id))?;
+        let history = std::mem::take(self.client_state.views.navigation_mut(id));
         let plugin = history.plugin.unwrap();
-        self.views.navigation_mut(id).root_kind = plugin.origin_root_kind;
-        self.views
+        self.client_state.views.navigation_mut(id).root_kind = plugin.origin_root_kind;
+        self.client_state
+            .views
             .get_mut(&id)
             .unwrap()
             .replace_location(plugin.origin);
@@ -113,7 +123,7 @@ impl Session {
             if let Some(runtime) = &mut self.scripts {
                 runtime.remove_buffer_view(buffer, id);
             }
-            if self.views.references_buffer(buffer) {
+            if self.client_state.views.references_buffer(buffer) {
                 continue;
             }
             self.remove_file_watch(buffer);
@@ -129,12 +139,19 @@ impl Session {
 
     pub(super) fn close_workspace_search(&mut self, view: ViewId) -> Result<()> {
         anyhow::ensure!(
-            self.buffers[&self.views[&view].location.buffer].plugin_kind()
+            self.buffers[&self.client_state.views[&view].location.buffer].plugin_kind()
                 == Some("workspace-search"),
             "workspace search is not active"
         );
-        let page = self.views.page_id(view);
-        if self.views.page(view).navigation.stack.is_empty() {
+        let page = self.client_state.views.page_id(view);
+        if self
+            .client_state
+            .views
+            .page(view)
+            .navigation
+            .stack
+            .is_empty()
+        {
             self.close_plugin_navigation(page, false)?;
         } else {
             self.navigate(view, Navigation::Back)?;
@@ -151,7 +168,7 @@ impl Session {
         } = &navigation
         {
             let id = self.preview_source(id).unwrap_or(id);
-            let buffer = self.views[&id].location.buffer;
+            let buffer = self.client_state.views[&id].location.buffer;
             ensure!(
                 matches!(&self.buffers[&buffer], Buffer::Data { kind, .. } if kind == &source.kind),
                 "command requires a {} buffer",
@@ -165,10 +182,13 @@ impl Session {
             id
         };
         self.ensure_focus_allowed(id)?;
-        if !matches!(self.views.layer_content(id), Some(LayerContent::File)) {
+        if !matches!(
+            self.client_state.views.layer_content(id),
+            Some(LayerContent::File)
+        ) {
             self.ensure_buffer_switch_allowed(id)?;
         }
-        let source = self.views[&id].location.buffer;
+        let source = self.client_state.views[&id].location.buffer;
         let source = match &self.buffers[&source] {
             Buffer::Data {
                 text_source: Some(source),
@@ -182,7 +202,7 @@ impl Session {
                 self.plugin_text_source(kind, Some(source))?
             }
             Navigation::Back => {
-                if self.views.page(id).navigation.stack.is_empty() {
+                if self.client_state.views.page(id).navigation.stack.is_empty() {
                     return Ok(());
                 }
                 None
@@ -191,7 +211,7 @@ impl Session {
         self.cancel_input_context()?;
         self.dispatch(id, "view_leaving", Value::Null)?;
         let push = matches!(&navigation, Navigation::Push { .. });
-        let mut history = std::mem::take(self.views.navigation_mut(id));
+        let mut history = std::mem::take(self.client_state.views.navigation_mut(id));
         let (replacement, argument) = match navigation {
             Navigation::Push { kind, argument } => {
                 let buffer = self.add_buffer(Buffer::Data {
@@ -232,25 +252,35 @@ impl Session {
                     }
                     ViewLocation::new(buffer)
                 };
-                let old = self.views.get_mut(&id).unwrap().replace_location(next);
+                let old = self
+                    .client_state
+                    .views
+                    .get_mut(&id)
+                    .unwrap()
+                    .replace_location(next);
                 history.stack.push(old);
                 let outgoing = std::mem::replace(&mut history.stack, incoming);
                 history.pages.insert((group, current), outgoing);
-                *self.views.navigation_mut(id) = history;
+                *self.client_state.views.navigation_mut(id) = history;
                 self.enter_plugin_view(id, argument)?;
                 return Ok(());
             }
         };
         if let Some(next) = replacement {
-            let old = self.views.get_mut(&id).unwrap().replace_location(next);
+            let old = self
+                .client_state
+                .views
+                .get_mut(&id)
+                .unwrap()
+                .replace_location(next);
             // Push creates a new location. Back has already removed its destination.
             if push {
                 history.stack.push(old);
             }
-            *self.views.navigation_mut(id) = history;
+            *self.client_state.views.navigation_mut(id) = history;
             self.enter_plugin_view(id, argument)?;
         } else {
-            *self.views.navigation_mut(id) = history;
+            *self.client_state.views.navigation_mut(id) = history;
         }
         Ok(())
     }
@@ -305,7 +335,7 @@ impl Session {
         presentation: SnapshotPresentation,
     ) -> Result<()> {
         if matches!(presentation, SnapshotPresentation::Fullscreen)
-            && self.views.child(source).is_some()
+            && self.client_state.views.child(source).is_some()
         {
             bail!("view already has a layer");
         }
@@ -314,10 +344,10 @@ impl Session {
             self.ensure_buffer_switch_allowed(source)?;
         }
         self.cancel_input_context()?;
-        let source = self.focus;
+        let source = self.client_state.focus;
         if matches!(presentation, SnapshotPresentation::Fullscreen) {
             anyhow::ensure!(
-                self.views.child(source).is_none(),
+                self.client_state.views.child(source).is_none(),
                 "view already has a layer"
             );
         } else {
@@ -328,7 +358,7 @@ impl Session {
             SnapshotPresentation::Editor => self.switch_buffer(buffer)?,
             SnapshotPresentation::Fullscreen => {
                 let child = self.create_page(buffer);
-                self.views.attach_layer(
+                self.client_state.views.attach_layer(
                     child,
                     super::LayerAttachment {
                         parent: source,

@@ -44,9 +44,9 @@ register-command "cancellable" "Open a cancellable input"
 fn failed_minibuffer_cancellation_keeps_the_input_and_focus_for_retry() {
     let fixture = Fixture::new();
     let mut session = cancellable_session(&fixture);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.command("vsplit").unwrap();
-    let other = session.focus;
+    let other = session.client_state.focus;
     session.focus_view(source).unwrap();
     session
         .request(
@@ -60,50 +60,56 @@ fn failed_minibuffer_cancellation_keeps_the_input_and_focus_for_retry() {
         )
         .unwrap();
     assert!(session.focus_view(other).is_err());
-    assert_eq!(session.focus, source);
-    assert!(session.help.is_none());
-    assert_eq!(session.views.values().count(), 2);
+    assert_eq!(session.client_state.focus, source);
+    assert!(session.client_state.help.is_none());
+    assert_eq!(session.client_state.views.values().count(), 2);
     let prompt = session.active_prompt().unwrap();
     assert_eq!(prompt.text, "draft");
     assert!(prompt.error.is_some());
     session.input("Esc");
-    assert!(session.prompt.is_none());
-    assert_eq!(session.focus, source);
-    assert!(session.views[&source].location.mode == ViewMode::Normal);
-    assert_eq!(session.views[&source].location.display.title, "cancelled");
+    assert!(session.client_state.prompt.is_none());
+    assert_eq!(session.client_state.focus, source);
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert_eq!(
+        session.client_state.views[&source].location.display.title,
+        "cancelled"
+    );
 }
 
 #[test]
 fn failed_filter_cancellation_keeps_filter_mode_and_allows_retry() {
     let fixture = Fixture::new();
     let mut session = cancellable_session(&fixture);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.command("vsplit").unwrap();
-    let other = session.focus;
+    let other = session.client_state.focus;
     session.focus_view(source).unwrap();
     session.execute_command("data.filter", json!({})).unwrap();
     for key in ["n", "e", "e", "d", "l", "e"] {
         session.input(key);
     }
     assert!(session.focus_view(other).is_err());
-    assert_eq!(session.focus, source);
-    assert!(session.help.is_none());
-    assert!(session.views[&source].location.mode == ViewMode::Filter);
+    assert_eq!(session.client_state.focus, source);
+    assert!(session.client_state.help.is_none());
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Filter);
     let prompt = session.active_prompt().unwrap();
     assert_eq!(prompt.text, "needle");
     assert!(prompt.error.is_some());
     session.input("Esc");
-    assert!(session.prompt.is_none());
-    assert!(session.views[&source].location.mode == ViewMode::Normal);
-    assert_eq!(session.views[&source].location.display.title, "cancelled");
+    assert!(session.client_state.prompt.is_none());
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert_eq!(
+        session.client_state.views[&source].location.display.title,
+        "cancelled"
+    );
 }
 
 #[test]
 fn buffer_replacement_waits_for_minibuffer_cancellation_to_succeed() {
     let fixture = Fixture::new();
     let mut session = cancellable_session(&fixture);
-    let source = session.focus;
-    let buffer = session.views[&source].location.buffer;
+    let source = session.client_state.focus;
+    let buffer = session.client_state.views[&source].location.buffer;
     session
         .request(
             source,
@@ -116,16 +122,16 @@ fn buffer_replacement_waits_for_minibuffer_cancellation_to_succeed() {
         )
         .unwrap();
     assert!(session.command("new").is_err());
-    assert_eq!(session.views[&source].location.buffer, buffer);
+    assert_eq!(session.client_state.views[&source].location.buffer, buffer);
     assert_eq!(session.active_prompt().unwrap().text, "draft");
     session.command("new").unwrap();
-    assert!(session.prompt.is_none());
-    assert_ne!(session.views[&source].location.buffer, buffer);
-    let current = session.views[&source].location.buffer;
+    assert!(session.client_state.prompt.is_none());
+    assert_ne!(session.client_state.views[&source].location.buffer, buffer);
+    let current = session.client_state.views[&source].location.buffer;
     assert!(matches!(&session.buffers[&current], Buffer::Text(text) if text.text().is_empty()));
     session.input("i");
     session.input("x");
-    let current = session.views[&source].location.buffer;
+    let current = session.client_state.views[&source].location.buffer;
     assert!(matches!(&session.buffers[&current], Buffer::Text(text) if text.text() == "x"));
 }
 
@@ -133,7 +139,7 @@ fn buffer_replacement_waits_for_minibuffer_cancellation_to_succeed() {
 fn failed_help_pinning_keeps_suspended_input_available_when_help_is_closed() {
     let fixture = Fixture::new();
     let mut session = cancellable_session(&fixture);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .request(
             source,
@@ -147,23 +153,26 @@ fn failed_help_pinning_keeps_suspended_input_available_when_help_is_closed() {
         .unwrap();
     session.command("help").unwrap();
     assert!(session.execute_command("help.pin", json!({})).is_err());
-    assert!(session.help.is_some());
+    assert!(session.client_state.help.is_some());
     session.execute_command("help.close", json!({})).unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     let prompt = session.active_prompt().unwrap();
     assert_eq!(prompt.text, "draft");
     assert!(prompt.error.is_some());
     session.input("Esc");
-    assert!(session.prompt.is_none());
-    assert_eq!(session.views[&source].location.display.title, "cancelled");
+    assert!(session.client_state.prompt.is_none());
+    assert_eq!(
+        session.client_state.views[&source].location.display.title,
+        "cancelled"
+    );
 }
 
 #[test]
 fn retiring_a_source_waits_for_its_suspended_input_to_cancel() {
     let fixture = Fixture::new();
     let mut session = cancellable_session(&fixture);
-    let source = session.focus;
-    let page = session.views.page_id(source);
+    let source = session.client_state.focus;
+    let page = session.client_state.views.page_id(source);
     session
         .request(
             source,
@@ -177,22 +186,25 @@ fn retiring_a_source_waits_for_its_suspended_input_to_cancel() {
         .unwrap();
     session.command("help").unwrap();
     assert!(session.retire_page(page).is_err());
-    assert!(session.views.contains_key(&source));
-    assert!(session.help.is_some());
+    assert!(session.client_state.views.contains_key(&source));
+    assert!(session.client_state.help.is_some());
     session.execute_command("help.close", json!({})).unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_prompt().unwrap().text, "draft");
     session.input("Esc");
-    assert!(session.prompt.is_none());
-    assert_eq!(session.views[&source].location.display.title, "cancelled");
+    assert!(session.client_state.prompt.is_none());
+    assert_eq!(
+        session.client_state.views[&source].location.display.title,
+        "cancelled"
+    );
 }
 
 #[test]
 fn retiring_a_page_keeps_its_attached_layer_recoverable() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
-    let page = session.views.page_id(source);
+    let source = session.client_state.focus;
+    let page = session.client_state.views.page_id(source);
     session
         .request(
             source,
@@ -203,15 +215,15 @@ fn retiring_a_page_keeps_its_attached_layer_recoverable() {
             },
         )
         .unwrap();
-    let layer = session.focus;
+    let layer = session.client_state.focus;
     assert!(session.retire_page(page).is_err());
-    assert!(session.views.contains_key(&source));
-    assert_eq!(session.views.parent(layer), Some(source));
-    assert_eq!(session.views.child(source), Some(layer));
+    assert!(session.client_state.views.contains_key(&source));
+    assert_eq!(session.client_state.views.parent(layer), Some(source));
+    assert_eq!(session.client_state.views.child(source), Some(layer));
     session.command("write").unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(
-        session.views[&source].location.memories["draft:draft"]["text"],
+        session.client_state.views[&source].location.memories["draft:draft"]["text"],
         "draft text"
     );
 }
@@ -221,7 +233,7 @@ fn rejecting_help_pinning_inside_a_fullscreen_layer_preserves_suspended_input() 
     let fixture = Fixture::new();
     fs::write(fixture.0.join("note.txt"), "red blue\n").unwrap();
     let mut session = fixture.session(&[]);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session
         .request(
             source,
@@ -231,20 +243,20 @@ fn rejecting_help_pinning_inside_a_fullscreen_layer_preserves_suspended_input() 
             },
         )
         .unwrap();
-    let layer = session.focus;
+    let layer = session.client_state.focus;
     session.input("/");
     session.input("b");
     session.command("help").unwrap();
     assert!(session.execute_command("help.pin", json!({})).is_err());
-    assert!(session.help.is_some());
+    assert!(session.client_state.help.is_some());
     session.execute_command("help.close", json!({})).unwrap();
-    assert_eq!(session.focus, layer);
+    assert_eq!(session.client_state.focus, layer);
     assert_eq!(session.active_prompt().unwrap().text, "b");
     session.input("l");
     assert_eq!(session.active_prompt().unwrap().text, "bl");
     session.input("Esc");
-    assert!(session.prompt.is_none());
-    let buffer = session.views[&layer].location.buffer;
+    assert!(session.client_state.prompt.is_none());
+    let buffer = session.client_state.views[&layer].location.buffer;
     let text = session.buffers.get_mut(&buffer).unwrap().text().unwrap();
     let selections = text.selections(layer);
     assert_eq!(selections.len(), 1);
@@ -278,13 +290,13 @@ register-command "query-aware" "Open a query-aware buffer"
         ))
         .unwrap();
     session.command("query-aware").unwrap();
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.execute_command("data.filter", json!({})).unwrap();
     session.input("n");
     session.command("help").unwrap();
     session.dispatch(source, "render", Value::Null).unwrap();
     assert_eq!(
-        session.views[&source].location.display.title,
+        session.client_state.views[&source].location.display.title,
         "query present"
     );
     session.execute_command("help.close", json!({})).unwrap();
@@ -296,7 +308,7 @@ fn failed_input_cancellation_does_not_create_a_split() {
     let fixture = Fixture::new();
     for input in ["filter", "minibuffer"] {
         let mut session = cancellable_session(&fixture);
-        let source = session.focus;
+        let source = session.client_state.focus;
         if input == "filter" {
             session.execute_command("data.filter", json!({})).unwrap();
         } else {
@@ -315,16 +327,17 @@ fn failed_input_cancellation_does_not_create_a_split() {
         let layout = panes(&session);
         let buffers = session.buffers.len();
         assert!(session.command("vsplit").is_err(), "{input}");
-        assert_eq!(session.focus, source);
-        assert_eq!(session.views.values().count(), 1);
+        assert_eq!(session.client_state.focus, source);
+        assert_eq!(session.client_state.views.values().count(), 1);
         assert_eq!(panes(&session), layout);
         assert_eq!(session.buffers.len(), buffers);
         assert!(session.active_prompt().unwrap().error.is_some());
         session.command("vsplit").unwrap();
-        assert_eq!(session.views.values().count(), 2);
-        assert!(session.prompt.is_none());
+        assert_eq!(session.client_state.views.values().count(), 2);
+        assert!(session.client_state.prompt.is_none());
         assert!(
             session
+                .client_state
                 .views
                 .values()
                 .all(|view| view.location.mode == ViewMode::Normal)
@@ -338,7 +351,7 @@ fn failed_input_cancellation_does_not_create_a_layer_or_close_help() {
     fs::write(fixture.0.join("note.txt"), "source\n").unwrap();
     for kind in ["draft", "file", "snapshot"] {
         let mut session = cancellable_session(&fixture);
-        let source = session.focus;
+        let source = session.client_state.focus;
         session
             .request(
                 source,
@@ -351,7 +364,7 @@ fn failed_input_cancellation_does_not_create_a_layer_or_close_help() {
             )
             .unwrap();
         session.command("help").unwrap();
-        let help = session.focus;
+        let help = session.client_state.focus;
         let open = |session: &mut Session| match kind {
             "draft" => session.request(
                 help,
@@ -386,15 +399,16 @@ fn failed_input_cancellation_does_not_create_a_layer_or_close_help() {
         let buffers = session.buffers.len();
         let layout = panes(&session);
         assert!(open(&mut session).is_err(), "{kind}");
-        assert_eq!(session.focus, help);
-        assert!(session.help.is_some());
-        assert_eq!(session.views.values().count(), 2);
+        assert_eq!(session.client_state.focus, help);
+        assert!(session.client_state.help.is_some());
+        assert_eq!(session.client_state.views.values().count(), 2);
         assert_eq!(session.buffers.len(), buffers);
         assert_eq!(panes(&session), layout);
-        assert_eq!(session.views.child(source), None);
-        assert_eq!(session.views.child(help), None);
+        assert_eq!(session.client_state.views.child(source), None);
+        assert_eq!(session.client_state.views.child(help), None);
         assert_eq!(
             session
+                .client_state
                 .help
                 .as_ref()
                 .unwrap()
@@ -405,11 +419,11 @@ fn failed_input_cancellation_does_not_create_a_layer_or_close_help() {
             "draft"
         );
         open(&mut session).unwrap();
-        let layer = session.focus;
-        assert!(session.help.is_none());
-        assert!(session.prompt.is_none());
-        assert_eq!(session.views.values().count(), 2);
-        assert_eq!(session.views.child(source), Some(layer));
-        assert_eq!(session.views.parent(layer), Some(source));
+        let layer = session.client_state.focus;
+        assert!(session.client_state.help.is_none());
+        assert!(session.client_state.prompt.is_none());
+        assert_eq!(session.client_state.views.values().count(), 2);
+        assert_eq!(session.client_state.views.child(source), Some(layer));
+        assert_eq!(session.client_state.views.parent(layer), Some(source));
     }
 }

@@ -951,9 +951,9 @@ impl SessionManager {
         };
         let protocol = info.version.protocol_version;
         let label = info.name.as_deref().unwrap_or(&info.id);
-        // Protocol 6 retains the management messages and the exclusive Attach
-        // used to guard a non-forced Stop on protocol 4 and 5.
-        if !matches!((local.protocol_version, protocol), (6, 4 | 5)) {
+        // Protocols 4 through 6 share the management messages and exclusive
+        // Attach used to guard a non-forced Stop.
+        if !matches!((local.protocol_version, protocol), (7, 4..=6)) {
             return Err(ConnectionError::from(mismatch).context(format!(
                 "Cannot automatically replace session {label}. Use a matching client to attach or stop it on the remote host"
             )));

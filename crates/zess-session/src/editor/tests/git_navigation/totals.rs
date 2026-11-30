@@ -14,28 +14,53 @@ fn totals_count_files_once_and_survive_tree_and_filter_changes() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let expected =
         json!({"git": {"state": "ready", "additions": 3, "deletions": 2, "unknown_files": 0}});
-    assert_eq!(session.views[&source].location.display.status, expected);
-    let revision = session.views[&source].location.display.rows_revision;
+    assert_eq!(
+        session.client_state.views[&source].location.display.status,
+        expected
+    );
+    let revision = session.client_state.views[&source]
+        .location
+        .display
+        .rows_revision;
 
     session.input("j");
     settle(&mut session);
     assert_eq!(
-        session.views[&source].location.display.rows_revision,
+        session.client_state.views[&source]
+            .location
+            .display
+            .rows_revision,
         revision
     );
-    assert_eq!(session.views[&source].location.display.status, expected);
+    assert_eq!(
+        session.client_state.views[&source].location.display.status,
+        expected
+    );
 
     for key in ["g", "g", "h"] {
         session.input(key);
     }
     settle(&mut session);
-    assert_eq!(session.views[&source].location.display.rows.len(), 1);
-    assert_eq!(session.views[&source].location.display.status, expected);
+    assert_eq!(
+        session.client_state.views[&source]
+            .location
+            .display
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(
+        session.client_state.views[&source].location.display.status,
+        expected
+    );
     assert_ne!(
-        session.views[&source].location.display.rows_revision,
+        session.client_state.views[&source]
+            .location
+            .display
+            .rows_revision,
         revision
     );
 
@@ -43,9 +68,12 @@ fn totals_count_files_once_and_survive_tree_and_filter_changes() {
         session.input(key);
     }
     settle(&mut session);
-    assert_eq!(session.views[&source].location.display.status, expected);
+    assert_eq!(
+        session.client_state.views[&source].location.display.status,
+        expected
+    );
     assert!(
-        !session.views[&source]
+        !session.client_state.views[&source]
             .location
             .display
             .rows
@@ -65,10 +93,13 @@ fn totals_keep_known_counts_and_identify_files_without_line_statistics() {
     settle(&mut session);
 
     assert_eq!(
-        session.views[&session.focus].location.display.status,
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .display
+            .status,
         json!({"git": {"state": "ready", "additions": 3, "deletions": 1, "unknown_files": 1}}),
     );
-    let view = session.focus;
+    let view = session.client_state.focus;
     let statusline = view_snapshot(&mut session, view).statusline.unwrap();
     let statusline = statusline
         .left
@@ -106,9 +137,9 @@ fn history_totals_follow_the_selected_commit_after_returning_from_a_preview() {
         session.input(key);
     }
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(
-        session.views[&source].location.display.status,
+        session.client_state.views[&source].location.display.status,
         json!({"git": {"state": "ready", "additions": 2, "deletions": 1, "unknown_files": 0}}),
     );
     let statusline = view_snapshot(&mut session, source).statusline.unwrap();
@@ -131,6 +162,7 @@ fn history_totals_follow_the_selected_commit_after_returning_from_a_preview() {
     );
 
     let summary = session
+        .client_state
         .views
         .page(source)
         .previews
@@ -146,11 +178,12 @@ fn history_totals_follow_the_selected_commit_after_returning_from_a_preview() {
     settle(&mut session);
 
     assert_eq!(
-        session.views[&source].location.display.status,
+        session.client_state.views[&source].location.display.status,
         json!({"git": {"state": "ready", "additions": 1, "deletions": 0, "unknown_files": 0}}),
     );
     assert_eq!(
         session
+            .client_state
             .views
             .page(source)
             .previews
@@ -160,5 +193,5 @@ fn history_totals_follow_the_selected_commit_after_returning_from_a_preview() {
             .len(),
         2
     );
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
 }

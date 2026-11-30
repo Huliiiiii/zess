@@ -359,6 +359,40 @@ fn retrying_after_an_interrupted_first_attach_opens_a_new_session() {
     let reader = attach_to_pending_session(stream, &interrupted);
     assert!(server.manager.entries().unwrap().is_empty());
 
+    let mut contender = BufReader::new(Stream::connect(&server.endpoint).unwrap());
+    contender
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    framing::write(
+        contender.get_mut(),
+        &ClientMessage::Hello {
+            version: interrupted.version.clone(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        receive_server_message(&mut contender),
+        ServerMessage::Hello { .. }
+    ));
+    framing::write(
+        contender.get_mut(),
+        &ClientMessage::Attach {
+            expected_session: Some(interrupted.session_id.clone()),
+            client_id: "test-terminal".into(),
+            width: 80,
+            height: 24,
+            files: Vec::new(),
+            initial_documents: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        receive_server_message(&mut contender),
+        ServerMessage::Rejected { reason } if reason.contains("first terminal attachment")
+    ));
+    assert!(server.manager.entries().unwrap().is_empty());
+
     drop(reader);
     #[cfg(any(target_os = "linux", windows))]
     assert!(
@@ -470,7 +504,7 @@ fn restarting_replaces_the_daemon_and_preserves_the_workspace_endpoint() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn opening_a_clean_protocol_five_session_restarts_it_automatically() -> Result<()> {
+fn opening_a_clean_protocol_six_session_restarts_it_automatically() -> Result<()> {
     let server = Server::new();
     let listener = NativeLocalIpc.bind(&server.endpoint)?;
     let (exited, legacy_exit) = mpsc::channel();
@@ -495,7 +529,7 @@ fn opening_a_clean_protocol_five_session_restarts_it_automatically() -> Result<(
             status.get_mut(),
             &json!({
                 "type": "status",
-                "protocol_version": 5,
+                "protocol_version": 6,
                 "build_id": "legacy-build",
                 "session_id": "legacy-session",
                 "name": "legacy",
@@ -515,10 +549,10 @@ fn opening_a_clean_protocol_five_session_restarts_it_automatically() -> Result<(
         for stream in [&mut management, &mut guard] {
             let hello = request(stream)?;
             assert_eq!(hello["type"], "hello");
-            assert_eq!(hello["protocol_version"], 5);
+            assert_eq!(hello["protocol_version"], 6);
             framing::write(
                 stream.get_mut(),
-                &json!({"type": "hello", "protocol_version": 5, "build_id": "legacy-build"}),
+                &json!({"type": "hello", "protocol_version": 6, "build_id": "legacy-build"}),
             )?;
         }
         let attach = request(&mut guard)?;
@@ -547,7 +581,7 @@ fn opening_a_clean_protocol_five_session_restarts_it_automatically() -> Result<(
     );
     let (mut stream, replacement, _, previous_protocol) = opened?;
     worker.join().unwrap()?;
-    assert_eq!(previous_protocol, Some(5));
+    assert_eq!(previous_protocol, Some(6));
     assert_eq!(replacement.version.protocol_version, PROTOCOL_VERSION);
     assert_ne!(replacement.session_id.0, "legacy-session");
     assert_eq!(replacement.name.as_deref(), Some("legacy"));

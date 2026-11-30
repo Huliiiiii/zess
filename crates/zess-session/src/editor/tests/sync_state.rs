@@ -105,8 +105,8 @@ fn scrolled_text_retains_source_positions_syntax_and_selection() {
     for key in ["v", "l"] {
         session.input(key);
     }
-    let view = session.focus;
-    let buffer = session.views[&view].location.buffer;
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
     session
         .buffers
         .get_mut(&buffer)
@@ -182,7 +182,11 @@ fn cached_file_browser_renders_item_cells_and_wrapped_preview_text() {
     session.command("files").unwrap();
     settle(&mut session);
     session
-        .dispatch(session.focus, "navigate", json!({"path":"note.w"}))
+        .dispatch(
+            session.client_state.focus,
+            "navigate",
+            json!({"path":"note.w"}),
+        )
         .unwrap();
     settle(&mut session);
     session.snapshot();
@@ -219,7 +223,7 @@ fn scrolled_diffs_retain_the_source_line_and_its_number() {
     session.resize(100, 12);
     session.command("git").unwrap();
     settle(&mut session);
-    session.focus_preview(session.focus).unwrap();
+    session.focus_preview(session.client_state.focus).unwrap();
     session.snapshot();
     session
         .execute_command("preview.move-right", json!({}))
@@ -246,8 +250,8 @@ fn pasted_text_stays_in_insert_mode_and_undoes_as_one_edit() {
     let path = fixture.write("note.txt", "original");
     let mut session = fixture.session(&[path]);
     session.input("i");
-    let view = session.focus;
-    let buffer = session.views[&view].location.buffer;
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
     assert_eq!(
         session.begin_operation(
             "paste",
@@ -295,7 +299,7 @@ fn pasting_into_a_command_prompt_does_not_submit_line_breaks() {
     assert_eq!(prompt.text, "write new exit");
     assert_eq!(prompt.cursor, "write new exit".len());
     assert!(!session.exiting());
-    assert!(session.client_actions.is_empty());
+    assert!(session.client_state.client_actions.is_empty());
 }
 
 #[test]
@@ -322,7 +326,9 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
         session.take_operation_completions(),
         vec![("paste".into(), CommandOutcome::Applied)]
     );
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     assert_eq!(
         session
             .buffers
@@ -389,7 +395,9 @@ fn cancelled_clipboard_reads_cannot_change_text_after_late_replies() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "original");
     let mut session = fixture.session(&[path]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     for key in ["\"", "+"] {
         session.input(key);
     }
@@ -447,7 +455,9 @@ fn read_only_text_rejects_paste() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "source");
     let mut session = fixture.session(&[path]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session
         .buffers
         .get_mut(&buffer)
@@ -524,7 +534,9 @@ fn saving_rejects_a_stale_buffer_version() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "old");
     let mut session = fixture.session(&[path.clone()]);
-    let buffer_id = session.views[&session.focus].location.buffer;
+    let buffer_id = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let version = match &session.buffers[&buffer_id] {
         Buffer::Text(text) => text.document_version(),
         _ => unreachable!(),
@@ -552,11 +564,14 @@ fn saving_rejects_a_stale_buffer_version() {
 fn workspace_changes_are_retained_after_client_confirmation() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let original = session.client_workspace.current.unwrap();
+    let original = session.client_state.client_workspace.current.unwrap();
     session.command("new").unwrap();
-    let current = session.views[&session.focus].location.buffer;
-    assert_eq!(session.client_workspace.buffers, [original]);
+    let current = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
+    assert_eq!(session.client_state.client_workspace.buffers, [original]);
     let actions = session
+        .client_state
         .client_actions
         .iter()
         .map(|action| action.id)
@@ -570,8 +585,8 @@ fn workspace_changes_are_retained_after_client_confirmation() {
             Some(CommandOutcome::Applied)
         );
     }
-    assert_eq!(session.client_workspace.buffers, [current]);
-    assert_eq!(session.client_workspace.current, Some(current));
+    assert_eq!(session.client_state.client_workspace.buffers, [current]);
+    assert_eq!(session.client_state.client_workspace.current, Some(current));
 }
 
 #[test]
@@ -582,10 +597,10 @@ fn a_background_data_action_changes_its_origin_selection() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let origin = session.focus;
+    let origin = session.client_state.focus;
     assert_eq!(selected_row(&session, origin).id, "a.txt");
     session.command("vsplit").unwrap();
-    let focus = session.focus;
+    let focus = session.client_state.focus;
     session
         .request(
             origin,
@@ -595,7 +610,7 @@ fn a_background_data_action_changes_its_origin_selection() {
             },
         )
         .unwrap();
-    assert_eq!(session.focus, focus);
+    assert_eq!(session.client_state.focus, focus);
     assert_eq!(selected_row(&session, origin).id, "b.txt");
     assert_eq!(selected_row(&session, focus).id, "a.txt");
 }
@@ -606,11 +621,11 @@ fn a_background_navigation_close_preserves_the_focused_help() {
     fixture.write("note.txt", "abcd");
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
-    let origin = session.focus;
+    let origin = session.client_state.focus;
     session.command("vsplit").unwrap();
     session.command("help").unwrap();
-    let help = session.focus;
-    assert!(session.help.is_some());
+    let help = session.client_state.focus;
+    assert!(session.client_state.help.is_some());
     session
         .request(
             origin,
@@ -620,10 +635,10 @@ fn a_background_navigation_close_preserves_the_focused_help() {
             },
         )
         .unwrap();
-    assert_eq!(session.focus, help);
-    assert!(session.help.is_some());
+    assert_eq!(session.client_state.focus, help);
+    assert!(session.client_state.help.is_some());
     assert!(matches!(
-        session.buffers[&session.views[&origin].location.buffer],
+        session.buffers[&session.client_state.views[&origin].location.buffer],
         Buffer::Text(_)
     ));
 }
@@ -633,11 +648,11 @@ fn a_background_text_action_edits_its_origin_buffer() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "abcd");
     let mut session = fixture.session(&[path]);
-    let origin = session.focus;
-    let buffer = session.views[&origin].location.buffer;
+    let origin = session.client_state.focus;
+    let buffer = session.client_state.views[&origin].location.buffer;
     session.command("vsplit").unwrap();
     session.command("new").unwrap();
-    let focus = session.focus;
+    let focus = session.client_state.focus;
     session
         .request(
             origin,
@@ -647,7 +662,7 @@ fn a_background_text_action_edits_its_origin_buffer() {
             },
         )
         .unwrap();
-    assert_eq!(session.focus, focus);
+    assert_eq!(session.client_state.focus, focus);
     assert_eq!(
         session
             .buffers
@@ -665,10 +680,10 @@ fn a_background_new_command_replaces_its_origin_view() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "abcd");
     let mut session = fixture.session(&[path]);
-    let origin = session.focus;
-    let buffer = session.views[&origin].location.buffer;
+    let origin = session.client_state.focus;
+    let buffer = session.client_state.views[&origin].location.buffer;
     session.command("vsplit").unwrap();
-    let focus = session.focus;
+    let focus = session.client_state.focus;
     session
         .request(
             origin,
@@ -678,9 +693,9 @@ fn a_background_new_command_replaces_its_origin_view() {
             },
         )
         .unwrap();
-    assert_eq!(session.focus, focus);
-    assert_eq!(session.views[&focus].location.buffer, buffer);
-    assert_ne!(session.views[&origin].location.buffer, buffer);
+    assert_eq!(session.client_state.focus, focus);
+    assert_eq!(session.client_state.views[&focus].location.buffer, buffer);
+    assert_ne!(session.client_state.views[&origin].location.buffer, buffer);
 }
 
 #[test]
@@ -688,10 +703,10 @@ fn a_background_plugin_open_uses_its_origin_view() {
     let fixture = Fixture::new();
     fixture.write("note.txt", "abcd");
     let mut session = fixture.session(&[]);
-    let origin = session.focus;
+    let origin = session.client_state.focus;
     session.command("vsplit").unwrap();
-    let focus = session.focus;
-    let buffer = session.views[&focus].location.buffer;
+    let focus = session.client_state.focus;
+    let buffer = session.client_state.views[&focus].location.buffer;
     session
         .request(
             origin,
@@ -701,10 +716,10 @@ fn a_background_plugin_open_uses_its_origin_view() {
             },
         )
         .unwrap();
-    assert_eq!(session.focus, focus);
-    assert_eq!(session.views[&focus].location.buffer, buffer);
+    assert_eq!(session.client_state.focus, focus);
+    assert_eq!(session.client_state.views[&focus].location.buffer, buffer);
     assert!(
-        matches!(&session.buffers[&session.views[&origin].location.buffer], Buffer::Data { kind, .. } if kind == "files")
+        matches!(&session.buffers[&session.client_state.views[&origin].location.buffer], Buffer::Data { kind, .. } if kind == "files")
     );
 }
 
@@ -713,13 +728,13 @@ fn a_background_write_saves_its_origin_buffer() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "abcd");
     let mut session = fixture.session(std::slice::from_ref(&path));
-    let origin = session.focus;
+    let origin = session.client_state.focus;
     session.input("i");
     session.input("x");
     session.input("Esc");
     session.command("vsplit").unwrap();
     session.command("new").unwrap();
-    let focus = session.focus;
+    let focus = session.client_state.focus;
     session
         .request(
             origin,
@@ -729,7 +744,7 @@ fn a_background_write_saves_its_origin_buffer() {
             },
         )
         .unwrap();
-    assert_eq!(session.focus, focus);
+    assert_eq!(session.client_state.focus, focus);
     assert_eq!(fs::read_to_string(path).unwrap(), "xabcd");
 }
 
@@ -740,11 +755,11 @@ fn a_background_quit_targets_its_own_buffer_without_changing_focus() {
     for key in ["i", "x", "Esc"] {
         session.input(key);
     }
-    let origin = session.focus;
-    let buffer = session.views[&origin].location.buffer;
+    let origin = session.client_state.focus;
+    let buffer = session.client_state.views[&origin].location.buffer;
     session.command("vsplit").unwrap();
     session.command("new").unwrap();
-    let focus = session.focus;
+    let focus = session.client_state.focus;
     session
         .request(
             origin,
@@ -754,8 +769,8 @@ fn a_background_quit_targets_its_own_buffer_without_changing_focus() {
             },
         )
         .unwrap();
-    assert_eq!(session.focus, focus);
-    assert!(session.client_actions.iter().any(|action| matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, force: false } if buffer_id == buffer)));
+    assert_eq!(session.client_state.focus, focus);
+    assert!(session.client_state.client_actions.iter().any(|action| matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, force: false } if buffer_id == buffer)));
 }
 
 #[test]
@@ -765,9 +780,12 @@ fn closing_a_modified_buffer_requires_force() {
     session.input("i");
     session.input("x");
     session.input("Esc");
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.command("q").unwrap();
     let action = session
+        .client_state
         .client_actions
         .iter()
         .find(|action| matches!(action.kind, zess_protocol::ClientActionKind::Close { .. }))
@@ -781,6 +799,7 @@ fn closing_a_modified_buffer_requires_force() {
     assert!(session.modified());
     session.command("q!").unwrap();
     let action = session
+        .client_state
         .client_actions
         .iter()
         .find(|action| matches!(action.kind, zess_protocol::ClientActionKind::Close { .. }))
@@ -798,9 +817,12 @@ fn closing_the_last_file_opens_a_scratch_buffer() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "note");
     let mut session = fixture.session(&[path]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.command("q").unwrap();
     let action = session
+        .client_state
         .client_actions
         .iter()
         .find(|action| matches!(action.kind, zess_protocol::ClientActionKind::Close { .. }))
@@ -810,7 +832,9 @@ fn closing_the_last_file_opens_a_scratch_buffer() {
         .close_client_buffer(action, buffer, None, false)
         .unwrap();
     assert!(!session.buffers.contains_key(&buffer));
-    let current = session.views[&session.focus].location.buffer;
+    let current = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     assert!(
         matches!(&session.buffers[&current], Buffer::Text(text) if text.path().is_none() && !text.modified())
     );
@@ -821,10 +845,13 @@ fn closing_a_buffer_replaces_it_in_every_split() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "note");
     let mut session = fixture.session(&[path]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.command("vsplit").unwrap();
     session.command("q").unwrap();
     let action = session
+        .client_state
         .client_actions
         .iter()
         .find(|action| matches!(action.kind, zess_protocol::ClientActionKind::Close { .. }))
@@ -834,13 +861,19 @@ fn closing_a_buffer_replaces_it_in_every_split() {
         .close_client_buffer(action, buffer, None, false)
         .unwrap();
     assert!(!session.buffers.contains_key(&buffer));
-    let replacement = session.client_workspace.current.unwrap();
+    let replacement = session.client_state.client_workspace.current.unwrap();
     let mut pages = Vec::new();
-    session.layout.as_ref().unwrap().leaves(&mut pages);
+    session
+        .client_state
+        .layout
+        .as_ref()
+        .unwrap()
+        .leaves(&mut pages);
     assert_eq!(pages.len(), 2);
-    assert!(
-        pages
-            .into_iter()
-            .all(|page| session.views[&session.views.main(page)].location.buffer == replacement)
-    );
+    assert!(pages.into_iter().all(|page| {
+        session.client_state.views[&session.client_state.views.main(page)]
+            .location
+            .buffer
+            == replacement
+    }));
 }

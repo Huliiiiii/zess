@@ -66,7 +66,7 @@ fn resizing_keeps_external_diffs_fitted_to_their_preview_panes() {
     session.resize(300, 30);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let mut initial_widths = fs::read_to_string(renders.0.join("widths"))
         .unwrap()
         .lines()
@@ -78,7 +78,7 @@ fn resizing_keeps_external_diffs_fitted_to_their_preview_panes() {
     for (width, expected) in [(300, [74, 75]), (180, [90, 90]), (302, [75, 75])] {
         session.resize(width, 30);
         settle(&mut session);
-        let page = session.views.page(source);
+        let page = session.client_state.views.page(source);
         let slots = &page.previews.as_ref().unwrap().members;
         assert_eq!(slots.len(), 2);
         let identities = slots
@@ -121,19 +121,19 @@ fn splitting_refits_external_diffs_in_both_pages() {
     session.resize(300, 30);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let preview = session.preview_target(source).unwrap();
-    let buffer = session.views[&preview].location.buffer;
+    let buffer = session.client_state.views[&preview].location.buffer;
     session.command("vsplit").unwrap();
-    let split = session.focus;
+    let split = session.client_state.focus;
     settle(&mut session);
-    assert_eq!(session.focus, split);
+    assert_eq!(session.client_state.focus, split);
     assert_eq!(session.preview_target(source), Some(preview));
-    assert_eq!(session.views[&preview].location.buffer, buffer);
+    assert_eq!(session.client_state.views[&preview].location.buffer, buffer);
     for (page, expected) in [(source, 74), (split, 75)] {
         let preview = session.preview_target(page).unwrap();
         let Buffer::PreviewDiff { diff, .. } =
-            &session.buffers[&session.views[&preview].location.buffer]
+            &session.buffers[&session.client_state.views[&preview].location.buffer]
         else {
             panic!("expected diff preview");
         };
@@ -144,7 +144,7 @@ fn splitting_refits_external_diffs_in_both_pages() {
     }
     session.command("q").unwrap();
     settle(&mut session);
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(session.preview_target(source), Some(preview));
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff preview");
@@ -163,9 +163,10 @@ fn selecting_a_directory_fits_the_planned_diff_panes_before_publication() {
     session.resize(300, 30);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(
         session
+            .client_state
             .views
             .page(source)
             .previews
@@ -181,6 +182,7 @@ fn selecting_a_directory_fits_the_planned_diff_panes_before_publication() {
     settle(&mut session);
     assert_eq!(selected_row(&session, source).id, "directory:dir");
     let slots = &session
+        .client_state
         .views
         .page(source)
         .previews
@@ -214,19 +216,19 @@ fn opening_a_whole_file_diff_keeps_its_entire_block_selected_for_staging() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let preview = session.preview_target(session.focus).unwrap();
+    let preview = session.preview_target(session.client_state.focus).unwrap();
     session.snapshot();
     assert!(matches!(
-        session.views[&preview].location.diff_selection,
+        session.client_state.views[&preview].location.diff_selection,
         diff::Selection::Block { .. }
     ));
     session.input("Enter");
-    assert_eq!(session.focus, preview);
+    assert_eq!(session.client_state.focus, preview);
     assert!(matches!(
-        session.views[&preview].location.diff_selection,
+        session.client_state.views[&preview].location.diff_selection,
         diff::Selection::Block { .. }
     ));
-    let view = &session.views[&preview];
+    let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         panic!("expected diff");
     };
@@ -236,9 +238,11 @@ fn opening_a_whole_file_diff_keeps_its_entire_block_selected_for_staging() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
-    assert_eq!(session.message, "Git index updated");
+    assert_eq!(session.client_state.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(fs::read_to_string(path).unwrap(), "working\n");
 }
@@ -265,9 +269,9 @@ fn changing_the_diff_pager_preserves_the_preview_view_and_buffer() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let preview = session.preview_target(source).unwrap();
-    let buffer = session.views[&preview].location.buffer;
+    let buffer = session.client_state.views[&preview].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff preview");
     };
@@ -284,7 +288,7 @@ fn changing_the_diff_pager_preserves_the_preview_view_and_buffer() {
     session.command("config-reload").unwrap();
     settle(&mut session);
     assert_eq!(session.preview_target(source), Some(preview));
-    assert_eq!(session.views[&preview].location.buffer, buffer);
+    assert_eq!(session.client_state.views[&preview].location.buffer, buffer);
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff preview");
     };
@@ -297,7 +301,7 @@ fn changing_the_diff_pager_preserves_the_preview_view_and_buffer() {
     session.command("config-reload").unwrap();
     settle(&mut session);
     assert_eq!(session.preview_target(source), Some(preview));
-    assert_eq!(session.views[&preview].location.buffer, buffer);
+    assert_eq!(session.client_state.views[&preview].location.buffer, buffer);
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff preview");
     };
@@ -323,13 +327,13 @@ fn historical_diffs_use_the_configured_pager_and_file_headers() {
     settle(&mut session);
     session.input("Enter");
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert!(
-        matches!(&session.buffers[&session.views[&source].location.buffer], Buffer::Data { kind, .. } if kind == "git-commit-files")
+        matches!(&session.buffers[&session.client_state.views[&source].location.buffer], Buffer::Data { kind, .. } if kind == "git-commit-files")
     );
     let preview = session.preview_target(source).unwrap();
     let Buffer::PreviewDiff { diff, .. } =
-        &session.buffers[&session.views[&preview].location.buffer]
+        &session.buffers[&session.client_state.views[&preview].location.buffer]
     else {
         panic!("expected historical diff preview");
     };
@@ -378,10 +382,10 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let preview = session.preview_target(session.focus).unwrap();
+    let preview = session.preview_target(session.client_state.focus).unwrap();
     session.focus_view(preview).unwrap();
     let Buffer::PreviewDiff { diff, .. } =
-        &session.buffers[&session.views[&preview].location.buffer]
+        &session.buffers[&session.client_state.views[&preview].location.buffer]
     else {
         panic!("expected diff preview");
     };
@@ -403,7 +407,7 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
     session
         .execute_command("diff.hunk-next", json!({}))
         .unwrap();
-    let view = &session.views[&preview];
+    let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         panic!("expected diff preview");
     };
@@ -416,7 +420,7 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
     session
         .execute_command("diff.hunk-previous", json!({}))
         .unwrap();
-    let view = &session.views[&preview];
+    let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         panic!("expected diff preview");
     };
@@ -429,7 +433,9 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
@@ -469,10 +475,10 @@ fn staging_a_mapped_change_updates_only_its_source_file() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let preview = session.preview_target(session.focus).unwrap();
+    let preview = session.preview_target(session.client_state.focus).unwrap();
     session.input("Enter");
-    assert_eq!(session.focus, preview);
-    let view = &session.views[&session.focus];
+    assert_eq!(session.client_state.focus, preview);
+    let view = &session.client_state.views[&session.client_state.focus];
     assert!(matches!(
         view.location.diff_selection,
         diff::Selection::Block { .. }
@@ -494,9 +500,11 @@ fn staging_a_mapped_change_updates_only_its_source_file() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
-    assert_eq!(session.message, "Git index updated");
+    assert_eq!(session.client_state.message, "Git index updated");
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
         "new\ncontext\nsecond old"
@@ -523,26 +531,33 @@ fn a_mapped_line_stages_its_original_changes_without_the_next_addition() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let preview = session.preview_target(session.focus).unwrap();
+    let preview = session.preview_target(session.client_state.focus).unwrap();
     session.input("Enter");
     session
         .execute_command("diff.toggle-selection", json!({}))
         .unwrap();
-    assert_eq!(session.focus, preview);
+    assert_eq!(session.client_state.focus, preview);
     assert!(matches!(
-        session.views[&preview].location.diff_presentation,
+        session.client_state.views[&preview]
+            .location
+            .diff_presentation,
         diff::Presentation::Rendered
     ));
     assert_eq!(
-        session.views[&preview].location.diff_selection.row(),
+        session.client_state.views[&preview]
+            .location
+            .diff_selection
+            .row(),
         Some(1)
     );
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
-    assert_eq!(session.message, "Git index updated");
+    assert_eq!(session.client_state.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
@@ -559,33 +574,47 @@ fn splitting_a_mapped_diff_keeps_navigation_independent_of_the_browsing_view() {
     session.command("git").unwrap();
     settle(&mut session);
     session.input("Enter");
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.command("vsplit").unwrap();
-    assert_ne!(session.focus, source);
+    assert_ne!(session.client_state.focus, source);
     assert!(matches!(
-        session.views[&session.focus].location.diff_presentation,
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .diff_presentation,
         diff::Presentation::Rendered
     ));
     assert!(matches!(
-        session.views[&source].location.diff_presentation,
+        session.client_state.views[&source]
+            .location
+            .diff_presentation,
         diff::Presentation::Rendered
     ));
     assert_eq!(
-        session.views[&source].location.diff_selection.row(),
+        session.client_state.views[&source]
+            .location
+            .diff_selection
+            .row(),
         Some(1)
     );
     for key in ["a", "j", "j", "e"] {
         session.input(key);
     }
     settle(&mut session);
-    let editor = session.focus;
-    let Buffer::Text(text) = &session.buffers[&session.views[&editor].location.buffer] else {
-        panic!("selected source was not opened: {}", session.message);
+    let editor = session.client_state.focus;
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
+    else {
+        panic!(
+            "selected source was not opened: {}",
+            session.client_state.message
+        );
     };
     assert_eq!(text.path(), Some(path.as_path()));
     assert_eq!(text.view(editor).cursor().0, 1);
     assert_eq!(
-        session.views[&source].location.diff_selection.row(),
+        session.client_state.views[&source]
+            .location
+            .diff_selection
+            .row(),
         Some(1)
     );
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
@@ -604,15 +633,20 @@ fn mapped_navigation_and_search_select_the_original_change_block_for_staging() {
     session.command("git").unwrap();
     settle(&mut session);
     session.input("Enter");
-    let preview = session.focus;
+    let preview = session.client_state.focus;
     assert!(matches!(
-        session.views[&preview].location.diff_presentation,
+        session.client_state.views[&preview]
+            .location
+            .diff_presentation,
         diff::Presentation::Rendered
     ));
     session.input("a");
     session.input("j");
     assert_eq!(
-        session.views[&preview].location.diff_selection.row(),
+        session.client_state.views[&preview]
+            .location
+            .diff_selection
+            .row(),
         Some(2)
     );
     session
@@ -622,7 +656,10 @@ fn mapped_navigation_and_search_select_the_original_change_block_for_staging() {
         session.input(key);
     }
     assert_eq!(
-        session.views[&preview].location.diff_selection.row(),
+        session.client_state.views[&preview]
+            .location
+            .diff_selection
+            .row(),
         Some(1)
     );
     session
@@ -631,9 +668,11 @@ fn mapped_navigation_and_search_select_the_original_change_block_for_staging() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
-    assert_eq!(session.message, "Git index updated");
+    assert_eq!(session.client_state.message, "Git index updated");
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
         "working\nsecond addition"
@@ -672,7 +711,7 @@ fn separate_display_segments_stage_only_their_original_change_block() {
     session.command("git").unwrap();
     settle(&mut session);
     session.input("Enter");
-    let preview = session.focus;
+    let preview = session.client_state.focus;
     for (key, expected) in [
         (None, vec!["A first", "A second"]),
         (Some("j"), vec!["B"]),
@@ -696,7 +735,9 @@ fn separate_display_segments_stage_only_their_original_change_block() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
         "new-a1\nnew-a2\ncontext\nold-b"
@@ -738,7 +779,7 @@ fn an_unresolved_reference_inside_a_range_rejects_the_entire_index_update() {
     for key in ["Enter", "a", "v", "j", "j"] {
         session.input(key);
     }
-    let view = &session.views[&session.focus];
+    let view = &session.client_state.views[&session.client_state.focus];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         unreachable!()
     };
@@ -751,12 +792,12 @@ fn an_unresolved_reference_inside_a_range_rejects_the_entire_index_update() {
     let before = git(&fixture, &["write-tree"]);
     assert_eq!(
         session
-            .apply_diff_selection(session.focus)
+            .apply_diff_selection(session.client_state.focus)
             .unwrap_err()
             .to_string(),
         "selected row has no reliable original patch mapping"
     );
-    assert!(session.git_patch.is_none());
+    assert!(session.client_state.git_patch.is_none());
     assert_eq!(git(&fixture, &["write-tree"]), before);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(
@@ -775,19 +816,19 @@ fn unresolved_rendered_references_cannot_stage_the_previous_selection() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let index_before = git(&fixture, &["write-tree"]);
     session.input("Enter");
-    let preview = session.focus;
+    let preview = session.client_state.focus;
     for key in ["a", "v"] {
         session.input(key);
     }
-    let buffer = session.views[&preview].location.buffer;
+    let buffer = session.client_state.views[&preview].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff");
     };
     assert_eq!(
-        session.views[&preview]
+        session.client_state.views[&preview]
             .location
             .diff_selection
             .rows(diff.index(diff::Presentation::Rendered)),
@@ -808,7 +849,7 @@ fn unresolved_rendered_references_cannot_stage_the_previous_selection() {
     settle(&mut session);
     session.resize(132, 28);
     settle(&mut session);
-    let view = &session.views[&preview];
+    let view = &session.client_state.views[&preview];
     assert_eq!(view.location.buffer, buffer);
     assert!(matches!(
         view.location.diff_presentation,
@@ -828,12 +869,12 @@ fn unresolved_rendered_references_cannot_stage_the_previous_selection() {
         .unwrap();
     assert_eq!(
         session
-            .apply_diff_selection(session.focus)
+            .apply_diff_selection(session.client_state.focus)
             .unwrap_err()
             .to_string(),
         "selected row has no reliable original patch mapping"
     );
-    assert!(session.git_patch.is_none());
+    assert!(session.client_state.git_patch.is_none());
     assert_eq!(git(&fixture, &["write-tree"]), index_before);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(
@@ -850,7 +891,7 @@ fn external_diff_is_colored_for_browsing_and_raw_when_focused() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let preview = session.preview_target(source).unwrap();
     let browse = session.snapshot();
     let view = browse
@@ -898,9 +939,11 @@ fn staging_after_external_browsing_uses_the_original_patch() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
-    assert_eq!(session.message, "Git index updated");
+    assert_eq!(session.client_state.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(fs::read_to_string(path).unwrap(), "working\n");
 }
@@ -922,7 +965,7 @@ fn browsing_scrolls_the_external_output_before_opening_its_current_file() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     for key in ["g", "g"] {
         session.input(key);
     }
@@ -931,13 +974,13 @@ fn browsing_scrolls_the_external_output_before_opening_its_current_file() {
     let preview = session.preview_target(source).unwrap();
     for _ in 0..200 {
         session
-            .move_preview(session.focus, ViewDirection::Down)
+            .move_preview(session.client_state.focus, ViewDirection::Down)
             .unwrap();
         session
-            .move_preview(session.focus, ViewDirection::Right)
+            .move_preview(session.client_state.focus, ViewDirection::Right)
             .unwrap();
     }
-    let view = &session.views[&preview];
+    let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         panic!("expected diff")
     };
@@ -954,7 +997,7 @@ fn browsing_scrolls_the_external_output_before_opening_its_current_file() {
     assert!(view.location.horizontal_scroll > 0);
 
     session.focus_view(preview).unwrap();
-    let view = &session.views[&preview];
+    let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         panic!("expected diff")
     };
@@ -966,9 +1009,9 @@ fn browsing_scrolls_the_external_output_before_opening_its_current_file() {
         "dir/second.txt"
     );
     session.input("e");
-    let view = &session.views[&session.focus];
+    let view = &session.client_state.views[&session.client_state.focus];
     let Buffer::Text(text) = &session.buffers[&view.location.buffer] else {
-        panic!("expected source editor: {}", session.message)
+        panic!("expected source editor: {}", session.client_state.message)
     };
     assert_eq!(
         text.path(),
@@ -999,26 +1042,33 @@ fn returning_from_external_preview_preserves_the_second_block_and_line_mode() {
         let mut session = fixture.session(&[]);
         session.command("git").unwrap();
         settle(&mut session);
-        let source = session.focus;
+        let source = session.client_state.focus;
         session.input("Enter");
-        let preview = session.focus;
+        let preview = session.client_state.focus;
         for key in ["}", "a", "j"] {
             session.input(key);
         }
         assert_eq!(
-            session.views[&preview].location.diff_selection.row(),
+            session.client_state.views[&preview]
+                .location
+                .diff_selection
+                .row(),
             Some(9)
         );
         session.input("Esc");
         assert_eq!(session.snapshot().focused_view, Some(source));
         assert!(matches!(
-            session.views[&preview].location.diff_presentation,
+            session.client_state.views[&preview]
+                .location
+                .diff_presentation,
             diff::Presentation::Rendered
         ));
         session.input("Enter");
-        assert_eq!(session.focus, preview);
+        assert_eq!(session.client_state.focus, preview);
         assert!(
-            session.views[&preview].location.diff_presentation
+            session.client_state.views[&preview]
+                .location
+                .diff_presentation
                 == if mapped {
                     diff::Presentation::Rendered
                 } else {
@@ -1026,11 +1076,14 @@ fn returning_from_external_preview_preserves_the_second_block_and_line_mode() {
                 }
         );
         assert!(matches!(
-            session.views[&preview].location.diff_selection,
+            session.client_state.views[&preview].location.diff_selection,
             diff::Selection::Line { .. }
         ));
         assert_eq!(
-            session.views[&preview].location.diff_selection.row(),
+            session.client_state.views[&preview]
+                .location
+                .diff_selection
+                .row(),
             Some(9)
         );
     }
@@ -1061,25 +1114,31 @@ fn browsing_mapped_output_keeps_its_scroll_and_focuses_the_visible_change_block(
     session.resize(100, 16);
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let preview = session.preview_target(source).unwrap();
-    let selected = session.views[&preview].location.diff_selection.row();
+    let selected = session.client_state.views[&preview]
+        .location
+        .diff_selection
+        .row();
     for _ in 0..50 {
         session
-            .move_preview(session.focus, ViewDirection::Down)
+            .move_preview(session.client_state.focus, ViewDirection::Down)
             .unwrap();
     }
-    let scroll = session.views[&preview].location.scroll;
+    let scroll = session.client_state.views[&preview].location.scroll;
     assert!(scroll > 9);
     session.snapshot();
-    assert_eq!(session.views[&preview].location.scroll, scroll);
+    assert_eq!(session.client_state.views[&preview].location.scroll, scroll);
     assert_eq!(
-        session.views[&preview].location.diff_selection.row(),
+        session.client_state.views[&preview]
+            .location
+            .diff_selection
+            .row(),
         selected
     );
     session.input("Enter");
-    assert_eq!(session.focus, preview);
-    let view = &session.views[&preview];
+    assert_eq!(session.client_state.focus, preview);
+    let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         panic!("expected diff");
     };
@@ -1135,14 +1194,14 @@ fn file_headers_keep_multifile_changes_and_source_navigation_mapped() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     for key in ["g", "g"] {
         session.input(key);
     }
     settle(&mut session);
     assert_eq!(selected_row(&session, source).id, "directory:dir");
     let preview = session.preview_target(source).unwrap();
-    let buffer = session.views[&preview].location.buffer;
+    let buffer = session.client_state.views[&preview].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff");
     };
@@ -1180,7 +1239,7 @@ fn file_headers_keep_multifile_changes_and_source_navigation_mapped() {
     session
         .execute_command("diff.hunk-next", json!({}))
         .unwrap();
-    let view = &session.views[&preview];
+    let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         unreachable!()
     };
@@ -1205,9 +1264,10 @@ fn file_headers_keep_multifile_changes_and_source_navigation_mapped() {
         [5..=5, 6..=6]
     );
     session.input("e");
-    let editor = session.focus;
-    let Buffer::Text(text) = &session.buffers[&session.views[&editor].location.buffer] else {
-        panic!("source was not opened: {}", session.message);
+    let editor = session.client_state.focus;
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
+    else {
+        panic!("source was not opened: {}", session.client_state.message);
     };
     assert_eq!(
         text.path(),
@@ -1244,10 +1304,13 @@ fn changing_pager_arguments_and_file_headers_preserves_the_mapped_selection() {
     settle(&mut session);
     session.input("Enter");
     session.input("a");
-    let preview = session.focus;
-    let buffer = session.views[&preview].location.buffer;
+    let preview = session.client_state.focus;
+    let buffer = session.client_state.views[&preview].location.buffer;
     assert_eq!(
-        session.views[&preview].location.diff_selection.row(),
+        session.client_state.views[&preview]
+            .location
+            .diff_selection
+            .row(),
         Some(1)
     );
     fs::write(
@@ -1262,8 +1325,8 @@ fn changing_pager_arguments_and_file_headers_preserves_the_mapped_selection() {
     settle(&mut session);
     session.resize(132, 28);
     settle(&mut session);
-    assert_eq!(session.focus, preview);
-    let view = &session.views[&preview];
+    assert_eq!(session.client_state.focus, preview);
+    let view = &session.client_state.views[&preview];
     assert_eq!(view.location.buffer, buffer);
     assert!(view.location.diff_presentation == diff::Presentation::Rendered);
     assert!(matches!(
@@ -1292,9 +1355,11 @@ fn changing_pager_arguments_and_file_headers_preserves_the_mapped_selection() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
-    assert_eq!(session.message, "Git index updated");
+    assert_eq!(session.client_state.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(
         fs::read_to_string(path).unwrap(),
@@ -1330,7 +1395,7 @@ fn a_mapped_change_block_can_be_unstaged_without_the_next_block() {
     session.command("git").unwrap();
     settle(&mut session);
     session.input("Enter");
-    let view = &session.views[&session.focus];
+    let view = &session.client_state.views[&session.client_state.focus];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         unreachable!()
     };
@@ -1345,9 +1410,11 @@ fn a_mapped_change_block_can_be_unstaged_without_the_next_block() {
     session
         .execute_command("diff.apply-selection", json!({}))
         .unwrap();
-    wait_until(&mut session, |session| session.git_patch.is_none());
+    wait_until(&mut session, |session| {
+        session.client_state.git_patch.is_none()
+    });
     settle(&mut session);
-    assert_eq!(session.message, "Git index updated");
+    assert_eq!(session.client_state.message, "Git index updated");
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
         "old\ncontext\nsecond new"
@@ -1381,38 +1448,47 @@ fn refreshing_a_shared_diff_cancels_search_before_remapping_its_original_selecti
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    let browser = session.focus;
+    let browser = session.client_state.focus;
     session.input("Enter");
-    let preview = session.focus;
+    let preview = session.client_state.focus;
     session.command("vsplit").unwrap();
-    let split = session.focus;
+    let split = session.client_state.focus;
     assert_ne!(split, preview);
     assert_eq!(
-        session.views[&preview].location.buffer,
-        session.views[&split].location.buffer
+        session.client_state.views[&preview].location.buffer,
+        session.client_state.views[&split].location.buffer
     );
     for key in ["a", "j"] {
         session.input(key);
     }
     assert_eq!(
-        session.views[&split].location.diff_selection.row(),
+        session.client_state.views[&split]
+            .location
+            .diff_selection
+            .row(),
         Some(42)
     );
     session.input("/");
     for key in ["w", "o", "r", "k", "i", "n", "g"] {
         session.input(key);
     }
-    assert_eq!(session.prompt.as_ref().unwrap().target.view, split);
     assert_eq!(
-        session.views[&split].location.diff_selection.row(),
+        session.client_state.prompt.as_ref().unwrap().target.view,
+        split
+    );
+    assert_eq!(
+        session.client_state.views[&split]
+            .location
+            .diff_selection
+            .row(),
         Some(41)
     );
     fs::write(&script, compact).unwrap();
     session.dispatch(browser, "refresh", Value::Null).unwrap();
     settle(&mut session);
-    assert_eq!(session.focus, split);
-    assert!(session.prompt.is_none());
-    let view = &session.views[&split];
+    assert_eq!(session.client_state.focus, split);
+    assert!(session.client_state.prompt.is_none());
+    let view = &session.client_state.views[&split];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
         unreachable!()
     };
@@ -1424,9 +1500,10 @@ fn refreshing_a_shared_diff_cancels_search_before_remapping_its_original_selecti
     assert_eq!(view.location.diff_selection.row(), Some(2));
     assert_eq!(diff.raw_row(view.location.diff_presentation, 2), Some(7));
     session.input("e");
-    let editor = session.focus;
-    let Buffer::Text(text) = &session.buffers[&session.views[&editor].location.buffer] else {
-        panic!("source was not opened: {}", session.message);
+    let editor = session.client_state.focus;
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
+    else {
+        panic!("source was not opened: {}", session.client_state.message);
     };
     assert_eq!(text.path(), Some(path.as_path()));
     assert_eq!(text.view(editor).cursor().0, 1);

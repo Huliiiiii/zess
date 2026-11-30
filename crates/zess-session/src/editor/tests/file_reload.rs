@@ -13,8 +13,8 @@ fn external_changes_refresh_clean_files_without_changing_the_view() {
     let path = fixture.0.join("note.txt");
     fs::write(&path, "first\nunchanged\nlast\n").unwrap();
     let mut session = fixture.session(&[path.clone()]);
-    let view = session.focus;
-    let buffer = session.views[&view].location.buffer;
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
     session.input("j");
     fs::write(&path, "new\nfirst\nunchanged\nlast\n").unwrap();
 
@@ -22,8 +22,8 @@ fn external_changes_refresh_clean_files_without_changing_the_view() {
         contents(session, buffer) == "new\nfirst\nunchanged\nlast\n"
     });
 
-    assert_eq!(session.focus, view);
-    assert_eq!(session.views[&view].location.buffer, buffer);
+    assert_eq!(session.client_state.focus, view);
+    assert_eq!(session.client_state.views[&view].location.buffer, buffer);
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         unreachable!()
     };
@@ -42,7 +42,9 @@ fn local_edits_delay_external_changes_until_undo_restores_the_saved_file() {
     let path = fixture.0.join("note.txt");
     fs::write(&path, "original\n").unwrap();
     let mut session = fixture.session(&[path.clone()]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
@@ -69,11 +71,15 @@ fn deleting_a_file_keeps_its_contents_and_recreation_refreshes_it() {
     let path = fixture.0.join("note.txt");
     fs::write(&path, "original\n").unwrap();
     let mut session = fixture.session(&[path.clone()]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     fs::remove_file(&path).unwrap();
     let missing_file = fs::read_to_string(&path).unwrap_err();
     let expected_error = format!("file reload: read {}: {missing_file}", path.display());
-    wait_until(&mut session, |session| session.message == expected_error);
+    wait_until(&mut session, |session| {
+        session.client_state.message == expected_error
+    });
     assert_eq!(contents(&session, buffer), "original\n");
 
     fs::write(&path, "recreated\n").unwrap();
@@ -88,11 +94,11 @@ fn separate_file_layers_keep_local_edits_when_the_same_file_changes() {
     let path = fixture.0.join("note.txt");
     fs::write(&path, "original\n").unwrap();
     let mut session = fixture.session(&[path.clone()]);
-    let parent = session.focus;
-    let original = session.views[&parent].location.buffer;
+    let parent = session.client_state.focus;
+    let original = session.client_state.views[&parent].location.buffer;
     session.open_file_layer(parent, "note.txt", 0).unwrap();
-    let layer = session.focus;
-    let copy = session.views[&layer].location.buffer;
+    let layer = session.client_state.focus;
+    let copy = session.client_state.views[&layer].location.buffer;
     assert_ne!(original, copy);
     for key in ["i", "!", "Esc"] {
         session.input(key);
@@ -103,7 +109,7 @@ fn separate_file_layers_keep_local_edits_when_the_same_file_changes() {
         contents(session, original) == "external\n"
     });
     assert_eq!(contents(&session, copy), "!original\n");
-    assert_eq!(session.focus, layer);
+    assert_eq!(session.client_state.focus, layer);
     session.input("u");
     wait_until(&mut session, |session| {
         contents(session, copy) == "external\n"
@@ -115,8 +121,8 @@ fn write_quit_retains_edits_when_the_file_has_changed_on_disk() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "original\n");
     let mut session = fixture.session(&[path.clone()]);
-    let view = session.focus;
-    let buffer = session.views[&view].location.buffer;
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
     session.execute_command("text.insert", Value::Null).unwrap();
     session.input("!");
     session.execute_command("text.escape", Value::Null).unwrap();
@@ -133,8 +139,8 @@ fn write_quit_retains_edits_when_the_file_has_changed_on_disk() {
     let error = session.command("wq").unwrap_err();
     assert!(format!("{error:#}").contains("file changed on disk"));
     assert_eq!(fs::read_to_string(path).unwrap(), "external\n");
-    assert_eq!(session.focus, view);
-    assert_eq!(session.views[&view].location.buffer, buffer);
+    assert_eq!(session.client_state.focus, view);
+    assert_eq!(session.client_state.views[&view].location.buffer, buffer);
     assert_eq!(contents(&session, buffer), "!original\n");
     assert!(session.modified());
 }
@@ -144,13 +150,15 @@ fn saving_a_stale_file_layer_preserves_the_other_buffers_write() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "original\n");
     let mut session = fixture.session(&[path.clone()]);
-    let parent = session.focus;
-    let buffer_id = session.views[&parent].location.buffer;
+    let parent = session.client_state.focus;
+    let buffer_id = session.client_state.views[&parent].location.buffer;
     session.execute_command("text.insert", Value::Null).unwrap();
     session.input("a");
     session.execute_command("text.escape", Value::Null).unwrap();
     session.open_file_layer(parent, "note.txt", 0).unwrap();
-    let layer_buffer = session.views[&session.focus].location.buffer;
+    let layer_buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     assert_ne!(buffer_id, layer_buffer);
     session.execute_command("text.insert", Value::Null).unwrap();
     session.input("b");
@@ -200,10 +208,13 @@ fn hidden_files_continue_observing_external_changes() {
     let path = fixture.0.join("hidden.txt");
     fs::write(&path, "original\n").unwrap();
     let mut session = fixture.session(&[path.clone()]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.command("new").unwrap();
     assert!(
         session
+            .client_state
             .views
             .values()
             .all(|view| view.location.buffer != buffer)
@@ -214,8 +225,8 @@ fn hidden_files_continue_observing_external_changes() {
         contents(session, buffer) == "external\n"
     });
     session.command(&format!("buffer {buffer}")).unwrap();
-    let view = session.focus;
-    assert_eq!(session.views[&view].location.buffer, buffer);
+    let view = session.client_state.focus;
+    assert_eq!(session.client_state.views[&view].location.buffer, buffer);
     let snapshot = view_snapshot(&mut session, view);
     let line = &text_lines(&snapshot.content)[0];
     assert_eq!(line.line, 0);
@@ -228,7 +239,9 @@ fn saving_under_a_new_name_stops_observing_the_old_file() {
     let path = fixture.0.join("old.txt");
     fs::write(&path, "original\n").unwrap();
     let mut session = fixture.session(&[path.clone()]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     fs::write(&path, "old change\n").unwrap();
     session.command("w new.txt").unwrap();
     fs::write(&path, "obsolete\n").unwrap();
@@ -247,7 +260,9 @@ fn files_outside_the_workspace_are_observed() {
     let path = external.0.join("note.txt");
     fs::write(&path, "original\n").unwrap();
     let mut session = workspace.session(&[path.clone()]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     fs::write(&path, "external\n").unwrap();
     wait_until(&mut session, |session| {
         contents(session, buffer) == "external\n"

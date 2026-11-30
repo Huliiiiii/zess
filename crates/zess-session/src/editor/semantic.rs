@@ -195,26 +195,26 @@ fn layout_surface_rows(
 
 impl Session {
     fn layout_with_layers(&self) -> Vec<(RenderTarget, Rect)> {
-        if let Some(help) = &self.help {
+        if let Some(help) = &self.client_state.help {
             return vec![(
                 RenderTarget::View(help.view),
                 Rect {
                     x: 0,
                     y: 0,
-                    width: usize::from(self.width),
-                    height: usize::from(self.height.saturating_sub(1)),
+                    width: usize::from(self.client_state.width),
+                    height: usize::from(self.client_state.height.saturating_sub(1)),
                 },
             )];
         }
         let mut layout = Vec::new();
         for (mut target, mut rect) in self.visible_rectangles() {
             while let RenderTarget::View(parent) = target {
-                let Some(child) = self.views.child(parent) else {
+                let Some(child) = self.client_state.views.child(parent) else {
                     break;
                 };
-                if self.views.presentation(child) == LayerPresentation::Inline {
+                if self.client_state.views.presentation(child) == LayerPresentation::Inline {
                     layout.push((target, rect));
-                    let view = &self.views[&parent];
+                    let view = &self.client_state.views[&parent];
                     let index = view
                         .location
                         .selection
@@ -242,7 +242,7 @@ impl Session {
     }
 
     pub(super) fn view_metadata(&self, id: ViewId) -> (String, String, bool) {
-        let location = &self.views[&id].location;
+        let location = &self.client_state.views[&id].location;
         match &self.buffers[&location.buffer] {
             Buffer::Text(text) => (
                 "text".to_owned(),
@@ -252,7 +252,7 @@ impl Session {
                         Err(_) => zess_platform::display_absolute_path(&path.to_string_lossy())
                             .into_owned(),
                     })
-                    .unwrap_or_else(|| match self.views.layer_content(id) {
+                    .unwrap_or_else(|| match self.client_state.views.layer_content(id) {
                         Some(LayerContent::Draft { purpose }) => purpose.clone(),
                         _ => "[scratch]".into(),
                     }),
@@ -305,10 +305,10 @@ impl Session {
         };
         let (kind, _, _) = self.view_metadata(id);
         let mut options = self.effective_view_options(id, &kind);
-        if self.views.presentation(id) == LayerPresentation::Inline {
+        if self.client_state.views.presentation(id) == LayerPresentation::Inline {
             options["gutter"] = Value::Bool(false);
         }
-        let view = self.views.get_mut(&id).unwrap();
+        let view = self.client_state.views.get_mut(&id).unwrap();
         let body = ViewBody::new(
             area.width,
             area.height,
@@ -339,11 +339,11 @@ impl Session {
     }
 
     fn view_snapshot(&mut self, id: ViewId, area: Option<Rect>) -> ViewSnapshot {
-        let view = &self.views[&id];
+        let view = &self.client_state.views[&id];
         let buffer_id = view.location.buffer;
         let (kind, title, modified) = self.view_metadata(id);
         let mut options = self.effective_view_options(id, &kind);
-        if self.views.presentation(id) == LayerPresentation::Inline {
+        if self.client_state.views.presentation(id) == LayerPresentation::Inline {
             options["gutter"] = Value::Bool(false);
         }
         let key_scopes = self
@@ -353,7 +353,7 @@ impl Session {
             .map(str::to_owned)
             .collect();
         let command_buffer_kind = self.command_buffer_kind(id).map(str::to_owned);
-        let view = self.views.get_mut(&id).unwrap();
+        let view = self.client_state.views.get_mut(&id).unwrap();
         let display = &view.location.display;
         let status_name = options
             .get("statusline")
@@ -373,7 +373,7 @@ impl Session {
         let mut context = StatusContext {
             kind: kind.clone(),
             title: title.clone(),
-            active: self.focus == id,
+            active: self.client_state.focus == id,
             modified,
             loading: display.loading,
             plugin_status: display.status.clone(),
@@ -386,7 +386,7 @@ impl Session {
             ..StatusContext::default()
         };
         if kind == "git"
-            && let Some(patch) = &self.git_patch
+            && let Some(patch) = &self.client_state.git_patch
             && patch.targets_view(id, buffer_id)
         {
             context.loading = true;
@@ -534,7 +534,7 @@ impl Session {
                 match runtime.format_statusline(status_name, &context) {
                     Ok(line) => Some(line),
                     Err(error) => {
-                        self.message = format!("statusline: {error:#}");
+                        self.client_state.message = format!("statusline: {error:#}");
                         None
                     }
                 }
@@ -565,16 +565,16 @@ impl Session {
     }
 
     fn surface_geometry(&self, page: PageId, slot: &str, area: Rect) -> (usize, bool) {
-        let page_id = self.views.main(page);
+        let page_id = self.client_state.views.main(page);
         let soft_wrap = matches!(
-            &self.buffers[&self.views[&page_id].location.buffer],
+            &self.buffers[&self.client_state.views[&page_id].location.buffer],
             Buffer::Data { kind, .. } if kind == "files"
         ) && self
             .effective_view_options(page_id, "files")
             .get("preview-wrap")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let surface = self.views.surface(page, slot).unwrap();
+        let surface = self.client_state.views.surface(page, slot).unwrap();
         let height = area
             .height
             .saturating_sub(usize::from(!surface.header.is_empty() || surface.loading));
@@ -583,7 +583,7 @@ impl Session {
 
     pub(super) fn layout_preview_surface(&mut self, page: PageId, slot: &str, area: Rect) {
         let (height, soft_wrap) = self.surface_geometry(page, slot, area);
-        let surface = self.views.surface_mut(page, slot).unwrap();
+        let surface = self.client_state.views.surface_mut(page, slot).unwrap();
         let buffer = self.buffers.get_mut(&surface.buffer).unwrap();
         match buffer {
             Buffer::PreviewText { text, .. } => {
@@ -594,9 +594,9 @@ impl Session {
     }
 
     fn surface_snapshot(&mut self, page: PageId, slot: &str, area: Rect) -> SurfaceSnapshot {
-        let page_id = self.views.main(page);
+        let page_id = self.client_state.views.main(page);
         let (height, soft_wrap) = self.surface_geometry(page, slot, area);
-        let surface = self.views.surface_mut(page, slot).unwrap();
+        let surface = self.client_state.views.surface_mut(page, slot).unwrap();
         let width = area.width;
         let viewport = &mut surface.viewport;
         let mut metrics = None;
@@ -634,11 +634,16 @@ impl Session {
 
     pub fn snapshot(&mut self) -> SessionSnapshot {
         if let Err(error) = self.invalidate_prompt() {
-            self.message = format!("prompt: {error:#}");
+            self.client_state.message = format!("prompt: {error:#}");
         }
         self.synchronize_key_sequence();
         let targets = self.layout_with_layers();
-        let ids = self.views.iter().map(|(&id, _)| id).collect::<Vec<_>>();
+        let ids = self
+            .client_state
+            .views
+            .iter()
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
         let mut views = ids
             .into_iter()
             .map(|id| {
@@ -654,7 +659,12 @@ impl Session {
         let mut layout = Vec::new();
         for (target, area) in targets {
             let (view_id, page_id, slot_id, buffer_id) = match target {
-                RenderTarget::View(id) => (Some(id), None, None, self.views[&id].location.buffer),
+                RenderTarget::View(id) => (
+                    Some(id),
+                    None,
+                    None,
+                    self.client_state.views[&id].location.buffer,
+                ),
                 RenderTarget::Surface { page, slot } => {
                     let surface = self.surface_snapshot(page, &slot, area);
                     let id = (None, Some(surface.page_id), Some(slot), surface.buffer_id);
@@ -715,9 +725,13 @@ impl Session {
             views,
             surfaces,
             layout,
-            focused_view: self.views.contains_key(&self.focus).then_some(self.focus),
+            focused_view: self
+                .client_state
+                .views
+                .contains_key(&self.client_state.focus)
+                .then_some(self.client_state.focus),
             prompt,
-            status: self.message.clone(),
+            status: self.client_state.message.clone(),
             modified: self.modified(),
             buffers: self
                 .buffers
@@ -746,8 +760,8 @@ impl Session {
                     zess_protocol::BufferSummary { id, kind, modified }
                 })
                 .collect(),
-            workspace: self.client_workspace.clone(),
-            client_actions: self.client_actions.clone(),
+            workspace: self.client_state.client_workspace.clone(),
+            client_actions: self.client_state.client_actions.clone(),
         }
     }
 }

@@ -43,9 +43,11 @@ fn non_text_views_cannot_use_another_buffers_outline() {
                 session.command("git").unwrap();
                 settle(&mut session);
                 if kind == "diff" {
-                    session.focus_preview(session.focus).unwrap();
+                    session.focus_preview(session.client_state.focus).unwrap();
                     assert!(matches!(
-                        session.buffers[&session.views[&session.focus].location.buffer],
+                        session.buffers[&session.client_state.views[&session.client_state.focus]
+                            .location
+                            .buffer],
                         Buffer::PreviewDiff { .. }
                     ));
                 }
@@ -63,8 +65,8 @@ fn non_text_views_cannot_use_another_buffers_outline() {
             "help" => session.command("help").unwrap(),
             _ => unreachable!(),
         }
-        let focus = session.focus;
-        let buffer = session.views[&focus].location.buffer;
+        let focus = session.client_state.focus;
+        let buffer = session.client_state.views[&focus].location.buffer;
         let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
         {
             let (scopes, mode) = session.key_context();
@@ -80,16 +82,22 @@ fn non_text_views_cannot_use_another_buffers_outline() {
         }
         session.input("space");
         session.input("o");
-        assert_eq!(session.focus, focus, "{kind}");
-        assert_eq!(session.views[&focus].location.buffer, buffer, "{kind}");
+        assert_eq!(session.client_state.focus, focus, "{kind}");
+        assert_eq!(
+            session.client_state.views[&focus].location.buffer, buffer,
+            "{kind}"
+        );
         assert_eq!(
             session.buffers.keys().copied().collect::<HashSet<_>>(),
             buffers,
             "{kind}"
         );
         assert!(session.command("outline").is_err(), "{kind}");
-        assert_eq!(session.focus, focus, "{kind}");
-        assert_eq!(session.views[&focus].location.buffer, buffer, "{kind}");
+        assert_eq!(session.client_state.focus, focus, "{kind}");
+        assert_eq!(
+            session.client_state.views[&focus].location.buffer, buffer,
+            "{kind}"
+        );
         assert_eq!(
             session.buffers.keys().copied().collect::<HashSet<_>>(),
             buffers,
@@ -105,9 +113,16 @@ fn plain_text_cannot_open_an_outline() {
     fs::write(&path, "fn original() {}\n").unwrap();
     let mut session = fixture.session(&[path]);
     session.command("lang text").unwrap();
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     assert!(session.command("outline").is_err());
-    assert_eq!(session.views[&session.focus].location.buffer, buffer);
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .buffer,
+        buffer
+    );
 }
 
 #[test]
@@ -141,7 +156,10 @@ register-command "source-info" "Show text source"
         .unwrap();
     session.command("source-info").unwrap();
     assert_eq!(
-        session.views[&session.focus].location.display.title,
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .display
+            .title,
         path.to_string_lossy()
     );
 }
@@ -155,11 +173,11 @@ fn languages_with_no_symbols_can_open_an_outline() {
     session.input("space");
     session.input("o");
     assert!(matches!(
-        &session.buffers[&session.views[&session.focus].location.buffer],
+        &session.buffers[&session.client_state.views[&session.client_state.focus].location.buffer],
         Buffer::Data { kind, .. } if kind == "outline"
     ));
     assert!(
-        session.views[&session.focus]
+        session.client_state.views[&session.client_state.focus]
             .location
             .display
             .rows
@@ -181,22 +199,37 @@ fn snapshot_outlines_return_to_their_historical_source() {
         text: "// historical source\nfn historical() {}\n".into(),
     };
     session
-        .open_snapshot(session.focus, snapshot, SnapshotPresentation::Editor)
+        .open_snapshot(
+            session.client_state.focus,
+            snapshot,
+            SnapshotPresentation::Editor,
+        )
         .unwrap();
-    let source = session.views[&session.focus].location.buffer;
+    let source = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.command("outline").unwrap();
     assert_eq!(
-        session.views[&session.focus].location.display.rows[0].text,
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .display
+            .rows[0]
+            .text,
         "  function_item historical"
     );
     session.input("Enter");
-    assert_eq!(session.views[&session.focus].location.buffer, source);
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .buffer,
+        source
+    );
     let text = session
         .buffers
         .get_mut(&source)
         .and_then(Buffer::text)
         .unwrap();
-    assert_eq!(text.view(session.focus).cursor().0, 1);
+    assert_eq!(text.view(session.client_state.focus).cursor().0, 1);
 }
 
 #[test]
@@ -207,18 +240,20 @@ fn split_outlines_keep_their_source_when_another_text_view_gains_focus() {
     fs::write(&first, "fn original() {}\n").unwrap();
     fs::write(&second, "fn unrelated() {}\n").unwrap();
     let mut session = fixture.session(&[first]);
-    let source = session.views[&session.focus].location.buffer;
+    let source = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.command("outline").unwrap();
-    let outline = session.focus;
+    let outline = session.client_state.focus;
     session.command("vsplit").unwrap();
-    let cloned = session.focus;
+    let cloned = session.client_state.focus;
     session.focus_view(outline).unwrap();
     let unrelated = session.load_file(&second).unwrap();
     session.switch_buffer(unrelated).unwrap();
     session.focus_view(cloned).unwrap();
     session.dispatch(cloned, "refresh", Value::Null).unwrap();
     assert_eq!(
-        session.views[&cloned]
+        session.client_state.views[&cloned]
             .location
             .display
             .rows
@@ -228,8 +263,16 @@ fn split_outlines_keep_their_source_when_another_text_view_gains_focus() {
         ["  function_item original"]
     );
     session.input("Enter");
-    assert_eq!(session.views[&session.focus].location.buffer, source);
-    assert_eq!(session.views[&outline].location.buffer, unrelated);
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .buffer,
+        source
+    );
+    assert_eq!(
+        session.client_state.views[&outline].location.buffer,
+        unrelated
+    );
 }
 
 #[test]
@@ -237,21 +280,25 @@ fn an_outline_keeps_its_rows_until_reloaded_source_syntax_is_available() {
     let fixture = Fixture::new();
     let path = fixture.write("example.rs", "fn original() {}\n");
     let mut session = fixture.session(&[path.clone()]);
-    let source = session.views[&session.focus].location.buffer;
+    let source = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.command("outline").unwrap();
-    let outline = session.focus;
+    let outline = session.client_state.focus;
 
     fs::write(path, "fn revised() {}\n").unwrap();
     session.reload_document(source).unwrap();
     assert_eq!(
-        session.views[&outline].location.display.rows[0].text,
+        session.client_state.views[&outline].location.display.rows[0].text,
         "  function_item original"
     );
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         session.tick();
-        if session.views[&outline].location.display.rows[0].text == "  function_item revised" {
+        if session.client_state.views[&outline].location.display.rows[0].text
+            == "  function_item revised"
+        {
             break;
         }
         assert!(Instant::now() < deadline);

@@ -40,26 +40,28 @@ impl Session {
         request: zess_git::PatchRequest,
     ) -> Result<()> {
         anyhow::ensure!(
-            self.git_patch.is_none(),
+            self.client_state.git_patch.is_none(),
             "a Git index update is already running"
         );
         // Reject unsupported or empty selections before starting an index operation.
         zess_git::patch::RawPatch::parse(&request.raw)?.selection(request.side, &request.rows)?;
         let task = self.services.borrow().start_patch(request)?;
-        self.git_patch = Some(PendingPatch {
-            operation_id: self.current_operation.clone(),
+        self.client_state.git_patch = Some(PendingPatch {
+            operation_id: self.client_state.current_operation.clone(),
             target,
             command: task.command(),
             task,
         });
-        if let Some(operation_id) = &self.current_operation {
-            self.pending_operations.insert(operation_id.clone());
+        if let Some(operation_id) = &self.client_state.current_operation {
+            self.client_state
+                .pending_operations
+                .insert(operation_id.clone());
         }
         Ok(())
     }
 
     pub(super) fn poll_git_patch(&mut self) -> bool {
-        let Some(pending) = &mut self.git_patch else {
+        let Some(pending) = &mut self.client_state.git_patch else {
             return false;
         };
         let Some(result) = pending.task.poll() else {
@@ -71,11 +73,11 @@ impl Session {
             if let PatchTarget::Subscription { buffer } = pending.target
                 && let Err(error) = self.dispatch_patch_page(buffer, "render")
             {
-                self.message = format!("Git patch status: {error:#}");
+                self.client_state.message = format!("Git patch status: {error:#}");
             }
             return true;
         };
-        let pending = self.git_patch.take().unwrap();
+        let pending = self.client_state.git_patch.take().unwrap();
         if let Some(operation_id) = pending.operation_id {
             let outcome = match &result {
                 Ok(()) => zess_protocol::CommandOutcome::Applied,
@@ -92,6 +94,7 @@ impl Session {
         let refresh = match pending.target {
             PatchTarget::View { source, buffer }
                 if self
+                    .client_state
                     .views
                     .get(&source)
                     .is_some_and(|view| view.location.buffer == buffer) =>
@@ -102,10 +105,10 @@ impl Session {
             PatchTarget::View { .. } => Ok(()),
         };
         if let Err(error) = refresh {
-            self.message = format!("{message}; refresh: {error:#}");
+            self.client_state.message = format!("{message}; refresh: {error:#}");
             return true;
         }
-        self.message = message;
+        self.client_state.message = message;
         true
     }
 }

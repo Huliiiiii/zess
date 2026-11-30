@@ -63,28 +63,34 @@ impl View {
 impl Session {
     pub(super) fn data_command(&mut self, id: ViewId, command: DataCommand) -> Result<()> {
         if !matches!(
-            self.buffers[&self.views[&id].location.buffer],
+            self.buffers[&self.client_state.views[&id].location.buffer],
             Buffer::Data { .. } | Buffer::Items { .. }
         ) {
             bail!("command requires an item buffer");
         }
         if command == DataCommand::GotoWord {
-            anyhow::ensure!(id == self.focus, "item jump requires the focused view");
+            anyhow::ensure!(
+                id == self.client_state.focus,
+                "item jump requires the focused view"
+            );
             return self.start_item_jump();
         }
         if command == DataCommand::SelectRegister {
-            self.views.get_mut(&id).unwrap().register = RegisterInput::Selecting;
+            self.client_state.views.get_mut(&id).unwrap().register = RegisterInput::Selecting;
             return Ok(());
         }
         if command == DataCommand::Filter {
-            anyhow::ensure!(id == self.focus, "item filter requires the focused view");
+            anyhow::ensure!(
+                id == self.client_state.focus,
+                "item filter requires the focused view"
+            );
             self.set_mode(id, "filter")?;
             return Ok(());
         }
         if command == DataCommand::Refresh {
             return self.dispatch(id, "refresh", Value::Null);
         }
-        let view = self.views.get_mut(&id).unwrap();
+        let view = self.client_state.views.get_mut(&id).unwrap();
         view.jump = None;
         view.location.scroll_mode = ScrollMode::FollowSelection;
         let count = std::mem::take(&mut view.count).value();
@@ -225,7 +231,11 @@ impl Session {
 
 impl Session {
     fn start_item_jump(&mut self) -> Result<()> {
-        let view = self.views.get_mut(&self.focus).unwrap();
+        let view = self
+            .client_state
+            .views
+            .get_mut(&self.client_state.focus)
+            .unwrap();
         view.count.clear();
         view.jump = zess_ui::ItemJump::new(
             view.location
@@ -240,7 +250,11 @@ impl Session {
     }
 
     pub(super) fn item_jump_input(&mut self, key: &str) -> Result<()> {
-        let view = self.views.get_mut(&self.focus).unwrap();
+        let view = self
+            .client_state
+            .views
+            .get_mut(&self.client_state.focus)
+            .unwrap();
         let target = match view.jump.take().unwrap().input(key) {
             zess_ui::JumpInput::Selected(target) => target,
             zess_ui::JumpInput::Waiting(jump) => {
@@ -270,7 +284,7 @@ impl Session {
         view.location.selection.primary = Some(target.clone());
         view.location.scroll_mode = ScrollMode::FollowSelection;
         self.dispatch(
-            self.focus,
+            self.client_state.focus,
             "select",
             serde_json::to_value(SelectionChange {
                 navigation: Some(ItemNavigation::Jump),

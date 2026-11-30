@@ -130,7 +130,7 @@ impl Session {
             match watch.poll(text, &mut services) {
                 Ok(updated) => changed |= updated,
                 Err(error) => {
-                    self.message = format!("file reload: {error:#}");
+                    self.client_state.message = format!("file reload: {error:#}");
                     changed = true;
                 }
             }

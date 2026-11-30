@@ -3,7 +3,9 @@ use super::*;
 fn pasted(session: &mut Session) -> String {
     session.command("new").unwrap();
     session.input("p");
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("new did not open a text buffer");
     };
@@ -15,7 +17,9 @@ fn replaced_lines(session: &mut Session) -> String {
     for key in ["i", "x", "Enter", "x", "Esc", "%", "A-s", "R"] {
         session.input(key);
     }
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("new did not open a text buffer");
     };
@@ -37,7 +41,11 @@ fn explicitly_selected_unnamed_register_is_shared_with_text() {
         settle(&mut session);
         session.command("files.right").unwrap();
         settle(&mut session);
-        let view = session.views.get_mut(&session.focus).unwrap();
+        let view = session
+            .client_state
+            .views
+            .get_mut(&session.client_state.focus)
+            .unwrap();
         view.location.selection = ItemSelection {
             primary: Some("folder/file.txt".into()),
             selected: vec!["folder/file.txt".into()],
@@ -119,7 +127,9 @@ fn configured_yank_register_applies_after_reload_and_explicit_registers_take_pri
     for key in ["\"", "a", "p"] {
         session.input(key);
     }
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("new did not open a text buffer");
     };
@@ -181,7 +191,9 @@ fn a_named_register_is_used_for_one_command_and_shared_with_text() {
     for key in ["\"", "a", "p"] {
         session.input(key);
     }
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("new did not open a text buffer");
     };
@@ -198,7 +210,7 @@ fn cancelling_register_selection_discards_the_count_and_keeps_select_mode() {
         session.input(key);
     }
     assert!(session.command_count().is_empty());
-    let view = &session.views[&session.focus];
+    let view = &session.client_state.views[&session.client_state.focus];
     assert!(matches!(view.register, RegisterInput::None));
     assert!(view.location.mode == ViewMode::Select);
 }
@@ -215,20 +227,22 @@ fn choosing_a_digit_register_preserves_the_count_until_the_command() {
     }
     assert_eq!(session.command_count().value(), Some(3));
     assert!(matches!(
-        session.views[&session.focus].register,
+        session.client_state.views[&session.client_state.focus].register,
         RegisterInput::Selected('2')
     ));
     session.input("p");
     assert!(session.command_count().is_empty());
     assert!(matches!(
-        session.views[&session.focus].register,
+        session.client_state.views[&session.client_state.focus].register,
         RegisterInput::None
     ));
     session.command("new").unwrap();
     for key in ["\"", "2", "p"] {
         session.input(key);
     }
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
         panic!("new did not open a text buffer");
     };
@@ -245,7 +259,12 @@ fn a_failed_command_discards_the_selected_register() {
     for key in ["\"", "#", "y", "p"] {
         session.input(key);
     }
-    assert!(session.message.contains("does not support writing"));
+    assert!(
+        session
+            .client_state
+            .message
+            .contains("does not support writing")
+    );
     for key in ["\"", "\"", "y", "p"] {
         session.input(key);
     }
@@ -261,8 +280,9 @@ fn content_yanks_copy_all_selected_files_to_the_system_clipboard() {
     session.command("files").unwrap();
     settle(&mut session);
     session
+        .client_state
         .views
-        .get_mut(&session.focus)
+        .get_mut(&session.client_state.focus)
         .unwrap()
         .location
         .selection = ItemSelection {
@@ -327,8 +347,9 @@ fn diff_yanks_copy_the_working_changes_from_head() {
     session.command("files").unwrap();
     settle(&mut session);
     session
+        .client_state
         .views
-        .get_mut(&session.focus)
+        .get_mut(&session.client_state.focus)
         .unwrap()
         .location
         .selection = ItemSelection {
@@ -358,7 +379,12 @@ fn a_read_only_content_yank_does_not_discard_a_later_clipboard_yank() {
     for key in ["\"", "#", "y", "f"] {
         session.input(key);
     }
-    assert!(session.message.contains("does not support writing"));
+    assert!(
+        session
+            .client_state
+            .message
+            .contains("does not support writing")
+    );
     for key in ["\"", "+", "y", "n"] {
         session.input(key);
     }
@@ -405,7 +431,7 @@ map-modal "deferred-yank" "y" "deferred.yank"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.command("deferred").unwrap();
     for key in ["\"", "+", "y", "\"", "*"] {
         session.input(key);
@@ -427,7 +453,7 @@ fn script_commands_can_yank_through_the_shared_host_request() {
     let config = fixture.0.join("config.w");
     fs::write(&config, "register-command \"custom-yank\" \"Yank values\"\n  lambda : argument\n    request-yank : list \"custom\" \"values\"\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.command("custom-yank").unwrap();
     assert_eq!(replaced_lines(&mut session), "custom\nvalues");
 }

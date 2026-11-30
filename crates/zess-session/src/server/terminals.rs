@@ -1,0 +1,169 @@
+use std::collections::HashMap;
+
+use anyhow::Result;
+use zess_protocol::{ServerInstanceId, ServerMessage, workspace_view::WorkspaceView};
+
+use super::{Connection, ConnectionRole, OperationTable, PublishedState, publish_resources};
+use crate::Session;
+
+pub(super) struct Terminal {
+    pub(super) published: PublishedState,
+    pub(super) context_epoch: u64,
+    pub(super) workspace_view: Option<WorkspaceView>,
+    pub(super) opened_paths: bool,
+}
+
+pub(super) struct Terminals {
+    clients: HashMap<String, Terminal>,
+    last_workspace_view: Option<WorkspaceView>,
+    next_context_epoch: u64,
+    binding_revision: (u64, u64),
+}
+
+impl Terminals {
+    pub(super) fn new(session: &Session, context_epoch: u64) -> Self {
+        Self {
+            clients: HashMap::new(),
+            last_workspace_view: None,
+            next_context_epoch: context_epoch,
+            binding_revision: session.binding_revision(),
+        }
+    }
+
+    pub(super) fn get_mut(&mut self, client: &str) -> Option<&mut Terminal> {
+        self.clients.get_mut(client)
+    }
+
+    pub(super) fn attach(
+        &mut self,
+        session: &mut Session,
+        client: &str,
+        server_instance: &ServerInstanceId,
+        another_attached: bool,
+    ) -> &mut Terminal {
+        self.clients.entry(client.to_owned()).or_insert_with(|| {
+            let mut workspace_view = if another_attached {
+                None
+            } else {
+                self.last_workspace_view.clone()
+            };
+            if let Some(view) = &mut workspace_view
+                && let Some(layer) = view.page_document.take()
+            {
+                if let Some(panes) = &mut view.text_panes {
+                    panes.replace_buffer(layer.buffer_id, layer.previous.buffer_id);
+                }
+                view.documents
+                    .retain(|document| document.buffer_id != layer.buffer_id);
+            }
+            let restore_buffer = workspace_view
+                .as_ref()
+                .and_then(|view| view.text_panes.as_ref())
+                .map(|panes| panes.active().buffer_id);
+            session.select_client(client, restore_buffer);
+            let terminal = Terminal {
+                published: PublishedState::new(session, server_instance.clone()),
+                context_epoch: self.next_context_epoch,
+                workspace_view,
+                opened_paths: false,
+            };
+            self.next_context_epoch += 1;
+            terminal
+        })
+    }
+
+    pub(super) fn disconnect(
+        &mut self,
+        connection: Connection,
+        session: &mut Session,
+        operations: &OperationTable,
+        remaining: &[Connection],
+    ) -> bool {
+        let Some(client) = connection.role.client() else {
+            return false;
+        };
+        session.select_client(client, None);
+        let workspace_view = self.clients[client].workspace_view.as_ref();
+        connection.detach_resources(session, workspace_view, |id| {
+            operations.retains_page_document(id)
+        });
+        if !remaining.iter().any(|other| other.role.attached()) {
+            self.last_workspace_view = workspace_view.cloned();
+        }
+        true
+    }
+
+    pub(super) fn publish_updates(
+        &mut self,
+        session: &mut Session,
+        connections: &mut [Connection],
+        operations: &mut OperationTable,
+        mut refresh_documents: bool,
+    ) -> Result<()> {
+        for output in session.poll_plugin_operations() {
+            if let Some((owner, _)) = output
+                .completed_operations
+                .first()
+                .and_then(|result| result.operation_id.rsplit_once(':'))
+                && self.clients.contains_key(owner)
+            {
+                session.select_client(owner, None);
+                session.apply_plugin_operation(output);
+                refresh_documents = true;
+            }
+        }
+        let shared = session.poll_shared_changes();
+        let revision = session.binding_revision();
+        let bindings_changed = revision != self.binding_revision;
+        self.binding_revision = revision;
+        for client in self.clients.keys() {
+            session.select_client(client, None);
+            refresh_documents |= session.tick_client(&shared);
+        }
+        for (client, terminal) in &mut self.clients {
+            session.select_client(client, None);
+            let connection = connections.iter_mut().find(|connection| {
+                matches!(&connection.role, ConnectionRole::Attached { client: owner } if owner == client)
+            });
+            let mut connection = connection;
+            let mut changed = refresh_documents;
+            if let Some(connection) = connection.as_deref_mut() {
+                if bindings_changed {
+                    connection.send(&ServerMessage::Bindings(session.binding_catalog()))?;
+                }
+                changed |= connection.send_clipboard_effects(session)?;
+                if connection.terminal_focus.take_refresh() {
+                    session.refresh_resource_projections();
+                    changed = true;
+                }
+                publish_resources(session, Some(connection))?;
+            } else {
+                publish_resources(session, None)?;
+            }
+            let completed = session.take_operation_completions();
+            if changed || !completed.is_empty() {
+                let delta = terminal.published.refresh(session);
+                if let Some(connection) = connection.as_deref_mut() {
+                    if let Some(delta) = &delta {
+                        connection.send(delta)?;
+                    }
+                    connection.publish_documents(session)?;
+                }
+            }
+            for (token, outcome) in completed {
+                if let Some((owner, request_id, result)) =
+                    operations.complete(&token, outcome, terminal.published.revision)
+                    && owner == client
+                    && let Some(connection) = connection.as_deref_mut()
+                {
+                    connection.send(&ServerMessage::CommandResult {
+                        request_id,
+                        server_instance: terminal.published.server_instance.clone(),
+                        result,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

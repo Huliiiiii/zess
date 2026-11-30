@@ -259,7 +259,7 @@ impl Session {
     ) -> Result<()> {
         let command = match action {
             NativeAction::Text(command) => {
-                if origin != self.focus
+                if origin != self.client_state.focus
                     && matches!(
                         command,
                         TextCommand::GotoWord
@@ -282,7 +282,7 @@ impl Session {
                 {
                     bail!("text input requires the focused view");
                 }
-                let buffer = self.views[&origin].location.buffer;
+                let buffer = self.client_state.views[&origin].location.buffer;
                 let effect = self
                     .buffers
                     .get_mut(&buffer)
@@ -293,7 +293,7 @@ impl Session {
             }
             NativeAction::Prompt(command) => {
                 anyhow::ensure!(
-                    origin == self.focus,
+                    origin == self.client_state.focus,
                     "prompt commands require the focused view"
                 );
                 return self.prompt_command(command, &argument);
@@ -301,13 +301,13 @@ impl Session {
             NativeAction::Data(command) => return self.data_command(origin, command),
             NativeAction::Help(command) => {
                 anyhow::ensure!(
-                    origin == self.focus,
+                    origin == self.client_state.focus,
                     "help interaction requires the focused view"
                 );
                 return self.help_command(command);
             }
             NativeAction::Preview(command) => {
-                if origin != self.focus
+                if origin != self.client_state.focus
                     && matches!(
                         command,
                         PreviewCommand::DiffSearchForward | PreviewCommand::DiffSearchBackward
@@ -346,7 +346,7 @@ impl Session {
                 };
             }
             NativeAction::Count(digit) => {
-                let view = self.views.get_mut(&origin).unwrap();
+                let view = self.client_state.views.get_mut(&origin).unwrap();
                 if !matches!(
                     self.buffers[&view.location.buffer],
                     Buffer::Data { .. } | Buffer::Items { .. }
@@ -361,7 +361,7 @@ impl Session {
         if command == EditorCommand::BrowserOpenSource {
             return self.open_browser_source(origin, argument);
         }
-        if origin != self.focus
+        if origin != self.client_state.focus
             && matches!(
                 command,
                 EditorCommand::CommandPrompt
@@ -392,7 +392,7 @@ impl Session {
                 bail!("conflict resolution requires a conflicting document in the client");
             }
             EditorCommand::CommandPrompt | EditorCommand::WorkspaceSearch => {
-                self.prompt = Some(Prompt {
+                self.client_state.prompt = Some(Prompt {
                     kind: if command == EditorCommand::WorkspaceSearch {
                         PromptKind::WorkspaceSearch
                     } else {
@@ -400,8 +400,10 @@ impl Session {
                     },
                     text: String::new(),
                     target: super::PromptTarget {
-                        view: self.focus,
-                        buffer: self.views[&self.focus].location.buffer,
+                        view: self.client_state.focus,
+                        buffer: self.client_state.views[&self.client_state.focus]
+                            .location
+                            .buffer,
                     },
                     completion: None,
                     error: None,
@@ -411,8 +413,13 @@ impl Session {
             EditorCommand::CloseWorkspaceSearch => self.close_workspace_search(origin)?,
             EditorCommand::Help => self.show_help(),
             EditorCommand::KeySequenceCancel => {
-                self.key_sequence.clear();
-                self.views.get_mut(&self.focus).unwrap().count.clear();
+                self.client_state.key_sequence.clear();
+                self.client_state
+                    .views
+                    .get_mut(&self.client_state.focus)
+                    .unwrap()
+                    .count
+                    .clear();
             }
             EditorCommand::FocusLeft => self.focus_direction(ViewDirection::Left)?,
             EditorCommand::FocusDown => self.focus_direction(ViewDirection::Down)?,
@@ -425,38 +432,45 @@ impl Session {
             EditorCommand::Quit => self.close_view_from(origin, false)?,
             EditorCommand::QuitForce => self.close_view_from(origin, true)?,
             EditorCommand::Write => {
-                let buffer = self.views[&origin].location.buffer;
-                let file_layer =
-                    matches!(self.views.layer_content(origin), Some(LayerContent::File));
+                let buffer = self.client_state.views[&origin].location.buffer;
+                let file_layer = matches!(
+                    self.client_state.views.layer_content(origin),
+                    Some(LayerContent::File)
+                );
                 match self.buffers.get_mut(&buffer).unwrap() {
-                    Buffer::Text(_) if self.views.parent(origin).is_some() && !file_layer => {
+                    Buffer::Text(_)
+                        if self.client_state.views.parent(origin).is_some() && !file_layer =>
+                    {
                         self.close_view_from(origin, false)?
                     }
                     Buffer::Text(text) => {
                         let path = (!argument.is_empty()).then(|| self.workspace.join(argument));
                         text.save(path.as_deref())?;
-                        self.operation_outcome = Some(zess_protocol::CommandOutcome::Saved {
-                            buffer_id: buffer,
-                            version: text.document_version(),
-                        });
+                        self.client_state.operation_outcome =
+                            Some(zess_protocol::CommandOutcome::Saved {
+                                buffer_id: buffer,
+                                version: text.document_version(),
+                            });
                         self.services.borrow_mut().invalidate_fs();
-                        self.message = format!("{} written", text.path().unwrap().display());
+                        self.client_state.message =
+                            format!("{} written", text.path().unwrap().display());
                     }
                     Buffer::Data { .. } => self.dispatch(origin, "save", Value::Null)?,
                     _ => bail!("buffer is read only"),
                 }
                 if let Err(error) = self.rebind_file_watch(buffer) {
-                    self.message = format!("buffer saved; file watch: {error:#}");
+                    self.client_state.message = format!("buffer saved; file watch: {error:#}");
                 }
             }
             EditorCommand::WriteQuit => {
-                let original_buffer = self.views[&origin].location.buffer;
+                let original_buffer = self.client_state.views[&origin].location.buffer;
                 self.native_command(
                     origin,
                     NativeAction::Editor(EditorCommand::Write),
                     json!({"argument": argument}),
                 )?;
                 if self
+                    .client_state
                     .views
                     .get(&origin)
                     .is_some_and(|view| view.location.buffer == original_buffer)
@@ -479,14 +493,14 @@ impl Session {
             EditorCommand::BufferNext | EditorCommand::BufferPrevious => {
                 self.ensure_buffer_switch_allowed(origin)?;
                 let owner = self.preview_source(origin).unwrap_or(origin);
-                self.close_plugin_navigation(self.views.page_id(owner), false)?;
+                self.close_plugin_navigation(self.client_state.views.page_id(owner), false)?;
                 let ids = self
                     .buffers
                     .keys()
                     .copied()
                     .filter(|id| self.is_switchable_buffer(*id))
                     .collect::<Vec<_>>();
-                let buffer = self.views[&owner].location.buffer;
+                let buffer = self.client_state.views[&owner].location.buffer;
                 let next = if command == EditorCommand::BufferPrevious {
                     ids.iter().rev().find(|&&id| id < buffer).or(ids.last())
                 } else {
@@ -504,7 +518,7 @@ impl Session {
                 self.switch_buffer_with(origin, id, Value::Null)?;
             }
             EditorCommand::Buffers => {
-                self.message = self
+                self.client_state.message = self
                     .buffers
                     .keys()
                     .filter(|id| self.is_switchable_buffer(**id))
@@ -513,22 +527,22 @@ impl Session {
                     .join(" ")
             }
             EditorCommand::SetLanguage => {
-                let buffer = self.views[&origin].location.buffer;
+                let buffer = self.client_state.views[&origin].location.buffer;
                 self.set_document_language(buffer, argument)?;
             }
             EditorCommand::Reload => {
-                let buffer = self.views[&origin].location.buffer;
+                let buffer = self.client_state.views[&origin].location.buffer;
                 let Some(Buffer::Text(text)) = self.buffers.get_mut(&buffer) else {
                     bail!("command requires a file buffer");
                 };
                 text.reload(origin)?;
                 self.rebind_file_watch(buffer)?;
                 self.services.borrow_mut().invalidate_fs();
-                self.message = "File reloaded".into();
+                self.client_state.message = "File reloaded".into();
                 self.refresh_context_plugins()?;
             }
             EditorCommand::ConfigReload => {
-                self.message.clear();
+                self.client_state.message.clear();
                 if self.plugin_buffers().any(|(kind, modified)| {
                     modified
                         && !self
@@ -540,45 +554,17 @@ impl Session {
                 }
                 self.reload()?;
                 let resource_refresh = self.reload_resource_pages();
-                self.cancel_input_context()
-                    .context("could not reset input after installing the configuration")?;
-                let ids = self
-                    .views
-                    .iter()
-                    .filter_map(|(id, view)| {
-                        matches!(self.buffers[&view.location.buffer], Buffer::Data { .. })
-                            .then_some(*id)
-                    })
-                    .collect::<Vec<_>>();
-                for id in ids {
-                    let Some(kind) = self
-                        .views
-                        .get(&id)
-                        .and_then(|view| self.buffers[&view.location.buffer].plugin_kind())
-                    else {
-                        continue;
-                    };
-                    let refreshed = if self
-                        .scripts
-                        .as_ref()
-                        .is_some_and(|runtime| runtime.is_native_buffer(kind))
-                    {
-                        self.dispatch(id, "render", Value::Null)
-                    } else {
-                        self.reinitialize_plugin_view(id)
-                    };
-                    refreshed
-                        .context("could not refresh a view after installing the configuration")?;
-                }
+                self.reconfigure_client_views()?;
                 self.emit_event("reload", json!({"generation":self.generation}))
                     .context("reload hook failed after installing the configuration")?;
                 resource_refresh?;
-                if self.message.is_empty() {
-                    self.message = "user plugins reloaded".into();
+                if self.client_state.message.is_empty() {
+                    self.client_state.message = "user plugins reloaded".into();
                 }
-                if self.current_operation.is_some() {
-                    let message = std::mem::take(&mut self.message);
-                    self.operation_outcome
+                if self.client_state.current_operation.is_some() {
+                    let message = std::mem::take(&mut self.client_state.message);
+                    self.client_state
+                        .operation_outcome
                         .get_or_insert(zess_protocol::CommandOutcome::Message { message });
                 }
             }
@@ -605,7 +591,7 @@ impl Session {
         owner: ViewId,
         command: Result<CommandOutput>,
     ) -> Result<()> {
-        self.views.get_mut(&owner).unwrap().jump = None;
+        self.client_state.views.get_mut(&owner).unwrap().jump = None;
         let result = (|| -> Result<bool> {
             Ok(match command? {
                 CommandOutput::Native { name, argument }
@@ -633,14 +619,14 @@ impl Session {
                 CommandOutput::Value(value) => {
                     self.cancel_text_command(owner);
                     if !value.is_null() {
-                        self.message = value.to_string();
+                        self.client_state.message = value.to_string();
                     }
                     false
                 }
             })
         })();
         if !matches!(result, Ok(true))
-            && let Some(view) = self.views.get_mut(&owner)
+            && let Some(view) = self.client_state.views.get_mut(&owner)
         {
             view.count.clear();
             view.register = RegisterInput::None;
@@ -650,6 +636,6 @@ impl Session {
 
     pub(super) fn execute_command(&mut self, name: &str, argument: Value) -> Result<()> {
         let command = self.resolve_command(name, &argument);
-        self.execute_view_command(self.focus, command)
+        self.execute_view_command(self.client_state.focus, command)
     }
 }

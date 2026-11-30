@@ -41,7 +41,9 @@ fn plain_text_sessions_remain_editable_when_the_syntax_runtime_is_invalid() {
     assert_eq!(lines[0].text, "!plain text");
     session.command("lang rust").unwrap();
     session.snapshot();
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let deadline = Instant::now() + Duration::from_secs(5);
     while session.document(buffer).unwrap().syntax_error().is_none() {
         assert!(Instant::now() < deadline);
@@ -64,17 +66,17 @@ fn language_command_shows_and_changes_the_current_language() {
     let mut session = fixture.session(&[path]);
 
     session.command("set-language").unwrap();
-    assert_eq!(session.message, "rust");
+    assert_eq!(session.client_state.message, "rust");
     session.command("lang wisp").unwrap();
     session.command("set-language").unwrap();
-    assert_eq!(session.message, "wisp");
+    assert_eq!(session.client_state.message, "wisp");
     let error = session.command("lang unknown-language").unwrap_err();
     assert_eq!(error.to_string(), "unknown language \"unknown-language\"");
     session.command("lang").unwrap();
-    assert_eq!(session.message, "wisp");
+    assert_eq!(session.client_state.message, "wisp");
     session.command("set-language text").unwrap();
     session.command("lang").unwrap();
-    assert_eq!(session.message, "text");
+    assert_eq!(session.client_state.message, "text");
 }
 
 #[test]
@@ -108,10 +110,10 @@ fn script_actions_use_the_language_command() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.command("choose-language rust").unwrap();
     session.command("lang").unwrap();
-    assert_eq!(session.message, "rust");
+    assert_eq!(session.client_state.message, "rust");
 }
 
 #[test]
@@ -129,11 +131,11 @@ register-command-alias "choose" "choose-language"
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    let view_id = session.focus;
-    let buffer_id = session.views[&view_id].location.buffer;
+    let view_id = session.client_state.focus;
+    let buffer_id = session.client_state.views[&view_id].location.buffer;
     session.command("vsplit").unwrap();
     session.command("new").unwrap();
-    let focused = session.focus;
+    let focused = session.client_state.focus;
     let invoke = |argument| CommandAction::Invoke {
         target: CommandTarget::View { view_id, buffer_id },
         name: "choose".into(),
@@ -176,9 +178,9 @@ register-command-alias "choose" "choose-language"
             message: "rust".into()
         })
     );
-    assert_eq!(session.focus, focused);
+    assert_eq!(session.client_state.focus, focused);
     session.command("lang").unwrap();
-    assert_eq!(session.message, "text");
+    assert_eq!(session.client_state.message, "text");
 
     session.focus_view(view_id).unwrap();
     session.command("new").unwrap();
@@ -187,14 +189,16 @@ register-command-alias "choose" "choose-language"
         Some(CommandOutcome::Failed { .. })
     ));
     session.command("lang").unwrap();
-    assert_eq!(session.message, "text");
+    assert_eq!(session.client_state.message, "text");
 }
 
 #[test]
 fn language_command_supports_read_only_text_and_rejects_non_text_buffers() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     session.buffers.insert(
         buffer,
         Buffer::PreviewText {
@@ -205,7 +209,7 @@ fn language_command_supports_read_only_text_and_rejects_non_text_buffers() {
     );
     session.command("lang rust").unwrap();
     session.command("lang").unwrap();
-    assert_eq!(session.message, "rust");
+    assert_eq!(session.client_state.message, "rust");
 
     session.buffers.insert(
         buffer,

@@ -16,7 +16,7 @@ fn selection(path: &str) -> ItemSelection {
     }
 }
 
-fn page_input(generation: u64, path: &str) -> PageInput {
+pub(super) fn page_input(generation: u64, path: &str) -> PageInput {
     PageInput {
         generation,
         selection: selection(path),
@@ -31,7 +31,7 @@ fn page_input(generation: u64, path: &str) -> PageInput {
     }
 }
 
-fn git(server: &Server, arguments: &[&str]) -> String {
+pub(super) fn git(server: &Server, arguments: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
         .args(arguments)

@@ -66,7 +66,7 @@ fn send(stream: &mut UnixStream, request: DocumentRequest) {
     }
 }
 
-fn event(reader: &mut BufReader<UnixStream>) -> DocumentEvent {
+pub(super) fn event(reader: &mut BufReader<UnixStream>) -> DocumentEvent {
     let mut decoder = zess_protocol::document::DocumentStream::default();
     loop {
         if let ServerMessage::Document(part) = receive(reader)
@@ -455,4 +455,97 @@ fn saving_a_scratch_document_as_a_workspace_file_updates_its_path() {
         fs::read_to_string(path).unwrap(),
         "written in the workspace"
     );
+}
+
+#[test]
+fn concurrent_editors_share_document_versions_and_keep_separate_undo_groups() {
+    use zess_protocol::document::DocumentOrigin;
+
+    let server = Server::start("keep");
+    let path = server.root.join("shared");
+    fs::write(&path, "base").unwrap();
+    let files = vec![path.to_string_lossy().into_owned()];
+    let (mut first, mut first_reader, first_state, first_documents) =
+        attach_with_documents(&server, "first", files.clone(), true);
+    let (mut second, mut second_reader, second_state, second_documents) =
+        attach_with_documents(&server, "second", files, true);
+    let [initial] = first_documents.as_slice() else {
+        panic!("expected the shared document");
+    };
+    assert_eq!(second_documents, first_documents);
+    assert_ne!(first_state.focused_view, second_state.focused_view);
+    let buffer_id = initial.buffer_id;
+    let view_id = 7;
+    let edit = |sequence, base_version, position, text: &str| DocumentRequest::Edit {
+        buffer_id,
+        sequence,
+        base_version,
+        origin: Some(DocumentOrigin {
+            view_id,
+            selection: DocumentSelection {
+                ranges: vec![TextRange {
+                    anchor: position,
+                    head: position,
+                }],
+                primary: 0,
+            },
+        }),
+        changes: vec![DocumentChange {
+            start: position,
+            end: position,
+            insert: text.into(),
+        }],
+    };
+
+    send(&mut first, edit(1, initial.version, 4, " A"));
+    let DocumentEvent::Applied { version, .. } = event(&mut first_reader) else {
+        panic!("expected first edit receipt");
+    };
+    let DocumentEvent::Snapshot(current) = event(&mut second_reader) else {
+        panic!("expected publication to the second terminal");
+    };
+    assert_eq!(current.text, "base A");
+    assert_eq!(current.version, version);
+    assert_eq!(current.history.pending_view, None);
+
+    send(&mut first, DocumentRequest::Read { buffer_id });
+    let DocumentEvent::Snapshot(owned) = event(&mut first_reader) else {
+        panic!("expected the active editor's snapshot");
+    };
+    assert_eq!(owned.history.pending_view, Some(view_id));
+
+    send(&mut second, edit(1, initial.version, 4, " stale"));
+    let DocumentEvent::Conflict { current, .. } = event(&mut second_reader) else {
+        panic!("expected a stale-base conflict");
+    };
+    assert_eq!(current.text, "base A");
+    assert_eq!(current.version, version);
+
+    send(&mut second, edit(2, version, 6, " B"));
+    let DocumentEvent::Applied { version, .. } = event(&mut second_reader) else {
+        panic!("expected second edit receipt");
+    };
+    let DocumentEvent::Snapshot(edited) = event(&mut first_reader) else {
+        panic!("expected publication to the first terminal");
+    };
+    assert_eq!(edited.text, "base A B");
+    assert_eq!(edited.history.pending_view, None);
+
+    send(
+        &mut second,
+        DocumentRequest::History {
+            buffer_id,
+            sequence: 3,
+            base_version: version,
+            action: DocumentHistoryAction::Undo,
+        },
+    );
+    assert!(matches!(
+        event(&mut second_reader),
+        DocumentEvent::Applied { sequence: 3, .. }
+    ));
+    let DocumentEvent::Snapshot(undone) = event(&mut first_reader) else {
+        panic!("expected the shared undo");
+    };
+    assert_eq!(undone.text, "base A");
 }

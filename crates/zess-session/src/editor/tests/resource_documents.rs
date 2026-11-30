@@ -176,7 +176,9 @@ fn an_open_outline_refreshes_after_syntax_catches_up_to_document_edits() {
     let root = Fixture::new();
     let path = root.write("outline.rs", "fn original() {}\n");
     let mut session = root.session(&[path]);
-    let source = session.views[&session.focus].location.buffer;
+    let source = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let input = PageInput {
         generation: 0,
         selection: Default::default(),
@@ -262,7 +264,9 @@ fn closing_a_modified_fullscreen_file_preserves_the_original_document() {
     let root = Fixture::new();
     let path = root.write("notes", "original");
     let mut session = root.session(&[path]);
-    let original = session.views[&session.focus].location.buffer;
+    let original = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
 
     session.handle_resource(ResourceRequest::Subscribe {
         subscription_id: 9,
@@ -311,7 +315,12 @@ fn closing_a_modified_fullscreen_file_preserves_the_original_document() {
     assert_eq!(opened.line, 2);
     let copy = opened.buffer_id;
     assert_ne!(copy, original);
-    assert_eq!(session.views[&session.focus].location.buffer, original);
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .buffer,
+        original
+    );
     assert_eq!(session.document_snapshot(copy).unwrap().text, "original");
 
     session

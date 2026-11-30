@@ -451,29 +451,29 @@ impl Session {
     pub(super) fn create_page(&mut self, buffer: BufferId) -> ViewId {
         let view = self.new_view(buffer);
         let id = view.id;
-        self.views.create_page(view);
+        self.client_state.views.create_page(view);
         id
     }
 
     pub(super) fn create_preview(&mut self, page: PageId, slot: &str, buffer: BufferId) -> ViewId {
         let view = self.new_view(buffer);
         let id = view.id;
-        self.views.create_preview(page, slot, view);
+        self.client_state.views.create_preview(page, slot, view);
         id
     }
 
     pub(super) fn reparent_layer_to_source(&mut self, child: ViewId, source: ViewId) {
         let mut parent = source;
-        while let Some(layer) = self.views.child(parent) {
+        while let Some(layer) = self.client_state.views.child(parent) {
             parent = layer;
         }
-        self.views.reparent_layer(child, parent);
+        self.client_state.views.reparent_layer(child, parent);
     }
 
     pub(super) fn retire_view(&mut self, id: ViewId, view: View) {
-        self.views.detach_layer(id);
+        self.client_state.views.detach_layer(id);
         if let Err(error) = self.cancel_prompt_for_view(id) {
-            self.message = format!("prompt: {error:#}");
+            self.client_state.message = format!("prompt: {error:#}");
         }
         self.cancel_diff_source(Some(id));
         for buffer in self.buffers.values_mut() {
@@ -489,28 +489,35 @@ impl Session {
 
     pub(super) fn first_layout_view(&self) -> ViewId {
         let mut pages = Vec::new();
-        self.layout.as_ref().unwrap().leaves(&mut pages);
-        let mut view = self.views.main(pages[0]);
-        while let Some(layer) = self.views.child(view) {
+        self.client_state
+            .layout
+            .as_ref()
+            .unwrap()
+            .leaves(&mut pages);
+        let mut view = self.client_state.views.main(pages[0]);
+        while let Some(layer) = self.client_state.views.child(view) {
             view = layer;
         }
         view
     }
 
     pub(super) fn leave_page(&mut self, page: PageId) -> Result<()> {
-        if self.views.page_id(self.focus) == page {
+        if self.client_state.views.page_id(self.client_state.focus) == page {
             self.cancel_input_context()?;
         } else {
             let targets = self
                 .prompts()
                 .map(|prompt| prompt.target.view)
-                .filter(|view| self.views.contains_key(view) && self.views.page_id(*view) == page)
+                .filter(|view| {
+                    self.client_state.views.contains_key(view)
+                        && self.client_state.views.page_id(*view) == page
+                })
                 .collect::<Vec<_>>();
             for view in targets {
                 self.cancel_prompt_for_view(view)?;
             }
         }
-        let main = self.views.main(page);
+        let main = self.client_state.views.main(page);
         self.dispatch(main, "view_leaving", Value::Null)?;
         self.close_preview(page)
     }
@@ -519,16 +526,19 @@ impl Session {
         let targets = self
             .prompts()
             .map(|prompt| prompt.target.view)
-            .filter(|view| self.views.contains_key(view) && self.views.page_id(*view) == page)
+            .filter(|view| {
+                self.client_state.views.contains_key(view)
+                    && self.client_state.views.page_id(*view) == page
+            })
             .collect::<Vec<_>>();
         for view in targets {
             self.cancel_prompt_for_view(view)?;
         }
         anyhow::ensure!(
-            self.views.layer_in_page(page).is_none(),
+            self.client_state.views.layer_in_page(page).is_none(),
             "close attached layers before retiring their page"
         );
-        let page = self.views.take_page(page);
+        let page = self.client_state.views.take_page(page);
         let buffers = page
             .previews
             .iter()

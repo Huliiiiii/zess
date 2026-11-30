@@ -33,7 +33,7 @@ pub(super) struct PendingDiffSource {
 
 impl Session {
     pub(super) fn focus_diff(&mut self, id: ViewId) {
-        let view = self.views.get_mut(&id).unwrap();
+        let view = self.client_state.views.get_mut(&id).unwrap();
         if view.location.diff_presentation != diff::Presentation::Rendered {
             return;
         }
@@ -75,7 +75,7 @@ impl Session {
     }
 
     pub(super) fn blur_diff(&mut self, id: ViewId) {
-        let Some(view) = self.views.get_mut(&id) else {
+        let Some(view) = self.client_state.views.get_mut(&id) else {
             return;
         };
         let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
@@ -107,13 +107,14 @@ impl Session {
     }
 
     pub(super) fn preview_source(&self, target: ViewId) -> Option<ViewId> {
-        let page = self.views.page(target);
+        let page = self.client_state.views.page(target);
         (page.main.id != target).then_some(page.main.id)
     }
 
     pub(super) fn preview_target(&self, source: ViewId) -> Option<ViewId> {
-        self.views
-            .previews(self.views.page_id(source))
+        self.client_state
+            .views
+            .previews(self.client_state.views.page_id(source))
             .and_then(|previews| {
                 previews
                     .members
@@ -126,8 +127,8 @@ impl Session {
     }
 
     pub(super) fn active_preview(&self, source: ViewId) -> Option<RenderTarget> {
-        let page = self.views.page_id(source);
-        let previews = self.views.previews(page)?;
+        let page = self.client_state.views.page_id(source);
+        let previews = self.client_state.views.previews(page)?;
         Some(
             previews
                 .members
@@ -165,20 +166,20 @@ impl Session {
         path: &str,
         line: usize,
     ) -> Result<()> {
-        if self.views.child(parent).is_some() {
+        if self.client_state.views.child(parent).is_some() {
             bail!("view already has a layer");
         }
         self.focus_view(parent)?;
         let path = self.plugin_file_path(path)?;
         self.cancel_input_context()?;
-        let parent = self.focus;
+        let parent = self.client_state.focus;
         anyhow::ensure!(
-            self.views.child(parent).is_none(),
+            self.client_state.views.child(parent).is_none(),
             "view already has a layer"
         );
         let buffer = self.open_file_buffer(&path)?;
         let child = self.create_page(buffer);
-        self.views.attach_layer(
+        self.client_state.views.attach_layer(
             child,
             super::LayerAttachment {
                 parent,
@@ -197,7 +198,7 @@ impl Session {
     }
 
     fn retire_preview(&mut self, source: ViewId, id: ViewId, view: View) {
-        if let Some(child) = self.views.child(id) {
+        if let Some(child) = self.client_state.views.child(id) {
             self.reparent_layer_to_source(child, source);
         }
         self.retire_view(id, view);
@@ -212,18 +213,19 @@ impl Session {
 
     pub(super) fn remove_unused_preview_buffer(&mut self, buffer: BufferId) {
         if self.buffers.get(&buffer).is_some_and(Buffer::is_preview)
-            && !self.views.references_buffer(buffer)
+            && !self.client_state.views.references_buffer(buffer)
         {
             self.buffers.remove(&buffer);
         }
     }
 
     pub(super) fn close_preview(&mut self, page: PageId) -> Result<()> {
-        let source = self.views.main(page);
+        let source = self.client_state.views.main(page);
         let focused = self
+            .client_state
             .views
             .previews(page)
-            .is_some_and(|previews| previews.contains(self.focus));
+            .is_some_and(|previews| previews.contains(self.client_state.focus));
         if focused {
             self.cancel_input_context()?;
         }
@@ -231,7 +233,8 @@ impl Session {
             .prompts()
             .map(|prompt| prompt.target.view)
             .filter(|view| {
-                self.views
+                self.client_state
+                    .views
                     .previews(page)
                     .is_some_and(|previews| previews.contains(*view))
             })
@@ -239,7 +242,7 @@ impl Session {
         for view in prompt_targets {
             self.cancel_prompt_for_view(view)?;
         }
-        for slot in self.views.take_previews(page) {
+        for slot in self.client_state.views.take_previews(page) {
             self.retire_preview_slot(source, slot);
         }
         if focused {
@@ -277,7 +280,7 @@ impl Session {
         layout: PreviewLayout,
         focus: bool,
     ) -> Result<()> {
-        let source = self.views.main(page);
+        let source = self.client_state.views.main(page);
         if panes.is_empty() {
             return self.close_preview(page);
         }
@@ -286,10 +289,12 @@ impl Session {
             bail!("preview pane ids must be unique");
         }
         let active = self
+            .client_state
             .views
             .previews(page)
             .map(|previews| previews.active.clone());
         let mut previous = self
+            .client_state
             .views
             .previews(page)
             .map(|previews| {
@@ -323,11 +328,11 @@ impl Session {
                 } => {
                     let old = previous
                         .as_ref()
-                        .and_then(|(slot, _)| self.views.surface(page, slot))
+                        .and_then(|(slot, _)| self.client_state.views.surface(page, slot))
                         .map(|surface| surface.buffer);
                     let buffer = self.update_surface_content(old, path, content)?;
                     let viewport = previous
-                        .and_then(|(slot, _)| self.views.surface_mut(page, &slot))
+                        .and_then(|(slot, _)| self.client_state.views.surface_mut(page, &slot))
                         .map(|surface| std::mem::take(&mut surface.viewport))
                         .unwrap_or_default();
                     members.push((
@@ -355,7 +360,7 @@ impl Session {
                         path,
                         content,
                     )?;
-                    let view = self.views.get_mut(&target).unwrap();
+                    let view = self.client_state.views.get_mut(&target).unwrap();
                     view.location.display.header = header;
                     view.location.display.loading = loading;
                     view.location.options["key-scope"] = json!(key_scope);
@@ -365,12 +370,13 @@ impl Session {
             }
         }
         let removed_focus = self
+            .client_state
             .views
             .previews(page)
-            .is_some_and(|previews| previews.contains(self.focus))
+            .is_some_and(|previews| previews.contains(self.client_state.focus))
             && !retained_views
                 .iter()
-                .any(|(_, target)| *target == self.focus);
+                .any(|(_, target)| *target == self.client_state.focus);
         if removed_focus {
             self.cancel_input_context()?;
             self.activate_view(source);
@@ -379,7 +385,8 @@ impl Session {
             .prompts()
             .map(|prompt| prompt.target.view)
             .filter(|view| {
-                self.views
+                self.client_state
+                    .views
                     .previews(page)
                     .is_some_and(|previews| previews.contains(*view))
                     && !retained_views.iter().any(|(_, target)| target == view)
@@ -388,7 +395,7 @@ impl Session {
         for view in prompt_targets {
             self.cancel_prompt_for_view(view)?;
         }
-        let mut retired = self.views.take_previews(page);
+        let mut retired = self.client_state.views.take_previews(page);
         for (index, target) in retained_views {
             let position = retired
                 .iter()
@@ -410,7 +417,7 @@ impl Session {
         let active = active
             .filter(|active| members.iter().any(|slot| &slot.id == active))
             .unwrap_or_else(|| members[0].id.clone());
-        self.views.set_previews(
+        self.client_state.views.set_previews(
             page,
             PreviewSlots {
                 publication: PreviewPublication::Ready,
@@ -422,7 +429,7 @@ impl Session {
         for slot in retired {
             self.retire_preview_slot(source, slot);
         }
-        if focus && self.focus == source {
+        if focus && self.client_state.focus == source {
             if let Some(target) = self.preview_target(source) {
                 self.focus_view(target)?;
             }
@@ -585,7 +592,7 @@ impl Session {
             PreviewContent::Diff { .. } | PreviewContent::GitDiff { .. }
         ) {
             if let Some(target) = target {
-                let buffer = self.views[&target].location.buffer;
+                let buffer = self.client_state.views[&target].location.buffer;
                 if matches!(&self.buffers[&buffer], Buffer::PreviewDiff { path: old, diff } if old == &path && match &content {
                     PreviewContent::Diff { text } => diff.source.is_none() && diff.raw == *text,
                     PreviewContent::GitDiff { diff: incoming } => diff.matches_git(incoming),
@@ -603,26 +610,29 @@ impl Session {
                 }
             }
             if let Some(target) = target {
-                self.cancel_diff_source_for_buffer(self.views[&target].location.buffer);
+                self.cancel_diff_source_for_buffer(
+                    self.client_state.views[&target].location.buffer,
+                );
             }
             let diff = match content {
                 PreviewContent::Diff { text } => diff::Diff::new(text),
                 PreviewContent::GitDiff { diff } => diff::Diff::from_git(diff, &self.workspace),
                 _ => unreachable!(),
             };
-            let reused = target.filter(|id| matches!(&self.buffers[&self.views[id].location.buffer], Buffer::PreviewDiff { path: old, diff: previous } if old == &path && previous.source == diff.source)).map(|id| self.views[&id].location.buffer);
+            let reused = target.filter(|id| matches!(&self.buffers[&self.client_state.views[id].location.buffer], Buffer::PreviewDiff { path: old, diff: previous } if old == &path && previous.source == diff.source)).map(|id| self.client_state.views[&id].location.buffer);
             let mut reselect = false;
             if let Some(buffer) = reused {
                 let Buffer::PreviewDiff { diff: old, .. } = &self.buffers[&buffer] else {
                     unreachable!()
                 };
                 for view in self
+                    .client_state
                     .views
                     .values_mut()
                     .filter(|view| view.location.buffer == buffer)
                 {
                     let presentation = if diff.rendered.is_some()
-                        && (view.id != self.focus || diff.mapped_rendering())
+                        && (view.id != self.client_state.focus || diff.mapped_rendering())
                     {
                         diff::Presentation::Rendered
                     } else {
@@ -645,7 +655,8 @@ impl Session {
                 }
             }
             if reselect {
-                self.message = "Diff layout changed; reselect changes before staging".into();
+                self.client_state.message =
+                    "Diff layout changed; reselect changes before staging".into();
             }
             let selection = diff
                 .index(if diff.mapped_rendering() {
@@ -663,7 +674,7 @@ impl Session {
                 .position(|row| row.hunk.is_some())
                 .unwrap_or(0);
             let buffer = if let Some(target) = target {
-                let buffer = self.views[&target].location.buffer;
+                let buffer = self.client_state.views[&target].location.buffer;
                 if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
                     text.remove_view(target);
                 }
@@ -675,6 +686,7 @@ impl Session {
             };
             let target = target.unwrap_or_else(|| self.create_preview(page, slot, buffer));
             for view in self
+                .client_state
                 .views
                 .values_mut()
                 .filter(|view| view.location.buffer == buffer)
@@ -682,7 +694,7 @@ impl Session {
                 if reused.is_none() {
                     view.location.diff_selection = selection.clone();
                     view.location.diff_presentation =
-                        if external && (view.id != self.focus || mapped) {
+                        if external && (view.id != self.client_state.focus || mapped) {
                             diff::Presentation::Rendered
                         } else {
                             diff::Presentation::Raw
@@ -703,10 +715,10 @@ impl Session {
             return Ok(target);
         }
         if let Some(target) = target {
-            self.cancel_diff_source_for_buffer(self.views[&target].location.buffer);
+            self.cancel_diff_source_for_buffer(self.client_state.views[&target].location.buffer);
         }
         let reused = if let Some(target) = target {
-            let buffer = self.views[&target].location.buffer;
+            let buffer = self.client_state.views[&target].location.buffer;
             let contents = match (&self.buffers[&buffer], &content) {
                 (
                     Buffer::PreviewText {
@@ -742,10 +754,10 @@ impl Session {
             let mut model = self.preview_buffer(&path, content)?;
             if let Some(target) = target {
                 self.cancel_prompt_for_view(target)?;
-                let buffer = self.views[&target].location.buffer;
+                let buffer = self.client_state.views[&target].location.buffer;
                 if let Some(text) = model.text() {
-                    text.set_registers(self.registers.clone());
-                    for (id, view) in self.views.iter() {
+                    text.set_registers(self.client_state.registers.clone());
+                    for (id, view) in self.client_state.views.iter() {
                         if view.location.buffer == buffer {
                             text.ensure_view(*id);
                         }
@@ -777,6 +789,7 @@ impl Session {
                 self.buffers.insert(buffer, model);
                 if !same_rows {
                     for view in self
+                        .client_state
                         .views
                         .values_mut()
                         .filter(|view| view.location.buffer == buffer)
@@ -793,7 +806,7 @@ impl Session {
                 self.create_preview(page, slot, buffer)
             }
         };
-        let buffer = self.views[&target].location.buffer;
+        let buffer = self.client_state.views[&target].location.buffer;
         let display = match &self.buffers[&buffer] {
             Buffer::PreviewRows { display, .. } => display.clone(),
             Buffer::Items { display, .. } => display.clone(),
@@ -803,6 +816,7 @@ impl Session {
             },
         };
         for view in self
+            .client_state
             .views
             .values_mut()
             .filter(|view| view.location.buffer == buffer)
@@ -824,7 +838,7 @@ impl Session {
     pub(super) fn open_browser_source(&mut self, source: ViewId, argument: Value) -> Result<()> {
         self.focus_view(source)?;
         if !matches!(
-            &self.buffers[&self.views[&source].location.buffer],
+            &self.buffers[&self.client_state.views[&source].location.buffer],
             Buffer::Data { .. } | Buffer::Items { .. }
         ) {
             bail!("command requires an item browser");
@@ -856,13 +870,14 @@ impl Session {
             self.scroll_surface(page, &slot, horizontal, vertical);
             return Ok(());
         }
-        let target = if self.buffers[&self.views[&origin].location.buffer].is_preview() {
+        let target = if self.buffers[&self.client_state.views[&origin].location.buffer].is_preview()
+        {
             origin
         } else {
             let Some(target) = self.preview_target(origin) else {
                 return Ok(());
             };
-            if !self.views.contains_key(&target) {
+            if !self.client_state.views.contains_key(&target) {
                 return Ok(());
             }
             target
@@ -876,11 +891,11 @@ impl Session {
             ViewDirection::Up => (0, -1),
             ViewDirection::Down => (0, 1),
         };
-        let buffer = self.views[&target].location.buffer;
+        let buffer = self.client_state.views[&target].location.buffer;
         match self.buffers.get_mut(&buffer).unwrap() {
             Buffer::PreviewText { text, .. } => text.scroll_view(target, horizontal, vertical),
             Buffer::PreviewDiff { diff, .. } => {
-                let view = self.views.get_mut(&target).unwrap();
+                let view = self.client_state.views.get_mut(&target).unwrap();
                 view.location.scroll = view.location.scroll.saturating_add_signed(vertical).min(
                     diff.display_rows(view.location.diff_presentation)
                         .saturating_sub(view.viewport_height.max(1)),
@@ -900,7 +915,7 @@ impl Session {
                 view.location.scroll_mode = ScrollMode::UserControlled;
             }
             Buffer::PreviewRows { .. } => {
-                let view = self.views.get_mut(&target).unwrap();
+                let view = self.client_state.views.get_mut(&target).unwrap();
                 view.location.scroll = view.location.scroll.saturating_add_signed(vertical).min(
                     view.location
                         .display
@@ -929,7 +944,7 @@ impl Session {
         horizontal: isize,
         vertical: isize,
     ) {
-        if let Some(surface) = self.views.surface_mut(page, slot) {
+        if let Some(surface) = self.client_state.views.surface_mut(page, slot) {
             surface.viewport.scroll = surface.viewport.scroll.saturating_add_signed(vertical);
             surface.viewport.horizontal_scroll = surface
                 .viewport
@@ -951,11 +966,11 @@ impl Session {
         let Some(target) = self.preview_target(origin) else {
             return Ok(());
         };
-        let Some(view) = self.views.get(&target) else {
+        let Some(view) = self.client_state.views.get(&target) else {
             return Ok(());
         };
         if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
-            let view = self.views.get_mut(&target).unwrap();
+            let view = self.client_state.views.get_mut(&target).unwrap();
             let visible = view.location.scroll
                 ..view
                     .location
@@ -970,7 +985,7 @@ impl Session {
                 view.location.scroll_mode = ScrollMode::FollowSelection;
             }
         }
-        let view = &self.views[&target];
+        let view = &self.client_state.views[&target];
         match &self.buffers[&view.location.buffer] {
             Buffer::PreviewText { .. }
             | Buffer::PreviewRows { .. }
@@ -981,14 +996,14 @@ impl Session {
     }
 
     pub(super) fn begin_diff_search(&mut self, forward: bool) -> Result<()> {
-        let view = &self.views[&self.focus];
+        let view = &self.client_state.views[&self.client_state.focus];
         if !matches!(
             self.buffers[&view.location.buffer],
             Buffer::PreviewDiff { .. }
         ) {
             return Ok(());
         }
-        self.prompt = Some(Prompt {
+        self.client_state.prompt = Some(Prompt {
             kind: PromptKind::DiffSearch(diff::Search {
                 forward,
                 selection: view.location.diff_selection.clone(),
@@ -998,7 +1013,7 @@ impl Session {
             }),
             text: String::new(),
             target: super::PromptTarget {
-                view: self.focus,
+                view: self.client_state.focus,
                 buffer: view.location.buffer,
             },
             completion: None,
@@ -1009,11 +1024,12 @@ impl Session {
     }
 
     pub(super) fn search_diff(&mut self, origin: ViewId, forward: bool) -> Result<()> {
-        let view = self.views.get_mut(&origin).unwrap();
+        let view = self.client_state.views.get_mut(&origin).unwrap();
         let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
             return Ok(());
         };
         if let Some(pattern) = self
+            .client_state
             .registers
             .search_pattern()
             .filter(|pattern| !pattern.is_empty())
@@ -1032,7 +1048,7 @@ impl Session {
     }
 
     pub(super) fn move_diff(&mut self, origin: ViewId, forward: bool, block: bool) -> Result<()> {
-        let view = self.views.get_mut(&origin).unwrap();
+        let view = self.client_state.views.get_mut(&origin).unwrap();
         if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
             view.location.diff_selection.move_by(
                 diff.index(view.location.diff_presentation),
@@ -1045,7 +1061,7 @@ impl Session {
     }
 
     pub(super) fn navigate_diff(&mut self, origin: ViewId, command: PreviewCommand) -> Result<()> {
-        let view = self.views.get_mut(&origin).unwrap();
+        let view = self.client_state.views.get_mut(&origin).unwrap();
         let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
             return Ok(());
         };
@@ -1093,7 +1109,7 @@ impl Session {
     }
 
     pub(super) fn select_diff_hunk(&mut self, origin: ViewId) -> Result<()> {
-        let view = self.views.get_mut(&origin).unwrap();
+        let view = self.client_state.views.get_mut(&origin).unwrap();
         if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
             view.location
                 .diff_selection
@@ -1103,7 +1119,7 @@ impl Session {
     }
 
     pub(super) fn toggle_diff_selection(&mut self, origin: ViewId) -> Result<()> {
-        let view = self.views.get_mut(&origin).unwrap();
+        let view = self.client_state.views.get_mut(&origin).unwrap();
         if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
             view.location
                 .diff_selection
@@ -1113,7 +1129,7 @@ impl Session {
     }
 
     pub(super) fn range_diff_selection(&mut self, origin: ViewId) -> Result<()> {
-        let view = self.views.get_mut(&origin).unwrap();
+        let view = self.client_state.views.get_mut(&origin).unwrap();
         if matches!(
             self.buffers[&view.location.buffer],
             Buffer::PreviewDiff { .. }
@@ -1124,7 +1140,7 @@ impl Session {
     }
 
     pub(super) fn return_from_preview(&mut self, origin: ViewId) -> Result<()> {
-        let view = self.views.get_mut(&origin).unwrap();
+        let view = self.client_state.views.get_mut(&origin).unwrap();
         if matches!(
             self.buffers[&view.location.buffer],
             Buffer::PreviewDiff { .. }
@@ -1141,10 +1157,13 @@ impl Session {
 
     fn ensure_diff_ready(&self, id: ViewId) -> Result<()> {
         anyhow::ensure!(
-            !self.views[&id].location.display.loading,
+            !self.client_state.views[&id].location.display.loading,
             "wait for the current diff to finish loading"
         );
-        if let Some(previews) = self.views.previews(self.views.page_id(id))
+        if let Some(previews) = self
+            .client_state
+            .views
+            .previews(self.client_state.views.page_id(id))
             && previews.contains(id)
         {
             anyhow::ensure!(
@@ -1160,7 +1179,7 @@ impl Session {
             .preview_source(origin)
             .context("staging requires a Git changes preview")?;
         self.ensure_diff_ready(origin)?;
-        let view = &self.views[&origin];
+        let view = &self.client_state.views[&origin];
         let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
             bail!("staging requires a Git diff");
         };
@@ -1177,7 +1196,7 @@ impl Session {
         self.start_git_patch(
             git_patch::PatchTarget::View {
                 source,
-                buffer: self.views[&source].location.buffer,
+                buffer: self.client_state.views[&source].location.buffer,
             },
             zess_git::PatchRequest {
                 path: file.target.path.clone(),
@@ -1191,7 +1210,7 @@ impl Session {
 
     fn diff_source(&self, id: ViewId) -> Result<SourceLine> {
         self.ensure_diff_ready(id)?;
-        let view = &self.views[&id];
+        let view = &self.client_state.views[&id];
         let Buffer::PreviewDiff { path, diff } = &self.buffers[&view.location.buffer] else {
             bail!("source requires a diff")
         };
@@ -1220,7 +1239,11 @@ impl Session {
                     side: zess_git::DiffSide::Staged,
                 })
             {
-                let group = self.views.previews(self.views.page_id(origin)).unwrap();
+                let group = self
+                    .client_state
+                    .views
+                    .previews(self.client_state.views.page_id(origin))
+                    .unwrap();
                 anyhow::ensure!(
                     !group.members.iter().any(|member| member
                         .view()
@@ -1257,7 +1280,7 @@ impl Session {
 
     pub(super) fn edit_diff_source(&mut self, origin: ViewId) -> Result<()> {
         if !matches!(
-            self.buffers[&self.views[&origin].location.buffer],
+            self.buffers[&self.client_state.views[&origin].location.buffer],
             Buffer::PreviewDiff { .. }
         ) {
             return Ok(());
@@ -1303,16 +1326,18 @@ impl Session {
                     .services
                     .borrow_mut()
                     .start_query(QueryRequest::Blob { commit, path })?;
-                self.pending_diff_source = Some(PendingDiffSource {
-                    operation_id: self.current_operation.clone(),
+                self.client_state.pending_diff_source = Some(PendingDiffSource {
+                    operation_id: self.client_state.current_operation.clone(),
                     origin: origin,
-                    buffer: self.views[&origin].location.buffer,
+                    buffer: self.client_state.views[&origin].location.buffer,
                     handle,
                     presentation,
                     line,
                 });
-                if let Some(operation_id) = &self.current_operation {
-                    self.pending_operations.insert(operation_id.clone());
+                if let Some(operation_id) = &self.client_state.current_operation {
+                    self.client_state
+                        .pending_operations
+                        .insert(operation_id.clone());
                 }
                 Ok(())
             }
@@ -1321,6 +1346,7 @@ impl Session {
 
     fn cancel_diff_source_for_buffer(&mut self, buffer: BufferId) {
         if self
+            .client_state
             .pending_diff_source
             .as_ref()
             .is_some_and(|pending| pending.buffer == buffer)
@@ -1331,10 +1357,11 @@ impl Session {
 
     pub(super) fn cancel_diff_source(&mut self, origin: Option<ViewId>) {
         if self
+            .client_state
             .pending_diff_source
             .as_ref()
             .is_some_and(|pending| origin.is_none_or(|origin| pending.origin == origin))
-            && let Some(pending) = self.pending_diff_source.take()
+            && let Some(pending) = self.client_state.pending_diff_source.take()
         {
             self.services.borrow_mut().cancel_query(pending.handle);
             if let Some(operation_id) = pending.operation_id {
@@ -1349,11 +1376,12 @@ impl Session {
     }
 
     pub(super) fn poll_diff_source(&mut self) -> bool {
-        let Some(pending) = &self.pending_diff_source else {
+        let Some(pending) = &self.client_state.pending_diff_source else {
             return false;
         };
-        if self.focus != pending.origin
+        if self.client_state.focus != pending.origin
             || !self
+                .client_state
                 .views
                 .get(&pending.origin)
                 .is_some_and(|view| view.location.buffer == pending.buffer)
@@ -1367,7 +1395,7 @@ impl Session {
             Ok(zess_services::QueryPoll::Ready(result)) => result.map_err(anyhow::Error::msg),
             Err(error) => Err(error),
         };
-        let pending = self.pending_diff_source.take().unwrap();
+        let pending = self.client_state.pending_diff_source.take().unwrap();
         let opened = match result {
             Ok(QueryResult::Snapshot { snapshot }) => {
                 let source = match pending.presentation {
@@ -1378,8 +1406,8 @@ impl Session {
                 };
                 self.open_snapshot(source, snapshot, pending.presentation)
                     .map(|()| {
-                        let id = self.focus;
-                        let buffer = self.views[&id].location.buffer;
+                        let id = self.client_state.focus;
+                        let buffer = self.client_state.views[&id].location.buffer;
                         if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
                             text.goto_line(id, pending.line);
                         }
@@ -1401,13 +1429,13 @@ impl Session {
             self.finish_operation(operation_id, outcome);
         }
         if let Err(error) = opened {
-            self.message = format!("{error:#}");
+            self.client_state.message = format!("{error:#}");
         }
         true
     }
 
     pub(super) fn open_preview_source(&mut self, origin: ViewId) -> Result<()> {
-        let view = &self.views[&origin];
+        let view = &self.client_state.views[&origin];
         if let Buffer::PreviewText {
             snapshot: Some(id),
             text,
@@ -1440,7 +1468,7 @@ impl Session {
                     .is_ok_and(|entry| entry.is_dir())
                 {
                     if let Some(source) = self.preview_source(origin) {
-                        let view = &self.views[&source];
+                        let view = &self.client_state.views[&source];
                         if let Buffer::Data { kind, .. } = &self.buffers[&view.location.buffer]
                             && kind == "files"
                         {
@@ -1461,9 +1489,12 @@ impl Session {
         if path.is_empty() {
             bail!("preview has no source path");
         }
-        let source = self.views.main(self.views.page_id(origin));
+        let source = self
+            .client_state
+            .views
+            .main(self.client_state.views.page_id(origin));
         if matches!(
-            self.buffers[&self.views[&source].location.buffer],
+            self.buffers[&self.client_state.views[&source].location.buffer],
             Buffer::Data { .. } | Buffer::Items { .. }
         ) {
             self.focus_view(source)?;

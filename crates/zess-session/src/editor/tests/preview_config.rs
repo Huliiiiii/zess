@@ -16,7 +16,10 @@ fn delayed_file_browser(fixture: &Fixture) -> Session {
     session.resize(100, 24);
     session.command("files").unwrap();
     wait_until(&mut session, |session| {
-        session.views[&session.focus].item_ids().len() == 3
+        session.client_state.views[&session.client_state.focus]
+            .item_ids()
+            .len()
+            == 3
     });
     session.snapshot();
     session
@@ -34,7 +37,7 @@ fn item_jumps_load_the_selected_preview_without_waiting() {
     ] {
         let fixture = Fixture::new();
         let mut session = delayed_file_browser(&fixture);
-        let source = session.focus;
+        let source = session.client_state.focus;
         for key in keys {
             session.input(key);
         }
@@ -49,7 +52,7 @@ fn item_jumps_load_the_selected_preview_without_waiting() {
 fn single_item_navigation_restarts_the_delay_at_the_boundary() {
     let fixture = Fixture::new();
     let mut session = delayed_file_browser(&fixture);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("j");
     wait_until(&mut session, |session| {
         matches!(&session.buffers[&preview_buffer(session, source)],
@@ -57,13 +60,17 @@ fn single_item_navigation_restarts_the_delay_at_the_boundary() {
     });
     let previous = preview_buffer(&session, source);
     for _ in 0..2 {
-        let before = session.views[&source].wake_at;
+        let before = session.client_state.views[&source].wake_at;
         session.input("j");
         assert_eq!(
-            session.views[&source].location.selection.primary.as_deref(),
+            session.client_state.views[&source]
+                .location
+                .selection
+                .primary
+                .as_deref(),
             Some("c")
         );
-        let after = session.views[&source].wake_at.unwrap();
+        let after = session.client_state.views[&source].wake_at.unwrap();
         if let Some(before) = before {
             assert!(after > before);
         }
@@ -85,7 +92,7 @@ fn single_item_navigation_restarts_the_delay_at_the_boundary() {
 fn a_cached_preview_is_shown_immediately_on_a_single_item_step() {
     let fixture = Fixture::new();
     let mut session = delayed_file_browser(&fixture);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let _observation = session
         .services
         .borrow_mut()
@@ -103,7 +110,11 @@ fn a_cached_preview_is_shown_immediately_on_a_single_item_step() {
 
     session.input("k");
     assert_eq!(
-        session.views[&source].location.selection.primary.as_deref(),
+        session.client_state.views[&source]
+            .location
+            .selection
+            .primary
+            .as_deref(),
         Some("a")
     );
     assert!(
@@ -186,7 +197,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[path], Some(config.clone())).unwrap();
-    let id = session.focus;
+    let id = session.client_state.focus;
     let mut client = session.snapshot();
     assert_eq!(client.workspace_root, fixture.0.to_string_lossy());
     assert!(!client.editor_options.mouse);
@@ -212,7 +223,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     assert!(client.editor_options.mouse);
     assert_eq!(client.editor_options.scroll_lines, 5);
     assert_eq!(client.text_options["header-style"], "keyword");
-    assert_eq!(session.focus, id);
+    assert_eq!(session.client_state.focus, id);
     assert!(updated.status.is_empty());
     fs::write(
         &config,

@@ -12,19 +12,24 @@ impl Session {
         line: usize,
         fullscreen: bool,
     ) -> PageDocument {
-        self.resources.workspace_changed = true;
+        self.client_state.resources.workspace_changed = true;
         if fullscreen {
-            self.resources.fullscreen_documents.insert(buffer_id);
+            self.client_state
+                .resources
+                .fullscreen_documents
+                .insert(buffer_id);
         } else if !self
             .projected_client_workspace()
             .buffers
             .contains(&buffer_id)
         {
             let id = self.id();
-            self.client_actions.push(zess_protocol::ClientAction {
-                id,
-                kind: zess_protocol::ClientActionKind::Open { buffer_id },
-            });
+            self.client_state
+                .client_actions
+                .push(zess_protocol::ClientAction {
+                    id,
+                    kind: zess_protocol::ClientActionKind::Open { buffer_id },
+                });
         }
         PageDocument {
             buffer_id,
@@ -64,7 +69,10 @@ impl Session {
                 (
                     buffer_id,
                     line,
-                    self.resources.fullscreen_documents.contains(&buffer_id),
+                    self.client_state
+                        .resources
+                        .fullscreen_documents
+                        .contains(&buffer_id),
                 )
             }
             HostRequest::OpenFile { path, line } => (self.load_plugin_file(&path)?, line, false),
@@ -105,15 +113,18 @@ impl Session {
 
     pub(crate) fn close_page_document(&mut self, id: BufferId, force: bool) -> Result<()> {
         anyhow::ensure!(
-            self.resources.fullscreen_documents.contains(&id),
+            self.client_state
+                .resources
+                .fullscreen_documents
+                .contains(&id),
             "buffer is not a fullscreen document"
         );
         anyhow::ensure!(
             force || !matches!(self.buffers.get(&id), Some(Buffer::Text(text)) if text.modified()),
             "unsaved buffer; :w or :q!"
         );
-        self.resources.workspace_changed = true;
-        self.resources.fullscreen_documents.remove(&id);
+        self.client_state.resources.workspace_changed = true;
+        self.client_state.resources.fullscreen_documents.remove(&id);
         self.remove_file_watch(id);
         self.buffers.remove(&id);
         Ok(())
@@ -135,14 +146,17 @@ impl Session {
                 None
             }
         };
-        self.resources
+        self.client_state
+            .resources
             .updates
             .push(ResourcePublication::ordered(ResourceUpdate {
                 cache: Default::default(),
                 kind: ResourceUpdateKind::SourceNavigation,
                 subscription_id: id,
                 generation,
-                document_scoped: self.resources.active[&id].text_source.is_some(),
+                document_scoped: self.client_state.resources.active[&id]
+                    .text_source
+                    .is_some(),
                 document,
                 patch_revision: None,
                 metadata: None,
@@ -154,7 +168,7 @@ impl Session {
         let mut completed = Vec::new();
         {
             let mut services = self.services.borrow_mut();
-            for (&id, page) in &mut self.resources.active {
+            for (&id, page) in &mut self.client_state.resources.active {
                 let Some(pending) = &page.commit_source else {
                     continue;
                 };

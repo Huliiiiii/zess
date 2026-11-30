@@ -32,15 +32,26 @@ fn recursive_queries_match_file_paths_and_open_the_selected_match() {
         }
         type_text(&mut session, query);
         settle(&mut session);
-        assert!(session.prompt.as_ref().unwrap().error.is_none(), "{query}");
+        assert!(
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none(),
+            "{query}"
+        );
         assert_eq!(
-            session.views[&session.focus].item_ids(),
+            session.client_state.views[&session.client_state.focus].item_ids(),
             ["deep/closed/leaf/first.txt"],
             "{query}"
         );
         session.input("Enter");
         settle(&mut session);
-        let buffer = session.views[&session.focus].location.buffer;
+        let buffer = session.client_state.views[&session.client_state.focus]
+            .location
+            .buffer;
         let Buffer::Text(text) = &session.buffers[&buffer] else {
             panic!("matching file was not opened: {query}");
         };
@@ -63,11 +74,11 @@ fn literal_queries_match_names_containing_query_kind_prefixes() {
             type_text(&mut session, query);
             settle(&mut session);
             assert!(matches!(
-                session.prompt.as_ref().unwrap().query(),
+                session.client_state.prompt.as_ref().unwrap().query(),
                 Some((zess_filter::QueryKind::Plain, text)) if text == query
             ));
             assert_eq!(
-                session.views[&session.focus].item_ids(),
+                session.client_state.views[&session.client_state.focus].item_ids(),
                 [format!("{query}notes.txt")]
             );
         }
@@ -86,21 +97,40 @@ fn invalid_recursive_queries_preserve_results_and_selection_until_corrected() {
     type_text(&mut session, ".");
     settle(&mut session);
     session.input("Down");
-    let view = &session.views[&session.focus];
+    let view = &session.client_state.views[&session.client_state.focus];
     let expected = view.item_ids();
     let selection = serde_json::to_value(&view.location.selection).unwrap();
     session.input("[");
     session.tick();
-    let view = &session.views[&session.focus];
+    let view = &session.client_state.views[&session.client_state.focus];
     assert_eq!(view.item_ids(), expected);
     assert_eq!(
         serde_json::to_value(&view.location.selection).unwrap(),
         selection
     );
-    assert!(session.prompt.as_ref().unwrap().error.is_some());
+    assert!(
+        session
+            .client_state
+            .prompt
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some()
+    );
     session.input("Backspace");
-    assert!(session.prompt.as_ref().unwrap().error.is_none());
-    assert_eq!(session.views[&session.focus].item_ids(), expected);
+    assert!(
+        session
+            .client_state
+            .prompt
+            .as_ref()
+            .unwrap()
+            .error
+            .is_none()
+    );
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus].item_ids(),
+        expected
+    );
 }
 
 #[test]
@@ -116,12 +146,16 @@ fn query_kind_shortcuts_toggle_matching_and_allow_keymap_overrides() {
         session.input(entry);
         type_text(&mut session, "*.rs");
         settle(&mut session);
-        assert!(session.views[&session.focus].item_ids().is_empty());
+        assert!(
+            session.client_state.views[&session.client_state.focus]
+                .item_ids()
+                .is_empty()
+        );
         session.input("Left");
-        let cursor = session.prompt.as_ref().unwrap().cursor;
+        let cursor = session.client_state.prompt.as_ref().unwrap().cursor;
         session.input("A-g");
-        assert_eq!(session.prompt.as_ref().unwrap().text, "*.rs");
-        assert_eq!(session.prompt.as_ref().unwrap().cursor, cursor);
+        assert_eq!(session.client_state.prompt.as_ref().unwrap().text, "*.rs");
+        assert_eq!(session.client_state.prompt.as_ref().unwrap().cursor, cursor);
         assert_eq!(
             prompt_text(&mut session),
             format!(
@@ -129,23 +163,38 @@ fn query_kind_shortcuts_toggle_matching_and_allow_keymap_overrides() {
                 if entry == "/" { "filter" } else { "find" }
             )
         );
-        assert_eq!(session.views[&session.focus].item_ids(), ["one.rs"]);
+        assert_eq!(
+            session.client_state.views[&session.client_state.focus].item_ids(),
+            ["one.rs"]
+        );
         assert!(matches!(
-            session.prompt.as_ref().unwrap().query(),
+            session.client_state.prompt.as_ref().unwrap().query(),
             Some((zess_filter::QueryKind::Glob, "*.rs"))
         ));
         session.input("A-g");
-        assert!(session.views[&session.focus].item_ids().is_empty());
+        assert!(
+            session.client_state.views[&session.client_state.focus]
+                .item_ids()
+                .is_empty()
+        );
         session.input("A-r");
-        assert_eq!(session.prompt.as_ref().unwrap().cursor, cursor);
+        assert_eq!(session.client_state.prompt.as_ref().unwrap().cursor, cursor);
         assert_eq!(
             prompt_text(&mut session),
             format!("{}(re):*.rs", if entry == "/" { "filter" } else { "find" })
         );
-        assert!(session.prompt.as_ref().unwrap().error.is_some());
+        assert!(
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_some()
+        );
         session.input("A-r");
         assert!(matches!(
-            session.prompt.as_ref().unwrap().query(),
+            session.client_state.prompt.as_ref().unwrap().query(),
             Some((zess_filter::QueryKind::Plain, "*.rs"))
         ));
         session
@@ -158,8 +207,16 @@ fn query_kind_shortcuts_toggle_matching_and_allow_keymap_overrides() {
             ))
             .unwrap();
         session.input("A-g");
-        assert_eq!(session.prompt.as_ref().unwrap().text, "");
-        assert!(session.prompt.as_ref().unwrap().error.is_none());
+        assert_eq!(session.client_state.prompt.as_ref().unwrap().text, "");
+        assert!(
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none()
+        );
     }
 }
 
@@ -177,22 +234,30 @@ fn query_editing_keeps_the_matching_kind_when_moving_or_clearing_input() {
         for key in ["Home", "Left", "Backspace"] {
             session.input(key);
         }
-        assert_eq!(session.prompt.as_ref().unwrap().text, "école");
+        assert_eq!(session.client_state.prompt.as_ref().unwrap().text, "école");
         for key in ["X", "Delete"] {
             session.input(key);
         }
-        assert_eq!(session.prompt.as_ref().unwrap().text, "Xcole");
+        assert_eq!(session.client_state.prompt.as_ref().unwrap().text, "Xcole");
         for key in ["End", "Backspace"] {
             session.input(key);
         }
-        assert_eq!(session.prompt.as_ref().unwrap().text, "Xcol");
+        assert_eq!(session.client_state.prompt.as_ref().unwrap().text, "Xcol");
         session.input("C-u");
-        assert_eq!(session.prompt.as_ref().unwrap().text, "");
+        assert_eq!(session.client_state.prompt.as_ref().unwrap().text, "");
         assert!(matches!(
-            session.prompt.as_ref().unwrap().query(),
+            session.client_state.prompt.as_ref().unwrap().query(),
             Some((zess_filter::QueryKind::Regex, ""))
         ));
-        assert!(session.prompt.as_ref().unwrap().error.is_none());
+        assert!(
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none()
+        );
     }
 }
 
@@ -209,7 +274,7 @@ fn create_and_rename_input_preserves_the_source_selection() {
     settle(&mut session);
     session.input("j");
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let selected = selected_row(&session, source).id.clone();
     for command in ["files.create", "files.rename"] {
         session.command(command).unwrap();
@@ -236,7 +301,7 @@ fn create_and_rename_input_preserves_the_source_selection() {
             )
         );
         session.input("Esc");
-        assert!(session.prompt.is_none());
+        assert!(session.client_state.prompt.is_none());
         assert_eq!(selected_row(&session, source).id, selected);
         assert!(!session.modified());
     }
@@ -272,13 +337,16 @@ map-key "text" "prompt" "y" "text.insert-newline"
     }
     assert_eq!(prompt_text(&mut session), "answer: zy");
     session.input("Esc");
-    assert!(session.prompt.is_none());
-    let Buffer::Text(text) = &session.buffers[&session.views[&session.focus].location.buffer]
+    assert!(session.client_state.prompt.is_none());
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views
+        [&session.client_state.focus]
+        .location
+        .buffer]
     else {
         panic!("source is no longer a text buffer");
     };
     assert_eq!(text.text(), "source\n");
-    assert_eq!(text.view(session.focus).mode(), "insert");
+    assert_eq!(text.view(session.client_state.focus).mode(), "insert");
 }
 
 #[test]
@@ -287,22 +355,25 @@ fn find_opens_the_selected_file_and_restores_the_editor() {
     nested_files(&fixture);
     let original_path = fixture.0.join("root.txt");
     let mut session = fixture.session(&[original_path.clone()]);
-    let editor = session.focus;
-    let original_buffer = session.views[&editor].location.buffer;
+    let editor = session.client_state.focus;
+    let original_buffer = session.client_state.views[&editor].location.buffer;
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert!(
-        !session.views[&source]
+        !session.client_state.views[&source]
             .item_ids()
             .contains(&"deep/closed/leaf/first.txt".into())
     );
     session.input("f");
     type_text(&mut session, "closed/leaf/");
     settle(&mut session);
-    assert_eq!(session.views[&source].location.mode.as_str(), "find");
     assert_eq!(
-        session.views[&source].item_ids(),
+        session.client_state.views[&source].location.mode.as_str(),
+        "find"
+    );
+    assert_eq!(
+        session.client_state.views[&source].item_ids(),
         ["deep/closed/leaf/first.txt", "deep/closed/leaf/second.txt"]
     );
     session.input("Tab");
@@ -318,10 +389,11 @@ fn find_opens_the_selected_file_and_restores_the_editor() {
     session.input("Tab");
     session.input("Enter");
     settle(&mut session);
-    assert!(session.prompt.is_none());
-    assert_eq!(session.focus, editor);
+    assert!(session.client_state.prompt.is_none());
+    assert_eq!(session.client_state.focus, editor);
     assert!(session.preview_target(editor).is_none());
-    let Buffer::Text(text) = &session.buffers[&session.views[&editor].location.buffer] else {
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
+    else {
         panic!("selected file was not opened");
     };
     assert_eq!(
@@ -343,16 +415,16 @@ fn a_completed_find_with_no_matches_clears_the_previous_preview() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     assert_eq!(preview_text(&session, source), "original preview\n");
 
     session.input("f");
-    assert!(session.views[&source].location.display.loading);
+    assert!(session.client_state.views[&source].location.display.loading);
     assert_eq!(preview_text(&session, source), "original preview\n");
 
     type_text(&mut session, "missing");
     settle(&mut session);
-    assert!(session.views[&source].item_ids().is_empty());
+    assert!(session.client_state.views[&source].item_ids().is_empty());
     assert!(matches!(
         preview_surface_snapshot(&mut session, source).content,
         ViewContent::Items { rows } if rows.is_empty()
@@ -366,17 +438,20 @@ fn empty_search_keeps_the_prompt_open() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("f");
     type_text(&mut session, "missing");
     settle(&mut session);
     session.input("Enter");
-    assert!(session.prompt.is_some());
-    assert_eq!(session.focus, source);
-    assert!(session.views[&source].item_ids().is_empty());
+    assert!(session.client_state.prompt.is_some());
+    assert_eq!(session.client_state.focus, source);
+    assert!(session.client_state.views[&source].item_ids().is_empty());
     session.input("Esc");
-    assert!(session.prompt.is_none());
-    assert_eq!(session.views[&source].location.mode.as_str(), "normal");
+    assert!(session.client_state.prompt.is_none());
+    assert_eq!(
+        session.client_state.views[&source].location.mode.as_str(),
+        "normal"
+    );
 }
 
 #[test]
@@ -386,22 +461,25 @@ fn failed_open_keeps_search_available() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("f");
     type_text(&mut session, "first.txt");
     settle(&mut session);
     fs::remove_file(fixture.0.join("deep/closed/leaf/first.txt")).unwrap();
     fs::create_dir(fixture.0.join("deep/closed/leaf/first.txt")).unwrap();
     session.input("Enter");
-    assert!(session.prompt.is_some());
-    assert_eq!(session.focus, source);
+    assert!(session.client_state.prompt.is_some());
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(
-        session.views[&source].item_ids(),
+        session.client_state.views[&source].item_ids(),
         ["deep/closed/leaf/first.txt"]
     );
     session.input("Esc");
-    assert!(session.prompt.is_none());
-    assert_eq!(session.views[&source].location.mode.as_str(), "normal");
+    assert!(session.client_state.prompt.is_none());
+    assert_eq!(
+        session.client_state.views[&source].location.mode.as_str(),
+        "normal"
+    );
 }
 
 #[test]
@@ -415,17 +493,33 @@ fn incoming_search_results_preserve_the_selected_file() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("f");
     wait_until(&mut session, |session| {
-        session.views[&source].location.display.rows.len() >= 2
-            && session.views[&source].location.display.loading
+        session.client_state.views[&source]
+            .location
+            .display
+            .rows
+            .len()
+            >= 2
+            && session.client_state.views[&source].location.display.loading
     });
     session.input("Down");
     let selected = selected_row(&session, source).id.clone();
-    let count = session.views[&source].location.display.rows.len();
+    let count = session.client_state.views[&source]
+        .location
+        .display
+        .rows
+        .len();
     settle(&mut session);
-    assert!(session.views[&source].location.display.rows.len() > count);
+    assert!(
+        session.client_state.views[&source]
+            .location
+            .display
+            .rows
+            .len()
+            > count
+    );
     assert_eq!(selected_row(&session, source).id, selected);
 }
 
@@ -438,9 +532,12 @@ fn escape_restores_the_tree_and_selection() {
     settle(&mut session);
     session.input("j");
     settle(&mut session);
-    let source = session.focus;
-    let original = session.views[&source].location.selection.clone();
-    let rows = session.views[&source].item_ids();
+    let source = session.client_state.focus;
+    let original = session.client_state.views[&source]
+        .location
+        .selection
+        .clone();
+    let rows = session.client_state.views[&source].item_ids();
     session.input("f");
     type_text(&mut session, "first");
     session.input("Esc");
@@ -453,42 +550,60 @@ fn escape_restores_the_tree_and_selection() {
         "only the restored preview may still be loading: {stats}"
     );
     settle(&mut session);
-    assert!(session.prompt.is_none());
+    assert!(session.client_state.prompt.is_none());
     assert_eq!(
-        session.views[&source].location.selection.primary,
+        session.client_state.views[&source]
+            .location
+            .selection
+            .primary,
         original.primary
     );
     assert_eq!(
-        session.views[&source].location.selection.selected,
+        session.client_state.views[&source]
+            .location
+            .selection
+            .selected,
         original.selected
     );
     assert_eq!(
-        session.views[&source].location.selection.anchor,
+        session.client_state.views[&source]
+            .location
+            .selection
+            .anchor,
         original.anchor
     );
-    assert_eq!(session.views[&source].item_ids(), rows);
+    assert_eq!(session.client_state.views[&source].item_ids(), rows);
     session.input("f");
     type_text(&mut session, "second");
     settle(&mut session);
     assert_eq!(
-        session.views[&source].item_ids(),
+        session.client_state.views[&source].item_ids(),
         ["deep/closed/leaf/second.txt"]
     );
     session.input("Esc");
     settle(&mut session);
     assert_eq!(
-        session.views[&source].location.selection.primary,
+        session.client_state.views[&source]
+            .location
+            .selection
+            .primary,
         original.primary
     );
     assert_eq!(
-        session.views[&source].location.selection.selected,
+        session.client_state.views[&source]
+            .location
+            .selection
+            .selected,
         original.selected
     );
     assert_eq!(
-        session.views[&source].location.selection.anchor,
+        session.client_state.views[&source]
+            .location
+            .selection
+            .anchor,
         original.anchor
     );
-    assert_eq!(session.views[&source].item_ids(), rows);
+    assert_eq!(session.client_state.views[&source].item_ids(), rows);
 }
 
 #[test]
@@ -502,10 +617,10 @@ fn recursive_search_respects_the_ignored_paths_setting() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("f");
     settle(&mut session);
-    let paths = session.views[&source].item_ids();
+    let paths = session.client_state.views[&source].item_ids();
     assert!(paths.contains(&"deep/closed/leaf/first.txt".into()));
     assert!(!paths.contains(&"ignored/deeper/secret.txt".into()));
     assert!(!paths.contains(&"deep/closed/leaf/hidden.txt".into()));
@@ -515,12 +630,15 @@ fn recursive_search_respects_the_ignored_paths_setting() {
     type_text(&mut session, "secret");
     settle(&mut session);
     assert_eq!(
-        session.views[&source].item_ids(),
+        session.client_state.views[&source].item_ids(),
         ["ignored/deeper/secret.txt"]
     );
     session.input("Enter");
     settle(&mut session);
-    let Buffer::Text(text) = &session.buffers[&session.views[&session.focus].location.buffer]
+    let Buffer::Text(text) = &session.buffers[&session.client_state.views
+        [&session.client_state.focus]
+        .location
+        .buffer]
     else {
         panic!("selected file was not opened");
     };
@@ -540,9 +658,9 @@ fn find_uses_configured_bindings_and_appears_in_help() {
     session.command("files").unwrap();
     settle(&mut session);
     session.input("?");
-    let help = session.help.as_ref().unwrap().view;
+    let help = session.client_state.help.as_ref().unwrap().view;
     assert!(
-        session.views[&help]
+        session.client_state.views[&help]
             .location
             .display
             .rows
@@ -558,7 +676,7 @@ fn find_uses_configured_bindings_and_appears_in_help() {
     settle(&mut session);
     session.input("C-j");
     assert_eq!(
-        selected_row(&session, session.focus).id,
+        selected_row(&session, session.client_state.focus).id,
         "deep/closed/leaf/second.txt"
     );
 }
@@ -577,7 +695,7 @@ fn filtering_shows_the_query_once_and_preserves_git_page_headers() {
         let mut session = fixture.session(&[]);
         session.command(kind).unwrap();
         settle(&mut session);
-        let source = session.focus;
+        let source = session.client_state.focus;
         session.input("/");
         type_text(&mut session, "needle");
         assert_eq!(prompt_text(&mut session), "filter:needle");
@@ -598,7 +716,7 @@ fn filtering_shows_the_query_once_and_preserves_git_page_headers() {
         assert_eq!(filtered.header.trim(), "/needle");
         assert_eq!(filtered.tabs, before.tabs);
         assert_eq!(
-            session.views[&source].item_ids(),
+            session.client_state.views[&source].item_ids(),
             [if kind == "git" {
                 "file:needle.txt"
             } else {
@@ -611,7 +729,7 @@ fn filtering_shows_the_query_once_and_preserves_git_page_headers() {
         let updated = view_snapshot(&mut session, source);
         assert_eq!(updated.header.trim(), "/needlemissing");
         assert_eq!(updated.tabs, before.tabs);
-        assert!(session.views[&source].item_ids().is_empty());
+        assert!(session.client_state.views[&source].item_ids().is_empty());
     }
 }
 
@@ -623,35 +741,36 @@ fn closing_help_restores_find_input_and_its_original_cancellation_target() {
     session.command("files").unwrap();
     settle(&mut session);
     session.input("j");
-    let source = session.focus;
-    let original = serde_json::to_value(&session.views[&source].location.selection).unwrap();
-    let rows = session.views[&source].item_ids();
+    let source = session.client_state.focus;
+    let original =
+        serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap();
+    let rows = session.client_state.views[&source].item_ids();
     session.input("f");
     type_text(&mut session, "first");
     settle(&mut session);
     session.command("help").unwrap();
     session.execute_command("help.close", json!({})).unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_prompt().unwrap().text, "first");
-    assert!(session.views[&source].location.mode == ViewMode::Custom("find".into()));
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Custom("find".into()));
     assert_eq!(
-        session.views[&source].item_ids(),
+        session.client_state.views[&source].item_ids(),
         ["deep/closed/leaf/first.txt"]
     );
     session.input("C-u");
     type_text(&mut session, "second");
     settle(&mut session);
     assert_eq!(
-        session.views[&source].item_ids(),
+        session.client_state.views[&source].item_ids(),
         ["deep/closed/leaf/second.txt"]
     );
     session.input("Esc");
     settle(&mut session);
-    assert!(session.prompt.is_none());
-    assert!(session.views[&source].location.mode == ViewMode::Normal);
-    assert_eq!(session.views[&source].item_ids(), rows);
+    assert!(session.client_state.prompt.is_none());
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert_eq!(session.client_state.views[&source].item_ids(), rows);
     assert_eq!(
-        serde_json::to_value(&session.views[&source].location.selection).unwrap(),
+        serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap(),
         original
     );
 }
@@ -663,18 +782,18 @@ fn pinning_help_cancels_find_before_leaving_the_source_in_another_split() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
-    let rows = session.views[&source].item_ids();
+    let source = session.client_state.focus;
+    let rows = session.client_state.views[&source].item_ids();
     session.input("f");
     type_text(&mut session, "first");
     session.command("help").unwrap();
     session.execute_command("help.pin", json!({})).unwrap();
-    assert!(session.help.is_none());
-    assert!(session.prompt.is_none());
-    assert!(session.views[&source].location.mode == ViewMode::Normal);
+    assert!(session.client_state.help.is_none());
+    assert!(session.client_state.prompt.is_none());
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
     session.focus_view(source).unwrap();
     settle(&mut session);
-    assert_eq!(session.views[&source].item_ids(), rows);
+    assert_eq!(session.client_state.views[&source].item_ids(), rows);
     session.input("f");
     assert_eq!(session.active_prompt().unwrap().text, "");
 }
@@ -686,8 +805,8 @@ fn changing_the_source_mode_ends_find_while_help_owns_its_input() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
-    let rows = session.views[&source].item_ids();
+    let source = session.client_state.focus;
+    let rows = session.client_state.views[&source].item_ids();
     session.input("f");
     type_text(&mut session, "first");
     settle(&mut session);
@@ -700,11 +819,11 @@ fn changing_the_source_mode_ends_find_while_help_owns_its_input() {
             },
         )
         .unwrap();
-    assert!(session.help.is_some());
+    assert!(session.client_state.help.is_some());
     session.execute_command("help.close", json!({})).unwrap();
     settle(&mut session);
-    assert_eq!(session.focus, source);
-    assert!(session.prompt.is_none());
-    assert!(session.views[&source].location.mode == ViewMode::Normal);
-    assert_eq!(session.views[&source].item_ids(), rows);
+    assert_eq!(session.client_state.focus, source);
+    assert!(session.client_state.prompt.is_none());
+    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert_eq!(session.client_state.views[&source].item_ids(), rows);
 }

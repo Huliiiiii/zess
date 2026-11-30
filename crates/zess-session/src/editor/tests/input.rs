@@ -66,8 +66,8 @@ impl<'a> Input<'a> {
     }
 
     pub fn text_state(&mut self) -> TextState {
-        let view = self.session.focus;
-        let buffer = self.session.views[&view].location.buffer;
+        let view = self.session.client_state.focus;
+        let buffer = self.session.client_state.views[&view].location.buffer;
         let text = self
             .session
             .buffers

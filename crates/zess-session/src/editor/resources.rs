@@ -188,12 +188,12 @@ impl Subscriptions {
 
 impl Session {
     pub(super) fn page_event_source(&self, id: u64) -> Option<(ViewId, BufferId)> {
-        let page = self.resources.active.get(&id)?;
+        let page = self.client_state.resources.active.get(&id)?;
         Some((page.view, page.buffer))
     }
 
     pub(crate) fn has_page_subscription(&self, id: u64) -> bool {
-        self.resources.active.contains_key(&id)
+        self.client_state.resources.active.contains_key(&id)
     }
 
     fn release_page(&mut self, id: u64) {
@@ -201,9 +201,9 @@ impl Session {
             return;
         }
         let leaving = self.dispatch_page(id, "view_leaving", Value::Null);
-        let mut page = self.resources.active.remove(&id).unwrap();
+        let mut page = self.client_state.resources.active.remove(&id).unwrap();
         let mut unpublished = Vec::new();
-        self.resources.updates.retain(|publication| {
+        self.client_state.resources.updates.retain(|publication| {
             let update = &publication.update;
             if update.subscription_id != id {
                 return true;
@@ -223,17 +223,21 @@ impl Session {
         }
         page.wake_at = None;
         page.watches.clear();
-        self.resources.cache.release_page(page.page_id);
+        self.client_state.resources.cache.release_page(page.page_id);
         page.patches = Default::default();
         if let Err(error) = leaving {
-            self.message = format!("leaving {}: {error:#}", page.source.kind);
+            self.client_state.message = format!("leaving {}: {error:#}", page.source.kind);
         }
-        self.resources.inactive.insert(page.page_id, page);
+        self.client_state
+            .resources
+            .inactive
+            .insert(page.page_id, page);
     }
 
     fn discard_page(&mut self, page_id: PageId) {
-        self.resources.cache.invalidate_page(page_id);
+        self.client_state.resources.cache.invalidate_page(page_id);
         if let Some((&id, _)) = self
+            .client_state
             .resources
             .active
             .iter()
@@ -241,18 +245,22 @@ impl Session {
         {
             self.release_page(id);
         }
-        let Some(page) = self.resources.inactive.remove(&page_id) else {
+        let Some(page) = self.client_state.resources.inactive.remove(&page_id) else {
             return;
         };
         let shared = self
+            .client_state
             .resources
             .active
             .values()
-            .chain(self.resources.inactive.values())
+            .chain(self.client_state.resources.inactive.values())
             .any(|other| other.buffer == page.buffer);
         if !shared {
-            self.resources.workspace_changed |=
-                self.resources.modified_buffers.remove(&page.buffer);
+            self.client_state.resources.workspace_changed |= self
+                .client_state
+                .resources
+                .modified_buffers
+                .remove(&page.buffer);
         }
         if let Some(runtime) = &mut self.scripts {
             if shared {
@@ -268,11 +276,17 @@ impl Session {
         workspace: Option<&zess_protocol::workspace_view::WorkspaceView>,
         retained_document: impl Fn(BufferId) -> bool,
     ) {
-        let ids = self.resources.active.keys().copied().collect::<Vec<_>>();
+        let ids = self
+            .client_state
+            .resources
+            .active
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
         for id in ids {
             self.release_page(id);
         }
-        self.resources.cache = Default::default();
+        self.client_state.resources.cache = Default::default();
         if let Some(workspace) = workspace {
             let retained: HashSet<_> = workspace
                 .pages
@@ -286,6 +300,7 @@ impl Session {
                 .map(|id| (id.context_epoch, id.sequence))
                 .collect();
             let retired = self
+                .client_state
                 .resources
                 .inactive
                 .keys()
@@ -302,17 +317,22 @@ impl Session {
             }
         }
         let unclaimed = self
+            .client_state
             .resources
             .fullscreen_documents
             .iter()
             .copied()
             .filter(|id| !retained_document(*id))
             .filter(|id| {
-                !self.operation_completions.iter().any(|(_, outcome)| {
-                    matches!(outcome, zess_protocol::CommandOutcome::PageApplied {
+                !self
+                    .client_state
+                    .operation_completions
+                    .iter()
+                    .any(|(_, outcome)| {
+                        matches!(outcome, zess_protocol::CommandOutcome::PageApplied {
                     document: Some(document), ..
                 } if document.fullscreen && document.buffer_id == *id)
-                })
+                    })
             })
             .collect::<Vec<_>>();
         for id in unclaimed {
@@ -328,17 +348,17 @@ impl Session {
         restore_filter: bool,
         selection: Option<ItemSelection>,
     ) -> Result<()> {
-        let start = self.resources.updates.len();
+        let start = self.client_state.resources.updates.len();
         self.dispatch_page(id, event, argument)?;
         if restore_filter {
             self.dispatch_page(id, "filter_changed", Value::Null)?;
         }
-        let page = self.resources.active.get_mut(&id).unwrap();
+        let page = self.client_state.resources.active.get_mut(&id).unwrap();
         if let Some(mut selection) = selection
             && let Some(primary) = &selection.primary
             && page.input.selection != selection
         {
-            let display = self.resources.updates[start..]
+            let display = self.client_state.resources.updates[start..]
                 .iter()
                 .rev()
                 .map(|publication| &publication.update)
@@ -352,7 +372,7 @@ impl Session {
                     selection.reconcile(&display.rows);
                 }
                 page.input.selection = selection;
-                let start = self.resources.updates.len();
+                let start = self.client_state.resources.updates.len();
                 self.dispatch_page(
                     id,
                     "select",
@@ -360,15 +380,17 @@ impl Session {
                         navigation: Some(zess_plugin::ItemNavigation::Jump)
                     }),
                 )?;
-                if let Some(update) = self.resources.updates[start..]
+                if let Some(update) = self.client_state.resources.updates[start..]
                     .iter_mut()
                     .map(|publication| &mut publication.update)
                     .find(|update| update.subscription_id == id)
                 {
-                    update
-                        .output
-                        .selection
-                        .get_or_insert_with(|| self.resources.active[&id].input.selection.clone());
+                    update.output.selection.get_or_insert_with(|| {
+                        self.client_state.resources.active[&id]
+                            .input
+                            .selection
+                            .clone()
+                    });
                 }
             }
         }
@@ -386,6 +408,7 @@ impl Session {
         anyhow::ensure!(
             !self.has_page_subscription(id)
                 && !self
+                    .client_state
                     .resources
                     .active
                     .values()
@@ -394,7 +417,7 @@ impl Session {
         );
         let model_id = clone_from.map_or(page_id, |origin| origin.model);
         let text_source = self.plugin_text_source(&source.kind, input.source_buffer)?;
-        if let Some(page) = self.resources.inactive.get(&page_id) {
+        if let Some(page) = self.client_state.resources.inactive.get(&page_id) {
             anyhow::ensure!(
                 page.model_id == model_id
                     && page.source == source
@@ -403,13 +426,13 @@ impl Session {
             );
         }
         let mut argument = source.argument.clone();
-        let retained = self.resources.inactive.contains_key(&page_id);
+        let retained = self.client_state.resources.inactive.contains_key(&page_id);
         let native = self
             .scripts
             .as_ref()
             .is_some_and(|runtime| runtime.is_native_buffer(&source.kind));
         let (page, event, restore_filter) =
-            if let Some(mut page) = self.resources.inactive.remove(&page_id) {
+            if let Some(mut page) = self.client_state.resources.inactive.remove(&page_id) {
                 let reinitialize = !native && page.config_generation != self.generation;
                 let restore_filter =
                     page.input.filter != input.filter || (reinitialize && input.filter.is_some());
@@ -419,10 +442,11 @@ impl Session {
                 (page, event, restore_filter)
             } else {
                 let mut existing = self
+                    .client_state
                     .resources
                     .active
                     .values()
-                    .chain(self.resources.inactive.values());
+                    .chain(self.client_state.resources.inactive.values());
                 let parent = clone_from
                     .and_then(|origin| existing.clone().find(|page| page.page_id == origin.source));
                 let model = parent.or_else(|| existing.find(|page| page.model_id == model_id));
@@ -487,7 +511,7 @@ impl Session {
             };
         let selection =
             (restore_filter || (retained && event == "init")).then(|| page.input.selection.clone());
-        self.resources.active.insert(id, page);
+        self.client_state.resources.active.insert(id, page);
         self.initialize_resource_page(id, event, argument, restore_filter, selection)
     }
 
@@ -497,17 +521,28 @@ impl Session {
         mut input: PluginInput,
         mut output: PluginOutput,
     ) -> Result<ResourceUpdate> {
-        let page = self.resources.active.get_mut(&id).unwrap();
+        let page = self.client_state.resources.active.get_mut(&id).unwrap();
         let generation = page.input.generation;
         let document_scoped = page.text_source.is_some();
         if let Some(modified) = output.modified {
-            self.resources.workspace_changed |= if modified {
-                self.resources.modified_buffers.insert(page.buffer)
+            self.client_state.resources.workspace_changed |= if modified {
+                self.client_state
+                    .resources
+                    .modified_buffers
+                    .insert(page.buffer)
             } else {
-                self.resources.modified_buffers.remove(&page.buffer)
+                self.client_state
+                    .resources
+                    .modified_buffers
+                    .remove(&page.buffer)
             };
         } else {
-            output.modified = Some(self.resources.modified_buffers.contains(&page.buffer));
+            output.modified = Some(
+                self.client_state
+                    .resources
+                    .modified_buffers
+                    .contains(&page.buffer),
+            );
         }
         let waiting_for_rows = output
             .display
@@ -566,13 +601,14 @@ impl Session {
                 }
             }
         }
-        let page = self.resources.active.get_mut(&id).unwrap();
+        let page = self.client_state.resources.active.get_mut(&id).unwrap();
         let patch_revision = if page.source.kind == "git" {
             page.patches.update(&output.requests)
         } else {
             None
         };
         if let Some(patch) = self
+            .client_state
             .git_patch
             .as_ref()
             .filter(|patch| patch.targets_page(page.buffer))
@@ -612,6 +648,7 @@ impl Session {
             .as_ref()
             .context("plugin runtime unavailable")?;
         let page = self
+            .client_state
             .resources
             .active
             .get(&id)
@@ -673,19 +710,28 @@ impl Session {
         input.context = self.plugin_context(page.text_source, &fields);
         let mut output = self.scripts.as_mut().unwrap().dispatch(&kind, &input)?;
         if refresh_context_current {
-            self.resources.active.get_mut(&id).unwrap().text_version =
-                input.context.text.as_ref().map(|text| text.version);
+            self.client_state
+                .resources
+                .active
+                .get_mut(&id)
+                .unwrap()
+                .text_version = input.context.text.as_ref().map(|text| text.version);
         }
         let changed_buffer = (output.changed && event != "render").then_some(input.buffer_id);
         let command_error = output.command_error.take();
         let replaceable = background_projection
-            && self.pending_operations.is_empty()
-            && self.git_patch.is_none()
+            && self.client_state.pending_operations.is_empty()
+            && self.client_state.git_patch.is_none()
             && output.pending_operations.is_empty()
             && output.completed_operations.is_empty()
             && command_error.is_none()
             && output.modified.is_none_or(|modified| {
-                modified == self.resources.modified_buffers.contains(&input.buffer_id)
+                modified
+                    == self
+                        .client_state
+                        .resources
+                        .modified_buffers
+                        .contains(&input.buffer_id)
             })
             && output.requests.iter().all(|request| {
                 matches!(
@@ -697,7 +743,8 @@ impl Session {
                         | HostRequest::ConfigurePreview { .. }
                 )
             });
-        self.pending_operations
+        self.client_state
+            .pending_operations
             .extend(std::mem::take(&mut output.pending_operations));
         let mut completed = std::mem::take(&mut output.completed_operations);
         let opened = completed.iter().position(|completion| {
@@ -721,7 +768,11 @@ impl Session {
         if let Some(index) = opened {
             let completion = completed.remove(index);
             let outcome = match update.document.take() {
-                Some(document) => self.resources.page_outcome(id, Vec::new(), Some(document)),
+                Some(document) => {
+                    self.client_state
+                        .resources
+                        .page_outcome(id, Vec::new(), Some(document))
+                }
                 None => zess_protocol::CommandOutcome::Failed {
                     message: "missing opened page document".into(),
                 },
@@ -730,17 +781,21 @@ impl Session {
         }
         self.complete_operations(completed);
         if command.is_some()
-            && let Some(operation_id) = self.current_operation.clone()
-            && let Some(outcome) = self.resources.take_page_effects(&mut update)
+            && let Some(operation_id) = self.client_state.current_operation.clone()
+            && let Some(outcome) = self.client_state.resources.take_page_effects(&mut update)
         {
             self.finish_operation(operation_id, outcome);
         }
-        self.resources.updates.push(ResourcePublication {
-            update,
-            replaceable,
-        });
+        self.client_state
+            .resources
+            .updates
+            .push(ResourcePublication {
+                update,
+                replaceable,
+            });
         if let Some(buffer) = changed_buffer {
             let siblings = self
+                .client_state
                 .resources
                 .active
                 .iter()
@@ -784,6 +839,7 @@ impl Session {
         request: HostRequest,
     ) -> Result<()> {
         let page = self
+            .client_state
             .resources
             .active
             .get(&subscription_id)
@@ -796,7 +852,12 @@ impl Session {
             } => {
                 anyhow::ensure!(page.source.kind == kind, "command requires a {kind} buffer");
                 if kind == "files" && matches!(event.as_str(), "left" | "right" | "toggle") {
-                    let page = self.resources.active.get_mut(&subscription_id).unwrap();
+                    let page = self
+                        .client_state
+                        .resources
+                        .active
+                        .get_mut(&subscription_id)
+                        .unwrap();
                     page.input.generation = page.input.generation.max(input.generation);
                 }
                 let result = self.dispatch_page_event(
@@ -808,6 +869,7 @@ impl Session {
                     ResourceDispatch::Ordered,
                 );
                 let current = &mut self
+                    .client_state
                     .resources
                     .active
                     .get_mut(&subscription_id)
@@ -822,9 +884,10 @@ impl Session {
                 self.dispatch_page(subscription_id, "save", Value::Null)?;
                 if name == "write-quit"
                     && !self
+                        .client_state
                         .resources
                         .modified_buffers
-                        .contains(&self.resources.active[&subscription_id].buffer)
+                        .contains(&self.client_state.resources.active[&subscription_id].buffer)
                 {
                     self.page_request(subscription_id, input, HostRequest::Close)?;
                 }
@@ -841,7 +904,12 @@ impl Session {
                             .as_ref()
                             .context("plugin runtime unavailable")?;
                         runtime.validate_view_options_value(Some(&page.source.kind), &options)?;
-                        let page = self.resources.active.get_mut(&subscription_id).unwrap();
+                        let page = self
+                            .client_state
+                            .resources
+                            .active
+                            .get_mut(&subscription_id)
+                            .unwrap();
                         page.options.extend(options.as_object().unwrap().clone());
                         let metadata = page.metadata(page.effective_options(runtime));
                         (Vec::new(), None, Some(metadata))
@@ -853,7 +921,12 @@ impl Session {
                             }
                         }
                     };
-                let page = self.resources.active.get_mut(&subscription_id).unwrap();
+                let page = self
+                    .client_state
+                    .resources
+                    .active
+                    .get_mut(&subscription_id)
+                    .unwrap();
                 let patch_revision = if page.source.kind == "git" {
                     page.patches.update(&requests)
                 } else {
@@ -873,12 +946,14 @@ impl Session {
                         ..PluginOutput::default()
                     },
                 };
-                if self.current_operation.is_some()
-                    && let Some(outcome) = self.resources.take_page_effects(&mut update)
+                if self.client_state.current_operation.is_some()
+                    && let Some(outcome) =
+                        self.client_state.resources.take_page_effects(&mut update)
                 {
-                    self.operation_outcome = Some(outcome);
+                    self.client_state.operation_outcome = Some(outcome);
                 }
-                self.resources
+                self.client_state
+                    .resources
                     .updates
                     .push(ResourcePublication::ordered(update));
                 Ok(())
@@ -889,7 +964,7 @@ impl Session {
     pub(crate) fn handle_resource(&mut self, request: ResourceRequest) {
         let (id, generation, result) = match request {
             ResourceRequest::CacheInterest { entries } => {
-                self.resources.cache.set_interest(entries);
+                self.client_state.resources.cache.set_interest(entries);
                 return;
             }
             ResourceRequest::Subscribe {
@@ -908,7 +983,8 @@ impl Session {
                 event,
                 input,
             } => {
-                let Some(page) = self.resources.active.get_mut(&subscription_id) else {
+                let Some(page) = self.client_state.resources.active.get_mut(&subscription_id)
+                else {
                     return;
                 };
                 if input.generation < page.input.generation {
@@ -1017,16 +1093,24 @@ impl Session {
             }
         };
         if let Err(error) = result {
-            self.resources.publish_error(id, generation, error);
+            self.client_state
+                .resources
+                .publish_error(id, generation, error);
         }
     }
 
     pub(super) fn reload_resource_pages(&mut self) -> Result<()> {
-        self.resources.cache.invalidate_all();
-        let ids = self.resources.active.keys().copied().collect::<Vec<_>>();
+        self.client_state.resources.cache.invalidate_all();
+        let ids = self
+            .client_state
+            .resources
+            .active
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
         let mut failure = None;
         for id in ids {
-            let page = self.resources.active.get_mut(&id).unwrap();
+            let page = self.client_state.resources.active.get_mut(&id).unwrap();
             page.config_generation = self.generation;
             let generation = page.input.generation;
             let result = if self
@@ -1045,23 +1129,25 @@ impl Session {
                 self.initialize_resource_page(id, "init", argument, restore_filter, Some(selection))
             };
             if let Err(error) = result {
-                let kind = &self.resources.active[&id].source.kind;
+                let kind = &self.client_state.resources.active[&id].source.kind;
                 let error = error.context(format!(
                     "could not refresh {kind} page after installing the configuration"
                 ));
                 failure.get_or_insert_with(|| anyhow::anyhow!("{error:#}"));
-                self.resources.publish_error(id, generation, error);
+                self.client_state
+                    .resources
+                    .publish_error(id, generation, error);
             }
         }
         failure.map_or(Ok(()), Err)
     }
 
     pub(super) fn tick_resources(&mut self, filesystem_changed: bool) {
-        self.resources.cache.poll();
+        self.client_state.resources.cache.poll();
         self.poll_page_sources();
         let now = Instant::now();
         let mut events = Vec::new();
-        for (&id, page) in &mut self.resources.active {
+        for (&id, page) in &mut self.client_state.resources.active {
             let queries = page
                 .watches
                 .iter_mut()
@@ -1122,15 +1208,18 @@ impl Session {
                 None,
                 ResourceDispatch::BackgroundProjection,
             ) {
-                let generation = self.resources.active[&id].input.generation;
-                self.resources.publish_error(id, generation, error);
+                let generation = self.client_state.resources.active[&id].input.generation;
+                self.client_state
+                    .resources
+                    .publish_error(id, generation, error);
             }
         }
     }
 
     pub(crate) fn refresh_resource_projections(&mut self) {
-        self.resources.cache.poll();
+        self.client_state.resources.cache.poll();
         let subscriptions = self
+            .client_state
             .resources
             .active
             .iter()
@@ -1150,7 +1239,9 @@ impl Session {
                 None,
                 ResourceDispatch::BackgroundProjection,
             ) {
-                self.resources.publish_error(id, generation, error);
+                self.client_state
+                    .resources
+                    .publish_error(id, generation, error);
             }
         }
     }
@@ -1159,19 +1250,23 @@ impl Session {
         &mut self,
         suspend_projections: bool,
     ) -> impl Iterator<Item = (bool, ResourceUpdate)> {
-        std::mem::take(&mut self.resources.updates)
+        std::mem::take(&mut self.client_state.resources.updates)
             .into_iter()
             .filter(move |publication| !suspend_projections || !publication.replaceable)
             .map(move |mut publication| {
                 let update = &mut publication.update;
                 if matches!(update.kind, ResourceUpdateKind::Page)
-                    && let Some(page) = self.resources.active.get(&update.subscription_id)
+                    && let Some(page) = self
+                        .client_state
+                        .resources
+                        .active
+                        .get(&update.subscription_id)
                     && self
                         .scripts
                         .as_ref()
                         .is_some_and(|runtime| runtime.rebuilds_page_projection(&page.source.kind))
                 {
-                    self.resources.cache.prepare(page, update);
+                    self.client_state.resources.cache.prepare(page, update);
                 }
                 (publication.replaceable, publication.update)
             })
@@ -1187,6 +1282,6 @@ impl Session {
     pub(crate) fn take_resource_invalidations(
         &mut self,
     ) -> Vec<(ResourceCacheInvalidation, PageCacheEntry)> {
-        self.resources.cache.take_invalidated()
+        self.client_state.resources.cache.take_invalidated()
     }
 }

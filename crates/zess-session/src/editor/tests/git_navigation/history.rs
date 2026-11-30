@@ -2,6 +2,7 @@ use super::*;
 
 fn pane_rows(session: &Session, source: ViewId, name: &str) -> Vec<DisplayRow> {
     let target = session
+        .client_state
         .views
         .page(source)
         .previews
@@ -14,7 +15,7 @@ fn pane_rows(session: &Session, source: ViewId, name: &str) -> Vec<DisplayRow> {
         .view()
         .unwrap()
         .id;
-    let display = match &session.buffers[&session.views[&target].location.buffer] {
+    let display = match &session.buffers[&session.client_state.views[&target].location.buffer] {
         Buffer::PreviewRows {
             kind: PreviewRowKind::Content,
             display,
@@ -55,8 +56,9 @@ fn history_file_selection_survives_republication_and_tracks_the_focused_row() {
     session.command("git").unwrap();
     session.command("git.page-history").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let target = session
+        .client_state
         .views
         .page(source)
         .previews
@@ -68,19 +70,31 @@ fn history_file_selection_survives_republication_and_tracks_the_focused_row() {
         .id;
     session.focus_view(target).unwrap();
     assert_eq!(
-        session.views[&target].location.selection.primary.as_deref(),
+        session.client_state.views[&target]
+            .location
+            .selection
+            .primary
+            .as_deref(),
         Some("one")
     );
     session.input("j");
     assert_eq!(
-        session.views[&target].location.selection.primary.as_deref(),
+        session.client_state.views[&target]
+            .location
+            .selection
+            .primary
+            .as_deref(),
         Some("two")
     );
     session.dispatch(source, "preview", Value::Null).unwrap();
     settle(&mut session);
-    assert_eq!(session.focus, target);
+    assert_eq!(session.client_state.focus, target);
     assert_eq!(
-        session.views[&target].location.selection.primary.as_deref(),
+        session.client_state.views[&target]
+            .location
+            .selection
+            .primary
+            .as_deref(),
         Some("two")
     );
     let view = view_snapshot(&mut session, target);
@@ -111,8 +125,9 @@ fn changing_commits_starts_the_file_selection_at_the_first_file() {
     session.command("git").unwrap();
     session.command("git.page-history").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let target = session
+        .client_state
         .views
         .page(source)
         .previews
@@ -125,14 +140,22 @@ fn changing_commits_starts_the_file_selection_at_the_first_file() {
     session.focus_view(target).unwrap();
     session.input("j");
     assert_eq!(
-        session.views[&target].location.selection.primary.as_deref(),
+        session.client_state.views[&target]
+            .location
+            .selection
+            .primary
+            .as_deref(),
         Some("two")
     );
     session.focus_view(source).unwrap();
     session.input("j");
     settle(&mut session);
     assert_eq!(
-        session.views[&target].location.selection.primary.as_deref(),
+        session.client_state.views[&target]
+            .location
+            .selection
+            .primary
+            .as_deref(),
         Some("one")
     );
 }
@@ -169,9 +192,9 @@ fn history_shows_commit_information_and_file_line_counts_in_fixed_vertical_panes
     for key in ["C-w", "2"] {
         session.input(key);
     }
-    let source = session.focus;
+    let source = session.client_state.focus;
     settle(&mut session);
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     let info = pane_rows(&session, source, "commit-info")
         .iter()
         .map(|row| row.text.as_str())
@@ -229,7 +252,13 @@ fn history_shows_commit_information_and_file_line_counts_in_fixed_vertical_panes
     for width in [80, 400] {
         session.resize(width, 40);
         let layout = panes(&session);
-        let group = &session.views.page(source).previews.as_ref().unwrap();
+        let group = &session
+            .client_state
+            .views
+            .page(source)
+            .previews
+            .as_ref()
+            .unwrap();
         assert_eq!(group.members.len(), 2);
         let info = group.members[0].view().unwrap().id;
         let summary = group.members[1].view().unwrap().id;
@@ -282,16 +311,20 @@ fn rapid_history_selection_keeps_the_latest_summary_without_stealing_help_focus(
         session.input(key);
     }
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     for key in ["j", "j", "space", "?"] {
         session.input(key);
     }
-    let help = session.focus;
+    let help = session.client_state.focus;
     settle(&mut session);
-    assert_eq!(session.focus, help);
-    assert!(session.help.is_some());
+    assert_eq!(session.client_state.focus, help);
+    assert!(session.client_state.help.is_some());
     assert_eq!(
-        session.views[&source].location.selection.primary.as_deref(),
+        session.client_state.views[&source]
+            .location
+            .selection
+            .primary
+            .as_deref(),
         Some(first.as_str())
     );
     let info = pane_rows(&session, source, "commit-info")
@@ -316,7 +349,7 @@ fn rapid_history_selection_keeps_the_latest_summary_without_stealing_help_focus(
         0
     );
     session.input("q");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
 }
 
 #[test]
@@ -329,19 +362,21 @@ fn historical_diff_source_opens_the_complete_readonly_blob_from_that_commit() {
         session.input(key);
     }
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     session.input("Enter");
     settle(&mut session);
     session.input("Enter");
     settle(&mut session);
-    assert_ne!(session.focus, source);
+    assert_ne!(session.client_state.focus, source);
     for key in ["g", "f"] {
         session.input(key);
     }
     settle(&mut session);
-    let buffer = session.views[&session.focus].location.buffer;
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
     let Buffer::Snapshot { id, text } = &session.buffers[&buffer] else {
-        panic!("{}", session.message)
+        panic!("{}", session.client_state.message)
     };
     assert_eq!(id.commit, oid);
     assert_eq!(text.text(), "historical\n");
@@ -418,6 +453,7 @@ fn an_unjournaled_historical_open_keeps_its_document_when_the_page_detaches() {
     }
     wait_until(&mut session, |session| {
         session
+            .client_state
             .operation_completions
             .iter()
             .any(|(id, _)| id == operation)
@@ -537,13 +573,14 @@ fn quitting_either_history_pane_returns_to_the_original_editor() {
     for pane in 0..2 {
         let (fixture, _) = repository();
         let mut session = fixture.session(&[]);
-        let source = session.focus;
-        let buffer = session.views[&source].location.buffer;
+        let source = session.client_state.focus;
+        let buffer = session.client_state.views[&source].location.buffer;
         let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
         session.command("git").unwrap();
         session.command("git.page-history").unwrap();
         settle(&mut session);
         let preview = session
+            .client_state
             .views
             .page(source)
             .previews
@@ -558,10 +595,10 @@ fn quitting_either_history_pane_returns_to_the_original_editor() {
         settle(&mut session);
 
         assert!(!session.exiting());
-        assert_eq!(session.focus, source);
-        assert_eq!(session.views[&source].location.buffer, buffer);
+        assert_eq!(session.client_state.focus, source);
+        assert_eq!(session.client_state.views[&source].location.buffer, buffer);
         assert!(preview_groups(&session).next().is_none());
-        assert_eq!(session.views.values().count(), 1);
+        assert_eq!(session.client_state.views.values().count(), 1);
         assert_eq!(
             session.buffers.keys().copied().collect::<HashSet<_>>(),
             buffers
@@ -585,17 +622,29 @@ fn empty_history_finishes_loading_both_preview_panes() {
     for key in ["C-w", "2"] {
         session.input(key);
     }
-    let source = session.focus;
+    let source = session.client_state.focus;
     settle(&mut session);
-    assert!(session.views[&source].location.display.rows.is_empty());
-    assert!(!session.views[&source].location.display.loading);
-    let group = &session.views.page(source).previews.as_ref().unwrap();
+    assert!(
+        session.client_state.views[&source]
+            .location
+            .display
+            .rows
+            .is_empty()
+    );
+    assert!(!session.client_state.views[&source].location.display.loading);
+    let group = &session
+        .client_state
+        .views
+        .page(source)
+        .previews
+        .as_ref()
+        .unwrap();
     assert_eq!(group.members.len(), 2);
     assert!(group.members.iter().all(|member| {
-        !session.views[&member.view().unwrap().id]
+        !session.client_state.views[&member.view().unwrap().id]
             .location
             .display
             .loading
     }));
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
 }

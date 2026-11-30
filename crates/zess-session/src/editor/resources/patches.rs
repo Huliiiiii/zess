@@ -90,6 +90,7 @@ impl Session {
         event: &str,
     ) -> Result<()> {
         if let Some((&id, _)) = self
+            .client_state
             .resources
             .active
             .iter()
@@ -106,6 +107,7 @@ impl Session {
         selection: &PagePatch,
     ) -> Result<()> {
         let page = self
+            .client_state
             .resources
             .active
             .get(&id)
@@ -118,8 +120,10 @@ impl Session {
             patch,
         )?;
         if let Err(error) = self.dispatch_page(id, "render", Value::Null) {
-            let generation = self.resources.active[&id].input.generation;
-            self.resources.publish_error(id, generation, error);
+            let generation = self.client_state.resources.active[&id].input.generation;
+            self.client_state
+                .resources
+                .publish_error(id, generation, error);
         }
         Ok(())
     }

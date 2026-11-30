@@ -24,7 +24,7 @@ impl TextBuffer {
     }
 
     /// The branch reachable with undo and redo, plus the uncommitted insert group.
-    pub fn replica_history(&mut self) -> DocumentHistory {
+    pub fn replica_history(&mut self, client: Option<u64>) -> DocumentHistory {
         let pending = match &self.group {
             EditTransaction::Active(group) if !group.transaction.changes().is_empty() => {
                 let after = group
@@ -87,7 +87,9 @@ impl TextBuffer {
             current,
             saved,
             pending_view: match &self.group {
-                EditTransaction::Active(group) if pending.is_some() => group.owner.view(),
+                EditTransaction::Active(group) if pending.is_some() => {
+                    group.owner.view_for_client(client)
+                }
                 _ => None,
             },
             pending,
@@ -127,7 +129,10 @@ impl TextBuffer {
             EditTransaction::Active(EditGroup {
                 original,
                 transaction: change,
-                owner: EditOwner::Replica(state.pending_view),
+                owner: EditOwner::Replica {
+                    client: None,
+                    view: state.pending_view,
+                },
             })
         } else {
             EditTransaction::Idle

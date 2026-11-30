@@ -7,11 +7,11 @@ fn file_previews_keep_keyboard_focus_in_the_browser() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let selection = session.selection_snapshot();
     let target = session.active_preview(source).unwrap();
     assert!(matches!(target, RenderTarget::Surface { .. }));
-    assert_eq!(session.views.values().count(), 1);
+    assert_eq!(session.client_state.views.values().count(), 1);
     for command in [
         "files.preview",
         "preview.focus",
@@ -21,12 +21,12 @@ fn file_previews_keep_keyboard_focus_in_the_browser() {
     ] {
         session.execute_command(command, json!({})).unwrap();
         settle(&mut session);
-        assert_eq!(session.focus, source, "{command}");
+        assert_eq!(session.client_state.focus, source, "{command}");
     }
     for key in ["h", "j", "k", "l", "w"] {
         session.input("C-w");
         session.input(key);
-        assert_eq!(session.focus, source, "C-w {key}");
+        assert_eq!(session.client_state.focus, source, "C-w {key}");
     }
     session.input("J");
     assert_eq!(preview_surface(&session, source).viewport.scroll, 1);
@@ -42,11 +42,11 @@ fn file_previews_keep_keyboard_focus_in_the_browser() {
         "preview\n"
     );
     assert_eq!(session.active_preview(source), Some(target));
-    assert_eq!(session.views.values().count(), 1);
+    assert_eq!(session.client_state.views.values().count(), 1);
     session.input("Enter");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert!(matches!(
-        session.buffers[&session.views[&source].location.buffer],
+        session.buffers[&session.client_state.views[&source].location.buffer],
         Buffer::Text(_)
     ));
     assert!(session.active_preview(source).is_none());
@@ -68,7 +68,7 @@ fn file_preview_wrap_is_enabled_by_default_and_can_be_disabled() {
         session.resize(80, 10);
         session.command("files").unwrap();
         settle(&mut session);
-        let source = session.focus;
+        let source = session.client_state.focus;
         session
             .dispatch(source, "navigate", json!({"path":"note.txt"}))
             .unwrap();
@@ -102,20 +102,20 @@ fn file_preview_help_uses_the_browser_context() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let target = session.active_preview(source).unwrap();
     session
         .execute_command("preview.focus", serde_json::json!({}))
         .unwrap();
     session.command("help").unwrap();
-    let help = session.focus;
+    let help = session.client_state.focus;
     let help = view_snapshot(&mut session, help);
     let rows = item_rows(&help.content);
     for label in ["Files", "Open selected file"] {
         assert!(rows.iter().any(|row| row.text.contains(label)), "{rows:?}");
     }
     session.input("Esc");
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_preview(source), Some(target));
 }
 
@@ -126,24 +126,24 @@ fn file_layers_preserve_the_browser_surface_until_the_layer_closes() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let target = session.active_preview(source).unwrap();
     let buffer = preview_buffer(&session, source);
     session.input("e");
-    let layer = session.focus;
+    let layer = session.client_state.focus;
     assert_ne!(layer, source);
-    assert!(session.views.references_buffer(buffer));
+    assert!(session.client_state.views.references_buffer(buffer));
     for command in ["focus-right", "focus-next"] {
         session.command(command).unwrap();
-        assert_eq!(session.focus, layer);
+        assert_eq!(session.client_state.focus, layer);
     }
     session.command("q").unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_preview(source), Some(target));
     assert_eq!(preview_text(&session, source), "content");
     session.command("new").unwrap();
     assert!(!session.buffers.contains_key(&buffer));
-    assert_eq!(session.views.values().count(), 1);
+    assert_eq!(session.client_state.views.values().count(), 1);
 }
 
 #[test]
@@ -167,29 +167,37 @@ register-command "mixed" "Show a surface and an interactive preview"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.message);
-    let source = session.focus;
+    assert!(session.generation > 0, "{}", session.client_state.message);
+    let source = session.client_state.focus;
     session.command("mixed").unwrap();
-    let interactive = session.focus;
+    let interactive = session.client_state.focus;
     assert_ne!(interactive, source);
-    assert_eq!(session.views.values().count(), 2);
+    assert_eq!(session.client_state.views.values().count(), 2);
     assert_eq!(
-        session.views.page(source).previews.as_ref().unwrap().active,
+        session
+            .client_state
+            .views
+            .page(source)
+            .previews
+            .as_ref()
+            .unwrap()
+            .active,
         "interactive"
     );
     let surface = session
+        .client_state
         .views
-        .surface(session.views.page_id(source), "passive")
+        .surface(session.client_state.views.page_id(source), "passive")
         .unwrap();
-    assert!(session.views.references_buffer(surface.buffer));
+    assert!(session.client_state.views.references_buffer(surface.buffer));
     session
         .execute_command("preview.return", serde_json::json!({}))
         .unwrap();
-    assert_eq!(session.focus, source);
+    assert_eq!(session.client_state.focus, source);
     session
         .execute_command("preview.focus", serde_json::json!({}))
         .unwrap();
-    assert_eq!(session.focus, interactive);
+    assert_eq!(session.client_state.focus, interactive);
 }
 
 #[test]
@@ -211,7 +219,7 @@ fn unwrapped_previews_preserve_their_viewport_until_replacement_contents_shrink(
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("files").unwrap();
     settle(&mut session);
-    let source = session.focus;
+    let source = session.client_state.focus;
     let target = session.active_preview(source).unwrap();
     let buffer = preview_buffer(&session, source);
     for key in ["J", "J", "J", "L", "L"] {
@@ -239,6 +247,6 @@ fn unwrapped_previews_preserve_their_viewport_until_replacement_contents_shrink(
     assert_eq!((surface.scroll, surface.horizontal_scroll), (0, 0));
     assert_eq!(text_lines(&surface.content)[0].text, "short");
     assert_eq!(session.active_preview(source), Some(target));
-    assert_eq!(session.focus, source);
-    assert_eq!(session.views.values().count(), 1);
+    assert_eq!(session.client_state.focus, source);
+    assert_eq!(session.client_state.views.values().count(), 1);
 }
