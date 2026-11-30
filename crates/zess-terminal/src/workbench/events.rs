@@ -33,7 +33,18 @@ impl Workbench {
             }
         } else {
             match &source {
-                EventSource::Page { .. } => self.pages.event_selection()?,
+                EventSource::Page { .. } => {
+                    if let Some(pane) = self.pages.live_document() {
+                        EditorSelection::Text {
+                            cursors: self
+                                .documents
+                                .text(pane.buffer_id)?
+                                .selections(pane.view_id),
+                        }
+                    } else {
+                        self.pages.event_selection()?
+                    }
+                }
                 EventSource::View { buffer_id, view_id } => {
                     if let Some(text) = self.documents.text(*buffer_id) {
                         EditorSelection::Text {

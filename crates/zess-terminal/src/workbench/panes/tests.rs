@@ -144,6 +144,7 @@ fn reopening_a_cached_page_does_not_apply_an_open_from_its_previous_activation()
                 buffer_id: 8,
                 line: 0,
                 fullscreen: true,
+                live_diff: None,
             }),
             &state,
         )
@@ -657,6 +658,7 @@ fn a_document_opened_from_an_unfocused_page_uses_its_own_pane() {
         buffer_id: 8,
         line: 0,
         fullscreen: false,
+        live_diff: None,
     });
     workbench.apply_resource(update, &state).unwrap();
     workbench

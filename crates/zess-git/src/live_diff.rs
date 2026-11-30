@@ -1,0 +1,480 @@
+use std::{
+    io::ErrorKind,
+    ops::{Range, RangeInclusive},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use imara_diff::{Algorithm, Diff, InternedInput};
+use serde::{Deserialize, Serialize};
+
+use crate::{Execution, Repository, commit_oid};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+struct IndexEntry {
+    mode: String,
+    oid: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct IndexIdentity {
+    index: PathBuf,
+    path: String,
+    entry: Option<IndexEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IndexSnapshot {
+    pub index: IndexIdentity,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LineChange {
+    pub original: Range<usize>,
+    pub modified: Range<usize>,
+}
+
+impl LineChange {
+    pub fn modified_rows(&self, last_row: usize) -> Range<usize> {
+        if self.modified.is_empty() {
+            let anchor = self.modified.start.min(last_row);
+            anchor..anchor + 1
+        } else {
+            self.modified.clone()
+        }
+    }
+}
+
+pub fn compare_lines(original: &str, modified: &str) -> Vec<LineChange> {
+    let input = InternedInput::new(original, modified);
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    diff.hunks()
+        .map(|hunk| LineChange {
+            original: hunk.before.start as usize..hunk.before.end as usize,
+            modified: hunk.after.start as usize..hunk.after.end as usize,
+        })
+        .collect()
+}
+
+fn select_lines(
+    original: &str,
+    modified: &str,
+    selection: &[RangeInclusive<usize>],
+) -> Result<String> {
+    let changes = compare_lines(original, modified);
+    let old_lines = original.split_inclusive('\n').collect::<Vec<_>>();
+    let has_trailing_empty_line = modified.ends_with('\n');
+    let modified = modified.split_inclusive('\n').collect::<Vec<_>>();
+    let last_line = if has_trailing_empty_line {
+        modified.len()
+    } else {
+        modified.len().saturating_sub(1)
+    };
+    let selected = |line| selection.iter().any(|range| range.contains(&line));
+
+    let mut result = String::new();
+    let mut start = 0;
+    for change in changes {
+        if change.modified.is_empty() {
+            if selected(change.modified_rows(last_line).start) {
+                result.extend(old_lines[start..change.original.start].iter().copied());
+                start = change.original.end;
+            }
+            continue;
+        }
+
+        if change.original.len() == change.modified.len() {
+            for (old, new) in change.original.zip(change.modified) {
+                if selected(new) {
+                    result.extend(old_lines[start..old].iter().copied());
+                    result.push_str(modified[new]);
+                    start = old + 1;
+                }
+            }
+        } else if change.modified.clone().any(selected) {
+            ensure!(
+                change.original.is_empty() || change.modified.clone().all(selected),
+                "Cannot stage part of a replacement that changes the line count. Select the whole hunk."
+            );
+            result.extend(old_lines[start..change.original.start].iter().copied());
+            for new in change.modified.filter(|&line| selected(line)) {
+                result.push_str(modified[new]);
+            }
+            start = change.original.end;
+        }
+    }
+    result.extend(old_lines[start..].iter().copied());
+    ensure!(result != original, "No Git changes selected");
+    Ok(result)
+}
+
+struct DocumentStagePlan {
+    root: PathBuf,
+    expected: IndexIdentity,
+    staged: String,
+    mode: String,
+}
+
+struct IndexLock<'a> {
+    repository: &'a Repository,
+    path: PathBuf,
+    published: bool,
+}
+
+impl Drop for IndexLock<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = self.repository.file_system.remove_file(&self.path);
+        }
+    }
+}
+
+impl Repository {
+    fn index_location(
+        &self,
+        document: &Path,
+        execution: &impl Execution,
+    ) -> Result<(PathBuf, PathBuf, String)> {
+        let root = self.git_checked(&["rev-parse", "--show-toplevel"], execution)?;
+        let root = PathBuf::from(
+            std::str::from_utf8(&root)?
+                .strip_suffix('\n')
+                .context("invalid Git worktree path")?,
+        );
+        let root = self.file_system.canonicalize(&root)?;
+        let index = self.git_checked(
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            execution,
+        )?;
+        let index = PathBuf::from(
+            std::str::from_utf8(&index)?
+                .strip_suffix('\n')
+                .context("invalid Git index path")?,
+        );
+        let index = match self.file_system.canonicalize(&index) {
+            Ok(index) => index,
+            Err(error) if error.kind() == ErrorKind::NotFound => self
+                .file_system
+                .canonicalize(index.parent().context("Git index has no parent")?)?
+                .join(index.file_name().context("Git index has no file name")?),
+            Err(error) => return Err(error).context("resolve Git index"),
+        };
+        let document = self.file_system.canonicalize(document)?;
+        let path = document
+            .strip_prefix(&root)
+            .context("document is outside the Git worktree")?;
+        ensure!(
+            path.components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                && !path.as_os_str().is_empty(),
+            "invalid Git document path"
+        );
+        let path = path
+            .to_str()
+            .context("Git document path is not UTF-8")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        Ok((root, index, path))
+    }
+
+    fn live_diff_command(
+        &self,
+        root: &Path,
+        index: &Path,
+        args: &[&str],
+    ) -> zess_platform::ProcessSpec {
+        let mut command = self.git_command();
+        command
+            .current_dir(root)
+            .env("GIT_INDEX_FILE", index)
+            .args(args);
+        command
+    }
+
+    fn read_index_entry(
+        &self,
+        root: &Path,
+        index: &Path,
+        path: &str,
+        execution: &impl Execution,
+    ) -> Result<Option<IndexEntry>> {
+        let command = self.live_diff_command(
+            root,
+            index,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--stage",
+                "-z",
+                "--",
+                path,
+            ],
+        );
+        let output = execution.output(&command)?;
+        ensure!(
+            output.status.success(),
+            "git ls-files: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let mut entry = None;
+        for line in output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|line| !line.is_empty())
+        {
+            let (fields, found_path) = std::str::from_utf8(line)?
+                .split_once('\t')
+                .context("invalid Git index entry")?;
+            ensure!(path == found_path, "expected a Git file at {path}");
+            let mut fields = fields.split(' ');
+            let mode = fields.next().context("missing Git index mode")?;
+            let oid = fields.next().context("missing Git index object ID")?;
+            ensure!(
+                fields.next() == Some("0") && entry.is_none(),
+                "Git file has unresolved conflicts"
+            );
+            ensure!(
+                matches!(mode, "100644" | "100755"),
+                "Git file is not a regular file"
+            );
+            commit_oid(oid)?;
+            entry = Some(IndexEntry {
+                mode: mode.into(),
+                oid: oid.into(),
+            });
+        }
+        Ok(entry)
+    }
+
+    fn filtered_index_text(
+        &self,
+        root: &Path,
+        index: &IndexIdentity,
+        execution: &impl Execution,
+    ) -> Result<String> {
+        let Some(entry) = &index.entry else {
+            return Ok(String::new());
+        };
+        let command = self.live_diff_command(
+            root,
+            &index.index,
+            &[
+                "cat-file",
+                "--filters",
+                &format!("--path={}", index.path),
+                &entry.oid,
+            ],
+        );
+        let output = execution.output(&command)?;
+        ensure!(
+            output.status.success(),
+            "git cat-file: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        ensure!(!output.stdout.contains(&0), "Git index file is binary");
+        String::from_utf8(output.stdout).context("Git index file is not UTF-8")
+    }
+
+    pub fn index_snapshot(
+        &self,
+        document: &Path,
+        execution: &impl Execution,
+    ) -> Result<IndexSnapshot> {
+        let (root, index, path) = self.index_location(document, execution)?;
+        let entry = self.read_index_entry(&root, &index, &path, execution)?;
+        let index = IndexIdentity { index, path, entry };
+        let text = self.filtered_index_text(&root, &index, execution)?;
+        Ok(IndexSnapshot { index, text })
+    }
+
+    fn stage_mode(
+        &self,
+        root: &Path,
+        index: &IndexIdentity,
+        document: &Path,
+        execution: &impl Execution,
+    ) -> Result<String> {
+        if let Some(entry) = &index.entry {
+            return Ok(entry.mode.clone());
+        }
+        let command = self.live_diff_command(
+            root,
+            &index.index,
+            &[
+                "--literal-pathspecs",
+                "check-ignore",
+                "-q",
+                "--",
+                &index.path,
+            ],
+        );
+        let output = execution.output(&command)?;
+        ensure!(
+            output.status.code() == Some(1),
+            "cannot stage an ignored file"
+        );
+        let metadata = self.file_system.symlink_metadata(document)?;
+        ensure!(metadata.is_file(), "Git file is not a regular file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o100 != 0 {
+                let command = self.live_diff_command(
+                    root,
+                    &index.index,
+                    &["config", "--type=bool", "--get", "core.filemode"],
+                );
+                let output = execution.output(&command)?;
+                if output.stdout != b"false\n" {
+                    return Ok("100755".into());
+                }
+            }
+        }
+        Ok("100644".into())
+    }
+
+    fn write_stage_zero(
+        &self,
+        root: &Path,
+        expected: &IndexIdentity,
+        entry: &IndexEntry,
+        execution: &impl Execution,
+    ) -> Result<()> {
+        let mut lock = expected.index.as_os_str().to_owned();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        self.file_system
+            .create_new(&lock)
+            .context("cannot lock Git index")?;
+        let mut lock = IndexLock {
+            repository: self,
+            path: lock,
+            published: false,
+        };
+
+        let current = self.read_index_entry(root, &expected.index, &expected.path, execution)?;
+        ensure!(
+            current == expected.entry,
+            "Git index changed; refresh the comparison and select again"
+        );
+
+        // Hold Git's public lock while updating the alternate index.
+        // Start with the current on-disk index to preserve unrelated entries.
+        let temporary =
+            tempfile::tempdir_in(expected.index.parent().context("Git index has no parent")?)?;
+        let index = temporary.path().join("index");
+        match self.file_system.copy(&expected.index, &index) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("copy Git index"),
+        }
+        let command = self.live_diff_command(root, &index, &["update-index", "-z", "--index-info"]);
+        let input = format!("{} {}\t{}\0", entry.mode, entry.oid, expected.path);
+        let output = execution.output_mutation(&command, input.as_bytes())?;
+        ensure!(
+            output.status.success(),
+            "git update-index: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        ensure!(
+            self.read_index_entry(root, &index, &expected.path, execution)?
+                .as_ref()
+                == Some(entry),
+            "Git index did not accept the staged document"
+        );
+        let contents = self.file_system.read(&index)?;
+        self.file_system.write(&lock.path, &contents)?;
+        self.file_system.rename(&lock.path, &expected.index)?;
+        lock.published = true;
+        Ok(())
+    }
+
+    fn prepare_document_stage(
+        &self,
+        document: &Path,
+        contents: &str,
+        expected: IndexIdentity,
+        selection: &[RangeInclusive<usize>],
+        execution: &impl Execution,
+    ) -> Result<DocumentStagePlan> {
+        ensure!(!contents.contains('\0'), "Git document is binary");
+        let (root, index, path) = self.index_location(document, execution)?;
+        ensure!(
+            index == expected.index && path == expected.path,
+            "Git comparison belongs to a different document"
+        );
+        let current = self.read_index_entry(&root, &index, &path, execution)?;
+        ensure!(
+            current == expected.entry,
+            "Git index changed; refresh the comparison and select again"
+        );
+
+        let original = self.filtered_index_text(&root, &expected, execution)?;
+        let staged = select_lines(&original, contents, selection)?;
+        let mode = self.stage_mode(&root, &expected, document, execution)?;
+        Ok(DocumentStagePlan {
+            root,
+            expected,
+            staged,
+            mode,
+        })
+    }
+
+    fn write_document_stage(
+        &self,
+        DocumentStagePlan {
+            root,
+            expected,
+            staged,
+            mode,
+        }: DocumentStagePlan,
+        execution: &impl Execution,
+    ) -> Result<IndexSnapshot> {
+        let command = self.live_diff_command(
+            &root,
+            &expected.index,
+            &[
+                "hash-object",
+                "-w",
+                &format!("--path={}", expected.path),
+                "--stdin",
+            ],
+        );
+        let output = execution.output_mutation(&command, staged.as_bytes())?;
+        ensure!(
+            output.status.success(),
+            "git hash-object: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let oid = commit_oid(std::str::from_utf8(&output.stdout)?.trim_end_matches('\n'))?;
+        let entry = IndexEntry {
+            mode,
+            oid: oid.into(),
+        };
+        let index = IndexIdentity {
+            index: expected.index.clone(),
+            path: expected.path.clone(),
+            entry: Some(entry.clone()),
+        };
+        let text = self.filtered_index_text(&root, &index, execution)?;
+        self.write_stage_zero(&root, &expected, &entry, execution)?;
+        Ok(IndexSnapshot { index, text })
+    }
+
+    pub fn stage_document_lines(
+        &self,
+        document: &Path,
+        contents: &str,
+        expected: IndexIdentity,
+        selection: &[RangeInclusive<usize>],
+        execution: &impl Execution,
+    ) -> Result<IndexSnapshot> {
+        let plan =
+            self.prepare_document_stage(document, contents, expected, selection, execution)?;
+        self.write_document_stage(plan, execution)
+    }
+}

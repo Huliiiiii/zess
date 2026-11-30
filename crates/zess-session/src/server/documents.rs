@@ -83,8 +83,21 @@ impl Connection {
 }
 
 enum Receipt {
-    Applied { version: u64, modified: bool },
-    Saved { version: u64 },
+    Applied {
+        version: u64,
+        modified: bool,
+    },
+    Saved {
+        version: u64,
+    },
+    Staging {
+        version: u64,
+        task: zess_services::DocumentStageTask,
+    },
+    Staged {
+        version: u64,
+        snapshot: zess_git::IndexSnapshot,
+    },
     Conflict,
     Failed(String),
 }
@@ -102,6 +115,14 @@ impl Receipt {
                 buffer_id,
                 sequence,
                 version: *version,
+            },
+            Self::Staging { .. } => unreachable!("staging has no receipt until it completes"),
+            Self::Staged { version, snapshot } => DocumentEvent::Staged {
+                buffer_id,
+                sequence,
+                version: *version,
+                index: snapshot.index.clone(),
+                text: snapshot.text.clone(),
             },
             Self::Conflict => match session.document_snapshot(buffer_id) {
                 Some(current) => DocumentEvent::Conflict {
@@ -130,7 +151,7 @@ struct DocumentReceipt {
     outcome: Receipt,
 }
 
-// The client sends the next edit/save for a document only after receiving the
+// The client sends the next operation for a document only after receiving the
 // preceding receipt. Keep its watermark and outcome across connection loss.
 #[derive(Default)]
 pub(super) struct DocumentOperations {
@@ -140,9 +161,46 @@ pub(super) struct DocumentOperations {
 impl DocumentOperations {
     fn prune(&mut self, session: &Session) {
         self.clients.retain(|_, receipts| {
-            receipts.retain(|&id, _| session.document(id).is_some());
+            receipts.retain(|&id, receipt| {
+                matches!(receipt.outcome, Receipt::Staging { .. }) || session.document(id).is_some()
+            });
             !receipts.is_empty()
         });
+    }
+
+    pub(super) fn poll_stages(
+        &mut self,
+        session: &mut Session,
+        connections: &mut [Connection],
+    ) -> Result<()> {
+        for (client, documents) in &mut self.clients {
+            for (&id, receipt) in documents {
+                let Receipt::Staging { version, task } = &receipt.outcome else {
+                    continue;
+                };
+                let Some(result) = task.poll() else {
+                    continue;
+                };
+                receipt.outcome = match result {
+                    Ok(snapshot) => Receipt::Staged {
+                        version: *version,
+                        snapshot,
+                    },
+                    Err(message) => Receipt::Failed(message),
+                };
+                if let Some(connection) = connections.iter_mut().find(|connection| {
+                    matches!(connection.role, super::ConnectionRole::Attached { .. })
+                        && connection.role.client() == Some(client)
+                }) {
+                    connection.send_document(receipt.outcome.event(
+                        id,
+                        receipt.sequence,
+                        session,
+                    ))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn subscribe_initial_documents(
@@ -230,6 +288,12 @@ impl DocumentOperations {
                 sequence,
                 version,
                 ..
+            }
+            | DocumentRequest::Stage {
+                buffer_id,
+                sequence,
+                version,
+                ..
             } => (*buffer_id, *sequence, *version),
             DocumentRequest::Chunk { .. } => {
                 unreachable!("chunks are assembled by the connection decoder")
@@ -251,6 +315,9 @@ impl DocumentOperations {
             && sequence == previous.sequence
         {
             let event = if previous.request_hash == request_hash {
+                if matches!(previous.outcome, Receipt::Staging { .. }) {
+                    return Ok(());
+                }
                 previous.outcome.event(buffer_id, sequence, session)
             } else {
                 DocumentEvent::Failed {
@@ -260,6 +327,16 @@ impl DocumentOperations {
                 }
             };
             return connection.send_document(event);
+        }
+        if documents
+            .get(&buffer_id)
+            .is_some_and(|previous| matches!(previous.outcome, Receipt::Staging { .. }))
+        {
+            return connection.send_document(DocumentEvent::Failed {
+                buffer_id,
+                sequence,
+                message: "document staging is still in progress".into(),
+            });
         }
         if sequence == 0
             || documents
@@ -288,6 +365,9 @@ impl DocumentOperations {
                     DocumentRequest::Save { path, .. } => session
                         .save_document(buffer_id, version, path.as_deref())
                         .map(|version| Receipt::Saved { version }),
+                    DocumentRequest::Stage { request, .. } => session
+                        .start_document_stage(buffer_id, request)
+                        .map(|task| Receipt::Staging { version, task }),
                     _ => unreachable!(),
                 };
                 outcome.unwrap_or_else(|error| Receipt::Failed(format!("{error:#}")))
@@ -305,7 +385,11 @@ impl DocumentOperations {
                 .subscribed_documents
                 .insert(buffer_id, DocumentState::from_buffer(buffer));
         }
-        let event = result.event(buffer_id, sequence, session);
+        let event = if matches!(result, Receipt::Staging { .. }) {
+            None
+        } else {
+            Some(result.event(buffer_id, sequence, session))
+        };
         documents.insert(
             buffer_id,
             DocumentReceipt {
@@ -314,6 +398,9 @@ impl DocumentOperations {
                 outcome: result,
             },
         );
-        connection.send_document(event)
+        if let Some(event) = event {
+            connection.send_document(event)?;
+        }
+        Ok(())
     }
 }

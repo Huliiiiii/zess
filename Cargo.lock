@@ -3900,7 +3900,9 @@ dependencies = [
  "anyhow",
  "git2",
  "gix",
+ "imara-diff",
  "serde",
+ "tempfile",
  "zess-platform",
 ]
 

@@ -25,7 +25,12 @@ struct PendingSource {
     handle: u64,
     generation: u64,
     line: usize,
-    fullscreen: bool,
+    target: PendingSourceTarget,
+}
+
+enum PendingSourceTarget {
+    Commit { fullscreen: bool },
+    LiveDiff { path: PathBuf },
 }
 
 struct Subscription {
@@ -41,7 +46,7 @@ struct Subscription {
     options: serde_json::Map<String, Value>,
     watches: Vec<(QueryWatch, Observation)>,
     wake_at: Option<Instant>,
-    commit_source: Option<PendingSource>,
+    pending_source: Option<PendingSource>,
     patches: patches::PublishedPatches,
 }
 
@@ -218,7 +223,7 @@ impl Session {
         for buffer in unpublished {
             let _ = self.close_page_document(buffer, false);
         }
-        if let Some(pending) = page.commit_source.take() {
+        if let Some(pending) = page.pending_source.take() {
             self.services.borrow_mut().cancel_query(pending.handle);
         }
         page.wake_at = None;
@@ -502,7 +507,7 @@ impl Session {
                         options,
                         watches: Vec::new(),
                         wake_at: None,
-                        commit_source: None,
+                        pending_source: None,
                         patches: patches::PublishedPatches::default(),
                     },
                     event,
@@ -562,7 +567,7 @@ impl Session {
             output.selection = None;
         }
         if page.input.selection.primary != input.view_selection().primary
-            && let Some(pending) = page.commit_source.take()
+            && let Some(pending) = page.pending_source.take()
         {
             self.services.borrow_mut().cancel_query(pending.handle);
         }
@@ -992,7 +997,7 @@ impl Session {
                 }
                 let generation = input.generation;
                 if event.supersedes_source_navigation()
-                    && let Some(pending) = page.commit_source.take()
+                    && let Some(pending) = page.pending_source.take()
                 {
                     self.services.borrow_mut().cancel_query(pending.handle);
                 }
@@ -1033,12 +1038,31 @@ impl Session {
                             .start_query(zess_services::QueryRequest::Blob { commit, path });
                         match result {
                             Ok(handle) => {
-                                page.commit_source = Some(PendingSource {
+                                page.pending_source = Some(PendingSource {
                                     handle,
                                     generation,
                                     line,
-                                    fullscreen,
+                                    target: PendingSourceTarget::Commit { fullscreen },
                                 })
+                            }
+                            Err(error) => self.publish_source_navigation(
+                                subscription_id,
+                                generation,
+                                Err(error),
+                            ),
+                        }
+                        return;
+                    }
+                    ResourceEvent::OpenLiveDiff { path, line } => {
+                        let result = self.start_page_live_diff(&path, line, generation);
+                        match result {
+                            Ok(pending) => {
+                                self.client_state
+                                    .resources
+                                    .active
+                                    .get_mut(&subscription_id)
+                                    .unwrap()
+                                    .pending_source = Some(pending)
                             }
                             Err(error) => self.publish_source_navigation(
                                 subscription_id,

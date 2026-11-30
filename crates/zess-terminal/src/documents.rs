@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{Context, Result, ensure};
+use zess_git::IndexSnapshot;
 use zess_plugin::CommandCount;
 use zess_protocol::{
     document::{
         DocumentEvent, DocumentHistoryAction, DocumentRequest, DocumentSnapshot, DocumentStream,
     },
+    resource::DocumentStage,
     workspace_view::{DocumentPane, DocumentView, DocumentViewState},
 };
 use zess_text::{
@@ -22,6 +24,7 @@ enum Action {
         close_view: Option<u64>,
         history_revision: usize,
     },
+    Stage(DocumentStage),
 }
 
 enum Dispatch {
@@ -227,6 +230,12 @@ impl Replica {
                 version,
                 path: path.clone(),
             },
+            Action::Stage(request) => DocumentRequest::Stage {
+                buffer_id,
+                sequence: pending.sequence,
+                version,
+                request: request.clone(),
+            },
         })
     }
 
@@ -265,6 +274,8 @@ impl Replica {
 pub(super) struct DocumentUpdate {
     pub(super) notice: Option<String>,
     pub(super) close: Option<DocumentPane>,
+    pub(super) staged: Option<(u64, IndexSnapshot)>,
+    pub(super) stage_failed: Option<u64>,
 }
 
 enum SubscriptionRead {
@@ -395,7 +406,7 @@ impl Documents {
             Ok(update) => update,
             Err(error) => DocumentUpdate {
                 notice: Some(format!("{error:#}")),
-                close: None,
+                ..DocumentUpdate::default()
             },
         }
     }
@@ -470,6 +481,24 @@ impl Documents {
                 }
                 conflicted.then(|| conflict_notice(buffer_id))
             }
+            DocumentEvent::Staged {
+                buffer_id,
+                sequence,
+                version,
+                index,
+                text,
+            } => {
+                let Some(doc) = self.copies.get_mut(&buffer_id) else {
+                    return Ok(update);
+                };
+                if !matches!(doc.sent_action(sequence), Some(Action::Stage(_))) {
+                    return Ok(update);
+                }
+                let modified = doc.modified;
+                let conflicted = doc.complete(version, modified)?;
+                update.staged = Some((buffer_id, IndexSnapshot { index, text }));
+                conflicted.then(|| conflict_notice(buffer_id))
+            }
             DocumentEvent::Conflict {
                 buffer_id,
                 sequence,
@@ -519,7 +548,10 @@ impl Documents {
                         self.subscriptions
                             .insert(buffer_id, SubscriptionRead::Queued);
                     }
-                    Action::Save { .. } => {
+                    Action::Stage(_) | Action::Save { .. } => {
+                        if matches!(action, Action::Stage(_)) {
+                            update.stage_failed = Some(buffer_id);
+                        }
                         doc.pending.pop_front();
                         if let Some(snapshot) = doc.observed.take()
                             && doc.observe(snapshot)?
@@ -749,6 +781,22 @@ impl Documents {
             close_view,
             history_revision: doc.text.history_revision(),
         });
+        Ok(())
+    }
+
+    pub(super) fn stage(&mut self, buffer: u64, request: DocumentStage) -> Result<()> {
+        let doc = self
+            .copies
+            .get_mut(&buffer)
+            .context("document has not loaded")?;
+        ensure!(!doc.text.readonly(), "buffer is read-only");
+        ensure!(doc.reload.is_none(), "wait for the document to reload");
+        ensure!(
+            matches!(doc.recovery, Recovery::Ready),
+            "resolve the document conflict before staging"
+        );
+        doc.queue_recorded_steps();
+        doc.queue(Action::Stage(request));
         Ok(())
     }
 

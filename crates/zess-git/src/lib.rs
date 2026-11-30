@@ -51,9 +51,11 @@ pub struct SelectedPath {
 }
 
 pub mod ignore;
+mod live_diff;
 pub mod mutation;
 pub mod patch;
 mod renderer;
+pub use live_diff::{IndexIdentity, IndexSnapshot, LineChange, compare_lines};
 pub use renderer::{DiffRenderOptions, DiffRenderer, PagerCommand};
 mod queries;
 mod stats;

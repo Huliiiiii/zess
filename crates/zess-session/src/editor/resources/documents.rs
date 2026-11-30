@@ -35,7 +35,31 @@ impl Session {
             buffer_id,
             line,
             fullscreen,
+            live_diff: None,
         }
+    }
+
+    pub(super) fn start_page_live_diff(
+        &self,
+        path: &str,
+        line: usize,
+        generation: u64,
+    ) -> Result<PendingSource> {
+        let path = self
+            .services
+            .borrow()
+            .file_system()
+            .workspace_path(&self.workspace, Path::new(path))?;
+        let handle = self
+            .services
+            .borrow_mut()
+            .start_query(zess_services::QueryRequest::IndexDocument { path: path.clone() })?;
+        Ok(PendingSource {
+            handle,
+            generation,
+            line,
+            target: PendingSourceTarget::LiveDiff { path },
+        })
     }
 
     pub(super) fn open_page_worktree_source(
@@ -169,7 +193,7 @@ impl Session {
         {
             let mut services = self.services.borrow_mut();
             for (&id, page) in &mut self.client_state.resources.active {
-                let Some(pending) = &page.commit_source else {
+                let Some(pending) = &page.pending_source else {
                     continue;
                 };
                 let result = match services.poll_query(pending.handle) {
@@ -179,25 +203,40 @@ impl Session {
                     }
                     Err(error) => Err(error),
                 };
-                completed.push((id, page.commit_source.take().unwrap(), result));
+                completed.push((id, page.pending_source.take().unwrap(), result));
             }
         }
         for (id, pending, result) in completed {
-            let snapshot = result.and_then(|result| match result {
-                zess_services::QueryResult::Snapshot { snapshot } => Ok(snapshot),
-                zess_services::QueryResult::Unsupported { message } => {
+            let document = result.and_then(|result| match (result, pending.target) {
+                (
+                    zess_services::QueryResult::IndexDocument { snapshot },
+                    PendingSourceTarget::LiveDiff { path },
+                ) => {
+                    let buffer_id = self.load_file(&path)?;
+                    self.client_state.resources.workspace_changed = true;
+                    Ok(PageDocument {
+                        buffer_id,
+                        line: pending.line,
+                        fullscreen: false,
+                        live_diff: Some(snapshot),
+                    })
+                }
+                (
+                    zess_services::QueryResult::Snapshot { snapshot },
+                    PendingSourceTarget::Commit { fullscreen },
+                ) => {
+                    let presentation = if fullscreen {
+                        SnapshotPresentation::Fullscreen
+                    } else {
+                        SnapshotPresentation::Editor
+                    };
+                    let buffer = self.snapshot_buffer(snapshot, presentation);
+                    Ok(self.resource_document(buffer, pending.line, fullscreen))
+                }
+                (zess_services::QueryResult::Unsupported { message }, _) => {
                     Err(anyhow::Error::msg(message))
                 }
-                _ => bail!("historical file query returned another kind of result"),
-            });
-            let document = snapshot.map(|snapshot| {
-                let presentation = if pending.fullscreen {
-                    SnapshotPresentation::Fullscreen
-                } else {
-                    SnapshotPresentation::Editor
-                };
-                let buffer = self.snapshot_buffer(snapshot, presentation);
-                self.resource_document(buffer, pending.line, pending.fullscreen)
+                _ => bail!("Git source query returned another kind of result"),
             });
             self.publish_source_navigation(id, pending.generation, document);
         }

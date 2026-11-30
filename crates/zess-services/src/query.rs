@@ -67,6 +67,8 @@ pub enum QueryRequest {
     },
     #[serde(rename = "git.blob")]
     Blob { commit: String, path: String },
+    #[serde(rename = "git.index-document")]
+    IndexDocument { path: std::path::PathBuf },
 }
 
 impl QueryRequest {
@@ -84,6 +86,7 @@ impl QueryRequest {
             Self::CommitFiles { .. } => "git.commit-files",
             Self::CommitDiff { .. } => "git.commit-diff",
             Self::Blob { .. } => "git.blob",
+            Self::IndexDocument { .. } => "git.index-document",
         }
     }
 
@@ -95,6 +98,9 @@ impl QueryRequest {
     pub(crate) fn from_call(operation: &str, argument: &Value) -> Result<Self> {
         match operation {
             "text.read-file" => anyhow::bail!("file reads require the native editor API"),
+            "git.index-document" => {
+                anyhow::bail!("index comparisons require the native editor API")
+            }
             "fs.list" => Ok(Self::List {
                 path: argument["path"].as_str().unwrap_or("").into(),
             }),
@@ -176,6 +182,9 @@ pub enum QueryResult {
     CommitFiles(CommitFileList),
     Snapshot {
         snapshot: FileSnapshot,
+    },
+    IndexDocument {
+        snapshot: zess_git::IndexSnapshot,
     },
     Unsupported {
         message: String,

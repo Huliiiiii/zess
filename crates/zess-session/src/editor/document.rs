@@ -3,6 +3,7 @@ use zess_plugin::BufferId;
 use zess_protocol::document::{
     DocumentChange, DocumentHistoryAction, DocumentOrigin, DocumentSnapshot,
 };
+use zess_protocol::resource::DocumentStage;
 use zess_text::TextBuffer;
 
 use super::{Buffer, Session};
@@ -60,6 +61,23 @@ impl Session {
         let text = self.editable_document(buffer)?;
         text.apply_document_history(action)?;
         Ok((text.document_version(), text.modified()))
+    }
+
+    pub(crate) fn start_document_stage(
+        &self,
+        buffer: BufferId,
+        request: DocumentStage,
+    ) -> Result<zess_services::DocumentStageTask> {
+        let Some(Buffer::Text(text)) = self.buffers.get(&buffer) else {
+            bail!("staging requires an editable text buffer");
+        };
+        let path = text.path().context("staging requires a file buffer")?;
+        self.services.borrow().start_document_stage(
+            path.to_owned(),
+            text.text(),
+            request.index,
+            request.lines,
+        )
     }
 
     pub(super) fn set_document_language(&mut self, buffer: BufferId, argument: &str) -> Result<()> {

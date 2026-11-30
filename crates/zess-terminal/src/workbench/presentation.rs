@@ -269,10 +269,13 @@ impl Workbench {
         let active = self.active_pane();
         if rectangles.is_empty() {
             let config = self.editor.catalog().map(|catalog| &catalog.status);
-            if !self
-                .pages
-                .render(&mut frame, config, &mut self.statuslines, true)
-            {
+            if !self.pages.render_with_documents(
+                &mut frame,
+                config,
+                &mut self.statuslines,
+                true,
+                Some(&mut self.documents),
+            ) {
                 frame = super::host::render(
                     state,
                     width,
@@ -306,7 +309,13 @@ impl Workbench {
                         ..Frame::default()
                     };
                     let config = self.editor.catalog().map(|catalog| &catalog.status);
-                    pages.render(&mut pane_frame, config, &mut self.statuslines, focused);
+                    pages.render_with_documents(
+                        &mut pane_frame,
+                        config,
+                        &mut self.statuslines,
+                        focused,
+                        Some(&mut self.documents),
+                    );
                     frame.styles = pane_frame.styles;
                     if focused {
                         frame.cursor = pane_frame.cursor.and_then(|(x, y)| {

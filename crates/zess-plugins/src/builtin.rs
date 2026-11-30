@@ -210,6 +210,7 @@ impl BuiltinPlugins {
             ("git-history", "Git history"),
             ("git-commit-files", "Git commit files"),
             ("git-diff", "Git diff"),
+            ("git-diff-editor", "Git Diff Editor"),
             ("git-commit-preview", "Historical file preview"),
             ("git-history-preview", "Commit preview"),
         ] {
@@ -370,7 +371,22 @@ impl BuiltinPlugins {
             ] {
                 registry.binding("git-diff", mode, &keys, command);
             }
+            for (keys, command) in [
+                (&["space", "s"][..], "diff.apply-selection"),
+                (&["space", "t"][..], "diff.toggle-text"),
+                (&["}"][..], "diff.hunk-next"),
+                (&["{"][..], "diff.hunk-previous"),
+            ] {
+                registry.binding("git-diff-editor", mode, keys, command);
+            }
         }
+        registry.binding("git-diff-editor", "normal", &["Esc"], "preview.return");
+        registry.binding(
+            "git-diff-editor",
+            "normal",
+            &["g", "f"],
+            "preview.open-source",
+        );
         for (keys, command) in [
             (vec!["/"], "diff.search-forward"),
             (vec!["?"], "diff.search-backward"),
