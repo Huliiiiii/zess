@@ -38,7 +38,7 @@ set-session-options! : obj 'on-client-exit 'stop-if-unused
 
 ## 剪贴板
 
-普通 `space-y` 复制到系统剪贴板；`*` 寄存器请求 PRIMARY selection，是否可用取决于平台和本地剪贴板环境。Windows 不提供 PRIMARY。
+普通 `space-y` 使用 `+` 系统剪贴板。Linux 上的 `*` 使用本机 PRIMARY selection。Windows 上的 `*` 保存在当前 Zess 客户端内，重连和切换会话时保留，退出客户端时清除。
 
 Linux 终端普通复制通过 OSC 52 交给终端，需终端支持并允许该操作。读取使用本机 provider：Wayland 使用 `wl-paste`，X11 使用 `xclip` 或 `xsel`。读取或写入失败时界面显示错误。远程会话使用客户端机器的剪贴板和 provider。
 

@@ -489,7 +489,7 @@ fn a_waiting_clipboard_provider_does_not_block_terminal_progress() {
     let started = Instant::now();
     assert!(job.poll().is_none());
     assert!(started.elapsed() < Duration::from_millis(100));
-    job.deadline = Instant::now();
+    job.expire();
     assert_eq!(
         job.poll().unwrap().unwrap_err().to_string(),
         "clipboard provider timed out"
@@ -642,33 +642,4 @@ fn a_limit_sized_message_and_the_next_message_can_share_a_socket_read() {
         matches!(&messages[0], ServerMessage::ClipboardWrite { text: actual } if actual == &text)
     );
     assert!(matches!(messages[1], ServerMessage::Exited));
-}
-
-#[cfg(windows)]
-#[test]
-fn primary_selection_is_unavailable_in_both_native_and_terminal_clipboards() {
-    let mut native = NativeClipboard::default();
-    let read_error = native.read(true).err().unwrap();
-    assert_eq!(
-        read_error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::Unsupported
-    );
-    let mut output = Vec::new();
-    let write_error = native
-        .write(true, "text".into(), &mut output)
-        .err()
-        .unwrap();
-    assert_eq!(
-        write_error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::Unsupported
-    );
-    let error = TerminalClipboard::default()
-        .write(true, "text".into(), &mut output)
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::Unsupported
-    );
-    assert!(output.is_empty());
 }
