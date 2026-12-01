@@ -9,6 +9,7 @@ fn an_authentication_broker_can_cancel_a_prompt_without_cancelling_the_connectio
         cancellation: CancellationToken::new(),
         progress: Arc::new(Mutex::new(None)),
         requests: send,
+        notifications: mpsc::channel().0,
         wake: Arc::default(),
     };
     let cancellation = CancellationToken::new();
@@ -262,19 +263,42 @@ fn startup_presents_the_ui_before_connecting_and_keeps_it_until_cancelled_work_i
 }
 
 #[test]
-fn information_prompts_display_without_requesting_or_submitting_an_answer() {
-    let (reply, receive) = mpsc::channel();
+fn a_password_can_be_submitted_while_a_security_key_notification_is_active() {
+    let wake = Arc::new(WakeSignal::default());
+    let timeout = Duration::from_secs(1);
+    let notification_cancellation = CancellationToken::new();
+    let cancellation = notification_cancellation.clone();
+    let (start_password, wait_for_password) = mpsc::channel();
+    let (password_sent, password_received) = mpsc::channel();
+    let (notification_finished, notification_result) = mpsc::channel();
+    let task = ConnectionTask::start(None, wake.clone(), move |context| {
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = context.authenticate_with_cancellation(
+                    AuthenticationPrompt {
+                        message: "Touch your security key".into(),
+                        kind: AuthenticationKind::Information,
+                    },
+                    &cancellation,
+                );
+                let _ = notification_finished.send(result);
+            });
+            wait_for_password.recv_timeout(timeout).unwrap();
+            let result = context.authenticate(AuthenticationPrompt {
+                message: "Password".into(),
+                kind: AuthenticationKind::Secret,
+            });
+            let _ = password_sent.send(result);
+        });
+    })
+    .unwrap();
+
     let mut page = ConnectionPage::new("remote".into());
-    page.interaction = Some(Interaction::Authentication {
-        prompt: AuthenticationPrompt {
-            message: "Touch your security key".into(),
-            kind: AuthenticationKind::Information,
-        },
-        input: String::new(),
-        reply,
-        active: Arc::new(AtomicBool::new(true)),
-    });
+    assert!(wake.wait(timeout));
+    task.update(&mut page);
     let frame = page.frame(80, 24, None);
+    assert!(!page.awaiting_input());
+    assert!(page.needs_attention());
     assert!(!frame.status.contains("Enter"));
     assert!(
         frame
@@ -282,10 +306,53 @@ fn information_prompts_display_without_requesting_or_submitting_an_answer() {
             .iter()
             .any(|row| row.spans[0].text == "Touch your security key")
     );
-    assert!(page.event(&Event::Key(crossterm::event::KeyEvent::new(
+    let enter = Event::Key(crossterm::event::KeyEvent::new(
         KeyCode::Enter,
-        KeyModifiers::NONE
-    ))));
-    assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    assert!(page.interaction.is_some());
+        KeyModifiers::NONE,
+    ));
+    assert!(!page.event(&enter));
+
+    start_password.send(()).unwrap();
+    assert!(wake.wait(timeout));
+    task.update(&mut page);
+    assert!(page.awaiting_input());
+    assert!(page.event(&Event::Paste("secret".into())));
+    let frame = page.frame(80, 7, None);
+    assert!(frame.status.contains("Enter submit"));
+    assert!(frame.rows.iter().any(|row| row.spans[0].text == "Password"));
+    assert!(frame.rows.iter().any(|row| row.spans[0].text == "******"));
+    assert!(page.event(&enter));
+    assert_eq!(
+        password_received
+            .recv_timeout(timeout)
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("secret")
+    );
+
+    task.update(&mut page);
+    let frame = page.frame(80, 24, None);
+    assert!(!page.awaiting_input());
+    assert!(
+        frame
+            .rows
+            .iter()
+            .any(|row| row.spans[0].text == "Touch your security key")
+    );
+    assert!(matches!(
+        notification_result.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    notification_cancellation.cancel();
+    assert!(notification_result.recv_timeout(timeout).unwrap().is_err());
+    task.update(&mut page);
+    assert!(!page.needs_attention());
+    let frame = page.frame(80, 24, None);
+    assert!(
+        frame
+            .rows
+            .iter()
+            .all(|row| row.spans[0].text != "Touch your security key")
+    );
 }

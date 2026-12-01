@@ -1504,6 +1504,7 @@ fn run_client<C: Clipboard>(
         if let ClientConnection::Connecting { task, attempts } = &mut connection {
             task.update(&mut page);
             if let Some(finished) = task.finish() {
+                task.update(&mut page);
                 let attempts = *attempts;
                 let (returned_factory, result) = finished?;
                 factory = Some(returned_factory);
@@ -2283,7 +2284,7 @@ fn run_client<C: Clipboard>(
         }
         let editing = attached_session.is_some()
             && remote_state.is_some()
-            && !page.awaiting_input()
+            && !page.needs_attention()
             && !matches!(connection, ClientConnection::Failed(_));
         if let Some((id, result)) = clipboard.take_local_result()
             && let Some(state) = &remote_state
