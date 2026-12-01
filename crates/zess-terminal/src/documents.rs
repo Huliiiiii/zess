@@ -882,6 +882,21 @@ impl Documents {
         )
     }
 
+    pub(super) fn restore_deferred_view(
+        &mut self,
+        buffer: u64,
+        view: u64,
+        mut state: DocumentViewState,
+    ) -> Result<()> {
+        let text = self.text(buffer).context("document has not loaded")?;
+        let length = text.rope().len_chars();
+        for range in &mut state.ranges {
+            range.anchor = range.anchor.min(length);
+            range.head = range.head.min(length);
+        }
+        self.restore_view(buffer, view, &state)
+    }
+
     pub(crate) fn view_state(&self, buffer: u64, view: u64) -> Option<DocumentViewState> {
         Some(self.view(buffer, view)?.workspace_state())
     }

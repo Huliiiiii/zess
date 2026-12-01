@@ -832,7 +832,7 @@ impl Workbench {
         }
         for ((buffer, view), position) in std::mem::take(&mut self.positions) {
             if self.documents.contains(buffer) {
-                if let Err(error) = self.documents.restore_view(buffer, view, &position) {
+                if let Err(error) = self.documents.restore_deferred_view(buffer, view, position) {
                     effects.push(Effect::Notice(format!(
                         "Could not restore document position: {error}"
                     )));
