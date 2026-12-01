@@ -154,7 +154,7 @@ fn render_view(
             let gutter = gutter_width(options, metrics.line_count.to_string().len(), width);
             text::render(
                 lines,
-                TextViewport {
+                &TextViewport {
                     width,
                     height,
                     gutter,
@@ -235,7 +235,7 @@ fn render_surface(
             ensure!(metrics.tab_width > 0, "text surface has zero tab width");
             let (body, _) = text::render(
                 lines,
-                TextViewport {
+                &TextViewport {
                     width,
                     height,
                     gutter: 0,
