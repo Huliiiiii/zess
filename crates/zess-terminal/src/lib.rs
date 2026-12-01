@@ -1348,6 +1348,52 @@ impl TerminalFocus {
     }
 }
 
+enum Detach {
+    Idle,
+    Waiting(Option<Box<dyn ConnectionFactory>>),
+    Sent(Option<Box<dyn ConnectionFactory>>),
+}
+
+impl Detach {
+    fn requested(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn reattached(&mut self) {
+        if let Self::Sent(next_session) = self {
+            *self = Self::Waiting(next_session.take());
+        }
+    }
+
+    fn send_if_ready(
+        &mut self,
+        active: &mut Connection,
+        workbench: &workbench::Workbench,
+        state: &zess_protocol::SessionSnapshot,
+        ready: bool,
+    ) -> Result<Option<String>> {
+        let Self::Waiting(next_session) = self else {
+            return Ok(None);
+        };
+        if let Some(notice) = workbench.leave_notice(state) {
+            *self = Self::Idle;
+            return Ok(Some(notice));
+        }
+        if ready {
+            active.send(&ClientMessage::Detach)?;
+            *self = Self::Sent(next_session.take());
+        }
+        Ok(None)
+    }
+
+    fn into_next_session(self) -> Option<Box<dyn ConnectionFactory>> {
+        match self {
+            Self::Idle => None,
+            Self::Waiting(next_session) | Self::Sent(next_session) => next_session,
+        }
+    }
+}
+
 struct EmbeddedSessionMenu {
     layer: session_menu::SessionManagerLayer,
     presented: Option<Frame>,
@@ -1443,10 +1489,8 @@ fn run_client<C: Clipboard>(
     let mut workbench = workbench::Workbench::default();
     let mut positions = workspace_view::WorkspaceViewSync::default();
     let mut interaction = 0_u64;
-    let mut detaching = false;
-    let mut detach_sent = false;
+    let mut detach = Detach::Idle;
     let mut session_manager: Option<EmbeddedSessionMenu> = None;
-    let mut next_session = None;
     let mut effects = VecDeque::<workbench::Effect>::new();
     let mut clipboard = ClipboardActions::new();
     let mut ui = ClientUiState {
@@ -1865,7 +1909,7 @@ fn run_client<C: Clipboard>(
                         )?);
                     }
                     positions.attach(workspace_view);
-                    detach_sent = false;
+                    detach.reattached();
                     attached_session = Some(remote_state.as_ref().unwrap().session_id.clone());
                     clipboard.attach(&server_instance);
                     ledger.attach(server_instance)?;
@@ -2173,7 +2217,7 @@ fn run_client<C: Clipboard>(
                             .context("server exit has no connection")?
                             .wait_for_server_exit()?;
                     }
-                    return Ok(next_session);
+                    return Ok(detach.into_next_session());
                 }
                 ServerMessage::ClipboardWrite { text }
                 | ServerMessage::ClipboardWritePrimary { text } => {
@@ -2289,7 +2333,9 @@ fn run_client<C: Clipboard>(
                 }
                 workbench::Effect::Notice(message) => ui.notice = Some(message),
                 workbench::Effect::OpenSessionManager => {
-                    if !detaching && let Some(state) = &remote_state {
+                    if !detach.requested()
+                        && let Some(state) = &remote_state
+                    {
                         match launcher.context("Session Manager is unavailable").and_then(
                             |launcher| {
                                 launcher.open(
@@ -2340,16 +2386,18 @@ fn run_client<C: Clipboard>(
                     })?;
                 }
             }
-            if detaching
-                && !detach_sent
-                && saved
-                && workbench.detach_synchronized()
+            let ready_to_detach = saved
                 && ledger.operations.is_empty()
                 && ui.commands.is_empty()
-                && clipboard.is_idle()
-            {
-                active.send(&ClientMessage::Detach)?;
-                detach_sent = true;
+                && clipboard.is_idle();
+            if let Some(notice) = detach.send_if_ready(
+                active,
+                &workbench,
+                &remote_state.as_ref().unwrap().state,
+                ready_to_detach,
+            )? {
+                ui.notice = Some(notice);
+                ui.dirty = true;
             }
         }
         ui.dirty |= workbench.poll_syntax() || workbench.statuslines.loading_due(now);
@@ -2365,14 +2413,14 @@ fn run_client<C: Clipboard>(
             if editing {
                 frame = workbench.render(&remote_state.as_ref().unwrap().state, width, height)?;
             }
-            terminal.set_mouse_capture(frame.mouse_enabled && editing && !detaching)?;
+            terminal.set_mouse_capture(frame.mouse_enabled && editing && !detach.requested())?;
             if !terminal.mouse_capture() {
                 ui.clicks = ClickTracker::default();
             }
             let notice = ui
                 .notice
                 .as_ref()
-                .filter(|_| !editing || detaching || !workbench.editor.external_prompt())
+                .filter(|_| !editing || detach.requested() || !workbench.editor.external_prompt())
                 .map(|message| {
                     if editing {
                         message.clone()
@@ -2463,12 +2511,12 @@ fn run_client<C: Clipboard>(
                 Ok(SessionMenuAction::Continue | SessionMenuAction::Prompt { .. }) => {}
                 Ok(SessionMenuAction::Close) => session_manager = None,
                 Ok(SessionMenuAction::Switch(factory)) => {
-                    let notice = if let Some(notice) = workbench.documents.closed_notice() {
+                    let state = &remote_state.as_ref().unwrap().state;
+                    let notice = if let Some(notice) = workbench.leave_notice(state) {
                         notice
                     } else {
                         session_manager = None;
-                        next_session = Some(factory);
-                        detaching = true;
+                        detach = Detach::Waiting(Some(factory));
                         "Synchronizing before switching sessions…".into()
                     };
                     ui.notice = Some(notice);
@@ -2536,24 +2584,25 @@ fn run_client<C: Clipboard>(
             }
             continue;
         }
-        if !editing || detach_sent {
+        if !editing || matches!(detach, Detach::Sent(_)) {
             continue;
         }
         let state = &remote_state.as_ref().unwrap().state;
         let result = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    let notice = if let Some(notice) = workbench.documents.closed_notice() {
+                    let notice = if let Some(notice) = workbench.leave_notice(state) {
                         notice
                     } else {
-                        detaching = true;
+                        if !detach.requested() {
+                            detach = Detach::Waiting(None);
+                        }
                         "Synchronizing before detach…".into()
                     };
                     ui.notice = Some(notice);
                     Ok(Vec::new())
-                } else if detaching && key.code == KeyCode::Esc {
-                    detaching = false;
-                    next_session = None;
+                } else if detach.requested() && key.code == KeyCode::Esc {
+                    detach = Detach::Idle;
                     ui.notice = None;
                     Ok(Vec::new())
                 } else {

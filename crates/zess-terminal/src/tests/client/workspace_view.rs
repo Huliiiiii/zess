@@ -2,11 +2,147 @@ use zess_protocol::{
     TextRange,
     resource::{PageId, ResourceRequest},
     workspace_view::{
-        Axis, DocumentPane, DocumentPanes, DocumentView, DocumentViewState, WorkspaceView,
+        Axis, DocumentLayer, DocumentPane, DocumentPanes, DocumentView, DocumentViewState,
+        WorkspaceView,
     },
 };
 
 use super::*;
+
+#[test]
+fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is_dirty() {
+    let phase = Arc::new(Phase::default());
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    state.buffers[0].modified = true;
+    let path = Some("draft.txt".into());
+    state.buffers.push(BufferSummary {
+        id: 8,
+        kind: BufferKind::Text { path: path.clone() },
+        modified: false,
+        definition_supported: false,
+    });
+    let private_document = DocumentSnapshot {
+        buffer_id: 8,
+        version: 1,
+        modified: false,
+        readonly: false,
+        path,
+        language: None,
+        history: zess_protocol::document::DocumentHistory::default(),
+        text: "original".into(),
+    };
+    let dirty = DocumentSnapshot {
+        version: 2,
+        modified: true,
+        text: "original draft".into(),
+        ..private_document.clone()
+    };
+    let shared_document = DocumentSnapshot {
+        buffer_id: 7,
+        modified: true,
+        path: None,
+        ..private_document.clone()
+    };
+    let workspace_view = WorkspaceView {
+        text_panes: Some(DocumentPanes::new(3, 8)),
+        page_document: Some(DocumentLayer {
+            buffer_id: 8,
+            previous: DocumentPane {
+                buffer_id: 7,
+                view_id: 3,
+            },
+        }),
+        ..Default::default()
+    };
+    let mut registry = Registry::<()>::default();
+    registry.register_action("write", "Write file", CommandImplementation::Native);
+    registry.binding("global", "normal", &["w"], "write");
+    let mut stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![
+                    ServerMessage::Attached {
+                        server_instance: ServerInstanceId("server".into()),
+                        context_epoch: 5,
+                        documents: vec![shared_document, private_document],
+                        workspace_view: Some(workspace_view),
+                    },
+                    snapshot_with_bindings(1, state, registry.binding_catalog()),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    ServerMessage::Document(DocumentEvent::Snapshot(dirty)),
+                    ServerMessage::WorkspaceViewSaved,
+                ],
+            ),
+        ],
+        None,
+    );
+    let mut first_checkpoint = true;
+    stream.workspace_view_reply = Box::new(move || {
+        (!std::mem::take(&mut first_checkpoint)).then_some(ServerMessage::WorkspaceViewSaved)
+    });
+    let detach_phase = Arc::new(AtomicUsize::default());
+    let observed = detach_phase.clone();
+    let current = phase.clone();
+    stream.reply = Box::new(move |message| match message {
+        ClientMessage::Document(DocumentRequest::Save {
+            buffer_id: 8,
+            sequence,
+            ..
+        }) => Some(ServerMessage::Document(DocumentEvent::Saved {
+            buffer_id: 8,
+            sequence,
+            version: 3,
+        })),
+        ClientMessage::Detach => {
+            observed.store(current.load(Ordering::SeqCst), Ordering::SeqCst);
+            Some(ServerMessage::Detached {
+                disposition: zess_protocol::ClientExitDisposition::Retained,
+            })
+        }
+        _ => None,
+    });
+    let detach = Some(Event::Key(KeyEvent::new(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL,
+    )));
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([
+            None,
+            detach.clone(),
+            None,
+            key(KeyCode::Char('w')),
+            None,
+            detach,
+            None,
+        ]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+
+    let output = String::from_utf8_lossy(&terminal.output);
+    assert!(output.contains("Save with :w or discard with :q!"));
+    let detached_at = detach_phase.load(Ordering::SeqCst);
+    assert!(detached_at >= 6, "detached at phase {detached_at}");
+}
 
 #[test]
 fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {

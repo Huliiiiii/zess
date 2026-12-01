@@ -743,6 +743,26 @@ impl Workbench {
         self.discarding_scratch.remove(&buffer_id);
     }
 
+    pub(super) fn leave_notice(&self, state: &SessionSnapshot) -> Option<String> {
+        if let Some(notice) = self
+            .documents
+            .closed_notice()
+            .or_else(|| self.documents.conflict_notice())
+        {
+            return Some(notice);
+        }
+        let layer = self.page_document.as_ref()?;
+        let modified = self.documents.modified(layer.buffer_id).unwrap_or_else(|| {
+            state
+                .buffers
+                .iter()
+                .any(|buffer| buffer.id == layer.buffer_id && buffer.modified)
+        });
+        modified.then(|| {
+            "Unsaved fullscreen file. Save with :w or discard with :q! before leaving.".into()
+        })
+    }
+
     pub(super) fn detach_synchronized(&self) -> bool {
         !self.documents.has_pending()
             && !self.documents.has_closed_edits()
@@ -1615,7 +1635,7 @@ impl Workbench {
             .and_then(Value::as_str)
             .unwrap_or("");
         if name == "exit"
-            && let Some(notice) = self.documents.closed_notice()
+            && let Some(notice) = self.leave_notice(state)
         {
             anyhow::bail!("{notice}");
         }

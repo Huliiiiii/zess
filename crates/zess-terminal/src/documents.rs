@@ -355,6 +355,12 @@ impl Documents {
         ))
     }
 
+    pub(super) fn conflict_notice(&self) -> Option<String> {
+        self.copies.iter().find_map(|(&buffer, doc)| {
+            matches!(doc.recovery, Recovery::Conflict(_)).then(|| conflict_notice(buffer))
+        })
+    }
+
     pub(crate) fn recover_closed(&mut self, buffer: u64, keep_local: bool) -> Result<String> {
         let text = self
             .closed
