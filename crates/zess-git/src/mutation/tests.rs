@@ -221,6 +221,42 @@ fn unstaging_a_rename_restores_both_index_paths_in_a_linked_worktree() {
 }
 
 #[test]
+fn unstaging_a_copy_keeps_the_sources_staged_edit() {
+    let repo = Fixture::new();
+    let content = "one\ntwo\nthree\nfour\nfive\nsix\n";
+    let edited = format!("{content}seven\n");
+    repo.commit(content);
+    fs::write(repo.0.join("copy"), content).unwrap();
+    fs::write(repo.0.join("file"), &edited).unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["config", "diff.renames", "false"]);
+    repo.git(&["config", "status.renames", "copies"]);
+    let repository = Repository::open(&repo.0).unwrap();
+    let copy = repository
+        .status(&Execute)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.path == "copy")
+        .unwrap();
+    assert_eq!(copy.index, "C");
+    assert_eq!(copy.original_path.as_deref(), Some("file"));
+
+    repository
+        .mutate_files(
+            FileMutationRequest {
+                operation: FileMutation::Unstage,
+                entries: vec![copy],
+            },
+            &Execute,
+        )
+        .unwrap();
+
+    assert_eq!(repo.git(&["ls-files"]), "file\n");
+    assert_eq!(repo.git(&["show", ":file"]), edited);
+    assert_eq!(fs::read_to_string(repo.0.join("copy")).unwrap(), content);
+}
+
+#[test]
 fn conflicts_reject_the_entire_selection_before_changing_the_index() {
     let repo = Fixture::new();
     repo.commit("head\n");
