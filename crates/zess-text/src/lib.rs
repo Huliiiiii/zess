@@ -119,6 +119,7 @@ text_commands! {
     FlipSelections => ("text.flip-selections", "Swap selection anchors and cursors"),
     SplitLines => ("text.split-lines", "Split selections on newlines"),
     MergeSelections => ("text.merge-selections", "Merge all selections"),
+    ExpandSelection => ("text.expand-selection", "Expand selections to parent syntax nodes"),
     SurroundAdd => ("text.surround-add", "Surround selections"),
     SurroundReplace => ("text.surround-replace", "Replace surrounding pairs"),
     SurroundDelete => ("text.surround-delete", "Delete surrounding pairs"),
