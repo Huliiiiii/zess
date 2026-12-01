@@ -1113,23 +1113,38 @@ impl Session {
             && self.document_visible_to_client(id)
     }
 
-    fn load_file(&mut self, path: &Path) -> Result<BufferId> {
+    fn document_path(&self, path: &Path) -> PathBuf {
         let path = self.absolute(path);
-        let path = self
-            .services
-            .borrow()
-            .file_system()
+        let filesystem = self.services.borrow().file_system();
+        filesystem
             .canonicalize(&path)
-            .unwrap_or(path);
-        for (id, buffer) in &self.buffers {
-            if let Buffer::Text(text) = buffer
-                && self.is_switchable_buffer(*id)
-                && text.path() == Some(path.as_path())
-            {
-                return Ok(*id);
-            }
+            .or_else(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                {
+                    return Ok(filesystem.canonicalize(parent)?.join(name));
+                }
+                Err(error)
+            })
+            .unwrap_or(path)
+    }
+
+    fn workspace_document_at(&self, path: &Path) -> Option<BufferId> {
+        self.buffers.iter().find_map(|(&id, buffer)| {
+            let Buffer::Text(text) = buffer else {
+                return None;
+            };
+            (text.path() == Some(path) && self.is_switchable_buffer(id)).then_some(id)
+        })
+    }
+
+    fn load_file(&mut self, path: &Path) -> Result<BufferId> {
+        let path = self.document_path(path);
+        if let Some(id) = self.workspace_document_at(&path) {
+            Ok(id)
+        } else {
+            self.open_file_buffer(&path)
         }
-        self.open_file_buffer(&path)
     }
 
     fn add_scratch_buffer(&mut self) -> BufferId {

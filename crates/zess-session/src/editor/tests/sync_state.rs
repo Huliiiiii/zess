@@ -561,6 +561,57 @@ fn saving_rejects_a_stale_buffer_version() {
 }
 
 #[test]
+fn saving_as_rejects_a_path_owned_by_another_workspace_buffer() {
+    let fixture = Fixture::new();
+    let source = fixture.write("source.txt", "source");
+    let destination = fixture.0.join("destination.txt");
+    fs::create_dir(fixture.0.join("sub")).unwrap();
+    let mut session = fixture.session(std::slice::from_ref(&source));
+    let buffer_id = session.snapshot().views[0].buffer_id;
+    let Some(CommandOutcome::DocumentOpened {
+        buffer_id: destination_buffer,
+    }) = session.begin_operation(
+        "open-destination",
+        &CommandAction::OpenDocument {
+            path: Some("sub/../destination.txt".into()),
+        },
+    )
+    else {
+        panic!("the prospective destination must have an open buffer");
+    };
+    assert_ne!(buffer_id, destination_buffer);
+    for key in ["i", "!", "Esc"] {
+        session.input(key);
+    }
+    let source_before = session.document_snapshot(buffer_id).unwrap();
+    let destination_before = session.document_snapshot(destination_buffer).unwrap();
+
+    let error = session.command("w destination.txt").unwrap_err();
+    assert!(error.to_string().contains("already open"));
+    assert!(matches!(
+        session.begin_operation(
+            "save-as",
+            &CommandAction::Request {
+                target: zess_protocol::CommandTarget::Document { buffer_id },
+                request: HostRequest::Action {
+                    name: "write".into(),
+                    argument: json!({"argument": "sub/../destination.txt"}),
+                },
+            },
+        ),
+        Some(CommandOutcome::Failed { message }) if message.contains("already open")
+    ));
+
+    assert_eq!(session.document_snapshot(buffer_id).unwrap(), source_before);
+    assert_eq!(
+        session.document_snapshot(destination_buffer).unwrap(),
+        destination_before
+    );
+    assert_eq!(fs::read_to_string(source).unwrap(), "source");
+    assert!(!destination.exists());
+}
+
+#[test]
 fn workspace_changes_are_retained_after_client_confirmation() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);

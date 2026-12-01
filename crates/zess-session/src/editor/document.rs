@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::{Context, Result, bail, ensure};
 use zess_plugin::BufferId;
 use zess_protocol::document::{
@@ -107,20 +109,44 @@ impl Session {
         self.refresh_context_plugins()
     }
 
+    pub(super) fn write_document(
+        &mut self,
+        buffer: BufferId,
+        path: Option<&str>,
+    ) -> Result<&mut TextBuffer> {
+        let path = path
+            .map(|path| {
+                let path = Path::new(path);
+                if !self.is_switchable_buffer(buffer) {
+                    return Ok(self.absolute(path));
+                }
+
+                let path = self.document_path(path);
+                if let Some(owner) = self.workspace_document_at(&path)
+                    && owner != buffer
+                {
+                    bail!("{} is already open in buffer {owner}", path.display());
+                }
+                Ok(path)
+            })
+            .transpose()?;
+        let text = self.editable_document(buffer)?;
+        text.save(path.as_deref())?;
+        Ok(text)
+    }
+
     pub(crate) fn save_document(
         &mut self,
         buffer: BufferId,
         version: u64,
         path: Option<&str>,
     ) -> Result<u64> {
-        let path = path.map(|p| self.workspace.join(p));
         let text = self.editable_document(buffer)?;
         ensure!(
             text.document_version() == version,
             "buffer version changed; refresh before saving"
         );
-        text.save(path.as_deref())?;
-        let saved = text.document_version();
+        let saved = self.write_document(buffer, path)?.document_version();
         self.language_server_saved(buffer);
         self.services.borrow_mut().invalidate_fs();
         if let Err(error) = self.rebind_file_watch(buffer) {
