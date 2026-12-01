@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::filesystem::{FileOperation, Request, preview_file_text};
 use crate::jobs::Cancellation;
-use crate::query::{QueryRequest, QueryResult, StatusProgress};
+use crate::query::{FileRead, QueryRequest, QueryResult, StatusProgress};
 
 #[derive(Clone)]
 pub(crate) struct Workspace {
@@ -55,12 +55,19 @@ impl Workspace {
         let result: Result<_> = match request {
             QueryRequest::ReadFile { path } => {
                 anyhow::ensure!(path.is_absolute(), "file read requires an absolute path");
-                let (target, text) = self
-                    .filesystem
-                    .read_text_file(path)
-                    .with_context(|| format!("read {}", path.display()))?;
+                let file = match self.filesystem.read_text_file(path) {
+                    Ok((target, text)) => FileRead::Present { target, text },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        FileRead::Missing {
+                            message: format!("read {}: {error}", path.display()),
+                        }
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("read {}", path.display()));
+                    }
+                };
                 cancellation.check()?;
-                Ok(QueryResult::FileRead { target, text })
+                Ok(QueryResult::FileRead { file })
             }
             QueryRequest::IndexDocument { path } => {
                 self.validate_index_document(path)?;

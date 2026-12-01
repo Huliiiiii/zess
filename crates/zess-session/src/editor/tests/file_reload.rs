@@ -8,6 +8,36 @@ fn contents(session: &Session, buffer: BufferId) -> String {
 }
 
 #[test]
+fn watching_a_new_file_reports_no_reload_error_and_loads_external_creation() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("new.txt");
+    let mut session = fixture.session(&[path.clone()]);
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
+    let read_pending = |session: &mut Session| {
+        session
+            .services
+            .borrow_mut()
+            .call("service.stats", json!({}))["jobs"]
+            != 0
+    };
+    wait_until(&mut session, read_pending);
+    wait_until(&mut session, |session| !read_pending(session));
+    assert!(
+        session.client_state.message.is_empty(),
+        "{}",
+        session.client_state.message
+    );
+    assert_eq!(contents(&session, buffer), "");
+
+    fs::write(&path, "created externally\n").unwrap();
+    wait_until(&mut session, |session| {
+        contents(session, buffer) == "created externally\n"
+    });
+}
+
+#[test]
 fn external_changes_refresh_clean_files_without_changing_the_view() {
     let fixture = Fixture::new();
     let path = fixture.0.join("note.txt");

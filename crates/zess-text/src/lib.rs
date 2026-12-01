@@ -842,6 +842,9 @@ impl TextBuffer {
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
+    pub fn has_saved_file_snapshot(&self) -> bool {
+        self.saved_file.is_some()
+    }
     pub fn version(&self) -> u64 {
         self.version
     }

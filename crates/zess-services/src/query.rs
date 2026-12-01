@@ -138,6 +138,19 @@ pub struct SearchMatch {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum FileRead {
+    Missing {
+        message: String,
+    },
+    Present {
+        #[serde(skip)]
+        target: std::path::PathBuf,
+        text: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryResult {
     Directory {
@@ -152,9 +165,8 @@ pub enum QueryResult {
         truncated: bool,
     },
     FileRead {
-        #[serde(skip)]
-        target: std::path::PathBuf,
-        text: String,
+        #[serde(flatten)]
+        file: FileRead,
     },
     Search {
         matches: Vec<SearchMatch>,
