@@ -1593,6 +1593,58 @@ fn rust_indentation_works_before_the_first_render() {
 }
 
 #[test]
+fn inserting_newlines_continues_full_line_comments_at_each_cursor() {
+    let source = concat!(
+        "fn demo() {\n",
+        "\t/// naïve docs\n",
+        "\tlet value = r#\"\n",
+        "\t// literal\n",
+        "\t\"#;\n",
+        "\tfn nested() {} // trailing\n",
+        "\t// leading\n",
+        "}\n",
+    );
+    let mut buffer = TextBuffer::new_with_path(source, Path::new("comments.rs"));
+    buffer.execute(1, TextCommand::Insert).unwrap();
+    let cursors = [" docs", " literal", " trailing", "// leading"]
+        .into_iter()
+        .map(|suffix| Range::point(source[..source.find(suffix).unwrap()].chars().count()))
+        .collect();
+    buffer.views.get_mut(&1).unwrap().selection = Selection::new(cursors, 0);
+
+    buffer.execute(1, TextCommand::InsertNewline).unwrap();
+    buffer.input_text(1, "x").unwrap();
+
+    assert_eq!(
+        buffer.text(),
+        concat!(
+            "fn demo() {\n",
+            "\t/// naïve\n",
+            "\t/// x docs\n",
+            "\tlet value = r#\"\n",
+            "\t//\n",
+            "\tx literal\n",
+            "\t\"#;\n",
+            "\tfn nested() {} //\n",
+            "\tx trailing\n",
+            "\t\n",
+            "\tx// leading\n",
+            "}\n",
+        ),
+    );
+}
+
+#[test]
+fn inserting_newlines_reuses_the_configured_token_on_empty_comment_lines() {
+    let mut buffer = TextBuffer::new_with_path("  ;\r\n", Path::new("comments.wisp"));
+    buffer.execute(1, TextCommand::AppendLineEnd).unwrap();
+    buffer.execute(1, TextCommand::InsertNewline).unwrap();
+    buffer.input_text(1, "x").unwrap();
+
+    assert_eq!(buffer.text(), "  ;\r\n  ; x\r\n");
+}
+
+#[test]
 fn rust_buffers_keep_their_highlights_and_outlines_independent() {
     let mut first = TextBuffer::new_with_path("\nfn alpha() {}\n", Path::new("first.rs"));
     let mut second = TextBuffer::new_with_path("\nstruct Beta;\n", Path::new("second.rs"));

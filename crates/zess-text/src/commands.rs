@@ -12,6 +12,7 @@ use helix_core::{
     unicode::segmentation::UnicodeSegmentation,
     visual_offset_from_block,
 };
+use helix_stdx::rope::RopeSliceExt;
 use zess_plugin::CommandCount;
 use zess_ui::ScrollMode;
 
@@ -109,6 +110,38 @@ impl TextCommand {
 }
 
 impl TextBuffer {
+    fn newline_comment_prefix(&mut self, pos: usize) -> Option<String> {
+        let language = self.language.as_mut()?;
+        let tokens = language.config().comment_tokens.as_deref()?;
+        let slice = self.rope.slice(..);
+        let row = slice.char_to_line(pos);
+        let token = comment::get_comment_token(slice, tokens, row)?;
+        let line = slice.line(row);
+        let indentation = line.first_non_whitespace_char()?;
+        let token_start = slice.line_to_byte(row) + line.char_to_byte(indentation);
+        let token_end = token_start + token.len();
+        if slice.char_to_byte(pos) < token_end {
+            return None;
+        }
+
+        let prefix = format!("{}{token} ", line.slice(..indentation));
+        if let Some(syntax) = language.syntax_for_command(&self.rope) {
+            // The root syntax owns the configured token even when the comment has an injection.
+            let node = syntax
+                .tree()
+                .root_node()
+                .descendant_for_byte_range(token_start as u32, token_end as u32);
+            let starts_comment = std::iter::successors(node, |node| node.parent()).any(|node| {
+                node.start_byte() as usize == token_start && node.kind().contains("comment")
+            });
+            if !starts_comment {
+                return None;
+            }
+        }
+
+        Some(prefix)
+    }
+
     fn toggle_comments(&mut self, id: u64, command: TextCommand) {
         let selection = self.views[&id].selection.clone();
         let config = self.language.as_ref().map(LanguageAttachment::config);
@@ -565,14 +598,15 @@ impl TextBuffer {
             }
             TextCommand::InsertNewline => {
                 let line_ending = self.line_ending.as_str();
-                let positions = self.views[&id]
-                    .selection
+                let selection = self.views[&id].selection.clone();
+                let values = selection
                     .iter()
-                    .map(|range| range.head)
-                    .collect::<Vec<_>>();
-                let values = positions
-                    .into_iter()
-                    .map(|pos| format!("{line_ending}{}", self.newline_indentation(pos)))
+                    .map(|range| {
+                        let prefix = self
+                            .newline_comment_prefix(range.from())
+                            .unwrap_or_else(|| self.newline_indentation(range.head));
+                        format!("{line_ending}{prefix}")
+                    })
                     .collect::<Vec<_>>();
 
                 self.replace_selections(id, &values, false, false);
