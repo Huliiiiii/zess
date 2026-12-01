@@ -59,14 +59,18 @@ fn visible_glyph(grapheme: &str, cells: usize, visible: usize, wrapped: bool) ->
     grapheme.into()
 }
 
-fn append(row: &mut FrameRow, text: &str, style: &str) {
-    if let Some(last) = row.spans.last_mut().filter(|span| span.style == style) {
+fn append(row: &mut FrameRow, text: &str, style: &str, base_style: Option<&str>) {
+    if let Some(last) = row
+        .spans
+        .last_mut()
+        .filter(|span| span.style == style && span.base_style.as_deref() == base_style)
+    {
         last.text.push_str(text);
     } else {
         row.spans.push(Span {
             text: text.to_owned(),
             style: style.to_owned(),
-            base_style: None,
+            base_style: base_style.map(str::to_owned),
         });
     }
 }
@@ -121,6 +125,7 @@ pub(super) fn render(
                 &mut rows[first_row],
                 &" ".repeat((column - left).min(width)),
                 "",
+                None,
             );
         }
         let content = line.text.trim_end_matches(['\r', '\n']);
@@ -151,10 +156,11 @@ pub(super) fn render(
                 {
                     highlights = &highlights[1..];
                 }
-                let mut style = highlights
+                let syntax = highlights
                     .first()
                     .filter(|scope| scope.start <= position)
                     .map_or("", |scope| scope.style.as_str());
+                let mut overlay = None;
                 let i = ranges.partition_point(|range| {
                     range.head.max(range.anchor) <= position
                         && range.head.min(range.anchor) < position
@@ -163,13 +169,16 @@ pub(super) fn render(
                     let selected = range.head.min(range.anchor) <= position
                         && position < range.head.max(range.anchor);
                     if viewport.focused && i != primary && cursor_at(range, position, end, false) {
-                        style = "cursor";
+                        overlay = Some("cursor");
                     } else if (viewport.focused || !viewport.readonly) && selected {
-                        style = SELECTION_STYLE;
+                        overlay = Some(SELECTION_STYLE);
                     }
                 }
+                let (style, base_style) = overlay.map_or((syntax, None), |style| {
+                    (style, (!syntax.is_empty()).then_some(syntax))
+                });
                 let value = visible_glyph(grapheme, cells, visible, viewport.soft_wrap);
-                append(rows.last_mut().unwrap(), &value, style);
+                append(rows.last_mut().unwrap(), &value, style, base_style);
             }
             position = end;
             column = column.saturating_add(cells);

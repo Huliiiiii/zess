@@ -2886,10 +2886,8 @@ fn paint_text(
                 }
             }
             let label = jump_labels.get(&pos);
-            let style = if label.is_some() {
-                "pending"
-            } else if !overlay_style.is_empty() {
-                overlay_style
+            let (style, base_style) = if label.is_some() {
+                ("pending", None)
             } else {
                 let position = start_byte + byte;
                 while highlights
@@ -2898,11 +2896,16 @@ fn paint_text(
                 {
                     highlight_index += 1;
                 }
-                highlights
+                let syntax = highlights
                     .get(highlight_index)
                     .filter(|(range, _)| range.contains(&position))
                     .and_then(|(_, index)| scopes.as_ref().and_then(|scopes| scopes.get(*index)))
-                    .map_or("", String::as_str)
+                    .map_or("", String::as_str);
+                if overlay_style.is_empty() {
+                    (syntax, None)
+                } else {
+                    (overlay_style, (!syntax.is_empty()).then_some(syntax))
+                }
             };
             let visible_start = column.max(viewport.horizontal_scroll);
             let visible_end = (column + grapheme_width).min(viewport.horizontal_scroll + width);
@@ -2932,11 +2935,14 @@ fn paint_text(
                     grapheme.into()
                 };
 
-                if let Some(last) = spans.last_mut().filter(|span| span.style == style) {
+                if let Some(last) = spans
+                    .last_mut()
+                    .filter(|span| span.style == style && span.base_style.as_deref() == base_style)
+                {
                     last.text.push_str(&value);
                 } else {
                     spans.push(Span {
-                        base_style: None,
+                        base_style: base_style.map(str::to_owned),
                         text: value,
                         style: style.into(),
                     });

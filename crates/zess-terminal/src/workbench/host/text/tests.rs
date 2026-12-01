@@ -76,6 +76,78 @@ fn a_scrolled_fragment_keeps_its_source_highlights_and_cursor_columns() {
 }
 
 #[test]
+fn selection_and_secondary_cursors_preserve_syntax_attributes() {
+    use std::collections::HashMap;
+
+    use zess_ui::{StyleAttribute, StyleColor};
+
+    let mut line = line(0, 0, "x //hi");
+    line.highlights = vec![SourceHighlight {
+        start: 2,
+        end: 6,
+        style: "comment".into(),
+    }];
+    let selection = ViewSelection::Text {
+        ranges: vec![
+            TextRange { anchor: 0, head: 4 },
+            TextRange { anchor: 5, head: 6 },
+        ],
+        primary: 0,
+    };
+    let (rows, _) = render(
+        &[line],
+        TextViewport {
+            selection: Some(&selection),
+            ..viewport()
+        },
+    );
+    let styles = HashMap::new();
+    let row = crate::TerminalRow::new(rows.first(), &styles);
+    let spans = rows[0]
+        .spans
+        .iter()
+        .map(|span| {
+            let style = row.style(span);
+            (
+                span.text.as_str(),
+                style.foreground,
+                style.background,
+                style.attributes,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spans,
+        [
+            (
+                "x ",
+                Some(StyleColor::Indexed(15)),
+                Some(StyleColor::Indexed(8)),
+                vec![],
+            ),
+            (
+                "//",
+                Some(StyleColor::Indexed(15)),
+                Some(StyleColor::Indexed(8)),
+                vec![StyleAttribute::Italic],
+            ),
+            (
+                "h",
+                Some(StyleColor::Indexed(8)),
+                None,
+                vec![StyleAttribute::Italic],
+            ),
+            (
+                "i",
+                Some(StyleColor::Indexed(0)),
+                Some(StyleColor::Indexed(15)),
+                vec![StyleAttribute::Italic, StyleAttribute::Bold],
+            ),
+        ]
+    );
+}
+
+#[test]
 fn wrapped_previews_start_at_the_visible_fragment_and_realign_tabs_after_a_wrap() {
     let mut first = line(9, 30, "ab界\tc\r\n");
     first.first_column = 11;
