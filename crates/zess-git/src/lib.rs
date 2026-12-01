@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     ffi::{OsStr, OsString},
     path::{Component, Path, PathBuf},
     process::Output,
@@ -320,6 +320,19 @@ enum SubmoduleStatus {
     IgnoreDirty,
 }
 
+#[derive(Default)]
+struct GitFilterDriver {
+    clean: bool,
+    process: Option<bool>,
+}
+
+impl GitFilterDriver {
+    fn cleans_content(&self) -> bool {
+        // Git gives process precedence even when it is set to an empty command.
+        self.process.unwrap_or(self.clean)
+    }
+}
+
 impl Repository {
     pub fn diff_files(
         &self,
@@ -629,25 +642,15 @@ impl Repository {
         command
     }
 
-    fn git_worktree(
+    fn git_filter_drivers(
         &self,
-        args: &[&str],
         cancellation: &impl Execution,
-    ) -> Result<std::process::Output> {
-        let mut command = self.git_worktree_command(cancellation)?;
-        command.args(args);
-        cancellation
-            .output(&command)
-            .with_context(|| format!("run git {}", args.join(" ")))
-    }
-
-    fn git_worktree_command(&self, cancellation: &impl Execution) -> Result<ProcessSpec> {
+    ) -> Result<HashMap<String, GitFilterDriver>> {
         let mut filters = ProcessSpec::new("git");
         filters
             .args([
                 "config",
                 "--null",
-                "--name-only",
                 "--get-regexp",
                 r"^filter\..*\.(clean|smudge|process|required)$",
             ])
@@ -663,30 +666,58 @@ impl Repository {
             );
         }
 
-        let mut drivers = HashSet::new();
-
-        for key in filters
+        let mut drivers = HashMap::<_, GitFilterDriver>::new();
+        for entry in filters
             .stdout
             .split(|byte| *byte == 0)
-            .filter(|key| !key.is_empty())
+            .filter(|entry| !entry.is_empty())
         {
-            let key = std::str::from_utf8(key)?;
-            let (driver, _) = key.rsplit_once('.').context("invalid git filter key")?;
-            drivers.insert(driver);
+            let mut fields = entry.splitn(2, |&byte| byte == b'\n');
+            let key = std::str::from_utf8(fields.next().context("missing git filter key")?)?;
+            let (name, operation) = key
+                .strip_prefix("filter.")
+                .and_then(|key| key.rsplit_once('.'))
+                .context("invalid git filter key")?;
+            let has_command = fields.next().is_some_and(|value| !value.is_empty());
+            let driver = drivers.entry(name.to_owned()).or_default();
+            match operation {
+                "clean" => driver.clean = has_command,
+                "process" => driver.process = Some(has_command),
+                _ => {}
+            }
         }
+        Ok(drivers)
+    }
 
+    fn git_worktree_command(&self, cancellation: &impl Execution) -> Result<ProcessSpec> {
         let mut command = self.git_command();
 
         // Diff's --no-textconv does not disable working-tree clean filters.
-        for driver in drivers {
+        for driver in self.git_filter_drivers(cancellation)?.into_keys() {
             for operation in ["clean", "smudge", "process"] {
-                command.arg("-c").arg(format!("{driver}.{operation}="));
+                command
+                    .arg("-c")
+                    .arg(format!("filter.{driver}.{operation}="));
             }
 
-            command.arg("-c").arg(format!("{driver}.required=false"));
+            command
+                .arg("-c")
+                .arg(format!("filter.{driver}.required=false"));
         }
 
         Ok(command)
+    }
+
+    fn git_worktree(
+        &self,
+        args: &[&str],
+        cancellation: &impl Execution,
+    ) -> Result<std::process::Output> {
+        let mut command = self.git_worktree_command(cancellation)?;
+        command.args(args);
+        cancellation
+            .output(&command)
+            .with_context(|| format!("run git {}", args.join(" ")))
     }
 
     fn worktree_changes(
@@ -1075,56 +1106,6 @@ impl Repository {
         }
         cancellation.check()?;
         Ok(colors)
-    }
-
-    pub fn apply_patch(&self, request: PatchRequest, cancellation: &impl Execution) -> Result<()> {
-        let text = self.diff(
-            &request.path,
-            request.original_path.as_deref(),
-            Some(request.side),
-            cancellation,
-        )?;
-        if text != request.raw {
-            bail!("Git diff changed; refreshed preview, select the changes again");
-        }
-        let patch = patch::RawPatch::parse(&request.raw)?.selection(request.side, &request.rows)?;
-        let prefix = self.git_checked(&["rev-parse", "--show-prefix"], cancellation)?;
-        let prefix = std::str::from_utf8(&prefix)?
-            .strip_suffix('\n')
-            .context("invalid Git workspace prefix")?;
-        let repository = self.git_checked(&["rev-parse", "--show-toplevel"], cancellation)?;
-        let repository = std::str::from_utf8(&repository)?
-            .strip_suffix('\n')
-            .context("invalid Git repository root")?;
-        let mut command = ProcessSpec::new("git");
-        command.args([
-            "--no-pager",
-            "-c",
-            "core.fsmonitor=false",
-            "apply",
-            "--cached",
-            "--whitespace=nowarn",
-        ]);
-        if request.side == DiffSide::Staged {
-            command.arg("--reverse");
-        }
-        if !prefix.is_empty() {
-            command.arg(format!("--directory={prefix}"));
-        }
-        command
-            .arg("-")
-            .current_dir(repository)
-            .env("GIT_TERMINAL_PROMPT", "0");
-        let output = cancellation
-            .output_mutation(&command, patch.as_bytes())
-            .context("cannot apply selected Git patch")?;
-        if !output.status.success() {
-            bail!(
-                "git apply: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(())
     }
 }
 

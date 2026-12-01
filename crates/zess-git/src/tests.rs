@@ -766,6 +766,63 @@ fn selected_lines_move_between_worktree_and_index_without_changing_the_file() {
 }
 
 #[test]
+fn staging_patch_rows_rejects_descendants_of_the_requested_path() {
+    let repo = Repository::new();
+    let directory = repo.0.join("directory");
+    fs::create_dir(&directory).unwrap();
+    let child = directory.join("child");
+    fs::write(&child, "old\n").unwrap();
+    repo.git(&["add", "directory/child"]);
+    repo.git(&["commit", "--quiet", "-m", "baseline"]);
+    fs::write(&child, "new\n").unwrap();
+
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let raw = repository
+        .diff("directory", None, Some(DiffSide::Unstaged), &Execute)
+        .unwrap();
+    let added = row(&raw, "+new");
+    let error = repository
+        .apply_patch(
+            PatchRequest {
+                path: "directory".into(),
+                original_path: None,
+                side: DiffSide::Unstaged,
+                raw,
+                rows: vec![added..=added],
+            },
+            &Execute,
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Selected Git patch changes an unselected path: directory/child"
+    );
+    assert_eq!(repo.git(&["show", ":directory/child"]), "old\n");
+}
+
+#[test]
+fn staging_raw_patch_rows_rejects_paths_with_a_clean_filter() {
+    let repo = Repository::new();
+    repo.commit("old\n");
+    fs::write(repo.0.join(".gitattributes"), "file filter=example\n").unwrap();
+    repo.git(&["config", "filter.example.clean", "sed s/worktree/stored/g"]);
+    fs::write(repo.0.join("file"), "worktree\n").unwrap();
+    let raw = repo.diff(DiffSide::Unstaged);
+    let added = row(&raw, "+worktree");
+
+    let error = repo
+        .apply(raw, DiffSide::Unstaged, vec![added..=added])
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        "Cannot stage Git diff lines for file because it uses a clean filter. Stage from the editable Git comparison or stage the whole file."
+    );
+    assert_eq!(repo.git(&["show", ":file"]), "old\n");
+}
+
+#[test]
 fn partial_patches_preserve_unselected_lines_at_end_of_file() {
     for (side, before, after, line) in [
         (
