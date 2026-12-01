@@ -444,17 +444,18 @@ impl Session {
                     {
                         self.close_view_from(origin, false)?
                     }
-                    Buffer::Text(text) => {
-                        let path = (!argument.is_empty()).then(|| self.workspace.join(argument));
-                        text.save(path.as_deref())?;
+                    Buffer::Text(_) => {
+                        let text = self
+                            .write_document(buffer, (!argument.is_empty()).then_some(argument))?;
+                        let version = text.document_version();
+                        let message = format!("{} written", text.path().unwrap().display());
                         self.client_state.operation_outcome =
                             Some(zess_protocol::CommandOutcome::Saved {
                                 buffer_id: buffer,
-                                version: text.document_version(),
+                                version,
                             });
                         self.services.borrow_mut().invalidate_fs();
-                        self.client_state.message =
-                            format!("{} written", text.path().unwrap().display());
+                        self.client_state.message = message;
                     }
                     Buffer::Data { .. } => self.dispatch(origin, "save", Value::Null)?,
                     _ => bail!("buffer is read only"),
