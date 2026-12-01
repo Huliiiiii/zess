@@ -28,6 +28,7 @@ pub(crate) enum QueryKey {
     WorkspaceSearch,
     GitStatus,
     GitIndexDocument(PathBuf),
+    GitStagedDocument(zess_git::DiffTarget),
     GitLog,
     GitCommitFiles {
         commit: String,
@@ -77,6 +78,7 @@ impl QueryKey {
                 path: Some(path.clone()),
             }),
             QueryRequest::IndexDocument { path } => Ok(Self::GitIndexDocument(path.clone())),
+            QueryRequest::StagedDocument { target } => Ok(Self::GitStagedDocument(target.clone())),
             QueryRequest::CommitDiff {
                 commit,
                 path,
@@ -795,6 +797,7 @@ impl<'a> Plan<'a> {
             }
             QueryKey::WorkspaceSearch
             | QueryKey::GitIndexDocument(_)
+            | QueryKey::GitStagedDocument(_)
             | QueryKey::GitCommitFiles { .. }
             | QueryKey::GitBlob { .. }
             | QueryKey::GitCommitDiff { .. }
@@ -896,6 +899,7 @@ impl<'a> Plan<'a> {
                     | QueryKey::Filesystem(_)
                     | QueryKey::WorkspaceSearch
                     | QueryKey::GitIndexDocument(_)
+                    | QueryKey::GitStagedDocument(_)
                     | QueryKey::GitCommitFiles { .. }
                     | QueryKey::GitBlob { .. }
                     | QueryKey::GitCommitDiff { .. } => unreachable!(),

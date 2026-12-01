@@ -148,6 +148,10 @@ pub enum ResourceEvent {
         path: String,
         line: usize,
     },
+    OpenGitComparison {
+        side: zess_git::DiffSide,
+        target: zess_git::DiffTarget,
+    },
     CommitSource {
         commit: String,
         path: String,
@@ -173,6 +177,7 @@ impl ResourceEvent {
                 | Self::MiniBufferChanged { .. }
                 | Self::OpenSource { .. }
                 | Self::OpenLiveDiff { .. }
+                | Self::OpenGitComparison { .. }
                 | Self::CommitSource { .. }
         )
     }
@@ -220,12 +225,35 @@ pub struct DocumentStage {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StagedHunk {
+    pub lines: std::ops::RangeInclusive<usize>,
+    pub rows: std::ops::RangeInclusive<zess_git::patch::PatchRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "side", rename_all = "snake_case")]
+pub enum GitComparison {
+    Unstaged {
+        target: zess_git::DiffTarget,
+        baseline: zess_git::IndexSnapshot,
+    },
+    Staged {
+        target: zess_git::DiffTarget,
+        baseline: String,
+        patch_revision: Option<u64>,
+        hunks: Vec<StagedHunk>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PageDocument {
     pub buffer_id: u64,
     pub line: usize,
     pub fullscreen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_diff: Option<zess_git::IndexSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_comparison: Option<GitComparison>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

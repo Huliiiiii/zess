@@ -1,8 +1,45 @@
 use super::*;
+use zess_git::{
+    DiffSide, DiffTarget, StagedDiff,
+    patch::{LineKind, RawPatch},
+};
+use zess_protocol::resource::{GitComparison, StagedHunk};
 
 pub(super) enum PageEffect {
     Request(HostRequest),
     Document(PageDocument),
+}
+
+fn staged_hunks(raw: &str, staged: &str) -> Result<Vec<StagedHunk>> {
+    let patch = RawPatch::parse(raw)?;
+    let last = staged.bytes().filter(|&byte| byte == b'\n').count();
+    Ok(patch
+        .hunks()
+        .filter_map(|hunk| {
+            let has_staged_lines = hunk
+                .lines
+                .iter()
+                .any(|line| matches!(line.kind, LineKind::Addition | LineKind::Context));
+            let mut staged_line = hunk.new_start - usize::from(has_staged_lines);
+            let mut changes = None;
+            for line in &hunk.lines {
+                if matches!(line.kind, LineKind::Addition | LineKind::Deletion) {
+                    let at = staged_line.min(last);
+                    let (first, end) = changes.get_or_insert((at, at));
+                    *first = (*first).min(at);
+                    *end = at;
+                }
+                if matches!(line.kind, LineKind::Addition | LineKind::Context) {
+                    staged_line += 1;
+                }
+            }
+            let (first, end) = changes?;
+            Some(StagedHunk {
+                lines: first..=end,
+                rows: hunk.rows(),
+            })
+        })
+        .collect())
 }
 
 impl Session {
@@ -36,6 +73,7 @@ impl Session {
             line,
             fullscreen,
             live_diff: None,
+            git_comparison: None,
         }
     }
 
@@ -59,6 +97,84 @@ impl Session {
             generation,
             line,
             target: PendingSourceTarget::LiveDiff { path },
+        })
+    }
+
+    pub(super) fn start_git_comparison(
+        &mut self,
+        side: DiffSide,
+        target: DiffTarget,
+        generation: u64,
+    ) -> Result<PendingSource> {
+        use zess_services::QueryRequest;
+
+        let (worktree, request) = match side {
+            DiffSide::Unstaged => {
+                let path = self
+                    .services
+                    .borrow()
+                    .file_system()
+                    .workspace_path(&self.workspace, Path::new(&target.path))?;
+                (Some(path.clone()), QueryRequest::IndexDocument { path })
+            }
+            DiffSide::Staged => (
+                None,
+                QueryRequest::StagedDocument {
+                    target: target.clone(),
+                },
+            ),
+        };
+        let handle = self.services.borrow_mut().start_query(request)?;
+        Ok(PendingSource {
+            handle,
+            generation,
+            line: 0,
+            target: PendingSourceTarget::GitComparison { target, worktree },
+        })
+    }
+
+    fn staged_comparison(
+        &mut self,
+        subscription: u64,
+        target: DiffTarget,
+        snapshot: StagedDiff,
+    ) -> Result<PageDocument> {
+        let mut hunks = Vec::new();
+        let mut patch_revision = None;
+        if let Some(raw) = snapshot.patch {
+            hunks = staged_hunks(&raw, &snapshot.staged)?;
+            if !hunks.is_empty() {
+                let page = self
+                    .client_state
+                    .resources
+                    .active
+                    .get_mut(&subscription)
+                    .unwrap();
+                patch_revision = Some(page.patches.publish_staged_comparison(target.clone(), raw));
+            }
+        }
+        let index = FileSnapshot {
+            id: zess_plugin::SnapshotId {
+                repository: self.workspace.to_string_lossy().into_owned(),
+                commit: "index".into(),
+                path: target.path.clone(),
+                blob: snapshot.staged_oid,
+            },
+            text: snapshot.staged,
+        };
+        let buffer_id = self.snapshot_buffer(index, SnapshotPresentation::Editor);
+        self.client_state.resources.workspace_changed = true;
+        Ok(PageDocument {
+            buffer_id,
+            line: 0,
+            fullscreen: false,
+            live_diff: None,
+            git_comparison: Some(GitComparison::Staged {
+                target,
+                baseline: snapshot.original,
+                patch_revision,
+                hunks,
+            }),
         })
     }
 
@@ -219,8 +335,36 @@ impl Session {
                         line: pending.line,
                         fullscreen: false,
                         live_diff: Some(snapshot),
+                        git_comparison: None,
                     })
                 }
+                (
+                    zess_services::QueryResult::IndexDocument { snapshot },
+                    PendingSourceTarget::GitComparison {
+                        target,
+                        worktree: Some(path),
+                    },
+                ) => {
+                    let buffer_id = self.load_file(&path)?;
+                    self.client_state.resources.workspace_changed = true;
+                    Ok(PageDocument {
+                        buffer_id,
+                        line: 0,
+                        fullscreen: false,
+                        live_diff: None,
+                        git_comparison: Some(GitComparison::Unstaged {
+                            target,
+                            baseline: snapshot,
+                        }),
+                    })
+                }
+                (
+                    zess_services::QueryResult::StagedDocument(snapshot),
+                    PendingSourceTarget::GitComparison {
+                        target,
+                        worktree: None,
+                    },
+                ) => self.staged_comparison(id, target, snapshot),
                 (
                     zess_services::QueryResult::Snapshot { snapshot },
                     PendingSourceTarget::Commit { fullscreen },

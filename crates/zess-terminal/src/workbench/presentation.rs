@@ -37,14 +37,14 @@ fn span(text: impl Into<String>, style: &str) -> Span {
     }
 }
 
-fn relative_title<'a>(title: &'a str, workspace: &str) -> Option<&'a str> {
+pub(super) fn relative_title<'a>(title: &'a str, workspace: &str) -> Option<&'a str> {
     let workspace = workspace.trim_end_matches(['/', '\\']);
     title
         .strip_prefix(workspace)
         .and_then(|suffix| suffix.strip_prefix(['/', '\\']))
 }
 
-fn add_rows(frame: &mut Frame, area: PreviewArea, rows: Vec<FrameRow>) {
+pub(super) fn add_rows(frame: &mut Frame, area: PreviewArea, rows: Vec<FrameRow>) {
     for (index, row) in rows.into_iter().enumerate().take(area.height) {
         let Some(out) = frame.rows.get_mut(area.y + index) else {
             break;
@@ -99,7 +99,13 @@ impl Workbench {
             .height
             .saturating_sub(usize::from(status) + header_rows);
         let lines = self.documents.line_count(buffer_id).unwrap_or(1);
-        let gutter = gutter_width(Some(options), lines.to_string().len(), area.width);
+        let mark_width = usize::from(area.width >= 2 && self.git_gutter_is_ready(document));
+        let line_number_width = gutter_width(
+            Some(options),
+            lines.to_string().len(),
+            area.width - mark_width,
+        );
+        let gutter = line_number_width + mark_width;
         let caret = focused && !self.editor.prompt_active() && !self.editor.help_focused();
         let mut rows = Vec::with_capacity(area.height);
         if header_rows > 0 {
@@ -116,12 +122,15 @@ impl Workbench {
                 .position(buffer_id, view_id)
                 .unwrap_or_default();
             for (i, mut row) in render.rows.into_iter().enumerate().take(height) {
-                if gutter > 0 {
+                if line_number_width > 0 {
                     let line = render.scroll + i + 1;
                     row.spans.insert(
                         0,
                         span(
-                            fit(&format!("{line:>digits$} ", digits = gutter - 1), gutter),
+                            fit(
+                                &format!("{line:>digits$} ", digits = line_number_width - 1),
+                                line_number_width,
+                            ),
                             if focused && position.0 + 1 == line {
                                 "linenr.current"
                             } else {
@@ -129,6 +138,12 @@ impl Workbench {
                             },
                         ),
                     );
+                }
+                if mark_width > 0 {
+                    let (glyph, style) = self
+                        .git_gutter_mark(document, lines, render.scroll + i)
+                        .unwrap_or((' ', "linenr"));
+                    row.spans.insert(0, span(glyph.to_string(), style));
                 }
                 rows.push(row);
             }
@@ -251,6 +266,7 @@ impl Workbench {
     ) -> Result<Frame> {
         self.width = width;
         self.height = height;
+        self.ensure_git_gutter(state);
         let source_height = self.editor.source_height(height);
         self.resize_pages(width, source_height);
         self.hits.regions.clear();
@@ -265,7 +281,9 @@ impl Workbench {
         self.statuslines.begin_frame(Instant::now());
         let rectangles = self.pane_rectangles(width, source_height);
         let active = self.active_pane();
-        if rectangles.is_empty() {
+        let editor_area = self.editor_area(width, source_height);
+        let sidebar_visible = editor_area.x > 0;
+        if rectangles.is_empty() && !sidebar_visible {
             let config = self.editor.catalog().map(|catalog| &catalog.status);
             if !self.pages.render_with_documents(
                 &mut frame,
@@ -282,7 +300,8 @@ impl Workbench {
                     &mut self.statuslines,
                 )?;
             }
-        } else if rectangles.len() > 1
+        } else if sidebar_visible
+            || rectangles.len() > 1
             || self.active_document(state).is_some()
             || self.pages.subscription().is_some()
         {
@@ -290,9 +309,42 @@ impl Workbench {
                 usize::from(source_height.saturating_sub(1)),
                 FrameRow::default,
             );
+            self.render_git_sidebar(&mut frame);
+            if rectangles.is_empty() {
+                let focused = !self.git_sidebar_focused();
+                let mut part = Frame {
+                    width: editor_area.width as u16,
+                    height: source_height,
+                    styles: std::mem::take(&mut frame.styles),
+                    ..Frame::default()
+                };
+                if !self.pages.render_with_documents(
+                    &mut part,
+                    self.editor.catalog().map(|catalog| &catalog.status),
+                    &mut self.statuslines,
+                    focused,
+                    Some(&mut self.documents),
+                ) {
+                    part = super::host::render(
+                        state,
+                        part.width,
+                        source_height,
+                        self.editor.catalog().map(|catalog| &catalog.status),
+                        &mut self.statuslines,
+                    )?;
+                }
+                if focused {
+                    frame.cursor = part.cursor.map(|(x, y)| (x + editor_area.x as u16, y));
+                    frame.cursor_shape = part.cursor_shape;
+                    frame.prompt = part.prompt;
+                }
+                frame.styles = part.styles;
+                add_rows(&mut frame, editor_area, part.rows);
+            }
             for (pane, area) in rectangles {
-                let focused = active == Some(pane);
-                let pages = if focused {
+                let active = active == Some(pane);
+                let focused = active && !self.git_sidebar_focused();
+                let pages = if active {
                     Some(&mut self.pages)
                 } else {
                     self.other_pages.get_mut(&pane.view_id)
@@ -321,7 +373,12 @@ impl Workbench {
                         frame.prompt = pane_frame.prompt;
                     }
                     add_rows(&mut frame, area, pane_frame.rows);
-                } else {
+                } else if !self.render_git_comparison(
+                    pane,
+                    &mut frame,
+                    area,
+                    focused && !self.editor.prompt_active() && !self.editor.help_focused(),
+                ) {
                     self.render_text(state, &mut frame, area, pane, focused);
                 }
             }

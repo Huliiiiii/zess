@@ -574,6 +574,19 @@ fn decode_preview(value: QueryResult) -> Result<PreviewContent> {
     })
 }
 
+pub(super) fn register_buffer_command(
+    registry: &mut dyn PluginRegistrar,
+    kind: &str,
+    event: &str,
+    description: &str,
+) -> String {
+    let namespace = super::command_namespace(kind);
+    let command = format!("{namespace}.{event}");
+    registry.buffer_command(&command, description, kind, event);
+    super::register_scoped_command_alias(registry, kind, event, &command);
+    command
+}
+
 pub(super) fn bind_event(
     registry: &mut dyn PluginRegistrar,
     kind: &str,
@@ -581,8 +594,7 @@ pub(super) fn bind_event(
     description: &str,
     keys: &[&str],
 ) {
-    let command = format!("{kind}.{event}");
-    registry.buffer_command(&command, description, kind, event);
+    let command = register_buffer_command(registry, kind, event, description);
     for mode in ["normal", "select"] {
         registry.binding(kind, mode, keys, &command);
     }
@@ -601,7 +613,7 @@ pub(super) fn register_file_actions(
 
 pub(super) fn register(registry: &mut dyn PluginRegistrar, kind: &str) {
     bind_event(registry, kind, "refresh", "Refresh browser", &["R"]);
-    registry.buffer_command(&format!("{kind}.preview"), "Read preview", kind, "preview");
+    register_buffer_command(registry, kind, "preview", "Read preview");
     for (key, command) in [
         ("H", "preview.move-left"),
         ("J", "preview.move-down"),

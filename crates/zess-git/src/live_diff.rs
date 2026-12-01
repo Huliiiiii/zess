@@ -14,9 +14,9 @@ use crate::{Execution, Repository, commit_oid};
 mod tests;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-struct IndexEntry {
+pub(super) struct IndexEntry {
     mode: String,
-    oid: String,
+    pub(super) oid: String,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -134,6 +134,36 @@ impl Drop for IndexLock<'_> {
     }
 }
 
+pub(super) fn parse_index_entry(path: &str, bytes: &[u8]) -> Result<Option<IndexEntry>> {
+    let mut entry = None;
+    for line in bytes
+        .split(|&byte| byte == 0)
+        .filter(|line| !line.is_empty())
+    {
+        let (fields, found_path) = std::str::from_utf8(line)?
+            .split_once('\t')
+            .context("invalid Git index entry")?;
+        ensure!(path == found_path, "expected a Git file at {path}");
+        let mut fields = fields.split(' ');
+        let mode = fields.next().context("missing Git index mode")?;
+        let oid = fields.next().context("missing Git index object ID")?;
+        ensure!(
+            fields.next() == Some("0") && entry.is_none(),
+            "Git file has unresolved conflicts"
+        );
+        ensure!(
+            matches!(mode, "100644" | "100755"),
+            "Git file is not a regular file"
+        );
+        commit_oid(oid)?;
+        entry = Some(IndexEntry {
+            mode: mode.into(),
+            oid: oid.into(),
+        });
+    }
+    Ok(entry)
+}
+
 impl Repository {
     fn index_location(
         &self,
@@ -220,34 +250,7 @@ impl Repository {
             "git ls-files: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        let mut entry = None;
-        for line in output
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter(|line| !line.is_empty())
-        {
-            let (fields, found_path) = std::str::from_utf8(line)?
-                .split_once('\t')
-                .context("invalid Git index entry")?;
-            ensure!(path == found_path, "expected a Git file at {path}");
-            let mut fields = fields.split(' ');
-            let mode = fields.next().context("missing Git index mode")?;
-            let oid = fields.next().context("missing Git index object ID")?;
-            ensure!(
-                fields.next() == Some("0") && entry.is_none(),
-                "Git file has unresolved conflicts"
-            );
-            ensure!(
-                matches!(mode, "100644" | "100755"),
-                "Git file is not a regular file"
-            );
-            commit_oid(oid)?;
-            entry = Some(IndexEntry {
-                mode: mode.into(),
-                oid: oid.into(),
-            });
-        }
-        Ok(entry)
+        parse_index_entry(path, &output.stdout)
     }
 
     fn filtered_index_text(

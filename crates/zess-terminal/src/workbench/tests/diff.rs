@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use unicode_width::UnicodeWidthStr;
 use zess_git::{
-    DiffSide, DiffSource, DiffTarget, FileDiff, GitDiff, RenderedDiff, patch::PatchRow,
+    DiffSide, DiffSource, DiffTarget, FileDiff, GitDiff, IndexSnapshot, RenderedDiff,
+    patch::PatchRow,
 };
 use zess_plugin::{
     CommandImplementation, ItemSelection, PluginOutput, PluginRegistrar, PreviewContent,
@@ -11,7 +12,7 @@ use zess_plugin::{
 use zess_protocol::{
     ClientMessage,
     document::{DocumentRequest, DocumentSnapshot},
-    resource::{PagePatch, ResourceEvent, ResourceRequest},
+    resource::{GitComparison, PagePatch, ResourceEvent, ResourceRequest, ResourceUpdateKind},
 };
 use zess_ui::{Display, DisplayRow, Frame, MouseKind, StyleColor};
 
@@ -273,6 +274,381 @@ fn text_bindings(workbench: &mut Workbench) {
 }
 
 #[test]
+fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
+    for supported in [false, true] {
+        let mut registry = Registry::<()>::default();
+        registry.register_action(
+            "git",
+            "Open Git",
+            CommandImplementation::Request(HostRequest::OpenBuffer {
+                kind: "git".into(),
+                argument: json!({}),
+            }),
+        );
+        registry.binding("global", "normal", &["space", "g"], "git");
+        if supported {
+            registry.register_action(
+                "git.sidebar",
+                "Toggle Git sidebar",
+                CommandImplementation::Native,
+            );
+        }
+        let mut workbench = Workbench::default();
+        workbench.editor.set_catalog(registry.binding_catalog());
+        let state = SessionSnapshot::default();
+        for key in ["space", "g"] {
+            workbench.key(key, &state, 100).unwrap();
+        }
+        let kind = if supported { "git-sidebar" } else { "git" };
+        assert!(
+            workbench
+                .pages
+                .take_requests()
+                .into_iter()
+                .any(|message| matches!(
+                    message,
+                    ClientMessage::Resource { request: ResourceRequest::Subscribe { source, .. } }
+                        if source.kind == kind
+                ))
+        );
+        if supported {
+            assert!(workbench.git_sidebar_focused());
+            for key in ["space", "g"] {
+                workbench.key(key, &state, 100).unwrap();
+            }
+            assert_eq!(workbench.editor_area(100, 18).x, 0);
+        }
+    }
+}
+
+fn comparison_reads(workbench: &Workbench) -> Vec<(u64, u64, DiffSide, DiffTarget)> {
+    workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .filter_map(|message| match message {
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::Update {
+                        subscription_id,
+                        input,
+                        event: ResourceEvent::OpenGitComparison { side, target },
+                    },
+            } => Some((subscription_id, input.generation, side, target)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn publish_git_update(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    subscription_id: u64,
+    generation: u64,
+    kind: ResourceUpdateKind,
+    requests: Vec<HostRequest>,
+    document: Option<PageDocument>,
+) {
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                cache: Default::default(),
+                kind,
+                document_scoped: false,
+                subscription_id,
+                generation,
+                metadata: None,
+                document,
+                patch_revision: None,
+                output: PluginOutput {
+                    requests,
+                    ..Default::default()
+                },
+            },
+            state,
+        )
+        .unwrap();
+}
+
+fn index_snapshot(path: &str, oid: &str, text: &str) -> IndexSnapshot {
+    IndexSnapshot {
+        index: serde_json::from_value(json!({
+            "index": "/repo/.git/index",
+            "path": path,
+            "entry": { "mode": "100644", "oid": oid },
+        }))
+        .unwrap(),
+        text: text.into(),
+    }
+}
+
+fn publish_comparison(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    (subscription, generation, _, _): &(u64, u64, DiffSide, DiffTarget),
+    buffer_id: u64,
+    comparison: GitComparison,
+) {
+    publish_git_update(
+        workbench,
+        state,
+        *subscription,
+        *generation,
+        ResourceUpdateKind::SourceNavigation,
+        Vec::new(),
+        Some(PageDocument {
+            buffer_id,
+            line: 0,
+            fullscreen: false,
+            live_diff: None,
+            git_comparison: Some(comparison),
+        }),
+    );
+}
+
+#[test]
+fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
+    let pane = DocumentPane {
+        view_id: 1,
+        buffer_id: 7,
+    };
+    let path = "/repo/note.txt";
+    let state = SessionSnapshot {
+        workspace_root: "/repo".into(),
+        buffers: vec![zess_protocol::BufferSummary {
+            id: pane.buffer_id,
+            kind: BufferKind::Text {
+                path: Some(path.into()),
+            },
+            modified: false,
+        }],
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(pane.view_id, pane.buffer_id)),
+        ..Default::default()
+    };
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "git.sidebar",
+        "Toggle Git sidebar",
+        CommandImplementation::Native,
+    );
+    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.documents.open(pane.buffer_id);
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: pane.buffer_id,
+                version: 1,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: Some(path.into()),
+                text: "worktree\n".into(),
+                history: Default::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    workbench.render(&state, 100, 18).unwrap();
+    let [initial] = comparison_reads(&workbench).try_into().unwrap();
+    let (subscription, generation, side, target) = &initial;
+    assert_eq!(
+        (*side, target.path.as_str()),
+        (DiffSide::Unstaged, "note.txt")
+    );
+    let baseline = |oid, text| GitComparison::Unstaged {
+        target: target.clone(),
+        baseline: index_snapshot(&target.path, oid, text),
+    };
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &initial,
+        pane.buffer_id,
+        baseline("old", "index\n"),
+    );
+    workbench.poll_syntax();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while workbench.git_gutter_mark(pane, 2, 0).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected the gutter mark"
+        );
+        std::thread::yield_now();
+        workbench.poll_syntax();
+    }
+    let invalidate = |workbench: &mut Workbench, generation| {
+        publish_git_update(
+            workbench,
+            &state,
+            *subscription,
+            generation,
+            ResourceUpdateKind::Page,
+            vec![HostRequest::Action {
+                name: "git.refresh-gutter".into(),
+                argument: Value::Null,
+            }],
+            None,
+        );
+    };
+    invalidate(&mut workbench, *generation);
+    let [superseded] = comparison_reads(&workbench).try_into().unwrap();
+    invalidate(&mut workbench, superseded.1);
+    invalidate(&mut workbench, superseded.1);
+    assert!(comparison_reads(&workbench).is_empty());
+
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &superseded,
+        pane.buffer_id,
+        baseline("superseded", "worktree\n"),
+    );
+    assert_eq!(
+        workbench.git_gutter_mark(pane, 2, 0),
+        Some(('+', "git.added"))
+    );
+    let [fresh] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(fresh.0, *subscription);
+    assert!(fresh.1 > superseded.1);
+    assert_eq!((&fresh.2, &fresh.3), (side, target));
+
+    let fresh_baseline = index_snapshot(&target.path, "fresh", "current\n");
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &fresh,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: target.clone(),
+            baseline: fresh_baseline.clone(),
+        },
+    );
+    command(&mut workbench, &state, "diff.apply-selection");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id, request, .. }]
+            if *buffer_id == pane.buffer_id && request.index == fresh_baseline.index
+    ));
+}
+
+#[test]
+fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_refresh() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    command(&mut workbench, &state, "git.sidebar");
+    let (subscription, generation) = workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::Subscribe {
+                        subscription_id,
+                        input,
+                        source,
+                        ..
+                    },
+            } if source.kind == "git-sidebar" => Some((subscription_id, input.generation)),
+            _ => None,
+        })
+        .unwrap();
+    let action = |workbench: &mut Workbench, generation, name: &str, argument| {
+        publish_git_update(
+            workbench,
+            &state,
+            subscription,
+            generation,
+            ResourceUpdateKind::Page,
+            vec![HostRequest::Action {
+                name: name.into(),
+                argument,
+            }],
+            None,
+        );
+    };
+    action(
+        &mut workbench,
+        generation,
+        "git.open-comparison",
+        json!({ "side": "unstaged", "path": "a" }),
+    );
+    let [initial] = comparison_reads(&workbench).try_into().unwrap();
+    let first_comparison = || GitComparison::Unstaged {
+        target: initial.3.clone(),
+        baseline: index_snapshot("a", "a-index", "first file\n"),
+    };
+    publish_comparison(&mut workbench, &state, &initial, 8, first_comparison());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    command(&mut workbench, &state, "git.sidebar-focus");
+    action(
+        &mut workbench,
+        initial.1,
+        "git.refresh-comparison",
+        Value::Null,
+    );
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(refresh.3, initial.3);
+    action(
+        &mut workbench,
+        refresh.1,
+        "git.open-comparison",
+        json!({ "side": "staged", "path": "b", "original_path": "b-old" }),
+    );
+    let [selection] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(
+        (selection.2, selection.3.path.as_str()),
+        (DiffSide::Staged, "b")
+    );
+    action(
+        &mut workbench,
+        selection.1,
+        "git.refresh-comparison",
+        Value::Null,
+    );
+    publish_comparison(&mut workbench, &state, &refresh, 9, first_comparison());
+    assert!(comparison_reads(&workbench).is_empty());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+
+    workbench.split_pane(Axis::Vertical, &state).unwrap();
+    assert_eq!(workbench.active_pane().unwrap().view_id, 2);
+    workbench.reconnect();
+    let [replayed] = comparison_reads(&workbench).try_into().unwrap();
+    assert_ne!(replayed.0, selection.0);
+    assert_eq!((&replayed.2, &replayed.3), (&selection.2, &selection.3));
+    let selected_comparison = || GitComparison::Staged {
+        target: selection.3.clone(),
+        baseline: "second file\n".into(),
+        patch_revision: None,
+        hunks: Vec::new(),
+    };
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &selection,
+        10,
+        selected_comparison(),
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    publish_comparison(&mut workbench, &state, &replayed, 11, selected_comparison());
+    assert_eq!(
+        workbench.active_pane().unwrap(),
+        DocumentPane {
+            view_id: 1,
+            buffer_id: 11
+        }
+    );
+    assert!(workbench.active_git_comparison());
+}
+
+#[test]
 fn live_diff_stages_the_selected_document_version_before_later_edits() {
     let (mut workbench, state) = browser();
     let mut registry = Registry::<()>::default();
@@ -339,6 +715,7 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
                         index: index.clone(),
                         text: "baseline\n".into(),
                     }),
+                    git_comparison: None,
                 }),
                 patch_revision: None,
                 output: PluginOutput::default(),

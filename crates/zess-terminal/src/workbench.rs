@@ -27,6 +27,8 @@ use crate::{
 };
 
 mod events;
+mod git;
+mod git_gutter;
 pub(super) mod host;
 mod layer;
 use layer::Draft;
@@ -74,6 +76,8 @@ pub(super) struct Workbench {
     pub(super) editor: ClientEditor,
     pub(super) documents: Documents,
     pub(super) pages: Pages,
+    git: Option<git::Sidebar>,
+    git_gutter: Option<git_gutter::Gutter>,
     other_pages: BTreeMap<u64, Pages>,
     page_drag: Option<u64>,
     panes: Option<DocumentPanes>,
@@ -136,7 +140,7 @@ pub(super) fn page_count_digit(name: &str) -> Option<u8> {
 
 impl Workbench {
     fn active_document(&self, state: &SessionSnapshot) -> Option<DocumentPane> {
-        if state.prompt.is_some() {
+        if state.prompt.is_some() || self.git_sidebar_focused() {
             return None;
         }
         if self.pages.scope().is_some() {
@@ -171,7 +175,7 @@ impl Workbench {
             draft.text.view(layer::VIEW).command_count()
         } else if let Some(pane) = self.active_document(state) {
             self.documents.command_count(pane.buffer_id, pane.view_id)
-        } else if self.pages.scope().is_some() {
+        } else if self.git_sidebar_focused() || self.pages.scope().is_some() {
             self.page_count
         } else {
             CommandCount::default()
@@ -186,6 +190,9 @@ impl Workbench {
                 .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
                     text.cancel_pending_command(pane.view_id);
                 });
+        } else if self.git_sidebar_focused() {
+            self.page_count.clear();
+            self.git.as_mut().unwrap().pages.take_register();
         } else if self.pages.scope().is_some() {
             self.page_count.clear();
             self.pages.take_register();
@@ -198,6 +205,13 @@ impl Workbench {
     fn key_context(&self, state: &SessionSnapshot) -> (Vec<String>, String) {
         if let Some(draft) = &self.draft {
             return (vec!["global".into(), "text".into()], draft.mode().into());
+        }
+        if self.git_sidebar_focused() {
+            let mode = self.git.as_ref().unwrap().pages.mode().unwrap_or("normal");
+            return (
+                vec!["global".into(), "data".into(), "git-sidebar".into()],
+                mode.into(),
+            );
         }
         if let Some(pane) = self.pages.live_document() {
             return (
@@ -237,13 +251,18 @@ impl Workbench {
             return (scopes, self.pages.mode().unwrap_or("normal").into());
         }
         if let Some(pane) = self.active_document(state) {
-            let scopes = state
+            let mut scopes = state
                 .views
                 .iter()
                 .find(|view| view.buffer_id == pane.buffer_id)
                 .map(|view| view.key_scopes.clone())
                 .filter(|scopes| !scopes.is_empty())
                 .unwrap_or_else(|| vec!["global".into(), "text".into()]);
+            if self.active_git_comparison() {
+                scopes.push("git-diff-editor".into());
+            } else if self.git_gutter_is_ready(pane) {
+                scopes.push("git-gutter".into());
+            }
             return (
                 scopes,
                 self.documents
@@ -264,6 +283,15 @@ impl Workbench {
     }
 
     fn target(&self, state: &SessionSnapshot, register: Option<char>) -> Result<CommandTarget> {
+        if self.git_sidebar_focused() {
+            return self
+                .git
+                .as_ref()
+                .unwrap()
+                .pages
+                .command_target(register)
+                .context("Git sidebar is still loading");
+        }
         ensure!(
             !self.pages.verifying_file_rows(),
             "wait for Files to finish loading"
@@ -349,6 +377,9 @@ impl Workbench {
 
     pub(super) fn synchronize(&mut self, state: &SessionSnapshot) {
         self.pages.set_workspace(state.workspace_root.clone());
+        if let Some(git) = &mut self.git {
+            git.pages.set_workspace(state.workspace_root.clone());
+        }
         for pages in self.other_pages.values_mut() {
             pages.set_workspace(state.workspace_root.clone());
         }
@@ -645,6 +676,9 @@ impl Workbench {
 
     pub(super) fn set_pages_available(&mut self, available: bool) {
         self.pages.set_files_available(available);
+        if let Some(git) = &mut self.git {
+            git.pages.set_files_available(available);
+        }
         for pages in self.other_pages.values_mut() {
             pages.set_files_available(available);
         }
@@ -673,6 +707,8 @@ impl Workbench {
         for pages in panes {
             pages.reconnect();
         }
+        self.reconnect_git_sidebar();
+        self.reconnect_git_gutter();
     }
 
     pub(super) fn poll_syntax(&mut self) -> bool {
@@ -682,6 +718,8 @@ impl Workbench {
         for pages in self.other_pages.values_mut() {
             changed |= pages.poll_syntax() | pages.poll_live_diff(&self.documents);
         }
+        changed |= self.poll_git_comparison();
+        changed |= self.poll_git_gutter();
         changed
     }
 
@@ -701,10 +739,18 @@ impl Workbench {
             for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
                 pages.update_live_diff(buffer, Some(&baseline));
             }
+            self.update_git_comparison(buffer, baseline);
         }
         if let Some(buffer) = stage_failed {
             for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
                 pages.update_live_diff(buffer, None);
+            }
+            if self
+                .active_pane()
+                .is_some_and(|pane| pane.buffer_id == buffer)
+            {
+                self.refresh_git_comparison();
+                self.refresh_git_gutter();
             }
         }
         for ((buffer, view), position) in std::mem::take(&mut self.positions) {
@@ -748,6 +794,9 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        if self.close_git_comparison(pane) {
+            return Ok(());
+        }
         if self.pages.live_document() == Some(pane) {
             self.pages.command("preview.return", 1);
             return Ok(());
@@ -1158,6 +1207,9 @@ impl Workbench {
             }
             effects.extend(pages.take_actions().into_iter().map(Effect::Command));
         }
+        if let Some(git) = &mut self.git {
+            effects.extend(git.pages.take_actions().into_iter().map(Effect::Command));
+        }
         Ok(())
     }
 
@@ -1303,6 +1355,33 @@ impl Workbench {
     ) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         let subscription_id = update.subscription_id;
+        if self.git_gutter_subscription(subscription_id) {
+            self.apply_git_gutter_update(update);
+            return Ok(effects);
+        }
+        if self.git_sidebar_subscription(subscription_id) {
+            let publication = self.git.as_mut().unwrap().pages.apply(update);
+            if publication.source_navigation
+                && !self.complete_git_comparison(publication.document, state)
+            {
+                return Ok(effects);
+            }
+            for request in publication.requests {
+                match request {
+                    HostRequest::Action { name, argument } if name == "git.open-comparison" => {
+                        self.git_open_from_sidebar(argument)?;
+                    }
+                    HostRequest::Action { name, .. } if name == "git.refresh-comparison" => {
+                        self.refresh_git_comparison();
+                    }
+                    HostRequest::Message { text } => effects.push(Effect::Notice(text)),
+                    _ => {}
+                }
+            }
+            self.page_effects(state, &mut effects)?;
+            self.reconcile_text_prompt(state);
+            return Ok(effects);
+        }
         let searching_diff = self.pages.subscription() == Some(subscription_id)
             && matches!(&self.prompt, Some(PromptTarget::Page { purpose, .. }) if purpose == "diff-search")
             && self.pages.diff_search_kind().is_some();
@@ -1359,6 +1438,9 @@ impl Workbench {
         if self.layer_command(name, effects)? {
             return Ok(());
         }
+        if self.git_native_command(name, effects)? {
+            return Ok(());
+        }
         if matches!(name, "session.manager.open" | "session-manager") {
             effects.push(Effect::OpenSessionManager);
             return Ok(());
@@ -1394,7 +1476,12 @@ impl Workbench {
             self.text_effect(pane, effect, effects);
             return Ok(());
         }
-        let page = self.pages.scope().is_some();
+        if let Some(pane) = doc
+            && self.git_gutter_command(name, pane)?
+        {
+            return Ok(());
+        }
+        let page = self.pages.scope().is_some() && !self.git_sidebar_focused();
         if page {
             if let Some(digit) = page_count_digit(name) {
                 self.page_count.push(digit);
@@ -1605,6 +1692,7 @@ impl Workbench {
             Some(name) if name == "data.select-register" || page_count_digit(name).is_some() => {
                 None
             }
+            _ if self.git_sidebar_focused() => self.git.as_mut().unwrap().pages.take_register(),
             _ => self.pages.take_register(),
         };
         match binding {
@@ -1683,13 +1771,20 @@ impl Workbench {
                 );
                 return Ok(effects);
             }
-            if self.pages.feed_key(key) {
+            let pages = if self.git_sidebar_focused() {
+                &mut self.git.as_mut().unwrap().pages
+            } else {
+                &mut self.pages
+            };
+            if pages.feed_key(key) {
                 self.page_effects(state, &mut effects)?;
                 return Ok(effects);
             }
         }
         let (scopes, mode) = self.key_context(state);
-        let command_buffer_kind = if self.draft.is_some() || self.active_document(state).is_some() {
+        let command_buffer_kind = if self.git_sidebar_focused() {
+            Some("git-sidebar")
+        } else if self.draft.is_some() || self.active_document(state).is_some() {
             None
         } else {
             self.pages.command_buffer_kind().or_else(|| {
@@ -1727,6 +1822,17 @@ impl Workbench {
             ClientInput::Consumed | ClientInput::CancelledKeySequence => {}
             ClientInput::Prompt(event) => self.notify_prompt(event, state, &mut effects)?,
             ClientInput::Command { name, argument } => {
+                let name = if !command_prompt_was_active
+                    && name == "git"
+                    && self
+                        .editor
+                        .catalog()
+                        .is_some_and(|catalog| catalog.implementation("git.sidebar").is_some())
+                {
+                    "git.sidebar".into()
+                } else {
+                    name
+                };
                 self.command(name, argument, state, &mut effects)?
             }
             ClientInput::Unbound => {
@@ -1831,7 +1937,13 @@ impl Workbench {
         if !self.editor.mouse(event, width, height)
             && !self.layer_mouse(event, state.editor_options.scroll_lines)
         {
-            if let Some(hit) = self.page_mouse(event, state.editor_options.scroll_lines)? {
+            let hit = self.git_mouse(event, state.editor_options.scroll_lines)?;
+            let hit = if hit.is_some() {
+                hit
+            } else {
+                self.page_mouse(event, state.editor_options.scroll_lines)?
+            };
+            if let Some(hit) = hit {
                 if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
                     self.page_count.clear();
                 }

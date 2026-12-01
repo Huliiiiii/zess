@@ -445,7 +445,7 @@ fn an_unjournaled_historical_open_keeps_its_document_when_the_page_detaches() {
                     register: None,
                 },
             },
-            name: "git-commit-files.edit-layer".into(),
+            name: "git.commit-files.edit-layer".into(),
             argument: json!({}),
         },
     ) {

@@ -42,7 +42,7 @@ impl Workbench {
         width: u16,
         height: u16,
     ) -> Vec<(DocumentPane, PreviewArea)> {
-        let area = document_area(width, height);
+        let area = self.editor_area(width, height);
         if self.page_document.is_some() {
             return self
                 .active_pane()
@@ -57,6 +57,7 @@ impl Workbench {
     }
 
     pub(super) fn focus_pane_by_command(&mut self, name: &str) {
+        let area = self.editor_area(self.width, self.editor.source_height(self.height));
         let panes = self.panes.as_mut().unwrap();
         let previous = panes.active().view_id;
         if name == "focus-next" {
@@ -69,10 +70,7 @@ impl Workbench {
                 "focus-down" => Direction::Down,
                 _ => unreachable!(),
             };
-            panes.focus_direction(
-                direction,
-                document_area(self.width, self.editor.source_height(self.height)),
-            );
+            panes.focus_direction(direction, area);
         }
         self.set_page_focus(previous);
     }
@@ -148,7 +146,8 @@ impl Workbench {
     pub(crate) fn resize_pages(&mut self, width: u16, height: u16) {
         let active = self.active_pane();
         if active.is_none() {
-            self.pages.resize(width, height);
+            self.pages
+                .resize(self.editor_area(width, height).width as u16, height);
             return;
         }
         for (pane, area) in self.pane_rectangles(width, height) {
@@ -181,13 +180,18 @@ impl Workbench {
         let height = self.editor.source_height(self.height);
         let areas = self.pane_rectangles(self.width, height);
         if areas.is_empty() {
+            let area = self.editor_area(self.width, height);
+            let event = MouseEvent {
+                column: event.column.saturating_sub(area.x as u16),
+                ..*event
+            };
             if self
                 .pages
-                .mouse_live_diff(event, scroll_lines, &mut self.documents)?
+                .mouse_live_diff(&event, scroll_lines, &mut self.documents)?
             {
                 return Ok(Some(PageMouseHit::Handled));
             }
-            return Ok(self.pages.mouse(event, scroll_lines));
+            return Ok(self.pages.mouse(&event, scroll_lines));
         }
         let x = usize::from(event.column);
         let y = usize::from(event.row);

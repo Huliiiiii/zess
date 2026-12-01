@@ -10,6 +10,16 @@ pub(super) struct PublishedPatches {
 }
 
 impl PublishedPatches {
+    pub(super) fn publish_staged_comparison(&mut self, target: DiffTarget, raw: String) -> u64 {
+        let changes = (DiffSide::Staged, target, raw);
+        if self.files.as_slice() != std::slice::from_ref(&changes) {
+            self.files = vec![changes];
+            self.revision += 1;
+        }
+        self.ready = true;
+        self.revision
+    }
+
     pub(super) fn update(&mut self, requests: &[HostRequest]) -> Option<u64> {
         for request in requests.iter().rev() {
             match request {

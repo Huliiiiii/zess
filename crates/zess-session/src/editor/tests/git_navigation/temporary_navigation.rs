@@ -255,7 +255,7 @@ fn git_page_and_commit_navigation_preserve_the_temporary_file_return_point() {
     session.input("Enter");
     settle(&mut session);
     let commit = session.client_state.views[&layer].location.buffer;
-    session.command("git-commit-files.page-changes").unwrap();
+    session.command("git.commit-files.page-changes").unwrap();
     settle(&mut session);
     session.command("git.page-history").unwrap();
     settle(&mut session);
