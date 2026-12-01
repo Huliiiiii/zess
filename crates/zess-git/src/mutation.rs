@@ -1,10 +1,17 @@
-use std::{collections::BTreeSet, io::ErrorKind, path::Path};
+use std::{
+    collections::BTreeSet,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use zess_platform::ProcessSpec;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{Execution, GitEntry, Repository, StagingStatus, SubmoduleStatus, validate_relative};
+use crate::{
+    DiffSide, Execution, GitEntry, Repository, SkippedGitEntry, StagingStatus, SubmoduleStatus,
+    validate_relative,
+};
 
 #[cfg(test)]
 mod tests;
@@ -61,163 +68,9 @@ impl Repository {
         Ok(())
     }
 
-    pub fn mutate_files(
-        &self,
-        request: FileMutationRequest,
-        execution: &impl Execution,
-    ) -> Result<()> {
-        ensure!(!request.entries.is_empty(), "No Git changes selected");
-        let (current, skipped) = self.worktree_changes(SubmoduleStatus::IgnoreDirty, execution)?;
-        let mut paths = BTreeSet::new();
-        for selected in &request.entries {
-            validate_relative(&selected.path)?;
-            ensure!(!selected.path.is_empty(), "Git path must not be empty");
-            let entry = current
-                .iter()
-                .find(|entry| {
-                    entry.path == selected.path
-                        && entry.original_path == selected.original_path
-                        && entry.index == selected.index
-                        && entry.worktree == selected.worktree
-                        && entry.untracked == selected.untracked
-                })
-                .context("Git changes changed; refresh and select the files again")?;
-            ensure!(
-                entry.staging_status() != StagingStatus::Conflict,
-                "Cannot change a selection containing unresolved conflicts"
-            );
-            paths.insert(entry.path.clone());
-            if (request.operation == FileMutation::Unstage
-                || (request.operation == FileMutation::Stage && entry.worktree == "R"))
-                && let Some(original) = &entry.original_path
-            {
-                validate_relative(original)?;
-                paths.insert(original.clone());
-            }
-        }
-        if request.operation != FileMutation::Discard {
-            for entry in &current {
-                let (changed, original) = match request.operation {
-                    FileMutation::Stage => (entry.worktree != " ", entry.worktree == "R"),
-                    FileMutation::Unstage => {
-                        (!entry.untracked && entry.index != " ", entry.index == "R")
-                    }
-                    FileMutation::Discard => unreachable!(),
-                };
-                if !changed {
-                    continue;
-                }
-                let original = entry.original_path.as_deref().filter(|_| original);
-                for affected in [Some(entry.path.as_str()), original].into_iter().flatten() {
-                    let overlaps = paths.iter().any(|path| {
-                        Path::new(path).starts_with(affected)
-                            || Path::new(affected).starts_with(path)
-                    });
-                    ensure!(
-                        !overlaps || paths.contains(affected),
-                        "Select all changed paths in the file and directory replacement"
-                    );
-                }
-            }
-        }
-        for entry in skipped {
-            let status = match request.operation {
-                FileMutation::Stage => entry.worktree,
-                FileMutation::Unstage => entry.index,
-                FileMutation::Discard => break,
-            };
-            if status == b' ' || (request.operation == FileMutation::Unstage && status == b'?') {
-                continue;
-            }
-            let affects_unselected = paths.iter().any(|selected| {
-                let selected = selected.as_bytes();
-                related_git_paths(selected, &entry.path)
-                    || (status == b'R'
-                        && entry
-                            .original
-                            .as_ref()
-                            .is_some_and(|original| related_git_paths(selected, original)))
-            });
-            ensure!(
-                !affects_unselected,
-                "Cannot change selected files without also changing a path that is not UTF-8"
-            );
-        }
-        match request.operation {
-            FileMutation::Stage => self.mutate_paths(&["add", "-A"], &paths, execution),
-            FileMutation::Unstage => {
-                let head = self.git(&["rev-parse", "--verify", "HEAD"], execution)?;
-                if head.status.success() {
-                    self.mutate_paths(&["reset", "--quiet", "HEAD"], &paths, execution)
-                } else {
-                    self.mutate_paths(
-                        &[
-                            "rm",
-                            "--cached",
-                            "--quiet",
-                            "--ignore-unmatch",
-                            "--force",
-                            "-r",
-                        ],
-                        &paths,
-                        execution,
-                    )
-                }
-            }
-            FileMutation::Discard => {
-                let mut restore = BTreeSet::new();
-                let mut delete = Vec::new();
-                for entry in &request.entries {
-                    let path = self.file_mutation_path(&entry.path)?;
-                    let indexed = self.git_checked(
-                        &[
-                            "--literal-pathspecs",
-                            "ls-files",
-                            "--stage",
-                            "-z",
-                            "--",
-                            &entry.path,
-                        ],
-                        execution,
-                    )?;
-                    ensure!(
-                        !indexed.starts_with(b"160000 "),
-                        "Discard submodule changes in the submodule repository"
-                    );
-                    if entry.worktree == "R"
-                        && let Some(original) = &entry.original_path
-                    {
-                        validate_relative(original)?;
-                        restore.insert(original.clone());
-                    }
-                    if entry.untracked || indexed.is_empty() {
-                        if let Ok(metadata) = self.file_system.symlink_metadata(&path) {
-                            ensure!(!metadata.is_dir(), "Cannot delete an untracked directory");
-                            delete.push(path);
-                        }
-                    } else {
-                        restore.insert(entry.path.clone());
-                    }
-                }
-                for path in &restore {
-                    self.ensure_discard_preserves_worktree_paths(path)?;
-                }
-                if !restore.is_empty() {
-                    self.mutate_paths(&["restore", "--worktree"], &restore, execution)?;
-                }
-                for path in delete {
-                    self.file_system
-                        .remove_file(&path)
-                        .with_context(|| format!("delete untracked file {}", path.display()))?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn file_mutation_path(&self, relative: &str) -> Result<std::path::PathBuf> {
+    fn file_mutation_path(&self, relative: &str) -> Result<PathBuf> {
         validate_relative(relative)?;
-        let path = std::path::Path::new(relative);
+        let path = Path::new(relative);
         let parent = path.parent().context("Git file must have a parent path")?;
         self.path(parent.to_str().context("Git path is not UTF-8")?)?;
         Ok(self.root.join(path))
@@ -265,5 +118,215 @@ impl Repository {
             );
         }
         Ok(())
+    }
+}
+
+enum IndexMutation {
+    Stage,
+    Unstage,
+}
+
+enum FileMutationPlan {
+    Index {
+        operation: IndexMutation,
+        paths: BTreeSet<String>,
+    },
+    Discard {
+        restore: BTreeSet<String>,
+        delete: Vec<PathBuf>,
+    },
+}
+
+impl FileMutationPlan {
+    fn index(
+        operation: IndexMutation,
+        selected: Vec<&GitEntry>,
+        current: &[GitEntry],
+        skipped: Vec<SkippedGitEntry>,
+    ) -> Result<Self> {
+        let mut paths = BTreeSet::new();
+        for entry in selected {
+            paths.insert(entry.path.clone());
+            let renamed = match operation {
+                IndexMutation::Stage => entry.worktree == "R",
+                IndexMutation::Unstage => entry.index == "R",
+            };
+            if renamed && let Some(original) = &entry.original_path {
+                validate_relative(original)?;
+                paths.insert(original.clone());
+            }
+        }
+        for entry in current {
+            let (side, renamed) = match operation {
+                IndexMutation::Stage => (DiffSide::Unstaged, entry.worktree == "R"),
+                IndexMutation::Unstage => (DiffSide::Staged, entry.index == "R"),
+            };
+            if !entry.has_changes(side) {
+                continue;
+            }
+            let original = entry.original_path.as_deref().filter(|_| renamed);
+            for affected in [Some(entry.path.as_str()), original].into_iter().flatten() {
+                let overlaps = paths.iter().any(|path| {
+                    Path::new(path).starts_with(affected) || Path::new(affected).starts_with(path)
+                });
+                ensure!(
+                    !overlaps || paths.contains(affected),
+                    "Select all changed paths in the file and directory replacement"
+                );
+            }
+        }
+        for entry in skipped {
+            let status = match operation {
+                IndexMutation::Stage => entry.worktree,
+                IndexMutation::Unstage => entry.index,
+            };
+            if status == b' ' || (matches!(operation, IndexMutation::Unstage) && status == b'?') {
+                continue;
+            }
+            let affects_unselected = paths.iter().any(|selected| {
+                let selected = selected.as_bytes();
+                related_git_paths(selected, &entry.path)
+                    || (status == b'R'
+                        && entry
+                            .original
+                            .as_ref()
+                            .is_some_and(|original| related_git_paths(selected, original)))
+            });
+            ensure!(
+                !affects_unselected,
+                "Cannot change selected files without also changing a path that is not UTF-8"
+            );
+        }
+        Ok(Self::Index { operation, paths })
+    }
+
+    fn discard(
+        repository: &Repository,
+        selected: Vec<&GitEntry>,
+        execution: &impl Execution,
+    ) -> Result<Self> {
+        let mut restore = BTreeSet::new();
+        let mut delete = Vec::new();
+        for entry in selected {
+            let path = repository.file_mutation_path(&entry.path)?;
+            let indexed = repository.git_checked(
+                &[
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--stage",
+                    "-z",
+                    "--",
+                    &entry.path,
+                ],
+                execution,
+            )?;
+            ensure!(
+                !indexed.starts_with(b"160000 "),
+                "Discard submodule changes in the submodule repository"
+            );
+            if entry.worktree == "R"
+                && let Some(original) = &entry.original_path
+            {
+                validate_relative(original)?;
+                restore.insert(original.clone());
+            }
+            if entry.untracked || indexed.is_empty() {
+                if let Ok(metadata) = repository.file_system.symlink_metadata(&path) {
+                    ensure!(!metadata.is_dir(), "Cannot delete an untracked directory");
+                    delete.push(path);
+                }
+            } else {
+                restore.insert(entry.path.clone());
+            }
+        }
+        for path in &restore {
+            repository.ensure_discard_preserves_worktree_paths(path)?;
+        }
+        Ok(Self::Discard { restore, delete })
+    }
+
+    fn prepare(
+        repository: &Repository,
+        request: FileMutationRequest,
+        execution: &impl Execution,
+    ) -> Result<Self> {
+        ensure!(!request.entries.is_empty(), "No Git changes selected");
+        let (current, skipped) =
+            repository.worktree_changes(SubmoduleStatus::IgnoreDirty, execution)?;
+        let mut selected = Vec::new();
+        for requested in &request.entries {
+            validate_relative(&requested.path)?;
+            ensure!(!requested.path.is_empty(), "Git path must not be empty");
+            let entry = current
+                .iter()
+                .find(|entry| {
+                    entry.path == requested.path
+                        && entry.original_path == requested.original_path
+                        && entry.index == requested.index
+                        && entry.worktree == requested.worktree
+                        && entry.untracked == requested.untracked
+                })
+                .context("Git changes changed; refresh and select the files again")?;
+            ensure!(
+                entry.staging_status() != StagingStatus::Conflict,
+                "Cannot change a selection containing unresolved conflicts"
+            );
+            selected.push(entry);
+        }
+        match request.operation {
+            FileMutation::Stage => Self::index(IndexMutation::Stage, selected, &current, skipped),
+            FileMutation::Unstage => {
+                Self::index(IndexMutation::Unstage, selected, &current, skipped)
+            }
+            FileMutation::Discard => Self::discard(repository, selected, execution),
+        }
+    }
+
+    fn execute(self, repository: &Repository, execution: &impl Execution) -> Result<()> {
+        match self {
+            Self::Index { operation, paths } => {
+                let args: &[&str] = match operation {
+                    IndexMutation::Stage => &["add", "-A"],
+                    IndexMutation::Unstage => {
+                        let head = repository.git(&["rev-parse", "--verify", "HEAD"], execution)?;
+                        if head.status.success() {
+                            &["reset", "--quiet", "HEAD"]
+                        } else {
+                            &[
+                                "rm",
+                                "--cached",
+                                "--quiet",
+                                "--ignore-unmatch",
+                                "--force",
+                                "-r",
+                            ]
+                        }
+                    }
+                };
+                repository.mutate_paths(args, &paths, execution)
+            }
+            Self::Discard { restore, delete } => {
+                if !restore.is_empty() {
+                    repository.mutate_paths(&["restore", "--worktree"], &restore, execution)?;
+                }
+                for path in delete {
+                    repository
+                        .file_system
+                        .remove_file(&path)
+                        .with_context(|| format!("delete untracked file {}", path.display()))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Repository {
+    pub fn mutate_files(
+        &self,
+        request: FileMutationRequest,
+        execution: &impl Execution,
+    ) -> Result<()> {
+        FileMutationPlan::prepare(self, request, execution)?.execute(self, execution)
     }
 }
