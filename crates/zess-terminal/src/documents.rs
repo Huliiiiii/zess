@@ -705,6 +705,11 @@ impl Documents {
         Some(&self.copies.get(&buffer)?.text)
     }
 
+    pub(super) fn synchronized_version(&self, buffer: u64) -> Option<u64> {
+        let replica = self.copies.get(&buffer)?;
+        replica.command_ready().then_some(replica.version)
+    }
+
     pub(crate) fn edit_existing_view<T>(
         &mut self,
         buffer: u64,
@@ -837,6 +842,13 @@ impl Documents {
 
     pub(crate) fn position(&self, buffer: u64, view: u64) -> Option<(usize, usize)> {
         Some(self.view(buffer, view)?.cursor())
+    }
+
+    pub(super) fn definition_source(&mut self, pane: DocumentPane) -> Option<(usize, usize)> {
+        let doc = self.copies.get_mut(&pane.buffer_id)?;
+        doc.ensure_view(pane.view_id);
+        doc.text.cancel_pending_command(pane.view_id);
+        Some(doc.text.view(pane.view_id).cursor())
     }
 
     pub(crate) fn selection_count(&self, buffer: u64, view: u64) -> Option<usize> {

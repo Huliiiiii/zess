@@ -341,6 +341,7 @@ fn view_state(kind: BufferKind, content: ViewContent, scopes: &[&str]) -> Sessio
             id: 7,
             kind,
             modified: false,
+            definition_supported: false,
         }],
         layout: vec![ViewArea {
             view_id: Some(3),
@@ -784,6 +785,7 @@ fn quitting_the_last_pane_exits_with_a_clean_hidden_buffer() {
             path: Some("note.txt".into()),
         },
         modified: false,
+        definition_supported: false,
     });
     state.client_actions = vec![
         zess_protocol::ClientAction {

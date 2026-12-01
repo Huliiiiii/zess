@@ -1007,7 +1007,13 @@ pub fn serve_with_platform_on_ready(
                         ClientMessage::Resync { session_id, .. }
                             if matches!(connection.role, ConnectionRole::Attached { .. }) =>
                         {
-                            if session_id != published.session_id {
+                            if session_id == published.session_id {
+                                let published = &mut terminal.unwrap().published;
+                                published.refresh(&mut session);
+                                connection.send(&published.snapshot(&session))?;
+                                let client = connection.role.client().unwrap().clone();
+                                operations.resend(&client, &server_instance, connection)?;
+                            } else {
                                 connection.send(&ServerMessage::Rejected {
                                     reason: "session identity changed".into(),
                                 })?;
@@ -1015,12 +1021,6 @@ pub fn serve_with_platform_on_ready(
                                     connection.close_after_flush();
                                     break;
                                 }
-                            } else {
-                                let published = &mut terminal.unwrap().published;
-                                published.refresh(&mut session);
-                                connection.send(&published.snapshot(&session))?;
-                                let client = connection.role.client().unwrap().clone();
-                                operations.resend(&client, &server_instance, connection)?;
                             }
                         }
                         ClientMessage::Resource { request }

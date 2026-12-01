@@ -1624,6 +1624,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "helix-lsp-types"
+version = "0.95.1"
+source = "git+https://github.com/helix-editor/helix?rev=ba40e547426b0f9896c8bdc699a4ab11f2b37dbc#ba40e547426b0f9896c8bdc699a4ab11f2b37dbc"
+dependencies = [
+ "bitflags 2.13.2",
+ "helix-stdx",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "helix-parsec"
 version = "25.7.1"
 source = "git+https://github.com/helix-editor/helix?rev=ba40e547426b0f9896c8bdc699a4ab11f2b37dbc#ba40e547426b0f9896c8bdc699a4ab11f2b37dbc"
@@ -4014,6 +4025,7 @@ dependencies = [
  "anyhow",
  "hegeltest",
  "helix-core",
+ "helix-lsp-types",
  "insta",
  "serde",
  "serde_json",

@@ -643,6 +643,7 @@ impl ClientConnection {
 enum OperationCompletion {
     None,
     PageCommand,
+    Definition,
     WorkspaceAction {
         id: u64,
         acknowledged_change: Option<ClientActionKind>,
@@ -684,6 +685,7 @@ impl OperationCompletion {
             CommandAction::DiscardScratch { buffer_id, .. } => Self::DiscardScratch {
                 buffer_id: *buffer_id,
             },
+            CommandAction::GotoDefinition { .. } => Self::Definition,
             CommandAction::Request {
                 target: CommandTarget::Document { buffer_id },
                 request: HostRequest::Action { name, .. },
@@ -710,6 +712,7 @@ impl OperationCompletion {
             Self::Reload { buffer_id } => workbench.documents.cancel_queued_reload(*buffer_id),
             Self::None
             | Self::PageCommand
+            | Self::Definition
             | Self::WorkspaceAction { .. }
             | Self::OpenDocument { .. } => {}
         }
@@ -912,6 +915,7 @@ impl QueuedCommand {
             | CommandAction::CloseBuffer { buffer_id, .. }
             | CommandAction::ClosePageDocument { buffer_id, .. }
             | CommandAction::DiscardScratch { buffer_id, .. }
+            | CommandAction::GotoDefinition { buffer_id, .. }
             | CommandAction::Save { buffer_id, .. } => CommandScope::Document(*buffer_id),
             CommandAction::Observe {
                 source: EventSource::Page { .. },
@@ -1825,6 +1829,7 @@ fn run_client<C: Clipboard>(
                                     OperationCompletion::OpenDocument { .. }
                                         | OperationCompletion::DiscardScratch { .. }
                                         | OperationCompletion::PageCommand
+                                        | OperationCompletion::Definition
                                         | OperationCompletion::PagePrompt { .. }
                                 ) {
                                     active.send(&ClientMessage::QueryOperation {
@@ -1973,6 +1978,7 @@ fn run_client<C: Clipboard>(
                             zess_protocol::OperationResult::Completed {
                                 outcome:
                                     zess_protocol::CommandOutcome::DocumentOpened { .. }
+                                    | zess_protocol::CommandOutcome::DefinitionFound { .. }
                                     | zess_protocol::CommandOutcome::ScratchDiscarded { .. }
                                     | zess_protocol::CommandOutcome::PageApplied { .. },
                                 ..
@@ -2019,6 +2025,7 @@ fn run_client<C: Clipboard>(
                                         }
                                         OperationCompletion::None
                                         | OperationCompletion::PageCommand
+                                        | OperationCompletion::Definition
                                         | OperationCompletion::WorkspaceAction { .. } => {}
                                     }
                                     match outcome {
@@ -2080,6 +2087,25 @@ fn run_client<C: Clipboard>(
                                             effects.extend(workbench.yank(register, values)?);
                                             ui.dirty = true;
                                         }
+                                        CommandOutcome::DefinitionFound {
+                                            source_buffer_id,
+                                            source_version,
+                                            buffer_id,
+                                            position,
+                                            version,
+                                        } if operation.interaction == interaction => {
+                                            if let Some(state) = &remote_state {
+                                                effects.extend(workbench.definition_found(
+                                                    source_buffer_id,
+                                                    source_version,
+                                                    buffer_id,
+                                                    position,
+                                                    version,
+                                                    &state.state,
+                                                )?);
+                                                ui.dirty = true;
+                                            }
+                                        }
                                         zess_protocol::CommandOutcome::ClientRequest {
                                             request,
                                         } if operation.interaction == interaction => {
@@ -2129,6 +2155,7 @@ fn run_client<C: Clipboard>(
                                         }
                                         OperationCompletion::None
                                         | OperationCompletion::PageCommand
+                                        | OperationCompletion::Definition
                                         | OperationCompletion::OpenDocument { .. } => {}
                                     }
                                     ui.notice = Some(reason.into());
@@ -2556,6 +2583,7 @@ fn run_client<C: Clipboard>(
             _ => continue,
         };
         interaction = interaction.wrapping_add(1);
+        workbench.cancel_definition_jump();
         match result {
             Ok(next) => {
                 for effect in next {

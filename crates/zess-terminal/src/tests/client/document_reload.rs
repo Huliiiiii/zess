@@ -33,6 +33,7 @@ fn two_file_state() -> SessionSnapshot {
             path: Some("8.txt".into()),
         },
         modified: false,
+        definition_supported: false,
     });
     state.workspace.buffers.push(8);
     state

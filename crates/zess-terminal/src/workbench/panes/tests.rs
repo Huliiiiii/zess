@@ -21,6 +21,7 @@ fn state() -> SessionSnapshot {
                 id,
                 kind: BufferKind::Text { path: None },
                 modified: false,
+                definition_supported: false,
             })
             .collect(),
         editor_options: zess_plugin::EditorOptions {
@@ -1295,4 +1296,45 @@ fn edits_to_a_closed_buffer_can_be_copied_before_discarding_them() {
         .native("text.paste-after", Value::Null, &state, &mut effects)
         .unwrap();
     assert_eq!(workbench.documents.text(8).unwrap().text(), "猫犬");
+}
+
+#[test]
+fn gd_opens_the_definition_buffer_at_the_target_character_when_supported() {
+    let mut state = state();
+    state.buffers[0].kind = BufferKind::Text {
+        path: Some("source.rs".into()),
+    };
+    let mut workbench = open_document(&state);
+    let mut registry = Registry::<()>::default();
+    let definition = zess_protocol::GOTO_DEFINITION_COMMAND;
+    let scope = zess_protocol::DEFINITION_KEY_SCOPE;
+    registry.register_action(
+        definition,
+        "Go to definition",
+        CommandImplementation::Native,
+    );
+    registry.binding(scope, "normal", &["g", "d"], definition);
+    workbench.editor.set_catalog(registry.binding_catalog());
+
+    assert!(workbench.apply_key("g", &state, 80).unwrap().is_empty());
+    assert!(workbench.apply_key("d", &state, 80).unwrap().is_empty());
+
+    state.buffers[0].definition_supported = true;
+    assert!(workbench.apply_key("g", &state, 80).unwrap().is_empty());
+    assert!(matches!(
+        workbench.apply_key("d", &state, 80).unwrap().as_slice(),
+        [Effect::Command(CommandAction::GotoDefinition {
+            buffer_id: 7,
+            row: 0,
+            column: 0
+        })]
+    ));
+
+    workbench.definition_found(7, 1, 8, 4, 1, &state).unwrap();
+    workbench
+        .apply_document(snapshot(8, "¿\nabcde"), &state)
+        .unwrap();
+    let pane = workbench.active_document(&state).unwrap();
+    assert_eq!(pane.buffer_id, 8);
+    assert_eq!(workbench.documents.position(8, pane.view_id), Some((1, 2)));
 }

@@ -107,6 +107,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
             path: Some("page.txt".into()),
         },
         modified: false,
+        definition_supported: false,
     });
     let result = || ServerMessage::CommandResult {
         request_id: RequestId(1),
@@ -284,6 +285,7 @@ fn complete_document_open(
             path: Some("other.txt".into()),
         },
         modified: false,
+        definition_supported: false,
     });
     state.workspace.buffers.push(8);
     let mut panes = DocumentPanes::new(3, 7);
@@ -343,6 +345,7 @@ fn complete_document_open(
             id: 9,
             kind: BufferKind::Text { path: None },
             modified: false,
+            definition_supported: false,
         });
     }
     let snapshot = snapshot_with_bindings(2, state, bindings);
@@ -540,6 +543,7 @@ fn quitting_the_new_scratch_exits_after_replacing_the_unused_default_scratch() {
         id: 8,
         kind: BufferKind::Text { path: None },
         modified: false,
+        definition_supported: false,
     });
     state.workspace.buffers.push(8);
     let opened = snapshot_with_bindings(2, state.clone(), bindings.clone());

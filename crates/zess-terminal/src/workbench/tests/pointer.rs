@@ -55,6 +55,7 @@ impl Terminal {
                 id: 7,
                 kind: BufferKind::Text { path: None },
                 modified: false,
+                definition_supported: false,
             }],
             ..Default::default()
         };

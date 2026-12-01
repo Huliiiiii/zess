@@ -210,7 +210,12 @@ pub struct BufferSummary {
     pub id: u64,
     pub kind: BufferKind,
     pub modified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub definition_supported: bool,
 }
+
+pub const DEFINITION_KEY_SCOPE: &str = "lsp-definition";
+pub const GOTO_DEFINITION_COMMAND: &str = "text.goto-definition";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -565,6 +570,11 @@ pub enum CommandAction {
     OpenDocument {
         path: Option<String>,
     },
+    GotoDefinition {
+        buffer_id: u64,
+        row: usize,
+        column: usize,
+    },
     DiscardScratch {
         buffer_id: u64,
         replacement: u64,
@@ -615,6 +625,13 @@ pub enum CommandOutcome {
     },
     DocumentOpened {
         buffer_id: u64,
+    },
+    DefinitionFound {
+        source_buffer_id: u64,
+        source_version: u64,
+        buffer_id: u64,
+        position: usize,
+        version: u64,
     },
     ScratchDiscarded {
         buffer_id: u64,

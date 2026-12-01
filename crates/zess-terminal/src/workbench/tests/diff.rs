@@ -425,6 +425,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
                 path: Some(path.into()),
             },
             modified: false,
+            definition_supported: false,
         }],
         ..Default::default()
     };

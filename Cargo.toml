@@ -40,6 +40,7 @@ qp-trie = "0.8.2"
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 helix-loader = { path = "vendor/helix-loader" }
 helix-core = { git = "https://github.com/helix-editor/helix", rev = "ba40e547426b0f9896c8bdc699a4ab11f2b37dbc" }
+helix-lsp-types = { git = "https://github.com/helix-editor/helix", rev = "ba40e547426b0f9896c8bdc699a4ab11f2b37dbc" }
 helix-stdx = { git = "https://github.com/helix-editor/helix", rev = "ba40e547426b0f9896c8bdc699a4ab11f2b37dbc" }
 steel-core = { path = "vendor/steel-core", default-features = false, features = ["std", "modules", "sandbox"] }
 zess-build = { path = "crates/zess-build" }

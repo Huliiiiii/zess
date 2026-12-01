@@ -396,6 +396,11 @@ impl Session {
             CommandAction::OpenDocument { path } => self
                 .open_workspace_document(path.as_deref().map(Path::new))
                 .map(|buffer_id| CommandOutcome::DocumentOpened { buffer_id }),
+            CommandAction::GotoDefinition {
+                buffer_id,
+                row,
+                column,
+            } => self.request_client_definition(*buffer_id, (*row, *column)),
             CommandAction::DiscardScratch {
                 buffer_id,
                 replacement,

@@ -146,3 +146,20 @@ fn applying_a_delta_updates_text_and_selection_together() {
         }
     );
 }
+
+#[test]
+fn buffer_summaries_from_older_servers_do_not_advertise_definitions() {
+    let summary: BufferSummary = serde_json::from_value(serde_json::json!({
+        "id": 1,
+        "kind": { "kind": "text", "path": "main.rs" },
+        "modified": false,
+    }))
+    .unwrap();
+    assert!(!summary.definition_supported);
+    assert!(
+        serde_json::to_value(summary)
+            .unwrap()
+            .get("definition_supported")
+            .is_none()
+    );
+}

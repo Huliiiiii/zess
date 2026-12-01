@@ -115,6 +115,13 @@ impl SyntaxProvider for HelixSyntaxProvider {
         self.loader.language(language).config()
     }
 
+    fn language_server(
+        &self,
+        name: &str,
+    ) -> Option<&helix_core::syntax::config::LanguageServerConfiguration> {
+        self.loader.language_server_configs().get(name)
+    }
+
     fn has_outline(&self, language: Language) -> bool {
         self.initialize_runtime().is_ok() && self.loader.tag_query(language).is_some()
     }

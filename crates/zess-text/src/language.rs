@@ -27,6 +27,12 @@ pub trait SyntaxProvider: Send + Sync {
     fn language_for_path(&self, path: &Path) -> Option<Language>;
     fn language_for_name(&self, name: &str) -> Option<Language>;
     fn config(&self, language: Language) -> &helix_core::syntax::config::LanguageConfiguration;
+    fn language_server(
+        &self,
+        _name: &str,
+    ) -> Option<&helix_core::syntax::config::LanguageServerConfiguration> {
+        None
+    }
     fn has_outline(&self, language: Language) -> bool;
     fn parse(&self, rope: &Rope, language: Language) -> Result<Syntax, String>;
     fn update(

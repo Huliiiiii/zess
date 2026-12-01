@@ -16,6 +16,8 @@ mod help;
 mod input;
 mod item_scroll;
 mod language;
+#[cfg(unix)]
+mod lsp_definition;
 mod mode_labels;
 mod native_plugins;
 mod outline;

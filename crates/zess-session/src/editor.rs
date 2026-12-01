@@ -38,6 +38,7 @@ mod document;
 mod files;
 mod git_patch;
 mod items;
+mod lsp;
 mod navigation;
 mod pages;
 mod preview;
@@ -499,6 +500,7 @@ struct ClientState {
 /// A session belongs to the server, independently of its terminal connections.
 pub struct Session {
     syntax_provider: Arc<dyn SyntaxProvider>,
+    language_servers: lsp::LanguageServers,
     script_compiler: Arc<dyn ScriptCompiler>,
     file_watches: BTreeMap<BufferId, files::FileWatch>,
     workspace: PathBuf,
@@ -539,6 +541,7 @@ pub(crate) struct SharedChanges {
     filesystem: u64,
     file_changed: bool,
     syntax_changed: bool,
+    language_servers_changed: bool,
     watch_error: Option<String>,
 }
 
@@ -590,6 +593,7 @@ impl Session {
         let services = Rc::new(RefCell::new(services));
         let mut session = Self {
             syntax_provider,
+            language_servers: lsp::LanguageServers::default(),
             script_compiler,
             file_watches: BTreeMap::new(),
             workspace,
@@ -876,6 +880,7 @@ impl Session {
             .err()
             .map(|error| format!("workspace watcher: {error:#}"));
         let file_changed = self.poll_file_changes();
+        let language_servers_changed = self.sync_language_servers();
         let mut syntax_changed = false;
         for buffer in self.buffers.values_mut() {
             if let Some(text) = buffer.text() {
@@ -886,11 +891,13 @@ impl Session {
             filesystem: self.services.borrow().fs_revision(),
             file_changed,
             syntax_changed,
+            language_servers_changed,
             watch_error,
         }
     }
 
     pub(crate) fn tick_client(&mut self, shared: &SharedChanges) -> bool {
+        let definitions_completed = self.complete_definitions();
         let config_changed = self.client_state.client_config_generation != self.generation;
         if config_changed {
             self.client_state.client_config_generation = self.generation;
@@ -996,6 +1003,8 @@ impl Session {
             || patch_changed
             || source_changed
             || syntax_changed
+            || shared.language_servers_changed
+            || definitions_completed
             || shared.watch_error.is_some()
             || shared.file_changed
             || changed
@@ -1766,6 +1775,12 @@ impl Session {
                 view.location.mode.as_str(),
             ),
         };
+        if self
+            .language_servers
+            .supports_definition(view.location.buffer)
+        {
+            scopes.push(zess_protocol::DEFINITION_KEY_SCOPE);
+        }
         if let Some(scope) = view
             .location
             .options
