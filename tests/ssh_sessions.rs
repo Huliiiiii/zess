@@ -535,7 +535,15 @@ impl RemoteSession {
         } else {
             tmux.args(["new-session", "-d", "-s", "ssh", "-x", "110", "-y", "30"]);
         }
-        let output = tmux.arg(&self.binary).args(args).output()?;
+        let output = tmux
+            .envs(
+                command
+                    .get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            )
+            .arg(&self.binary)
+            .args(args)
+            .output()?;
         ensure!(
             output.status.success(),
             "start terminal: {}",
@@ -593,6 +601,10 @@ impl RemoteSession {
 
     fn detach(&self) -> Result<()> {
         self.keys(&["C-z"])?;
+        self.wait_terminal_exit()
+    }
+
+    fn wait_terminal_exit(&self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while self
             .tmux(&["display-message", "-p", "-t", "ssh:0.0", "#{pane_dead}"])?
@@ -601,7 +613,7 @@ impl RemoteSession {
         {
             ensure!(
                 Instant::now() < deadline,
-                "terminal did not detach:\n{}",
+                "terminal did not exit:\n{}",
                 self.screen()?
             );
             thread::sleep(Duration::from_millis(50));
@@ -683,6 +695,69 @@ impl Drop for RemoteSession {
             let _ = self.tmux(&["kill-server"]);
         }
     }
+}
+
+#[test]
+#[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG and tmux"]
+fn exiting_a_remote_session_waits_for_the_idle_local_ssh_transport() -> Result<()> {
+    use zess_ipc::{
+        SocketPath, Stream,
+        platform::{DaemonControl, NativeDaemonControl},
+    };
+
+    let mut fixture = RemoteSession::new()?;
+    let workspace = fixture.directory.path().join("exit-workspace");
+    std::fs::create_dir(&workspace)?;
+    let file = workspace.join("stop.txt");
+    std::fs::write(&file, "REMOTE_SESSION_EXIT\n")?;
+    let runtime = fixture.directory.path().join("runtime");
+    std::fs::create_dir(&runtime)?;
+    let session = fixture.json(&[
+        "new",
+        "--remote-workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+    ])?;
+    let id = session["session_id"]
+        .as_str()
+        .context("session ID missing")?;
+    fixture.sessions.push(id.to_owned());
+    let mut command = fixture.command(&["attach", id]);
+    command.arg(&file).env("XDG_RUNTIME_DIR", &runtime);
+    fixture.connect_terminal(command)?;
+    fixture.wait_screen(|screen| screen.contains("REMOTE_SESSION_EXIT"))?;
+
+    let mut sockets = std::fs::read_dir(runtime.join("zess/ssh"))?.filter_map(|entry| {
+        let path = entry.ok()?.path();
+        (path.extension()? == "sock").then_some(path)
+    });
+    let path = sockets.next().context("no local SSH transport socket")?;
+    assert!(sockets.next().is_none());
+    let local = Stream::connect(&SocketPath::private(path))?;
+    let process = NativeDaemonControl.watch(&local)?;
+    drop(local);
+
+    fixture.literal(":ex")?;
+    fixture.keys(&["Enter"])?;
+    fixture.wait_terminal_exit()?;
+    let status = fixture.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        "ssh:0.0",
+        "#{pane_dead_status}",
+    ])?;
+    assert_eq!(status.trim(), "0", "{}", fixture.screen()?);
+    assert!(process.wait(Duration::ZERO)?);
+    assert!(
+        fixture
+            .entries()?
+            .iter()
+            .all(|session| session["session_id"] != id),
+        "remote session still exists after :ex"
+    );
+    fixture.sessions.clear();
+    Ok(())
 }
 
 #[test]

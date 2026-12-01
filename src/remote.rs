@@ -182,6 +182,7 @@ impl SshPromptHandler for ConnectionObserver {
 
 struct RemoteStream {
     connection: Stream,
+    transport: transport::TransportProcess,
     input: Option<ReadEvents>,
     session_id: SessionId,
     attach_notice: Option<String>,
@@ -225,25 +226,31 @@ impl ConnectionStream for RemoteStream {
     }
 
     fn wait_for_server_exit(&mut self, timeout: Duration) -> Result<bool> {
-        self.connection.set_nonblocking(true)?;
         let deadline = Instant::now() + timeout;
-        loop {
-            match self.read(&mut [0; 1024]) {
-                Ok(0) => return Ok(true),
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(error) => return Err(error.into()),
+        // The remote bridge forwards Exited and Stopping only after the Session exits.
+        (|| -> Result<()> {
+            self.connection.set_nonblocking(true)?;
+            loop {
+                match self.read(&mut [0; 1024]) {
+                    Ok(0) => return self.transport.close_if_idle(deadline),
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                anyhow::ensure!(
+                    !remaining.is_zero(),
+                    "local SSH transport did not release the session channel before the deadline"
+                );
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_millis(10).min(remaining));
-        }
+        })()
+        .context("remote session exited, but local SSH transport cleanup failed")?;
+        Ok(true)
     }
 }
 
@@ -394,7 +401,10 @@ impl ConnectionFactory for RemoteConnectionFactory {
             }
         );
         request.replacement_confirmation = replacement_confirmation;
-        let mut connection = transport::open(&options, self.ipc.clone(), &self.program)?;
+        let transport::Channel {
+            stream: mut connection,
+            transport,
+        } = transport::open(&options, self.ipc.clone(), &self.program)?;
         let ready = handshake_proxy(&mut connection, &options.target, &request, |session| {
             if !replacement_confirmation
                 || self
@@ -435,6 +445,7 @@ impl ConnectionFactory for RemoteConnectionFactory {
         }
         Ok(Box::new(RemoteStream {
             connection,
+            transport,
             input: None,
             session_id: id,
             attach_notice: replaced_protocol.map(|previous| {
@@ -514,7 +525,7 @@ impl RemoteOptions {
 
     fn request(&self, operation: ProxyOperation) -> Result<ProxyResponse, ConnectionError> {
         let program = std::env::current_exe().map_err(ConnectionError::non_retryable)?;
-        let mut connection = transport::open(self, Arc::new(NativeLocalIpc), &program)?;
+        let mut connection = transport::open(self, Arc::new(NativeLocalIpc), &program)?.stream;
         handshake_proxy(
             &mut connection,
             &self.target,

@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -74,6 +74,7 @@ impl Stream {
 
     pub fn connect(socket: &SocketPath) -> io::Result<Self> {
         let name = socket.native_name().map_err(io::Error::other)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
         let handle = loop {
             // SAFETY: name is NUL-terminated; returned handle is uniquely owned.
             let raw = unsafe {
@@ -95,8 +96,12 @@ impl Stream {
             if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
                 return Err(error);
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             // SAFETY: name remains a valid NUL-terminated pipe name.
-            if unsafe { WaitNamedPipeW(name.as_ptr(), 2000) } == 0 {
+            if unsafe { WaitNamedPipeW(name.as_ptr(), remaining.as_millis().max(1) as u32) } == 0 {
                 return Err(io::Error::last_os_error());
             }
         };
