@@ -102,6 +102,10 @@ impl NativeServices {
         self.workspace.filesystem.clone()
     }
 
+    pub fn process_runner(&self) -> Arc<dyn ProcessRunner> {
+        self.workspace.processes.clone()
+    }
+
     pub fn git_styles(&self) -> HashMap<String, zess_ui::TextStyle> {
         self.workspace.git_colors.lock().unwrap().palette()
     }

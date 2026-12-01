@@ -259,6 +259,106 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
 }
 
 #[test]
+fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_disk_changes() {
+    use super::documents::event;
+    use cache::{git, page_input};
+    use zess_git::{DiffSide, DiffTarget};
+    use zess_protocol::{
+        document::{DocumentEvent, DocumentRequest},
+        resource::{GitComparison, PagePatch, ResourceEvent, ResourceUpdateKind},
+    };
+
+    let server = Server::start("keep");
+    git(&server, &["init", "--quiet"]);
+    let path = server.root.join("note.txt");
+    let context = (1..=9)
+        .map(|line| format!("context {line}\n"))
+        .collect::<String>();
+    let head = format!("first\n{context}last\n");
+    fs::write(&path, &head).unwrap();
+    git(&server, &["add", "note.txt"]);
+    git(&server, &["commit", "--quiet", "-m", "baseline"]);
+    let staged = format!("staged first\n{context}staged last\n");
+    fs::write(&path, &staged).unwrap();
+    git(&server, &["add", "note.txt"]);
+    let disk = format!("disk first\n{context}disk last\n");
+    fs::write(&path, &disk).unwrap();
+
+    let (mut client, _) = Client::attach(&server, "sidebar");
+    let page_id = PageId {
+        context_epoch: client.epoch,
+        sequence: 1,
+    };
+    client.subscribe(1, page_id, "git-sidebar", "staged:note.txt");
+    let target = DiffTarget {
+        path: "note.txt".into(),
+        original_path: None,
+    };
+    client.send(ClientMessage::Resource {
+        request: ResourceRequest::Update {
+            subscription_id: 1,
+            input: page_input(1, "staged:note.txt"),
+            event: ResourceEvent::OpenGitComparison {
+                side: DiffSide::Staged,
+                target: target.clone(),
+            },
+        },
+    });
+    let document = loop {
+        if let ServerMessage::Resource { update } = receive(&mut client.reader)
+            && matches!(update.kind, ResourceUpdateKind::SourceNavigation)
+        {
+            break update.document.expect("open staged comparison");
+        }
+    };
+    let Some(GitComparison::Staged {
+        baseline,
+        patch_revision: Some(revision),
+        hunks,
+        ..
+    }) = document.git_comparison
+    else {
+        panic!("expected staged comparison");
+    };
+    assert_eq!(baseline, head);
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[0].lines, 0..=0);
+    client.send(ClientMessage::Document(DocumentRequest::Read {
+        buffer_id: document.buffer_id,
+    }));
+    let DocumentEvent::Snapshot(index) = event(&mut client.reader) else {
+        panic!("expected the staged snapshot");
+    };
+    assert!(index.readonly);
+    assert_eq!(index.text, staged);
+
+    client.command(
+        1,
+        CommandAction::ApplyPagePatch {
+            subscription_id: 1,
+            request: PagePatch {
+                revision,
+                side: DiffSide::Staged,
+                target,
+                rows: vec![hunks[0].rows.clone()],
+            },
+        },
+    );
+    assert!(matches!(
+        client.result(1),
+        OperationResult::Completed {
+            outcome: CommandOutcome::Applied,
+            ..
+        }
+    ));
+    assert_eq!(
+        git(&server, &["show", ":note.txt"]),
+        format!("first\n{context}staged last")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), disk);
+}
+
+#[test]
 fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
     for save_view in [false, true] {
         let server = Server::start("keep");

@@ -69,6 +69,8 @@ pub enum QueryRequest {
     Blob { commit: String, path: String },
     #[serde(rename = "git.index-document")]
     IndexDocument { path: std::path::PathBuf },
+    #[serde(rename = "git.staged-document")]
+    StagedDocument { target: DiffTarget },
 }
 
 impl QueryRequest {
@@ -87,6 +89,7 @@ impl QueryRequest {
             Self::CommitDiff { .. } => "git.commit-diff",
             Self::Blob { .. } => "git.blob",
             Self::IndexDocument { .. } => "git.index-document",
+            Self::StagedDocument { .. } => "git.staged-document",
         }
     }
 
@@ -98,8 +101,8 @@ impl QueryRequest {
     pub(crate) fn from_call(operation: &str, argument: &Value) -> Result<Self> {
         match operation {
             "text.read-file" => anyhow::bail!("file reads require the native editor API"),
-            "git.index-document" => {
-                anyhow::bail!("index comparisons require the native editor API")
+            "git.index-document" | "git.staged-document" => {
+                anyhow::bail!("Git document comparisons require the native editor API")
             }
             "fs.list" => Ok(Self::List {
                 path: argument["path"].as_str().unwrap_or("").into(),
@@ -186,6 +189,8 @@ pub enum QueryResult {
     IndexDocument {
         snapshot: zess_git::IndexSnapshot,
     },
+    #[serde(skip)]
+    StagedDocument(zess_git::StagedDiff),
     Unsupported {
         message: String,
     },

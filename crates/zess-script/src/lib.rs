@@ -940,6 +940,10 @@ impl PluginRegistrar for ScriptRuntime {
             .command(name, description, request);
     }
 
+    fn command_alias(&mut self, alias: &str, name: &str) {
+        self.register_command_alias(alias, name);
+    }
+
     fn buffer_command(&mut self, name: &str, description: &str, kind: &str, event: &str) {
         self.registry
             .borrow_mut()

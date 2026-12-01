@@ -121,6 +121,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
                     line: 1,
                     fullscreen: true,
                     live_diff: None,
+                    git_comparison: None,
                 }),
             },
             state_revision: 2,

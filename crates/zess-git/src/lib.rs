@@ -52,6 +52,8 @@ pub struct SelectedPath {
 
 pub mod ignore;
 mod live_diff;
+mod staged_diff;
+pub use staged_diff::StagedDiff;
 pub mod mutation;
 pub mod patch;
 mod renderer;

@@ -70,6 +70,9 @@ impl Workspace {
                 let snapshot = self.repository()?.index_snapshot(path, cancellation)?;
                 Ok(QueryResult::IndexDocument { snapshot })
             }
+            QueryRequest::StagedDocument { target } => Ok(QueryResult::StagedDocument(
+                self.repository()?.staged_diff(target, cancellation)?,
+            )),
             QueryRequest::List { .. } | QueryRequest::Preview { .. } => {
                 let (path, request) = Request::from_query(request)?;
                 self.read_fs(path, cancellation)?.response(path, request)

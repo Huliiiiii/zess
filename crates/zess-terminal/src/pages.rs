@@ -30,7 +30,7 @@ use crate::{documents::Documents, statusline::Statuslines};
 
 mod cache;
 mod files;
-mod live_diff;
+pub(crate) mod live_diff;
 mod presentation;
 mod render_cache;
 #[cfg(test)]
@@ -107,7 +107,7 @@ impl Page {
         let display = Display {
             title: match source.kind.as_str() {
                 "files" => "Files".into(),
-                "git" | "git-history" | "git-commit-files" => "Git".into(),
+                "git" | "git-sidebar" | "git-history" | "git-commit-files" => "Git".into(),
                 other => other.to_owned(),
             },
             ..Default::default()
@@ -345,13 +345,17 @@ impl Page {
                     fullscreen,
                 });
             }
-            ResourceEvent::OpenLiveDiff { .. } => {
+            ResourceEvent::OpenLiveDiff { .. } | ResourceEvent::OpenGitComparison { .. } => {
                 subscription.source_navigation = Some(PendingSourceNavigation {
                     generation: self.generation,
                     fullscreen: false,
                 });
             }
-            _ if event.supersedes_source_navigation() => subscription.source_navigation = None,
+            _ if event.supersedes_source_navigation()
+                && self.position.source.kind != "git-sidebar" =>
+            {
+                subscription.source_navigation = None;
+            }
             _ => {}
         }
         Some(ClientMessage::Resource {
@@ -500,6 +504,7 @@ impl PageTransport {
 pub(crate) struct PagePublication {
     pub(crate) requests: Vec<HostRequest>,
     pub(crate) document: Option<PageDocument>,
+    pub(crate) source_navigation: bool,
 }
 
 pub(crate) enum PageMouseHit {
@@ -1006,6 +1011,14 @@ impl Pages {
         let page = self.stack.last_mut()?;
         page.subscription_id()?;
         page.register.take()
+    }
+
+    pub(crate) fn open_git_comparison(
+        &mut self,
+        side: zess_git::DiffSide,
+        target: zess_git::DiffTarget,
+    ) {
+        self.update(ResourceEvent::OpenGitComparison { side, target });
     }
 
     pub(crate) fn scope(&self) -> Option<&str> {
@@ -1921,6 +1934,7 @@ impl Pages {
             return PagePublication {
                 requests: update.output.requests,
                 document: update.document,
+                source_navigation: true,
             };
         }
         let current_projection = page.generation == update.generation;
@@ -2136,7 +2150,11 @@ impl Pages {
         {
             self.discard_document(discarded);
         }
-        PagePublication { requests, document }
+        PagePublication {
+            requests,
+            document,
+            source_navigation: false,
+        }
     }
 
     pub(crate) fn mouse(

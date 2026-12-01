@@ -296,7 +296,7 @@ fn replacing_a_historical_diff_cancels_its_pending_source_read() {
     let source = session.client_state.focus;
     session.input("Enter");
     settle(&mut session);
-    session.command("git-commit-files.preview").unwrap();
+    session.command("git.commit-files.preview").unwrap();
     settle(&mut session);
     let preview = session.client_state.focus;
     session.input("e");

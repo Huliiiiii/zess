@@ -364,7 +364,7 @@ fn commit_projections_reuse_the_previously_selected_preview() {
                                 register: None,
                             },
                         },
-                        name: "git-history.preview".into(),
+                        name: "git.history.preview".into(),
                         argument: json!({}),
                     },
                 })

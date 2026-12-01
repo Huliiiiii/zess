@@ -452,8 +452,8 @@ fn numbered_pages_select_changes_and_history_without_toggling_the_current_page()
             .map(|tab| (tab.label.as_str(), tab.command.as_str(), tab.active))
             .collect::<Vec<_>>(),
         [
-            ("Changes", "git-history.page-changes", false),
-            ("History", "git-history.page-history", true),
+            ("Changes", "git.history.page-changes", false),
+            ("History", "git.history.page-history", true),
         ]
     );
     for key in ["C-w", "2"] {

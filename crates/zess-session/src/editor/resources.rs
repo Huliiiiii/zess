@@ -29,8 +29,16 @@ struct PendingSource {
 }
 
 enum PendingSourceTarget {
-    Commit { fullscreen: bool },
-    LiveDiff { path: PathBuf },
+    Commit {
+        fullscreen: bool,
+    },
+    LiveDiff {
+        path: PathBuf,
+    },
+    GitComparison {
+        target: zess_git::DiffTarget,
+        worktree: Option<PathBuf>,
+    },
 }
 
 struct Subscription {
@@ -567,6 +575,7 @@ impl Session {
             output.selection = None;
         }
         if page.input.selection.primary != input.view_selection().primary
+            && page.source.kind != "git-sidebar"
             && let Some(pending) = page.pending_source.take()
         {
             self.services.borrow_mut().cancel_query(pending.handle);
@@ -997,6 +1006,8 @@ impl Session {
                 }
                 let generation = input.generation;
                 if event.supersedes_source_navigation()
+                    && (page.source.kind != "git-sidebar"
+                        || matches!(event, ResourceEvent::OpenGitComparison { .. }))
                     && let Some(pending) = page.pending_source.take()
                 {
                     self.services.borrow_mut().cancel_query(pending.handle);
@@ -1063,6 +1074,25 @@ impl Session {
                                     .get_mut(&subscription_id)
                                     .unwrap()
                                     .pending_source = Some(pending)
+                            }
+                            Err(error) => self.publish_source_navigation(
+                                subscription_id,
+                                generation,
+                                Err(error),
+                            ),
+                        }
+                        return;
+                    }
+                    ResourceEvent::OpenGitComparison { side, target } => {
+                        let result = self.start_git_comparison(side, target, generation);
+                        match result {
+                            Ok(pending) => {
+                                self.client_state
+                                    .resources
+                                    .active
+                                    .get_mut(&subscription_id)
+                                    .unwrap()
+                                    .pending_source = Some(pending);
                             }
                             Err(error) => self.publish_source_navigation(
                                 subscription_id,

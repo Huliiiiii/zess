@@ -16,6 +16,43 @@ mod search;
 
 type Services = Rc<RefCell<NativeServices>>;
 
+fn command_namespace(kind: &str) -> &str {
+    match kind {
+        "git-sidebar" => "git.sidebar",
+        "git-history" => "git.history",
+        "git-commit-files" => "git.commit-files",
+        _ => kind,
+    }
+}
+
+fn register_scoped_command_alias(
+    registry: &mut dyn PluginRegistrar,
+    kind: &str,
+    action: &str,
+    command: &str,
+) {
+    if command_namespace(kind) != kind {
+        registry.command_alias(&format!("{kind}.{action}"), command);
+    }
+}
+
+fn register_renamed_action(
+    registry: &mut dyn PluginRegistrar,
+    command: &str,
+    action: &str,
+    description: &str,
+) {
+    registry.command(
+        command,
+        description,
+        HostRequest::Action {
+            name: action.into(),
+            argument: Value::Null,
+        },
+    );
+    registry.command_alias(action, command);
+}
+
 struct ViewOptions<T>(Option<(Value, Rc<T>)>);
 
 impl<T> Default for ViewOptions<T> {
@@ -144,6 +181,7 @@ impl Event {
 pub struct BuiltinPlugins {
     files: BufferPluginHandle,
     changes: BufferPluginHandle,
+    git_sidebar: BufferPluginHandle,
     history: BufferPluginHandle,
     commit_files: BufferPluginHandle,
     search: BufferPluginHandle,
@@ -156,6 +194,10 @@ impl BuiltinPlugins {
             changes: Rc::new(RefCell::new(git::Git::new(
                 services.clone(),
                 git::Page::Changes,
+            ))),
+            git_sidebar: Rc::new(RefCell::new(git::Git::new(
+                services.clone(),
+                git::Page::Sidebar,
             ))),
             history: Rc::new(RefCell::new(git::Git::new(
                 services.clone(),
@@ -207,6 +249,7 @@ impl BuiltinPlugins {
             ("files", "Files"),
             ("files.find", "Find files"),
             ("git", "Git changes"),
+            ("git-sidebar", "Git sidebar"),
             ("git-history", "Git history"),
             ("git-commit-files", "Git commit files"),
             ("git-diff", "Git diff"),
@@ -219,6 +262,7 @@ impl BuiltinPlugins {
         for (kind, backend) in [
             ("files", &self.files),
             ("git", &self.changes),
+            ("git-sidebar", &self.git_sidebar),
             ("git-history", &self.history),
             ("git-commit-files", &self.commit_files),
         ] {
@@ -239,6 +283,63 @@ impl BuiltinPlugins {
             "git-commit-files",
             "Open historical file",
             "Read historical file in a temporary fullscreen layer",
+        );
+        registry.command(
+            "git.sidebar",
+            "Toggle Git sidebar",
+            HostRequest::Action {
+                name: "git.sidebar".into(),
+                argument: serde_json::Value::Null,
+            },
+        );
+        for (event, description, key) in [
+            ("open", "Open Git comparison", "Enter"),
+            ("stage", "Stage whole files from disk", "s"),
+            ("unstage", "Unstage whole files", "u"),
+        ] {
+            browser::bind_event(registry, "git-sidebar", event, description, &[key]);
+        }
+        registry.view_defaults(
+            "git-sidebar",
+            [(
+                "double-click-command".into(),
+                serde_json::json!("git.sidebar.open"),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        register_renamed_action(
+            registry,
+            "git.sidebar.history",
+            "git-sidebar.history",
+            "Browse Git history",
+        );
+        register_renamed_action(
+            registry,
+            "git.sidebar.focus-editor",
+            "git-sidebar.focus-editor",
+            "Focus editor",
+        );
+        for mode in ["normal", "select"] {
+            registry.binding("git-sidebar", mode, &["H"], "git.sidebar.history");
+            registry.binding("git-sidebar", mode, &["Esc"], "git.sidebar.focus-editor");
+            registry.binding(
+                "git-sidebar",
+                mode,
+                &["C-w", "l"],
+                "git.sidebar.focus-editor",
+            );
+            registry.binding("git-gutter", mode, &["space", "s"], "diff.apply-selection");
+            registry.binding("git-gutter", mode, &["]", "g"], "diff.hunk-next");
+            registry.binding("git-gutter", mode, &["[", "g"], "diff.hunk-previous");
+        }
+        registry.buffer("git-gutter", Rc::new(RefCell::new(git::Gutter)));
+        registry.scope("git-gutter", "Git gutter");
+        register_renamed_action(
+            registry,
+            "git.sidebar.focus",
+            "git.sidebar-focus",
+            "Focus Git sidebar",
         );
         registry.command(
             "files",
@@ -299,12 +400,14 @@ impl BuiltinPlugins {
         ] {
             let kind = source.kind();
             for (direction, key) in [("previous", "["), ("next", "]")] {
-                let command = format!("{kind}.page-{direction}");
+                let action = format!("page-{direction}");
+                let command = format!("{}.{action}", command_namespace(kind));
                 registry.command(
                     &command,
                     "Switch Git page",
                     source.tab_request(source.other_tab()),
                 );
+                register_scoped_command_alias(registry, kind, &action, &command);
                 for mode in ["normal", "select"] {
                     registry.binding(kind, mode, &["C-w", key], &command);
                 }
@@ -313,8 +416,10 @@ impl BuiltinPlugins {
                 (git::Page::Changes, "1", "Browse changes"),
                 (git::Page::History, "2", "Browse history"),
             ] {
+                let action = page.tab_action();
                 let command = source.tab_command(page);
                 registry.command(&command, description, source.tab_request(page));
+                register_scoped_command_alias(registry, kind, action, &command);
                 for mode in ["normal", "select"] {
                     registry.binding(kind, mode, &["C-w", key], &command);
                 }
@@ -334,25 +439,31 @@ impl BuiltinPlugins {
         ] {
             browser::bind_event(registry, "git", event, description, keys);
         }
-        registry.buffer_command(
-            "git-commit-files.back",
-            "Return to commits",
+        let back = browser::register_buffer_command(
+            registry,
             "git-commit-files",
             "back",
+            "Return to commits",
         );
-        registry.binding(
+        registry.binding("git-commit-files", "normal", &["Esc"], &back);
+        registry.buffer_command(
+            "git.files.toggle-layout",
+            "Toggle tree / flat view",
+            "git",
+            "toggle-view",
+        );
+        registry.command_alias("git.toggle-view", "git.files.toggle-layout");
+        registry.buffer_command(
+            "git.commit-files.toggle-layout",
+            "Toggle tree / flat view",
             "git-commit-files",
-            "normal",
-            &["Esc"],
-            "git-commit-files.back",
+            "toggle-view",
+        );
+        registry.command_alias(
+            "git-commit-files.toggle-view",
+            "git.commit-files.toggle-layout",
         );
         for kind in ["git", "git-commit-files"] {
-            registry.buffer_command(
-                &format!("{kind}.toggle-view"),
-                "Toggle tree / flat view",
-                kind,
-                "toggle-view",
-            );
             browser::bind_event(
                 registry,
                 kind,
@@ -381,6 +492,32 @@ impl BuiltinPlugins {
             }
         }
         registry.binding("git-diff-editor", "normal", &["Esc"], "preview.return");
+        register_renamed_action(
+            registry,
+            "git.diff.toggle-layout",
+            "git-diff.toggle-layout",
+            "Toggle stacked Git comparison",
+        );
+        register_renamed_action(
+            registry,
+            "git.diff.unstage-hunk",
+            "git-diff.unstage-hunk",
+            "Unstage Git hunk",
+        );
+        for mode in ["normal", "select"] {
+            registry.binding(
+                "git-diff-editor",
+                mode,
+                &["space", "v"],
+                "git.diff.toggle-layout",
+            );
+            registry.binding(
+                "git-diff-editor",
+                mode,
+                &["space", "u"],
+                "git.diff.unstage-hunk",
+            );
+        }
         registry.binding(
             "git-diff-editor",
             "normal",

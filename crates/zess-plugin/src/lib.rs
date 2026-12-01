@@ -85,6 +85,7 @@ pub trait PluginRegistrar {
     fn view_defaults(&mut self, kind: &str, options: serde_json::Map<String, serde_json::Value>);
     fn scope(&mut self, id: &str, label: &str);
     fn command(&mut self, name: &str, description: &str, request: HostRequest);
+    fn command_alias(&mut self, alias: &str, name: &str);
     fn buffer_command(&mut self, name: &str, description: &str, kind: &str, event: &str);
     fn binding(&mut self, scope: &str, mode: &str, keys: &[&str], command: &str);
     fn mode(&mut self, kind: &str, name: &str);

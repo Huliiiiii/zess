@@ -68,7 +68,7 @@ fn yank_candidates_follow_the_focused_file_list() {
     settle(&mut session);
     assert_eq!(
         candidates(&session),
-        ["git-commit-files.yank-absolute-path"]
+        ["git.commit-files.yank-absolute-path"]
     );
 
     session.command("files").unwrap();
