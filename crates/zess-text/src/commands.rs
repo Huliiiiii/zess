@@ -653,6 +653,19 @@ impl TextBuffer {
                 let view = self.views.get_mut(&id).unwrap();
                 view.selection = view.selection.clone().merge_ranges();
             }
+            TextCommand::ExpandSelection => {
+                if let Some(syntax) = self
+                    .language
+                    .as_mut()
+                    .and_then(|language| language.syntax_for_command(&self.rope))
+                {
+                    let slice = self.rope.slice(..);
+                    let view = self.views.get_mut(&id).unwrap();
+                    view.selection =
+                        helix_core::object::expand_selection(syntax, slice, view.selection.clone())
+                            .ensure_invariants(slice);
+                }
+            }
             TextCommand::MatchBrackets => self.match_brackets(id),
             TextCommand::Insert
             | TextCommand::Append

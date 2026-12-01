@@ -1,4 +1,54 @@
+use super::input::{Input, TextState};
 use super::*;
+use zess_text::Cursor;
+
+#[test]
+fn alt_o_expands_each_selection_through_enclosing_syntax_nodes() {
+    let fixture = Fixture::new();
+    let source = "fn main() {\n    café(first);\n    salt(second);\n}\n";
+    let path = fixture.write("source.rs", source);
+    let mut session = fixture.session(&[path]);
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
+    session
+        .buffers
+        .get_mut(&buffer)
+        .unwrap()
+        .text()
+        .unwrap()
+        .set_selections(
+            view,
+            &[
+                Cursor {
+                    row: 1,
+                    column: 10,
+                    anchor_row: 1,
+                    anchor_column: 10,
+                },
+                Cursor {
+                    row: 2,
+                    column: 10,
+                    anchor_row: 2,
+                    anchor_column: 12,
+                },
+            ],
+            1,
+        );
+
+    let mut input = Input::new(&mut session);
+    input.keys(&["A-o"]);
+    input.assert_state(TextState {
+        source: source.into(),
+        mode: TextMode::Normal,
+        cursors: vec![(1, 9, 1, 13), (2, 14, 2, 9)],
+    });
+    input.keys(&["v", "A-o"]);
+    input.assert_state(TextState {
+        source: source.into(),
+        mode: TextMode::Select,
+        cursors: vec![(1, 8, 1, 14), (2, 15, 2, 8)],
+    });
+}
 
 #[test]
 fn plain_text_sessions_remain_editable_when_the_syntax_runtime_is_invalid() {
