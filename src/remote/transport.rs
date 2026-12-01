@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use zess_ipc::{
     LocalIpc, NativeLocalIpc, SocketPath, Stream, framing,
-    platform::{DaemonControl, DaemonSpec, NativeDaemonControl},
+    platform::{DaemonControl, DaemonHandle, DaemonSpec, NativeDaemonControl, ProcessWait},
 };
 use zess_platform::{
     Cancellation, CancellationToken, ConsoleMode, ProcessRunner, ProcessSpec, SystemProcessRunner,
@@ -26,8 +26,13 @@ use zess_remote::{
 
 use super::RemoteOptions;
 
+#[cfg(test)]
+mod tests;
+
 pub const COMMAND: &str = "ssh-transport";
 const CONNECT_INTERVAL: Duration = Duration::from_millis(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CONTROL_LIMIT: usize = 64 * 1024;
 
@@ -38,10 +43,86 @@ struct OpenStream {
 }
 
 #[derive(Deserialize, Serialize)]
+enum Request {
+    Open(OpenStream),
+    CloseIfIdle { instance: u32 },
+}
+
+#[derive(Deserialize, Serialize)]
 enum OpenReply {
+    Reserved,
     Progress(RemoteProgress),
-    Opened,
+    Opened { instance: u32 },
+    Draining,
     Failed { message: String, retryable: bool },
+}
+
+#[derive(Deserialize, Serialize)]
+enum CloseReply {
+    Closing,
+    Busy,
+    DifferentInstance,
+}
+
+pub(super) struct TransportProcess {
+    ipc: Arc<dyn LocalIpc>,
+    endpoint: SocketPath,
+    instance: u32,
+    peer: Result<Box<dyn ProcessWait>>,
+}
+
+impl TransportProcess {
+    pub(super) fn close_if_idle(&self, deadline: Instant) -> Result<()> {
+        let peer = self.peer.as_ref().map_err(|error| anyhow!("{error:#}"))?;
+        if peer.wait(Duration::ZERO)? {
+            return Ok(());
+        }
+
+        let reply = (|| -> Result<CloseReply> {
+            let mut local = self.ipc.connect(&self.endpoint)?;
+            // Recheck on the connected socket before sending the instance PID.
+            // While the original process lives, a replacement cannot have this PID.
+            if peer.wait(Duration::ZERO)? {
+                return Ok(CloseReply::Closing);
+            }
+            let remaining = || -> Result<Duration> {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                ensure!(
+                    !remaining.is_zero(),
+                    "timed out contacting local SSH transport"
+                );
+                Ok(remaining)
+            };
+            local.set_write_timeout(Some(remaining()?))?;
+            framing::write(
+                &mut local,
+                &Request::CloseIfIdle {
+                    instance: self.instance,
+                },
+            )?;
+            local.set_read_timeout(Some(remaining()?))?;
+            read_control(&mut BufReader::new(local))?
+                .context("local SSH transport closed before replying")
+        })();
+        if matches!(reply, Ok(CloseReply::Busy)) {
+            return Ok(());
+        }
+        if peer.wait(deadline.saturating_duration_since(Instant::now()))? {
+            return Ok(());
+        }
+        match reply? {
+            CloseReply::Closing => bail!("local SSH transport did not exit before the deadline"),
+            CloseReply::DifferentInstance => {
+                bail!("the original local SSH transport is still running")
+            }
+            CloseReply::Busy => unreachable!(),
+        }
+    }
+}
+
+pub(super) struct Channel {
+    pub stream: Stream,
+    pub transport: TransportProcess,
 }
 
 fn profile_endpoint(profile: &str) -> Result<SocketPath> {
@@ -49,7 +130,7 @@ fn profile_endpoint(profile: &str) -> Result<SocketPath> {
         profile.len() == 64 && profile.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "invalid SSH transport profile"
     );
-    SocketPath::for_ssh_transport(&profile[..32])
+    SocketPath::for_ssh_transport(&format!("v2-{}", &profile[..29]))
 }
 
 fn daemon_spec(
@@ -86,7 +167,17 @@ fn daemon_spec(
 fn connection_missing(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+    )
+}
+
+fn connection_lost(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
     )
 }
 
@@ -95,37 +186,56 @@ fn connect_local(
     endpoint: &SocketPath,
     spec: &DaemonSpec,
     target: &SshTarget,
+    deadline: Instant,
 ) -> Result<Stream, ConnectionError> {
-    match ipc.connect(endpoint) {
-        Ok(stream) => return Ok(stream),
-        Err(error) if connection_missing(&error) => {}
-        Err(error) => return Err(ConnectionError::retryable(error)),
-    }
-    let child = NativeDaemonControl
-        .spawn(spec)
-        .map_err(ConnectionError::retryable)?;
-    child.reap().map_err(ConnectionError::retryable)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        target.check_cancelled()?;
-        match ipc.connect(endpoint) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if connection_missing(&error) && Instant::now() < deadline => {
-                thread::sleep(CONNECT_INTERVAL);
-            }
-            Err(error) => {
-                return Err(ConnectionError::retryable(error).context(format!(
-                    "connect to local SSH transport. See {}",
-                    spec.log_path.display()
-                )));
+    let mut candidate: Option<DaemonHandle> = None;
+    let mut next_spawn = Instant::now();
+    let result = (|| {
+        loop {
+            target.check_cancelled()?;
+            match ipc.connect(endpoint) {
+                Ok(stream) => return Ok(stream),
+                Err(error) if connection_missing(&error) && Instant::now() < deadline => {
+                    if let Some(child) = &mut candidate
+                        && child
+                            .try_wait()
+                            .map_err(ConnectionError::retryable)?
+                            .is_some()
+                    {
+                        candidate = None;
+                    }
+                    // A launcher can exit while a draining transport still owns the lock.
+                    if candidate.is_none() && Instant::now() >= next_spawn {
+                        candidate = Some(
+                            NativeDaemonControl
+                                .spawn(spec)
+                                .map_err(ConnectionError::retryable)?,
+                        );
+                        next_spawn = Instant::now() + ACCEPT_INTERVAL;
+                    }
+                    thread::sleep(
+                        CONNECT_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(error) => {
+                    return Err(ConnectionError::retryable(error).context(format!(
+                        "connect to local SSH transport. See {}",
+                        spec.log_path.display()
+                    )));
+                }
             }
         }
-    }
+    })();
+    let reaped = candidate.map(DaemonHandle::reap).transpose();
+    let stream = result?;
+    reaped.map_err(ConnectionError::retryable)?;
+    Ok(stream)
 }
 
-fn read_control<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> Result<T> {
-    let bytes = framing::read(reader, CONTROL_LIMIT)?.context("SSH transport closed")?;
-    Ok(framing::decode(&bytes)?)
+fn read_control<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> Result<Option<T>> {
+    framing::read(reader, CONTROL_LIMIT)?
+        .map(|bytes| Ok(framing::decode(&bytes)?))
+        .transpose()
 }
 
 trait CheckCancelled {
@@ -141,12 +251,19 @@ impl CheckCancelled for SshTarget {
 struct CancellableInput<'a> {
     local: &'a mut Stream,
     target: &'a SshTarget,
+    deadline: Option<Instant>,
 }
 
 impl Read for CancellableInput<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         loop {
             self.target.check().map_err(io::Error::other)?;
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             match self.local.read(bytes) {
                 Err(error)
                     if matches!(
@@ -270,51 +387,53 @@ impl SshPromptHandler for ConsolePrompt {
     }
 }
 
-pub fn open(
-    options: &RemoteOptions,
-    ipc: Arc<dyn LocalIpc>,
-    program: &Path,
-) -> Result<Stream, ConnectionError> {
-    let target = &options.target;
-    target.check_cancelled()?;
-    let profile = ssh_transport_profile(target, program, &SystemProcessRunner)?;
-    let endpoint = profile_endpoint(&profile).map_err(ConnectionError::non_retryable)?;
-    let spec = daemon_spec(target, program, &profile, &endpoint);
-    let mut local = connect_local(ipc.as_ref(), &endpoint, &spec, target)?;
-    let broker;
-    let askpass = if let Some(askpass) = &target.askpass {
-        askpass
-    } else {
-        broker = AskpassBroker::start(
-            ipc,
-            program.to_path_buf(),
-            target.cancellation.clone().unwrap_or_default(),
-            Arc::new(ConsolePrompt),
-        )
-        .map_err(ConnectionError::retryable)?;
-        broker.config()
-    };
+struct Opened {
+    stream: Stream,
+    instance: u32,
+    peer: Result<Box<dyn ProcessWait>>,
+}
+
+fn open_channel(
+    mut local: Stream,
+    request: &Request,
+    target: &SshTarget,
+    deadline: Instant,
+) -> Result<Option<Opened>, ConnectionError> {
+    // A reply to Open also proves that this socket's peer was alive when watched.
+    let peer = NativeDaemonControl.watch(&local);
     local
         .set_read_timeout(Some(CONNECT_INTERVAL))
         .map_err(ConnectionError::retryable)?;
     local
-        .set_write_timeout(Some(Duration::from_secs(5)))
+        .set_write_timeout(Some(CONNECT_TIMEOUT))
         .map_err(ConnectionError::retryable)?;
-    framing::write(
-        &mut local,
-        &OpenStream {
-            profile,
-            askpass: askpass.endpoint.as_path().to_path_buf(),
-        },
-    )
-    .map_err(ConnectionError::retryable)?;
+    if let Err(error) = framing::write(&mut local, request) {
+        if error.downcast_ref().is_some_and(connection_lost) {
+            return Ok(None);
+        }
+        return Err(ConnectionError::retryable(error));
+    }
 
     let mut reader = BufReader::new(CancellableInput {
         local: &mut local,
         target,
+        deadline: Some(deadline),
     });
     loop {
-        match read_control(&mut reader).map_err(ConnectionError::retryable)? {
+        let reply = match read_control(&mut reader) {
+            Ok(None) if reader.get_ref().deadline.is_some() => return Ok(None),
+            Err(error)
+                if reader.get_ref().deadline.is_some()
+                    && error.downcast_ref().is_some_and(connection_lost) =>
+            {
+                return Ok(None);
+            }
+            result => result
+                .and_then(|reply| reply.context("local SSH transport closed"))
+                .map_err(ConnectionError::retryable)?,
+        };
+        match reply {
+            OpenReply::Reserved => reader.get_mut().deadline = None,
             OpenReply::Progress(event) => {
                 if let Some(progress) = &target.progress {
                     progress.report(event);
@@ -322,7 +441,21 @@ pub fn open(
                     eprint!("{message}");
                 }
             }
-            OpenReply::Opened => break,
+            OpenReply::Opened { instance } => {
+                target.check_cancelled()?;
+                local
+                    .set_read_timeout(None)
+                    .map_err(ConnectionError::retryable)?;
+                local
+                    .set_write_timeout(None)
+                    .map_err(ConnectionError::retryable)?;
+                return Ok(Some(Opened {
+                    stream: local,
+                    instance,
+                    peer,
+                }));
+            }
+            OpenReply::Draining => return Ok(None),
             OpenReply::Failed { message, retryable } => {
                 return Err(if retryable {
                     ConnectionError::retryable(anyhow!(message))
@@ -332,14 +465,63 @@ pub fn open(
             }
         }
     }
+}
+
+pub(super) fn open(
+    options: &RemoteOptions,
+    ipc: Arc<dyn LocalIpc>,
+    program: &Path,
+) -> Result<Channel, ConnectionError> {
+    let target = &options.target;
     target.check_cancelled()?;
-    local
-        .set_read_timeout(None)
+    let profile = ssh_transport_profile(target, program, &SystemProcessRunner)?;
+    let endpoint = profile_endpoint(&profile).map_err(ConnectionError::non_retryable)?;
+    let spec = daemon_spec(target, program, &profile, &endpoint);
+    let broker;
+    let askpass = if let Some(askpass) = &target.askpass {
+        askpass
+    } else {
+        broker = AskpassBroker::start(
+            ipc.clone(),
+            program.to_path_buf(),
+            target.cancellation.clone().unwrap_or_default(),
+            Arc::new(ConsolePrompt),
+        )
         .map_err(ConnectionError::retryable)?;
-    local
-        .set_write_timeout(None)
-        .map_err(ConnectionError::retryable)?;
-    Ok(local)
+        broker.config()
+    };
+    let request = Request::Open(OpenStream {
+        profile,
+        askpass: askpass.endpoint.as_path().to_path_buf(),
+    });
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        let local = connect_local(ipc.as_ref(), &endpoint, &spec, target, deadline)?;
+        if let Some(Opened {
+            stream,
+            instance,
+            peer,
+        }) = open_channel(local, &request, target, deadline)?
+        {
+            return Ok(Channel {
+                stream,
+                transport: TransportProcess {
+                    ipc,
+                    endpoint,
+                    instance,
+                    peer,
+                },
+            });
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ConnectionError::retryable(anyhow!(
+                "local SSH transport did not accept a channel before the deadline. See {}",
+                spec.log_path.display()
+            )));
+        }
+        thread::sleep(CONNECT_INTERVAL.min(remaining));
+    }
 }
 
 pub(super) fn read_response<T: serde::de::DeserializeOwned>(
@@ -349,7 +531,11 @@ pub(super) fn read_response<T: serde::de::DeserializeOwned>(
     local
         .set_read_timeout(Some(CONNECT_INTERVAL))
         .map_err(ConnectionError::retryable)?;
-    let mut reader = BufReader::new(CancellableInput { local, target });
+    let mut reader = BufReader::new(CancellableInput {
+        local,
+        target,
+        deadline: None,
+    });
     let response = zess_remote::read_request(&mut reader);
     target.check_cancelled()?;
     response.map_err(ConnectionError::retryable)
@@ -394,6 +580,7 @@ fn start_mux(
         .name("zess-ssh-startup-monitor".into())
         .spawn({
             let completed = completed.clone();
+            let cancellation = cancellation.clone();
             move || {
                 while completed.check().is_ok() {
                     match local.read(&mut [0; 1]) {
@@ -418,10 +605,68 @@ fn start_mux(
     completed.cancel();
     let _ = monitor.join();
     progress.0.lock().unwrap().take();
+    cancellation
+        .check()
+        .map_err(ConnectionError::non_retryable)?;
     transport
 }
 
-fn relay(mut local: Stream, stream: MuxStream) -> Result<()> {
+enum Lifecycle {
+    Accepting { channels: usize },
+    Draining,
+}
+
+impl Lifecycle {
+    const fn close_if_idle(&mut self) -> CloseReply {
+        match self {
+            Self::Accepting { channels: 0 } | Self::Draining => {
+                *self = Self::Draining;
+                CloseReply::Closing
+            }
+            Self::Accepting { .. } => CloseReply::Busy,
+        }
+    }
+}
+
+struct ChannelLease<'a>(Option<&'a Mutex<Lifecycle>>);
+
+impl<'a> ChannelLease<'a> {
+    fn reserve(lifecycle: &'a Mutex<Lifecycle>) -> Option<Self> {
+        let mut state = lifecycle.lock().unwrap();
+        let Lifecycle::Accepting { channels } = &mut *state else {
+            return None;
+        };
+        *channels += 1;
+        Some(Self(Some(lifecycle)))
+    }
+
+    fn release(&mut self, retire_if_idle: bool) {
+        if let Some(lifecycle) = self.0.take() {
+            let mut state = lifecycle.lock().unwrap();
+            let Lifecycle::Accepting { channels } = &mut *state else {
+                unreachable!("draining with a channel still reserved");
+            };
+            *channels -= 1;
+            if retire_if_idle {
+                state.close_if_idle();
+            }
+        }
+    }
+}
+
+impl Drop for ChannelLease<'_> {
+    fn drop(&mut self) {
+        self.release(false);
+    }
+}
+
+struct Transport {
+    lifecycle: Mutex<Lifecycle>,
+    mux: Mutex<Option<SshMux>>,
+    instance: u32,
+}
+
+fn relay(mut local: Stream, stream: MuxStream, lease: ChannelLease<'_>) -> Result<()> {
     let (mut input, mut output) = stream.split();
     let abort = output.abort_handle();
     let mut send = local.try_clone()?;
@@ -431,42 +676,67 @@ fn relay(mut local: Stream, stream: MuxStream) -> Result<()> {
             let _ = io::copy(&mut send, &mut output);
         })?;
     let result = io::copy(&mut input, &mut local);
-    let _ = local.set_write_timeout(Some(Duration::from_secs(2)));
-    let _ = local.shutdown(Shutdown::Write);
     let _ = local.shutdown(Shutdown::Read);
     abort();
     let _ = upstream.join();
+    drop(input);
+    // EOF tells the client that its channel is no longer counted by CloseIfIdle.
+    drop(lease);
+    let _ = local.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = local.shutdown(Shutdown::Write);
     result?;
     Ok(())
 }
 
 fn serve_stream(
     mut local: Stream,
-    shared: &Mutex<Option<SshMux>>,
+    transport: &Transport,
     profile: &str,
     options: &RemoteOptions,
     program: &Path,
 ) -> Result<()> {
-    local.set_read_timeout(Some(Duration::from_secs(5)))?;
-    local.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let request: OpenStream = read_control(&mut BufReader::new(&mut local))?;
+    local.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    local.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let Some(request) = read_control(&mut BufReader::new(&mut local))? else {
+        return Ok(());
+    };
+    let request = match request {
+        Request::Open(request) => request,
+        Request::CloseIfIdle { instance } => {
+            let reply = if instance == transport.instance {
+                transport.lifecycle.lock().unwrap().close_if_idle()
+            } else {
+                CloseReply::DifferentInstance
+            };
+            return framing::write(&mut local, &reply);
+        }
+    };
     ensure!(request.profile == profile, "SSH transport profile mismatch");
+    let Some(mut lease) = ChannelLease::reserve(&transport.lifecycle) else {
+        return framing::write(&mut local, &OpenReply::Draining);
+    };
+    framing::write(&mut local, &OpenReply::Reserved)?;
     let stream = (|| {
-        let mut shared = shared.lock().unwrap();
-        if shared
+        let mut mux = transport.mux.lock().unwrap();
+        if mux
             .as_ref()
             .is_none_or(|transport| transport.mux().is_closed())
         {
-            shared.take();
-            *shared = Some(start_mux(
+            mux.take();
+            match start_mux(
                 local.try_clone().map_err(ConnectionError::retryable)?,
                 options,
                 program,
                 request,
-            )?);
+            ) {
+                Ok(started) => *mux = Some(started),
+                Err(error) => {
+                    lease.release(true);
+                    return Err(error);
+                }
+            }
         }
-        shared
-            .as_ref()
+        mux.as_ref()
             .unwrap()
             .mux()
             .open()
@@ -487,10 +757,15 @@ fn serve_stream(
         }
     };
 
-    framing::write(&mut local, &OpenReply::Opened)?;
+    framing::write(
+        &mut local,
+        &OpenReply::Opened {
+            instance: transport.instance,
+        },
+    )?;
     local.set_read_timeout(None)?;
     local.set_write_timeout(None)?;
-    relay(local, stream)
+    relay(local, stream, lease)
 }
 
 fn read_args(mut args: impl Iterator<Item = OsString>) -> Result<(String, SshTarget)> {
@@ -544,20 +819,24 @@ pub fn serve(args: impl Iterator<Item = OsString>) -> Result<()> {
     let listener = ipc.bind(&endpoint)?;
     let options = crate::remote_options(target)?;
     let program = std::env::current_exe()?;
-    let shared = Arc::new(Mutex::new(None));
+    let transport = Arc::new(Transport {
+        lifecycle: Mutex::new(Lifecycle::Accepting { channels: 0 }),
+        mux: Mutex::new(None),
+        instance: std::process::id(),
+    });
     let mut active: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut idle_since = Instant::now();
     loop {
-        match listener.accept_timeout(Duration::from_millis(250)) {
+        match listener.accept_timeout(ACCEPT_INTERVAL) {
             Ok(local) => {
-                let shared = shared.clone();
+                let transport = transport.clone();
                 let profile = profile.clone();
                 let options = options.clone();
                 let program = program.clone();
                 let worker = thread::Builder::new()
                     .name("zess-ssh-transport-stream".into())
                     .spawn(move || {
-                        let _ = serve_stream(local, &shared, &profile, &options, &program);
+                        let _ = serve_stream(local, &transport, &profile, &options, &program);
                     })?;
                 active.push(worker);
             }
@@ -570,19 +849,25 @@ pub fn serve(args: impl Iterator<Item = OsString>) -> Result<()> {
                 ) => {}
             Err(error) => return Err(error.into()),
         }
+        if matches!(*transport.lifecycle.lock().unwrap(), Lifecycle::Draining) {
+            break;
+        }
         active.retain(|worker| !worker.is_finished());
-        if !active.is_empty() {
-            idle_since = Instant::now();
-        } else {
-            let disconnected = shared
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|transport| transport.mux().is_closed());
-            if disconnected || idle_since.elapsed() >= IDLE_TIMEOUT {
+        if active.is_empty() {
+            let expired = transport.mux.lock().unwrap().as_ref().map_or_else(
+                || idle_since.elapsed() >= CONNECT_TIMEOUT,
+                |transport| transport.mux().is_closed() || idle_since.elapsed() >= IDLE_TIMEOUT,
+            );
+            if expired {
                 break;
             }
+        } else {
+            idle_since = Instant::now();
         }
+    }
+    drop(listener);
+    for worker in active {
+        let _ = worker.join();
     }
     Ok(())
 }

@@ -509,7 +509,7 @@ impl RemoteSession {
         if let Some(file) = file {
             command.arg(file);
         }
-        self.connect_terminal(command)
+        self.connect_terminal(&command)
     }
 
     fn connect_workspace(&mut self, workspace: &Path, file: &Path) -> Result<()> {
@@ -519,10 +519,10 @@ impl RemoteSession {
             .arg("--remote-workspace")
             .arg(workspace)
             .arg(file);
-        self.connect_terminal(self.with_ssh(command))
+        self.connect_terminal(&self.with_ssh(command))
     }
 
-    fn connect_terminal(&mut self, command: Command) -> Result<()> {
+    fn connect_terminal(&mut self, command: &Command) -> Result<()> {
         let args: Vec<_> = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -534,7 +534,15 @@ impl RemoteSession {
         } else {
             tmux.args(["new-session", "-d", "-s", "ssh", "-x", "110", "-y", "30"]);
         }
-        let output = tmux.arg(&self.binary).args(args).output()?;
+        let output = tmux
+            .envs(
+                command
+                    .get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            )
+            .arg(&self.binary)
+            .args(args)
+            .output()?;
         ensure!(
             output.status.success(),
             "start terminal: {}",
@@ -592,6 +600,10 @@ impl RemoteSession {
 
     fn detach(&self) -> Result<()> {
         self.keys(&["C-z"])?;
+        self.wait_terminal_exit()
+    }
+
+    fn wait_terminal_exit(&self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while self
             .tmux(&["display-message", "-p", "-t", "ssh:0.0", "#{pane_dead}"])?
@@ -600,7 +612,7 @@ impl RemoteSession {
         {
             ensure!(
                 Instant::now() < deadline,
-                "terminal did not detach:\n{}",
+                "terminal did not exit:\n{}",
                 self.screen()?
             );
             thread::sleep(Duration::from_millis(50));
@@ -631,9 +643,9 @@ struct RemoteWire {
 }
 
 impl RemoteWire {
-    fn send(&mut self, message: Value) -> Result<()> {
+    fn send(&mut self, message: &Value) -> Result<()> {
         self.connection.set_nonblocking(false)?;
-        zess_remote::write_request(&mut self.connection, &message)?;
+        zess_remote::write_request(&mut self.connection, message)?;
         self.connection.set_nonblocking(true)?;
         Ok(())
     }
@@ -686,6 +698,69 @@ impl Drop for RemoteSession {
 
 #[test]
 #[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG and tmux"]
+fn exiting_a_remote_session_waits_for_the_idle_local_ssh_transport() -> Result<()> {
+    use zess_ipc::{
+        SocketPath, Stream,
+        platform::{DaemonControl, NativeDaemonControl},
+    };
+
+    let mut fixture = RemoteSession::new()?;
+    let workspace = fixture.directory.path().join("exit-workspace");
+    std::fs::create_dir(&workspace)?;
+    let file = workspace.join("stop.txt");
+    std::fs::write(&file, "REMOTE_SESSION_EXIT\n")?;
+    let runtime = fixture.directory.path().join("runtime");
+    std::fs::create_dir(&runtime)?;
+    let session = fixture.json(&[
+        "new",
+        "--remote-workspace",
+        workspace.to_str().unwrap(),
+        "--json",
+    ])?;
+    let id = session["session_id"]
+        .as_str()
+        .context("session ID missing")?;
+    fixture.sessions.push(id.to_owned());
+    let mut command = fixture.command(&["attach", id]);
+    command.arg(&file).env("XDG_RUNTIME_DIR", &runtime);
+    fixture.connect_terminal(&command)?;
+    fixture.wait_screen(|screen| screen.contains("REMOTE_SESSION_EXIT"))?;
+
+    let mut sockets = std::fs::read_dir(runtime.join("zess/ssh"))?.filter_map(|entry| {
+        let path = entry.ok()?.path();
+        (path.extension()? == "sock").then_some(path)
+    });
+    let path = sockets.next().context("no local SSH transport socket")?;
+    assert!(sockets.next().is_none());
+    let local = Stream::connect(&SocketPath::private(path))?;
+    let process = NativeDaemonControl.watch(&local)?;
+    drop(local);
+
+    fixture.literal(":ex")?;
+    fixture.keys(&["Enter"])?;
+    fixture.wait_terminal_exit()?;
+    let status = fixture.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        "ssh:0.0",
+        "#{pane_dead_status}",
+    ])?;
+    assert_eq!(status.trim(), "0", "{}", fixture.screen()?);
+    assert!(process.wait(Duration::ZERO)?);
+    assert!(
+        fixture
+            .entries()?
+            .iter()
+            .all(|session| session["session_id"] != id),
+        "remote session still exists after :ex"
+    );
+    fixture.sessions.clear();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG and tmux"]
 fn ssh_opens_relative_files_in_the_selected_session() -> Result<()> {
     let mut fixture = RemoteSession::new()?;
     let workspace = fixture.directory.path().join("项目 workspace");
@@ -729,7 +804,7 @@ fn ssh_opens_relative_files_in_the_selected_session() -> Result<()> {
             .arg(&fixture.host)
             .args(selector)
             .args(["--", file]);
-        fixture.connect_terminal(command)?;
+        fixture.connect_terminal(&command)?;
         fixture.wait_screen(|screen| screen.contains(file) && screen.contains(content))?;
 
         let entries = fixture.entries()?;
@@ -770,7 +845,7 @@ fn ssh_creates_and_attaches_to_a_named_session() -> Result<()> {
         .args(["--new", name, "--config"])
         .arg(&config)
         .args(["--", path]);
-    fixture.connect_terminal(command)?;
+    fixture.connect_terminal(&command)?;
     fixture.wait_screen(|screen| screen.contains(path) && screen.contains(text))?;
     let entry = fixture
         .entries()?
@@ -882,7 +957,7 @@ fn git_clients_can_edit_over_ssh_with_a_different_installed_build() -> Result<()
         .arg(&file)
         .arg("--ssh-config")
         .arg(&fixture.ssh_config);
-    fixture.connect_terminal(command)?;
+    fixture.connect_terminal(&command)?;
     fixture.wait_screen(|screen| screen.contains("base") && screen.contains("notes.txt"))?;
     fixture.keys(&["i"])?;
     fixture.wait_screen(|screen| screen.contains(" INS "))?;
@@ -1065,7 +1140,7 @@ fn reconnecting_over_ssh_with_the_original_channel_open_preserves_unsaved_edits(
         .to_owned();
     fixture.sessions.push(session.clone());
     let mut first = fixture.protocol(&session)?;
-    first.send(json!({"type":"attach", "client_id":"ssh-replay", "expected_session":session, "files":[file.to_str().unwrap()], "width":80, "height":24}))?;
+    first.send(&json!({"type":"attach", "client_id":"ssh-replay", "expected_session":session, "files":[file.to_str().unwrap()], "width":80, "height":24}))?;
     let attached = first.receive("attached")?;
     let snapshot = first.receive("snapshot")?;
     let state = &snapshot["state"];
@@ -1075,18 +1150,18 @@ fn reconnecting_over_ssh_with_the_original_channel_open_preserves_unsaved_edits(
         .iter()
         .find(|view| view["view_id"] == state["focused_view"])
         .context("missing focused view")?;
-    first.send(json!({"type":"document","kind":"read","buffer_id":view["buffer_id"]}))?;
+    first.send(&json!({"type":"document","kind":"read","buffer_id":view["buffer_id"]}))?;
     let document = first.receive("document")?;
     assert_eq!(document["kind"], "snapshot");
     assert_eq!(document["text"], "base\n");
     let edit = json!({"type":"document","kind":"edit","buffer_id":document["buffer_id"],
         "sequence":1,"base_version":document["version"],"changes":[{"start":0,"end":0,"insert":"X"}]});
-    first.send(edit.clone())?;
+    first.send(&edit)?;
     let applied = first.receive("document")?;
     assert_eq!(applied["kind"], "applied");
     assert_eq!(applied["sequence"], 1);
     let mut second = fixture.protocol(&session)?;
-    second.send(json!({"type":"attach", "client_id":"ssh-replay", "expected_session":session, "width":80, "height":24}))?;
+    second.send(&json!({"type":"attach", "client_id":"ssh-replay", "expected_session":session, "width":80, "height":24}))?;
     let resumed = second.receive("attached")?;
     assert_eq!(resumed["server_instance"], attached["server_instance"]);
     assert_eq!(resumed["context_epoch"], attached["context_epoch"]);
@@ -1097,9 +1172,9 @@ fn reconnecting_over_ssh_with_the_original_channel_open_preserves_unsaved_edits(
             .is_some_and(|reason| reason.contains("reconnected"))
     );
     drop(first);
-    second.send(edit)?;
+    second.send(&edit)?;
     assert_eq!(second.receive("document")?, applied);
-    second.send(json!({"type":"document","kind":"save","sequence":2,"buffer_id":document["buffer_id"],"version":applied["version"]}))?;
+    second.send(&json!({"type":"document","kind":"save","sequence":2,"buffer_id":document["buffer_id"],"version":applied["version"]}))?;
     let saved = second.receive("document")?;
     assert_eq!(saved["kind"], "saved");
     assert_eq!(saved["sequence"], 2);
