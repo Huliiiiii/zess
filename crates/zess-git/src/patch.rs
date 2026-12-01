@@ -1,8 +1,10 @@
-use std::ops::RangeInclusive;
+use std::{collections::BTreeSet, ops::RangeInclusive, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
+use gix::{bstr::BStr, quote::ansi_c};
+use zess_platform::ProcessSpec;
 
-use crate::DiffSide;
+use crate::{DiffSide, Execution, PatchRequest, Repository};
 
 /// Zero-based row in the exact raw patch shown to the user.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
@@ -46,6 +48,61 @@ struct FilePatch<'a> {
     change: FileChange,
     header: Vec<&'a str>,
     hunks: Vec<Hunk<'a>>,
+}
+
+impl<'a> FilePatch<'a> {
+    fn changes(&self) -> impl Iterator<Item = &PatchLine<'a>> {
+        self.hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| matches!(line.kind, LineKind::Addition | LineKind::Deletion))
+    }
+
+    fn path_headers(&self) -> Result<[&'a str; 2]> {
+        let header = |prefix| {
+            self.header
+                .iter()
+                .find_map(|line| line.strip_prefix(prefix))
+                .context("staging requires a complete raw Git patch")
+        };
+        Ok([header("--- ")?, header("+++ ")?])
+    }
+
+    fn checked_paths<'p>(
+        &self,
+        path: &'p str,
+        original: Option<&'p str>,
+    ) -> Result<[Option<&'p str>; 2]> {
+        let [old, new] = self.path_headers()?;
+        let mut paths = [None; 2];
+        for ((header, prefix), path_slot) in [(old, "a/"), (new, "b/")].into_iter().zip(&mut paths)
+        {
+            let header = header.trim_end_matches('\n');
+            if header == "/dev/null" {
+                continue;
+            }
+            // Git appends a tab after paths containing spaces.
+            let header = header.trim_end_matches('\t');
+            let (decoded, consumed) = ansi_c::undo(BStr::new(header))?;
+            ensure!(consumed == header.len(), "invalid quoted Git patch path");
+            let affected = std::str::from_utf8(decoded.as_ref())?
+                .strip_prefix(prefix)
+                .context("patch path has no canonical prefix")?;
+            let affected = Path::new(affected);
+            let requested = [Some(path), original]
+                .into_iter()
+                .flatten()
+                .find(|requested| Path::new(requested) == affected)
+                .with_context(|| {
+                    format!(
+                        "Selected Git patch changes an unselected path: {}",
+                        affected.display()
+                    )
+                })?;
+            *path_slot = Some(requested);
+        }
+        Ok(paths)
+    }
 }
 
 pub struct RawPatch<'a> {
@@ -137,33 +194,30 @@ impl<'a> RawPatch<'a> {
         self.files.iter().flat_map(|file| &file.hunks)
     }
 
+    fn selected_files<'p>(
+        &'p self,
+        rows: &'p [RangeInclusive<PatchRow>],
+    ) -> impl Iterator<Item = &'p FilePatch<'a>> {
+        self.files.iter().filter(move |file| {
+            file.changes()
+                .any(|line| rows.iter().any(|range| range.contains(&line.row)))
+        })
+    }
+
     pub fn selection(&self, side: DiffSide, rows: &[RangeInclusive<PatchRow>]) -> Result<String> {
         let selected = |row| rows.iter().any(|range| range.contains(&row));
         let reverse = side == DiffSide::Staged;
         let input_only_prefix = if reverse { '+' } else { '-' };
         let mut result = String::new();
-        for file in &self.files {
-            let changes = file
-                .hunks
-                .iter()
-                .flat_map(|hunk| &hunk.lines)
-                .filter(|line| matches!(line.kind, LineKind::Addition | LineKind::Deletion))
-                .collect::<Vec<_>>();
-            if !changes.iter().any(|line| selected(line.row)) {
-                continue;
-            }
-            ensure!(
-                file.header.iter().any(|line| line.starts_with("--- "))
-                    && file.header.iter().any(|line| line.starts_with("+++ ")),
-                "staging requires a complete raw Git patch"
-            );
+        for file in self.selected_files(rows) {
+            let [old, new] = file.path_headers()?;
             let creates_index_file = matches!(
                 (file.change, side),
                 (FileChange::Added, DiffSide::Unstaged) | (FileChange::Deleted, DiffSide::Staged)
             );
             if creates_index_file
                 || (file.change != FileChange::Modified
-                    && changes.iter().all(|line| selected(line.row)))
+                    && file.changes().all(|line| selected(line.row)))
             {
                 for header in &file.header {
                     result.push_str(header);
@@ -172,16 +226,6 @@ impl<'a> RawPatch<'a> {
                 // Selecting content keeps an existing index file's mode, even
                 // when every content change is selected. Creation/deletion
                 // metadata is only needed when the index file itself changes.
-                let old = file
-                    .header
-                    .iter()
-                    .find_map(|line| line.strip_prefix("--- "))
-                    .context("patch has no old path")?;
-                let new = file
-                    .header
-                    .iter()
-                    .find_map(|line| line.strip_prefix("+++ "))
-                    .context("patch has no new path")?;
                 let old = if old == "/dev/null\n" {
                     opposite_path(new, 'a')?
                 } else {
@@ -317,4 +361,119 @@ fn opposite_path(path: &str, side: char) -> Result<String> {
         "patch path has no canonical prefix"
     );
     Ok(format!("{quote}{side}{}", &path[1..]))
+}
+
+struct IndexPatch {
+    side: DiffSide,
+    contents: String,
+}
+
+impl IndexPatch {
+    fn check_clean_filters(
+        repository: &Repository,
+        paths: BTreeSet<&str>,
+        cancellation: &impl Execution,
+    ) -> Result<()> {
+        let drivers = repository.git_filter_drivers(cancellation)?;
+        if !drivers.values().any(super::GitFilterDriver::cleans_content) {
+            return Ok(());
+        }
+        for path in paths {
+            let attrs = repository
+                .git_checked(&["check-attr", "-z", "filter", "--", path], cancellation)?;
+            let driver = attrs
+                .split(|&byte| byte == 0)
+                .nth(2)
+                .context("invalid Git filter attributes")?;
+            if let Ok(driver) = std::str::from_utf8(driver) {
+                ensure!(
+                    !drivers
+                        .get(driver)
+                        .is_some_and(super::GitFilterDriver::cleans_content),
+                    "Cannot stage Git diff lines for {path} because it uses a clean filter. Stage from the editable Git comparison or stage the whole file."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        repository: &Repository,
+        request: PatchRequest,
+        cancellation: &impl Execution,
+    ) -> Result<Self> {
+        let text = repository.diff(
+            &request.path,
+            request.original_path.as_deref(),
+            Some(request.side),
+            cancellation,
+        )?;
+        ensure!(
+            text == request.raw,
+            "Git diff changed; refreshed preview, select the changes again"
+        );
+        let patch = RawPatch::parse(&text)?;
+        let contents = patch.selection(request.side, &request.rows)?;
+        let mut paths = BTreeSet::new();
+        for file in patch.selected_files(&request.rows) {
+            paths.extend(
+                file.checked_paths(&request.path, request.original_path.as_deref())?
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        if request.side == DiffSide::Unstaged {
+            Self::check_clean_filters(repository, paths, cancellation)?;
+        }
+        Ok(Self {
+            side: request.side,
+            contents,
+        })
+    }
+
+    fn apply(self, repository: &Repository, cancellation: &impl Execution) -> Result<()> {
+        let prefix = repository.git_checked(&["rev-parse", "--show-prefix"], cancellation)?;
+        let prefix = std::str::from_utf8(&prefix)?
+            .strip_suffix('\n')
+            .context("invalid Git workspace prefix")?;
+        let root = repository.git_checked(&["rev-parse", "--show-toplevel"], cancellation)?;
+        let root = std::str::from_utf8(&root)?
+            .strip_suffix('\n')
+            .context("invalid Git repository root")?;
+        let mut command = ProcessSpec::new("git");
+        command.args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "apply",
+            "--cached",
+            "--whitespace=nowarn",
+        ]);
+        if self.side == DiffSide::Staged {
+            command.arg("--reverse");
+        }
+        if !prefix.is_empty() {
+            command.arg(format!("--directory={prefix}"));
+        }
+        command
+            .arg("-")
+            .current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let output = cancellation
+            .output_mutation(&command, self.contents.as_bytes())
+            .context("cannot apply selected Git patch")?;
+        if !output.status.success() {
+            bail!(
+                "git apply: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Repository {
+    pub fn apply_patch(&self, request: PatchRequest, cancellation: &impl Execution) -> Result<()> {
+        IndexPatch::prepare(self, request, cancellation)?.apply(self, cancellation)
+    }
 }
