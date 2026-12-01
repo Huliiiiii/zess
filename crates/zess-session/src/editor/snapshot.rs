@@ -153,7 +153,8 @@ impl Session {
                 | commands::EditorCommand::New
                 | commands::EditorCommand::Exit
                 | commands::EditorCommand::ConfigReload
-                | commands::EditorCommand::Buffers,
+                | commands::EditorCommand::Buffers
+                | commands::EditorCommand::Theme,
             ) = NativeAction::resolve(name)?
         {
             let previous = std::mem::take(&mut self.client_state.message);

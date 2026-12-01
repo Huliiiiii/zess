@@ -1766,7 +1766,7 @@ impl Workbench {
                 self.documents.resolve(pane.buffer_id, keep_local)?;
             }
             _ => {
-                let target = if name == "exit" {
+                let target = if matches!(name, "exit" | "theme") {
                     self.view_target(state)?
                 } else {
                     self.target(state, None)?

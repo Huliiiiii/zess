@@ -17,7 +17,7 @@ use crossterm::{
     cursor::{Hide, MoveTo, SetCursorStyle, Show},
     event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
     queue,
-    style::{Attribute, Print, ResetColor, SetAttribute},
+    style::{Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor},
     terminal::{Clear, ClearType},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -1001,7 +1001,14 @@ impl<'a> TerminalRow<'a> {
 
     fn style(&self, span: &Span) -> TextStyle {
         let resolve = |role: &str| style::resolve_in(role, self.styles);
-        let base = span.base_style.as_deref().map(resolve).unwrap_or_default();
+        let mut base = self
+            .styles
+            .get("ui.background")
+            .cloned()
+            .unwrap_or_default();
+        if let Some(role) = span.base_style.as_deref() {
+            base = base.patch(&resolve(role));
+        }
         base.patch(&resolve(&span.style))
     }
 
@@ -1174,6 +1181,14 @@ impl TerminalRows {
     ) -> Result<()> {
         let same_size = self.size == (width, height);
         let same_styles = same_size && self.styles == *styles;
+        let background = styles
+            .get("ui.background")
+            .and_then(|style| style.background);
+        let previous_background = self
+            .styles
+            .get("ui.background")
+            .and_then(|style| style.background);
+        let background_changed = background != previous_background;
 
         for row in 0..height {
             let current_row = rows.get(usize::from(row));
@@ -1184,7 +1199,7 @@ impl TerminalRows {
 
             let current = TerminalRow::new(current_row, styles);
             let (end, columns) = current.fitted(width);
-            let (start, column, end, clear_tail) = if same_size {
+            let (start, column, end, repaint_tail) = if same_size {
                 let old = TerminalRow::new(old_row, &self.styles);
                 let (start, column) = current.unchanged_prefix(&old, width, same_styles);
                 let (old_end, old_columns) = old.fitted(width);
@@ -1193,13 +1208,13 @@ impl TerminalRows {
                 } else {
                     end
                 };
-                let clear_tail = columns < old_columns;
-                if start >= end && !clear_tail {
+                let repaint_tail = columns < old_columns || background_changed;
+                if start >= end && (!repaint_tail || columns == usize::from(width)) {
                     continue;
                 }
-                (start, column, end, clear_tail)
+                (start, column, end, repaint_tail)
             } else {
-                (0, 0, end, false)
+                (0, 0, end, background.is_some())
             };
 
             queue!(stdout, MoveTo(column, row))?;
@@ -1212,8 +1227,18 @@ impl TerminalRows {
                 )?;
             }
             current.write(stdout, start..end)?;
-            if clear_tail {
-                queue!(stdout, Clear(ClearType::UntilNewLine))?;
+            if repaint_tail && columns < usize::from(width) {
+                queue!(stdout, MoveTo(columns as u16, row))?;
+                if let Some(color) = background {
+                    queue!(
+                        stdout,
+                        SetBackgroundColor(style::color(color)),
+                        Print(" ".repeat(usize::from(width) - columns)),
+                        ResetColor
+                    )?;
+                } else {
+                    queue!(stdout, Clear(ClearType::UntilNewLine))?;
+                }
             }
         }
 
@@ -1249,6 +1274,7 @@ impl TerminalRows {
 struct TerminalFooter {
     left: String,
     right: Option<(u16, String)>,
+    style: Option<TextStyle>,
 }
 
 struct PresentedFrame {
@@ -2768,12 +2794,14 @@ fn clip_to_width(text: &str, maximum: usize) -> (&str, usize) {
 
 impl TerminalFooter {
     fn new(frame: &Frame, width: u16, on_prompt: bool, notice: Option<&str>) -> Self {
+        let style = frame.styles.get("status").cloned();
         if let Some(notice) = notice {
             return Self {
                 left: clip_to_width(&sanitize(notice), usize::from(width))
                     .0
                     .to_owned(),
                 right: None,
+                style,
             };
         }
 
@@ -2784,6 +2812,7 @@ impl TerminalFooter {
                     .0
                     .to_owned(),
                 right: None,
+                style,
             };
         }
 
@@ -2797,6 +2826,7 @@ impl TerminalFooter {
                 .0
                 .to_owned(),
             right,
+            style,
         }
     }
 }
@@ -2835,11 +2865,23 @@ fn render(
                     MoveTo(0, height - 1),
                     SetAttribute(Attribute::Reset),
                     ResetColor,
-                    Clear(ClearType::CurrentLine),
-                    Print(&footer.left)
+                    Clear(ClearType::CurrentLine)
                 )?;
+                if let Some(style) = &footer.style {
+                    style::apply(&mut stdout, style)?;
+                }
+                queue!(stdout, Print(&footer.left))?;
+                if footer.style.is_some() {
+                    let end = footer.right.as_ref().map_or(width, |(column, _)| *column);
+                    let padding =
+                        usize::from(end) - clip_to_width(&footer.left, usize::from(end)).1;
+                    queue!(stdout, Print(" ".repeat(padding)))?;
+                }
                 if let Some((column, pending)) = &footer.right {
                     queue!(stdout, MoveTo(*column, height - 1), Print(pending))?;
+                }
+                if footer.style.is_some() {
+                    queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
                 }
             }
 
