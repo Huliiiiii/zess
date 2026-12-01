@@ -21,6 +21,8 @@ use crate::{clip_to_width, sanitize};
 #[cfg(test)]
 mod tests;
 
+const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 pub struct ByteProgress {
     pub completed: u64,
     pub total: Option<u64>,
@@ -49,6 +51,54 @@ pub struct AuthenticationPrompt {
     pub kind: AuthenticationKind,
 }
 
+struct ActiveRequest<'a> {
+    active: Arc<AtomicBool>,
+    wake: &'a WakeSignal,
+}
+
+impl Drop for ActiveRequest<'_> {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        self.wake.signal();
+    }
+}
+
+struct ConnectionNotification {
+    message: String,
+    active: Arc<AtomicBool>,
+}
+
+enum AuthenticationInputKind {
+    Secret,
+    Visible,
+    Confirmation,
+}
+
+enum Interaction {
+    Sessions {
+        sessions: Vec<SessionCandidate>,
+        selected: usize,
+        reply: Sender<Option<SessionId>>,
+        active: Arc<AtomicBool>,
+    },
+    Authentication {
+        message: String,
+        kind: AuthenticationInputKind,
+        input: String,
+        reply: Sender<Option<String>>,
+        active: Arc<AtomicBool>,
+    },
+}
+
+impl Interaction {
+    fn active(&self) -> bool {
+        let active = match self {
+            Self::Sessions { active, .. } | Self::Authentication { active, .. } => active,
+        };
+        active.load(Ordering::Acquire)
+    }
+}
+
 /// Reports connection work and requests input without taking ownership of the terminal.
 #[derive(Clone)]
 pub struct ConnectionContext {
@@ -56,6 +106,7 @@ pub struct ConnectionContext {
     cancellation: CancellationToken,
     progress: Arc<Mutex<Option<ConnectionProgress>>>,
     requests: Sender<Interaction>,
+    notifications: Sender<ConnectionNotification>,
     wake: Arc<WakeSignal>,
 }
 
@@ -77,7 +128,10 @@ impl ConnectionContext {
     pub fn choose_session(&self, sessions: Vec<SessionCandidate>) -> Result<Option<SessionId>> {
         let (reply, receive) = mpsc::channel();
         let active = Arc::new(AtomicBool::new(true));
-        let _request = ActiveRequest(active.clone());
+        let _request = ActiveRequest {
+            active: active.clone(),
+            wake: &self.wake,
+        };
         self.requests.send(Interaction::Sessions {
             sessions,
             selected: 0,
@@ -95,14 +149,33 @@ impl ConnectionContext {
     /// An authentication broker can also cancel its own outstanding prompt on shutdown.
     pub fn authenticate_with_cancellation(
         &self,
-        prompt: AuthenticationPrompt,
+        AuthenticationPrompt { message, kind }: AuthenticationPrompt,
         cancellation: &dyn Cancellation,
     ) -> Result<Option<String>> {
-        let (reply, receive) = mpsc::channel();
         let active = Arc::new(AtomicBool::new(true));
-        let _request = ActiveRequest(active.clone());
+        let _request = ActiveRequest {
+            active: active.clone(),
+            wake: &self.wake,
+        };
+        let kind = match kind {
+            AuthenticationKind::Information => {
+                self.notifications
+                    .send(ConnectionNotification { message, active })?;
+                self.wake.signal();
+                loop {
+                    self.cancellation.check()?;
+                    cancellation.check()?;
+                    thread::sleep(CANCELLATION_POLL_INTERVAL);
+                }
+            }
+            AuthenticationKind::Secret => AuthenticationInputKind::Secret,
+            AuthenticationKind::Visible => AuthenticationInputKind::Visible,
+            AuthenticationKind::Confirmation => AuthenticationInputKind::Confirmation,
+        };
+        let (reply, receive) = mpsc::channel();
         self.requests.send(Interaction::Authentication {
-            prompt,
+            message,
+            kind,
             input: String::new(),
             reply,
             active,
@@ -115,44 +188,12 @@ impl ConnectionContext {
         loop {
             self.cancellation.check()?;
             cancellation.check()?;
-            match reply.recv_timeout(Duration::from_millis(20)) {
+            match reply.recv_timeout(CANCELLATION_POLL_INTERVAL) {
                 Ok(value) => return Ok(value),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => anyhow::bail!("connection input was closed"),
             }
         }
-    }
-}
-
-struct ActiveRequest(Arc<AtomicBool>);
-
-impl Drop for ActiveRequest {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-enum Interaction {
-    Sessions {
-        sessions: Vec<SessionCandidate>,
-        selected: usize,
-        reply: Sender<Option<SessionId>>,
-        active: Arc<AtomicBool>,
-    },
-    Authentication {
-        prompt: AuthenticationPrompt,
-        input: String,
-        reply: Sender<Option<String>>,
-        active: Arc<AtomicBool>,
-    },
-}
-
-impl Interaction {
-    fn active(&self) -> bool {
-        let active = match self {
-            Self::Sessions { active, .. } | Self::Authentication { active, .. } => active,
-        };
-        active.load(Ordering::Acquire)
     }
 }
 
@@ -162,6 +203,7 @@ pub struct ConnectionTask<T> {
     result: Receiver<T>,
     context: ConnectionContext,
     requests: Receiver<Interaction>,
+    notifications: Receiver<ConnectionNotification>,
 }
 
 impl<T: Send + 'static> ConnectionTask<T> {
@@ -171,12 +213,14 @@ impl<T: Send + 'static> ConnectionTask<T> {
         work: impl FnOnce(&ConnectionContext) -> T + Send + 'static,
     ) -> Result<Self> {
         let (send, requests) = mpsc::channel();
+        let (notify, notifications) = mpsc::channel();
         let (send_result, result) = mpsc::channel();
         let context = ConnectionContext {
             session_id,
             cancellation: CancellationToken::new(),
             progress: Arc::new(Mutex::new(None)),
             requests: send,
+            notifications: notify,
             wake,
         };
         let worker_context = context.clone();
@@ -192,6 +236,7 @@ impl<T: Send + 'static> ConnectionTask<T> {
             result,
             context,
             requests,
+            notifications,
         })
     }
 
@@ -199,6 +244,9 @@ impl<T: Send + 'static> ConnectionTask<T> {
         if let Some(progress) = self.context.progress.lock().unwrap().take() {
             page.progress = progress;
         }
+        page.notifications.extend(self.notifications.try_iter());
+        page.notifications
+            .retain(|notification| !page.cancelling && notification.active.load(Ordering::Acquire));
         if page
             .interaction
             .as_ref()
@@ -248,6 +296,7 @@ pub struct ConnectionPage {
     pub(crate) failed: bool,
     pub(crate) cancelling: bool,
     interaction: Option<Interaction>,
+    notifications: Vec<ConnectionNotification>,
     animation: usize,
     scroll: usize,
 }
@@ -263,6 +312,7 @@ impl ConnectionPage {
             failed: false,
             cancelling: false,
             interaction: None,
+            notifications: Vec::new(),
             animation: 0,
             scroll: 0,
         }
@@ -272,6 +322,10 @@ impl ConnectionPage {
         self.interaction.is_some()
     }
 
+    pub(crate) fn needs_attention(&self) -> bool {
+        self.awaiting_input() || !self.notifications.is_empty()
+    }
+
     pub(crate) fn reset(&mut self) {
         self.progress = ConnectionProgress {
             message: String::new(),
@@ -279,12 +333,14 @@ impl ConnectionPage {
         };
         self.failed = false;
         self.interaction = None;
+        self.notifications.clear();
         self.scroll = 0;
     }
 
     pub fn cancel(&mut self) {
         self.cancelling = true;
         self.interaction = None;
+        self.notifications.clear();
     }
 
     pub fn event(&mut self, event: &Event) -> bool {
@@ -307,14 +363,7 @@ impl ConnectionPage {
             return false;
         };
         if let Event::Paste(text) = event {
-            if let Interaction::Authentication { input, prompt, .. } = interaction
-                && matches!(
-                    prompt.kind,
-                    AuthenticationKind::Secret
-                        | AuthenticationKind::Visible
-                        | AuthenticationKind::Confirmation
-                )
-            {
+            if let Interaction::Authentication { input, .. } = interaction {
                 input.extend(text.chars().filter(|c| !c.is_control()));
             }
             return true;
@@ -346,21 +395,16 @@ impl ConnectionPage {
                 false
             }
             Interaction::Authentication {
-                prompt,
-                input,
-                reply,
-                ..
+                kind, input, reply, ..
             } => match key.code {
                 KeyCode::Enter => {
-                    let answer = match prompt.kind {
-                        AuthenticationKind::Information => return true,
-                        AuthenticationKind::Confirmation if input == "yes" || input == "no" => {
-                            Some(std::mem::take(input))
-                        }
-                        AuthenticationKind::Confirmation => return true,
-                        _ => Some(std::mem::take(input)),
-                    };
-                    let _ = reply.send(answer);
+                    if matches!(kind, AuthenticationInputKind::Confirmation)
+                        && input != "yes"
+                        && input != "no"
+                    {
+                        return true;
+                    }
+                    let _ = reply.send(Some(std::mem::take(input)));
                     true
                 }
                 KeyCode::Backspace => {
@@ -374,9 +418,7 @@ impl ConnectionPage {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    if !matches!(prompt.kind, AuthenticationKind::Information) {
-                        input.push(character);
-                    }
+                    input.push(character);
                     false
                 }
                 _ => false,
@@ -443,17 +485,20 @@ impl ConnectionPage {
                     }
                     "Up/Down select · Enter connect · Esc/Ctrl-c cancel"
                 }
-                Interaction::Authentication { prompt, input, .. } => {
-                    lines.push(prompt.message.clone());
-                    if !matches!(prompt.kind, AuthenticationKind::Information) {
-                        lines.push(match prompt.kind {
-                            AuthenticationKind::Secret => "*".repeat(input.graphemes(true).count()),
-                            _ => input.clone(),
-                        });
-                    }
-                    if matches!(prompt.kind, AuthenticationKind::Information) {
-                        "Esc/Ctrl-c cancel"
-                    } else if matches!(prompt.kind, AuthenticationKind::Confirmation) {
+                Interaction::Authentication {
+                    message,
+                    kind,
+                    input,
+                    ..
+                } => {
+                    lines.push(message.clone());
+                    lines.push(match kind {
+                        AuthenticationInputKind::Secret => {
+                            "*".repeat(input.graphemes(true).count())
+                        }
+                        _ => input.clone(),
+                    });
+                    if matches!(kind, AuthenticationInputKind::Confirmation) {
                         "Type yes or no · Enter submit · Esc/Ctrl-c cancel"
                     } else {
                         "Enter submit · Esc/Ctrl-c cancel"
@@ -465,6 +510,14 @@ impl ConnectionPage {
         } else {
             "Esc/Ctrl-c cancel"
         };
+        if !self.notifications.is_empty() {
+            lines.push(String::new());
+            lines.extend(
+                self.notifications
+                    .iter()
+                    .map(|notice| notice.message.clone()),
+            );
+        }
         let mut frame = previous.cloned().unwrap_or_default();
         frame.width = width;
         frame.height = height;
