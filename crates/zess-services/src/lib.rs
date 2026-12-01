@@ -19,7 +19,9 @@ pub use mutations::FileMutationTask;
 mod patches;
 pub use patches::{DocumentStageTask, PatchTask};
 mod query;
-pub use query::{QueryPoll, QueryRequest, QueryResult, SearchCursor, SearchMatch, StatusProgress};
+pub use query::{
+    FileRead, QueryPoll, QueryRequest, QueryResult, SearchCursor, SearchMatch, StatusProgress,
+};
 mod jobs;
 mod search;
 mod watcher;

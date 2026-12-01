@@ -1,5 +1,5 @@
 use super::*;
-use zess_services::{QueryPoll, QueryResult};
+use zess_services::{FileRead, QueryPoll, QueryResult};
 
 pub(super) struct FileWatch {
     path: PathBuf,
@@ -66,14 +66,20 @@ impl FileWatch {
                     QueryPoll::Ready(result) => {
                         self.reload = Reload::Idle;
                         match result {
-                            Ok(QueryResult::FileRead {
-                                target,
-                                text: contents,
-                            }) => {
-                                let before = text.version();
-                                text.reload_contents(target, &contents);
-                                Ok(before != text.version())
-                            }
+                            Ok(QueryResult::FileRead { file }) => match file {
+                                FileRead::Missing { message } => {
+                                    anyhow::ensure!(!text.has_saved_file_snapshot(), "{message}");
+                                    Ok(false)
+                                }
+                                FileRead::Present {
+                                    target,
+                                    text: contents,
+                                } => {
+                                    let before = text.version();
+                                    text.reload_contents(target, &contents);
+                                    Ok(before != text.version())
+                                }
+                            },
                             Ok(_) => bail!("file read returned an unexpected result"),
                             Err(error) => bail!(error),
                         }

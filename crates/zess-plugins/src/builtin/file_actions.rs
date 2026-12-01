@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use zess_plugin::{
     HostRequest, OperationCompletion, OperationResult, PluginInput, PluginOutput, PluginRegistrar,
 };
-use zess_services::{QueryRequest, QueryResult};
+use zess_services::{FileRead, QueryRequest, QueryResult};
 
 use super::{Event, Services, browser::Task};
 
@@ -266,10 +266,13 @@ impl Yank {
                     values,
                 } => {
                     let value = match task.poll()? {
-                        Some(QueryResult::FileRead { text, .. }) => {
-                            ensure!(!text.contains('\0'), "Cannot yank binary file contents");
-                            text
-                        }
+                        Some(QueryResult::FileRead { file }) => match file {
+                            FileRead::Missing { message } => bail!(message),
+                            FileRead::Present { text, .. } => {
+                                ensure!(!text.contains('\0'), "Cannot yank binary file contents");
+                                text
+                            }
+                        },
                         Some(QueryResult::Snapshot { snapshot }) => snapshot.text,
                         Some(QueryResult::Diff { text, .. }) => text,
                         Some(QueryResult::Unsupported { message }) => bail!("{message}"),
