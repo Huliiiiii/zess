@@ -49,7 +49,7 @@ struct Subscription {
     view: ViewId,
     text_source: Option<BufferId>,
     text_version: Option<u64>,
-    config_generation: u64,
+    initialized_generation: Option<u64>,
     input: PageInput,
     options: serde_json::Map<String, Value>,
     watches: Vec<(QueryWatch, Observation)>,
@@ -361,6 +361,14 @@ impl Session {
         restore_filter: bool,
         selection: Option<ItemSelection>,
     ) -> Result<()> {
+        if event == "init" {
+            self.client_state
+                .resources
+                .active
+                .get_mut(&id)
+                .unwrap()
+                .initialized_generation = None;
+        }
         let start = self.client_state.resources.updates.len();
         self.dispatch_page(id, event, argument)?;
         if restore_filter {
@@ -407,6 +415,12 @@ impl Session {
                 }
             }
         }
+        self.client_state
+            .resources
+            .active
+            .get_mut(&id)
+            .unwrap()
+            .initialized_generation = Some(self.generation);
         Ok(())
     }
 
@@ -446,12 +460,11 @@ impl Session {
             .is_some_and(|runtime| runtime.is_native_buffer(&source.kind));
         let (page, event, restore_filter) =
             if let Some(mut page) = self.client_state.resources.inactive.remove(&page_id) {
-                let reinitialize = !native && page.config_generation != self.generation;
+                let reinitialize = !native && page.initialized_generation != Some(self.generation);
                 let restore_filter =
                     page.input.filter != input.filter || (reinitialize && input.filter.is_some());
                 page.input = input;
                 let event = if reinitialize { "init" } else { "view_entered" };
-                page.config_generation = self.generation;
                 (page, event, restore_filter)
             } else {
                 let mut existing = self
@@ -470,7 +483,7 @@ impl Session {
                             && model.text_source == text_source,
                         "split source does not match the new page"
                     );
-                    if !native && model.config_generation != self.generation {
+                    if !native && model.initialized_generation != Some(self.generation) {
                         (
                             model.buffer,
                             "init",
@@ -510,7 +523,7 @@ impl Session {
                         view: self.id(),
                         text_source,
                         text_version: None,
-                        config_generation: self.generation,
+                        initialized_generation: None,
                         input,
                         options,
                         watches: Vec::new(),
@@ -1165,7 +1178,6 @@ impl Session {
         let mut failure = None;
         for id in ids {
             let page = self.client_state.resources.active.get_mut(&id).unwrap();
-            page.config_generation = self.generation;
             let generation = page.input.generation;
             let result = if self
                 .scripts

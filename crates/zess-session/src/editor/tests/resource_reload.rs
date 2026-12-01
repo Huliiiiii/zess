@@ -194,6 +194,93 @@ fn reload_reports_page_initialization_failure_after_installing_the_configuration
 }
 
 #[test]
+fn reopening_a_retained_page_retries_initialization_after_a_failed_reload() {
+    let root = Fixture::new();
+    let source = r#"
+require-builtin zess/filter
+require "zess/buffer"
+define fail-next-init #f
+register-buffer "retry-init"
+  lambda : input
+    let*
+      : event : input-event input
+        view : buffer-input-view input
+      when (and fail-next-init (equal? event "init"))
+        set! fail-next-init #f
+        error "initialization rejected once"
+      let*
+        : filter : if (equal? event "init") "" view
+        when (and (string? filter) (equal? event "filter_changed"))
+          set! filter : query-text : input-query input
+        buffer-result null filter null
+          buffer-output
+            buffer-display (if (string? filter) "Ready" "Uninitialized") ""
+              if (equal? filter "matched")
+                list
+                  display-row "first" "First match" "" 0
+                  display-row "second" "Second match" "" 0
+                list : display-row "first" "First match" "" 0
+              . #f ""
+            . #f '()
+"#;
+    let config = root.write("init.w", source);
+    let mut session = Session::new(root.0.clone(), &[], Some(config.clone())).unwrap();
+    let mut input = page_input();
+    input.filter = Some(PageFilter {
+        kind: FilterKind::Plain,
+        text: "matched".into(),
+    });
+    input.selection = ItemSelection {
+        primary: Some("second".into()),
+        selected: vec!["second".into()],
+        anchor: Some("second".into()),
+    };
+    let initial = subscribe(&mut session, 1, 1, "retry-init", input.clone());
+    let metadata = initial
+        .iter()
+        .find_map(|update| update.metadata.as_ref())
+        .unwrap();
+
+    fs::write(
+        &config,
+        source.replace("define fail-next-init #f", "define fail-next-init #t"),
+    )
+    .unwrap();
+    let error = session.command("config-reload").unwrap_err();
+    assert!(format!("{error:#}").contains("initialization rejected once"));
+    session.handle_resource(ResourceRequest::Release { subscription_id: 1 });
+
+    let reopened = subscribe(&mut session, 2, 1, "retry-init", input.clone());
+    let display = reopened
+        .iter()
+        .rev()
+        .find_map(|update| update.output.display.as_ref())
+        .unwrap();
+    assert_eq!(display.title, "Ready");
+    assert_eq!(
+        display
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert_eq!(
+        reopened
+            .iter()
+            .rev()
+            .find_map(|update| update.output.selection.as_ref()),
+        Some(&input.selection)
+    );
+    let reopened_metadata = reopened
+        .iter()
+        .find_map(|update| update.metadata.as_ref())
+        .unwrap();
+    assert_eq!(reopened_metadata.buffer_id, metadata.buffer_id);
+    assert_eq!(reopened_metadata.view_id, metadata.view_id);
+}
+
+#[test]
 fn native_file_drafts_survive_reload_and_prevent_changing_their_backend() {
     let root = Fixture::new();
     let config = root.write("init.w", "");
