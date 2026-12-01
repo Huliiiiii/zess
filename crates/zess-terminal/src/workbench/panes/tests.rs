@@ -1,9 +1,10 @@
 use hegel::{TestCase, generators as gs};
 use zess_plugin::{CommandImplementation, PluginRegistrar, Registry};
 use zess_protocol::{
-    BufferSummary, ClientMessage, ClientWorkspace,
+    BufferSummary, ClientMessage, ClientWorkspace, TextRange,
     document::{DocumentRequest, DocumentSnapshot},
     resource::{PageDocument, PageSplit, ResourceEvent, ResourceRequest},
+    workspace_view::DocumentView,
 };
 use zess_ui::{Display, DisplayRow, Frame};
 
@@ -712,6 +713,63 @@ fn a_document_opened_from_an_unfocused_page_uses_its_own_pane() {
                 ClientMessage::Resource { request: ResourceRequest::Discard { page_id: discarded } }
                     if *discarded == page_id
             ))
+    );
+}
+
+#[test]
+fn restoring_a_view_after_document_shrink_preserves_its_positions_within_the_document() {
+    let state = state();
+    let saved = WorkspaceView {
+        text_panes: Some(DocumentPanes::new(1, 7)),
+        documents: vec![DocumentView {
+            buffer_id: 7,
+            view_id: 1,
+            state: DocumentViewState {
+                ranges: vec![
+                    TextRange { anchor: 2, head: 3 },
+                    TextRange { anchor: 7, head: 9 },
+                    TextRange {
+                        anchor: 10,
+                        head: 10,
+                    },
+                    TextRange {
+                        anchor: 13,
+                        head: 13,
+                    },
+                ],
+                primary: 3,
+                mode: "select".into(),
+                scroll: 1,
+                horizontal_scroll: 2,
+            },
+        }],
+        ..Default::default()
+    };
+    let mut workbench = Workbench::default();
+    workbench.restore(&saved, &state).unwrap();
+    workbench.synchronize(&state);
+    let effects = workbench
+        .apply_document(snapshot(7, "é\nabcd\n猫"), &state)
+        .unwrap();
+
+    assert!(effects.is_empty());
+    assert_eq!(
+        workbench.workspace_view(&state).documents,
+        [DocumentView {
+            buffer_id: 7,
+            view_id: 1,
+            state: DocumentViewState {
+                ranges: vec![
+                    TextRange { anchor: 2, head: 3 },
+                    TextRange { anchor: 7, head: 8 },
+                    TextRange { anchor: 8, head: 8 },
+                ],
+                primary: 2,
+                mode: "select".into(),
+                scroll: 1,
+                horizontal_scroll: 2,
+            },
+        }]
     );
 }
 
