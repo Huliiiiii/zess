@@ -350,6 +350,7 @@ impl Session {
             .view_key_context(id)
             .0
             .into_iter()
+            .filter(|scope| *scope != zess_protocol::DEFINITION_KEY_SCOPE)
             .map(str::to_owned)
             .collect();
         let command_buffer_kind = self.command_buffer_kind(id).map(str::to_owned);
@@ -757,7 +758,12 @@ impl Session {
                             false,
                         ),
                     };
-                    zess_protocol::BufferSummary { id, kind, modified }
+                    zess_protocol::BufferSummary {
+                        id,
+                        kind,
+                        modified,
+                        definition_supported: self.language_servers.supports_definition(id),
+                    }
                 })
                 .collect(),
             workspace: self.client_state.client_workspace.clone(),

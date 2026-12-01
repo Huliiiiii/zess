@@ -71,6 +71,12 @@ enum PromptTarget {
     },
 }
 
+struct DefinitionJump {
+    pane: DocumentPane,
+    position: usize,
+    version: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Workbench {
     pub(super) editor: ClientEditor,
@@ -91,6 +97,7 @@ pub(super) struct Workbench {
     discarding_scratch: BTreeMap<u64, u64>,
     page_document: Option<DocumentLayer>,
     initial_lines: BTreeMap<(u64, u64), usize>,
+    definition_jump: Option<DefinitionJump>,
     prompt: Option<PromptTarget>,
     clipboard: Option<(TextTarget, ClipboardRead)>,
     draft: Option<Draft>,
@@ -110,6 +117,13 @@ fn is_document(state: &SessionSnapshot, buffer: u64) -> bool {
         summary.id == buffer
             && matches!(summary.kind, BufferKind::Text { .. } | BufferKind::Snapshot)
     })
+}
+
+fn supports_definition(state: &SessionSnapshot, buffer: u64) -> bool {
+    state
+        .buffers
+        .iter()
+        .any(|summary| summary.id == buffer && summary.definition_supported)
 }
 
 fn position(view: &ViewSnapshot) -> Option<DocumentViewState> {
@@ -258,6 +272,11 @@ impl Workbench {
                 .map(|view| view.key_scopes.clone())
                 .filter(|scopes| !scopes.is_empty())
                 .unwrap_or_else(|| vec!["global".into(), "text".into()]);
+            if supports_definition(state, pane.buffer_id)
+                && let Some(index) = scopes.iter().position(|scope| scope == "text")
+            {
+                scopes.insert(index + 1, zess_protocol::DEFINITION_KEY_SCOPE.into());
+            }
             if self.active_git_comparison() {
                 scopes.push("git-diff-editor".into());
             } else if self.git_gutter_is_ready(pane) {
@@ -545,7 +564,7 @@ impl Workbench {
     }
 
     pub(super) fn workspace_view_ready(&self) -> bool {
-        self.positions.is_empty() && self.initial_lines.is_empty()
+        self.positions.is_empty() && self.initial_lines.is_empty() && self.definition_jump.is_none()
     }
 
     pub(super) fn workspace_view(&self, _state: &SessionSnapshot) -> WorkspaceView {
@@ -663,6 +682,67 @@ impl Workbench {
         self.discard_unused_scratch(previous.buffer_id, buffer_id, state)
     }
 
+    fn apply_definition_jump(&mut self, state: &SessionSnapshot) -> Result<()> {
+        let Some(jump) = self.definition_jump.take() else {
+            return Ok(());
+        };
+        if self.active_document(state) != Some(jump.pane) {
+            return Ok(());
+        }
+        let DocumentPane { buffer_id, view_id } = jump.pane;
+        match self.documents.synchronized_version(buffer_id) {
+            Some(version) if version == jump.version => {
+                self.documents.edit(buffer_id, view_id, |doc| {
+                    doc.select_at(view_id, jump.position, false);
+                    Ok(TextEffect::default())
+                })?;
+            }
+            Some(version) if version > jump.version => {}
+            _ => self.definition_jump = Some(jump),
+        }
+        Ok(())
+    }
+
+    pub(super) fn definition_found(
+        &mut self,
+        source_buffer_id: u64,
+        source_version: u64,
+        buffer_id: u64,
+        position: usize,
+        version: u64,
+        state: &SessionSnapshot,
+    ) -> Result<Option<Effect>> {
+        let Some(source) = self
+            .active_document(state)
+            .filter(|pane| pane.buffer_id == source_buffer_id)
+        else {
+            return Ok(None);
+        };
+        if self.documents.synchronized_version(source_buffer_id) != Some(source_version) {
+            return Ok(None);
+        }
+        let effect = if buffer_id == source_buffer_id {
+            None
+        } else {
+            self.document_opened(source.view_id, buffer_id, state)
+        };
+        let pane = DocumentPane {
+            buffer_id,
+            view_id: source.view_id,
+        };
+        self.definition_jump = Some(DefinitionJump {
+            pane,
+            position,
+            version,
+        });
+        self.apply_definition_jump(state)?;
+        Ok(effect)
+    }
+
+    pub(super) fn cancel_definition_jump(&mut self) {
+        self.definition_jump = None;
+    }
+
     pub(super) fn scratch_discard_result(&mut self, buffer_id: u64) {
         self.discarding_scratch.remove(&buffer_id);
     }
@@ -685,6 +765,7 @@ impl Workbench {
     }
 
     pub(super) fn reconnect(&mut self) {
+        self.cancel_definition_jump();
         self.documents.reconnect();
         self.pages.clear_cache();
         if matches!(
@@ -774,6 +855,7 @@ impl Workbench {
                 self.initial_lines.insert((buffer, view), line);
             }
         }
+        self.apply_definition_jump(state)?;
         if let Some(pane) = close
             && (self.pages.live_document() == Some(pane)
                 || self
@@ -1543,6 +1625,22 @@ impl Workbench {
             anyhow::bail!("{notice}");
         }
         match name {
+            zess_protocol::GOTO_DEFINITION_COMMAND => {
+                let pane = doc.context("definitions require an editable file buffer")?;
+                ensure!(
+                    supports_definition(state, pane.buffer_id),
+                    "no language server supports definitions for this document"
+                );
+                let (row, column) = self
+                    .documents
+                    .definition_source(pane)
+                    .context("document has not loaded")?;
+                effects.push(Effect::Command(CommandAction::GotoDefinition {
+                    buffer_id: pane.buffer_id,
+                    row,
+                    column,
+                }));
+            }
             "open" | "new"
                 if let Some(pane) = self.active_pane()
                     && (host_view(state).is_none() || self.host_document.is_some()) =>

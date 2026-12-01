@@ -121,6 +121,7 @@ impl Session {
         );
         text.save(path.as_deref())?;
         let saved = text.document_version();
+        self.language_server_saved(buffer);
         self.services.borrow_mut().invalidate_fs();
         if let Err(error) = self.rebind_file_watch(buffer) {
             self.client_state.message = format!("buffer saved; file watch: {error:#}");

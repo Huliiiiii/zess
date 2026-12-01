@@ -832,6 +832,9 @@ impl TextBuffer {
     pub fn text(&self) -> String {
         self.rope.to_string()
     }
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
     pub fn modified(&self) -> bool {
         self.history_revision() != self.saved_revision || self.has_pending_history()
     }

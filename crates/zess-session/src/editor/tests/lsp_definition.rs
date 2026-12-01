@@ -1,0 +1,410 @@
+use std::{
+    process::Output,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use zess_platform::{
+    Cancellation, NativeFileSystem, NativeWatchBackend, OutputMode, OwnedProcess, ProcessError,
+    ProcessRunner, ProcessSpec, SystemProcessRunner,
+};
+use zess_protocol::{CommandAction, CommandOutcome, document::DocumentChange};
+
+use super::*;
+
+struct DefinitionServer {
+    script: PathBuf,
+    launches: AtomicUsize,
+}
+
+impl ProcessRunner for DefinitionServer {
+    fn output(
+        &self,
+        spec: &ProcessSpec,
+        input: Option<&[u8]>,
+        cancellation: &dyn Cancellation,
+    ) -> std::result::Result<Output, ProcessError> {
+        SystemProcessRunner.output(spec, input, cancellation)
+    }
+
+    fn spawn(&self, spec: &ProcessSpec) -> std::result::Result<OwnedProcess, ProcessError> {
+        assert_eq!(spec.program, "rust-analyzer");
+        let launch = self.launches.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut command = ProcessSpec::new("python3");
+        command
+            .arg(&self.script)
+            .arg(launch.to_string())
+            .current_dir(spec.cwd.as_ref().unwrap());
+        command.stderr = OutputMode::Discard;
+        SystemProcessRunner.spawn(&command)
+    }
+}
+
+const SERVER_PROTOCOL: &str = r#"
+import json
+from pathlib import Path
+import sys
+
+def receive():
+    length = None
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            break
+        name, value = line.decode("ascii").split(":", 1)
+        if name.lower() == "content-length":
+            length = int(value)
+    if length is None:
+        raise EOFError
+    return json.loads(sys.stdin.buffer.read(length))
+
+def respond(request, result):
+    body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    sys.stdout.buffer.flush()
+"#;
+
+const DEFINITION_SERVER: &str = r#"
+try:
+    init = receive()
+    root = Path.cwd()
+    assert init["method"] == "initialize"
+    assert init["params"]["rootUri"] == root.as_uri()
+    assert (root / "Cargo.toml").is_file()
+    respond(init, {"capabilities": {
+        "textDocumentSync": {"openClose": True, "change": 2},
+        "definitionProvider": True,
+    }})
+    assert receive()["method"] == "initialized"
+    opened = receive()
+    assert opened["method"] == "textDocument/didOpen"
+    doc = opened["params"]["textDocument"]
+    uri = (root / "src/main.rs").as_uri()
+    assert doc["uri"] == uri
+    assert doc["languageId"] == "rust"
+    assert doc["text"] == "// a🦀foo()\n"
+    changed = receive()
+    assert changed["method"] == "textDocument/didChange"
+    params = changed["params"]
+    assert params["textDocument"]["version"] > doc["version"]
+    assert params["contentChanges"] == [{
+        "text": "// a🦀name()\n",
+        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+    }]
+    definition = receive()
+    assert definition["method"] == "textDocument/definition"
+    assert definition["params"] == {
+        "textDocument": {"uri": uri},
+        "position": {"line": 0, "character": 6},
+    }
+    respond(definition, [{
+        "targetUri": (root / "src/target def.rs").as_uri(),
+        "targetRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 9}},
+        "targetSelectionRange": {"start": {"line": 1, "character": 5}, "end": {"line": 1, "character": 9}},
+    }])
+    while True:
+        request = receive()
+        if request["method"] == "shutdown":
+            respond(request, None)
+        if request["method"] == "exit":
+            break
+except EOFError:
+    pass
+except AssertionError:
+    import traceback
+    Path("server-error").write_text(traceback.format_exc())
+    raise
+"#;
+
+const RESTARTING_SERVER: &str = r#"
+try:
+    respond(receive(), {"capabilities": {
+        "textDocumentSync": {"openClose": True, "change": 2},
+        "definitionProvider": True,
+    }})
+    assert receive()["method"] == "initialized"
+    documents = set()
+    while True:
+        request = receive()
+        method = request["method"]
+        if method == "textDocument/didOpen":
+            documents.add(request["params"]["textDocument"]["uri"])
+        elif method == "textDocument/definition":
+            uri = request["params"]["textDocument"]["uri"]
+            assert uri in documents
+            if sys.argv[1] == "1":
+                break
+            position = {"line": 0, "character": 1}
+            respond(request, {"uri": uri, "range": {"start": position, "end": position}})
+        elif method == "shutdown":
+            respond(request, None)
+        elif method == "exit":
+            break
+except EOFError:
+    pass
+"#;
+
+#[cfg(unix)]
+#[test]
+fn user_language_settings_select_the_file_language_and_launch_its_server() {
+    const CHILD: &str = "ZESS_TEST_USER_LANGUAGE_SETTINGS";
+    if std::env::var_os(CHILD).is_none() {
+        let fixture = Fixture::new();
+        let config = fixture.0.join("config/zess");
+        fs::create_dir_all(&config).unwrap();
+        let script = fixture.write(
+            "custom-server.py",
+            &format!(
+                "{SERVER_PROTOCOL}{}",
+                r#"
+assert sys.argv[1:] == ["argument with spaces"]
+respond(receive(), {"capabilities": {
+    "textDocumentSync": {"openClose": True, "change": 2},
+    "definitionProvider": True,
+}})
+assert receive()["method"] == "initialized"
+opened = receive()
+assert opened["method"] == "textDocument/didOpen"
+assert opened["params"]["textDocument"]["languageId"] == "custom-rust"
+Path("server-opened").touch()
+while True:
+    request = receive()
+    if request["method"] == "shutdown":
+        respond(request, None)
+    if request["method"] == "exit":
+        break
+"#
+            ),
+        );
+        let settings = format!(
+            r#"
+            [[language]]
+            name = "rust"
+            file-types = ["zess-test-rust"]
+            language-id = "custom-rust"
+
+            [language-server.rust-analyzer]
+            command = "python3"
+            args = [{}, "argument with spaces"]
+            "#,
+            serde_json::to_string(script.to_str().unwrap()).unwrap()
+        );
+        fs::write(config.join("languages.toml"), settings).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "editor::tests::lsp_definition::user_language_settings_select_the_file_language_and_launch_its_server",
+            ])
+            .env(CHILD, &fixture.0)
+            .env("XDG_CONFIG_HOME", config.parent().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let workspace = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    let source = workspace.join("main.zess-test-rust");
+    fs::write(&source, "fn main() {}\n").unwrap();
+    let mut session = Session::new(workspace.clone(), &[source], None).unwrap();
+    let buffer = session.snapshot().workspace.current.unwrap();
+    assert_eq!(
+        session.document(buffer).unwrap().language_id(),
+        Some("rust")
+    );
+    let local =
+        zess_text::TextBuffer::new_with_path("fn main() {}\n", Path::new("main.zess-test-rust"));
+    assert_eq!(local.language_id(), Some("rust"));
+    wait_until(&mut session, |_| workspace.join("server-opened").is_file());
+}
+
+#[test]
+fn definitions_use_the_current_document_and_the_servers_selection_range() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.0.join("project/src")).unwrap();
+    fixture.write("project/Cargo.toml", "");
+    let source = fixture.write("project/src/main.rs", "// a🦀foo()\n");
+    let target = fixture.write(
+        "project/src/target def.rs",
+        "header\n// 🐱name declared here\n",
+    );
+    let script = fixture.write(
+        "server.py",
+        &format!("{SERVER_PROTOCOL}{DEFINITION_SERVER}"),
+    );
+    let services = NativeServices::with_backends(
+        fixture.0.clone(),
+        Arc::new(NativeFileSystem),
+        Arc::new(DefinitionServer {
+            script,
+            launches: AtomicUsize::new(0),
+        }),
+        Arc::new(NativeWatchBackend),
+    )
+    .unwrap();
+    let mut session = Session::with_services(fixture.0.clone(), &[source], None, services).unwrap();
+    let buffer = session.snapshot().workspace.current.unwrap();
+    let binding = |session: &Session| {
+        let (scopes, mode) = session.key_context();
+        session
+            .scripts
+            .as_ref()
+            .unwrap()
+            .resolve_keys(&scopes, mode, &["g".into(), "d".into()])
+    };
+
+    assert!(
+        !session
+            .snapshot()
+            .buffers
+            .iter()
+            .find(|summary| summary.id == buffer)
+            .unwrap()
+            .definition_supported
+    );
+    assert!(matches!(binding(&session), KeyResolution::Unbound));
+    wait_until(&mut session, |session| {
+        session
+            .snapshot()
+            .buffers
+            .iter()
+            .any(|summary| summary.id == buffer && summary.definition_supported)
+    });
+    assert!(
+        matches!(binding(&session), KeyResolution::Command(command) if command == zess_protocol::GOTO_DEFINITION_COMMAND)
+    );
+    session
+        .edit_document(
+            buffer,
+            &[DocumentChange {
+                start: 5,
+                end: 8,
+                insert: "name".into(),
+            }],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        session.begin_operation(
+            "definition",
+            &CommandAction::GotoDefinition {
+                buffer_id: buffer,
+                row: 0,
+                column: 5,
+            }
+        ),
+        None
+    );
+
+    wait_until(&mut session, |session| {
+        !session.client_state.operation_completions.is_empty()
+    });
+    let outcomes = session.take_operation_completions();
+    let expected_error =
+        fs::read_to_string(fixture.0.join("project/server-error")).unwrap_or_default();
+    let [
+        (
+            _,
+            CommandOutcome::DefinitionFound {
+                source_buffer_id,
+                source_version,
+                buffer_id,
+                position,
+                version,
+            },
+        ),
+    ] = outcomes.as_slice()
+    else {
+        panic!("expected a definition location, got {outcomes:?}\n{expected_error}");
+    };
+    assert_eq!(*source_buffer_id, buffer);
+    assert_eq!(
+        *source_version,
+        session.document(buffer).unwrap().document_version()
+    );
+    let text = session.document(*buffer_id).unwrap();
+    assert_eq!(text.path(), Some(target.canonicalize().unwrap().as_path()));
+    assert_eq!(*position, "header\n// 🐱".chars().count());
+    assert_eq!(*version, text.document_version());
+}
+
+#[test]
+fn attaching_a_document_restores_definitions_after_the_server_exits() {
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", "");
+    let source = fixture.write("main.rs", "fn main() {}\n");
+    fixture.write("other.rs", "fn other() {}\n");
+    let script = fixture.write(
+        "server.py",
+        &format!("{SERVER_PROTOCOL}{RESTARTING_SERVER}"),
+    );
+    let server = Arc::new(DefinitionServer {
+        script,
+        launches: AtomicUsize::new(0),
+    });
+    let services = NativeServices::with_backends(
+        fixture.0.clone(),
+        Arc::new(NativeFileSystem),
+        server.clone(),
+        Arc::new(NativeWatchBackend),
+    )
+    .unwrap();
+    let mut session = Session::with_services(fixture.0.clone(), &[source], None, services).unwrap();
+    let buffer = session.snapshot().workspace.current.unwrap();
+    let supports_definition = |session: &mut Session, buffer| {
+        session
+            .snapshot()
+            .buffers
+            .iter()
+            .any(|summary| summary.id == buffer && summary.definition_supported)
+    };
+    let request = CommandAction::GotoDefinition {
+        buffer_id: buffer,
+        row: 0,
+        column: 0,
+    };
+
+    wait_until(&mut session, |session| supports_definition(session, buffer));
+    assert_eq!(session.begin_operation("interrupted", &request), None);
+    wait_until(&mut session, |session| {
+        !session.client_state.operation_completions.is_empty()
+    });
+    assert!(matches!(
+        session.take_operation_completions().as_slice(),
+        [(operation, CommandOutcome::Failed { message })]
+            if operation == "interrupted" && message.contains("language server closed its output")
+    ));
+    assert!(!supports_definition(&mut session, buffer));
+
+    for _ in 0..20 {
+        session.tick();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.launches.load(Ordering::Relaxed), 1);
+
+    let Some(CommandOutcome::DocumentOpened { buffer_id: other }) = session.begin_operation(
+        "open",
+        &CommandAction::OpenDocument {
+            path: Some("other.rs".into()),
+        },
+    ) else {
+        panic!("expected the second Rust document to open");
+    };
+    wait_until(&mut session, |session| {
+        supports_definition(session, buffer) && supports_definition(session, other)
+    });
+    assert_eq!(server.launches.load(Ordering::Relaxed), 2);
+
+    assert_eq!(session.begin_operation("recovered", &request), None);
+    wait_until(&mut session, |session| {
+        !session.client_state.operation_completions.is_empty()
+    });
+    assert!(matches!(
+        session.take_operation_completions().as_slice(),
+        [(operation, CommandOutcome::DefinitionFound { buffer_id, position: 1, .. })]
+            if operation == "recovered" && *buffer_id == buffer
+    ));
+}

@@ -40,6 +40,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     KeepLocal => ("document.keep-local", "Resolve the conflict using the local document"),
     UseWorkspace => ("document.use-workspace", "Resolve the conflict using the workspace document"),
     SetLanguage => ("set-language", "Set or show the current buffer language"),
+    GotoDefinition => ("text.goto-definition", "Go to definition"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
     SessionManager => ("session.manager.open", "Open Session Manager"),
@@ -458,6 +459,7 @@ impl Session {
                     Buffer::Data { .. } => self.dispatch(origin, "save", Value::Null)?,
                     _ => bail!("buffer is read only"),
                 }
+                self.language_server_saved(buffer);
                 if let Err(error) = self.rebind_file_watch(buffer) {
                     self.client_state.message = format!("buffer saved; file watch: {error:#}");
                 }
@@ -530,6 +532,7 @@ impl Session {
                 let buffer = self.client_state.views[&origin].location.buffer;
                 self.set_document_language(buffer, argument)?;
             }
+            EditorCommand::GotoDefinition => self.goto_definition(origin)?,
             EditorCommand::Reload => {
                 let buffer = self.client_state.views[&origin].location.buffer;
                 let Some(Buffer::Text(text)) = self.buffers.get_mut(&buffer) else {
