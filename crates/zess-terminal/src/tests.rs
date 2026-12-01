@@ -200,6 +200,63 @@ fn theme_changes_redraw_affected_cells_even_when_the_text_matches() {
 }
 
 #[test]
+fn a_theme_change_repaints_empty_rows_and_the_space_after_text() {
+    use zess_ui::StyleColor::Rgb;
+
+    crossterm::style::force_color_output(true);
+    let rows = [FrameRow {
+        spans: vec![Span {
+            text: "fn".into(),
+            style: "keyword.function".into(),
+            base_style: None,
+        }],
+    }];
+    let mut screen = TerminalRows::default();
+    screen
+        .write(&mut Vec::new(), &rows, &HashMap::new(), (5, 2))
+        .unwrap();
+
+    let styles = HashMap::from([
+        (
+            "ui.background".into(),
+            TextStyle {
+                background: Some(Rgb {
+                    red: 30,
+                    green: 30,
+                    blue: 46,
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            "keyword".into(),
+            TextStyle {
+                foreground: Some(Rgb {
+                    red: 203,
+                    green: 166,
+                    blue: 247,
+                }),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let mut output = Vec::new();
+    screen.write(&mut output, &rows, &styles, (5, 2)).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("\x1b[38;2;203;166;247m\x1b[48;2;30;30;46mfn"));
+    assert!(output.contains("\x1b[1;3H\x1b[48;2;30;30;46m   "));
+    assert!(output.contains("\x1b[2;1H\x1b[48;2;30;30;46m     "));
+
+    let mut output = Vec::new();
+    screen
+        .write(&mut output, &rows, &HashMap::new(), (5, 2))
+        .unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("\x1b[1;3H\x1b[K"));
+    assert!(output.contains("\x1b[2;1H\x1b[K"));
+}
+
+#[test]
 fn updates_within_a_grapheme_redraw_it_from_its_start() {
     let decoded = zess_ui::AnsiText::parse("a\x1b[31m👩\x1b[32m\u{200d}💻X");
     let frame = Frame {

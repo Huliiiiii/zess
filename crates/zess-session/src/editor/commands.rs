@@ -40,6 +40,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     KeepLocal => ("document.keep-local", "Resolve the conflict using the local document"),
     UseWorkspace => ("document.use-workspace", "Resolve the conflict using the workspace document"),
     SetLanguage => ("set-language", "Set or show the current buffer language"),
+    Theme => ("theme", "Set or list session themes"),
     GotoDefinition => ("text.goto-definition", "Go to definition"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
@@ -532,6 +533,24 @@ impl Session {
             EditorCommand::SetLanguage => {
                 let buffer = self.client_state.views[&origin].location.buffer;
                 self.set_document_language(buffer, argument)?;
+            }
+            EditorCommand::Theme => {
+                if argument.is_empty() {
+                    let names = Theme::ALL.iter().map(Theme::name).collect::<Vec<_>>();
+                    self.client_state.message = format!(
+                        "Theme: {} (available: {})",
+                        self.theme.name(),
+                        names.join(", ")
+                    );
+                } else {
+                    self.theme = Theme::ALL
+                        .into_iter()
+                        .find(|theme| theme.name() == argument)
+                        .with_context(|| {
+                            format!("Unknown theme {argument:?}. Run :theme to list themes.")
+                        })?;
+                    self.client_state.message = format!("Theme: {}", self.theme.name());
+                }
             }
             EditorCommand::GotoDefinition => self.goto_definition(origin)?,
             EditorCommand::Reload => {

@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{collections::HashMap, io::Write};
 
 use anyhow::Result;
 use crossterm::{
@@ -13,12 +13,23 @@ use zess_ui::{
 #[cfg(test)]
 mod tests;
 
-pub fn resolve_in(role: &str, styles: &std::collections::HashMap<String, TextStyle>) -> TextStyle {
+fn scoped_style<'a>(
+    mut role: &str,
+    styles: &'a HashMap<String, TextStyle>,
+) -> Option<&'a TextStyle> {
+    loop {
+        if let Some(style) = styles.get(role) {
+            return Some(style);
+        }
+        role = role.rsplit_once('.')?.0;
+    }
+}
+
+pub fn resolve_in(role: &str, styles: &HashMap<String, TextStyle>) -> TextStyle {
     if let Some(style) = styles.get(role) {
         style.clone()
     } else if let Some(SelectionStyle::Scoped(semantic)) = SelectionStyle::parse(role) {
-        let mut style = styles
-            .get(semantic)
+        let mut style = scoped_style(semantic, styles)
             .cloned()
             .unwrap_or_else(|| resolve(role));
         style.background = styles
@@ -28,7 +39,9 @@ pub fn resolve_in(role: &str, styles: &std::collections::HashMap<String, TextSty
             .background;
         style
     } else {
-        resolve(role)
+        scoped_style(role, styles)
+            .cloned()
+            .unwrap_or_else(|| resolve(role))
     }
 }
 
@@ -137,7 +150,7 @@ pub(super) fn resolve(role: &str) -> TextStyle {
     }
 }
 
-fn color(color: StyleColor) -> Color {
+pub(super) fn color(color: StyleColor) -> Color {
     match color {
         StyleColor::Default => Color::Reset,
         StyleColor::Indexed(index) => Color::AnsiValue(index),

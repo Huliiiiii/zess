@@ -48,9 +48,11 @@ mod snapshot;
 mod status;
 #[cfg(test)]
 mod tests;
+mod theme;
 mod ui;
 use commands::{DataCommand, HelpCommand, NativeAction, PromptCommand};
 use pages::{PageId, RenderTarget};
+use theme::Theme;
 use ui::Help;
 
 enum Buffer {
@@ -510,6 +512,7 @@ pub struct Session {
     scripts: Option<ScriptRuntime>,
     identities: IdentityRegistry,
     builtins: BuiltinPlugins,
+    theme: Theme,
     generation: u64,
     buffers: BTreeMap<BufferId, Buffer>,
     next_id: u64,
@@ -603,6 +606,7 @@ impl Session {
             services,
             scripts: None,
             identities: IdentityRegistry::default(),
+            theme: Theme::default(),
             generation: 0,
             buffers: BTreeMap::new(),
             next_id: 1,
@@ -3786,6 +3790,7 @@ impl Session {
 
     fn session_styles(&self) -> HashMap<String, zess_ui::TextStyle> {
         let mut styles = self.services.borrow().git_styles();
+        self.theme.apply(&mut styles);
         for buffer in self.buffers.values() {
             if let Buffer::PreviewDiff { diff, .. } = buffer
                 && let Some(rendered) = &diff.rendered
