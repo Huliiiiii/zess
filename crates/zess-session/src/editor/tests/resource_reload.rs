@@ -200,12 +200,27 @@ fn native_file_drafts_survive_reload_and_prevent_changing_their_backend() {
     let file = root.write("pending.txt", "draft contents");
     let mut session = Session::new(root.0.clone(), &[], Some(config.clone())).unwrap();
     let mut input = page_input();
+    let published_file =
+        |updates: &[ResourceUpdate]| {
+            updates.iter().any(|update| {
+                update.subscription_id == 1
+                    && update.output.display.as_ref().is_some_and(|display| {
+                        display.rows.iter().any(|row| row.id == "pending.txt")
+                    })
+            })
+        };
+    let updates = subscribe(&mut session, 1, 1, "files", input.clone());
+    if !published_file(&updates) {
+        wait_until(&mut session, |session| {
+            published_file(&session.take_resource_updates())
+        });
+    }
+
     input.selection = ItemSelection {
         primary: Some("pending.txt".into()),
         selected: vec!["pending.txt".into()],
         anchor: Some("pending.txt".into()),
     };
-    subscribe(&mut session, 1, 1, "files", input.clone());
     assert_eq!(
         invoke(&mut session, 1, &input, "files.delete"),
         Some(CommandOutcome::Applied)
