@@ -268,7 +268,7 @@ impl ProjectDiff {
         })
     }
 
-    pub(super) fn move_across_sections(&mut self, down: bool, documents: &Documents) -> bool {
+    pub(super) fn move_across_sections(&mut self, down: bool, documents: &mut Documents) -> bool {
         let at_edge = self.active_editor().map_or_else(
             || self.active_unavailable(),
             |editor| editor.at_section_edge(documents, down),
@@ -276,15 +276,25 @@ impl ProjectDiff {
         if !at_edge {
             return false;
         }
-        if down && self.active + 1 < self.files.len() {
-            self.active += 1;
-            self.enter_row = Some(SectionEntry::Row(0));
+        let (next, entry) = if down && self.active + 1 < self.files.len() {
+            (self.active + 1, SectionEntry::Row(0))
         } else if !down && self.active > 0 {
-            self.active -= 1;
-            self.enter_row = Some(SectionEntry::End);
+            (self.active - 1, SectionEntry::End)
         } else {
             return false;
+        };
+        if let Some(editor) = self.active_editor_mut() {
+            if let Some(text) = editor.active_baseline_mut() {
+                text.cancel_pending_command(BASELINE_VIEW);
+            } else {
+                let pane = editor.pane;
+                documents.edit_existing_view(pane.buffer_id, pane.view_id, |text| {
+                    text.cancel_pending_command(pane.view_id);
+                });
+            }
         }
+        self.active = next;
+        self.enter_row = Some(entry);
         self.cursor = None;
         true
     }
@@ -353,7 +363,7 @@ impl ProjectDiff {
                 let layout = self.effective_layout();
                 let Some(editor) = self
                     .active_editor_mut()
-                    .filter(|editor| documents.text(editor.pane.buffer_id).is_some())
+                    .filter(|editor| editor.section_layout_ready(documents))
                 else {
                     return false;
                 };
@@ -367,7 +377,7 @@ impl ProjectDiff {
         };
         let layout = self.effective_layout();
         if let Some(editor) = self.active_editor_mut()
-            && documents.text(editor.pane.buffer_id).is_some()
+            && editor.section_layout_ready(documents)
         {
             editor.goto_section_row(documents, layout, row, baseline);
             self.enter_row = None;
@@ -477,6 +487,12 @@ impl ProjectDiff {
                 editor.clear_section_hit();
             }
         }
+        let layout = self.effective_layout();
+        if self.enter_row.is_none()
+            && let Some(editor) = self.active_editor_mut()
+        {
+            editor.reveal_section_cursor(documents, layout);
+        }
         let height = area.height.saturating_sub(1);
         self.top.row = self
             .top
@@ -495,7 +511,6 @@ impl ProjectDiff {
         }
         self.cursor = cursor;
 
-        let layout = self.effective_layout();
         let mut y = 0;
         let mut row = self.top.row;
         for file in self.top.file..self.files.len() {
@@ -612,7 +627,22 @@ impl ProjectDiff {
                 let y = usize::from(event.row) - area.y;
                 if y < area.height.saturating_sub(1) {
                     let position = self.shifted(self.top, y as isize, documents);
+                    let changed_file = self.active != position.file;
                     self.active = position.file;
+                    let layout = self.effective_layout();
+                    if let Some(row) = position.row.checked_sub(1)
+                        && let Some(editor) = self.active_editor_mut()
+                        && editor.fold_gutter_contains(event)
+                        && editor.expand_section_row(documents, layout, row)
+                    {
+                        if changed_file {
+                            editor.goto_section_row(documents, layout, row, false);
+                        }
+                        self.drag_file = None;
+                        self.enter_row = None;
+                        self.cursor = self.cursor_position(documents);
+                        return Ok(true);
+                    }
                     self.enter_row = Some(SectionEntry::Row(position.row.saturating_sub(1)));
                     if let Some(editor) = self.active_editor_mut()
                         && editor.mouse(event, scroll_lines, documents)?

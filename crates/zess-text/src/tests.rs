@@ -1403,6 +1403,21 @@ fn word_jump_labels_choose_nearby_words_in_both_directions() {
 }
 
 #[test]
+fn word_jump_skips_hidden_source_lines_in_a_projected_view() {
+    let mut buffer = TextBuffer::new("alpha\nhidden\nomega");
+    buffer.goto_line(1, 1);
+    buffer.render_projected(1, 40, vec![0..1, 2..3], true);
+    buffer.execute_command(1, "text.goto-word").unwrap();
+    let rendered = buffer.render_projected(1, 40, vec![0..1, 2..3], true);
+    assert_eq!(rendered_text(&rendered), "abpha\naaega");
+
+    for key in ["a", "a"] {
+        buffer.input_text(1, key).unwrap();
+    }
+    assert_eq!(buffer.selections(1)[0].row, 2);
+}
+
+#[test]
 fn word_jumps_extend_the_primary_selection_in_select_mode() {
     let mut buffer = TextBuffer::new("alpha beta gamma");
     buffer

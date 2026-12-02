@@ -634,13 +634,22 @@ impl Workbench {
                 self.close_git_comparison(pane);
             }
             "text.move-down" | "text.move-up"
-                if project.move_across_sections(name == "text.move-down", &self.documents) =>
+                if project.move_across_sections(name == "text.move-down", &mut self.documents) =>
             {
                 self.sync_git_project_sidebar();
                 self.activate_git_project();
                 self.read_git_project(ProjectRead::Active);
             }
             "text.move-down" | "text.move-up" if project.active_unavailable() => {}
+            "text.move-down" | "text.move-up" => {
+                let Some(editor) = project
+                    .active_editor_mut()
+                    .filter(|editor| editor.pane == pane)
+                else {
+                    anyhow::bail!("wait for the Git comparison to finish");
+                };
+                return editor.move_across_folds(&mut self.documents, name == "text.move-down");
+            }
             "text.escape"
                 if project
                     .active_editor()

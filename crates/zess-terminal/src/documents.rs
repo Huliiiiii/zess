@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Range,
+};
 
 use anyhow::{Context, Result, ensure};
 use zess_git::IndexSnapshot;
@@ -837,6 +840,21 @@ impl Documents {
         Some(
             doc.text
                 .render_at(pane.view_id, width, height, first_line, focused),
+        )
+    }
+
+    pub(crate) fn render_projected(
+        &mut self,
+        pane: DocumentPane,
+        width: usize,
+        lines: Vec<Range<usize>>,
+        focused: bool,
+    ) -> Option<RenderResult> {
+        let doc = self.copies.get_mut(&pane.buffer_id)?;
+        doc.ensure_view(pane.view_id);
+        Some(
+            doc.text
+                .render_projected(pane.view_id, width, lines, focused),
         )
     }
 

@@ -51,6 +51,192 @@ impl SectionRow {
     }
 }
 
+struct SectionFold {
+    original: Range<usize>,
+    modified_start: usize,
+    split_start: usize,
+    unified_start: usize,
+    hidden_before: usize,
+}
+
+impl SectionFold {
+    fn start(&self, layout: Layout) -> usize {
+        match layout {
+            Layout::Split => self.split_start,
+            Layout::Unified => self.unified_start,
+        }
+    }
+
+    fn source_lines(&self, baseline: bool) -> Range<usize> {
+        if baseline {
+            self.original.clone()
+        } else {
+            self.modified_start..self.modified_start + self.original.len()
+        }
+    }
+
+    fn hidden_rows(&self) -> usize {
+        self.original.len() - 1
+    }
+
+    fn display_row(&self, layout: Layout) -> usize {
+        self.start(layout) - self.hidden_before
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SectionFolds {
+    collapsed: Vec<SectionFold>,
+    expanded: Vec<Range<usize>>,
+}
+
+impl SectionFolds {
+    pub(super) fn rebuild(
+        &mut self,
+        changes: &[AlignedChange],
+        old_lines: usize,
+        current_lines: usize,
+    ) {
+        const CONTEXT: usize = 3;
+        const MINIMUM_FOLD: usize = 3;
+
+        self.collapsed.clear();
+        let Some(last) = changes.last() else {
+            return;
+        };
+        let old_end = old_lines
+            .min(last.lines.original.end + current_lines.saturating_sub(last.lines.modified.end));
+        let mut hidden_before = 0;
+        let mut previous_original_end = 0;
+        let mut previous_modified_end = 0;
+        let mut previous_split_end = 0;
+        let mut previous_unified_end = 0;
+        let mut preceding_context = 0;
+        for (index, (next_start, following_context)) in changes
+            .iter()
+            .map(|change| (change.lines.original.start, CONTEXT))
+            .chain(std::iter::once((old_end, 0)))
+            .enumerate()
+        {
+            let original = previous_original_end + preceding_context
+                ..next_start.saturating_sub(following_context);
+            if original.len() >= MINIMUM_FOLD
+                && !self
+                    .expanded
+                    .iter()
+                    .any(|expanded| expanded.start < original.end && original.start < expanded.end)
+            {
+                let offset = original.start - previous_original_end;
+                let fold = SectionFold {
+                    original,
+                    modified_start: previous_modified_end + offset,
+                    split_start: previous_split_end + offset,
+                    unified_start: previous_unified_end + offset,
+                    hidden_before,
+                };
+                hidden_before += fold.hidden_rows();
+                self.collapsed.push(fold);
+            }
+            if let Some(change) = changes.get(index) {
+                previous_original_end = change.lines.original.end;
+                previous_modified_end = change.lines.modified.end;
+                previous_split_end = change.split.end;
+                previous_unified_end = change.display.end;
+                preceding_context = CONTEXT;
+            }
+        }
+    }
+
+    fn hidden_rows(&self) -> usize {
+        self.collapsed
+            .last()
+            .map_or(0, |fold| fold.hidden_before + fold.hidden_rows())
+    }
+
+    fn raw_row(&self, layout: Layout, display: usize) -> Result<usize, usize> {
+        let preceding = self
+            .collapsed
+            .partition_point(|fold| fold.display_row(layout) < display);
+        if self
+            .collapsed
+            .get(preceding)
+            .is_some_and(|fold| fold.display_row(layout) == display)
+        {
+            return Err(preceding);
+        }
+        let hidden = preceding.checked_sub(1).map_or(0, |index| {
+            let fold = &self.collapsed[index];
+            fold.hidden_before + fold.hidden_rows()
+        });
+        Ok(display + hidden)
+    }
+
+    fn display_row(&self, layout: Layout, raw: usize) -> usize {
+        let preceding = self
+            .collapsed
+            .partition_point(|fold| fold.start(layout) <= raw);
+        preceding.checked_sub(1).map_or(raw, |index| {
+            let fold = &self.collapsed[index];
+            raw - fold.hidden_before - (raw - fold.start(layout)).min(fold.hidden_rows())
+        })
+    }
+
+    fn source_distance(
+        &self,
+        baseline: bool,
+        row: usize,
+        count: usize,
+        lines: usize,
+        down: bool,
+    ) -> usize {
+        let bounds = |fold: &SectionFold| fold.source_lines(baseline);
+        if down {
+            let mut target = row.saturating_add(count);
+            let first = self
+                .collapsed
+                .partition_point(|fold| bounds(fold).end <= row);
+            for fold in &self.collapsed[first..] {
+                let hidden = bounds(fold);
+                if target < hidden.start {
+                    break;
+                }
+                if hidden.end >= lines {
+                    target = hidden.start.saturating_sub(1);
+                    break;
+                }
+                target = target.saturating_add(hidden.end - row.max(hidden.start));
+            }
+            target.min(lines - 1).saturating_sub(row)
+        } else {
+            let mut target = row.saturating_sub(count);
+            let end = self
+                .collapsed
+                .partition_point(|fold| bounds(fold).start < row);
+            for fold in self.collapsed[..end].iter().rev() {
+                let hidden = bounds(fold);
+                if target >= hidden.end {
+                    break;
+                }
+                if hidden.start == 0 {
+                    target = hidden.end.min(row);
+                    break;
+                }
+                target = target.saturating_sub(row.min(hidden.end) - hidden.start);
+            }
+            row - target
+        }
+    }
+
+    fn expand(&mut self, index: usize) {
+        let fold = self.collapsed.remove(index);
+        let hidden = fold.hidden_rows();
+        self.expanded.push(fold.original);
+        for following in &mut self.collapsed[index..] {
+            following.hidden_before -= hidden;
+        }
+    }
+}
+
 impl Layout {
     pub(crate) fn toggle(&mut self) {
         *self = match self {
@@ -94,16 +280,34 @@ fn section_source_row(
     })
 }
 
+fn visible_source_runs(lines: impl Iterator<Item = usize>) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for line in lines {
+        if let Some(last) = runs.last_mut()
+            && last.end == line
+        {
+            last.end += 1;
+        } else {
+            runs.push(line..line + 1);
+        }
+    }
+    runs
+}
+
 fn section_cursor(
     rendered: &RenderResult,
     area: PreviewArea,
     gutter: usize,
-    rows: &[SectionRow],
+    rows: &[Result<SectionRow, usize>],
     source: impl Fn(&SectionRow) -> Option<usize>,
 ) -> Option<(u16, u16)> {
     let (x, y) = rendered.cursor?;
-    let line = rendered.scroll + usize::from(y);
-    let row = rows.iter().position(|row| source(row) == Some(line))?;
+    let row = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.as_ref().ok().and_then(&source).is_some())
+        .nth(usize::from(y))?
+        .0;
     Some((x + (area.x + gutter) as u16, (area.y + row) as u16))
 }
 
@@ -131,10 +335,15 @@ impl Editor {
             };
             end - change.lines.modified.end
         });
-        current + offset
+        let hidden = if self.section_layout_ready(documents) {
+            self.section_folds.hidden_rows()
+        } else {
+            0
+        };
+        current + offset - hidden
     }
 
-    pub(crate) fn section_cursor(&self, documents: &Documents, layout: Layout) -> usize {
+    fn section_cursor_raw(&self, documents: &Documents, layout: Layout) -> usize {
         let baseline = self.baseline_focused;
         let line = if baseline {
             self.index.view(BASELINE_VIEW).cursor().0
@@ -145,6 +354,46 @@ impl Editor {
                 .0
         };
         section_source_row(self.section_changes(documents), layout, line, baseline)
+    }
+
+    pub(crate) fn section_cursor(&self, documents: &Documents, layout: Layout) -> usize {
+        let raw = self.section_cursor_raw(documents, layout);
+        if self.section_layout_ready(documents) {
+            self.section_folds.display_row(layout, raw)
+        } else {
+            raw
+        }
+    }
+
+    fn section_raw_row(
+        &self,
+        documents: &Documents,
+        layout: Layout,
+        row: usize,
+    ) -> Result<usize, usize> {
+        if self.section_layout_ready(documents) {
+            self.section_folds.raw_row(layout, row)
+        } else {
+            Ok(row)
+        }
+    }
+
+    pub(crate) fn expand_section_row(
+        &mut self,
+        documents: &Documents,
+        layout: Layout,
+        row: usize,
+    ) -> bool {
+        let Err(index) = self.section_raw_row(documents, layout, row) else {
+            return false;
+        };
+        self.section_folds.expand(index);
+        true
+    }
+
+    pub(crate) fn reveal_section_cursor(&mut self, documents: &Documents, layout: Layout) {
+        let row = self.section_cursor(documents, layout);
+        self.expand_section_row(documents, layout, row);
     }
 
     pub(crate) fn at_section_edge(&self, documents: &Documents, down: bool) -> bool {
@@ -167,7 +416,60 @@ impl Editor {
                 lines,
             )
         };
-        mode == "normal" && if down { row + 1 >= lines } else { row == 0 }
+        mode == "normal"
+            && if self.section_layout_ready(documents) {
+                self.section_folds
+                    .source_distance(self.baseline_focused, row, 1, lines, down)
+                    == 0
+            } else if down {
+                row + 1 >= lines
+            } else {
+                row == 0
+            }
+    }
+
+    pub(crate) fn move_across_folds(
+        &mut self,
+        documents: &mut Documents,
+        down: bool,
+    ) -> Result<bool> {
+        if self.section_folds.collapsed.is_empty() || !self.section_layout_ready(documents) {
+            return Ok(false);
+        }
+        let command = if down {
+            zess_text::TextCommand::MoveDown
+        } else {
+            zess_text::TextCommand::MoveUp
+        };
+        let baseline = self.baseline_focused;
+        let folds = &self.section_folds;
+        if baseline {
+            if !matches!(self.index.view(BASELINE_VIEW).mode(), "normal" | "select") {
+                return Ok(false);
+            }
+            let lines = self.index.line_count();
+            self.index
+                .execute_with_vertical_distance(BASELINE_VIEW, command, &|row, count| {
+                    folds.source_distance(baseline, row, count, lines, down)
+                })?;
+        } else {
+            let pane = self.pane;
+            if !matches!(
+                documents.mode(pane.buffer_id, pane.view_id),
+                Some("normal" | "select")
+            ) {
+                return Ok(false);
+            }
+            let lines = documents
+                .line_count(pane.buffer_id)
+                .expect("the comparison has a document");
+            documents.edit(pane.buffer_id, pane.view_id, |text| {
+                text.execute_with_vertical_distance(pane.view_id, command, &|row, count| {
+                    folds.source_distance(baseline, row, count, lines, down)
+                })
+            })?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn goto_section_row(
@@ -178,6 +480,16 @@ impl Editor {
         baseline: bool,
     ) {
         let row = row.min(self.section_len(documents, layout).saturating_sub(1));
+        let row = self
+            .section_raw_row(documents, layout, row)
+            .unwrap_or_else(|index| {
+                let fold = &self.section_folds.collapsed[index];
+                if row + 1 < self.section_len(documents, layout) {
+                    fold.start(layout) + fold.original.len()
+                } else {
+                    fold.start(layout).saturating_sub(1)
+                }
+            });
         let changes = self.section_changes(documents);
         let entry = SectionRow::at(changes, row, layout);
         let line = if baseline {
@@ -230,7 +542,24 @@ impl Editor {
         line: usize,
     ) {
         let row = section_source_row(self.section_changes(documents), layout, line, false);
-        self.goto_section_row(documents, layout, row, false);
+        let display = if self.section_layout_ready(documents) {
+            let display = self.section_folds.display_row(layout, row);
+            self.expand_section_row(documents, layout, display);
+            self.section_folds.display_row(layout, row)
+        } else {
+            row
+        };
+        self.goto_section_row(documents, layout, display, false);
+    }
+
+    pub(crate) fn fold_gutter_contains(&self, event: &MouseEvent) -> bool {
+        self.baseline_hit.area.is_some_and(|area| {
+            let gutter = PreviewArea {
+                width: self.baseline_hit.gutter.max(1).min(area.width),
+                ..area
+            };
+            gutter.contains(event.column.into(), event.row.into())
+        })
     }
 
     pub(crate) fn clear_section_hit(&mut self) {
@@ -259,8 +588,26 @@ impl Editor {
         };
         let changes = self.section_changes(documents);
         let rows: Vec<_> = (start..start + area.height)
-            .map(|row| SectionRow::at(changes, row, layout))
+            .map(|row| {
+                self.section_raw_row(documents, layout, row)
+                    .map(|row| SectionRow::at(changes, row, layout))
+            })
             .collect();
+        let unified_rows = (!split).then(|| {
+            rows.iter()
+                .map(|row| {
+                    row.as_ref().ok().map(|row| match row.current {
+                        Some(line) => UnifiedRow::Current {
+                            line,
+                            original: row.original,
+                        },
+                        None => UnifiedRow::Removed(
+                            row.original.expect("a removed row has original text"),
+                        ),
+                    })
+                })
+                .collect()
+        });
         let old_lines = self.index.line_count();
         let old_gutter = gutter_width(
             if split {
@@ -278,34 +625,34 @@ impl Editor {
             },
             current_area.width,
         );
-        let original = visible_source_lines(rows.iter().filter_map(|row| row.original));
-        let modified = visible_source_lines(rows.iter().filter_map(|row| row.current));
-        let mut old = Some(self.index.render_at(
+        let original =
+            visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.original));
+        let modified =
+            visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.current));
+        let old = self.index.render_projected(
             BASELINE_VIEW,
             old_area.width - old_gutter,
-            original.len(),
-            original.start,
+            original,
             focused && self.baseline_focused,
-        ));
-        let mut current = documents.render_at(
-            pane,
-            current_area.width - current_gutter,
-            modified.len(),
-            modified.start,
-            focused && !self.baseline_focused,
         );
+        let current = documents
+            .render_projected(
+                pane,
+                current_area.width - current_gutter,
+                modified,
+                focused && !self.baseline_focused,
+            )
+            .expect("the project section has a document");
         if focused {
             let (text, view_id) = if self.baseline_focused {
-                frame.cursor = old.as_ref().and_then(|render| {
-                    section_cursor(render, old_area, old_gutter, &rows, |row| row.original)
-                });
+                frame.cursor =
+                    section_cursor(&old, old_area, old_gutter, &rows, |row| row.original);
                 (&self.index, BASELINE_VIEW)
             } else {
-                frame.cursor = current.as_ref().and_then(|render| {
-                    section_cursor(render, current_area, current_gutter, &rows, |row| {
+                frame.cursor =
+                    section_cursor(&current, current_area, current_gutter, &rows, |row| {
                         row.current
-                    })
-                });
+                    });
                 (documents.text(pane.buffer_id).unwrap(), pane.view_id)
             };
             frame.cursor_shape = CursorShape::for_mode(text.view(view_id).mode());
@@ -319,22 +666,35 @@ impl Editor {
         self.worktree.gutter = current_gutter;
         self.worktree.header_rows = 0;
         self.worktree.positions.clear();
-        self.unified = (!split).then(|| UnifiedViewport {
-            scroll: start,
+        self.unified = unified_rows.map(|rows| UnifiedViewport {
+            scroll: self
+                .section_raw_row(documents, layout, start)
+                .unwrap_or_else(|fold| self.section_folds.collapsed[fold].start(layout)),
             cursor: Some((
                 self.baseline_focused,
-                self.section_cursor(documents, layout),
+                self.section_cursor_raw(documents, layout),
             )),
-            rows: (start..start + area.height)
-                .map(|row| UnifiedRow::at(self.section_changes(documents), row))
-                .collect(),
+            rows,
         });
 
-        let mut old_rows = Vec::new();
-        let mut current_rows = Vec::new();
-        for row in rows {
-            let (old_line, mut old_hit) = rendered_row(&mut old, row.original).unzip();
-            let (current_line, mut current_hit) = rendered_row(&mut current, row.current).unzip();
+        let mut old = old.rows.into_iter().zip(old.hit_positions);
+        let mut current = current.rows.into_iter().zip(current.hit_positions);
+        for (offset, row) in rows.into_iter().enumerate() {
+            let y = area.y + offset;
+            let row = match row {
+                Ok(row) => row,
+                Err(_) => {
+                    let marker = FrameRow {
+                        spans: vec![span("▸", "linenr")],
+                    };
+                    put_row(frame, PreviewArea { y, ..area }, marker);
+                    self.baseline_hit.positions.push(None);
+                    self.worktree.positions.push(None);
+                    continue;
+                }
+            };
+            let (old_line, mut old_hit) = row.original.and_then(|_| old.next()).unzip();
+            let (current_line, mut current_hit) = row.current.and_then(|_| current.next()).unzip();
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
             if let Some(line) = row.original {
@@ -376,17 +736,16 @@ impl Editor {
             self.baseline_hit.positions.push(old_hit);
             self.worktree.positions.push(current_hit);
             if split {
-                old_rows.push(before);
-                current_rows.push(after);
-            } else if row.current.is_none() || (!row.changed && self.baseline_focused) {
-                current_rows.push(before);
+                put_row(frame, PreviewArea { y, ..old_area }, before);
+                put_row(frame, PreviewArea { y, ..current_area }, after);
             } else {
-                current_rows.push(after);
+                let row = if row.current.is_none() || (!row.changed && self.baseline_focused) {
+                    before
+                } else {
+                    after
+                };
+                put_row(frame, PreviewArea { y, ..area }, row);
             }
         }
-        if split {
-            put_rows(frame, old_area, old_rows);
-        }
-        put_rows(frame, current_area, current_rows);
     }
 }

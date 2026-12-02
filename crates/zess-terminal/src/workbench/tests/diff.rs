@@ -373,6 +373,7 @@ fn text_bindings(workbench: &mut Workbench) {
             ("text", &["l"][..], "text.move-right"),
             ("text", &["j"][..], "text.move-down"),
             ("text", &["k"][..], "text.move-up"),
+            ("text", &["Up"][..], "text.move-up"),
             ("text", &["v"][..], "text.select-mode"),
             ("text", &["m", "i"][..], "text.textobject-inside"),
             ("text", &["y"][..], "text.yank"),
@@ -1190,6 +1191,184 @@ fn selecting_project_diff_files_reuses_or_supersedes_pending_prefetch() {
     );
 }
 
+fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {
+    let state = SessionSnapshot {
+        editor_options: zess_plugin::EditorOptions {
+            mouse: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["review.txt"],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let context: String = (1..=18)
+        .map(|line| format!("context {line:02}\n"))
+        .collect();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        &format!("old opening\n{context}old closing"),
+        &format!("new opening\nnew line\n{context}new closing"),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old opening");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+
+    (workbench, state)
+}
+
+fn assert_fold_marker(workbench: &Workbench, frame: &Frame) -> u16 {
+    let (column, row) = hit(frame, "▸");
+    assert_eq!(
+        usize::from(column),
+        workbench.editor_area(frame.width, frame.height).x
+    );
+    assert_eq!(span_at(frame, column, row).style, "linenr");
+    let text: String = frame.rows[usize::from(row)]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect();
+    assert!(text.split_once('▸').unwrap().1.trim().is_empty());
+    row
+}
+
+#[test]
+fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let previous = workbench.render(&state, 100, 12).unwrap();
+    hit(&previous, "▸");
+    let pane = workbench.active_pane().unwrap();
+
+    workbench.key("l", &state, 100).unwrap();
+    command(&mut workbench, &state, "text.count-4");
+    workbench.key("j", &state, 100).unwrap();
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some((4, 1))
+    );
+
+    command(&mut workbench, &state, "text.count-2");
+    workbench.key("j", &state, 100).unwrap();
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some((18, 1))
+    );
+    hit(&workbench.render(&state, 100, 12).unwrap(), "▸");
+
+    workbench.key("v", &state, 100).unwrap();
+    command(&mut workbench, &state, "text.count-2");
+    workbench.key("Up", &state, 100).unwrap();
+    let selections = workbench
+        .documents
+        .text(pane.buffer_id)
+        .unwrap()
+        .selections(pane.view_id);
+    assert_eq!((selections[0].row, selections[0].column), (4, 1));
+    assert_eq!(selections[0].anchor_row, 18);
+    hit(&workbench.render(&state, 100, 12).unwrap(), "▸");
+}
+
+#[test]
+fn clicking_a_project_diff_fold_reveals_the_unchanged_source_lines() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let folded = workbench.render(&state, 100, 12).unwrap();
+    hit(&folded, "context 03");
+    hit(&folded, "context 16");
+    assert_fold_marker(&workbench, &folded);
+    assert!(
+        !folded
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| span.text.contains("context 04"))
+    );
+
+    workbench
+        .command(
+            "git.diff.toggle-layout".into(),
+            Value::Null,
+            &state,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    let split = workbench.render(&state, 100, 12).unwrap();
+    let row = assert_fold_marker(&workbench, &split);
+    workbench
+        .mouse(
+            &MouseEvent {
+                kind: MouseKind::Press,
+                column: split.width - 1,
+                row,
+            },
+            &state,
+            split.width,
+            split.height,
+        )
+        .unwrap();
+    let split = workbench.render(&state, 100, 12).unwrap();
+    mouse(&mut workbench, &state, &split, MouseKind::Press, "▸");
+    let expanded = workbench.render(&state, 100, 12).unwrap();
+    hit(&expanded, "context 04");
+    let (column, _) = hit(&expanded, "context 05");
+    let split_column = hit(&expanded, "new opening").0;
+    assert!(column < split_column);
+    assert!(
+        !expanded
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| span.text.contains('▸'))
+    );
+
+    mouse(
+        &mut workbench,
+        &state,
+        &expanded,
+        MouseKind::Press,
+        "context 05",
+    );
+    let (baseline, _) = workbench.active_git_baseline().unwrap();
+    assert!(baseline.readonly());
+    assert_eq!(
+        baseline.selections(crate::pages::live_diff::BASELINE_VIEW)[0].row,
+        5
+    );
+}
+
+#[test]
+fn a_project_diff_fold_remains_clickable_when_the_gutter_has_no_line_numbers() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let narrow = workbench.render(&state, 4, 12).unwrap();
+    assert_fold_marker(&workbench, &narrow);
+    mouse(&mut workbench, &state, &narrow, MouseKind::Press, "▸");
+
+    let expanded = workbench.render(&state, 100, 12).unwrap();
+    hit(&expanded, "context 04");
+}
+
 #[test]
 fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let state = SessionSnapshot {
@@ -1450,7 +1629,7 @@ fn project_diff_text_object_hints_follow_the_focused_source_side() {
 }
 
 #[test]
-fn selecting_a_project_symbol_loads_its_file_and_jumps_to_the_staged_source_line() {
+fn selecting_a_project_symbol_loads_its_file_and_reveals_the_staged_source_line() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 6)),
@@ -1521,7 +1700,7 @@ fn selecting_a_project_symbol_loads_its_file_and_jumps_to_the_staged_source_line
                 id: "function:duplicate".into(),
                 name: "duplicate".into(),
                 kind: "function_item".into(),
-                line: index * 3,
+                line: index * 12,
                 column: 0,
                 depth: 0,
             },
@@ -1545,7 +1724,7 @@ fn selecting_a_project_symbol_loads_its_file_and_jumps_to_the_staged_source_line
         .unwrap();
     let frame = workbench.render(&state, 100, 12).unwrap();
     hit(&frame, "a.rs:1  function_item duplicate");
-    hit(&frame, "z.rs:4  function_item duplicate");
+    hit(&frame, "z.rs:13  function_item duplicate");
     workbench.pages.filter(Some(PageFilter {
         kind: FilterKind::Plain,
         text: "z.rs".into(),
@@ -1554,17 +1733,41 @@ fn selecting_a_project_symbol_loads_its_file_and_jumps_to_the_staged_source_line
     let [second] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(second.2, DiffSide::Staged);
     assert_eq!(second.3.path, "z.rs");
-    show_project_file(
+    let context = format!(
+        "{}fn duplicate() {{}}\n{}",
+        "// leading context\n".repeat(11),
+        "// trailing context\n".repeat(8)
+    );
+    publish_project_file(
         &mut workbench,
         &state,
         &second,
         8,
-        "old z\n",
-        "\n\n\nfn duplicate() {}\n",
+        &format!("old z\n{context}old tail"),
+        &format!("new z\n{context}new tail"),
     );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_git_comparison();
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        if frame.rows.iter().any(|row| {
+            row.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+                .contains("fn duplicate() {}")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hidden symbol was not revealed"
+        );
+        std::thread::yield_now();
+    }
     assert!(workbench.active_git_project());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
-    assert_eq!(workbench.documents.position(8, 1).unwrap().0, 3);
+    assert_eq!(workbench.documents.position(8, 1).unwrap().0, 12);
     assert!(workbench.documents.text(8).unwrap().readonly());
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),

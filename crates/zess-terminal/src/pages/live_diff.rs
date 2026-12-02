@@ -17,7 +17,7 @@ use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
 use crate::documents::Documents;
 use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, change_gutter};
 
-use super::presentation::put_rows;
+use super::presentation::{put_row, put_rows};
 
 mod project;
 #[cfg(test)]
@@ -177,7 +177,7 @@ fn display_row(changes: &[AlignedChange], line: usize, baseline: bool) -> usize 
 struct UnifiedViewport {
     scroll: usize,
     cursor: Option<(bool, usize)>,
-    rows: Vec<UnifiedRow>,
+    rows: Vec<Option<UnifiedRow>>,
 }
 
 pub(crate) struct Editor {
@@ -195,6 +195,7 @@ pub(crate) struct Editor {
     unified: Option<UnifiedViewport>,
     split_scroll: usize,
     changes: Vec<AlignedChange>,
+    section_folds: project::SectionFolds,
     compared_version: Option<u64>,
     comparing: Option<mpsc::Receiver<(u64, Vec<LineChange>)>>,
 }
@@ -281,13 +282,15 @@ fn projected_cursor(
     render: &Option<RenderResult>,
     area: PreviewArea,
     gutter: usize,
-    rows: &[UnifiedRow],
+    rows: &[Option<UnifiedRow>],
     source: fn(&UnifiedRow) -> Option<usize>,
 ) -> Option<(u16, u16)> {
     let render = render.as_ref()?;
     let (x, y) = render.cursor?;
     let line = render.scroll + usize::from(y);
-    let row = rows.iter().position(|row| source(row) == Some(line))?;
+    let row = rows
+        .iter()
+        .position(|row| row.as_ref().and_then(source) == Some(line))?;
     Some((x + (area.x + gutter) as u16, (area.y + row + 1) as u16))
 }
 
@@ -327,6 +330,7 @@ impl Editor {
             unified: None,
             split_scroll: 0,
             changes: Vec::new(),
+            section_folds: project::SectionFolds::default(),
             compared_version: None,
             comparing: None,
         }
@@ -420,7 +424,13 @@ impl Editor {
                 .filter(|change| !change.lines.original.is_empty())
                 .min_by_key(|change| change.display.start.abs_diff(display_cursor))
                 .map(|change| change.lines.original.start)
-                .or_else(|| viewport.rows.iter().find_map(UnifiedRow::original));
+                .or_else(|| {
+                    viewport
+                        .rows
+                        .iter()
+                        .flatten()
+                        .find_map(UnifiedRow::original)
+                });
             if let Some(line) = line {
                 self.index.goto_line(BASELINE_VIEW, line);
                 self.baseline_focused = true;
@@ -446,6 +456,7 @@ impl Editor {
         if self.index.text() != baseline.text {
             self.index.replace_readonly(&baseline.text).unwrap();
             self.changes.clear();
+            self.section_folds = project::SectionFolds::default();
             self.compared_version = None;
             self.comparing = None;
         }
@@ -464,6 +475,11 @@ impl Editor {
                     self.comparing = None;
                     self.compared_version = Some(compared_version);
                     self.changes = AlignedChange::project(changes);
+                    self.section_folds.rebuild(
+                        &self.changes,
+                        self.index.line_count(),
+                        document.line_count(),
+                    );
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => return false,
@@ -667,11 +683,23 @@ impl Editor {
             .scroll
             .min(line_count.saturating_sub(height.max(1)));
         viewport.rows = (viewport.scroll..(viewport.scroll + height).min(line_count))
-            .map(|row| UnifiedRow::at(changes, row))
+            .map(|row| Some(UnifiedRow::at(changes, row)))
             .collect();
 
-        let old_lines = visible_source_lines(viewport.rows.iter().filter_map(UnifiedRow::original));
-        let live_lines = visible_source_lines(viewport.rows.iter().filter_map(UnifiedRow::current));
+        let old_lines = visible_source_lines(
+            viewport
+                .rows
+                .iter()
+                .flatten()
+                .filter_map(UnifiedRow::original),
+        );
+        let live_lines = visible_source_lines(
+            viewport
+                .rows
+                .iter()
+                .flatten()
+                .filter_map(UnifiedRow::current),
+        );
         let mut index = Some(self.index.render_at(
             BASELINE_VIEW,
             width,
@@ -712,7 +740,7 @@ impl Editor {
         self.worktree.positions.clear();
 
         let mut rows = vec![heading];
-        for row in &viewport.rows {
+        for row in viewport.rows.iter().flatten() {
             let (old, mut original_hit) = rendered_row(&mut index, row.original()).unzip();
             let (new, mut current_hit) = rendered_row(&mut current, row.current()).unzip();
             let (mut rendered, line, change) = match row {
@@ -989,6 +1017,7 @@ impl Editor {
             let Some(row) = usize::from(event.row)
                 .checked_sub(area.y + self.worktree.header_rows)
                 .and_then(|offset| viewport.rows.get(offset))
+                .and_then(Option::as_ref)
             else {
                 return Ok(true);
             };

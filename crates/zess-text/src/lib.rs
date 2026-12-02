@@ -4,13 +4,14 @@
 //! Helix's MPL-2.0 core at the revision pinned in Cargo.toml.
 use std::{
     collections::HashMap,
+    ops,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result};
 use helix_core::{
-    Assoc, LineEnding, Range, Rope, Selection, SmallVec, Transaction,
+    Assoc, LineEnding, Range, Rope, RopeSlice, Selection, SmallVec, Transaction,
     chars::char_is_word,
     doc_formatter::{DocumentFormatter, FormattedGrapheme, TextFormat},
     graphemes::{Grapheme, next_grapheme_boundary, prev_grapheme_boundary},
@@ -338,7 +339,7 @@ pub struct TextView {
     scroll_mode: ScrollMode,
     viewport_width: usize,
     viewport_height: usize,
-    projected_scroll: Option<usize>,
+    projected_lines: Option<Vec<ops::Range<usize>>>,
     viewport_version: u64,
     count: CommandCount,
     pending: PendingInput,
@@ -359,7 +360,7 @@ impl Default for TextView {
             scroll_mode: ScrollMode::FollowSelection,
             viewport_width: 0,
             viewport_height: 1,
-            projected_scroll: None,
+            projected_lines: None,
             viewport_version: 0,
             count: CommandCount::default(),
             pending: PendingInput::None,
@@ -621,6 +622,76 @@ pub struct TextBuffer {
     readonly: bool,
     language: Option<LanguageAttachment>,
     language_detection: LanguageDetection,
+}
+
+fn jump_words(
+    slice: RopeSlice<'_>,
+    bounds: ops::Range<usize>,
+    cursor: usize,
+    direction: Direction,
+) -> impl Iterator<Item = Range> + '_ {
+    let cursor_visible = bounds.contains(&cursor);
+    let start = bounds.start;
+    let cursor = cursor.clamp(start, bounds.end) - start;
+    let slice = slice.slice(bounds);
+    let forward = direction == Direction::Forward;
+    let mut range = Range::point(cursor);
+    if cursor_visible && slice.get_char(cursor).is_some_and(|ch| !ch.is_whitespace()) {
+        if forward {
+            let end = movement::move_next_word_end(slice, range, 1);
+            if end.anchor == cursor {
+                range = end;
+            }
+        } else {
+            let start = movement::move_prev_word_start(slice, range, 1);
+            if start.anchor == next_grapheme_boundary(slice, cursor) {
+                range = start;
+            }
+        }
+    }
+    std::iter::from_fn(move || {
+        while if forward {
+            range.head < slice.len_chars()
+        } else {
+            range.head > 0
+        } {
+            if forward {
+                range = movement::move_next_word_end(slice, range, 1);
+                if slice
+                    .slice(..range.head)
+                    .graphemes_rev()
+                    .take(2)
+                    .take_while(|g| g.chars().all(char_is_word))
+                    .count()
+                    == 2
+                {
+                    range.anchor += slice
+                        .chars_at(range.anchor)
+                        .take_while(|&ch| !char_is_word(ch))
+                        .count();
+                    return Some(Range::new(start + range.anchor, start + range.head));
+                }
+            } else {
+                range = movement::move_prev_word_start(slice, range, 1);
+                if slice
+                    .slice(range.head..)
+                    .graphemes()
+                    .take(2)
+                    .take_while(|g| g.chars().all(char_is_word))
+                    .count()
+                    == 2
+                {
+                    range.anchor -= slice
+                        .chars_at(range.anchor)
+                        .reversed()
+                        .take_while(|&ch| !char_is_word(ch))
+                        .count();
+                    return Some(Range::new(start + range.anchor, start + range.head));
+                }
+            }
+        }
+        None
+    })
 }
 
 impl TextBuffer {
@@ -1733,89 +1804,42 @@ impl TextBuffer {
     fn start_word_jump(&mut self, id: u64) {
         let slice = self.rope.slice(..);
         let view = &self.views[&id];
-        let scroll = view.projected_scroll.unwrap_or(view.scroll);
-        let start = slice.line_to_char(scroll.min(slice.len_lines()));
-        let end = slice.line_to_char((scroll + view.viewport_height).min(slice.len_lines()));
-        if start == end {
-            self.views.get_mut(&id).unwrap().pending = PendingInput::None;
-            return;
-        }
+        let default_lines = view.scroll.min(slice.len_lines())
+            ..(view.scroll + view.viewport_height).min(slice.len_lines());
+        let lines = view
+            .projected_lines
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&default_lines));
         let cursor = view.selection.primary().cursor(slice);
-        let mut forward = Range::point(cursor.clamp(start, end));
-        let mut backward = forward;
-        let mut words = Vec::new();
+        let candidates = |lines: &ops::Range<usize>, direction| {
+            let start = slice.line_to_char(lines.start.min(slice.len_lines()));
+            let end = slice.line_to_char(lines.end.min(slice.len_lines()));
+            jump_words(slice, start..end, cursor, direction)
+        };
+        let mut forward = lines
+            .iter()
+            .filter(|lines| slice.line_to_char(lines.end.min(slice.len_lines())) > cursor)
+            .flat_map(|lines| candidates(lines, Direction::Forward));
+        let mut backward = lines
+            .iter()
+            .rev()
+            .filter(|lines| slice.line_to_char(lines.start.min(slice.len_lines())) < cursor)
+            .flat_map(|lines| candidates(lines, Direction::Backward));
 
         // Keep Helix's alternating, nearest-word-first label order.
-        if (start..end).contains(&cursor)
-            && slice.get_char(cursor).is_some_and(|ch| !ch.is_whitespace())
-        {
-            let word_end = movement::move_next_word_end(slice, forward, 1);
-            if word_end.anchor == cursor {
-                forward = word_end;
-            }
-            let word_start = movement::move_prev_word_start(slice, backward, 1);
-            if word_start.anchor == next_grapheme_boundary(slice, cursor) {
-                backward = word_start;
-            }
-        }
-        'outer: loop {
-            let mut changed = false;
-            while forward.head < end {
-                forward = movement::move_next_word_end(slice, forward, 1);
-                if slice
-                    .slice(..forward.head)
-                    .graphemes_rev()
-                    .take(2)
-                    .take_while(|grapheme| grapheme.chars().all(char_is_word))
-                    .count()
-                    != 2
-                {
-                    continue;
-                }
-                changed = true;
-                forward.anchor += slice
-                    .chars_at(forward.anchor)
-                    .take_while(|&ch| !char_is_word(ch))
-                    .count();
-                if forward.from() < start || forward.to() > end {
-                    continue;
-                }
-                words.push(forward);
-                if words.len() == 26 * 26 {
-                    break 'outer;
-                }
+        let mut words = Vec::new();
+        while words.len() < 26 * 26 {
+            let next = forward.next();
+            let previous = backward.next();
+            if next.is_none() && previous.is_none() {
                 break;
             }
-            while backward.head > start {
-                backward = movement::move_prev_word_start(slice, backward, 1);
-                if slice
-                    .slice(backward.head..)
-                    .graphemes()
-                    .take(2)
-                    .take_while(|grapheme| grapheme.chars().all(char_is_word))
-                    .count()
-                    != 2
-                {
-                    continue;
-                }
-                changed = true;
-                backward.anchor -= slice
-                    .chars_at(backward.anchor)
-                    .reversed()
-                    .take_while(|&ch| !char_is_word(ch))
-                    .count();
-                if backward.from() < start || backward.to() > end {
-                    continue;
-                }
-                words.push(backward);
-                if words.len() == 26 * 26 {
-                    break 'outer;
-                }
-                break;
-            }
-            if !changed {
-                break;
-            }
+            words.extend(
+                [next, previous]
+                    .into_iter()
+                    .flatten()
+                    .take(26 * 26 - words.len()),
+            );
         }
 
         let view = self.views.get_mut(&id).unwrap();
@@ -1826,7 +1850,13 @@ impl TextBuffer {
         };
     }
 
-    fn move_selection(&mut self, id: u64, command: TextCommand, count: usize) {
+    fn move_selection(
+        &mut self,
+        id: u64,
+        command: TextCommand,
+        count: usize,
+        source_distance: &dyn Fn(usize, usize) -> usize,
+    ) {
         let slice = self.rope.slice(..);
         let extend = self.views[&id].mode == TextMode::Select;
         let insert = self.views[&id].mode == TextMode::Insert;
@@ -1879,7 +1909,7 @@ impl TextBuffer {
                     slice,
                     range,
                     Direction::Forward,
-                    vertical_count,
+                    source_distance(row, vertical_count),
                     behaviour,
                     &format,
                     &mut annotations,
@@ -1888,7 +1918,7 @@ impl TextBuffer {
                     slice,
                     range,
                     Direction::Backward,
-                    vertical_count,
+                    source_distance(row, vertical_count),
                     behaviour,
                     &format,
                     &mut annotations,
@@ -2729,15 +2759,22 @@ impl TextBuffer {
         id: u64,
         width: usize,
         height: usize,
-        first_line: Option<usize>,
+        projected: Option<Vec<ops::Range<usize>>>,
         focused: bool,
     ) -> RenderResult {
         let (row, cursor_column) = self.layout_text_view(id, width, height);
         let tab_width = self.tab_width();
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
-        let scroll = first_line.unwrap_or(view.scroll).min(slice.len_lines());
-        view.projected_scroll = first_line;
+        view.projected_lines = projected;
+        let scroll = view.scroll.min(slice.len_lines());
+        let default_lines = scroll..(scroll + height).min(slice.len_lines());
+        let lines = view
+            .projected_lines
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&default_lines));
+        let scroll = lines.first().map_or(0, |lines| lines.start);
+
         let words = match &view.pending {
             PendingInput::GotoWord { words, .. } => words.as_slice(),
             _ => &[],
@@ -2755,40 +2792,48 @@ impl TextBuffer {
                 ]
             })
             .collect::<HashMap<_, _>>();
-        let (rows, hit_positions) = paint_text(
-            &self.rope,
-            &mut self.language,
-            self.readonly,
-            tab_width,
-            TextPaint {
-                viewport: PreviewViewport {
-                    scroll,
-                    horizontal_scroll: view.horizontal_scroll,
-                    width,
-                    height,
-                    ..PreviewViewport::default()
-                },
-                selection: Some(&view.selection),
-                focused,
-                jump_labels: &jump_labels,
-            },
-        );
+        let mut rows = Vec::new();
+        let mut hit_positions = Vec::new();
+        let mut cursor = None;
+        for lines in lines {
+            if focused
+                && lines.contains(&row)
+                && cursor_column >= view.horizontal_scroll
+                && cursor_column < view.horizontal_scroll + width
+            {
+                let row_offset = row - lines.start;
+                cursor = Some((
+                    (cursor_column - view.horizontal_scroll) as u16,
+                    (rows.len() + row_offset) as u16,
+                ));
+            }
 
-        let cursor = if focused
-            && width > 0
-            && height > 0
-            && row >= scroll
-            && row < scroll + height
-            && cursor_column >= view.horizontal_scroll
-            && cursor_column < view.horizontal_scroll + width
-        {
-            Some((
-                (cursor_column - view.horizontal_scroll) as u16,
-                (row - scroll) as u16,
-            ))
-        } else {
-            None
-        };
+            let (painted, hits) = paint_text(
+                &self.rope,
+                &mut self.language,
+                self.readonly,
+                tab_width,
+                TextPaint {
+                    viewport: PreviewViewport {
+                        scroll: lines.start,
+                        horizontal_scroll: view.horizontal_scroll,
+                        width,
+                        height: lines.len(),
+                        ..PreviewViewport::default()
+                    },
+                    selection: Some(&view.selection),
+                    focused,
+                    jump_labels: &jump_labels,
+                },
+            );
+            if rows.is_empty() {
+                rows = painted;
+                hit_positions = hits;
+            } else {
+                rows.extend(painted);
+                hit_positions.extend(hits);
+            }
+        }
 
         RenderResult {
             hit_positions,
@@ -2807,7 +2852,34 @@ impl TextBuffer {
         first_line: usize,
         focused: bool,
     ) -> RenderResult {
-        self.render_view(id, width, height, Some(first_line), focused)
+        let count = self.rope.len_lines();
+        self.render_view(
+            id,
+            width,
+            height,
+            Some(Vec::from_iter(std::iter::once(
+                first_line.min(count)..(first_line + height).min(count),
+            ))),
+            focused,
+        )
+    }
+
+    /// Paints ordered, disjoint source line ranges. Rows, hits and cursor are
+    /// indexed across the concatenated ranges.
+    pub fn render_projected(
+        &mut self,
+        id: u64,
+        width: usize,
+        mut lines: Vec<ops::Range<usize>>,
+        focused: bool,
+    ) -> RenderResult {
+        let count = self.rope.len_lines();
+        for range in &mut lines {
+            range.start = range.start.min(count);
+            range.end = range.end.min(count);
+        }
+        let height = lines.iter().map(ops::Range::len).sum();
+        self.render_view(id, width, height, Some(lines), focused)
     }
 
     pub fn render(&mut self, id: u64, width: usize, height: usize, focused: bool) -> RenderResult {
