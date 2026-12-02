@@ -269,24 +269,22 @@ impl Editor {
             },
             current_area.width,
         );
-        let mut old = rows.iter().find_map(|row| row.original).map(|line| {
-            self.index.render_at(
-                BASELINE_VIEW,
-                old_area.width - old_gutter,
-                area.height,
-                line,
-                focused && self.baseline_focused,
-            )
-        });
-        let mut current = rows.iter().find_map(|row| row.current).and_then(|line| {
-            documents.render_at(
-                pane,
-                current_area.width - current_gutter,
-                area.height,
-                line,
-                focused && !self.baseline_focused,
-            )
-        });
+        let original = visible_source_lines(rows.iter().filter_map(|row| row.original));
+        let modified = visible_source_lines(rows.iter().filter_map(|row| row.current));
+        let mut old = Some(self.index.render_at(
+            BASELINE_VIEW,
+            old_area.width - old_gutter,
+            original.len(),
+            original.start,
+            focused && self.baseline_focused,
+        ));
+        let mut current = documents.render_at(
+            pane,
+            current_area.width - current_gutter,
+            modified.len(),
+            modified.start,
+            focused && !self.baseline_focused,
+        );
         if focused {
             let (text, view_id) = if self.baseline_focused {
                 frame.cursor = old.as_ref().and_then(|render| {

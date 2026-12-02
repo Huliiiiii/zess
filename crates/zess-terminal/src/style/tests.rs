@@ -1,5 +1,39 @@
 use super::*;
-use crate::TerminalRow;
+use crate::{TerminalRow, presentation::ChangedLine};
+
+#[test]
+fn word_jump_labels_use_their_own_colors_on_changed_lines() {
+    use zess_ui::{FrameRow, Span};
+
+    let tint = StyleColor::Indexed(52);
+    let styles = HashMap::from([(
+        "diff.deleted".into(),
+        TextStyle {
+            background: Some(tint),
+            ..TextStyle::default()
+        },
+    )]);
+    let mut spans = vec![
+        Span {
+            text: "aa".into(),
+            style: "ui.virtual.jump-label".into(),
+            base_style: None,
+        },
+        Span {
+            text: "pha".into(),
+            style: "keyword".into(),
+            base_style: None,
+        },
+    ];
+    ChangedLine::Deleted.paint(&mut spans, 5);
+    let row = FrameRow { spans };
+    let terminal = TerminalRow::new(Some(&row), &styles);
+
+    let label = terminal.style(&row.spans[0]);
+    assert_eq!(label.foreground, Some(StyleColor::Indexed(0)));
+    assert_eq!(label.background, Some(StyleColor::Indexed(11)));
+    assert_eq!(terminal.style(&row.spans[1]).background, Some(tint));
+}
 
 #[test]
 fn selected_rows_keep_semantic_foregrounds_and_attributes() {

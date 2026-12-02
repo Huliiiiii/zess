@@ -262,6 +262,13 @@ fn original_line(changes: &[AlignedChange], line: usize) -> usize {
     })
 }
 
+fn visible_source_lines(mut lines: impl DoubleEndedIterator<Item = usize>) -> Range<usize> {
+    let Some(first) = lines.next() else {
+        return 0..0;
+    };
+    first..lines.next_back().unwrap_or(first) + 1
+}
+
 fn rendered_row(
     render: &mut Option<RenderResult>,
     line: Option<usize>,
@@ -670,19 +677,22 @@ impl Editor {
             .map(|row| UnifiedRow::at(changes, row))
             .collect();
 
-        let mut index = viewport
-            .rows
-            .iter()
-            .find_map(UnifiedRow::original)
-            .map(|line| {
-                self.index
-                    .render_at(BASELINE_VIEW, width, height, line, focused && baseline)
-            });
-        let mut current = viewport
-            .rows
-            .iter()
-            .find_map(UnifiedRow::current)
-            .and_then(|line| documents.render_at(pane, width, height, line, focused && !baseline));
+        let old_lines = visible_source_lines(viewport.rows.iter().filter_map(UnifiedRow::original));
+        let live_lines = visible_source_lines(viewport.rows.iter().filter_map(UnifiedRow::current));
+        let mut index = Some(self.index.render_at(
+            BASELINE_VIEW,
+            width,
+            old_lines.len(),
+            old_lines.start,
+            focused && baseline,
+        ));
+        let mut current = documents.render_at(
+            pane,
+            width,
+            live_lines.len(),
+            live_lines.start,
+            focused && !baseline,
+        );
         let document = documents.text(pane.buffer_id).unwrap();
         if focused {
             let (render, source): (_, fn(&UnifiedRow) -> Option<usize>) = if baseline {

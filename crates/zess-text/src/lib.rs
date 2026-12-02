@@ -26,7 +26,7 @@ use helix_stdx::rope::RopeSliceExt;
 use unicode_width::UnicodeWidthStr;
 use zess_platform::{FileSystem, NativeFileSystem};
 use zess_plugin::{CommandCount, OutlineSymbol};
-use zess_ui::{FrameRow, SELECTION_STYLE, ScrollMode, Span};
+use zess_ui::{FrameRow, JUMP_LABEL_STYLE, SELECTION_STYLE, ScrollMode, Span};
 
 mod commands;
 pub mod diff;
@@ -333,6 +333,7 @@ pub struct TextView {
     scroll_mode: ScrollMode,
     viewport_width: usize,
     viewport_height: usize,
+    projected_scroll: Option<usize>,
     viewport_version: u64,
     count: CommandCount,
     pending: PendingInput,
@@ -353,6 +354,7 @@ impl Default for TextView {
             scroll_mode: ScrollMode::FollowSelection,
             viewport_width: 0,
             viewport_height: 1,
+            projected_scroll: None,
             viewport_version: 0,
             count: CommandCount::default(),
             pending: PendingInput::None,
@@ -1695,15 +1697,22 @@ impl TextBuffer {
     fn start_word_jump(&mut self, id: u64) {
         let slice = self.rope.slice(..);
         let view = &self.views[&id];
-        let start = slice.line_to_char(view.scroll.min(slice.len_lines() - 1));
-        let end = slice.line_to_char((view.scroll + view.viewport_height).min(slice.len_lines()));
+        let scroll = view.projected_scroll.unwrap_or(view.scroll);
+        let start = slice.line_to_char(scroll.min(slice.len_lines()));
+        let end = slice.line_to_char((scroll + view.viewport_height).min(slice.len_lines()));
+        if start == end {
+            self.views.get_mut(&id).unwrap().pending = PendingInput::None;
+            return;
+        }
         let cursor = view.selection.primary().cursor(slice);
-        let mut forward = Range::point(cursor);
-        let mut backward = Range::point(cursor);
+        let mut forward = Range::point(cursor.clamp(start, end));
+        let mut backward = forward;
         let mut words = Vec::new();
 
         // Keep Helix's alternating, nearest-word-first label order.
-        if slice.get_char(cursor).is_some_and(|ch| !ch.is_whitespace()) {
+        if (start..end).contains(&cursor)
+            && slice.get_char(cursor).is_some_and(|ch| !ch.is_whitespace())
+        {
             let word_end = movement::move_next_word_end(slice, forward, 1);
             if word_end.anchor == cursor {
                 forward = word_end;
@@ -2691,8 +2700,9 @@ impl TextBuffer {
         let (row, cursor_column) = self.layout_text_view(id, width, height);
         let tab_width = self.tab_width();
         let slice = self.rope.slice(..);
-        let view = &self.views[&id];
+        let view = self.views.get_mut(&id).unwrap();
         let scroll = first_line.unwrap_or(view.scroll).min(slice.len_lines());
+        view.projected_scroll = first_line;
         let words = match &view.pending {
             PendingInput::GotoWord { words, .. } => words.as_slice(),
             _ => &[],
@@ -2921,7 +2931,7 @@ fn paint_text(
             }
             let label = jump_labels.get(&pos);
             let (style, base_style) = if label.is_some() {
-                ("pending", None)
+                (JUMP_LABEL_STYLE, None)
             } else {
                 let position = start_byte + byte;
                 while highlights
