@@ -76,6 +76,8 @@ macro_rules! text_commands {
 }
 
 text_commands! {
+    AddNewlineAbove => ("text.add-newline-above", "Add newlines above selections"),
+    AddNewlineBelow => ("text.add-newline-below", "Add newlines below selections"),
     Append => ("text.append", "Enter insert mode after selections"),
     AppendLineEnd => ("text.append-line-end", "Enter insert mode at line ends"),
     Change => ("text.change", "Yank and replace selections in insert mode"),
@@ -105,6 +107,8 @@ text_commands! {
     GotoFirstNonwhitespace => ("text.goto-first-nonwhitespace", "Go to the first nonwhitespace character of each line"),
     GotoLineEnd => ("text.goto-line-end", "Go to each line end"),
     GotoLineStart => ("text.goto-line-start", "Go to each line start"),
+    GotoNextParagraph => ("text.goto-next-paragraph", "Go to the next paragraph"),
+    GotoPreviousParagraph => ("text.goto-previous-paragraph", "Go to the previous paragraph"),
     GotoWord => ("text.goto-word", "Jump to a two-character word label"),
     Insert => ("text.insert", "Enter insert mode before selections"),
     InsertLineStart => ("text.insert-line-start", "Enter insert mode at first nonwhitespace characters"),
@@ -1940,6 +1944,12 @@ impl TextBuffer {
                 }
                 TextCommand::MoveLongWordEndForward => {
                     movement::move_next_long_word_end(slice, range, count)
+                }
+                TextCommand::GotoNextParagraph => {
+                    movement::move_next_paragraph(slice, range, count, behaviour)
+                }
+                TextCommand::GotoPreviousParagraph => {
+                    movement::move_prev_paragraph(slice, range, count, behaviour)
                 }
                 TextCommand::GotoLineStart => {
                     range.put_cursor(slice, slice.line_to_char(row), extend)

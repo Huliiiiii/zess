@@ -39,7 +39,7 @@ impl TextCommand {
         }
     }
 
-    fn requires_write(self) -> bool {
+    const fn requires_write(self) -> bool {
         matches!(
             self,
             Self::Insert
@@ -48,6 +48,8 @@ impl TextCommand {
                 | Self::AppendLineEnd
                 | Self::OpenBelow
                 | Self::OpenAbove
+                | Self::AddNewlineAbove
+                | Self::AddNewlineBelow
                 | Self::Change
                 | Self::ChangeWithoutYank
                 | Self::Delete
@@ -336,6 +338,23 @@ impl TextBuffer {
 
         view.selection = selection;
         view.mode = TextMode::Insert;
+    }
+
+    fn add_newlines(&mut self, id: u64, command: TextCommand, count: usize) {
+        let slice = self.rope.slice(..);
+        let newlines = self.line_ending.as_str().repeat(count);
+        let changes = self.views[&id].selection.iter().map(|range| {
+            let (first, last) = range.line_range(slice);
+            let line = if command == TextCommand::AddNewlineAbove {
+                first
+            } else {
+                last + 1
+            };
+            let pos = slice.line_to_char(line);
+            (pos, pos, Some(newlines.as_str().into()))
+        });
+        let transaction = Transaction::change(&self.rope, changes);
+        self.apply(id, transaction, None);
     }
 
     fn delete_or_change(
@@ -647,6 +666,8 @@ impl TextBuffer {
             | TextCommand::MoveLongWordStartForward
             | TextCommand::MoveLongWordStartBackward
             | TextCommand::MoveLongWordEndForward
+            | TextCommand::GotoNextParagraph
+            | TextCommand::GotoPreviousParagraph
             | TextCommand::GotoLineStart
             | TextCommand::GotoFirstNonwhitespace
             | TextCommand::GotoLineEnd
@@ -700,7 +721,10 @@ impl TextBuffer {
             | TextCommand::InsertLineStart
             | TextCommand::AppendLineEnd => self.enter_insert_mode(id, command),
             TextCommand::OpenBelow | TextCommand::OpenAbove => {
-                self.open_lines(id, command == TextCommand::OpenAbove, count)
+                self.open_lines(id, command == TextCommand::OpenAbove, count);
+            }
+            TextCommand::AddNewlineAbove | TextCommand::AddNewlineBelow => {
+                self.add_newlines(id, command, count);
             }
             TextCommand::Delete
             | TextCommand::Change
