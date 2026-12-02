@@ -12,7 +12,8 @@ use zess_plugin::{
 use zess_protocol::{
     ClientMessage,
     document::{DocumentRequest, DocumentSnapshot},
-    resource::{GitComparison, PagePatch, ResourceEvent, ResourceRequest, ResourceUpdateKind},
+    resource::{GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
+        PagePatch, ResourceEvent, ResourceRequest, ResourceUpdateKind},
 };
 use zess_ui::{Display, DisplayRow, Frame, MouseKind, Span, StyleColor, TextStyle};
 
@@ -349,6 +350,8 @@ fn text_bindings(workbench: &mut Workbench) {
         for (scope, keys, command) in [
             ("text", &["h"][..], "text.move-left"),
             ("text", &["l"][..], "text.move-right"),
+            ("text", &["j"][..], "text.move-down"),
+            ("text", &["k"][..], "text.move-up"),
             ("text", &["v"][..], "text.select-mode"),
             ("text", &["m", "i"][..], "text.textobject-inside"),
             ("text", &["y"][..], "text.yank"),
@@ -535,7 +538,7 @@ fn publish_git_update(
     kind: ResourceUpdateKind,
     requests: Vec<HostRequest>,
     document: Option<PageDocument>,
-) {
+) -> Vec<Effect> {
     workbench
         .apply_resource(
             ResourceUpdate {
@@ -554,7 +557,7 @@ fn publish_git_update(
             },
             state,
         )
-        .unwrap();
+        .unwrap()
 }
 
 fn index_snapshot(path: &str, oid: &str, text: &str) -> IndexSnapshot {
@@ -581,15 +584,12 @@ fn publish_comparison(
         state,
         *subscription,
         *generation,
-        ResourceUpdateKind::SourceNavigation,
-        Vec::new(),
-        Some(PageDocument {
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Document(GitComparisonDocument {
             buffer_id,
-            line: 0,
-            fullscreen: false,
-            live_diff: None,
-            git_comparison: Some(comparison),
-        }),
+            comparison,
+        })),
+        Vec::new(),
+        None,
     );
 }
 
@@ -1666,7 +1666,6 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
                         index: index.clone(),
                         text: "baseline\n".into(),
                     }),
-                    git_comparison: None,
                 }),
                 patch_revision: None,
                 output: PluginOutput::default(),
@@ -1998,6 +1997,108 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
         workbench.documents.text(pane.buffer_id).unwrap().text(),
         "intro\n+after\nontext\nlast\n"
     );
+}
+
+#[test]
+fn project_diff_shows_an_unavailable_file_and_keeps_other_files_accessible() {
+    let state = SessionSnapshot {
+        styles: diff_styles(),
+        editor_options: zess_plugin::EditorOptions {
+            mouse: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["alpha.txt", "binary.dat"],
+    );
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "alpha base\n",
+        "alpha edited\n",
+    );
+    let reads = comparison_reads(&workbench);
+    let [(subscription, generation, _, target)] = reads.as_slice() else {
+        panic!("expected one background comparison");
+    };
+    assert_eq!(target.path, "binary.dat");
+
+    let error = "Binary file";
+    let effects = publish_git_update(
+        &mut workbench,
+        &state,
+        *subscription,
+        *generation,
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Unavailable(
+            GitComparisonUnavailable::Binary,
+        )),
+        Vec::new(),
+        None,
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Notice(_)))
+    );
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:alpha.txt")
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    let (column, row) = hit(&frame, error);
+    assert_eq!(span_at(&frame, column, row).style, "error");
+    assert!(
+        span_at(&frame, column, row - 1)
+            .text
+            .starts_with("binary.dat")
+    );
+
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, error);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:binary.dat")
+    );
+    workbench.key("k", &state, 100).unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:alpha.txt")
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "alpha edited",
+    );
+    command(&mut workbench, &state, "diff.apply-selection");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 7, request, .. }] if request.lines == [0..=0]
+    ));
 }
 
 #[test]

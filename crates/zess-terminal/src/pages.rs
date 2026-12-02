@@ -15,9 +15,10 @@ use zess_plugin::{
 use zess_protocol::{
     ClientMessage, CommandAction, CommandTarget,
     resource::{
-        FilterKind, PageCacheEntry, PageCacheKey, PageCommandInput, PageDocument, PageFilter,
-        PageId, PageInput, PageSource, PageSplit, ResourceCacheInvalidation, ResourceEvent,
-        ResourceRequest, ResourceUpdate, ResourceUpdateKind,
+        FilterKind, GitComparisonOutcome, PageCacheEntry, PageCacheKey, PageCommandInput,
+        PageDocument, PageFilter, PageId, PageInput, PageSource, PageSplit,
+        ResourceCacheInvalidation, ResourceEvent, ResourceRequest, ResourceUpdate,
+        ResourceUpdateKind,
     },
     workspace_view::{
         DocumentPane,
@@ -518,7 +519,7 @@ impl PageTransport {
 pub(crate) struct PagePublication {
     pub(crate) requests: Vec<HostRequest>,
     pub(crate) document: Option<PageDocument>,
-    pub(crate) source_navigation: bool,
+    pub(crate) git_comparison: Option<GitComparisonOutcome>,
 }
 
 pub(crate) enum PageMouseHit {
@@ -1976,7 +1977,10 @@ impl Pages {
                 ..PagePublication::default()
             };
         }
-        let is_source_navigation = matches!(update.kind, ResourceUpdateKind::SourceNavigation);
+        let is_source_navigation = matches!(
+            update.kind,
+            ResourceUpdateKind::SourceNavigation | ResourceUpdateKind::GitComparison(_)
+        );
         let Some(page) = self.stack.last_mut().filter(|page| {
             let Some(subscription) = &page.subscription else {
                 return false;
@@ -2004,7 +2008,10 @@ impl Pages {
             return PagePublication {
                 requests: update.output.requests,
                 document: update.document,
-                source_navigation: true,
+                git_comparison: match update.kind {
+                    ResourceUpdateKind::GitComparison(outcome) => Some(outcome),
+                    _ => None,
+                },
             };
         }
         let current_projection = page.generation == update.generation;
@@ -2223,7 +2230,7 @@ impl Pages {
         PagePublication {
             requests,
             document,
-            source_navigation: false,
+            git_comparison: None,
         }
     }
 

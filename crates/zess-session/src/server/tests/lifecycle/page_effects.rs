@@ -259,13 +259,119 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
 }
 
 #[test]
+fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged() {
+    use cache::{git, page_input};
+    use zess_git::{DiffSide, DiffTarget};
+    use zess_protocol::resource::{
+        GitComparisonOutcome, GitComparisonUnavailable, ResourceEvent, ResourceUpdateKind,
+    };
+
+    let comparison = |client: &mut Client, side, generation, selected, path: &str| {
+        client.send(ClientMessage::Resource {
+            request: ResourceRequest::Update {
+                subscription_id: 1,
+                input: page_input(generation, selected),
+                event: ResourceEvent::OpenGitComparison {
+                    side,
+                    target: DiffTarget {
+                        path: path.into(),
+                        original_path: None,
+                    },
+                },
+            },
+        });
+        loop {
+            if let ServerMessage::Resource { update } = receive(&mut client.reader)
+                && update.generation == generation
+                && let ResourceUpdateKind::GitComparison(outcome) = update.kind
+            {
+                assert!(update.document.is_none());
+                assert!(update.output.requests.is_empty());
+                break outcome;
+            }
+        }
+    };
+
+    for bytes in [b"\x7fELF\xff".as_slice(), b"valid\0utf8".as_slice()] {
+        let server = Server::start("keep");
+        git(&server, &["init", "--quiet"]);
+        let path = server.root.join("binary.dat");
+        fs::write(&path, bytes).unwrap();
+        let (mut client, _) = Client::attach(&server, "sidebar");
+        let page_id = PageId {
+            context_epoch: client.epoch,
+            sequence: 1,
+        };
+        let selected = "unstaged:binary.dat";
+        let mut input = client.subscribe(1, page_id, "git-sidebar", selected);
+        input.generation += 1;
+        assert_eq!(
+            comparison(
+                &mut client,
+                DiffSide::Unstaged,
+                input.generation,
+                selected,
+                "binary.dat"
+            ),
+            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary)
+        );
+
+        client.command(
+            1,
+            CommandAction::Invoke {
+                target: CommandTarget::Page {
+                    subscription_id: 1,
+                    input,
+                },
+                name: "git.sidebar.stage".into(),
+                argument: json!({}),
+            },
+        );
+        let result = client.result(1);
+        assert!(
+            matches!(
+                result,
+                OperationResult::Completed {
+                    outcome: CommandOutcome::Applied,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            git(&server, &["rev-parse", ":binary.dat"]),
+            git(&server, &["hash-object", "binary.dat"])
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_eq!(
+            comparison(
+                &mut client,
+                DiffSide::Staged,
+                2,
+                "staged:binary.dat",
+                "binary.dat"
+            ),
+            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary)
+        );
+        assert!(matches!(
+            comparison(&mut client, DiffSide::Unstaged, 3, "unstaged:missing.dat", "missing.dat"),
+            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed { message })
+                if !message.is_empty()
+        ));
+        client.detach();
+    }
+}
+
+#[test]
 fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_disk_changes() {
     use super::documents::event;
     use cache::{git, page_input};
     use zess_git::{DiffSide, DiffTarget};
     use zess_protocol::{
         document::{DocumentEvent, DocumentRequest},
-        resource::{GitComparison, PagePatch, ResourceEvent, ResourceUpdateKind},
+        resource::{
+            GitComparison, GitComparisonOutcome, PagePatch, ResourceEvent, ResourceUpdateKind,
+        },
     };
 
     let server = Server::start("keep");
@@ -309,17 +415,18 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     });
     let document = loop {
         if let ServerMessage::Resource { update } = receive(&mut client.reader)
-            && matches!(update.kind, ResourceUpdateKind::SourceNavigation)
+            && let ResourceUpdateKind::GitComparison(GitComparisonOutcome::Document(document)) =
+                update.kind
         {
-            break update.document.expect("open staged comparison");
+            break document;
         }
     };
-    let Some(GitComparison::Staged {
+    let GitComparison::Staged {
         baseline,
         patch_revision: Some(revision),
         hunks,
         ..
-    }) = document.git_comparison
+    } = document.comparison
     else {
         panic!("expected staged comparison");
     };
@@ -351,14 +458,15 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     });
     let other_document = loop {
         if let ServerMessage::Resource { update } = receive(&mut client.reader)
-            && matches!(update.kind, ResourceUpdateKind::SourceNavigation)
+            && let ResourceUpdateKind::GitComparison(GitComparisonOutcome::Document(document)) =
+                update.kind
         {
-            break update.document.expect("open another staged comparison");
+            break document;
         }
     };
     assert!(matches!(
-        other_document.git_comparison,
-        Some(GitComparison::Staged { target, patch_revision: Some(other_revision), .. })
+        other_document.comparison,
+        GitComparison::Staged { target, patch_revision: Some(other_revision), .. }
             if target == other && other_revision != revision
     ));
 

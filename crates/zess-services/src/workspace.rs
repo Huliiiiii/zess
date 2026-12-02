@@ -71,8 +71,9 @@ impl Workspace {
             }
             QueryRequest::IndexDocument { path } => {
                 self.validate_index_document(path)?;
-                let snapshot = self.repository()?.index_snapshot(path, cancellation)?;
-                Ok(QueryResult::IndexDocument { snapshot })
+                Ok(QueryResult::IndexDocument(
+                    self.repository()?.index_snapshot(path, cancellation)?,
+                ))
             }
             QueryRequest::StagedDocument { target } => Ok(QueryResult::StagedDocument(
                 self.repository()?.staged_diff(target, cancellation)?,

@@ -23,7 +23,7 @@ enum SectionEntry {
 
 struct CachedSection {
     revision: u64,
-    editor: Option<DiffEditor>,
+    content: Result<DiffEditor, GitComparisonUnavailable>,
 }
 
 pub(super) struct ProjectDiff {
@@ -90,11 +90,15 @@ impl ProjectDiff {
     }
 
     fn editor(&self, file: usize) -> Option<&DiffEditor> {
-        self.sections.get(&self.key(file)?)?.editor.as_ref()
+        self.sections.get(&self.key(file)?)?.content.as_ref().ok()
     }
 
     fn editor_mut(&mut self, file: usize) -> Option<&mut DiffEditor> {
-        self.sections.get_mut(&self.key(file)?)?.editor.as_mut()
+        self.sections
+            .get_mut(&self.key(file)?)?
+            .content
+            .as_mut()
+            .ok()
     }
 
     pub(super) fn active_editor(&self) -> Option<&DiffEditor> {
@@ -109,6 +113,12 @@ impl ProjectDiff {
         self.key(self.active)
             .and_then(|key| self.sections.get(&key))
             .is_some_and(|cached| cached.revision == self.revision)
+    }
+
+    pub(super) fn active_unavailable(&self) -> bool {
+        self.key(self.active)
+            .and_then(|key| self.sections.get(&key))
+            .is_some_and(|cached| cached.revision == self.revision && cached.content.is_err())
     }
 
     fn jump(&mut self, file: usize) {
@@ -222,21 +232,25 @@ impl ProjectDiff {
     }
 
     fn cursor_position(&self, documents: &Documents) -> Option<SectionPosition> {
-        let editor = self.active_editor()?;
+        let row = if let Some(editor) = self.active_editor() {
+            1 + editor.section_cursor(documents, self.effective_layout())
+        } else if self.active_unavailable() {
+            1
+        } else {
+            return None;
+        };
         Some(SectionPosition {
             file: self.active,
-            row: 1 + editor.section_cursor(documents, self.effective_layout()),
+            row,
         })
     }
 
     pub(super) fn move_across_sections(&mut self, down: bool, documents: &Documents) -> bool {
-        if self.files.is_empty() {
-            return false;
-        }
-        let Some(editor) = self.active_editor() else {
-            return false;
-        };
-        if !editor.at_section_edge(documents, down) {
+        let at_edge = self.active_editor().map_or_else(
+            || self.active_unavailable(),
+            |editor| editor.at_section_edge(documents, down),
+        );
+        if !at_edge {
             return false;
         }
         if down && self.active + 1 < self.files.len() {
@@ -367,7 +381,7 @@ impl ProjectDiff {
 
     pub(super) fn update_baseline(&mut self, buffer: u64, baseline: &IndexSnapshot) {
         for cache in self.sections.values_mut() {
-            if let Some(editor) = &mut cache.editor
+            if let Ok(editor) = &mut cache.content
                 && editor.pane.buffer_id == buffer
             {
                 editor.set_baseline(baseline.clone());
@@ -378,7 +392,7 @@ impl ProjectDiff {
     pub(super) fn poll(&mut self, documents: &mut Documents) -> bool {
         let mut changed = false;
         for cache in self.sections.values_mut() {
-            if let Some(editor) = &mut cache.editor {
+            if let Ok(editor) = &mut cache.content {
                 changed |= editor.poll_comparison(documents);
             }
         }
@@ -399,7 +413,7 @@ impl ProjectDiff {
             return;
         }
         for cache in self.sections.values_mut() {
-            if let Some(editor) = &mut cache.editor {
+            if let Ok(editor) = &mut cache.content {
                 editor.clear_section_hit();
             }
         }
@@ -457,16 +471,42 @@ impl ProjectDiff {
                 ..area
             };
             let active = self.active == file && focused;
-            if let Some(editor) = self.editor_mut(file) {
-                let text = if statuslines.show_document_loading(
-                    editor.pane,
-                    documents.is_waiting_for_document(editor.pane.buffer_id),
-                ) {
-                    loading
-                } else {
-                    ""
-                };
-                editor.render_section(frame, body, documents, layout, row - 1, active, text);
+            if let Some(key) = self.key(file)
+                && let Some(cache) = self.sections.get_mut(&key)
+            {
+                match &mut cache.content {
+                    Ok(editor) => {
+                        let text = if statuslines.show_document_loading(
+                            editor.pane,
+                            documents.is_waiting_for_document(editor.pane.buffer_id),
+                        ) {
+                            loading
+                        } else {
+                            ""
+                        };
+                        editor.render_section(
+                            frame,
+                            body,
+                            documents,
+                            layout,
+                            row - 1,
+                            active,
+                            text,
+                        );
+                    }
+                    Err(error) if body_height > 0 => add_rows(
+                        frame,
+                        body,
+                        vec![FrameRow {
+                            spans: vec![Span {
+                                text: fit(comparison_message(error), area.width),
+                                style: "error".into(),
+                                base_style: None,
+                            }],
+                        }],
+                    ),
+                    Err(_) => {}
+                }
             }
             y += body_height;
             row = 0;
@@ -645,7 +685,7 @@ impl Workbench {
         &mut self,
         request: ComparisonRequest,
         revision: u64,
-        document: Option<PageDocument>,
+        outcome: GitComparisonOutcome,
     ) {
         let git = self.git.as_mut().unwrap();
         let Some(project) = git.project.as_mut().filter(|project| {
@@ -654,30 +694,29 @@ impl Workbench {
             return;
         };
         let key = (request.side, request.target);
-        let cache = project.sections.entry(key).or_insert(CachedSection {
-            revision,
-            editor: None,
-        });
-        cache.revision = revision;
-        if let Some(PageDocument {
-            buffer_id,
-            git_comparison: Some(comparison),
-            ..
-        }) = document
-        {
-            let pane = DocumentPane {
-                buffer_id,
-                view_id: project.view_id,
-            };
-            self.documents.open(buffer_id);
-            if let Some(editor) = &mut cache.editor {
-                editor.update_comparison(pane, comparison);
-            } else {
-                cache.editor = Some(DiffEditor::comparison(pane, comparison));
+        let content = match outcome {
+            GitComparisonOutcome::Unavailable(reason) => Err(reason),
+            GitComparisonOutcome::Document(document) => {
+                let pane = DocumentPane {
+                    buffer_id: document.buffer_id,
+                    view_id: project.view_id,
+                };
+                self.documents.open(pane.buffer_id);
+                if let Some(mut editor) = project
+                    .sections
+                    .remove(&key)
+                    .and_then(|cache| cache.content.ok())
+                {
+                    editor.update_comparison(pane, document.comparison);
+                    Ok(editor)
+                } else {
+                    Ok(DiffEditor::comparison(pane, document.comparison))
+                }
             }
-        } else {
-            cache.editor = None;
-        }
+        };
+        project
+            .sections
+            .insert(key, CachedSection { revision, content });
         self.activate_git_project();
         self.read_git_project(false);
     }

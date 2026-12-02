@@ -1,11 +1,19 @@
-use std::{fs, process::Output};
+use std::{fs, path::Path, process::Output};
 
 use zess_platform::ProcessSpec;
 
 use crate::{
-    Execution,
+    ComparisonContent, Execution, IndexSnapshot,
     tests::{Execute, Repository},
 };
+
+fn text_snapshot(repository: &crate::Repository, path: &Path) -> IndexSnapshot {
+    let ComparisonContent::Text(snapshot) = repository.index_snapshot(path, &Execute).unwrap()
+    else {
+        panic!("expected a text index snapshot");
+    };
+    snapshot
+}
 
 #[test]
 fn live_document_stages_selected_text_into_the_index_only() {
@@ -35,7 +43,7 @@ fn live_document_stages_selected_text_into_the_index_only() {
     fs::write(&path, disk).unwrap();
 
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let original = repository.index_snapshot(&path, &Execute).unwrap();
+    let original = text_snapshot(&repository, &path);
     assert_eq!(original.text, disk);
     let staged = repository
         .stage_document_lines(
@@ -63,7 +71,7 @@ fn staging_selected_lines_adds_only_those_lines_from_an_untracked_file() {
     let path = repo.0.join("untracked.txt");
     fs::write(&path, "disk file\n").unwrap();
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let original = repository.index_snapshot(&path, &Execute).unwrap();
+    let original = text_snapshot(&repository, &path);
 
     repository
         .stage_document_lines(&path, "first\nsecond\n", original.index, &[1..=1], &Execute)
@@ -81,7 +89,7 @@ fn staging_selected_lines_respects_an_ignored_parent_directory() {
     let path = repo.0.join("ignored/notes.txt");
     fs::write(&path, "disk file\n").unwrap();
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let original = repository.index_snapshot(&path, &Execute).unwrap();
+    let original = text_snapshot(&repository, &path);
 
     let error = repository
         .stage_document_lines(&path, "first\nsecond\n", original.index, &[1..=1], &Execute)
@@ -105,7 +113,12 @@ impl Execution for UnsupportedIgnoreQuery {
         }
         let mut unsupported = ProcessSpec::new(&command.program);
         unsupported
-            .current_dir(command.cwd.as_deref().expect("Git ignore query needs a worktree"))
+            .current_dir(
+                command
+                    .cwd
+                    .as_deref()
+                    .expect("Git ignore query needs a worktree"),
+            )
             .arg("--literal-pathspecs")
             .args(&command.args);
         Execute.output(&unsupported)
@@ -124,10 +137,16 @@ fn staging_reports_ignore_query_failure_and_preserves_the_index() {
     let path = repo.0.join("pending.txt");
     fs::write(&path, "disk file\n").unwrap();
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let original = repository.index_snapshot(&path, &Execute).unwrap();
+    let original = text_snapshot(&repository, &path);
 
     let error = repository
-        .stage_document_lines(&path, "editor text\n", original.index, &[0..=0], &UnsupportedIgnoreQuery)
+        .stage_document_lines(
+            &path,
+            "editor text\n",
+            original.index,
+            &[0..=0],
+            &UnsupportedIgnoreQuery,
+        )
         .unwrap_err()
         .to_string();
 
@@ -147,7 +166,7 @@ fn staging_selected_lines_cannot_replace_a_tracked_ancestor() {
     let path = parent.join("notes.txt");
     fs::write(&path, "disk file\n").unwrap();
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let original = repository.index_snapshot(&path, &Execute).unwrap();
+    let original = text_snapshot(&repository, &path);
 
     let error = repository
         .stage_document_lines(&path, "first\nsecond\n", original.index, &[1..=1], &Execute)
@@ -172,7 +191,7 @@ fn staging_selected_lines_checks_special_filenames_against_ignore_rules() {
     fs::write(&ignored, "ignored file\n").unwrap();
     fs::write(&untracked, "disk file\n").unwrap();
 
-    let original = repository.index_snapshot(&ignored, &Execute).unwrap();
+    let original = text_snapshot(&repository, &ignored);
     let error = repository
         .stage_document_lines(
             &ignored,
@@ -184,7 +203,7 @@ fn staging_selected_lines_checks_special_filenames_against_ignore_rules() {
         .unwrap_err();
     assert_eq!(error.to_string(), "cannot stage an ignored file");
 
-    let original = repository.index_snapshot(&untracked, &Execute).unwrap();
+    let original = text_snapshot(&repository, &untracked);
     repository
         .stage_document_lines(
             &untracked,
@@ -208,7 +227,7 @@ fn unequal_replacement_can_only_be_staged_as_a_whole() {
     repo.commit(disk);
     let path = repo.0.join("file");
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let original = repository.index_snapshot(&path, &Execute).unwrap();
+    let original = text_snapshot(&repository, &path);
     let edited = "new_a\nnew_b\nnew_c\n";
 
     let result =
@@ -255,7 +274,7 @@ fn live_document_stage_rejects_an_index_change_during_preparation() {
     let path = repo.0.join("file");
     fs::write(&path, "external stage\n").unwrap();
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let original = repository.index_snapshot(&path, &Execute).unwrap();
+    let original = text_snapshot(&repository, &path);
 
     let error = repository
         .stage_document_lines(
@@ -282,7 +301,7 @@ fn staging_a_deletion_at_end_of_file_requires_selecting_the_trailing_row() {
     repo.commit(disk);
     let path = repo.0.join("file");
     let repository = crate::Repository::open(&repo.0).unwrap();
-    let original = repository.index_snapshot(&path, &Execute).unwrap();
+    let original = text_snapshot(&repository, &path);
     let edited = "first\n";
 
     let result =

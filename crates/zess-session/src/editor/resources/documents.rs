@@ -1,9 +1,13 @@
 use super::*;
 use zess_git::{
-    DiffSide, DiffTarget, StagedDiff,
+    ComparisonContent, DiffSide, DiffTarget, StagedDiff,
     patch::{LineKind, RawPatch},
 };
-use zess_protocol::resource::{GitComparison, StagedHunk};
+use zess_protocol::resource::{
+    GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
+    StagedHunk,
+};
+use zess_services::QueryResult;
 
 pub(super) enum PageEffect {
     Request(HostRequest),
@@ -73,7 +77,6 @@ impl Session {
             line,
             fullscreen,
             live_diff: None,
-            git_comparison: None,
         }
     }
 
@@ -138,7 +141,7 @@ impl Session {
         subscription: u64,
         target: DiffTarget,
         snapshot: StagedDiff,
-    ) -> Result<PageDocument> {
+    ) -> Result<GitComparisonDocument> {
         let mut hunks = Vec::new();
         let mut patch_revision = None;
         if let Some(raw) = snapshot.patch {
@@ -164,17 +167,14 @@ impl Session {
         };
         let buffer_id = self.snapshot_buffer(index, SnapshotPresentation::Editor);
         self.client_state.resources.workspace_changed = true;
-        Ok(PageDocument {
+        Ok(GitComparisonDocument {
             buffer_id,
-            line: 0,
-            fullscreen: false,
-            live_diff: None,
-            git_comparison: Some(GitComparison::Staged {
+            comparison: GitComparison::Staged {
                 target,
                 baseline: snapshot.original,
                 patch_revision,
                 hunks,
-            }),
+            },
         })
     }
 
@@ -304,6 +304,68 @@ impl Session {
             }));
     }
 
+    pub(super) fn publish_git_comparison(
+        &mut self,
+        id: u64,
+        generation: u64,
+        result: Result<ComparisonContent<GitComparisonDocument>>,
+    ) {
+        let outcome = match result {
+            Ok(ComparisonContent::Text(document)) => GitComparisonOutcome::Document(document),
+            Ok(ComparisonContent::Binary) => {
+                GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary)
+            }
+            Err(error) => GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed {
+                message: format!("{error:#}"),
+            }),
+        };
+        self.client_state
+            .resources
+            .updates
+            .push(ResourcePublication::ordered(ResourceUpdate {
+                cache: Default::default(),
+                kind: ResourceUpdateKind::GitComparison(outcome),
+                subscription_id: id,
+                generation,
+                document_scoped: self.client_state.resources.active[&id]
+                    .text_source
+                    .is_some(),
+                document: None,
+                patch_revision: None,
+                metadata: None,
+                output: PluginOutput::default(),
+            }));
+    }
+
+    fn git_comparison_document(
+        &mut self,
+        subscription: u64,
+        target: DiffTarget,
+        worktree: Option<PathBuf>,
+        result: QueryResult,
+    ) -> Result<ComparisonContent<GitComparisonDocument>> {
+        match (result, worktree) {
+            (QueryResult::IndexDocument(ComparisonContent::Text(baseline)), Some(path)) => {
+                let ComparisonContent::Text(buffer_id) = self.load_comparison_file(&path)? else {
+                    return Ok(ComparisonContent::Binary);
+                };
+                self.client_state.resources.workspace_changed = true;
+                Ok(ComparisonContent::Text(GitComparisonDocument {
+                    buffer_id,
+                    comparison: GitComparison::Unstaged { target, baseline },
+                }))
+            }
+            (QueryResult::StagedDocument(ComparisonContent::Text(snapshot)), None) => self
+                .staged_comparison(subscription, target, snapshot)
+                .map(ComparisonContent::Text),
+            (QueryResult::IndexDocument(ComparisonContent::Binary), Some(_))
+            | (QueryResult::StagedDocument(ComparisonContent::Binary), None) => {
+                Ok(ComparisonContent::Binary)
+            }
+            _ => bail!("Git comparison query returned another kind of result"),
+        }
+    }
+
     pub(super) fn poll_page_sources(&mut self) {
         let mut completed = Vec::new();
         {
@@ -323,11 +385,17 @@ impl Session {
             }
         }
         for (id, pending, result) in completed {
+            if let PendingSourceTarget::GitComparison { target, worktree } = pending.target {
+                let comparison = result
+                    .and_then(|result| self.git_comparison_document(id, target, worktree, result));
+                self.publish_git_comparison(id, pending.generation, comparison);
+                continue;
+            }
             let document = result.and_then(|result| match (result, pending.target) {
-                (
-                    zess_services::QueryResult::IndexDocument { snapshot },
-                    PendingSourceTarget::LiveDiff { path },
-                ) => {
+                (QueryResult::IndexDocument(snapshot), PendingSourceTarget::LiveDiff { path }) => {
+                    let ComparisonContent::Text(snapshot) = snapshot else {
+                        bail!("Git index file is binary");
+                    };
                     let buffer_id = self.load_file(&path)?;
                     self.client_state.resources.workspace_changed = true;
                     Ok(PageDocument {
@@ -335,36 +403,8 @@ impl Session {
                         line: pending.line,
                         fullscreen: false,
                         live_diff: Some(snapshot),
-                        git_comparison: None,
                     })
                 }
-                (
-                    zess_services::QueryResult::IndexDocument { snapshot },
-                    PendingSourceTarget::GitComparison {
-                        target,
-                        worktree: Some(path),
-                    },
-                ) => {
-                    let buffer_id = self.load_file(&path)?;
-                    self.client_state.resources.workspace_changed = true;
-                    Ok(PageDocument {
-                        buffer_id,
-                        line: 0,
-                        fullscreen: false,
-                        live_diff: None,
-                        git_comparison: Some(GitComparison::Unstaged {
-                            target,
-                            baseline: snapshot,
-                        }),
-                    })
-                }
-                (
-                    zess_services::QueryResult::StagedDocument(snapshot),
-                    PendingSourceTarget::GitComparison {
-                        target,
-                        worktree: None,
-                    },
-                ) => self.staged_comparison(id, target, snapshot),
                 (
                     zess_services::QueryResult::Snapshot { snapshot },
                     PendingSourceTarget::Commit { fullscreen },

@@ -198,11 +198,10 @@ pub enum QueryResult {
     Snapshot {
         snapshot: FileSnapshot,
     },
-    IndexDocument {
-        snapshot: zess_git::IndexSnapshot,
-    },
     #[serde(skip)]
-    StagedDocument(zess_git::StagedDiff),
+    IndexDocument(zess_git::ComparisonContent<zess_git::IndexSnapshot>),
+    #[serde(skip)]
+    StagedDocument(zess_git::ComparisonContent<zess_git::StagedDiff>),
     Unsupported {
         message: String,
     },
