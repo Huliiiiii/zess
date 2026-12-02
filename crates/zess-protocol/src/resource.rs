@@ -269,6 +269,7 @@ pub enum ResourceUpdateKind {
     #[default]
     Page,
     SourceNavigation,
+    SubscriptionRejected,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

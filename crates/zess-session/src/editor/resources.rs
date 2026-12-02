@@ -131,15 +131,17 @@ impl Subscriptions {
     }
 
     fn publish_error(&mut self, subscription_id: u64, generation: u64, error: anyhow::Error) {
+        let page = self.active.get(&subscription_id);
         self.updates
             .push(ResourcePublication::ordered(ResourceUpdate {
-                kind: ResourceUpdateKind::Page,
+                kind: if page.is_some() {
+                    ResourceUpdateKind::Page
+                } else {
+                    ResourceUpdateKind::SubscriptionRejected
+                },
                 subscription_id,
                 generation,
-                document_scoped: self
-                    .active
-                    .get(&subscription_id)
-                    .is_none_or(|page| page.text_source.is_some()),
+                document_scoped: page.is_some_and(|page| page.text_source.is_some()),
                 patch_revision: None,
                 metadata: None,
                 document: None,

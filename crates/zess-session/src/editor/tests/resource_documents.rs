@@ -2,6 +2,7 @@ use super::*;
 use zess_protocol::document::DocumentChange;
 use zess_protocol::resource::{
     PageId, PageInput, PageMetadata, PageSource, PageSplit, ResourceEvent, ResourceRequest,
+    ResourceUpdateKind,
 };
 use zess_protocol::workspace_view::WorkspaceView;
 use zess_protocol::{CommandAction, CommandOutcome, CommandTarget};
@@ -169,6 +170,50 @@ fn detaching_reclaims_retired_pages_and_preserves_pages_absent_from_an_older_sav
     );
     let recreated_view = subscribe_files(&mut session, 2, retired, None).view_id;
     assert_ne!(recreated_view, retired_view);
+}
+
+#[test]
+fn subscribing_to_an_outline_for_plain_text_returns_a_subscription_rejection() {
+    let root = Fixture::new();
+    let path = root.write("outline.txt", "plain text\n");
+    let mut session = root.session(&[path]);
+    let source = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
+    session.handle_resource(ResourceRequest::Subscribe {
+        subscription_id: 1,
+        page_id: PageId {
+            context_epoch: 0,
+            sequence: 1,
+        },
+        clone_from: None,
+        source: PageSource {
+            kind: "outline".into(),
+            argument: Value::Null,
+        },
+        input: PageInput {
+            generation: 0,
+            selection: zess_plugin::ItemSelection::default(),
+            register: None,
+            mode: "normal".into(),
+            filter: None,
+            source_buffer: Some(source),
+            width: 40,
+            active: true,
+            preview_width: 39,
+            preview_height: 22,
+        },
+    });
+    let [update] = session.take_resource_updates().try_into().unwrap();
+    assert_eq!(update.subscription_id, 1);
+    assert!(matches!(
+        update.kind,
+        ResourceUpdateKind::SubscriptionRejected
+    ));
+    assert!(matches!(
+        update.output.requests.as_slice(),
+        [HostRequest::Message { text }] if text.contains("outline")
+    ));
 }
 
 #[test]
