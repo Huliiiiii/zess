@@ -58,13 +58,13 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
             rows: vec![FrameRow::default(); area.height],
             ..Frame::default()
         };
-        editor.render_section(&mut frame, area, &mut documents, layout, 2, true, "");
+        editor.render_section(&mut frame, area, &mut documents, layout, 2, true);
         editor
             .index
             .execute_command(BASELINE_VIEW, "text.goto-word")
             .unwrap();
         frame.rows.fill(FrameRow::default());
-        editor.render_section(&mut frame, area, &mut documents, layout, 2, true, "");
+        editor.render_section(&mut frame, area, &mut documents, layout, 2, true);
 
         assert!(
             frame.rows[0]

@@ -249,13 +249,9 @@ impl Editor {
         layout: Layout,
         start: usize,
         focused: bool,
-        loading: &str,
     ) {
         let pane = self.pane;
         let Some(current_lines) = documents.line_count(pane.buffer_id) else {
-            if !loading.is_empty() {
-                put_rows(frame, area, vec![header(loading, area.width)]);
-            }
             return;
         };
         let split = matches!(layout, Layout::Split);

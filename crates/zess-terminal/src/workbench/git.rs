@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome, GitComparisonUnavailable};
 use zess_ui::Frame;
@@ -21,7 +23,10 @@ fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
 enum ComparisonIntent {
     Open,
     Refresh,
-    Project { revision: u64 },
+    Project {
+        revision: u64,
+        loading_deadline: Instant,
+    },
 }
 
 struct ComparisonRequest {
@@ -537,8 +542,12 @@ impl Workbench {
                 return;
             }
         };
-        if let ComparisonIntent::Project { revision } = request.intent {
-            self.finish_git_project_read(request, revision, outcome);
+        if let ComparisonIntent::Project {
+            revision,
+            loading_deadline,
+        } = request.intent
+        {
+            self.finish_git_project_read(request, revision, loading_deadline, outcome);
             return;
         }
         match outcome {
