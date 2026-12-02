@@ -197,6 +197,11 @@ pub enum ResourceRequest {
         source: PageSource,
         input: PageInput,
     },
+    ProjectSymbols {
+        subscription_id: u64,
+        side: zess_git::DiffSide,
+        targets: Vec<zess_git::DiffTarget>,
+    },
     Update {
         subscription_id: u64,
         input: PageInput,
@@ -208,6 +213,12 @@ pub enum ResourceRequest {
     Release {
         subscription_id: u64,
     },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProjectSymbol {
+    pub target: zess_git::DiffTarget,
+    pub symbol: zess_plugin::OutlineSymbol,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -289,6 +300,7 @@ pub enum ResourceUpdateKind {
     SourceNavigation,
     GitComparison(GitComparisonOutcome),
     SubscriptionRejected,
+    ProjectSymbols(Vec<ProjectSymbol>),
 }
 
 #[derive(Clone, Serialize, Deserialize)]

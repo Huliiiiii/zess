@@ -18,6 +18,7 @@ struct SectionPosition {
 enum SectionEntry {
     Row(usize),
     Baseline(usize),
+    SourceLine(usize),
     End,
 }
 
@@ -323,6 +324,22 @@ impl ProjectDiff {
         let (row, baseline) = match self.enter_row {
             Some(SectionEntry::Row(row)) => (row, false),
             Some(SectionEntry::Baseline(row)) => (row, true),
+            Some(SectionEntry::SourceLine(line)) => {
+                if !self.active_fresh() {
+                    return false;
+                }
+                let layout = self.effective_layout();
+                let Some(editor) = self
+                    .active_editor_mut()
+                    .filter(|editor| documents.text(editor.pane.buffer_id).is_some())
+                else {
+                    return false;
+                };
+                editor.goto_section_source_line(documents, layout, line);
+                self.enter_row = None;
+                self.cursor = None;
+                return true;
+            }
             Some(SectionEntry::End) => (self.rows(self.active, documents).saturating_sub(2), false),
             None => return false,
         };
@@ -561,6 +578,49 @@ impl ProjectDiff {
 }
 
 impl Workbench {
+    pub(super) fn open_git_project_symbols(&mut self, state: &SessionSnapshot) -> Result<()> {
+        anyhow::ensure!(
+            self.git_sidebar_focused() || self.active_git_project(),
+            "open a Project Diff to search its symbols"
+        );
+        self.update_git_project(state);
+        let project = self
+            .git
+            .as_ref()
+            .and_then(|git| git.project.as_ref())
+            .context("wait for Git changes to finish loading")?;
+        let side = project.side;
+        let targets = project.files.clone();
+        self.focus_git_project_editor();
+        self.pages.open_project_symbols(side, targets);
+        Ok(())
+    }
+
+    pub(super) fn open_git_project_symbol(&mut self) -> Result<()> {
+        let Some((side, entry)) = self.pages.selected_project_symbol() else {
+            return Ok(());
+        };
+        let project = self
+            .git
+            .as_mut()
+            .and_then(|git| git.project.as_mut())
+            .filter(|project| project.side == side)
+            .context("the Project Diff has changed")?;
+        let file = project
+            .files
+            .iter()
+            .position(|target| target == &entry.target)
+            .context("the file is no longer in the Project Diff")?;
+        project.jump(file);
+        project.enter_row = Some(SectionEntry::SourceLine(entry.symbol.line));
+        self.pages.close(false);
+        self.focus_git_project_editor();
+        self.sync_git_project_sidebar();
+        self.activate_git_project();
+        self.read_git_project(true);
+        Ok(())
+    }
+
     pub(in crate::workbench) fn update_git_project(&mut self, state: &SessionSnapshot) {
         let Some(git) = &mut self.git else {
             return;

@@ -217,6 +217,16 @@ impl Editor {
         });
     }
 
+    pub(crate) fn goto_section_source_line(
+        &mut self,
+        documents: &mut Documents,
+        layout: Layout,
+        line: usize,
+    ) {
+        let row = section_source_row(self.section_changes(documents), layout, line, false);
+        self.goto_section_row(documents, layout, row, false);
+    }
+
     pub(crate) fn clear_section_hit(&mut self) {
         self.worktree.area = None;
         self.baseline_hit.area = None;

@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 
 use crate::{
     BlobRead, ComparisonContent, DiffSide, DiffTarget, Execution, Repository,
-    live_diff::parse_index_entry,
+    live_diff::{UnsupportedIndexEntry, parse_index_entry},
 };
 
 #[derive(Debug)]
@@ -13,12 +13,38 @@ pub struct StagedDiff {
     pub patch: Option<String>,
 }
 
+struct StagedSources {
+    original: String,
+    original_oid: String,
+    staged: String,
+    staged_oid: String,
+}
+
+#[derive(Debug)]
+enum UnavailableStagedSource {
+    UnsupportedOriginal,
+    OriginalTooLarge,
+    StagedTooLarge,
+}
+
+impl std::fmt::Display for UnavailableStagedSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnsupportedOriginal => "Last Commit is not a regular file",
+            Self::OriginalTooLarge => "Last Commit exceeds the comparison size limit",
+            Self::StagedTooLarge => "Staged exceeds the comparison size limit",
+        })
+    }
+}
+
+impl std::error::Error for UnavailableStagedSource {}
+
 impl Repository {
-    pub fn staged_diff(
+    fn staged_sources(
         &self,
         target: &DiffTarget,
         execution: &impl Execution,
-    ) -> Result<ComparisonContent<StagedDiff>> {
+    ) -> Result<ComparisonContent<StagedSources>> {
         self.path(&target.path)?;
         let original_path = target.original_path.as_deref().unwrap_or(&target.path);
         self.path(original_path)?;
@@ -33,9 +59,11 @@ impl Repository {
                     (text, blob.oid)
                 }
                 BlobRead::Missing => (String::new(), String::new()),
-                BlobRead::UnsupportedObject => anyhow::bail!("Last Commit is not a regular file"),
+                BlobRead::UnsupportedObject => {
+                    anyhow::bail!(UnavailableStagedSource::UnsupportedOriginal)
+                }
                 BlobRead::TooLarge => {
-                    anyhow::bail!("Last Commit exceeds the comparison size limit")
+                    anyhow::bail!(UnavailableStagedSource::OriginalTooLarge)
                 }
             }
         } else {
@@ -58,7 +86,7 @@ impl Repository {
             let size: usize = std::str::from_utf8(&size)?.trim_end().parse()?;
             ensure!(
                 size <= 2 * 1024 * 1024,
-                "Staged exceeds the comparison size limit"
+                UnavailableStagedSource::StagedTooLarge
             );
             let staged = self.git_checked(&["cat-file", "blob", &entry.oid], execution)?;
             let ComparisonContent::Text(staged) = ComparisonContent::from_bytes(staged) else {
@@ -69,6 +97,46 @@ impl Repository {
             (String::new(), String::new())
         };
 
+        Ok(ComparisonContent::Text(StagedSources {
+            original,
+            original_oid,
+            staged,
+            staged_oid,
+        }))
+    }
+
+    /// Reads the right-side source when a staged comparison can display text.
+    pub fn staged_comparison_text(
+        &self,
+        target: &DiffTarget,
+        execution: &impl Execution,
+    ) -> Result<Option<String>> {
+        match self.staged_sources(target, execution) {
+            Ok(ComparisonContent::Text(sources)) => Ok(Some(sources.staged)),
+            Ok(ComparisonContent::Binary) => Ok(None),
+            Err(error)
+                if error.is::<UnavailableStagedSource>() || error.is::<UnsupportedIndexEntry>() =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn staged_diff(
+        &self,
+        target: &DiffTarget,
+        execution: &impl Execution,
+    ) -> Result<ComparisonContent<StagedDiff>> {
+        let ComparisonContent::Text(StagedSources {
+            original,
+            original_oid,
+            staged,
+            staged_oid,
+        }) = self.staged_sources(target, execution)?
+        else {
+            return Ok(ComparisonContent::Binary);
+        };
         let patch = if target.original_path.is_none() {
             let raw = self.diff(&target.path, None, Some(DiffSide::Staged), execution)?;
             let objects = raw.lines().find_map(|line| {

@@ -34,12 +34,14 @@ mod cache;
 mod files;
 pub(crate) mod live_diff;
 mod presentation;
+mod project_symbols;
 mod render_cache;
 #[cfg(test)]
 mod tests;
 use files::{DirectoryCache, FileRows, FileRowsUpdate};
 pub(crate) use presentation::item_rows;
 use presentation::{PreviewSource, Previews};
+use project_symbols::ProjectSymbols;
 use render_cache::{RenderCache, RowsProjection};
 
 struct PageIdentity {
@@ -93,6 +95,7 @@ struct Page {
     visible_preview: Option<PageCacheEntry>,
     visible_rows: Option<PageCacheEntry>,
     subscription: Option<PageSubscription>,
+    project_symbols: Option<ProjectSymbols>,
     local: bool,
     generation: u64,
     preview_focus: PreviewFocus,
@@ -140,6 +143,7 @@ impl Page {
             visible_preview: None,
             visible_rows: None,
             subscription: None,
+            project_symbols: None,
             local: false,
             generation: 0,
             preview_focus: PreviewFocus::Automatic,
@@ -503,6 +507,17 @@ struct PageTransport {
 }
 
 impl PageTransport {
+    fn cancel_project_symbols(&self, id: u64) {
+        self.requests.borrow_mut().retain(|message| {
+            !matches!(
+                message,
+                ClientMessage::Resource {
+                    request: ResourceRequest::ProjectSymbols { subscription_id, .. },
+                } if *subscription_id == id
+            )
+        });
+    }
+
     fn allocate_page(&self) -> PageId {
         let context_epoch = self.context_epoch.get();
         let mut watermarks = self.page_watermarks.borrow_mut();
@@ -1157,18 +1172,22 @@ impl Pages {
         page.identity = None;
         page.revalidate_file_rows();
         page.preview_pending();
+        let request = if let Some(project) = &page.project_symbols {
+            page.display.loading = true;
+            project.request(subscription_id)
+        } else {
+            ResourceRequest::Subscribe {
+                subscription_id,
+                page_id: page.position.page_id,
+                clone_from: page.position.clone_from,
+                source: page.position.source.clone(),
+                input: page.input(self.width, self.height, !self.inactive),
+            }
+        };
         self.transport
             .requests
             .borrow_mut()
-            .push(ClientMessage::Resource {
-                request: ResourceRequest::Subscribe {
-                    subscription_id,
-                    page_id: page.position.page_id,
-                    clone_from: page.position.clone_from,
-                    source: page.position.source.clone(),
-                    input: page.input(self.width, self.height, !self.inactive),
-                },
-            });
+            .push(ClientMessage::Resource { request });
     }
 
     pub(crate) fn split(&self) -> anyhow::Result<Self> {
@@ -1190,6 +1209,7 @@ impl Pages {
             display: source.display.clone(),
             columns: source.columns.clone(),
             item_count: source.item_count,
+            project_symbols: source.project_symbols.clone(),
             options: source.options.clone(),
             previews: source.previews.split()?,
             preview_primary: source.preview_primary.clone(),
@@ -1234,7 +1254,12 @@ impl Pages {
         if let Some(page) = self.stack.last_mut() {
             page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
             let subscription = page.subscription.take();
-            let request = if discard {
+            if page.project_symbols.is_some()
+                && let Some(subscription) = &subscription
+            {
+                self.transport.cancel_project_symbols(subscription.id);
+            }
+            let request = if discard && page.project_symbols.is_none() {
                 self.transport
                     .file_cache
                     .borrow_mut()
@@ -1266,10 +1291,17 @@ impl Pages {
             .map(|page| {
                 let page_id = page.position.page_id;
                 cache.forget_page(page_id);
-                ClientMessage::Resource {
-                    request: ResourceRequest::Discard { page_id },
-                }
-            });
+                let request = if page.project_symbols.is_some()
+                    && let Some(subscription_id) = page.subscription_id()
+                {
+                    self.transport.cancel_project_symbols(subscription_id);
+                    ResourceRequest::Release { subscription_id }
+                } else {
+                    ResourceRequest::Discard { page_id }
+                };
+                ClientMessage::Resource { request }
+            })
+            .collect::<Vec<_>>();
         self.transport.requests.borrow_mut().extend(requests);
     }
 
@@ -1287,7 +1319,11 @@ impl Pages {
 
     pub(crate) fn return_to_document(&mut self) {
         self.release(false);
-        self.cached.append(&mut self.stack);
+        self.cached.extend(
+            self.stack
+                .drain(..)
+                .filter(|page| page.project_symbols.is_none()),
+        );
         self.suspended = false;
     }
 
@@ -1377,7 +1413,7 @@ impl Pages {
         let page = self.stack.pop().unwrap();
         if force {
             self.discard_child_tabs(page.position.page_id);
-        } else {
+        } else if page.project_symbols.is_none() {
             self.cached.push(page);
         }
         self.subscribe();
@@ -1457,6 +1493,9 @@ impl Pages {
         let Some(page) = self.stack.last_mut() else {
             return;
         };
+        if page.project_symbols.is_some() {
+            return;
+        }
         if page.subscription.is_some() && matches!(event, ResourceEvent::Select { .. }) {
             self.transport
                 .render_cache
@@ -1560,6 +1599,10 @@ impl Pages {
 
     pub(crate) fn filter(&mut self, filter: Option<PageFilter>) {
         if let Some(page) = self.stack.last_mut() {
+            if page.project_symbols.is_some() {
+                self.filter_project_symbols(filter);
+                return;
+            }
             page.position.filter = filter;
             self.update(ResourceEvent::FilterChanged);
         }
@@ -1965,12 +2008,21 @@ impl Pages {
     }
 
     pub(crate) fn apply(&mut self, mut update: ResourceUpdate) -> PagePublication {
+        if let ResourceUpdateKind::ProjectSymbols(symbols) = update.kind {
+            if self.subscription() == Some(update.subscription_id) {
+                self.receive_project_symbols(symbols);
+            }
+            return PagePublication::default();
+        }
         if matches!(update.kind, ResourceUpdateKind::SubscriptionRejected) {
             if self.subscription() != Some(update.subscription_id) {
                 return PagePublication::default();
             }
             self.release(false);
-            self.cached.push(self.stack.pop().unwrap());
+            let page = self.stack.pop().unwrap();
+            if page.project_symbols.is_none() {
+                self.cached.push(page);
+            }
             self.subscribe();
             return PagePublication {
                 requests: update.output.requests,
@@ -2383,7 +2435,12 @@ impl Pages {
 
     pub(crate) fn snapshot(&self) -> PageWorkspace {
         PageWorkspace {
-            stack: self.stack.iter().map(Page::snapshot).collect(),
+            stack: self
+                .stack
+                .iter()
+                .filter(|page| page.project_symbols.is_none())
+                .map(Page::snapshot)
+                .collect(),
             cached: self.cached.iter().map(Page::snapshot).collect(),
             inactive_tabs: self
                 .inactive_tabs
@@ -2455,6 +2512,27 @@ impl Pages {
 
     pub(crate) fn take_requests(&self) -> Vec<ClientMessage> {
         std::mem::take(&mut *self.transport.requests.borrow_mut())
+    }
+
+    pub(crate) fn take_ready_requests(&self, documents_ready: bool) -> Vec<ClientMessage> {
+        if documents_ready {
+            return self.take_requests();
+        }
+        self.transport
+            .requests
+            .borrow_mut()
+            .extract_if(.., |message| {
+                !matches!(
+                    message,
+                    ClientMessage::Resource {
+                        request: ResourceRequest::ProjectSymbols {
+                            side: zess_git::DiffSide::Unstaged,
+                            ..
+                        },
+                    }
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn take_actions(&mut self) -> Vec<CommandAction> {

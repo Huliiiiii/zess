@@ -100,6 +100,7 @@ struct Task {
 }
 
 enum TaskKind {
+    ProjectSymbols(Box<dyn FnOnce(&Workspace, &Cancellation) + Send>),
     Watches {
         request: crate::watcher::WatchRequest,
         result: mpsc::Sender<Result<Vec<crate::watcher::WatchLease>, String>>,
@@ -149,6 +150,7 @@ impl JobScheduler {
                         }
 
                         match task.kind {
+                            TaskKind::ProjectSymbols(scan) => scan(&workspace, &task.cancellation),
                             TaskKind::Watches { request, result } => {
                                 let value = request
                                     .execute(&workspace, &task.cancellation)
@@ -185,6 +187,20 @@ impl JobScheduler {
         Ok(Self {
             tasks: sender,
             processes: workspace.processes.clone(),
+        })
+    }
+
+    pub(crate) fn start_project_symbols<T>(
+        &self,
+        scan: impl FnOnce(&Workspace, &Cancellation) -> T + Send + 'static,
+    ) -> Result<Option<Job<T>>>
+    where
+        T: Send + 'static,
+    {
+        self.enqueue(|result| {
+            TaskKind::ProjectSymbols(Box::new(move |workspace, cancellation| {
+                let _ = result.send(scan(workspace, cancellation));
+            }))
         })
     }
 

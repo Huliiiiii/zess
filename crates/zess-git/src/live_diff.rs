@@ -19,6 +19,17 @@ pub(super) struct IndexEntry {
     pub(super) oid: String,
 }
 
+#[derive(Debug)]
+pub struct UnsupportedIndexEntry;
+
+impl std::fmt::Display for UnsupportedIndexEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Git file is not a regular file")
+    }
+}
+
+impl std::error::Error for UnsupportedIndexEntry {}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct IndexIdentity {
     index: PathBuf,
@@ -151,10 +162,7 @@ pub(super) fn parse_index_entry(path: &str, bytes: &[u8]) -> Result<Option<Index
             fields.next() == Some("0") && entry.is_none(),
             "Git file has unresolved conflicts"
         );
-        ensure!(
-            matches!(mode, "100644" | "100755"),
-            "Git file is not a regular file"
-        );
+        ensure!(matches!(mode, "100644" | "100755"), UnsupportedIndexEntry);
         commit_oid(oid)?;
         entry = Some(IndexEntry {
             mode: mode.into(),
