@@ -736,16 +736,19 @@ impl Workbench {
             let editor = project.active_editor();
             let buffer_id = editor.map_or(0, |editor| editor.pane.buffer_id);
             let view_id = project.view_id;
-            let (mode, position) = if let Some(text) = editor.and_then(DiffEditor::active_baseline)
-            {
-                let view = text.view(BASELINE_VIEW);
-                (view.mode(), Some(view.cursor()))
-            } else {
-                (
-                    self.documents.mode(buffer_id, view_id).unwrap_or("normal"),
-                    self.documents.position(buffer_id, view_id),
-                )
-            };
+            let (mode, position, selection_count) =
+                if let Some(text) = editor.and_then(DiffEditor::active_baseline) {
+                    let view = text.view(BASELINE_VIEW);
+                    (view.mode(), Some(view.cursor()), view.selection_count())
+                } else {
+                    (
+                        self.documents.mode(buffer_id, view_id).unwrap_or("normal"),
+                        self.documents.position(buffer_id, view_id),
+                        self.documents
+                            .selection_count(buffer_id, view_id)
+                            .unwrap_or(1),
+                    )
+                };
             let config = self.editor.catalog().map(|catalog| &catalog.status);
             let view = state.views.iter().find(|view| view.buffer_id == buffer_id);
             let options = view
@@ -758,10 +761,7 @@ impl Workbench {
                         row: row + 1,
                         column: column + 1,
                     },
-                    selection_count: self
-                        .documents
-                        .selection_count(buffer_id, view_id)
-                        .unwrap_or(1),
+                    selection_count,
                     encoding: "UTF-8".into(),
                 });
             let context = StatusContext {

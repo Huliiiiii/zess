@@ -992,7 +992,7 @@ impl Default for Selection {
 }
 
 impl Selection {
-    fn head(&self) -> Option<SelectableRow> {
+    const fn head(&self) -> Option<SelectableRow> {
         match *self {
             Self::Block { head } | Self::Line { head } => head,
             Self::Range { head, .. } => Some(head),
@@ -1177,13 +1177,21 @@ impl Selection {
         *self = Self::Block { head };
     }
 
-    pub fn toggle_range(&mut self) {
+    pub const fn toggle_range(&mut self) {
         if let Some(head) = self.head() {
             *self = match self {
                 Self::Range { .. } => Self::Line { head: Some(head) },
                 _ => Self::Range { anchor: head, head },
             };
         }
+    }
+
+    pub const fn cancel_range(&mut self) -> bool {
+        let Self::Range { head, .. } = *self else {
+            return false;
+        };
+        *self = Self::Line { head: Some(head) };
+        true
     }
 
     fn selection_for_raw_rows(

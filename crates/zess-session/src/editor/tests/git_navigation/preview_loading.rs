@@ -40,7 +40,7 @@ fn reading_a_refreshed_diff_focuses_the_preview_when_it_is_published() {
             .iter()
             .any(|member| member.view().unwrap().id == session.client_state.focus)
     );
-    session.input("Esc");
+    input_command(&mut session, "q");
     assert_eq!(session.client_state.focus, source);
     session.dispatch(source, "tick", Value::Null).unwrap();
     assert_eq!(session.client_state.focus, source);

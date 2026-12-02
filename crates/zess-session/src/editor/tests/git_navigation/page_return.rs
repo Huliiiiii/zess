@@ -321,7 +321,11 @@ fn closing_git_preserves_unsaved_scratch_text_and_selection() {
     .unwrap();
     input_command(&mut session, "git");
     settle(&mut session);
+    let changes = session.client_state.views[&editor].location.buffer;
     session.focus_preview(session.client_state.focus).unwrap();
+    input_command(&mut session, "q");
+    assert_eq!(session.client_state.focus, editor);
+    assert_eq!(session.client_state.views[&editor].location.buffer, changes);
     input_command(&mut session, "q");
     assert!(!session.exiting());
     assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
@@ -335,15 +339,20 @@ fn closing_git_preserves_unsaved_scratch_text_and_selection() {
 }
 
 #[test]
-fn quitting_a_git_preview_returns_to_the_original_editor() {
+fn quitting_the_diff_then_changes_returns_to_the_original_editor() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
     let editor = session.client_state.focus;
     let buffer = session.client_state.views[&editor].location.buffer;
     input_command(&mut session, "git");
     settle(&mut session);
+    let changes = session.client_state.views[&editor].location.buffer;
     session.focus_preview(session.client_state.focus).unwrap();
     assert_ne!(session.client_state.focus, editor);
+    input_command(&mut session, "q");
+    assert_eq!(session.client_state.focus, editor);
+    assert_eq!(session.client_state.views[&editor].location.buffer, changes);
+    assert!(preview_groups(&session).next().is_some());
     input_command(&mut session, "q");
     assert!(!session.exiting());
     assert_eq!(session.client_state.focus, editor);
@@ -448,7 +457,7 @@ fn closing_git_keeps_a_split_browser_available() {
 }
 
 #[test]
-fn quitting_a_cloned_git_preview_closes_only_its_split() {
+fn quitting_the_cloned_diff_then_changes_closes_only_its_split() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
     let source = session.client_state.focus;
@@ -490,6 +499,13 @@ fn quitting_a_cloned_git_preview_closes_only_its_split() {
         .map(|member| member.view().unwrap().id)
         .collect::<Vec<_>>();
     session.focus_preview(session.client_state.focus).unwrap();
+    session.command("q").unwrap();
+    assert_eq!(session.client_state.focus, split);
+    assert!(
+        previews
+            .iter()
+            .all(|id| session.client_state.views.contains_key(id))
+    );
     session.command("q").unwrap();
     settle(&mut session);
 

@@ -284,7 +284,7 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
     finish_patch(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
-    session.input("Esc");
+    input_command(&mut session, "q");
     assert_eq!(session.client_state.focus, source);
 }
 
@@ -391,6 +391,8 @@ fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
         diff::Selection::Line { .. }
     ));
     session.input("Esc");
+    assert_eq!(session.client_state.focus, target);
+    input_command(&mut session, "q");
     assert_ne!(session.client_state.focus, target);
 }
 

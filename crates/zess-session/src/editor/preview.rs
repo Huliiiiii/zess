@@ -1136,14 +1136,16 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn return_from_preview(&mut self, origin: ViewId) -> Result<()> {
+    pub(super) fn cancel_diff_range_selection(&mut self, origin: ViewId) -> bool {
         let view = self.client_state.views.get_mut(&origin).unwrap();
-        if matches!(
+        matches!(
             self.buffers[&view.location.buffer],
             Buffer::PreviewDiff { .. }
-        ) && matches!(view.location.diff_selection, diff::Selection::Range { .. })
-        {
-            view.location.diff_selection.toggle_range();
+        ) && view.location.diff_selection.cancel_range()
+    }
+
+    pub(super) fn return_from_preview(&mut self, origin: ViewId) -> Result<()> {
+        if self.cancel_diff_range_selection(origin) {
             return Ok(());
         }
         if let Some(source) = self.preview_source(origin) {

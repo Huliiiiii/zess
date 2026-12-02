@@ -794,6 +794,10 @@ impl Workbench {
         if !self.active_git_comparison() {
             return Ok(false);
         }
+        if matches!(name, "quit" | "quit!") {
+            let pane = self.active_pane().unwrap();
+            return Ok(self.close_git_comparison(pane));
+        }
         if self.git.as_ref().is_some_and(|git| git.project.is_some())
             && self.git_project_command(name, effects)?
         {

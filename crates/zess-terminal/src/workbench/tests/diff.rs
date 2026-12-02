@@ -369,6 +369,28 @@ fn text_bindings(workbench: &mut Workbench) {
     workbench.editor.set_catalog(registry.binding_catalog());
 }
 
+fn modal_diff_bindings(workbench: &mut Workbench) {
+    let mut registry = Registry::<()>::default();
+    for (scope, mode, key, name) in [
+        ("global", "normal", ":", "command-prompt"),
+        ("global", "prompt", "Esc", "prompt.cancel"),
+        ("global", "prompt", "Enter", "prompt.submit"),
+        ("text", "normal", "i", "text.insert"),
+        ("text", "normal", "v", "text.select-mode"),
+        ("text", "normal", "Esc", "text.escape"),
+        ("text", "select", "Esc", "text.escape"),
+        ("text", "insert", "Esc", "text.escape"),
+        ("diff", "normal", "Esc", "diff.cancel-range-selection"),
+    ] {
+        registry.register_action(name, name, CommandImplementation::Native);
+        registry.binding(scope, mode, &[key], name);
+    }
+    registry.register_action("quit", "Close", CommandImplementation::Native);
+    registry.register_command_line("quit", "quit");
+    registry.register_command_alias("q", "quit");
+    workbench.editor.set_catalog(registry.binding_catalog());
+}
+
 #[test]
 fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
     for supported in [false, true] {
@@ -963,6 +985,113 @@ fn project_diff_text_object_hints_follow_the_focused_source_side() {
 
         command(&mut workbench, &state, "git-diff.focus-other-side");
     }
+}
+
+#[test]
+fn project_diff_uses_escape_for_editor_modes_and_quit_for_the_comparison() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    modal_diff_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["note.txt"],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 8, "base\n", "live\n");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+
+    for (key, mode) in [
+        ("i", "insert"),
+        ("!", "insert"),
+        ("Esc", "normal"),
+        ("v", "select"),
+        ("Esc", "normal"),
+        ("Esc", "normal"),
+    ] {
+        workbench.key(key, &state, 100).unwrap();
+        assert!(workbench.active_git_comparison());
+        assert_eq!(workbench.documents.mode(8, 1), Some(mode));
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert!(frame.cursor.is_some());
+        assert_eq!(frame.cursor_shape, zess_ui::CursorShape::for_mode(mode));
+    }
+    assert_eq!(workbench.documents.text(8).unwrap().text(), "!live\n");
+
+    command(&mut workbench, &state, "git-diff.focus-other-side");
+    let effects = workbench.key("i", &state, 100).unwrap();
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::Notice(message) if message == "buffer is read-only"),
+    ));
+    for key in ["Esc", ":", "Esc"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(workbench.active_git_comparison());
+    assert!(!workbench.editor.prompt_active());
+    assert_eq!(workbench.active_git_baseline().unwrap().0.text(), "base\n");
+
+    for key in [":", "q", "Enter"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(!workbench.active_git_comparison());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert_eq!(workbench.documents.text(8).unwrap().text(), "!live\n");
+
+    command(&mut workbench, &state, "git.diff");
+    assert!(workbench.active_git_comparison());
+    assert!(workbench.active_document(&state).is_none());
+    for key in [":", "q", "Enter"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(!workbench.active_git_comparison());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+}
+
+#[test]
+fn escape_ends_a_raw_diff_range_and_quit_returns_to_the_browser() {
+    let (mut workbench, state) = browser();
+    modal_diff_bindings(&mut workbench);
+    publish(
+        &mut workbench,
+        &state,
+        PreviewContent::Diff {
+            text: concat!(
+                "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n",
+                "@@ -1 +1 @@\n-before\n+after\n",
+            )
+            .into(),
+        },
+        true,
+    );
+    command(&mut workbench, &state, "diff.range-selection");
+    command(&mut workbench, &state, "diff.move-next");
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(selected(&frame), ["-before", "+after"]);
+    for _ in 0..2 {
+        workbench.key("Esc", &state, 100).unwrap();
+        assert_eq!(workbench.pages.kind(), Some("diff"));
+        let frame = workbench.render(&state, 100, 18).unwrap();
+        assert_eq!(selected(&frame), ["+after"]);
+    }
+    for key in [":", "q", "Enter"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(workbench.pages.kind(), Some("git"));
 }
 
 #[test]

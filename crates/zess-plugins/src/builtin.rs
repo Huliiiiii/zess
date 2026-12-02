@@ -530,7 +530,6 @@ impl BuiltinPlugins {
                 registry.binding("git-diff-editor", mode, keys, command);
             }
         }
-        registry.binding("git-diff-editor", "normal", &["Esc"], "preview.return");
         register_renamed_action(
             registry,
             "git.diff.toggle-layout",
@@ -595,12 +594,10 @@ impl BuiltinPlugins {
             (vec!["g", "f"], "preview.open-source"),
             (vec!["}"], "diff.hunk-next"),
             (vec!["{"], "diff.hunk-previous"),
-            (vec!["Esc"], "preview.return"),
+            (vec!["Esc"], "diff.cancel-range-selection"),
         ] {
             registry.binding("diff", "normal", &keys, command);
         }
-        for scope in ["git-diff", "git-commit-preview", "git-history-preview"] {
-            registry.binding(scope, "normal", &["Esc"], "preview.return");
-        }
+        registry.binding("git-history-preview", "normal", &["Esc"], "preview.return");
     }
 }

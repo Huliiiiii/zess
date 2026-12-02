@@ -348,6 +348,11 @@ impl DiffPreview {
             "diff.select-hunk" => selection.select_block(index),
             "diff.toggle-selection" => selection.toggle(index),
             "diff.range-selection" => selection.toggle_range(),
+            "diff.cancel-range-selection" => {
+                if !selection.cancel_range() {
+                    return true;
+                }
+            }
             _ => return false,
         }
         self.selection = selection;
@@ -1754,6 +1759,13 @@ impl Previews {
     }
 
     pub(super) fn command(&mut self, name: &str, count: usize) -> bool {
+        let name = if matches!(name, "q" | "q!" | "quit" | "quit!")
+            && matches!(self.kind(), Some("diff" | "diff-text"))
+        {
+            "preview.return"
+        } else {
+            name
+        };
         if self.retains_stale_content() && name != "preview.return" {
             return false;
         }

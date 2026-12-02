@@ -16,6 +16,7 @@ fn temporary_file_previews_reject_buffer_switches_and_window_splits() {
         let temporary = session.client_state.views[&layer].location.buffer;
         session.command(browser).unwrap();
         settle(&mut session);
+        let browser_buffer = session.client_state.views[&layer].location.buffer;
         session.focus_preview(session.client_state.focus).unwrap();
         let preview = session.client_state.focus;
         if browser == "git" {
@@ -60,6 +61,14 @@ fn temporary_file_previews_reject_buffer_switches_and_window_splits() {
             );
         }
         session.command("q").unwrap();
+        if browser == "git" {
+            assert_eq!(session.client_state.focus, layer);
+            assert_eq!(
+                session.client_state.views[&layer].location.buffer,
+                browser_buffer
+            );
+            session.command("q").unwrap();
+        }
         assert_eq!(session.client_state.focus, layer);
         assert_eq!(
             session.client_state.views[&layer].location.buffer,
@@ -192,6 +201,11 @@ fn closing_a_browser_returns_to_the_unsaved_temporary_file() {
 
         session.focus_preview(session.client_state.focus).unwrap();
         session.command("q").unwrap();
+        if command == "git" {
+            assert_eq!(session.client_state.focus, layer);
+            assert_eq!(session.client_state.views[&layer].location.buffer, browser);
+            session.command("q").unwrap();
+        }
         assert!(!session.exiting());
         assert_eq!(session.client_state.focus, layer);
         assert_eq!(
@@ -263,6 +277,9 @@ fn git_page_and_commit_navigation_preserve_the_temporary_file_return_point() {
     assert_eq!(selected_row(&session, layer).id, "file:note.txt");
 
     session.focus_preview(session.client_state.focus).unwrap();
+    session.command("q").unwrap();
+    assert_eq!(session.client_state.focus, layer);
+    assert_eq!(session.client_state.views[&layer].location.buffer, commit);
     session.command("q").unwrap();
     assert_eq!(
         session.client_state.views[&session.client_state.focus]

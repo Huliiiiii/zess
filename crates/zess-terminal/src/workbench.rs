@@ -304,6 +304,12 @@ impl Workbench {
                     .into(),
             );
         }
+        if state.prompt.is_none() && self.active_git_comparison() {
+            return (
+                vec!["global".into(), "text".into(), "git-diff-editor".into()],
+                "normal".into(),
+            );
+        }
         let scopes = host_view(state)
             .map(|view| view.key_scopes.clone())
             .unwrap_or_else(|| vec!["global".into()]);
