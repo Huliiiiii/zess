@@ -150,6 +150,12 @@ pub enum FileRead {
     },
 }
 
+#[derive(Debug)]
+pub enum IndexDocument {
+    Present(zess_git::ComparisonContent<zess_git::IndexSnapshot>),
+    Deleted(zess_git::ComparisonContent<zess_git::IndexSnapshot>),
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryResult {
@@ -199,7 +205,7 @@ pub enum QueryResult {
         snapshot: FileSnapshot,
     },
     #[serde(skip)]
-    IndexDocument(zess_git::ComparisonContent<zess_git::IndexSnapshot>),
+    IndexDocument(IndexDocument),
     #[serde(skip)]
     StagedDocument(zess_git::ComparisonContent<zess_git::StagedDiff>),
     Unsupported {

@@ -248,6 +248,10 @@ pub enum GitComparison {
         target: zess_git::DiffTarget,
         baseline: zess_git::IndexSnapshot,
     },
+    UnstagedDeletion {
+        target: zess_git::DiffTarget,
+        baseline: zess_git::IndexSnapshot,
+    },
     Staged {
         target: zess_git::DiffTarget,
         baseline: String,
@@ -257,8 +261,8 @@ pub enum GitComparison {
 }
 
 impl GitComparison {
-    pub fn is_temporary(&self) -> bool {
-        matches!(self, Self::Staged { .. })
+    pub const fn is_temporary(&self) -> bool {
+        matches!(self, Self::Staged { .. } | Self::UnstagedDeletion { .. })
     }
 }
 

@@ -332,6 +332,13 @@ impl Session {
             } => self
                 .apply_page_patch(*subscription_id, request)
                 .map(|()| CommandOutcome::Applied),
+            CommandAction::StageWorktreeDeletion {
+                subscription_id,
+                path,
+                index,
+            } => self
+                .stage_worktree_deletion(*subscription_id, path, index.clone())
+                .map(|()| CommandOutcome::Applied),
             CommandAction::PagePrompt {
                 subscription_id,
                 input,

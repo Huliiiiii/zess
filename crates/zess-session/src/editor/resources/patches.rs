@@ -139,12 +139,42 @@ impl Session {
             },
             patch,
         )?;
+        self.render_patch_progress(id);
+        Ok(())
+    }
+
+    pub(in crate::editor) fn stage_worktree_deletion(
+        &mut self,
+        id: u64,
+        path: &str,
+        index: zess_git::IndexIdentity,
+    ) -> Result<()> {
+        let page = self
+            .client_state
+            .resources
+            .active
+            .get(&id)
+            .context("page subscription is closed")?;
+        anyhow::ensure!(
+            page.source.kind == "git-sidebar",
+            "staging a deleted file requires a Git comparison"
+        );
+        self.start_git_index_update(
+            git_patch::PatchTarget::Subscription {
+                buffer: page.buffer,
+            },
+            |services| services.start_worktree_deletion(path.into(), index),
+        )?;
+        self.render_patch_progress(id);
+        Ok(())
+    }
+
+    fn render_patch_progress(&mut self, id: u64) {
         if let Err(error) = self.dispatch_page(id, "render", Value::Null) {
             let generation = self.client_state.resources.active[&id].input.generation;
             self.client_state
                 .resources
                 .publish_error(id, generation, error);
         }
-        Ok(())
     }
 }

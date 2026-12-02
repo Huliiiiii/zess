@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::filesystem::{FileOperation, Request, preview_file_text};
 use crate::jobs::Cancellation;
-use crate::query::{FileRead, QueryRequest, QueryResult, StatusProgress};
+use crate::query::{FileRead, IndexDocument, QueryRequest, QueryResult, StatusProgress};
 
 #[cfg(test)]
 type ReadHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -93,10 +93,24 @@ impl Workspace {
                 Ok(QueryResult::FileRead { file })
             }
             QueryRequest::IndexDocument { path } => {
-                self.validate_index_document(path)?;
-                Ok(QueryResult::IndexDocument(
-                    self.repository()?.index_snapshot(path, cancellation)?,
-                ))
+                let document = match self.index_document(path) {
+                    Ok(true) => IndexDocument::Present(
+                        self.repository()?.index_snapshot(path, cancellation)?,
+                    ),
+                    Ok(false) => bail!("Git comparison requires a regular file in the workspace"),
+                    Err(error)
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        IndexDocument::Deleted(
+                            self.repository()?
+                                .deleted_worktree_snapshot(path, cancellation)?,
+                        )
+                    }
+                    Err(error) => return Err(error),
+                };
+                Ok(QueryResult::IndexDocument(document))
             }
             QueryRequest::StagedDocument { target } => Ok(QueryResult::StagedDocument(
                 self.repository()?.staged_diff(target, cancellation)?,

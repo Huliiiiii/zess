@@ -16,6 +16,64 @@ fn text_snapshot(repository: &crate::Repository, path: &Path) -> IndexSnapshot {
 }
 
 #[test]
+fn staging_a_worktree_deletion_removes_only_that_index_entry() {
+    for content in ["text without a final newline", ""] {
+        let repo = Repository::new();
+        repo.commit(content);
+        let path = repo.0.join("file");
+        fs::remove_file(&path).unwrap();
+        fs::write(repo.0.join("other"), "unrelated\n").unwrap();
+        repo.git(&["add", "other"]);
+        let repository = crate::Repository::open(&repo.0).unwrap();
+        let ComparisonContent::Text(snapshot) = repository
+            .deleted_worktree_snapshot(&path, &Execute)
+            .unwrap()
+        else {
+            panic!("expected the original index text for the deletion");
+        };
+        assert_eq!(snapshot.text, content);
+
+        repository
+            .stage_worktree_deletion(&path, snapshot.index, &Execute)
+            .unwrap();
+
+        assert_eq!(
+            repo.git(&["diff", "--cached", "--name-status"]),
+            "D\tfile\nA\tother\n"
+        );
+        assert_eq!(repo.git(&["show", ":other"]), "unrelated\n");
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn staging_a_worktree_deletion_refuses_a_restored_file() {
+    let repo = Repository::new();
+    repo.commit("base\n");
+    let path = repo.0.join("file");
+    fs::remove_file(&path).unwrap();
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let ComparisonContent::Text(snapshot) = repository
+        .deleted_worktree_snapshot(&path, &Execute)
+        .unwrap()
+    else {
+        panic!("expected the original index text for the deletion");
+    };
+    fs::write(&path, "restored but unstaged\n").unwrap();
+
+    let error = repository
+        .stage_worktree_deletion(&path, snapshot.index, &Execute)
+        .unwrap_err();
+
+    assert!(error.to_string().contains("no longer deleted"));
+    assert_eq!(repo.git(&["show", ":file"]), "base\n");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "restored but unstaged\n"
+    );
+}
+
+#[test]
 fn live_document_stages_selected_text_into_the_index_only() {
     let repo = Repository::new();
     fs::write(repo.0.join(".gitattributes"), "file text eol=crlf\n").unwrap();

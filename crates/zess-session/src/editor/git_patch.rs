@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{BufferId, Session, ViewId};
+use super::{BufferId, NativeServices, Session, ViewId};
 
 pub(super) enum PatchTarget {
     View { source: ViewId, buffer: BufferId },
@@ -34,18 +34,16 @@ impl PendingPatch {
 }
 
 impl Session {
-    pub(super) fn start_git_patch(
+    pub(super) fn start_git_index_update(
         &mut self,
         target: PatchTarget,
-        request: zess_git::PatchRequest,
+        start: impl FnOnce(&NativeServices) -> Result<zess_services::PatchTask>,
     ) -> Result<()> {
         anyhow::ensure!(
             self.client_state.git_patch.is_none(),
             "a Git index update is already running"
         );
-        // Reject unsupported or empty selections before starting an index operation.
-        zess_git::patch::RawPatch::parse(&request.raw)?.selection(request.side, &request.rows)?;
-        let task = self.services.borrow().start_patch(request)?;
+        let task = start(&self.services.borrow())?;
         self.client_state.git_patch = Some(PendingPatch {
             operation_id: self.client_state.current_operation.clone(),
             target,
@@ -58,6 +56,18 @@ impl Session {
                 .insert(operation_id.clone());
         }
         Ok(())
+    }
+
+    pub(super) fn start_git_patch(
+        &mut self,
+        target: PatchTarget,
+        request: zess_git::PatchRequest,
+    ) -> Result<()> {
+        self.start_git_index_update(target, |services| {
+            zess_git::patch::RawPatch::parse(&request.raw)?
+                .selection(request.side, &request.rows)?;
+            services.start_patch(request)
+        })
     }
 
     pub(super) fn poll_git_patch(&mut self) -> bool {

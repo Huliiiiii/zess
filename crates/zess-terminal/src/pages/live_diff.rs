@@ -51,6 +51,7 @@ pub(crate) const BASELINE_VIEW: u64 = 0;
 
 enum Source {
     Worktree(IndexIdentity),
+    WorktreeDeletion(IndexIdentity),
     Staged {
         patch_revision: Option<u64>,
         hunks: Vec<StagedHunk>,
@@ -320,7 +321,7 @@ impl Editor {
             || TextBuffer::new(baseline),
             |target| {
                 let path = match source {
-                    Source::Worktree(_) => &target.path,
+                    Source::Worktree(_) | Source::WorktreeDeletion(_) => &target.path,
                     Source::Staged { .. } => target.original_path.as_ref().unwrap_or(&target.path),
                 };
                 TextBuffer::new_remote_preview(baseline, Path::new(path))
@@ -328,6 +329,7 @@ impl Editor {
         );
         index.set_readonly(true);
         index.ensure_view(BASELINE_VIEW);
+        let baseline_focused = matches!(source, Source::WorktreeDeletion(_));
         Self {
             pane,
             primary,
@@ -336,7 +338,7 @@ impl Editor {
             source,
             layout: Layout::default(),
             index,
-            baseline_focused: false,
+            baseline_focused,
             baseline_hit: TextHit::default(),
             viewport: PreviewViewport::default(),
             worktree: TextHit::default(),
@@ -354,6 +356,11 @@ impl Editor {
             GitComparison::Unstaged { target, baseline } => {
                 (target, Source::Worktree(baseline.index), baseline.text)
             }
+            GitComparison::UnstagedDeletion { target, baseline } => (
+                target,
+                Source::WorktreeDeletion(baseline.index),
+                baseline.text,
+            ),
             GitComparison::Staged {
                 target,
                 baseline,
@@ -373,7 +380,7 @@ impl Editor {
 
     pub(crate) fn target(&self) -> Option<(DiffSide, &DiffTarget)> {
         let side = match self.source {
-            Source::Worktree(_) => DiffSide::Unstaged,
+            Source::Worktree(_) | Source::WorktreeDeletion(_) => DiffSide::Unstaged,
             Source::Staged { .. } => DiffSide::Staged,
         };
         Some((side, self.target.as_ref()?))
@@ -407,7 +414,7 @@ impl Editor {
         let mut editor = Self::comparison(pane, comparison);
         if self.target() == editor.target() {
             editor.layout = self.layout;
-            editor.baseline_focused = self.baseline_focused;
+            editor.baseline_focused = editor.is_worktree_deleted() || self.baseline_focused;
             editor.unified = self.unified.take();
             editor.split_scroll = self.split_scroll;
             let baseline = editor.index.text();
@@ -421,11 +428,18 @@ impl Editor {
         self.baseline_focused.then_some(&self.index)
     }
 
+    pub(crate) fn is_worktree_deleted(&self) -> bool {
+        matches!(self.source, Source::WorktreeDeletion(_))
+    }
+
     pub(crate) fn active_baseline_mut(&mut self) -> Option<&mut TextBuffer> {
         self.baseline_focused.then_some(&mut self.index)
     }
 
     pub(crate) fn focus_other_side(&mut self) {
+        if self.is_worktree_deleted() {
+            return;
+        }
         if self.baseline_focused {
             self.index.cancel_pending_command(BASELINE_VIEW);
             self.baseline_focused = false;
@@ -545,6 +559,29 @@ impl Editor {
         )
     }
 
+    pub(crate) fn stage_worktree_deletion(&self) -> Result<(&str, &IndexIdentity)> {
+        let Source::WorktreeDeletion(index) = &self.source else {
+            anyhow::bail!("open a deletion comparison to stage a deleted file");
+        };
+        if self.index.view(BASELINE_VIEW).mode() == "select" {
+            let last = self.index.line_count().saturating_sub(1);
+            let last = if self.index.line_to_char(last) == self.index.rope().len_chars() {
+                last.saturating_sub(1)
+            } else {
+                last
+            };
+            let ranges = self.index.selections(BASELINE_VIEW);
+            ensure!(
+                (0..=last).all(|line| ranges.iter().any(|range| {
+                    (range.row.min(range.anchor_row)..=range.row.max(range.anchor_row))
+                        .contains(&line)
+                })),
+                "select the entire deletion or stage it in normal mode"
+            );
+        }
+        Ok((&self.target.as_ref().unwrap().path, index))
+    }
+
     pub(crate) fn staged_patch(&self, documents: &Documents) -> Result<PagePatch> {
         let Source::Staged {
             patch_revision,
@@ -608,6 +645,7 @@ impl Editor {
         baseline: bool,
         from_cursor: bool,
     ) -> Option<impl DoubleEndedIterator<Item = usize> + '_> {
+        let baseline = baseline || self.is_worktree_deleted();
         let DocumentPane { buffer_id, view_id } = self.pane;
         let document = documents.text(buffer_id)?;
         if self.compared_version != Some(document.version()) {
@@ -647,6 +685,7 @@ impl Editor {
         baseline: bool,
         line: usize,
     ) -> Result<()> {
+        let baseline = baseline || self.is_worktree_deleted();
         let go = |text: &mut TextBuffer, view| {
             let extend = text.view(view).mode() == "select";
             let position = text.line_to_char(line.min(text.line_count().saturating_sub(1)));

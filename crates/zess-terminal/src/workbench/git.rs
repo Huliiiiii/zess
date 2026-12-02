@@ -741,6 +741,12 @@ impl Workbench {
                 self.close_git_comparison(pane);
             }
             "preview.open-source" => {
+                anyhow::ensure!(
+                    !project
+                        .active_editor()
+                        .is_some_and(DiffEditor::is_worktree_deleted),
+                    "Git worktree file is deleted"
+                );
                 if let Some((_, target)) = project.active_editor().and_then(DiffEditor::target) {
                     effects.push(Effect::OpenDocument {
                         view_id: pane.view_id,
@@ -999,6 +1005,15 @@ impl Workbench {
             return Ok(false);
         };
         match name {
+            "diff.apply-selection" if comparison.is_worktree_deleted() => {
+                let (path, index) = comparison.stage_worktree_deletion()?;
+                let subscription_id = subscription.context("Git sidebar is disconnected")?;
+                effects.push(Effect::Command(CommandAction::StageWorktreeDeletion {
+                    subscription_id,
+                    path: path.into(),
+                    index: index.clone(),
+                }));
+            }
             "diff.apply-selection"
                 if !matches!(comparison.target(), Some((DiffSide::Staged, _))) =>
             {

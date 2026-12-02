@@ -202,7 +202,6 @@ impl Repository {
                 .join(index.file_name().context("Git index has no file name")?),
             Err(error) => return Err(error).context("resolve Git index"),
         };
-        let document = self.file_system.canonicalize(document)?;
         let path = document
             .strip_prefix(&root)
             .context("document is outside the Git worktree")?;
@@ -289,18 +288,60 @@ impl Repository {
         Ok(ComparisonContent::from_bytes(output.stdout))
     }
 
+    fn snapshot_of_index_entry(
+        &self,
+        root: &Path,
+        index: IndexIdentity,
+        execution: &impl Execution,
+    ) -> Result<ComparisonContent<IndexSnapshot>> {
+        Ok(match self.filtered_index_text(root, &index, execution)? {
+            ComparisonContent::Text(text) => ComparisonContent::Text(IndexSnapshot { index, text }),
+            ComparisonContent::Binary => ComparisonContent::Binary,
+        })
+    }
+
     pub fn index_snapshot(
         &self,
         document: &Path,
         execution: &impl Execution,
     ) -> Result<ComparisonContent<IndexSnapshot>> {
-        let (root, index, path) = self.index_location(document, execution)?;
+        let document = self.file_system.canonicalize(document)?;
+        let (root, index, path) = self.index_location(&document, execution)?;
         let entry = self.read_index_entry(&root, &index, &path, execution)?;
-        let index = IndexIdentity { index, path, entry };
-        Ok(match self.filtered_index_text(&root, &index, execution)? {
-            ComparisonContent::Text(text) => ComparisonContent::Text(IndexSnapshot { index, text }),
-            ComparisonContent::Binary => ComparisonContent::Binary,
-        })
+        self.snapshot_of_index_entry(&root, IndexIdentity { index, path, entry }, execution)
+    }
+
+    fn ensure_worktree_file_deleted(&self, document: &Path) -> Result<()> {
+        let relative = document
+            .strip_prefix(&self.root)
+            .context("document is outside the Git workspace")?;
+        self.file_system.workspace_path(&self.root, relative)?;
+        match self.file_system.symlink_metadata(document) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("inspect {}", document.display())),
+            Ok(_) => bail!("Git file is no longer deleted; refresh the comparison"),
+        }
+    }
+
+    pub fn deleted_worktree_snapshot(
+        &self,
+        document: &Path,
+        execution: &impl Execution,
+    ) -> Result<ComparisonContent<IndexSnapshot>> {
+        self.ensure_worktree_file_deleted(document)?;
+        let (root, index, path) = self.index_location(document, execution)?;
+        let entry = self
+            .read_index_entry(&root, &index, &path, execution)?
+            .context("Git comparison file is missing from the worktree and Index")?;
+        self.snapshot_of_index_entry(
+            &root,
+            IndexIdentity {
+                index,
+                path,
+                entry: Some(entry),
+            },
+            execution,
+        )
     }
 
     fn stage_mode(
@@ -343,7 +384,7 @@ impl Repository {
         &self,
         root: &Path,
         expected: &IndexIdentity,
-        entry: &IndexEntry,
+        entry: Option<&IndexEntry>,
         execution: &impl Execution,
     ) -> Result<()> {
         let mut lock = expected.index.as_os_str().to_owned();
@@ -374,19 +415,21 @@ impl Repository {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("copy Git index"),
         }
-        // --cacheinfo without --replace preserves indexed paths that overlap this path.
-        let command = self.live_diff_command(
-            root,
-            &index,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                &entry.mode,
-                &entry.oid,
-                &expected.path,
-            ],
-        );
+        let arguments: &[&str] = match entry {
+            Some(entry) => {
+                // --cacheinfo without --replace preserves indexed paths that overlap this path.
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &entry.mode,
+                    &entry.oid,
+                    &expected.path,
+                ]
+            }
+            None => &["update-index", "--force-remove", "--", &expected.path],
+        };
+        let command = self.live_diff_command(root, &index, arguments);
         let output = execution.output_mutation(&command, &[])?;
         ensure!(
             output.status.success(),
@@ -396,11 +439,14 @@ impl Repository {
         ensure!(
             self.read_index_entry(root, &index, &expected.path, execution)?
                 .as_ref()
-                == Some(entry),
+                == entry,
             "Git index did not accept the staged document"
         );
         let contents = self.file_system.read(&index)?;
         self.file_system.write(&lock.path, &contents)?;
+        if entry.is_none() {
+            self.ensure_worktree_file_deleted(&root.join(&expected.path))?;
+        }
         self.file_system.rename(&lock.path, &expected.index)?;
         lock.published = true;
         Ok(())
@@ -415,7 +461,8 @@ impl Repository {
         execution: &impl Execution,
     ) -> Result<DocumentStagePlan> {
         ensure!(!contents.contains('\0'), "Git document is binary");
-        let (root, index, path) = self.index_location(document, execution)?;
+        let canonical = self.file_system.canonicalize(document)?;
+        let (root, index, path) = self.index_location(&canonical, execution)?;
         ensure!(
             index == expected.index && path == expected.path,
             "Git comparison belongs to a different document"
@@ -481,7 +528,7 @@ impl Repository {
         else {
             bail!("Git index file is binary after filtering");
         };
-        self.write_stage_zero(&root, &expected, &entry, execution)?;
+        self.write_stage_zero(&root, &expected, Some(&entry), execution)?;
         Ok(IndexSnapshot { index, text })
     }
 
@@ -496,5 +543,20 @@ impl Repository {
         let plan =
             self.prepare_document_stage(document, contents, expected, selection, execution)?;
         self.write_document_stage(plan, execution)
+    }
+
+    pub fn stage_worktree_deletion(
+        &self,
+        document: &Path,
+        expected: IndexIdentity,
+        execution: &impl Execution,
+    ) -> Result<()> {
+        self.ensure_worktree_file_deleted(document)?;
+        let (root, index, path) = self.index_location(document, execution)?;
+        ensure!(
+            index == expected.index && path == expected.path && expected.entry.is_some(),
+            "Git comparison belongs to a different document"
+        );
+        self.write_stage_zero(&root, &expected, None, execution)
     }
 }
