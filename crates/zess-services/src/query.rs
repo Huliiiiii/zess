@@ -21,6 +21,8 @@ pub struct SearchCursor {
 pub enum QueryRequest {
     #[serde(rename = "text.read-file")]
     ReadFile { path: std::path::PathBuf },
+    #[serde(rename = "git.read-comparison-file")]
+    ReadComparisonFile { path: PathBuf },
     #[serde(rename = "fs.list")]
     List {
         #[serde(default)]
@@ -77,6 +79,7 @@ impl QueryRequest {
     pub fn operation(&self) -> &'static str {
         match self {
             Self::ReadFile { .. } => "text.read-file",
+            Self::ReadComparisonFile { .. } => "git.read-comparison-file",
             Self::List { .. } => "fs.list",
             Self::Preview { .. } => "fs.preview",
             Self::Search { .. } => "fs.search",
@@ -101,7 +104,7 @@ impl QueryRequest {
     pub(crate) fn from_call(operation: &str, argument: &Value) -> Result<Self> {
         match operation {
             "text.read-file" => anyhow::bail!("file reads require the native editor API"),
-            "git.index-document" | "git.staged-document" => {
+            "git.index-document" | "git.staged-document" | "git.read-comparison-file" => {
                 anyhow::bail!("Git document comparisons require the native editor API")
             }
             "fs.list" => Ok(Self::List {
@@ -151,6 +154,13 @@ pub enum FileRead {
 }
 
 #[derive(Debug)]
+pub enum ComparisonFile {
+    Missing,
+    Binary,
+    Text(helix_core::Rope),
+}
+
+#[derive(Debug)]
 pub enum IndexDocument {
     Present(zess_git::ComparisonContent<zess_git::IndexSnapshot>),
     Deleted(zess_git::ComparisonContent<zess_git::IndexSnapshot>),
@@ -174,6 +184,8 @@ pub enum QueryResult {
         #[serde(flatten)]
         file: FileRead,
     },
+    #[serde(skip)]
+    ComparisonFile(ComparisonFile),
     Search {
         matches: Vec<SearchMatch>,
         next: Option<SearchCursor>,

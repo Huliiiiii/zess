@@ -1,4 +1,5 @@
 mod cache;
+mod worktree_loading;
 
 use serde_json::json;
 use zess_plugin::{HostRequest, ItemSelection};

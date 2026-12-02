@@ -11,7 +11,12 @@ struct Server {
 }
 
 impl Server {
-    fn start(policy: &str) -> Self {
+    fn start_with(
+        policy: &str,
+        create_session: impl FnOnce(std::path::PathBuf, std::path::PathBuf) -> Result<Session>
+        + Send
+        + 'static,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "zess-lifecycle-{}-{}",
             std::process::id(),
@@ -30,7 +35,7 @@ impl Server {
         let socket = root.join("server.sock");
         let (workspace, endpoint) = (root.clone(), socket.clone());
         let thread = thread::spawn(move || {
-            let mut session = Session::new(workspace, &[], Some(config))?;
+            let mut session = create_session(workspace, config)?;
             session.set_name("work".into());
             serve(
                 &zess_ipc::NativeLocalIpc,
@@ -50,6 +55,12 @@ impl Server {
             thread::sleep(Duration::from_millis(10));
         }
         server
+    }
+
+    fn start(policy: &str) -> Self {
+        Self::start_with(policy, |workspace, config| {
+            Session::new(workspace, &[], Some(config))
+        })
     }
 
     fn connect(&self) -> (UnixStream, BufReader<UnixStream>) {

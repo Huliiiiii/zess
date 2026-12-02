@@ -745,12 +745,11 @@ impl TextBuffer {
         Self::with_capabilities(text, filesystem, HelixSyntaxProvider::shared())
     }
 
-    pub fn with_capabilities(
-        text: &str,
+    fn with_rope(
+        rope: Rope,
         filesystem: Arc<dyn FileSystem>,
         syntax_provider: Arc<dyn SyntaxProvider>,
     ) -> Self {
-        let rope = Rope::from_str(text);
         let line_ending = auto_detect_line_ending(&rope).unwrap_or(LineEnding::LF);
         Self {
             syntax_provider,
@@ -778,6 +777,14 @@ impl TextBuffer {
         }
     }
 
+    pub fn with_capabilities(
+        text: &str,
+        filesystem: Arc<dyn FileSystem>,
+        syntax_provider: Arc<dyn SyntaxProvider>,
+    ) -> Self {
+        Self::with_rope(Rope::from_str(text), filesystem, syntax_provider)
+    }
+
     pub fn new_with_path(text: &str, path: &Path) -> Self {
         Self::new_with_path_and_filesystem(text, path, Arc::new(NativeFileSystem))
     }
@@ -790,16 +797,25 @@ impl TextBuffer {
         Self::new_with_path_and_capabilities(text, path, filesystem, HelixSyntaxProvider::shared())
     }
 
+    fn from_rope_at_path(
+        rope: Rope,
+        path: &Path,
+        filesystem: Arc<dyn FileSystem>,
+        syntax_provider: Arc<dyn SyntaxProvider>,
+    ) -> Self {
+        let mut buffer = Self::with_rope(rope, filesystem, syntax_provider);
+        buffer.path = Some(path.to_owned());
+        buffer.language = buffer.detect_language(path);
+        buffer
+    }
+
     pub fn new_with_path_and_capabilities(
         text: &str,
         path: &Path,
         filesystem: Arc<dyn FileSystem>,
         syntax_provider: Arc<dyn SyntaxProvider>,
     ) -> Self {
-        let mut buffer = Self::with_capabilities(text, filesystem, syntax_provider);
-        buffer.path = Some(path.to_owned());
-        buffer.language = buffer.detect_language(path);
-        buffer
+        Self::from_rope_at_path(Rope::from_str(text), path, filesystem, syntax_provider)
     }
 
     /// Matches a remote filename against the local syntax catalog without resolving the workspace path.
@@ -860,12 +876,11 @@ impl TextBuffer {
     pub fn from_saved_file(
         path: &Path,
         target: PathBuf,
-        contents: &str,
+        contents: Rope,
         filesystem: Arc<dyn FileSystem>,
         syntax_provider: Arc<dyn SyntaxProvider>,
     ) -> Self {
-        let mut buffer =
-            Self::new_with_path_and_capabilities(contents, path, filesystem, syntax_provider);
+        let mut buffer = Self::from_rope_at_path(contents, path, filesystem, syntax_provider);
         buffer.saved_file = Some(SavedFile {
             target,
             contents: buffer.rope.clone(),
@@ -882,7 +897,7 @@ impl TextBuffer {
             Ok((target, contents)) => Ok(Self::from_saved_file(
                 path,
                 target,
-                &contents,
+                Rope::from_str(&contents),
                 filesystem,
                 syntax_provider,
             )),
