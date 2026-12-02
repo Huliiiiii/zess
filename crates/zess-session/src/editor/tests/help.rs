@@ -26,9 +26,17 @@ fn file_yank_bindings_are_exported_in_both_modes() {
 }
 
 #[test]
-fn alternative_keys_for_the_same_command_share_one_help_row() {
+fn keys_for_a_command_and_its_alias_share_one_help_row() {
     let fixture = Fixture::new();
-    let mut session = fixture.session(&[]);
+    let config = fixture.write(
+        "config.w",
+        r#"register-command-alias "focus-left-alias" "focus-left"
+map-key "text" "normal" "F5" "focus-left"
+map-key "text" "normal" "F6" "focus-left-alias"
+"#,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    assert!(session.generation > 0, "{}", session.client_state.message);
     session.command("help").unwrap();
     let rows = &session.client_state.views[&session.client_state.focus]
         .location
@@ -36,18 +44,10 @@ fn alternative_keys_for_the_same_command_share_one_help_row() {
         .rows;
     let bindings = rows
         .iter()
-        .filter(|row| row.id.split(", ").any(|key| key == "C-w h"))
+        .map(|row| row.id.as_str())
+        .filter(|keys| keys.split(", ").any(|key| matches!(key, "F5" | "F6")))
         .collect::<Vec<_>>();
-    assert_eq!(bindings.len(), 1);
-    assert_eq!(bindings[0].id, "C-w C-h, C-w h");
-    session.scripts.as_ref().unwrap().with_keymap(|keymap| {
-        let bindings = keymap.effective_bindings(&["global", "text"], "normal");
-        for keys in [["C-w", "h"], ["C-w", "C-h"]] {
-            assert!(bindings.iter().any(|binding| {
-                binding.keys.iter().map(String::as_str).eq(keys) && binding.command == "focus-left"
-            }));
-        }
-    });
+    assert_eq!(bindings, ["F5, F6"]);
 }
 
 #[test]
