@@ -1814,19 +1814,30 @@ impl Previews {
     }
 }
 
-pub(super) fn put_rows(frame: &mut Frame, area: PreviewArea, pane: Vec<FrameRow>) {
-    for (offset, row) in pane.into_iter().take(area.height).enumerate() {
-        let Some(out) = frame.rows.get_mut(area.y + offset) else {
-            break;
-        };
-        let used = spans_width(&out.spans);
-        if used < area.x {
-            out.spans.push(span(
-                format!("{}│", " ".repeat(area.x - used - 1)),
-                "window",
-            ));
-        }
-        out.spans.extend(clip_spans(row.spans, area.width));
+pub(super) fn put_row(frame: &mut Frame, area: PreviewArea, row: FrameRow) {
+    let Some(out) = frame.rows.get_mut(area.y) else {
+        return;
+    };
+    let used = spans_width(&out.spans);
+    if used < area.x {
+        out.spans.push(span(
+            format!("{}│", " ".repeat(area.x - used - 1)),
+            "window",
+        ));
+    }
+    out.spans.extend(clip_spans(row.spans, area.width));
+}
+
+pub(super) fn put_rows(frame: &mut Frame, area: PreviewArea, rows: Vec<FrameRow>) {
+    for (offset, row) in rows.into_iter().take(area.height).enumerate() {
+        put_row(
+            frame,
+            PreviewArea {
+                y: area.y + offset,
+                ..area
+            },
+            row,
+        );
     }
 }
 

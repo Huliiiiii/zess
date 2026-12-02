@@ -617,6 +617,7 @@ impl TextBuffer {
         command: TextCommand,
         explicit_count: Option<usize>,
         selected_register: Option<char>,
+        source_distance: &dyn Fn(usize, usize) -> usize,
     ) -> Result<TextEffect> {
         let count = explicit_count.unwrap_or(1);
         let register = selected_register.unwrap_or('"');
@@ -650,7 +651,7 @@ impl TextBuffer {
             | TextCommand::GotoFirstNonwhitespace
             | TextCommand::GotoLineEnd
             | TextCommand::PageHalfUp
-            | TextCommand::PageHalfDown => self.move_selection(id, command, count),
+            | TextCommand::PageHalfDown => self.move_selection(id, command, count, source_distance),
             TextCommand::GotoFileStart | TextCommand::GotoFileEnd => {
                 self.goto_file_boundary(id, command, explicit_count);
             }
@@ -792,7 +793,12 @@ impl TextBuffer {
         Ok(effect)
     }
 
-    pub fn execute(&mut self, id: u64, command: TextCommand) -> Result<TextEffect> {
+    pub fn execute_with_vertical_distance(
+        &mut self,
+        id: u64,
+        command: TextCommand,
+        source_distance: &dyn Fn(usize, usize) -> usize,
+    ) -> Result<TextEffect> {
         self.ensure_view(id);
         if !matches!(
             command,
@@ -921,7 +927,13 @@ impl TextBuffer {
             self.commit_group();
         }
 
-        let mut effect = self.apply_command(id, command, explicit_count, selected_register)?;
+        let mut effect = self.apply_command(
+            id,
+            command,
+            explicit_count,
+            selected_register,
+            source_distance,
+        )?;
 
         if register == '*' {
             effect.primary_clipboard = effect.clipboard.take();
@@ -967,6 +979,10 @@ impl TextBuffer {
         effect.changed = old_version != self.version;
 
         Ok(effect)
+    }
+
+    pub fn execute(&mut self, id: u64, command: TextCommand) -> Result<TextEffect> {
+        self.execute_with_vertical_distance(id, command, &|_, count| count)
     }
 
     /// Executes a registered editing operation, returning an error for unknown command IDs.
