@@ -494,7 +494,7 @@ fn changes_show_only_the_diff_sides_present_in_the_selected_file() {
         let target = members[0].view().unwrap().id;
         session.input("Enter");
         assert_eq!(session.client_state.focus, target);
-        session.input("Esc");
+        input_command(&mut session, "q");
         assert_eq!(session.client_state.focus, source);
     }
 }
@@ -591,7 +591,7 @@ fn removing_the_focused_diff_returns_focus_to_changes() {
         assert_eq!(stats["observed_queries"], 2);
         session.input("Enter");
         assert_eq!(session.client_state.focus, retained);
-        session.input("Esc");
+        input_command(&mut session, "q");
         assert_eq!(session.client_state.focus, source);
     }
 }

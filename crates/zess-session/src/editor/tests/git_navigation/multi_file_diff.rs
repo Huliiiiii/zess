@@ -338,7 +338,8 @@ fn directory_navigation_keeps_the_old_group_until_the_latest_directory_is_ready(
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     let source = read_directory(&mut session);
-    session.input("Esc");
+    input_command(&mut session, "q");
+    assert_eq!(session.client_state.focus, source);
     let preview = session.preview_target(source).unwrap();
     let buffer = session.client_state.views[&preview].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
@@ -557,7 +558,8 @@ fn a_pending_directory_group_keeps_its_old_contents_readonly_until_publication()
     let source = read_directory(&mut session);
     let preview = session.client_state.focus;
     select_file_line(&mut session, "dir/second.txt", "+changed", false);
-    session.input("Esc");
+    input_command(&mut session, "q");
+    assert_eq!(session.client_state.focus, source);
     fs::write(
         &config,
         "set-editor-options! : obj 'preview-debounce-ms 60000\n",

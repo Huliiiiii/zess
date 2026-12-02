@@ -778,7 +778,17 @@ fn staging_requires_a_preview_published_by_the_live_subscription(tc: TestCase) {
                 match event {
                     Reconnect => pages.reconnect(),
                     Reopen => {
+                        if matches!(pages.kind(), Some("diff" | "diff-text")) {
+                            assert!(pages.command("quit", 1));
+                            assert_eq!(pages.scope(), Some("git"));
+                            assert_eq!(pages.subscription(), Some(id));
+                            if !patch_available {
+                                assert!(pages.command("diff.apply-selection", 1));
+                                assert!(pages.take_actions().is_empty());
+                            }
+                        }
                         assert!(pages.command("quit", 1));
+                        assert!(pages.subscription().is_none());
                         assert!(pages.command("git", 1));
                     }
                     Split => pages = pages.split().unwrap(),
@@ -786,6 +796,7 @@ fn staging_requires_a_preview_published_by_the_live_subscription(tc: TestCase) {
                 }
                 retired = Some(id);
                 id = pages.subscription().unwrap();
+                assert_ne!(Some(id), retired);
                 patch_available = false;
                 assert!(
                     render_preview(&mut pages)

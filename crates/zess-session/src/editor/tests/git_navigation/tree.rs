@@ -62,7 +62,7 @@ fn directory_navigation_keeps_tree_selection_and_opens_leaf_diffs() {
             &blob[..7]
         )
     );
-    session.input("Esc");
+    input_command(&mut session, "q");
     assert_eq!(session.client_state.focus, source);
     session.input("h");
     session.input("Enter");
@@ -72,7 +72,7 @@ fn directory_navigation_keeps_tree_selection_and_opens_leaf_diffs() {
         session.client_state.focus,
         session.preview_target(source).unwrap()
     );
-    session.input("Esc");
+    input_command(&mut session, "q");
     session.input("h");
     assert_eq!(selected_row(&session, source).text, "▸ nested");
     assert_eq!(session.client_state.focus, source);

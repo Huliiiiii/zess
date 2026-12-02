@@ -1055,7 +1055,7 @@ fn returning_from_external_preview_preserves_the_second_block_and_line_mode() {
                 .row(),
             Some(9)
         );
-        session.input("Esc");
+        input_command(&mut session, "q");
         assert_eq!(session.snapshot().focused_view, Some(source));
         assert!(matches!(
             session.client_state.views[&preview]

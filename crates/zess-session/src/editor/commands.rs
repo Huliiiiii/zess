@@ -102,6 +102,7 @@ native_commands!(PreviewCommand, PREVIEW_COMMANDS, {
     DiffPageHalfUp => ("diff.page-half-up", "Half-page up"),
     DiffToggleSelection => ("diff.toggle-selection", "Switch line / hunk selection"),
     DiffRangeSelection => ("diff.range-selection", "Toggle range selection"),
+    DiffCancelRangeSelection => ("diff.cancel-range-selection", "Cancel diff range selection"),
     DiffSelectHunk => ("diff.select-hunk", "Select current change block"),
     DiffApplySelection => ("diff.apply-selection", "Stage / unstage selected diff lines"),
     DiffHunkNext => ("diff.hunk-next", "Next change block"),
@@ -330,6 +331,10 @@ impl Session {
                     | PreviewCommand::DiffPageHalfUp => self.navigate_diff(origin, command),
                     PreviewCommand::DiffToggleSelection => self.toggle_diff_selection(origin),
                     PreviewCommand::DiffRangeSelection => self.range_diff_selection(origin),
+                    PreviewCommand::DiffCancelRangeSelection => {
+                        self.cancel_diff_range_selection(origin);
+                        Ok(())
+                    }
                     PreviewCommand::DiffSelectHunk => self.select_diff_hunk(origin),
                     PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin),
                     PreviewCommand::DiffHunkNext => self.move_diff(origin, true, true),

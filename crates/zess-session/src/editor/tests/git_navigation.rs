@@ -218,7 +218,7 @@ fn returning_from_a_directory_diff_restores_the_single_file_preview_in_the_same_
 }
 
 #[test]
-fn quitting_a_directory_diff_returns_to_the_original_editor() {
+fn quitting_a_directory_diff_returns_to_changes_before_closing_the_page() {
     let fixture = nested_changes();
     let mut session = fixture.session(&[]);
     let buffer = session.client_state.views[&session.client_state.focus]
@@ -227,6 +227,7 @@ fn quitting_a_directory_diff_returns_to_the_original_editor() {
     session.command("git").unwrap();
     settle(&mut session);
     let source = session.client_state.focus;
+    let changes = session.client_state.views[&source].location.buffer;
     for key in ["g", "e", "h"] {
         session.input(key);
     }
@@ -235,6 +236,8 @@ fn quitting_a_directory_diff_returns_to_the_original_editor() {
     assert_ne!(session.client_state.focus, source);
     session.command("quit").unwrap();
     assert_eq!(session.client_state.focus, source);
+    assert_eq!(session.client_state.views[&source].location.buffer, changes);
+    session.command("quit").unwrap();
     settle(&mut session);
     assert_eq!(session.client_state.views[&source].location.buffer, buffer);
     assert!(preview_groups(&session).next().is_none());
@@ -302,7 +305,7 @@ fn historical_directory_diffs_use_commit_files_after_the_directory_is_deleted() 
 fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
     let scripts = Fixture::new();
     let (fixture, _) = repository();
-    for (read, back, custom) in [("Enter", "Esc", false), ("o", "q", true)] {
+    for (read, custom) in [("Enter", false), ("o", true)] {
         let mut session = fixture.session(&[]);
         if custom {
             session
@@ -340,7 +343,13 @@ fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
             session.client_state.views[&preview].location.diff_selection,
             diff::Selection::Line { .. }
         ));
-        session.input(back);
+        if custom {
+            session.input("q");
+        } else {
+            session.input("Esc");
+            assert_eq!(session.client_state.focus, preview);
+            input_command(&mut session, "q");
+        }
         assert_eq!(
             session.client_state.focus, source,
             "{}",
@@ -420,6 +429,8 @@ fn enter_reads_historical_diffs_and_escape_returns_through_the_history() {
     assert!(session.command("write note.txt").is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
     session.input("Esc");
+    assert_eq!(session.client_state.focus, preview);
+    input_command(&mut session, "q");
     assert_eq!(session.client_state.focus, source);
     assert_eq!(session.client_state.views[&source].location.buffer, files);
     session.input("Esc");
@@ -554,7 +565,7 @@ fn loading_updates_preserve_preview_group_members_and_geometry() {
 }
 
 #[test]
-fn quitting_either_diff_pane_closes_the_git_page_and_releases_its_previews() {
+fn closing_changes_after_leaving_either_diff_pane_releases_its_previews() {
     let (fixture, path) = repository();
     git(&fixture, &["add", "note.txt"]);
     fs::write(&path, "another worktree change\n").unwrap();
@@ -611,6 +622,18 @@ fn quitting_either_diff_pane_closes_the_git_page_and_releases_its_previews() {
             .unwrap()
             .id;
         session.focus_view(target).unwrap();
+        session.input("v");
+        assert!(matches!(
+            session.client_state.views[&target].location.diff_selection,
+            diff::Selection::Range { .. }
+        ));
+        session.command("quit").unwrap();
+        assert_eq!(session.client_state.focus, source);
+        assert!(
+            members
+                .iter()
+                .all(|(view, _)| session.client_state.views.contains_key(view))
+        );
         session.command("quit").unwrap();
         settle(&mut session);
         assert_eq!(session.client_state.focus, source);

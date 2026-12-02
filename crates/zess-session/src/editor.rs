@@ -3247,6 +3247,13 @@ impl Session {
             self.focus_view(child)?;
             return self.close_view(force);
         }
+        let focused = self.client_state.focus;
+        let buffer = self.client_state.views[&focused].location.buffer;
+        if matches!(self.buffers[&buffer], Buffer::PreviewDiff { .. })
+            && let Some(source) = self.preview_source(focused)
+        {
+            return self.focus_view(source);
+        }
         let id = self.client_state.views.main(page);
         if self.close_plugin_navigation(page, force)? {
             return Ok(());

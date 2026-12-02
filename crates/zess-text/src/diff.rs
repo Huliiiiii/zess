@@ -1188,6 +1188,14 @@ impl Selection {
         }
     }
 
+    pub fn cancel_range(&mut self) -> bool {
+        let Self::Range { head, .. } = *self else {
+            return false;
+        };
+        *self = Self::Line { head: Some(head) };
+        true
+    }
+
     fn selection_for_raw_rows(
         &self,
         diff: &Diff,

@@ -134,6 +134,32 @@ unmap-key "git" "select" (list "space" "/")
 }
 
 #[test]
+fn git_diff_escape_uses_the_focused_editing_mode() {
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let keymap = session.binding_catalog().keymap();
+    let escape = ["Esc".into()];
+    for scopes in [
+        ["global", "text", "git-diff-editor"],
+        ["global", "text", "diff-text"],
+        ["global", "text", "git-commit-preview"],
+    ] {
+        for mode in ["normal", "select", "insert"] {
+            assert!(matches!(
+                keymap.resolve(&scopes, mode, &escape),
+                KeyResolution::Command("text.escape")
+            ));
+        }
+    }
+    for scope in ["git-diff", "git-commit-preview"] {
+        assert!(matches!(
+            keymap.resolve(&["global", "preview", "diff", scope], "normal", &escape),
+            KeyResolution::Command("diff.cancel-range-selection")
+        ));
+    }
+}
+
+#[test]
 fn plugin_keys_are_grouped_before_shared_and_global_keys() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("note.txt"), "note").unwrap();
