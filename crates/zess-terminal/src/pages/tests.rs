@@ -45,6 +45,39 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
 }
 
 #[test]
+fn a_rejected_subscription_returns_to_the_origin_and_can_be_retried() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    let origin = pages.active_page_id();
+    pages.open("outline", Value::Null);
+    let rejected_id = pages.subscription().unwrap();
+    let rejected = || {
+        let mut update = rows(rejected_id, 0, &[]);
+        update.kind = ResourceUpdateKind::SubscriptionRejected;
+        update.output = PluginOutput {
+            requests: vec![HostRequest::Message {
+                text: "source text language does not support an outline".into(),
+            }],
+            ..PluginOutput::default()
+        };
+        update
+    };
+
+    assert!(matches!(
+        pages.apply(rejected()).requests.as_slice(),
+        [HostRequest::Message { .. }]
+    ));
+    assert_eq!(pages.active_page_id(), origin);
+    assert!(pages.subscription().is_some());
+
+    pages.open("outline", Value::Null);
+    let retry = pages.subscription().unwrap();
+    assert_ne!(retry, rejected_id);
+    assert!(pages.apply(rejected()).requests.is_empty());
+    assert_eq!(pages.subscription(), Some(retry));
+}
+
+#[test]
 fn git_status_delays_queries_and_shows_writes_immediately() {
     use std::time::{Duration, Instant};
     use zess_protocol::resource::PageMetadata;

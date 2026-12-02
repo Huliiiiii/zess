@@ -1959,6 +1959,18 @@ impl Pages {
     }
 
     pub(crate) fn apply(&mut self, mut update: ResourceUpdate) -> PagePublication {
+        if matches!(update.kind, ResourceUpdateKind::SubscriptionRejected) {
+            if self.subscription() != Some(update.subscription_id) {
+                return PagePublication::default();
+            }
+            self.release(false);
+            self.cached.push(self.stack.pop().unwrap());
+            self.subscribe();
+            return PagePublication {
+                requests: update.output.requests,
+                ..PagePublication::default()
+            };
+        }
         let is_source_navigation = matches!(update.kind, ResourceUpdateKind::SourceNavigation);
         let Some(page) = self.stack.last_mut().filter(|page| {
             let Some(subscription) = &page.subscription else {
