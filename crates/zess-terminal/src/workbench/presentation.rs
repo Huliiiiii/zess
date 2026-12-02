@@ -6,14 +6,16 @@ use crate::statusline::{Target, loading_text};
 use anyhow::Result;
 use serde_json::Value;
 use zess_platform::display_absolute_path;
-use zess_plugin::{PreviewArea, StatusContent, StatusContext, StatusPosition};
+use zess_plugin::{
+    PreviewArea, StatusContent, StatusContext, StatusPosition, command_menu::render_key_hints,
+};
 use zess_protocol::{BufferKind, SessionSnapshot, workspace_view::DocumentPane};
-use zess_text::TextEffect;
+use zess_text::{TextEffect, TextObjectPrompt};
 use zess_ui::{
     CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, clip_spans, fit, spans_width,
 };
 
-use super::{Effect, Workbench};
+use super::{BASELINE_VIEW, Effect, Workbench, layer};
 
 struct Region {
     document: DocumentPane,
@@ -61,6 +63,27 @@ pub(super) fn add_rows(frame: &mut Frame, area: PreviewArea, rows: Vec<FrameRow>
 }
 
 impl Workbench {
+    fn pending_text_object(&mut self, state: &SessionSnapshot) -> Option<TextObjectPrompt> {
+        if let Some(draft) = &self.draft {
+            return draft.text.pending_text_object(layer::VIEW);
+        }
+        if let Some((text, _)) = self.active_git_baseline() {
+            return text.pending_text_object(BASELINE_VIEW);
+        }
+        if let Some(pane) = self.active_document(state) {
+            return self
+                .documents
+                .text(pane.buffer_id)?
+                .pending_text_object(pane.view_id);
+        }
+        if self.git_sidebar_focused() {
+            return None;
+        }
+
+        let (text, view) = self.pages.preview_text()?;
+        text.pending_text_object(view)
+    }
+
     fn render_text(
         &mut self,
         state: &SessionSnapshot,
@@ -408,6 +431,14 @@ impl Workbench {
             .rows
             .resize_with(usize::from(height.saturating_sub(1)), FrameRow::default);
         if !self.editor.prompt_active() && !self.editor.help_focused() {
+            if let Some(prompt) = self.pending_text_object(state) {
+                if render_key_hints(&mut frame.rows, width.into(), prompt.title, prompt.choices) {
+                    frame.prompt.clear();
+                    frame.cursor = None;
+                } else {
+                    frame.prompt = format!("{} · Esc to cancel", prompt.title);
+                }
+            }
             let count = self.command_count(state);
             if !count.is_empty() {
                 frame.prompt = if frame.prompt.is_empty() {

@@ -508,6 +508,65 @@ fn the_document_register_prompt_stays_visible_until_cancelled() {
 }
 
 #[test]
+fn text_object_hints_follow_pending_input_in_documents_and_preview_text() {
+    for preview in [false, true] {
+        let (mut workbench, state) = document();
+        let mut registry = zess_plugin::Registry::<()>::default();
+        for (key, command) in [
+            ("i", "text.textobject-inside"),
+            ("a", "text.textobject-around"),
+        ] {
+            registry.register_action(command, "", zess_plugin::CommandImplementation::Native);
+            registry.binding("text", "normal", &["m", key], command);
+        }
+        workbench.editor.set_catalog(registry.binding_catalog());
+        if preview {
+            workbench.pages.open("files", json!({}));
+            publish_page(
+                &mut workbench,
+                &state,
+                Display::default(),
+                Some(PreviewContent::Text {
+                    text: "word in a preview".into(),
+                }),
+            );
+        }
+
+        for (key, title, last_key) in [("i", "Match inside", "w"), ("a", "Match around", "Esc")] {
+            for key in ["m", key] {
+                workbench.key(key, &state, 80).unwrap();
+            }
+            let frame = workbench.render(&state, 80, 12).unwrap();
+            assert!(frame.prompt.is_empty());
+            let mut hints = frame.rows.iter().flat_map(|row| &row.spans);
+            assert!(hints.any(|span| span.text.trim() == title));
+            assert!(
+                hints.any(|span| span.style == "popup" && span.text.trim_end().ends_with("Word"))
+            );
+
+            workbench.key(last_key, &state, 80).unwrap();
+            let frame = workbench.render(&state, 80, 12).unwrap();
+            assert!(frame.prompt.is_empty());
+            assert!(
+                !frame
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.spans)
+                    .any(|span| span.style == "popup" || span.text.trim() == title)
+            );
+            let selection = if preview {
+                let (text, view) = workbench.pages.preview_text().unwrap();
+                text.selections(view)
+            } else {
+                workbench.documents.text(7).unwrap().selections(1)
+            };
+            assert_eq!(selection[0].anchor_column, 0);
+            assert_eq!(selection[0].column, 3);
+        }
+    }
+}
+
+#[test]
 fn a_file_page_prompts_for_the_register_until_a_name_or_cancellation() {
     let (mut workbench, state) = document();
     workbench.pages.open("files", json!({}));

@@ -903,6 +903,63 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
 }
 
 #[test]
+fn project_diff_text_object_hints_follow_the_focused_source_side() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["note.txt"],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 8, "before\n", "after\n");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+
+    for side in ["after", "before"] {
+        for key in ["m", "i"] {
+            workbench.key(key, &state, 100).unwrap();
+        }
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert!(frame.prompt.is_empty());
+        hit(&frame, "Match inside");
+
+        for key in ["w", "y"] {
+            workbench.key(key, &state, 100).unwrap();
+        }
+        let mut document = workbench.documents.draft("");
+        document.execute(1, TextCommand::PasteBefore).unwrap();
+        assert_eq!(document.text(), side);
+        assert!(
+            !workbench
+                .render(&state, 100, 12)
+                .unwrap()
+                .rows
+                .iter()
+                .flat_map(|row| &row.spans)
+                .any(|span| span.text.trim() == "Match inside")
+        );
+
+        command(&mut workbench, &state, "git-diff.focus-other-side");
+    }
+}
+
+#[test]
 fn project_diff_uses_the_index_on_both_sides_of_the_scope_switch() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
