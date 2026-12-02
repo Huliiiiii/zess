@@ -1,4 +1,4 @@
-provide configure-editor configure-views configuration-map
+provide configure-editor configure-views configure-theme configuration-map
 
 define : configuration-map entries
   if (and (pair? entries) (null? (cdr entries)) (hash? (car entries)))
@@ -37,3 +37,9 @@ define-syntax configure-views
       set-view-options! kinds
         apply hash
           append (list 'key value) ...
+
+define-syntax configure-theme
+  syntax-rules ()
+    : _ theme (scope channel color) ...
+      %set-theme-colors! 'theme
+        list (list 'scope 'channel color) ...

@@ -49,3 +49,133 @@ fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
     SessionDelta::between(&terminal, &session.snapshot()).apply(&mut terminal);
     assert_eq!(terminal.styles, default_styles);
 }
+
+#[test]
+fn configured_diff_colors_follow_the_active_theme_and_configuration_reload() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("config.w");
+    fs::write(
+        &config,
+        r##"configure-theme default
+  diff.added bg "#28394b"
+  diff.added.gutter bg 81
+  diff.deleted fg "#f1abab"
+  diff.deleted.gutter bg "#9d4279"
+  diff.deleted.selected bg "#713865"
+configure-theme default
+  diff.added fg 231
+configure-theme catppuccin-mocha
+  diff.added bg "#242c46"
+"##,
+    )
+    .unwrap();
+    let defaults = fixture.session(&[]).snapshot().styles;
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
+
+    let mut terminal = session.snapshot();
+    assert_eq!(
+        terminal.styles["diff.added"].foreground,
+        Some(StyleColor::Indexed(231))
+    );
+    for (scope, color) in [
+        (
+            "diff.added",
+            StyleColor::Rgb {
+                red: 0x28,
+                green: 0x39,
+                blue: 0x4b,
+            },
+        ),
+        ("diff.added.gutter", StyleColor::Indexed(81)),
+        (
+            "diff.deleted.gutter",
+            StyleColor::Rgb {
+                red: 0x9d,
+                green: 0x42,
+                blue: 0x79,
+            },
+        ),
+        (
+            "diff.deleted.selected",
+            StyleColor::Rgb {
+                red: 0x71,
+                green: 0x38,
+                blue: 0x65,
+            },
+        ),
+    ] {
+        assert_eq!(terminal.styles[scope].background, Some(color), "{scope}");
+    }
+    assert_eq!(
+        terminal.styles["diff.deleted"].foreground,
+        Some(StyleColor::Rgb {
+            red: 0xf1,
+            green: 0xab,
+            blue: 0xab
+        })
+    );
+    assert_eq!(
+        terminal.styles["diff.deleted"].background,
+        defaults["diff.deleted"].background
+    );
+
+    session.command("theme catppuccin-mocha").unwrap();
+    SessionDelta::between(&terminal, &session.snapshot()).apply(&mut terminal);
+    assert_eq!(
+        terminal.styles["diff.added"].background,
+        Some(StyleColor::Rgb {
+            red: 0x24,
+            green: 0x2c,
+            blue: 0x46
+        })
+    );
+    assert_eq!(terminal.styles["diff.added"].foreground, None);
+    assert_eq!(
+        terminal.styles["diff.added.gutter"].background,
+        terminal.styles["git.added"].foreground
+    );
+
+    fs::write(
+        &config,
+        "configure-theme catppuccin-mocha\n  diff.added bg 29\n",
+    )
+    .unwrap();
+    session.command("config-reload").unwrap();
+    SessionDelta::between(&terminal, &session.snapshot()).apply(&mut terminal);
+    assert_eq!(
+        terminal.styles["diff.added"].background,
+        Some(StyleColor::Indexed(29))
+    );
+    session.command("theme default").unwrap();
+    assert_eq!(session.snapshot().styles, defaults);
+}
+
+#[test]
+fn invalid_theme_configuration_preserves_the_active_colors() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("config.w");
+    fs::write(&config, "configure-theme default\n  diff.added bg 29\n").unwrap();
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
+    let previous = session.snapshot().styles;
+
+    for (configuration, diagnostic) in [
+        (
+            "configure-theme missing\n  diff.added bg 81\n",
+            "unknown theme \"missing\"",
+        ),
+        (
+            "configure-theme default\n  diff.added foreground 81\n",
+            "use fg or bg",
+        ),
+        ("configure-theme default\n  diff.added bg 256\n", "0 to 255"),
+        (
+            "configure-theme default\n  diff.added bg \"#abcd\"\n",
+            "#RRGGBB",
+        ),
+    ] {
+        fs::write(&config, configuration).unwrap();
+        let error = session.command("config-reload").unwrap_err();
+        assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        assert_eq!(session.snapshot().styles, previous);
+    }
+}

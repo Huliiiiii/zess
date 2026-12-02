@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use unicode_width::UnicodeWidthStr;
 use zess_git::{
@@ -14,7 +14,7 @@ use zess_protocol::{
     document::{DocumentRequest, DocumentSnapshot},
     resource::{GitComparison, PagePatch, ResourceEvent, ResourceRequest, ResourceUpdateKind},
 };
-use zess_ui::{Display, DisplayRow, Frame, MouseKind, StyleColor};
+use zess_ui::{Display, DisplayRow, Frame, MouseKind, Span, StyleColor, TextStyle};
 
 use super::*;
 
@@ -167,6 +167,71 @@ fn hit(frame: &Frame, marker: &str) -> (u16, u16) {
     panic!("expected a displayed row containing {marker:?}");
 }
 
+fn span_at(frame: &Frame, column: u16, row: u16) -> &Span {
+    let mut end = 0;
+    frame.rows[usize::from(row)]
+        .spans
+        .iter()
+        .find(|span| {
+            end += span.text.width();
+            usize::from(column) < end
+        })
+        .expect("the rendered row should span the requested column")
+}
+
+fn diff_styles() -> HashMap<String, TextStyle> {
+    [
+        ("diff.added", 22),
+        ("diff.added.gutter", 29),
+        ("diff.deleted", 52),
+        ("diff.deleted.gutter", 124),
+        ("diff.deleted.selected", 130),
+    ]
+    .into_iter()
+    .map(|(role, index)| {
+        (
+            role.into(),
+            TextStyle {
+                background: Some(StyleColor::Indexed(index)),
+                ..Default::default()
+            },
+        )
+    })
+    .collect()
+}
+
+fn assert_solid_diff_line(frame: &Frame, text: &str, right: u16, role: &str) {
+    let (column, row) = hit(frame, text);
+    let terminal_row = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
+    let number = span_at(frame, column - 3, row);
+    assert_eq!(number.style, "linenr");
+    assert!(number.text.trim().parse::<usize>().is_ok());
+    let gutter = span_at(frame, column - 2, row);
+    assert_eq!(gutter.text, " ");
+    let gutter_style = crate::style::resolve_in(&format!("{role}.gutter"), &frame.styles);
+    let body_style = crate::style::resolve_in(role, &frame.styles);
+    assert!(gutter_style.background.is_some());
+    assert!(body_style.background.is_some());
+    assert_ne!(gutter_style.background, body_style.background);
+    assert_eq!(
+        terminal_row.style(gutter).background,
+        gutter_style.background
+    );
+    for x in column..right {
+        let cell = span_at(frame, x, row);
+        let background = if x == column && cell.style == "selection" {
+            crate::style::resolve_in("selection", &frame.styles).background
+        } else {
+            body_style.background
+        };
+        assert_eq!(
+            terminal_row.style(cell).background,
+            background,
+            "column {x} of {text:?}"
+        );
+    }
+}
+
 fn mouse(
     workbench: &mut Workbench,
     state: &SessionSnapshot,
@@ -207,7 +272,12 @@ fn selected(frame: &Frame) -> Vec<String> {
                     assert_eq!(end.text, "▕");
                     let text = row.spans[left + 1..*right]
                         .iter()
-                        .filter(|span| span.style != "linenr")
+                        .filter(|span| {
+                            !matches!(
+                                span.style.as_str(),
+                                "linenr" | "diff.added.gutter" | "diff.deleted.gutter"
+                            )
+                        })
                         .map(|span| span.text.as_str())
                         .collect::<String>();
                     let text = text.trim_end();
@@ -682,6 +752,7 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
 #[test]
 fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let state = SessionSnapshot {
+        styles: diff_styles(),
         editor_options: zess_plugin::EditorOptions {
             mouse: true,
             scroll_lines: 4,
@@ -736,6 +807,10 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
 
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert!(hit(&frame, "alpha live").1 < hit(&frame, "beta live").1);
+    let (column, row) = hit(&frame, "alpha live");
+    assert_eq!(span_at(&frame, column, row).style, "selection");
+    assert_solid_diff_line(&frame, "alpha base", frame.width, "diff.deleted");
+    assert_solid_diff_line(&frame, "alpha live", frame.width, "diff.added");
     let mut effects = Vec::new();
     workbench
         .command(
@@ -748,8 +823,12 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert!(effects.is_empty());
     assert!(workbench.git_sidebar_focused());
     let split = workbench.render(&state, 100, 12).unwrap();
-    assert_eq!(hit(&split, "alpha base").1, hit(&split, "alpha live").1);
-    assert!(hit(&split, "alpha base").0 < hit(&split, "alpha live").0);
+    let (before_column, before_row) = hit(&split, "alpha base");
+    let (after_column, after_row) = hit(&split, "alpha live");
+    assert_eq!(before_row, after_row);
+    assert!(before_column < after_column);
+    assert_solid_diff_line(&split, "alpha base", after_column - 4, "diff.deleted");
+    assert_solid_diff_line(&split, "alpha live", split.width, "diff.added");
     workbench
         .command(
             "git.diff.toggle-layout".into(),
@@ -1000,10 +1079,13 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
         pane.buffer_id,
         baseline("superseded", "worktree\n"),
     );
-    assert_eq!(
-        workbench.git_gutter_mark(pane, 2, 0),
-        Some(('+', "git.added"))
-    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    let (column, row) = hit(&frame, "worktree");
+    let gutter = span_at(&frame, 0, row);
+    assert_eq!(gutter.text, " ");
+    assert_eq!(gutter.style, "diff.added.gutter");
+    assert_eq!(span_at(&frame, column, row).style, "selection");
+    assert!(span_at(&frame, column + 1, row).style.is_empty());
     let [fresh] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(fresh.0, *subscription);
     assert!(fresh.1 > superseded.1);
@@ -1387,6 +1469,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
         buffer_id: 7,
     };
     let state = SessionSnapshot {
+        styles: diff_styles(),
         workspace_root: "/repo".into(),
         editor_options: zess_plugin::EditorOptions {
             mouse: true,
@@ -1425,7 +1508,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
             baseline: index_snapshot(
                 "note.txt",
                 &"a".repeat(40),
-                "intro\nbefore\ncontext\nremoved only\nlast\n",
+                "intro\n-before\ncontext\nremoved only\nlast\n",
             ),
         },
     );
@@ -1439,7 +1522,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
                 readonly: false,
                 language: None,
                 path: None,
-                text: "intro\nafter\ncontext\nlast\n".into(),
+                text: "intro\n+after\ncontext\nlast\n".into(),
                 history: Default::default(),
             }),
             &state,
@@ -1459,6 +1542,14 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     let (after_column, after_row) = hit(&split, "after");
     assert!(before_column < after_column);
     assert_eq!(before_row, after_row);
+    assert_solid_diff_line(&split, "-before", after_column - 5, "diff.deleted");
+    assert_solid_diff_line(&split, "+after", split.width, "diff.added");
+    let (last_column, last_row) = hit(&split, "last");
+    assert_eq!(last_column + 1, after_column);
+    assert_eq!(span_at(&split, last_column - 2, last_row).style, "linenr");
+    assert!(span_at(&split, last_column, last_row).style.is_empty());
+    let narrow = workbench.render(&state, 18, 18).unwrap();
+    assert_solid_diff_line(&narrow, "removed only", narrow.width, "diff.deleted");
 
     let mut effects = Vec::new();
     workbench
@@ -1478,13 +1569,8 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     assert_eq!(hit(&frame, "context").1, after_row + 1);
     assert_eq!(hit(&frame, "removed only").1, after_row + 2);
     assert_eq!(hit(&frame, "last").1, after_row + 3);
-    assert!(
-        frame.rows[usize::from(before_row)]
-            .spans
-            .iter()
-            .any(|span| span.text == "before" && span.style == "diff.deleted")
-    );
-
+    assert_solid_diff_line(&frame, "-before", frame.width, "diff.deleted");
+    assert_solid_diff_line(&frame, "+after", frame.width, "diff.added");
     command(&mut workbench, &state, "git-diff.focus-other-side");
     let focused = workbench.render(&state, 100, 18).unwrap();
     assert_eq!(focused.cursor.map(|(_, row)| row), Some(before_row));
@@ -1492,6 +1578,11 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     for key in ["v", "l", "l", "space"] {
         workbench.key(key, &state, 100).unwrap();
     }
+    let selected = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(
+        span_at(&selected, before_column, before_row).style,
+        "diff.deleted.selected"
+    );
     assert!(
         workbench
             .key("y", &state, 100)
@@ -1513,7 +1604,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     assert!(workbench.documents.requests().is_empty());
     assert_eq!(
         workbench.documents.text(pane.buffer_id).unwrap().text(),
-        "intro\nafter\ncontext\nlast\n"
+        "intro\n+after\ncontext\nlast\n"
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
     hit(&frame, "before");
@@ -1529,7 +1620,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     command(&mut workbench, &state, "text.delete");
     assert_eq!(
         workbench.documents.text(pane.buffer_id).unwrap().text(),
-        "intro\nafter\nontext\nlast\n"
+        "intro\n+after\nontext\nlast\n"
     );
 }
 
@@ -1584,7 +1675,7 @@ fn switching_a_delta_row_to_source_text_preserves_patch_identity() {
 }
 
 #[test]
-fn clicking_a_raw_change_keeps_its_whole_block_selected() {
+fn clicking_a_change_in_the_source_preview_keeps_its_whole_block_selected() {
     let (mut workbench, state) = browser();
     publish(
         &mut workbench,
@@ -1601,26 +1692,20 @@ fn clicking_a_raw_change_keeps_its_whole_block_selected() {
         &state,
         &frame,
         MouseKind::Press,
-        "+third addition",
+        " third addition",
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
     assert_eq!(
         selected(&frame),
-        [
-            "-before",
-            "+after   ␛",
-            "+second addition",
-            "+third addition"
-        ]
+        ["before", "after   ␛", "second addition", "third addition"]
     );
-    for (text, style) in [("-before", "git.deleted"), ("+after   ␛", "git.added")] {
-        let (_, y) = hit(&frame, text);
-        assert!(
-            frame.rows[usize::from(y)]
-                .spans
-                .iter()
-                .any(|span| span.text == text && span.style == style)
-        );
+    for (text, role) in [("before", "diff.deleted"), ("after   ␛", "diff.added")] {
+        let (column, row) = hit(&frame, text);
+        let gutter = span_at(&frame, column - 1, row);
+        assert_eq!(gutter.text, " ");
+        assert_eq!(gutter.style, format!("{role}.gutter"));
+        assert_eq!(span_at(&frame, column, row).style, role);
+        assert_eq!(span_at(&frame, frame.width - 2, row).style, role);
     }
     assert!(frame.cursor.is_some());
     assert!(!frame.rows.iter().flat_map(|row| &row.spans).any(|span| {
@@ -1647,18 +1732,18 @@ fn dragging_diff_rows_selects_a_range_that_survives_refresh() {
     let content = |raw| git_diff(vec![file("note.txt", raw, None)]);
     publish(&mut workbench, &state, content(REPLACEMENT), true);
     let frame = workbench.render(&state, 100, 18).unwrap();
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "+after");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, " after");
     publish(&mut workbench, &state, content(REPLACEMENT), false);
     let frame = workbench.render(&state, 100, 18).unwrap();
     for (kind, marker) in [
-        (MouseKind::Drag, "+second addition"),
-        (MouseKind::Release, "+second addition"),
-        (MouseKind::Drag, "+third addition"),
+        (MouseKind::Drag, " second addition"),
+        (MouseKind::Release, " second addition"),
+        (MouseKind::Drag, " third addition"),
     ] {
         mouse(&mut workbench, &state, &frame, kind, marker);
     }
     let frame = workbench.render(&state, 100, 18).unwrap();
-    assert_eq!(selected(&frame), ["+after   ␛", "+second addition"]);
+    assert_eq!(selected(&frame), ["after   ␛", "second addition"]);
 
     let frame = workbench.render(&state, 100, 6).unwrap();
     let position = workbench.pages.snapshot().stack[0].preview.clone().unwrap();
@@ -1669,14 +1754,14 @@ fn dragging_diff_rows_selects_a_range_that_survives_refresh() {
         &state,
         &frame,
         MouseKind::Press,
-        "+second addition",
+        " second addition",
     );
     let changed = REPLACEMENT.replace("+third addition", "+updated addition");
     publish(&mut workbench, &state, content(&changed), false);
     let frame = workbench.render(&state, 100, 6).unwrap();
-    mouse(&mut workbench, &state, &frame, MouseKind::Drag, "-before");
+    mouse(&mut workbench, &state, &frame, MouseKind::Drag, " before");
     let frame = workbench.render(&state, 100, 6).unwrap();
-    assert_eq!(selected(&frame), ["+second addition"]);
+    assert_eq!(selected(&frame), ["second addition"]);
     assert_eq!(
         workbench.pages.snapshot().stack[0].preview.as_ref(),
         Some(&position)
@@ -1718,20 +1803,20 @@ fn clicking_a_scrolled_diff_with_a_range_selects_the_line_under_the_pointer() {
     let frame = workbench.render(&state, 100, 10).unwrap();
     assert_eq!(workbench.pages.scope(), Some("git"));
     assert!(selected(&frame).is_empty());
-    let clicked = hit(&frame, "+line 12");
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "+line 12");
+    let clicked = hit(&frame, " line 12");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, " line 12");
     mouse(
         &mut workbench,
         &state,
         &frame,
         MouseKind::Release,
-        "+line 12",
+        " line 12",
     );
 
     let frame = workbench.render(&state, 100, 10).unwrap();
     assert_eq!(workbench.pages.scope(), Some("git-diff"));
-    assert_eq!(hit(&frame, "+line 12"), clicked);
-    assert_eq!(selected(&frame), ["+line 12"]);
+    assert_eq!(hit(&frame, " line 12"), clicked);
+    assert_eq!(selected(&frame), ["line 12"]);
     assert_eq!(
         patch(&mut workbench, &state).rows,
         [PatchRow(16)..=PatchRow(16)]

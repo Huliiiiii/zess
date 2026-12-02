@@ -11,6 +11,37 @@ const fn rgb(hex: u32) -> StyleColor {
     StyleColor::Rgb { red, green, blue }
 }
 
+struct DiffPalette {
+    added_line: StyleColor,
+    deleted_line: StyleColor,
+    selected_deleted_line: StyleColor,
+}
+
+impl DiffPalette {
+    fn apply(
+        &self,
+        styles: &mut HashMap<String, TextStyle>,
+        added_gutter: StyleColor,
+        deleted_gutter: StyleColor,
+    ) {
+        for (role, background) in [
+            ("diff.added", self.added_line),
+            ("diff.added.gutter", added_gutter),
+            ("diff.deleted", self.deleted_line),
+            ("diff.deleted.gutter", deleted_gutter),
+            ("diff.deleted.selected", self.selected_deleted_line),
+        ] {
+            styles.insert(
+                role.into(),
+                TextStyle {
+                    background: Some(background),
+                    ..TextStyle::default()
+                },
+            );
+        }
+    }
+}
+
 struct Palette {
     background: StyleColor,
     surface: StyleColor,
@@ -18,14 +49,13 @@ struct Palette {
     text: StyleColor,
     muted: StyleColor,
     red: StyleColor,
-    deleted_line: StyleColor,
-    selected_deleted_line: StyleColor,
     green: StyleColor,
     yellow: StyleColor,
     orange: StyleColor,
     blue: StyleColor,
     cyan: StyleColor,
     purple: StyleColor,
+    diff: DiffPalette,
 }
 
 impl Palette {
@@ -73,13 +103,6 @@ impl Palette {
             ("selection.git.deleted", self.red, Some(self.selection), &[]),
             ("diff.selection", self.cyan, None, &[]),
             ("diff.hunk", self.blue, None, &[]),
-            ("diff.deleted", self.text, Some(self.deleted_line), &[]),
-            (
-                "diff.deleted.selected",
-                self.text,
-                Some(self.selected_deleted_line),
-                &[],
-            ),
             ("pending", self.yellow, None, &[Bold]),
             ("warn", self.yellow, None, &[Bold]),
             ("warning", self.yellow, None, &[Bold]),
@@ -95,8 +118,15 @@ impl Palette {
                 },
             );
         }
+        self.diff.apply(styles, self.green, self.red);
     }
 }
+
+const DEFAULT_DIFF: DiffPalette = DiffPalette {
+    added_line: rgb(0x1e3928),
+    deleted_line: rgb(0x431f28),
+    selected_deleted_line: rgb(0x703343),
+};
 
 // https://github.com/catppuccin/palette/blob/main/palette.json
 // Copyright (c) 2021 Catppuccin. See ../theme-licenses/MIT.
@@ -107,14 +137,17 @@ const CATPPUCCIN_MOCHA: Palette = Palette {
     text: rgb(0xcdd6f4),
     muted: rgb(0x9399b2),
     red: rgb(0xf38ba8),
-    deleted_line: rgb(0x492d3c),
-    selected_deleted_line: rgb(0x723f56),
     green: rgb(0xa6e3a1),
     yellow: rgb(0xf9e2af),
     orange: rgb(0xfab387),
     blue: rgb(0x89b4fa),
     cyan: rgb(0x94e2d5),
     purple: rgb(0xcba6f7),
+    diff: DiffPalette {
+        added_line: rgb(0x344839),
+        deleted_line: rgb(0x492d3c),
+        selected_deleted_line: rgb(0x723f56),
+    },
 };
 
 // https://github.com/zed-industries/zed/blob/main/assets/themes/one/one.json
@@ -126,14 +159,17 @@ const ZED_ONE_DARK: Palette = Palette {
     text: rgb(0xacb2be),
     muted: rgb(0xa9afbc),
     red: rgb(0xd07277),
-    deleted_line: rgb(0x4f363c),
-    selected_deleted_line: rgb(0x73454c),
     green: rgb(0xa1c181),
     yellow: rgb(0xdfc184),
     orange: rgb(0xbf956a),
     blue: rgb(0x73ade9),
     cyan: rgb(0x6eb4bf),
     purple: rgb(0xb477cf),
+    diff: DiffPalette {
+        added_line: rgb(0x39473a),
+        deleted_line: rgb(0x4f363c),
+        selected_deleted_line: rgb(0x73454c),
+    },
 };
 
 #[derive(Default)]
@@ -155,9 +191,15 @@ impl Theme {
         }
     }
 
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|theme| theme.name() == name)
+    }
+
     pub(super) fn apply(&self, styles: &mut HashMap<String, TextStyle>) {
         match self {
-            Self::Default => {}
+            Self::Default => {
+                DEFAULT_DIFF.apply(styles, StyleColor::Indexed(10), StyleColor::Indexed(9))
+            }
             Self::CatppuccinMocha => CATPPUCCIN_MOCHA.apply(styles),
             Self::ZedOneDark => ZED_ONE_DARK.apply(styles),
         }

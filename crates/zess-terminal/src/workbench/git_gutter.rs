@@ -4,6 +4,7 @@ use zess_text::TextBuffer;
 
 use super::{presentation::relative_title, *};
 use crate::pages::live_diff::Editor;
+use crate::presentation::ChangedLine;
 
 #[derive(Default)]
 enum BaselineQuery {
@@ -177,7 +178,7 @@ impl Workbench {
         pane: DocumentPane,
         lines: usize,
         line: usize,
-    ) -> Option<(char, &'static str)> {
+    ) -> Option<ChangedLine> {
         let editor = self.git_gutter.as_ref()?.comparison.as_ref()?;
         if editor.pane.buffer_id != pane.buffer_id {
             return None;

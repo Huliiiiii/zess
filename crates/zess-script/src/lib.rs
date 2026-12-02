@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Ref, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -24,6 +24,7 @@ use zess_plugin::{BufferId, EditorOptions, HostRequest, PluginInput, PluginOutpu
 pub use zess_plugin::{
     BufferKindId, IdentityRegistry, KeyResolution, KeyScopeId, KeyState, ModeId, ModeRegistration,
 };
+use zess_ui::TextStyle;
 
 mod bridge;
 mod compiler;
@@ -96,6 +97,7 @@ struct ScriptState {
 
 struct ScriptRegistry {
     plugins: Registry<Handler>,
+    theme_overrides: BTreeMap<String, BTreeMap<String, TextStyle>>,
     builtin_statuslines: BTreeSet<String>,
     builtin_statusline_components: BTreeSet<String>,
     statusline_components: BTreeMap<String, Handler>,
@@ -154,6 +156,7 @@ impl ScriptRuntime {
         bridge::register(&mut engine);
         let registry = Rc::new(RefCell::new(ScriptRegistry {
             plugins: Registry::with_identities(identities),
+            theme_overrides: BTreeMap::new(),
             builtin_statuslines: BTreeSet::new(),
             builtin_statusline_components: BTreeSet::new(),
             statusline_components: BTreeMap::new(),
@@ -628,6 +631,10 @@ impl ScriptRuntime {
 
     pub fn editor_options(&self) -> EditorOptions {
         self.registry.borrow().plugins.editor_options
+    }
+
+    pub fn theme_overrides(&self) -> Ref<'_, BTreeMap<String, BTreeMap<String, TextStyle>>> {
+        Ref::map(self.registry.borrow(), |registry| &registry.theme_overrides)
     }
 
     pub fn on_client_exit(&self) -> zess_plugin::OnClientExit {

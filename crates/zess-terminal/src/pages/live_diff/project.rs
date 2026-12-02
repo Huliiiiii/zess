@@ -328,18 +328,21 @@ impl Editor {
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
             if let Some(line) = row.original {
-                let mark = row.changed.then_some(('-', "git.deleted"));
-                if row.changed {
-                    paint_removed(&mut before, old_area.width - old_gutter);
-                }
-                number_line(&mut before, line, old_gutter, mark);
+                render_line(
+                    &mut before,
+                    line,
+                    old_area.width,
+                    old_gutter,
+                    row.changed.then_some(ChangedLine::Deleted),
+                );
             }
             if let Some(line) = row.current {
-                number_line(
+                render_line(
                     &mut after,
                     line,
+                    current_area.width,
                     current_gutter,
-                    row.changed.then_some(('+', "git.added")),
+                    row.changed.then_some(ChangedLine::Added),
                 );
             }
             if !split

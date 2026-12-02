@@ -5,6 +5,7 @@ use std::{
 };
 
 use steel::steel_vm::register_fn::RegisterFn;
+use zess_ui::StyleColor;
 
 use super::*;
 
@@ -225,6 +226,63 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
                 Ok(())
             },
         );
+
+    engine.register_fn(
+        "%set-theme-colors!",
+        move |theme: SteelVal, colors: Vec<Vec<SteelVal>>| -> steel::rvals::Result<()> {
+            let theme = name_string(theme)?;
+            let mut styles = BTreeMap::<String, TextStyle>::new();
+            for fields in colors {
+                let [scope, channel, color] = fields.as_slice() else {
+                    return Err(SteelErr::new(
+                        ErrorKind::TypeMismatch,
+                        "theme colors require a scope, a channel and a color".into(),
+                    ));
+                };
+                let scope = name_string(scope.clone())?;
+                let channel = name_string(channel.clone())?;
+                let color = if let SteelVal::StringV(hex) = color {
+                    hex.strip_prefix('#')
+                        .filter(|hex| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .map(|hex| {
+                            let [_, red, green, blue] = hex.to_be_bytes();
+                            StyleColor::Rgb { red, green, blue }
+                        })
+                } else {
+                    unsigned_integer(color)
+                        .and_then(|value| u8::try_from(value).ok())
+                        .map(StyleColor::Indexed)
+                };
+                let color = color.ok_or_else(|| {
+                    SteelErr::new(
+                        ErrorKind::TypeMismatch,
+                        format!("{scope} {channel} requires a #RRGGBB color or a terminal index (0 to 255)"),
+                    )
+                })?;
+                let style = styles.entry(scope).or_default();
+                match channel.as_str() {
+                    "fg" => style.foreground = Some(color),
+                    "bg" => style.background = Some(color),
+                    _ => {
+                        return Err(SteelErr::new(
+                            ErrorKind::TypeMismatch,
+                            format!("unknown theme color channel {channel:?}; use fg or bg"),
+                        ));
+                    }
+                }
+            }
+
+            let registry = registry_for(id)?;
+            let mut registry = registry.borrow_mut();
+            let configured = registry.theme_overrides.entry(theme).or_default();
+            for (scope, style) in styles {
+                let previous = configured.entry(scope).or_default();
+                *previous = std::mem::take(previous).patch(&style);
+            }
+            Ok(())
+        },
+    );
 
     engine.register_fn(
         "set-session-options!",

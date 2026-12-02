@@ -691,15 +691,15 @@ fn git_preview(id: u64, revision: Option<u64>) -> ResourceUpdate {
 }
 
 #[test]
-fn raw_diff_preview_uses_the_configured_gutter() {
+fn the_diff_source_preview_uses_the_configured_gutter() {
     let mut pages = Pages::default();
     pages.resize(60, 8);
     pages.command("git", 1);
     pages.apply(git_preview(pages.subscription().unwrap(), None));
 
     for (options, expected) in [
-        (json!({"gutter": false}), "-before"),
-        (json!({"gutter-left-padding": 4}), "    1 -before"),
+        (json!({"gutter": false}), " before"),
+        (json!({"gutter-left-padding": 4}), "    1  before"),
     ] {
         let config = StatusConfig {
             view_options: [("diff".into(), options)].into(),
@@ -720,7 +720,7 @@ fn raw_diff_preview_uses_the_configured_gutter() {
                     .map(|span| span.text.as_str())
                     .collect::<String>()
             })
-            .find(|row| row.contains("-before"))
+            .find(|row| row.contains(" before"))
             .unwrap();
         let body = row.split_once('│').unwrap().1;
         assert_eq!(

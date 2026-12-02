@@ -1,6 +1,7 @@
 use serde_json::Value;
 use zess_ui::{
-    FrameRow, RowColumns, RowStyle, Span, align_row, diff_width_inside_gutters, fit, skip_columns,
+    FrameRow, RowColumns, RowStyle, SELECTION_STYLE, Span, align_row, diff_width_inside_gutters,
+    fit, skip_columns, spans_width,
 };
 
 pub(crate) fn header_style(options: Option<&Value>) -> &str {
@@ -20,6 +21,51 @@ pub(crate) fn gutter_width(options: Option<&Value>, digits: usize, width: usize)
         .unwrap_or(1)
         .min(width as u64) as usize;
     (digits + padding + 1).min(width.saturating_sub(1))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ChangedLine {
+    Added,
+    Deleted,
+}
+
+impl ChangedLine {
+    pub(crate) fn gutter(self) -> Span {
+        let style = match self {
+            Self::Added => "diff.added.gutter",
+            Self::Deleted => "diff.deleted.gutter",
+        };
+        Span {
+            text: " ".into(),
+            style: style.into(),
+            base_style: None,
+        }
+    }
+
+    pub(crate) fn paint(self, spans: &mut Vec<Span>, width: usize) {
+        let style = match self {
+            Self::Added => "diff.added",
+            Self::Deleted => "diff.deleted",
+        };
+        for text in &mut *spans {
+            match text.style.as_str() {
+                "" => text.style = style.into(),
+                SELECTION_STYLE if matches!(self, Self::Deleted) => {
+                    text.style = "diff.deleted.selected".into();
+                }
+                SELECTION_STYLE | "cursor" => {}
+                _ => text.base_style = Some(style.into()),
+            }
+        }
+        let remaining = width.saturating_sub(spans_width(spans));
+        if remaining > 0 {
+            spans.push(Span {
+                text: " ".repeat(remaining),
+                style: style.into(),
+                base_style: None,
+            });
+        }
+    }
 }
 
 pub(crate) struct DiffRowLayout {

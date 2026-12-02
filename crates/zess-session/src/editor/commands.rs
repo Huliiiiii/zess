@@ -543,12 +543,9 @@ impl Session {
                         names.join(", ")
                     );
                 } else {
-                    self.theme = Theme::ALL
-                        .into_iter()
-                        .find(|theme| theme.name() == argument)
-                        .with_context(|| {
-                            format!("Unknown theme {argument:?}. Run :theme to list themes.")
-                        })?;
+                    self.theme = Theme::named(argument).with_context(|| {
+                        format!("Unknown theme {argument:?}. Run :theme to list themes.")
+                    })?;
                     self.client_state.message = format!("Theme: {}", self.theme.name());
                 }
             }
