@@ -301,6 +301,9 @@ impl BuiltinPlugins {
             },
         );
         for (event, description, key) in [
+            ("toggle-layout", "Toggle tree / flat view", "t"),
+            ("left", "Collapse / parent directory", "h"),
+            ("right", "Expand / child directory", "l"),
             ("stage", "Stage whole files from disk", "s"),
             ("unstage", "Unstage whole files", "u"),
         ] {

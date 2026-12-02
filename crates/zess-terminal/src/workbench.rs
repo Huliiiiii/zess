@@ -1835,6 +1835,11 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        let name = if name == "git.files.toggle-layout" && self.git_sidebar_focused() {
+            "git.sidebar.toggle-layout".into()
+        } else {
+            name
+        };
         let binding = self
             .editor
             .catalog()

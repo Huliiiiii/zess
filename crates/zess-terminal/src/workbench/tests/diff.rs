@@ -643,7 +643,13 @@ fn publish_sidebar(
                 document: None,
                 output: PluginOutput {
                     display: Some(Display {
-                        status_data: json!({ "side": side }),
+                        status_data: json!({
+                            "side": side,
+                            "targets": files.iter().map(|path| DiffTarget {
+                                path: (*path).into(),
+                                original_path: None,
+                            }).collect::<Vec<_>>(),
+                        }),
                         rows,
                         ..Display::default()
                     }),
@@ -658,6 +664,58 @@ fn publish_sidebar(
             state,
         )
         .unwrap();
+}
+
+#[test]
+fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
+    let mut registry = Registry::<()>::default();
+    registry.buffer_command("git.files.toggle-layout", "", "git", "toggle-view");
+    registry.command_alias("git.toggle-view", "git.files.toggle-layout");
+    registry.buffer_command(
+        "git.sidebar.toggle-layout",
+        "",
+        "git-sidebar",
+        "toggle-layout",
+    );
+    for (mode, key, action) in [
+        ("normal", ":", "command-prompt"),
+        ("prompt", "Enter", "prompt.submit"),
+    ] {
+        registry.register_action(action, "", CommandImplementation::Native);
+        registry.binding("global", mode, &[key], action);
+    }
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench::default();
+    workbench.editor.set_catalog(registry.binding_catalog());
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["src/main.rs"],
+    );
+
+    workbench.key(":", &state, 100).unwrap();
+    workbench.paste("git.toggle-view", &state).unwrap();
+    let effects = workbench.key("Enter", &state, 100).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Command(CommandAction::Invoke {
+            name,
+            target: CommandTarget::Page { subscription_id, .. },
+            ..
+        })] if name == "git.sidebar.toggle-layout" && *subscription_id == subscription
+    ));
 }
 
 fn project_frame_with_deletion(
@@ -1092,6 +1150,126 @@ fn escape_ends_a_raw_diff_range_and_quit_returns_to_the_browser() {
         workbench.key(key, &state, 100).unwrap();
     }
     assert_eq!(workbench.pages.kind(), Some("git"));
+}
+
+#[test]
+fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
+    let mut state = SessionSnapshot::default();
+    state.editor_options.mouse = true;
+    state.editor_options.scroll_lines = 4;
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription_id = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                subscription_id,
+                generation,
+                kind: ResourceUpdateKind::Page,
+                document_scoped: false,
+                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                metadata: None,
+                patch_revision: None,
+                document: None,
+                output: PluginOutput {
+                    display: Some(Display {
+                        status_data: json!({
+                            "side": "unstaged",
+                            "targets": [
+                                {"path": "a/alpha.txt", "original_path": null},
+                                {"path": "z/beta.txt", "original_path": null},
+                            ],
+                        }),
+                        rows: [
+                            ("directory:a", "▾ a", 0),
+                            ("unstaged:a/alpha.txt", "alpha.txt", 1),
+                            ("directory:z", "▸ z", 0),
+                        ]
+                        .map(|(id, text, depth)| DisplayRow {
+                            id: id.into(),
+                            text: text.into(),
+                            depth,
+                            ..DisplayRow::default()
+                        })
+                        .into(),
+                        ..Display::default()
+                    }),
+                    selection: Some(ItemSelection {
+                        primary: Some("unstaged:a/alpha.txt".into()),
+                        selected: vec!["unstaged:a/alpha.txt".into()],
+                        anchor: Some("unstaged:a/alpha.txt".into()),
+                    }),
+                    ..PluginOutput::default()
+                },
+            },
+            &state,
+        )
+        .unwrap();
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(alpha.3.path, "a/alpha.txt");
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "alpha base\n",
+        "alpha live\n",
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(beta.3.path, "z/beta.txt");
+    show_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        8,
+        "beta base\n",
+        "beta live\n",
+    );
+
+    command(&mut workbench, &state, "data.move-down");
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("directory:z")
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    workbench.activate_git_project();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("directory:z")
+    );
+    workbench.pages.take_requests();
+
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "alpha live",
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:z/beta.txt"),
+    );
+    assert!(workbench.pages.take_requests().into_iter().any(|message| matches!(
+        message,
+        ClientMessage::Resource {
+            request: ResourceRequest::Update { input, event: ResourceEvent::Select { .. }, .. },
+        } if input.selection.primary.as_deref() == Some("unstaged:z/beta.txt")
+    )));
 }
 
 #[test]
