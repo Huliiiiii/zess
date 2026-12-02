@@ -257,21 +257,21 @@ pub fn render_key_hints(
     rows: &mut [FrameRow],
     width: usize,
     title: &str,
-    entries: &[(String, String)],
-) {
+    entries: &[(impl AsRef<str>, impl AsRef<str>)],
+) -> bool {
     if entries.is_empty() || rows.len() < 3 || width < 8 {
-        return;
+        return false;
     }
     let count = entries.len().min(rows.len() - 2).min(12);
     let key_width = entries
         .iter()
-        .map(|(key, _)| UnicodeWidthStr::width(key.as_str()))
+        .map(|(key, _)| UnicodeWidthStr::width(key.as_ref()))
         .max()
         .unwrap_or(0)
         .min(20);
     let popup_width = (entries
         .iter()
-        .map(|(_, label)| key_width + 2 + UnicodeWidthStr::width(label.as_str()) + 2)
+        .map(|(_, label)| key_width + 2 + UnicodeWidthStr::width(label.as_ref()) + 2)
         .max()
         .unwrap_or(0))
     .max(UnicodeWidthStr::width(title) + 2)
@@ -284,7 +284,9 @@ pub fn render_key_hints(
             (title.to_owned(), "status")
         } else {
             let (key, label) = &entries[offset - 1];
-            (format!("{}  {label}", fit(key, key_width)), "popup")
+            let key = fit(key.as_ref(), key_width);
+            let label = label.as_ref();
+            (format!("{key}  {label}"), "popup")
         };
         rows[y + offset].spans = clip_spans(std::mem::take(&mut rows[y + offset].spans), x);
         rows[y + offset].spans.push(Span {
@@ -293,6 +295,7 @@ pub fn render_key_hints(
             style: style.into(),
         });
     }
+    true
 }
 
 #[derive(PartialEq)]

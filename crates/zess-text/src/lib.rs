@@ -225,6 +225,11 @@ impl TextPromptKind {
     }
 }
 
+pub struct TextObjectPrompt {
+    pub title: &'static str,
+    pub choices: &'static [(&'static str, &'static str)],
+}
+
 #[derive(Clone, Default)]
 enum PendingInput {
     #[default]
@@ -939,6 +944,25 @@ impl TextBuffer {
             PendingInput::Regex { kind, .. } => Some(*kind),
             _ => None,
         }
+    }
+
+    pub fn pending_text_object(&self, id: u64) -> Option<TextObjectPrompt> {
+        let title = match self.views.get(&id)?.pending {
+            PendingInput::TextObject(TextObject::Inside) => "Match inside",
+            PendingInput::TextObject(TextObject::Around) => "Match around",
+            _ => return None,
+        };
+        Some(TextObjectPrompt {
+            title,
+            choices: &[
+                ("w", "Word"),
+                ("W", "WORD"),
+                ("p", "Paragraph"),
+                ("() [] {} <>", "Either bracket in a pair"),
+                ("\" ' `", "Quotes"),
+                ("…", "Other characters used as pairs"),
+            ],
+        })
     }
 
     /// Cancels pending input, restoring the selection from before a pattern preview.
