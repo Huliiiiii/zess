@@ -9,6 +9,7 @@ zess-git.workspace = true
 helix-core.workspace = true
 zess-filter.workspace = true
 anyhow.workspace = true
+xxhash-rust.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 zess-plugin.workspace = true

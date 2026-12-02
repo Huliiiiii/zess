@@ -21,7 +21,6 @@ struct SectionPosition {
 enum SectionEntry {
     Row(usize),
     Baseline(usize),
-    SourceLine(usize),
     End,
 }
 
@@ -40,6 +39,21 @@ pub(super) enum ProjectRead {
     Active,
     Viewport,
     Hunk,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SymbolSelection {
+    subscription: u64,
+    line: usize,
+    pub(super) source: zess_plugin::SymbolSourceFingerprint,
+}
+
+struct PendingSymbolJump {
+    selected: SymbolSelection,
+    target: DiffTarget,
+    version: u64,
+    buffer: u64,
+    revision: u64,
 }
 
 struct HunkJump {
@@ -66,6 +80,7 @@ pub(super) struct ProjectDiff {
     // The cursor can stay away from the viewport while reading with the mouse wheel.
     cursor: Option<SectionPosition>,
     enter_row: Option<SectionEntry>,
+    pending_symbol: Option<PendingSymbolJump>,
     hunk_jump: Option<HunkJump>,
     drag_file: Option<usize>,
 }
@@ -86,6 +101,7 @@ impl ProjectDiff {
             area: None,
             cursor: None,
             enter_row: None,
+            pending_symbol: None,
             hunk_jump: None,
             drag_file: None,
         }
@@ -410,22 +426,6 @@ impl ProjectDiff {
         let (row, baseline) = match self.enter_row {
             Some(SectionEntry::Row(row)) => (row, false),
             Some(SectionEntry::Baseline(row)) => (row, true),
-            Some(SectionEntry::SourceLine(line)) => {
-                if !self.active_fresh() {
-                    return false;
-                }
-                let layout = self.effective_layout();
-                let Some(editor) = self
-                    .active_editor_mut()
-                    .filter(|editor| editor.section_layout_ready(documents))
-                else {
-                    return false;
-                };
-                editor.goto_section_source_line(documents, layout, line);
-                self.enter_row = None;
-                self.cursor = None;
-                return true;
-            }
             Some(SectionEntry::End) => (self.rows(self.active, documents).saturating_sub(2), false),
             None => return false,
         };
@@ -863,25 +863,183 @@ impl Workbench {
         let Some((side, entry)) = self.pages.selected_project_symbol() else {
             return Ok(());
         };
-        let project = self
-            .git
+        let selected = SymbolSelection {
+            subscription: self
+                .pages
+                .subscription()
+                .context("The symbol search is no longer open")?,
+            line: entry.symbol.line,
+            source: entry.source,
+        };
+        let git = self.git.as_mut().context("The Project Diff has changed")?;
+        let project = git
+            .project
             .as_mut()
-            .and_then(|git| git.project.as_mut())
             .filter(|project| project.side == side)
             .context("the Project Diff has changed")?;
-        let file = project
+        anyhow::ensure!(
+            project.files.contains(&entry.target),
+            "the file is no longer in the Project Diff"
+        );
+        project.pending_symbol = None;
+        let request = ComparisonRequest {
+            view_id: Some(project.view_id),
+            side,
+            target: entry.target.clone(),
+            intent: ComparisonIntent::Symbol {
+                revision: project.revision,
+                selected,
+            },
+        };
+        git.read_comparison(request);
+        Ok(())
+    }
+
+    fn still_selects_symbol(
+        &self,
+        side: DiffSide,
+        target: &DiffTarget,
+        selected: SymbolSelection,
+    ) -> bool {
+        self.pages.subscription() == Some(selected.subscription)
+            && self
+                .pages
+                .selected_project_symbol()
+                .is_some_and(|(current_side, entry)| {
+                    current_side == side
+                        && &entry.target == target
+                        && entry.symbol.line == selected.line
+                        && entry.source == selected.source
+                })
+    }
+
+    fn refresh_project_symbol_search(&mut self, message: &str, effects: &mut Vec<Effect>) {
+        let Some(project) = self.git.as_ref().and_then(|git| git.project.as_ref()) else {
+            return;
+        };
+        let side = project.side;
+        let targets = project.files.clone();
+        let filter = self.pages.current_filter().cloned();
+        self.pages.close(false);
+        self.pages.open_project_symbols(side, targets);
+        self.pages.filter(filter);
+        effects.push(Effect::Notice(format!(
+            "{message}. Symbol results refreshed; select again"
+        )));
+    }
+
+    pub(super) fn receive_git_project_symbol(
+        &mut self,
+        request: ComparisonRequest,
+        revision: u64,
+        selected: SymbolSelection,
+        outcome: GitComparisonOutcome,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !self.still_selects_symbol(request.side, &request.target, selected) {
+            return;
+        }
+        if !self
+            .git
+            .as_ref()
+            .and_then(|git| git.project.as_ref())
+            .is_some_and(|project| {
+                project.revision == revision
+                    && request.view_id == Some(project.view_id)
+                    && project.side == request.side
+                    && project.files.contains(&request.target)
+            })
+        {
+            self.refresh_project_symbol_search("The Project Diff has changed", effects);
+            return;
+        }
+        let (document, version) = match outcome {
+            GitComparisonOutcome::Symbol { document, version } => (document, version),
+            GitComparisonOutcome::Unavailable(reason) => {
+                self.refresh_project_symbol_search(comparison_message(&reason), effects);
+                return;
+            }
+            GitComparisonOutcome::Document(_) => {
+                self.refresh_project_symbol_search("The symbol's source was not verified", effects);
+                return;
+            }
+        };
+        let jump = PendingSymbolJump {
+            selected,
+            target: request.target.clone(),
+            version,
+            buffer: document.buffer_id,
+            revision,
+        };
+        self.finish_git_project_read(
+            request,
+            revision,
+            Instant::now() + LOADING_DELAY,
+            GitComparisonOutcome::Document(document),
+        );
+        self.git
+            .as_mut()
+            .unwrap()
+            .project
+            .as_mut()
+            .unwrap()
+            .pending_symbol = Some(jump);
+        self.finish_git_project_symbol(effects);
+    }
+
+    pub(in crate::workbench) fn finish_git_project_symbol(&mut self, effects: &mut Vec<Effect>) {
+        let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) else {
+            return;
+        };
+        let Some(jump) = project.pending_symbol.take() else {
+            return;
+        };
+        let side = project.side;
+        if !self.still_selects_symbol(side, &jump.target, jump.selected) {
+            return;
+        }
+        let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
+        let Some(file) = project
             .files
             .iter()
-            .position(|target| target == &entry.target)
-            .context("the file is no longer in the Project Diff")?;
+            .position(|target| target == &jump.target)
+            .filter(|&file| {
+                project.revision == jump.revision
+                    && project
+                        .editor(file)
+                        .is_some_and(|editor| editor.pane.buffer_id == jump.buffer)
+            })
+        else {
+            self.refresh_project_symbol_search("The Project Diff has changed", effects);
+            return;
+        };
+        let Some(version) = self
+            .documents
+            .synchronized_version(jump.buffer)
+            .filter(|&version| version >= jump.version)
+        else {
+            project.pending_symbol = Some(jump);
+            return;
+        };
+        if version != jump.version {
+            self.refresh_project_symbol_search(
+                "The source has changed since the symbol search",
+                effects,
+            );
+            return;
+        }
+        let layout = project.effective_layout();
+        project.editor_mut(file).unwrap().goto_section_source_line(
+            &mut self.documents,
+            layout,
+            jump.selected.line,
+        );
         project.jump(file);
-        project.enter_row = Some(SectionEntry::SourceLine(entry.symbol.line));
+        project.enter_row = None;
         self.pages.close(false);
         self.focus_git_project_editor();
         self.sync_git_project_sidebar();
         self.activate_git_project();
-        self.read_git_project(ProjectRead::Active);
-        Ok(())
     }
 
     pub(in crate::workbench) fn update_git_project(&mut self, state: &SessionSnapshot) {
@@ -952,6 +1110,11 @@ impl Workbench {
         let Some(project) = &git.project else {
             return;
         };
+        if matches!(&git.query, ComparisonQuery::Reading(request)
+            if matches!(request.intent, ComparisonIntent::Symbol { .. }))
+        {
+            return;
+        }
         let target = match scope {
             ProjectRead::Active => project.needed(project.active),
             ProjectRead::Hunk => project
@@ -1066,6 +1229,7 @@ impl Workbench {
                     Ok(DiffEditor::comparison(pane, document.comparison))
                 }
             }
+            GitComparisonOutcome::Symbol { .. } => return,
         };
         project.sections.insert(
             key,

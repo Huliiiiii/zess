@@ -18,7 +18,8 @@ pub use registry::{BufferBackend, ModeRegistration, Registry};
 mod buffer;
 pub use buffer::{
     ItemNavigation, ItemSelection, OperationCompletion, OperationResult, OutlineSymbol,
-    PluginContext, PluginInput, PluginOutput, QueryWatch, SelectionChange, TextContext,
+    PluginContext, PluginInput, PluginOutput, QueryWatch, SelectionChange, SymbolSourceFingerprint,
+    TextContext,
 };
 
 mod file_tree;

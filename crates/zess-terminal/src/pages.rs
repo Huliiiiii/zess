@@ -351,7 +351,9 @@ impl Page {
                     fullscreen,
                 });
             }
-            ResourceEvent::OpenLiveDiff { .. } | ResourceEvent::OpenGitComparison { .. } => {
+            ResourceEvent::OpenLiveDiff { .. }
+            | ResourceEvent::OpenGitComparison { .. }
+            | ResourceEvent::OpenGitSymbol { .. } => {
                 subscription.source_navigation = Some(PendingSourceNavigation {
                     generation: self.generation,
                     fullscreen: false,
@@ -1092,6 +1094,19 @@ impl Pages {
         target: zess_git::DiffTarget,
     ) {
         self.update(ResourceEvent::OpenGitComparison { side, target });
+    }
+
+    pub(crate) fn open_git_symbol(
+        &mut self,
+        side: zess_git::DiffSide,
+        target: zess_git::DiffTarget,
+        source: zess_plugin::SymbolSourceFingerprint,
+    ) {
+        self.update(ResourceEvent::OpenGitSymbol {
+            side,
+            target,
+            source,
+        });
     }
 
     pub(crate) fn scope(&self) -> Option<&str> {

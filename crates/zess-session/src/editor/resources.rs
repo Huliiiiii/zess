@@ -12,6 +12,7 @@ mod cache;
 mod documents;
 mod patches;
 mod project_symbols;
+mod symbol_navigation;
 
 fn page_query(kind: FilterKind, text: String) -> Query {
     Query {
@@ -72,6 +73,7 @@ struct Subscription {
     watches: Vec<(QueryWatch, Observation)>,
     wake_at: Option<Instant>,
     pending_source: Option<PendingSource>,
+    pending_symbol: Option<symbol_navigation::SymbolNavigation>,
     patches: patches::PublishedPatches,
 }
 
@@ -248,7 +250,8 @@ impl Session {
                 unpublished.push(document.buffer_id);
             }
             if let ResourceUpdateKind::GitComparison(
-                zess_protocol::resource::GitComparisonOutcome::Document(document),
+                zess_protocol::resource::GitComparisonOutcome::Document(document)
+                | zess_protocol::resource::GitComparisonOutcome::Symbol { document, .. },
             ) = &update.kind
                 && document.comparison.is_temporary()
             {
@@ -256,6 +259,11 @@ impl Session {
             }
             false
         });
+        unpublished.extend(
+            page.pending_symbol
+                .take()
+                .and_then(|pending| pending.temporary_document()),
+        );
         for buffer in unpublished {
             let _ = self.close_page_document(buffer, false);
         }
@@ -565,6 +573,7 @@ impl Session {
                         watches: Vec::new(),
                         wake_at: None,
                         pending_source: None,
+                        pending_symbol: None,
                         patches: Default::default(),
                     },
                     event,
@@ -1063,18 +1072,34 @@ impl Session {
                     return;
                 }
                 let generation = input.generation;
-                if event.supersedes_source_navigation()
+                let symbol = match &event {
+                    ResourceEvent::OpenGitSymbol { source, .. } => Some(*source),
+                    _ => None,
+                };
+                let discarded_symbol = if event.supersedes_source_navigation()
                     && (page.source.kind != "git-sidebar"
-                        || matches!(event, ResourceEvent::OpenGitComparison { .. }))
-                    && let Some(pending) = page.pending_source.take()
-                {
-                    self.services.borrow_mut().cancel_query(pending.handle);
-                }
+                        || matches!(
+                            event,
+                            ResourceEvent::OpenGitComparison { .. }
+                                | ResourceEvent::OpenGitSymbol { .. }
+                        )) {
+                    if let Some(pending) = page.pending_source.take() {
+                        self.services.borrow_mut().cancel_query(pending.handle);
+                    }
+                    page.pending_symbol
+                        .take()
+                        .and_then(|pending| pending.temporary_document())
+                } else {
+                    None
+                };
                 if matches!(event, ResourceEvent::Register) {
                     page.input.generation = generation;
                     page.input.register = input.register;
                 } else {
                     page.input = input;
+                }
+                if let Some(buffer_id) = discarded_symbol {
+                    let _ = self.close_page_document(buffer_id, false);
                 }
                 let (name, argument, prompt_query) = match event {
                     ResourceEvent::Register => return,
@@ -1107,7 +1132,12 @@ impl Session {
                             .start_query(zess_services::QueryRequest::Blob { commit, path });
                         match result {
                             Ok(handle) => {
-                                page.pending_source = Some(PendingSource {
+                                self.client_state
+                                    .resources
+                                    .active
+                                    .get_mut(&subscription_id)
+                                    .unwrap()
+                                    .pending_source = Some(PendingSource {
                                     handle,
                                     generation,
                                     line,
@@ -1141,16 +1171,21 @@ impl Session {
                         }
                         return;
                     }
-                    ResourceEvent::OpenGitComparison { side, target } => {
+                    ResourceEvent::OpenGitComparison { side, target }
+                    | ResourceEvent::OpenGitSymbol { side, target, .. } => {
                         let result = self.start_git_comparison(side, target, generation);
                         match result {
                             Ok(pending) => {
-                                self.client_state
+                                let page = self
+                                    .client_state
                                     .resources
                                     .active
                                     .get_mut(&subscription_id)
-                                    .unwrap()
-                                    .pending_source = Some(pending);
+                                    .unwrap();
+                                page.pending_source = Some(pending);
+                                page.pending_symbol = symbol.map(|source| {
+                                    symbol_navigation::SymbolNavigation::request(generation, source)
+                                });
                             }
                             Err(error) => {
                                 self.publish_git_comparison(subscription_id, generation, Err(error))
@@ -1257,6 +1292,7 @@ impl Session {
 
     pub(super) fn tick_resources(&mut self, filesystem_changed: bool) {
         self.poll_project_symbols();
+        self.poll_symbol_validations();
         self.client_state.resources.cache.poll();
         self.poll_page_sources();
         let now = Instant::now();

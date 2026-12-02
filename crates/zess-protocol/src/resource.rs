@@ -152,6 +152,11 @@ pub enum ResourceEvent {
         side: zess_git::DiffSide,
         target: zess_git::DiffTarget,
     },
+    OpenGitSymbol {
+        side: zess_git::DiffSide,
+        target: zess_git::DiffTarget,
+        source: zess_plugin::SymbolSourceFingerprint,
+    },
     CommitSource {
         commit: String,
         path: String,
@@ -178,6 +183,7 @@ impl ResourceEvent {
                 | Self::OpenSource { .. }
                 | Self::OpenLiveDiff { .. }
                 | Self::OpenGitComparison { .. }
+                | Self::OpenGitSymbol { .. }
                 | Self::CommitSource { .. }
         )
     }
@@ -219,6 +225,7 @@ pub enum ResourceRequest {
 pub struct ProjectSymbol {
     pub target: zess_git::DiffTarget,
     pub symbol: zess_plugin::OutlineSymbol,
+    pub source: zess_plugin::SymbolSourceFingerprint,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -299,6 +306,10 @@ pub enum GitComparisonUnavailable {
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum GitComparisonOutcome {
     Document(GitComparisonDocument),
+    Symbol {
+        document: GitComparisonDocument,
+        version: u64,
+    },
     Unavailable(GitComparisonUnavailable),
 }
 

@@ -930,6 +930,7 @@ impl Workbench {
             }
         }
         self.activate_git_project();
+        self.finish_git_project_symbol(&mut effects);
         self.apply_definition_jump(state)?;
         if let Some(pane) = close
             && (self.pages.live_document() == Some(pane)
@@ -1515,7 +1516,8 @@ impl Workbench {
     ) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         if let zess_protocol::resource::ResourceUpdateKind::GitComparison(
-            zess_protocol::resource::GitComparisonOutcome::Document(document),
+            zess_protocol::resource::GitComparisonOutcome::Document(document)
+            | zess_protocol::resource::GitComparisonOutcome::Symbol { document, .. },
         ) = &update.kind
             && document.comparison.is_temporary()
         {

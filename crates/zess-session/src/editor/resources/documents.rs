@@ -390,6 +390,17 @@ impl Session {
                 message: format!("{error:#}"),
             }),
         };
+        if let Some(outcome) = self.validate_symbol_navigation(id, generation, outcome) {
+            self.publish_git_comparison_outcome(id, generation, outcome);
+        }
+    }
+
+    pub(super) fn publish_git_comparison_outcome(
+        &mut self,
+        id: u64,
+        generation: u64,
+        outcome: GitComparisonOutcome,
+    ) {
         self.client_state
             .resources
             .updates

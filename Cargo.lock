@@ -4012,6 +4012,7 @@ dependencies = [
  "helix-core",
  "serde",
  "serde_json",
+ "xxhash-rust",
  "zess-filter",
  "zess-git",
  "zess-platform",

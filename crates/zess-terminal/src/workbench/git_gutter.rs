@@ -140,7 +140,7 @@ impl Workbench {
                     }
                 }
                 GitComparisonOutcome::Unavailable(_) => gutter.comparison = None,
-                GitComparisonOutcome::Document(_) => {}
+                GitComparisonOutcome::Document(_) | GitComparisonOutcome::Symbol { .. } => {}
             }
         } else if publication.requests.into_iter().any(|request| {
             matches!(request, HostRequest::Action { name, .. } if name == "git.refresh-gutter")

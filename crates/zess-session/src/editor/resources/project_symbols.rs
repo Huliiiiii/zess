@@ -86,7 +86,19 @@ impl Session {
                     kind: ResourceUpdateKind::ProjectSymbols(
                         symbols
                             .into_iter()
-                            .map(|(target, symbol)| ProjectSymbol { target, symbol })
+                            .map(
+                                |zess_services::ScannedSymbol {
+                                     target,
+                                     symbol,
+                                     source,
+                                 }| {
+                                    ProjectSymbol {
+                                        target,
+                                        symbol,
+                                        source,
+                                    }
+                                },
+                            )
                             .collect(),
                     ),
                     document_scoped: false,

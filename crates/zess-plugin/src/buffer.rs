@@ -88,6 +88,9 @@ impl PluginInput {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolSourceFingerprint(pub [u8; 16]);
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct PluginContext {
     pub workspace: String,
