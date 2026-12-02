@@ -605,12 +605,14 @@ impl Workbench {
             "text.move-down" | "text.move-up"
                 if project.move_across_sections(name == "text.move-down", &self.documents) =>
             {
+                self.sync_git_project_sidebar();
                 self.activate_git_project();
                 self.read_git_project(true);
             }
             "text.page-half-down" | "text.page-half-up"
                 if project.half_page(name == "text.page-half-down", &mut self.documents) =>
             {
+                self.sync_git_project_sidebar();
                 self.activate_git_project();
                 self.read_git_project(true);
             }
@@ -744,7 +746,11 @@ impl Workbench {
                 anyhow::bail!("open a Git comparison to switch its layout");
             }
             "git-sidebar.open" => {
-                if self.git.is_some() {
+                if let Some(git) = &mut self.git {
+                    if git.pages.git_sidebar_directory_selected() {
+                        self.command("git.sidebar.right".into(), Value::Null, state, effects)?;
+                        return Ok(true);
+                    }
                     self.jump_git_project(state);
                     self.focus_git_project_editor();
                 }

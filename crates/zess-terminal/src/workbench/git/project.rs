@@ -129,7 +129,13 @@ impl ProjectDiff {
         self.side = side;
         self.files = files;
         let primary = primary.and_then(|id| self.find(id));
-        let active = primary.unwrap_or_else(|| self.active.min(self.files.len().saturating_sub(1)));
+        let active = primary
+            .or_else(|| {
+                self.files
+                    .iter()
+                    .position(|target| Some(target) == previous_active.as_ref())
+            })
+            .unwrap_or_else(|| self.active.min(self.files.len().saturating_sub(1)));
         if same_side
             && self.files.get(active) == previous_active.as_ref()
             && let Some(top) = self
@@ -606,6 +612,15 @@ impl Workbench {
         });
     }
 
+    pub(super) fn sync_git_project_sidebar(&mut self) {
+        let Some(git) = &mut self.git else {
+            return;
+        };
+        if let Some(id) = git.project.as_ref().and_then(ProjectDiff::selection) {
+            git.pages.select_git_sidebar_item(&id);
+        }
+    }
+
     pub(in crate::workbench) fn activate_git_project(&mut self) {
         let Some(git) = &mut self.git else {
             return;
@@ -613,9 +628,6 @@ impl Workbench {
         let Some(project) = &mut git.project else {
             return;
         };
-        if let Some(id) = project.selection() {
-            git.pages.select_git_sidebar_item(&id);
-        }
         project.enter(&mut self.documents);
         let Some(editor) = project.active_editor() else {
             return;
@@ -694,6 +706,7 @@ impl Workbench {
         if !project.mouse(event, scroll_lines, &mut self.documents)? {
             return Ok(false);
         }
+        self.sync_git_project_sidebar();
         self.activate_git_project();
         self.read_git_project(true);
         if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {

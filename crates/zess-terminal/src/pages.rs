@@ -403,6 +403,16 @@ impl Page {
             self.display.loading = display.loading;
             self.display.status = std::mem::take(&mut display.status);
         } else {
+            let sidebar_rows_changed = !rows_unchanged
+                && output.display.is_some()
+                && self.position.source.kind == "git-sidebar";
+            let previous_sidebar_row = if sidebar_rows_changed
+                && let Some(id) = self.position.selection.primary.as_ref()
+            {
+                self.display.rows.iter().position(|row| &row.id == id)
+            } else {
+                None
+            };
             if let Some(mut display) = output.display.take() {
                 if self.jump.is_some()
                     && (display.header != self.display.header
@@ -442,12 +452,13 @@ impl Page {
                         self.preview_focus = PreviewFocus::Local(update.generation);
                     }
                 }
-                if moved
+                if (moved || sidebar_rows_changed)
                     && let Some(row) = self
                         .display
                         .rows
                         .iter()
                         .position(|r| Some(&r.id) == self.position.selection.primary.as_ref())
+                    && (moved || previous_sidebar_row != Some(row))
                 {
                     self.position.scroll = zess_ui::scroll_with_margin(
                         self.position.scroll,
@@ -766,19 +777,13 @@ impl Pages {
         let page = self.stack.last()?;
         let data = &page.display.status_data;
         let side = serde_json::from_value(data["side"].clone()).ok()?;
-        let targets = page
-            .display
-            .rows
-            .iter()
-            .filter_map(|row| {
-                let (_, path) = row.id.split_once(':')?;
-                Some(zess_git::DiffTarget {
-                    path: path.into(),
-                    original_path: data["renames"][path].as_str().map(str::to_owned),
-                })
-            })
-            .collect();
+        let targets = serde_json::from_value(data["targets"].clone()).ok()?;
         Some((side, targets))
+    }
+
+    pub(crate) fn git_sidebar_directory_selected(&self) -> bool {
+        self.primary_item()
+            .is_some_and(|id| id.starts_with("directory:"))
     }
 
     pub(crate) fn select_git_sidebar_item(&mut self, id: &str) {
@@ -788,16 +793,16 @@ impl Pages {
         if page.position.selection.primary.as_deref() == Some(id) {
             return;
         }
-        let Some(row) = page.display.rows.iter().position(|row| row.id == id) else {
-            return;
-        };
-        let height = page.item_rows(self.height).len();
+        if let Some(row) = page.display.rows.iter().position(|row| row.id == id) {
+            let height = page.item_rows(self.height).len();
+            page.position.scroll =
+                zess_ui::scroll_with_margin(page.position.scroll, row, height, 5);
+        }
         page.position.selection = ItemSelection {
             primary: Some(id.into()),
             selected: vec![id.into()],
             anchor: Some(id.into()),
         };
-        page.position.scroll = zess_ui::scroll_with_margin(page.position.scroll, row, height, 5);
         self.update(ResourceEvent::Select {
             navigation: ItemNavigation::Step,
         });
