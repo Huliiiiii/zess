@@ -8,7 +8,7 @@ use zess_plugin::{StatusConfig, StatusContext, StatusLine, status_format_templat
 use zess_protocol::{ClientMessage, workspace_view::DocumentPane};
 use zess_ui::Span;
 
-const LOADING_DELAY: Duration = Duration::from_millis(200);
+pub(crate) const LOADING_DELAY: Duration = Duration::from_millis(200);
 
 pub(crate) fn loading_text<'a>(
     config: Option<&'a StatusConfig>,
@@ -102,6 +102,14 @@ impl Statuslines {
         );
     }
 
+    pub(crate) fn show_loading_at(&mut self, deadline: Instant) -> bool {
+        if self.frame_time() >= deadline {
+            return true;
+        }
+        self.wake_at(deadline);
+        false
+    }
+
     pub(crate) fn show_loading(&mut self, target: &Target, pending: Option<LoadingScope>) -> bool {
         let Some(scope) = pending else {
             self.loading.remove(target);
@@ -118,12 +126,8 @@ impl Statuslines {
             *loading = new();
         }
         loading.visible = true;
-        if now >= loading.deadline {
-            return true;
-        }
         let deadline = loading.deadline;
-        self.wake_at(deadline);
-        false
+        self.show_loading_at(deadline)
     }
 
     pub(crate) fn show_document_loading(&mut self, pane: DocumentPane, waiting: bool) -> bool {

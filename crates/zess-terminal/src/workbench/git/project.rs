@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 use zess_plugin::{StatusContent, StatusContext, StatusPosition};
 use zess_ui::{FrameRow, ScrollDirection, Span, fit};
@@ -6,7 +6,7 @@ use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 use super::*;
 use crate::{
     pages::live_diff::Layout,
-    statusline::{Statuslines, Target},
+    statusline::{LOADING_DELAY, Statuslines, Target},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,7 +24,13 @@ enum SectionEntry {
 
 struct CachedSection {
     revision: u64,
+    loading_deadline: Instant,
     content: Result<DiffEditor, GitComparisonUnavailable>,
+}
+
+struct SectionLoading<'a> {
+    text: &'a str,
+    comparison: Option<(&'a DiffTarget, Instant)>,
 }
 
 pub(super) enum ProjectRead {
@@ -459,7 +465,7 @@ impl ProjectDiff {
         area: PreviewArea,
         documents: &mut Documents,
         focused: bool,
-        loading: &str,
+        loading: SectionLoading<'_>,
         statuslines: &mut Statuslines,
     ) {
         self.area = Some(area);
@@ -524,43 +530,51 @@ impl ProjectDiff {
                 height: body_height,
                 ..area
             };
-            let active = self.active == file && focused;
-            if let Some(key) = self.key(file)
-                && let Some(cache) = self.sections.get_mut(&key)
-            {
-                match &mut cache.content {
-                    Ok(editor) => {
-                        let text = if statuslines.show_document_loading(
-                            editor.pane,
-                            documents.is_waiting_for_document(editor.pane.buffer_id),
-                        ) {
-                            loading
-                        } else {
-                            ""
-                        };
-                        editor.render_section(
+            let target = &self.files[file];
+            let cache = self.sections.get_mut(&(self.side, target.clone()));
+            match cache {
+                Some(CachedSection {
+                    content: Ok(editor),
+                    ..
+                }) if documents.contains(editor.pane.buffer_id) => {
+                    let active = self.active == file && focused;
+                    editor.render_section(frame, body, documents, layout, row - 1, active);
+                }
+                cache if row == 1 && body_height > 0 && body.width > 0 => {
+                    let deadline = loading
+                        .comparison
+                        .filter(|(pending, _)| *pending == target)
+                        .map(|(_, deadline)| deadline)
+                        .or_else(|| {
+                            let cache = cache.as_ref()?;
+                            let editor = cache.content.as_ref().ok()?;
+                            (cache.revision == self.revision
+                                && documents.is_waiting_for_document(editor.pane.buffer_id))
+                            .then_some(cache.loading_deadline)
+                        });
+                    let message = if let Some(deadline) = deadline {
+                        (!loading.text.is_empty() && statuslines.show_loading_at(deadline))
+                            .then_some((loading.text, "status"))
+                    } else {
+                        cache
+                            .and_then(|cached| cached.content.as_ref().err())
+                            .map(|error| (comparison_message(error), "error"))
+                    };
+                    if let Some((text, style)) = message {
+                        add_rows(
                             frame,
                             body,
-                            documents,
-                            layout,
-                            row - 1,
-                            active,
-                            text,
+                            vec![FrameRow {
+                                spans: vec![Span {
+                                    text: fit(text, body.width),
+                                    style: style.into(),
+                                    base_style: None,
+                                }],
+                            }],
                         );
                     }
-                    Err(error) if body_height > 0 => add_rows(
-                        frame,
-                        body,
-                        vec![FrameRow {
-                            spans: vec![Span {
-                                text: fit(comparison_message(error), area.width),
-                                style: "error".into(),
-                                base_style: None,
-                            }],
-                        }],
-                    ),
-                    Err(_) => {}
                 }
+                _ => {}
             }
             y += body_height;
             row = 0;
@@ -743,16 +757,24 @@ impl Workbench {
         {
             let same = request.side == side
                 && request.target == target
-                && matches!(request.intent, ComparisonIntent::Project { revision: current } if current == revision);
+                && matches!(request.intent, ComparisonIntent::Project { revision: current, .. } if current == revision);
             if same {
                 return;
             }
+        }
+        let loading_deadline = Instant::now() + LOADING_DELAY;
+        if matches!(scope, ProjectRead::Viewport) {
+            // A read started after rendering may become visible without incoming events.
+            self.statuslines.wake_at(loading_deadline);
         }
         git.read_comparison(ComparisonRequest {
             view_id: Some(project.view_id),
             side,
             target,
-            intent: ComparisonIntent::Project { revision },
+            intent: ComparisonIntent::Project {
+                revision,
+                loading_deadline,
+            },
         });
     }
 
@@ -789,6 +811,7 @@ impl Workbench {
         &mut self,
         request: ComparisonRequest,
         revision: u64,
+        loading_deadline: Instant,
         outcome: GitComparisonOutcome,
     ) {
         let git = self.git.as_mut().unwrap();
@@ -819,9 +842,14 @@ impl Workbench {
                 }
             }
         };
-        project
-            .sections
-            .insert(key, CachedSection { revision, content });
+        project.sections.insert(
+            key,
+            CachedSection {
+                revision,
+                loading_deadline,
+                content,
+            },
+        );
         if active {
             self.activate_git_project();
         }
@@ -874,10 +902,28 @@ impl Workbench {
         let project = git.project.as_mut().unwrap();
         let view_id = project.view_id;
         let config = self.editor.catalog().map(|catalog| &catalog.status);
-        let loading = loading_text(
-            config,
-            config.and_then(|config| config.view_options.get("diff")),
-        );
+        let loading = SectionLoading {
+            text: loading_text(
+                config,
+                config.and_then(|config| config.view_options.get("diff")),
+            ),
+            comparison: match &git.query {
+                ComparisonQuery::Reading(request)
+                    if request.view_id == Some(view_id) && request.side == project.side =>
+                {
+                    match request.intent {
+                        ComparisonIntent::Project {
+                            revision,
+                            loading_deadline,
+                        } if revision == project.revision => {
+                            Some((&request.target, loading_deadline))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+        };
         project.render(
             frame,
             area,

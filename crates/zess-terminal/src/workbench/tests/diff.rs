@@ -834,6 +834,121 @@ fn show_project_file(
 }
 
 #[test]
+fn project_diff_keeps_one_loading_deadline_until_the_first_document_snapshot() {
+    use std::time::{Duration, Instant};
+
+    let state = SessionSnapshot::default();
+    let pane = DocumentPane {
+        view_id: 1,
+        buffer_id: 7,
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(pane.view_id, pane.buffer_id)),
+        ..Default::default()
+    };
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    let before_request = Instant::now();
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["alpha.txt", "beta.txt"],
+    );
+    let after_request = Instant::now();
+    let [request] = comparison_reads(&workbench).try_into().unwrap();
+
+    let render = |workbench: &mut Workbench, at| {
+        let mut frame = Frame {
+            width: 80,
+            height: 6,
+            rows: vec![Default::default(); 6],
+            ..Default::default()
+        };
+        let area = PreviewArea {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 6,
+        };
+        workbench.statuslines.begin_frame(at);
+        assert!(workbench.render_git_comparison(pane, &mut frame, area, true, &state));
+        workbench.statuslines.finish_frame();
+        frame
+    };
+    let indicators = |frame: &Frame| {
+        frame
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.spans
+                    .iter()
+                    .any(|span| span.style == "status" && span.text.trim() == "…")
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+    };
+    let frame = render(&mut workbench, before_request);
+    assert_eq!(hit(&frame, "alpha.txt").1, 0);
+    assert!(indicators(&frame).is_empty());
+    let deadline = before_request
+        + workbench
+            .statuslines
+            .loading_poll_timeout(before_request, Duration::from_secs(1));
+    assert!((before_request..=after_request).contains(&(deadline - Duration::from_millis(200))));
+    assert!(workbench.statuslines.loading_due(deadline));
+    assert_eq!(indicators(&render(&mut workbench, deadline)), [1]);
+
+    let (_, _, _, target) = &request;
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &request,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: target.clone(),
+            baseline: index_snapshot(&target.path, &"a".repeat(40), "alpha base\n"),
+        },
+    );
+    assert_eq!(
+        workbench.documents.requests(),
+        [DocumentRequest::Read {
+            buffer_id: pane.buffer_id
+        }]
+    );
+    assert_eq!(indicators(&render(&mut workbench, deadline)), [1]);
+
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: pane.buffer_id,
+                version: 1,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: None,
+                text: "alpha live\n".into(),
+                history: Default::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    let frame = render(&mut workbench, deadline);
+    hit(&frame, "alpha live");
+    assert!(indicators(&frame).is_empty());
+}
+
+#[test]
 fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
