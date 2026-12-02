@@ -4009,6 +4009,7 @@ name = "zess-services"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "helix-core",
  "serde",
  "serde_json",
  "zess-filter",

@@ -1,17 +1,30 @@
 use super::*;
 use zess_git::{
-    ComparisonContent, DiffSide, DiffTarget, StagedDiff,
+    ComparisonContent, DiffSide, DiffTarget, IndexSnapshot, StagedDiff,
     patch::{LineKind, RawPatch},
 };
 use zess_protocol::resource::{
     GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
     StagedHunk,
 };
-use zess_services::{IndexDocument, QueryResult};
+use zess_services::{ComparisonFile, IndexDocument, QueryRequest, QueryResult};
 
 pub(super) enum PageEffect {
     Request(HostRequest),
     Document(PageDocument),
+}
+
+enum WorktreeSourceOutcome {
+    Reading {
+        handle: u64,
+        read: WorktreeRead,
+    },
+    Document {
+        buffer_id: BufferId,
+        baseline: IndexSnapshot,
+    },
+    Deleted(ComparisonContent<IndexSnapshot>),
+    Binary,
 }
 
 fn staged_hunks(raw: &str, staged: &str) -> Result<Vec<StagedHunk>> {
@@ -80,27 +93,45 @@ impl Session {
         }
     }
 
+    fn start_worktree_source(
+        &self,
+        path: &str,
+        source: WorktreeSource,
+        generation: u64,
+        line: usize,
+    ) -> Result<PendingSource> {
+        use std::path::Component;
+
+        let path = Path::new(path);
+        anyhow::ensure!(
+            path.components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
+            "path must remain relative to the workspace"
+        );
+        let path = self.workspace.join(path);
+        let handle = self
+            .services
+            .borrow_mut()
+            .start_query(QueryRequest::IndexDocument { path: path.clone() })?;
+        Ok(PendingSource {
+            handle,
+            generation,
+            line,
+            target: PendingSourceTarget::Worktree {
+                path,
+                source,
+                read: WorktreeRead::Index,
+            },
+        })
+    }
+
     pub(super) fn start_page_live_diff(
         &self,
         path: &str,
         line: usize,
         generation: u64,
     ) -> Result<PendingSource> {
-        let path = self
-            .services
-            .borrow()
-            .file_system()
-            .workspace_path(&self.workspace, Path::new(path))?;
-        let handle = self
-            .services
-            .borrow_mut()
-            .start_query(zess_services::QueryRequest::IndexDocument { path: path.clone() })?;
-        Ok(PendingSource {
-            handle,
-            generation,
-            line,
-            target: PendingSourceTarget::LiveDiff { path },
-        })
+        self.start_worktree_source(path, WorktreeSource::LiveDiff, generation, line)
     }
 
     pub(super) fn start_git_comparison(
@@ -109,30 +140,26 @@ impl Session {
         target: DiffTarget,
         generation: u64,
     ) -> Result<PendingSource> {
-        use zess_services::QueryRequest;
-
-        let (worktree, request) = match side {
-            DiffSide::Unstaged => {
-                let path = self
-                    .services
-                    .borrow()
-                    .file_system()
-                    .workspace_path(&self.workspace, Path::new(&target.path))?;
-                (Some(path.clone()), QueryRequest::IndexDocument { path })
-            }
-            DiffSide::Staged => (
-                None,
-                QueryRequest::StagedDocument {
-                    target: target.clone(),
-                },
-            ),
-        };
-        let handle = self.services.borrow_mut().start_query(request)?;
+        if side == DiffSide::Unstaged {
+            let path = target.path.clone();
+            return self.start_worktree_source(
+                &path,
+                WorktreeSource::GitComparison(target),
+                generation,
+                0,
+            );
+        }
+        let handle = self
+            .services
+            .borrow_mut()
+            .start_query(QueryRequest::StagedDocument {
+                target: target.clone(),
+            })?;
         Ok(PendingSource {
             handle,
             generation,
             line: 0,
-            target: PendingSourceTarget::GitComparison { target, worktree },
+            target: PendingSourceTarget::StagedComparison { target },
         })
     }
 
@@ -191,9 +218,9 @@ impl Session {
         &mut self,
         target: DiffTarget,
         baseline: ComparisonContent<zess_git::IndexSnapshot>,
-    ) -> Result<ComparisonContent<GitComparisonDocument>> {
+    ) -> ComparisonContent<GitComparisonDocument> {
         let ComparisonContent::Text(baseline) = baseline else {
-            return Ok(ComparisonContent::Binary);
+            return ComparisonContent::Binary;
         };
         let buffer_id = self.comparison_snapshot(FileSnapshot {
             id: zess_plugin::SnapshotId {
@@ -204,10 +231,10 @@ impl Session {
             },
             text: String::new(),
         });
-        Ok(ComparisonContent::Text(GitComparisonDocument {
+        ComparisonContent::Text(GitComparisonDocument {
             buffer_id,
             comparison: GitComparison::UnstagedDeletion { target, baseline },
-        }))
+        })
     }
 
     pub(super) fn open_page_worktree_source(
@@ -381,43 +408,133 @@ impl Session {
             }));
     }
 
-    fn git_comparison_document(
+    fn worktree_source_outcome(
         &mut self,
-        subscription: u64,
-        target: DiffTarget,
-        worktree: Option<PathBuf>,
-        result: QueryResult,
-    ) -> Result<ComparisonContent<GitComparisonDocument>> {
-        match (result, worktree) {
-            (
+        path: &Path,
+        read: WorktreeRead,
+        result: Result<QueryResult>,
+    ) -> Result<WorktreeSourceOutcome> {
+        match read {
+            WorktreeRead::Index => match result? {
                 QueryResult::IndexDocument(IndexDocument::Present(ComparisonContent::Text(
                     baseline,
-                ))),
-                Some(path),
-            ) => {
-                let ComparisonContent::Text(buffer_id) = self.load_comparison_file(&path)? else {
-                    return Ok(ComparisonContent::Binary);
-                };
-                self.client_state.resources.workspace_changed = true;
-                Ok(ComparisonContent::Text(GitComparisonDocument {
-                    buffer_id,
-                    comparison: GitComparison::Unstaged { target, baseline },
-                }))
+                ))) => {
+                    if let Some(buffer_id) = self.workspace_document_at(path) {
+                        return Ok(WorktreeSourceOutcome::Document {
+                            buffer_id,
+                            baseline,
+                        });
+                    }
+
+                    let mut services = self.services.borrow_mut();
+                    let watch = FileWatch::new(path, &mut services)?;
+                    let handle = services.start_query(QueryRequest::ReadComparisonFile {
+                        path: path.to_owned(),
+                    })?;
+                    Ok(WorktreeSourceOutcome::Reading {
+                        handle,
+                        read: WorktreeRead::File { baseline, watch },
+                    })
+                }
+                QueryResult::IndexDocument(IndexDocument::Present(ComparisonContent::Binary)) => {
+                    Ok(WorktreeSourceOutcome::Binary)
+                }
+                QueryResult::IndexDocument(IndexDocument::Deleted(baseline)) => {
+                    Ok(WorktreeSourceOutcome::Deleted(baseline))
+                }
+                _ => bail!("Git index query returned another kind of result"),
+            },
+            WorktreeRead::File { baseline, watch } => {
+                // An ordinary open or another comparison may have published the document
+                // while the file was being read. Its current contents are authoritative.
+                if let Some(buffer_id) = self.workspace_document_at(path) {
+                    return Ok(WorktreeSourceOutcome::Document {
+                        buffer_id,
+                        baseline,
+                    });
+                }
+
+                match result? {
+                    QueryResult::ComparisonFile(ComparisonFile::Text(rope)) => {
+                        let text = TextBuffer::from_saved_file(
+                            path,
+                            path.to_owned(),
+                            rope,
+                            self.services.borrow().file_system(),
+                            self.syntax_provider.clone(),
+                        );
+                        let buffer_id = self.register_file_buffer(text, watch);
+                        Ok(WorktreeSourceOutcome::Document {
+                            buffer_id,
+                            baseline,
+                        })
+                    }
+                    QueryResult::ComparisonFile(ComparisonFile::Missing) => {
+                        let handle = self.services.borrow_mut().start_query(
+                            QueryRequest::IndexDocument {
+                                path: path.to_owned(),
+                            },
+                        )?;
+                        Ok(WorktreeSourceOutcome::Reading {
+                            handle,
+                            read: WorktreeRead::Index,
+                        })
+                    }
+                    QueryResult::ComparisonFile(ComparisonFile::Binary) => {
+                        Ok(WorktreeSourceOutcome::Binary)
+                    }
+                    _ => bail!("worktree read returned another kind of result"),
+                }
             }
-            (QueryResult::StagedDocument(ComparisonContent::Text(snapshot)), None) => self
-                .staged_comparison(subscription, target, snapshot)
-                .map(ComparisonContent::Text),
-            (QueryResult::IndexDocument(IndexDocument::Deleted(baseline)), Some(_)) => {
-                self.deleted_worktree_comparison(target, baseline)
+        }
+    }
+
+    fn publish_worktree_source(
+        &mut self,
+        id: u64,
+        generation: u64,
+        line: usize,
+        source: WorktreeSource,
+        result: Result<WorktreeSourceOutcome>,
+    ) {
+        if matches!(result, Ok(WorktreeSourceOutcome::Document { .. })) {
+            self.client_state.resources.workspace_changed = true;
+        }
+        match source {
+            WorktreeSource::LiveDiff => {
+                let document = result.and_then(|outcome| match outcome {
+                    WorktreeSourceOutcome::Document {
+                        buffer_id,
+                        baseline,
+                    } => Ok(PageDocument {
+                        buffer_id,
+                        line,
+                        fullscreen: false,
+                        live_diff: Some(baseline),
+                    }),
+                    WorktreeSourceOutcome::Deleted(_) => bail!("Git source file no longer exists"),
+                    WorktreeSourceOutcome::Binary => bail!("Git comparison file is binary"),
+                    WorktreeSourceOutcome::Reading { .. } => unreachable!(),
+                });
+                self.publish_source_navigation(id, generation, document);
             }
-            (
-                QueryResult::IndexDocument(IndexDocument::Present(ComparisonContent::Binary)),
-                Some(_),
-            )
-            | (QueryResult::StagedDocument(ComparisonContent::Binary), None) => {
-                Ok(ComparisonContent::Binary)
+            WorktreeSource::GitComparison(target) => {
+                let comparison = result.and_then(|outcome| match outcome {
+                    WorktreeSourceOutcome::Document {
+                        buffer_id,
+                        baseline,
+                    } => Ok(ComparisonContent::Text(GitComparisonDocument {
+                        buffer_id,
+                        comparison: GitComparison::Unstaged { target, baseline },
+                    })),
+                    WorktreeSourceOutcome::Deleted(baseline) => {
+                        Ok(self.deleted_worktree_comparison(target, baseline))
+                    }
+                    WorktreeSourceOutcome::Binary => Ok(ComparisonContent::Binary),
+                    WorktreeSourceOutcome::Reading { .. } => unreachable!(),
+                });
+                self.publish_git_comparison(id, generation, comparison);
             }
-            _ => bail!("Git comparison query returned another kind of result"),
         }
     }
 
@@ -440,47 +557,62 @@ impl Session {
             }
         }
         for (id, pending, result) in completed {
-            if let PendingSourceTarget::GitComparison { target, worktree } = pending.target {
-                let comparison = result
-                    .and_then(|result| self.git_comparison_document(id, target, worktree, result));
-                self.publish_git_comparison(id, pending.generation, comparison);
-                continue;
+            let PendingSource {
+                target,
+                generation,
+                line,
+                ..
+            } = pending;
+            match target {
+                PendingSourceTarget::Worktree { path, source, read } => {
+                    match self.worktree_source_outcome(&path, read, result) {
+                        Ok(WorktreeSourceOutcome::Reading { handle, read }) => {
+                            self.client_state
+                                .resources
+                                .active
+                                .get_mut(&id)
+                                .unwrap()
+                                .pending_source = Some(PendingSource {
+                                handle,
+                                generation,
+                                line,
+                                target: PendingSourceTarget::Worktree { path, source, read },
+                            });
+                        }
+                        result => {
+                            self.publish_worktree_source(id, generation, line, source, result);
+                        }
+                    }
+                }
+                PendingSourceTarget::StagedComparison { target } => {
+                    let comparison = result.and_then(|result| match result {
+                        QueryResult::StagedDocument(ComparisonContent::Text(snapshot)) => self
+                            .staged_comparison(id, target, snapshot)
+                            .map(ComparisonContent::Text),
+                        QueryResult::StagedDocument(ComparisonContent::Binary) => {
+                            Ok(ComparisonContent::Binary)
+                        }
+                        _ => bail!("Git comparison query returned another kind of result"),
+                    });
+                    self.publish_git_comparison(id, generation, comparison);
+                }
+                PendingSourceTarget::Commit { fullscreen } => {
+                    let document = result.and_then(|result| match result {
+                        QueryResult::Snapshot { snapshot } => {
+                            let presentation = if fullscreen {
+                                SnapshotPresentation::Fullscreen
+                            } else {
+                                SnapshotPresentation::Editor
+                            };
+                            let buffer = self.snapshot_buffer(snapshot, presentation);
+                            Ok(self.resource_document(buffer, line, fullscreen))
+                        }
+                        QueryResult::Unsupported { message } => Err(anyhow::Error::msg(message)),
+                        _ => bail!("Git source query returned another kind of result"),
+                    });
+                    self.publish_source_navigation(id, generation, document);
+                }
             }
-            let document = result.and_then(|result| match (result, pending.target) {
-                (
-                    QueryResult::IndexDocument(IndexDocument::Present(snapshot)),
-                    PendingSourceTarget::LiveDiff { path },
-                ) => {
-                    let ComparisonContent::Text(snapshot) = snapshot else {
-                        bail!("Git index file is binary");
-                    };
-                    let buffer_id = self.load_file(&path)?;
-                    self.client_state.resources.workspace_changed = true;
-                    Ok(PageDocument {
-                        buffer_id,
-                        line: pending.line,
-                        fullscreen: false,
-                        live_diff: Some(snapshot),
-                    })
-                }
-                (
-                    zess_services::QueryResult::Snapshot { snapshot },
-                    PendingSourceTarget::Commit { fullscreen },
-                ) => {
-                    let presentation = if fullscreen {
-                        SnapshotPresentation::Fullscreen
-                    } else {
-                        SnapshotPresentation::Editor
-                    };
-                    let buffer = self.snapshot_buffer(snapshot, presentation);
-                    Ok(self.resource_document(buffer, pending.line, fullscreen))
-                }
-                (zess_services::QueryResult::Unsupported { message }, _) => {
-                    Err(anyhow::Error::msg(message))
-                }
-                _ => bail!("Git source query returned another kind of result"),
-            });
-            self.publish_source_navigation(id, pending.generation, document);
         }
     }
 }

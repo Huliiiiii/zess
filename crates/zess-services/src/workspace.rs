@@ -1,10 +1,26 @@
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use zess_git::ComparisonContent;
 
 use crate::filesystem::{FileOperation, Request, preview_file_text};
 use crate::jobs::Cancellation;
-use crate::query::{FileRead, IndexDocument, QueryRequest, QueryResult, StatusProgress};
+use crate::query::{
+    ComparisonFile, FileRead, IndexDocument, QueryRequest, QueryResult, StatusProgress,
+};
+
+struct ComparisonReader<'a> {
+    file: Box<dyn Read + Send>,
+    cancellation: &'a Cancellation,
+}
+
+impl Read for ComparisonReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.cancellation.check().map_err(io::Error::other)?;
+        self.file.read(bytes)
+    }
+}
 
 #[cfg(test)]
 type ReadHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -52,6 +68,44 @@ impl Workspace {
         Ok(())
     }
 
+    fn read_comparison_file(
+        &self,
+        path: &Path,
+        cancellation: &Cancellation,
+    ) -> Result<ComparisonFile> {
+        let read = || -> Result<_> {
+            let target = self.filesystem.canonicalize(path)?;
+            anyhow::ensure!(
+                target == path && target.starts_with(&self.root),
+                "Git comparison requires a regular file in the workspace"
+            );
+            cancellation.check()?;
+            let reader = ComparisonReader {
+                file: self.filesystem.open_read(&target)?,
+                cancellation,
+            };
+            Ok(ComparisonContent::read_text(reader)?)
+        };
+        let contents = match read() {
+            Ok(contents) => contents,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(ComparisonFile::Missing);
+            }
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        cancellation.check()?;
+        Ok(match contents {
+            ComparisonContent::Text(text) => {
+                ComparisonFile::Text(helix_core::Rope::from_str(&text))
+            }
+            ComparisonContent::Binary => ComparisonFile::Binary,
+        })
+    }
+
     pub(crate) fn repository(&self) -> Result<zess_git::Repository> {
         zess_git::Repository::with_backends(
             &self.root,
@@ -92,6 +146,9 @@ impl Workspace {
                 cancellation.check()?;
                 Ok(QueryResult::FileRead { file })
             }
+            QueryRequest::ReadComparisonFile { path } => Ok(QueryResult::ComparisonFile(
+                self.read_comparison_file(path, cancellation)?,
+            )),
             QueryRequest::IndexDocument { path } => {
                 let document = match self.index_document(path) {
                     Ok(true) => IndexDocument::Present(

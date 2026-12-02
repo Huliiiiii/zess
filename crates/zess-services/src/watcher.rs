@@ -56,7 +56,7 @@ pub(crate) enum QueryKey {
 impl QueryKey {
     pub(crate) fn from_request(request: &QueryRequest) -> Result<Self> {
         match request {
-            QueryRequest::ReadFile { path } => {
+            QueryRequest::ReadFile { path } | QueryRequest::ReadComparisonFile { path } => {
                 anyhow::ensure!(
                     path.is_absolute(),
                     "file observation requires an absolute path"

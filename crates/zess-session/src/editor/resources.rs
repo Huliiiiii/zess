@@ -6,6 +6,8 @@ use zess_protocol::resource::{
     ResourceUpdate, ResourceUpdateKind,
 };
 
+use super::files::FileWatch;
+
 mod cache;
 mod documents;
 mod patches;
@@ -22,24 +24,38 @@ const fn page_query(kind: FilterKind, text: String) -> Query {
     }
 }
 
-struct PendingSource {
-    handle: u64,
-    generation: u64,
-    line: usize,
-    target: PendingSourceTarget,
+enum WorktreeSource {
+    LiveDiff,
+    GitComparison(zess_git::DiffTarget),
+}
+
+enum WorktreeRead {
+    Index,
+    File {
+        baseline: zess_git::IndexSnapshot,
+        watch: FileWatch,
+    },
 }
 
 enum PendingSourceTarget {
     Commit {
         fullscreen: bool,
     },
-    LiveDiff {
+    Worktree {
         path: PathBuf,
+        source: WorktreeSource,
+        read: WorktreeRead,
     },
-    GitComparison {
+    StagedComparison {
         target: zess_git::DiffTarget,
-        worktree: Option<PathBuf>,
     },
+}
+
+struct PendingSource {
+    handle: u64,
+    generation: u64,
+    line: usize,
+    target: PendingSourceTarget,
 }
 
 struct Subscription {
