@@ -1012,13 +1012,32 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
         },
     );
     let frame = workbench.render(&state, 100, 12).unwrap();
-    assert!(hit(&frame, "alpha base").1 < hit(&frame, "alpha staged").1);
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    hit(&frame, "alpha.txt");
+    assert!(
+        !frame
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| { span.text.contains("alpha base") || span.text.contains("alpha staged") })
+    );
+    assert!(workbench.documents.text(7).is_none());
+    assert!(workbench.documents.requests().is_empty());
+
+    show_project_file(
+        &mut workbench,
+        &state,
+        &reconnected,
+        9,
+        "fresh alpha base\n",
+        "fresh alpha staged\n",
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&frame, "fresh alpha base").1 < hit(&frame, "fresh alpha staged").1);
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("staged:alpha.txt")
     );
-    assert!(workbench.documents.requests().is_empty());
 }
 
 #[test]
@@ -1701,6 +1720,123 @@ fn project_diff_text_object_hints_follow_the_focused_source_side() {
 
         command(&mut workbench, &state, "git-diff.focus-other-side");
     }
+}
+
+#[test]
+fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
+    let mut state = SessionSnapshot::default();
+    state.workspace.buffers.push(7);
+    state.workspace.current = Some(7);
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    workbench.documents.open(7);
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 7,
+                version: 1,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: None,
+                text: "workspace\n".into(),
+                history: Default::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["note.txt"],
+    );
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &first, 8, "base\n", "first index\n");
+    assert!(workbench.retire_unused_git_documents(&state).is_empty());
+    assert_eq!(
+        workbench
+            .workspace_view(&state)
+            .text_panes
+            .unwrap()
+            .active()
+            .buffer_id,
+        7
+    );
+    workbench.split_pane(Axis::Vertical, &state).unwrap();
+    let split = workbench.active_pane().unwrap();
+    assert_eq!(split.buffer_id, 8);
+    workbench.focus_pane(1);
+
+    workbench.refresh_git_comparison();
+    let [refreshed] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &refreshed,
+        9,
+        "base\n",
+        "new index\n",
+    );
+    assert!(workbench.retire_unused_git_documents(&state).is_empty());
+    assert_eq!(workbench.documents.text(8).unwrap().text(), "first index\n");
+    assert!(workbench.close_pane(split.view_id));
+    assert!(matches!(
+        workbench.retire_unused_git_documents(&state).as_slice(),
+        [Effect::Command(CommandAction::ClosePageDocument {
+            buffer_id: 8,
+            force: false
+        })]
+    ));
+    assert!(workbench.documents.text(8).is_none());
+    assert!(workbench.documents.text(9).is_some());
+
+    assert!(workbench.close_git_comparison(workbench.active_pane().unwrap()));
+    assert!(matches!(
+        workbench.retire_unused_git_documents(&state).as_slice(),
+        [Effect::Command(CommandAction::ClosePageDocument {
+            buffer_id: 9,
+            force: false
+        })]
+    ));
+    assert!(workbench.documents.text(9).is_none());
+    assert_eq!(workbench.documents.text(7).unwrap().text(), "workspace\n");
+    assert!(workbench.documents.requests().is_empty());
+
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &refreshed,
+        10,
+        GitComparison::Staged {
+            target: refreshed.3.clone(),
+            baseline: "base\n".into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        workbench.retire_unused_git_documents(&state).as_slice(),
+        [Effect::Command(CommandAction::ClosePageDocument {
+            buffer_id: 10,
+            force: false
+        })]
+    ));
+    assert!(workbench.documents.requests().is_empty());
 }
 
 #[test]

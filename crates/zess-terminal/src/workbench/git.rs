@@ -22,6 +22,7 @@ fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
 #[derive(Clone, Copy)]
 enum ComparisonIntent {
     Open,
+    Reconnect,
     Refresh,
     Project {
         revision: u64,
@@ -199,6 +200,81 @@ impl Workbench {
         )
     }
 
+    fn comparison_workspace_buffer(&self, state: &SessionSnapshot) -> Option<u64> {
+        self.git
+            .as_ref()
+            .and_then(|git| {
+                git.project
+                    .as_ref()
+                    .and_then(|project| project.previous)
+                    .or(git.previous)
+            })
+            .map(|pane| pane.buffer_id)
+            .filter(|id| state.workspace.buffers.contains(id))
+            .or(state.workspace.current)
+            .or_else(|| host_view(state).map(|view| view.buffer_id))
+    }
+
+    pub(super) fn persistent_git_panes(&self, state: &SessionSnapshot) -> Option<DocumentPanes> {
+        let mut panes = self.panes.clone()?;
+        if let Some(buffer) = self.comparison_workspace_buffer(state) {
+            for pane in panes.panes() {
+                if self.comparison_documents.contains(&pane.buffer_id) {
+                    panes.set_buffer(pane.view_id, buffer);
+                }
+            }
+        }
+        Some(panes)
+    }
+
+    pub(crate) fn retire_unused_git_documents(&mut self, state: &SessionSnapshot) -> Vec<Effect> {
+        if self.comparison_documents.is_empty() {
+            return Vec::new();
+        }
+        let mut in_use = BTreeSet::new();
+        if let Some(git) = &mut self.git {
+            if let Some(editor) = &git.comparison {
+                in_use.insert(editor.pane.buffer_id);
+            }
+            if let Some(project) = &mut git.project {
+                project.retain_comparison_documents(&self.comparison_documents, &mut in_use);
+            }
+        }
+        if let Some(panes) = &self.panes {
+            for pane in panes.panes() {
+                if self.comparison_documents.contains(&pane.buffer_id)
+                    && !self.git_comparison_pane(pane)
+                {
+                    in_use.insert(pane.buffer_id);
+                }
+            }
+        }
+        let unused = self
+            .comparison_documents
+            .difference(&in_use)
+            .copied()
+            .collect::<Vec<_>>();
+        let replacement = self.comparison_workspace_buffer(state);
+        for buffer in &unused {
+            self.comparison_documents.remove(buffer);
+            self.documents.discard_comparison(*buffer);
+            self.positions.retain(|(id, _), _| id != buffer);
+            self.initial_lines.retain(|(id, _), _| id != buffer);
+            if let (Some(panes), Some(replacement)) = (&mut self.panes, replacement) {
+                panes.replace_buffer(*buffer, replacement);
+            }
+        }
+        unused
+            .into_iter()
+            .map(|buffer_id| {
+                Effect::Command(CommandAction::ClosePageDocument {
+                    buffer_id,
+                    force: false,
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn remove_git_project_view(&mut self, view_id: u64) {
         let Some(git) = &mut self.git else {
             return;
@@ -210,6 +286,15 @@ impl Workbench {
         {
             git.project = None;
             git.project_requested = false;
+            git.query = ComparisonQuery::Idle;
+        }
+        if git
+            .comparison
+            .as_ref()
+            .is_some_and(|editor| editor.pane.view_id == view_id)
+        {
+            git.comparison = None;
+            git.previous = None;
             git.query = ComparisonQuery::Idle;
         }
     }
@@ -407,18 +492,49 @@ impl Workbench {
     }
 
     pub(super) fn reconnect_git_sidebar(&mut self) {
+        let retired = std::mem::take(&mut self.comparison_documents);
+        for buffer in &retired {
+            self.documents.discard_comparison(*buffer);
+        }
         let Some(git) = &mut self.git else {
             return;
         };
         git.pages.reconnect();
-        if git.project.is_some() {
+        if let Some(project) = &mut git.project {
+            project.discard_comparison_documents(&retired);
             git.query = ComparisonQuery::Idle;
             self.refresh_git_comparison();
             return;
         }
         match std::mem::take(&mut git.query) {
-            ComparisonQuery::Idle => self.refresh_git_comparison(),
-            ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request) => {
+            ComparisonQuery::Idle => {
+                if let Some(editor) = git
+                    .comparison
+                    .as_ref()
+                    .filter(|editor| retired.contains(&editor.pane.buffer_id))
+                {
+                    let (side, target) = editor.target().unwrap();
+                    let request = ComparisonRequest {
+                        view_id: Some(editor.pane.view_id),
+                        side,
+                        target: target.clone(),
+                        intent: ComparisonIntent::Reconnect,
+                    };
+                    git.read_comparison(request);
+                } else {
+                    self.refresh_git_comparison();
+                }
+            }
+            ComparisonQuery::Reading(mut request) | ComparisonQuery::Invalidated(mut request) => {
+                if git
+                    .comparison
+                    .as_ref()
+                    .is_some_and(|editor| retired.contains(&editor.pane.buffer_id))
+                {
+                    if matches!(request.intent, ComparisonIntent::Refresh) {
+                        request.intent = ComparisonIntent::Reconnect;
+                    }
+                }
                 git.read_comparison(request);
             }
         }
@@ -478,6 +594,7 @@ impl Workbench {
         };
         let focus = matches!(request.intent, ComparisonIntent::Open);
         if !focus
+            && !matches!(request.intent, ComparisonIntent::Reconnect)
             && !git
                 .comparison
                 .as_ref()

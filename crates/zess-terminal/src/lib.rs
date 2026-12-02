@@ -2316,6 +2316,9 @@ fn run_client<C: Clipboard>(
             effects.extend(workbench.paste_clipboard(id, result, &state.state)?);
             ui.dirty = true;
         }
+        if synchronized && let Some(state) = &remote_state {
+            effects.extend(workbench.retire_unused_git_documents(&state.state));
+        }
         while let Some(effect) = effects.pop_front() {
             match effect {
                 workbench::Effect::Command(action) => {

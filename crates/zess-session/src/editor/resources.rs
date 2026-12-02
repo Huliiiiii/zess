@@ -100,6 +100,7 @@ pub(super) struct Subscriptions {
     project_symbols: BTreeMap<u64, zess_services::ProjectSymbolTask>,
     modified_buffers: HashSet<BufferId>,
     pub(super) fullscreen_documents: HashSet<BufferId>,
+    pub(super) comparison_documents: HashSet<BufferId>,
     updates: Vec<ResourcePublication>,
     cache: cache::CachePublications,
     pub(super) workspace_changed: bool,
@@ -230,6 +231,13 @@ impl Session {
             {
                 unpublished.push(document.buffer_id);
             }
+            if let ResourceUpdateKind::GitComparison(
+                zess_protocol::resource::GitComparisonOutcome::Document(document),
+            ) = &update.kind
+                && document.comparison.is_temporary()
+            {
+                unpublished.push(document.buffer_id);
+            }
             false
         });
         for buffer in unpublished {
@@ -303,6 +311,13 @@ impl Session {
             .collect::<Vec<_>>();
         for id in ids {
             self.release_page(id);
+        }
+        let comparisons = std::mem::take(&mut self.client_state.resources.comparison_documents);
+        if !comparisons.is_empty() {
+            for id in comparisons {
+                self.buffers.remove(&id);
+            }
+            self.client_state.resources.workspace_changed = true;
         }
         self.client_state.resources.cache = Default::default();
         if let Some(workspace) = workspace {

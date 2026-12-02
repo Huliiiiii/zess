@@ -136,6 +136,16 @@ impl Session {
         })
     }
 
+    pub(super) fn comparison_snapshot(&mut self, snapshot: FileSnapshot) -> BufferId {
+        let buffer = self.add_snapshot_buffer(snapshot);
+        self.client_state
+            .resources
+            .comparison_documents
+            .insert(buffer);
+        self.client_state.resources.workspace_changed = true;
+        buffer
+    }
+
     fn staged_comparison(
         &mut self,
         subscription: u64,
@@ -165,8 +175,7 @@ impl Session {
             },
             text: snapshot.staged,
         };
-        let buffer_id = self.snapshot_buffer(index, SnapshotPresentation::Editor);
-        self.client_state.resources.workspace_changed = true;
+        let buffer_id = self.comparison_snapshot(index);
         Ok(GitComparisonDocument {
             buffer_id,
             comparison: GitComparison::Staged {
@@ -251,7 +260,19 @@ impl Session {
         ))
     }
 
+    pub(super) fn release_comparison_document(&mut self, id: BufferId) -> bool {
+        if !self.client_state.resources.comparison_documents.remove(&id) {
+            return false;
+        }
+        self.buffers.remove(&id);
+        self.client_state.resources.workspace_changed = true;
+        true
+    }
+
     pub(crate) fn close_page_document(&mut self, id: BufferId, force: bool) -> Result<()> {
+        if self.release_comparison_document(id) || !self.buffers.contains_key(&id) {
+            return Ok(());
+        }
         anyhow::ensure!(
             self.client_state
                 .resources

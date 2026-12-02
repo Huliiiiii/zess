@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use zess_plugin::{HunkMotion, StatusContent, StatusContext, StatusPosition};
 use zess_ui::{FrameRow, ScrollDirection, Span, fit};
@@ -125,6 +128,37 @@ impl ProjectDiff {
             .content
             .as_mut()
             .ok()
+    }
+
+    pub(super) fn retain_comparison_documents(
+        &mut self,
+        owns: &BTreeSet<u64>,
+        in_use: &mut BTreeSet<u64>,
+    ) {
+        let files = self.files.iter().collect::<HashSet<_>>();
+        self.sections.retain(|(side, target), cached| {
+            let Ok(editor) = &cached.content else {
+                return true;
+            };
+            let buffer = editor.pane.buffer_id;
+            if !owns.contains(&buffer) {
+                return true;
+            }
+            if *side != self.side || !files.contains(target) {
+                return false;
+            }
+            in_use.insert(buffer);
+            true
+        });
+    }
+
+    pub(super) fn discard_comparison_documents(&mut self, owns: &BTreeSet<u64>) {
+        self.sections.retain(|_, cached| {
+            !cached
+                .content
+                .as_ref()
+                .is_ok_and(|editor| owns.contains(&editor.pane.buffer_id))
+        });
     }
 
     pub(super) fn active_editor(&self) -> Option<&DiffEditor> {
@@ -1017,6 +1051,15 @@ impl Workbench {
                     .remove(&key)
                     .and_then(|cache| cache.content.ok())
                 {
+                    if document.comparison.is_temporary()
+                        && editor.pane.buffer_id != pane.buffer_id
+                        && let Some(position) = self
+                            .documents
+                            .view_state(editor.pane.buffer_id, pane.view_id)
+                    {
+                        self.positions
+                            .insert((pane.buffer_id, pane.view_id), position);
+                    }
                     editor.update_comparison(pane, document.comparison);
                     Ok(editor)
                 } else {
