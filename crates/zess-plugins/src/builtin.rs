@@ -115,6 +115,7 @@ enum Event {
     Save,
     Stage,
     Unstage,
+    ApplyFiles,
     Discard,
     Ignore,
     Exclude,
@@ -164,6 +165,7 @@ impl Event {
             "save" => Self::Save,
             "stage" => Self::Stage,
             "unstage" => Self::Unstage,
+            "apply-files" => Self::ApplyFiles,
             "discard" => Self::Discard,
             "ignore" => Self::Ignore,
             "exclude" => Self::Exclude,
@@ -306,6 +308,7 @@ impl BuiltinPlugins {
             ("right", "Expand / child directory", "l"),
             ("stage", "Stage whole files from disk", "s"),
             ("unstage", "Unstage whole files", "u"),
+            ("apply-files", "Stage / unstage selected files", "a"),
         ] {
             browser::bind_event(registry, "git-sidebar", event, description, &[key]);
         }

@@ -20,6 +20,8 @@ configure-views kinds
   diff-file-header #t
 configure-views 'git
   gutter #f
+configure-views "git-sidebar"
+  git-view "tree"
 "#,
         ))
         .unwrap();
@@ -34,6 +36,10 @@ configure-views 'git
     assert_eq!(
         runtime.view_options("git-commit-files"),
         serde_json::json!({"stats-alignment": "consecutive", "diff-file-header": true})
+    );
+    assert_eq!(
+        runtime.view_options("git-sidebar"),
+        serde_json::json!({"git-view": "tree"})
     );
 }
 

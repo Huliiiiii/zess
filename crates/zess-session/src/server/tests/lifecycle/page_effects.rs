@@ -409,6 +409,89 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
 }
 
 #[test]
+fn applying_the_sidebar_selection_changes_only_the_selected_files_on_their_comparison_side() {
+    use cache::git;
+
+    let server = Server::start("keep");
+    git(&server, &["init", "--quiet"]);
+    git(
+        &server,
+        &["commit", "--allow-empty", "--quiet", "-m", "baseline"],
+    );
+    let path = server.root.join("added.txt");
+    fs::write(&path, "index version\n").unwrap();
+    git(&server, &["add", "added.txt"]);
+    fs::write(&path, "disk version\n").unwrap();
+    fs::write(server.root.join("also.txt"), "also selected\n").unwrap();
+    fs::write(server.root.join("skip.txt"), "leave this alone\n").unwrap();
+    assert_eq!(
+        git(&server, &["status", "--short", "--", "added.txt"]),
+        "AM added.txt"
+    );
+
+    let (mut client, _) = Client::attach(&server, "sidebar");
+    let page_id = PageId {
+        context_epoch: client.epoch,
+        sequence: 1,
+    };
+    let mut input = client.subscribe(1, page_id, "git-sidebar", "unstaged:added.txt");
+    let command = |client: &mut Client, id, name: &str, input: PageCommandInput| {
+        client.command(
+            id,
+            CommandAction::Invoke {
+                target: CommandTarget::Page {
+                    subscription_id: 1,
+                    input,
+                },
+                name: name.into(),
+                argument: json!({}),
+            },
+        );
+        let result = client.result(id);
+        assert!(
+            matches!(
+                result,
+                OperationResult::Completed {
+                    outcome: CommandOutcome::Applied,
+                    ..
+                }
+            ),
+            "{name}: {result:?}",
+        );
+    };
+    input.selection.selected.push("unstaged:also.txt".into());
+    command(&mut client, 1, "git.sidebar.apply-files", input.clone());
+    assert_eq!(
+        git(&server, &["diff", "--cached", "--name-only"]),
+        "added.txt\nalso.txt"
+    );
+    assert_eq!(git(&server, &["show", ":added.txt"]), "disk version");
+    assert_eq!(git(&server, &["show", ":also.txt"]), "also selected");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
+
+    fs::write(&path, "changed after staging\n").unwrap();
+    assert_eq!(
+        git(&server, &["status", "--short", "--", "added.txt"]),
+        "AM added.txt"
+    );
+    command(&mut client, 2, "git-sidebar.toggle-view", input.clone());
+    input.selection = ItemSelection {
+        primary: Some("staged:added.txt".into()),
+        ..ItemSelection::default()
+    };
+    command(&mut client, 3, "git.sidebar.apply-files", input);
+    assert_eq!(
+        git(&server, &["diff", "--cached", "--name-only"]),
+        "also.txt"
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "changed after staging\n"
+    );
+    client.detach();
+}
+
+#[test]
 fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged() {
     use cache::{git, page_input};
     use zess_git::{DiffSide, DiffTarget};
