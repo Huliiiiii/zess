@@ -169,6 +169,15 @@ fn outline_and_staging_keys_follow_the_focused_buffer() {
                 ));
             }
         }
+        for scopes in [
+            &["global", "data", "git-sidebar"][..],
+            &["global", "text", "git-diff-editor", "git-project-diff"],
+        ] {
+            assert!(matches!(
+                keymap.resolve(scopes, mode, &outline),
+                KeyResolution::Command("git.project-diff.symbols")
+            ));
+        }
         assert!(matches!(
             keymap.resolve(&text, mode, &apply),
             KeyResolution::Unbound

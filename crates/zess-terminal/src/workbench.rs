@@ -236,10 +236,11 @@ impl Workbench {
             );
         }
         if let Some((text, _)) = self.active_git_baseline() {
-            return (
-                vec!["global".into(), "text".into(), "git-diff-editor".into()],
-                text.view(BASELINE_VIEW).mode().into(),
-            );
+            let mut scopes = vec!["global".into(), "text".into(), "git-diff-editor".into()];
+            if self.active_git_project() {
+                scopes.push("git-project-diff".into());
+            }
+            return (scopes, text.view(BASELINE_VIEW).mode().into());
         }
         if let Some(pane) = self.pages.live_document() {
             return (
@@ -293,6 +294,9 @@ impl Workbench {
             }
             if self.active_git_comparison() {
                 scopes.push("git-diff-editor".into());
+                if self.active_git_project() {
+                    scopes.push("git-project-diff".into());
+                }
             } else if self.git_gutter_is_ready(pane) {
                 scopes.push("git-gutter".into());
             }
@@ -305,10 +309,11 @@ impl Workbench {
             );
         }
         if state.prompt.is_none() && self.active_git_comparison() {
-            return (
-                vec!["global".into(), "text".into(), "git-diff-editor".into()],
-                "normal".into(),
-            );
+            let mut scopes = vec!["global".into(), "text".into(), "git-diff-editor".into()];
+            if self.active_git_project() {
+                scopes.push("git-project-diff".into());
+            }
+            return (scopes, "normal".into());
         }
         let scopes = host_view(state)
             .map(|view| view.key_scopes.clone())

@@ -18,6 +18,8 @@ mod mutations;
 pub use mutations::FileMutationTask;
 mod patches;
 pub use patches::{DocumentStageTask, PatchTask};
+mod project_symbols;
+pub use project_symbols::{ProjectSymbolSource, ProjectSymbolTask, SymbolSourceText};
 mod query;
 pub use query::{
     FileRead, QueryPoll, QueryRequest, QueryResult, SearchCursor, SearchMatch, StatusProgress,

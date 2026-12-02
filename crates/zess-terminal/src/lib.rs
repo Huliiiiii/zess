@@ -2396,7 +2396,10 @@ fn run_client<C: Clipboard>(
             if let Some(interest) = workbench.pages.cache_interest() {
                 active.send(&interest)?;
             }
-            for message in workbench.pages.take_requests() {
+            for message in workbench
+                .pages
+                .take_ready_requests(workbench.documents.workspace_command_ready())
+            {
                 active.send(&message)?;
             }
             let saved = workbench.workspace_view_ready()

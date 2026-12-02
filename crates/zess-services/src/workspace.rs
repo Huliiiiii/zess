@@ -22,11 +22,31 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    fn index_document(&self, path: &Path) -> Result<bool> {
+        Ok(path.starts_with(&self.root)
+            && self.filesystem.canonicalize(path)? == path
+            && self.filesystem.symlink_metadata(path)?.is_file())
+    }
+
+    pub(crate) fn is_index_document(&self, path: &Path) -> Result<bool> {
+        match self.index_document(path) {
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                }) =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
     pub(crate) fn validate_index_document(&self, path: &Path) -> Result<()> {
         anyhow::ensure!(
-            path.starts_with(&self.root)
-                && self.filesystem.canonicalize(path)? == path
-                && self.filesystem.symlink_metadata(path)?.is_file(),
+            self.index_document(path)?,
             "Git comparison requires a regular file in the workspace"
         );
         Ok(())

@@ -100,7 +100,9 @@ pub use staged_diff::StagedDiff;
 pub mod mutation;
 pub mod patch;
 mod renderer;
-pub use live_diff::{IndexIdentity, IndexSnapshot, LineChange, compare_lines};
+pub use live_diff::{
+    IndexIdentity, IndexSnapshot, LineChange, UnsupportedIndexEntry, compare_lines,
+};
 pub use renderer::{DiffRenderOptions, DiffRenderer, PagerCommand};
 mod queries;
 mod stats;

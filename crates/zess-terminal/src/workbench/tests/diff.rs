@@ -14,7 +14,7 @@ use zess_protocol::{
     document::{DocumentRequest, DocumentSnapshot},
     resource::{
         GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
-        PagePatch, ResourceEvent, ResourceRequest, ResourceUpdateKind, StagedHunk,
+        PagePatch, ProjectSymbol, ResourceEvent, ResourceRequest, ResourceUpdateKind, StagedHunk,
     },
 };
 use zess_ui::{Display, DisplayRow, Frame, MouseKind, Span, StyleColor, TextStyle};
@@ -359,8 +359,21 @@ fn text_bindings(workbench: &mut Workbench) {
         "Open outline buffer",
         CommandImplementation::External(()),
     );
+    for (command, action) in [
+        ("git.project-diff.symbols", "git-project-symbols"),
+        ("git.project-diff.symbols.open", "git-project-symbols.open"),
+    ] {
+        registry.command(
+            command,
+            command,
+            HostRequest::Action {
+                name: action.into(),
+                argument: Value::Null,
+            },
+        );
+    }
     for mode in ["normal", "select"] {
-        registry.binding("text", mode, &["space", "s"], "outline");
+        registry.binding("text", mode, &["space", "o"], "outline");
         for (scope, keys, command) in [
             ("text", &["h"][..], "text.move-left"),
             ("text", &["l"][..], "text.move-right"),
@@ -379,6 +392,25 @@ fn text_bindings(workbench: &mut Workbench) {
             ),
         ] {
             registry.register_action(command, command, CommandImplementation::Native);
+            registry.binding(scope, mode, keys, command);
+        }
+        for (scope, keys, command) in [
+            (
+                "git-sidebar",
+                &["space", "s"][..],
+                "git.project-diff.symbols",
+            ),
+            (
+                "git-project-diff",
+                &["space", "s"][..],
+                "git.project-diff.symbols",
+            ),
+            (
+                "git-project-symbols",
+                &["Enter"][..],
+                "git.project-diff.symbols.open",
+            ),
+        ] {
             registry.binding(scope, mode, keys, command);
         }
     }
@@ -1009,7 +1041,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     );
     assert!(workbench.key("space", &state, 100).unwrap().is_empty());
     assert!(matches!(
-        workbench.key("s", &state, 100).unwrap().as_slice(),
+        workbench.key("o", &state, 100).unwrap().as_slice(),
         [Effect::Command(CommandAction::Invoke {
             target: CommandTarget::Document { buffer_id: 8 },
             name,
@@ -1117,6 +1149,129 @@ fn project_diff_text_object_hints_follow_the_focused_source_side() {
 
         command(&mut workbench, &state, "git-diff.focus-other-side");
     }
+}
+
+#[test]
+fn selecting_a_project_symbol_loads_its_file_and_jumps_to_the_staged_source_line() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 6)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["a.rs", "z.rs"],
+    );
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &first,
+        7,
+        "old a\n",
+        &format!("fn duplicate() {{}}\n{}", "// context\n".repeat(50)),
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+    assert!(workbench.git_sidebar_focused());
+
+    for key in ["space", "s"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
+    let (symbols_id, targets) = workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::ProjectSymbols {
+                        subscription_id,
+                        side: DiffSide::Staged,
+                        targets,
+                    },
+            } => Some((subscription_id, targets)),
+            _ => None,
+        })
+        .expect("expected a symbol scan covering both staged files");
+    assert_eq!(
+        targets
+            .iter()
+            .map(|target| target.path.as_str())
+            .collect::<Vec<_>>(),
+        ["a.rs", "z.rs"]
+    );
+    let symbols = targets
+        .into_iter()
+        .enumerate()
+        .map(|(index, target)| ProjectSymbol {
+            target,
+            symbol: zess_plugin::OutlineSymbol {
+                id: "function:duplicate".into(),
+                name: "duplicate".into(),
+                kind: "function_item".into(),
+                line: index * 3,
+                column: 0,
+                depth: 0,
+            },
+        })
+        .collect();
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                kind: ResourceUpdateKind::ProjectSymbols(symbols),
+                subscription_id: symbols_id,
+                generation: 0,
+                document_scoped: false,
+                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                metadata: None,
+                patch_revision: None,
+                document: None,
+                output: PluginOutput::default(),
+            },
+            &state,
+        )
+        .unwrap();
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    hit(&frame, "a.rs:1  function_item duplicate");
+    hit(&frame, "z.rs:4  function_item duplicate");
+    workbench.pages.filter(Some(PageFilter {
+        kind: FilterKind::Plain,
+        text: "z.rs".into(),
+    }));
+    assert!(workbench.key("Enter", &state, 100).unwrap().is_empty());
+    let [second] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(second.2, DiffSide::Staged);
+    assert_eq!(second.3.path, "z.rs");
+    show_project_file(
+        &mut workbench,
+        &state,
+        &second,
+        8,
+        "old z\n",
+        "\n\n\nfn duplicate() {}\n",
+    );
+    assert!(workbench.active_git_project());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(workbench.documents.position(8, 1).unwrap().0, 3);
+    assert!(workbench.documents.text(8).unwrap().readonly());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("staged:z.rs")
+    );
 }
 
 #[test]

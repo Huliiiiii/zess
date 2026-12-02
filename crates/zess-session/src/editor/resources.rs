@@ -9,6 +9,7 @@ use zess_protocol::resource::{
 mod cache;
 mod documents;
 mod patches;
+mod project_symbols;
 
 const fn page_query(kind: FilterKind, text: String) -> Query {
     Query {
@@ -96,6 +97,7 @@ enum ResourceDispatch {
 pub(super) struct Subscriptions {
     active: BTreeMap<u64, Subscription>,
     inactive: BTreeMap<PageId, Subscription>,
+    project_symbols: BTreeMap<u64, zess_services::ProjectSymbolTask>,
     modified_buffers: HashSet<BufferId>,
     pub(super) fullscreen_documents: HashSet<BufferId>,
     updates: Vec<ResourcePublication>,
@@ -291,6 +293,7 @@ impl Session {
         workspace: Option<&zess_protocol::workspace_view::WorkspaceView>,
         retained_document: impl Fn(BufferId) -> bool,
     ) {
+        self.client_state.resources.project_symbols.clear();
         let ids = self
             .client_state
             .resources
@@ -992,6 +995,15 @@ impl Session {
 
     pub(crate) fn handle_resource(&mut self, request: ResourceRequest) {
         let (id, generation, result) = match request {
+            ResourceRequest::ProjectSymbols {
+                subscription_id,
+                side,
+                targets,
+            } => (
+                subscription_id,
+                0,
+                self.start_project_symbols(subscription_id, side, targets),
+            ),
             ResourceRequest::CacheInterest { entries } => {
                 self.client_state.resources.cache.set_interest(entries);
                 return;
@@ -1155,6 +1167,10 @@ impl Session {
                 return;
             }
             ResourceRequest::Release { subscription_id } => {
+                self.client_state
+                    .resources
+                    .project_symbols
+                    .remove(&subscription_id);
                 self.release_page(subscription_id);
                 return;
             }
@@ -1209,6 +1225,7 @@ impl Session {
     }
 
     pub(super) fn tick_resources(&mut self, filesystem_changed: bool) {
+        self.poll_project_symbols();
         self.client_state.resources.cache.poll();
         self.poll_page_sources();
         let now = Instant::now();

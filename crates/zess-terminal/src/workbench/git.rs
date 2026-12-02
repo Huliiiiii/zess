@@ -215,6 +215,18 @@ impl Workbench {
                 .is_some_and(|pane| self.git_comparison_pane(pane))
     }
 
+    pub(super) fn active_git_project(&self) -> bool {
+        self.active_git_comparison()
+            && self
+                .git
+                .as_ref()
+                .and_then(|git| git.project.as_ref())
+                .is_some_and(|project| {
+                    self.active_pane()
+                        .is_some_and(|pane| pane.view_id == project.view_id)
+                })
+    }
+
     pub(super) fn active_git_baseline(&self) -> Option<(&zess_text::TextBuffer, DocumentPane)> {
         if !self.active_git_comparison() {
             return None;
@@ -659,6 +671,18 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
         match name {
+            "git-project-symbols" => {
+                self.open_git_project_symbols(state)?;
+                return Ok(true);
+            }
+            "git-project-symbols.open" => {
+                self.open_git_project_symbol()?;
+                return Ok(true);
+            }
+            "git-project-symbols.close" if self.pages.kind() == Some("git-project-symbols") => {
+                self.pages.close(false);
+                return Ok(true);
+            }
             "git.sidebar" => {
                 if let Some(git) = &mut self.git {
                     git.visible = !git.visible;

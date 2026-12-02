@@ -45,6 +45,37 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
 }
 
 #[test]
+fn a_worktree_symbol_scan_waits_for_edits_and_closing_cancels_it() {
+    let mut pages = Pages::default();
+    pages.open_project_symbols(DiffSide::Unstaged, Vec::new());
+    assert!(pages.take_ready_requests(false).is_empty());
+    assert!(pages.close(false));
+    assert!(
+        !pages
+            .take_ready_requests(true)
+            .iter()
+            .any(|message| matches!(
+                message,
+                ClientMessage::Resource {
+                    request: ResourceRequest::ProjectSymbols { .. },
+                }
+            ))
+    );
+
+    pages.open_project_symbols(DiffSide::Unstaged, Vec::new());
+    assert!(pages.take_ready_requests(false).is_empty());
+    assert!(matches!(
+        pages.take_ready_requests(true).as_slice(),
+        [ClientMessage::Resource {
+            request: ResourceRequest::ProjectSymbols {
+                side: DiffSide::Unstaged,
+                ..
+            },
+        }]
+    ));
+}
+
+#[test]
 fn a_rejected_subscription_returns_to_the_origin_and_can_be_retried() {
     let mut pages = Pages::default();
     pages.open("files", Value::Null);

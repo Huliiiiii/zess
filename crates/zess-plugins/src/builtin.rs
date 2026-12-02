@@ -256,6 +256,8 @@ impl BuiltinPlugins {
             ("git-commit-files", "Git commit files"),
             ("git-diff", "Git diff"),
             ("git-diff-editor", "Git Diff Editor"),
+            ("git-project-diff", "Project Diff"),
+            ("git-project-symbols", "Project Diff symbols"),
             ("git-commit-preview", "Historical file preview"),
             ("git-history-preview", "Commit preview"),
         ] {
@@ -358,12 +360,46 @@ impl BuiltinPlugins {
             "show-unstaged",
             "Show unstaged changes",
         );
+        for (command, action, description) in [
+            (
+                "git.project-diff.symbols",
+                "git-project-symbols",
+                "Find symbols in Project Diff",
+            ),
+            (
+                "git.project-diff.symbols.open",
+                "git-project-symbols.open",
+                "Go to symbol",
+            ),
+            (
+                "git.project-diff.symbols.close",
+                "git-project-symbols.close",
+                "Close Project Diff symbols",
+            ),
+        ] {
+            register_renamed_action(registry, command, action, description);
+        }
         for mode in ["normal", "select"] {
             registry.binding(
                 "git-sidebar",
                 mode,
                 &["Tab"],
                 "git.sidebar.toggle-comparison",
+            );
+            for scope in ["git-sidebar", "git-project-diff"] {
+                registry.binding(scope, mode, &["space", "s"], "git.project-diff.symbols");
+            }
+            registry.binding(
+                "git-project-symbols",
+                mode,
+                &["Enter"],
+                "git.project-diff.symbols.open",
+            );
+            registry.binding(
+                "git-project-symbols",
+                mode,
+                &["Esc"],
+                "git.project-diff.symbols.close",
             );
             registry.binding("git-sidebar", mode, &["H"], "git.sidebar.history");
             registry.binding("git-sidebar", mode, &["Enter"], "git.sidebar.open");
