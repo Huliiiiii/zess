@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use anyhow::Result;
 use serde_json::Value;
-use zess_plugin::HostRequest;
+use zess_plugin::{HostRequest, HunkMotion};
 use zess_services::NativeServices;
 
 use zess_plugin::{BufferPluginHandle, PluginRegistrar};
@@ -411,8 +411,17 @@ impl BuiltinPlugins {
                 "git.sidebar.focus-editor",
             );
             registry.binding("git-gutter", mode, &["space", "a"], "diff.apply-selection");
-            registry.binding("git-gutter", mode, &["]", "g"], "diff.hunk-next");
-            registry.binding("git-gutter", mode, &["[", "g"], "diff.hunk-previous");
+            for scope in [
+                "git-gutter",
+                "diff",
+                "diff-text",
+                "git-diff-editor",
+                "git-sidebar",
+            ] {
+                for motion in HunkMotion::ALL {
+                    registry.binding(scope, mode, &motion.keys(), motion.id());
+                }
+            }
         }
         registry.buffer("git-gutter", Rc::new(RefCell::new(git::Gutter)));
         registry.scope("git-gutter", "Git gutter");
@@ -558,16 +567,16 @@ impl BuiltinPlugins {
             for (keys, command) in [
                 (vec!["space", "a"], "diff.apply-selection"),
                 (vec!["a"], "diff.toggle-selection"),
-                (vec!["}"], "diff.hunk-next"),
-                (vec!["{"], "diff.hunk-previous"),
+                (vec!["}"], HunkMotion::Next.id()),
+                (vec!["{"], HunkMotion::Previous.id()),
             ] {
                 registry.binding("git-diff", mode, &keys, command);
             }
             for (keys, command) in [
                 (&["space", "a"][..], "diff.apply-selection"),
                 (&["space", "t"][..], "diff.toggle-text"),
-                (&["}"][..], "diff.hunk-next"),
-                (&["{"][..], "diff.hunk-previous"),
+                (&["}"][..], HunkMotion::Next.id()),
+                (&["{"][..], HunkMotion::Previous.id()),
             ] {
                 registry.binding("git-diff-editor", mode, keys, command);
             }
@@ -634,8 +643,8 @@ impl BuiltinPlugins {
             (vec!["C-u"], "diff.page-half-up"),
             (vec!["e"], "diff.edit-source"),
             (vec!["g", "f"], "preview.open-source"),
-            (vec!["}"], "diff.hunk-next"),
-            (vec!["{"], "diff.hunk-previous"),
+            (vec!["}"], HunkMotion::Next.id()),
+            (vec!["{"], HunkMotion::Previous.id()),
             (vec!["Esc"], "diff.cancel-range-selection"),
         ] {
             registry.binding("diff", "normal", &keys, command);

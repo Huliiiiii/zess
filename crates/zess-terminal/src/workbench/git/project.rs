@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Instant};
 
-use zess_plugin::{StatusContent, StatusContext, StatusPosition};
+use zess_plugin::{HunkMotion, StatusContent, StatusContext, StatusPosition};
 use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 
 use super::*;
@@ -37,6 +37,16 @@ struct SectionLoading<'a> {
 pub(super) enum ProjectRead {
     Active,
     Viewport,
+    Hunk,
+}
+
+struct HunkJump {
+    motion: HunkMotion,
+    file: usize,
+    baseline: bool,
+    from_cursor: bool,
+    remaining: usize,
+    destination: Option<(usize, usize)>,
 }
 
 pub(super) struct ProjectDiff {
@@ -54,6 +64,7 @@ pub(super) struct ProjectDiff {
     // The cursor can stay away from the viewport while reading with the mouse wheel.
     cursor: Option<SectionPosition>,
     enter_row: Option<SectionEntry>,
+    hunk_jump: Option<HunkJump>,
     drag_file: Option<usize>,
 }
 
@@ -73,6 +84,7 @@ impl ProjectDiff {
             area: None,
             cursor: None,
             enter_row: None,
+            hunk_jump: None,
             drag_file: None,
         }
     }
@@ -146,6 +158,7 @@ impl ProjectDiff {
     }
 
     fn jump(&mut self, file: usize) {
+        self.hunk_jump = None;
         self.active = file;
         self.set_top(SectionPosition { file, row: 0 });
         self.cursor = None;
@@ -157,6 +170,7 @@ impl ProjectDiff {
         if self.side == side && self.files == files {
             return;
         }
+        self.hunk_jump = None;
         let previous_active = self.files.get(self.active).cloned();
         let previous_top = self.files.get(self.top.file).cloned();
         let same_side = self.side == side;
@@ -185,6 +199,11 @@ impl ProjectDiff {
         } else {
             self.jump(active);
         }
+    }
+
+    pub(super) fn invalidate_comparisons(&mut self) {
+        self.hunk_jump = None;
+        self.revision += 1;
     }
 
     fn effective_layout(&self) -> Layout {
@@ -239,6 +258,7 @@ impl ProjectDiff {
     }
 
     fn scroll(&mut self, delta: isize, documents: &Documents) {
+        self.hunk_jump = None;
         if self.files.is_empty() {
             return;
         }
@@ -400,6 +420,97 @@ impl ProjectDiff {
             return None;
         }
         Some(key.1)
+    }
+
+    fn begin_hunk_jump(
+        &mut self,
+        motion: HunkMotion,
+        sidebar_count: Option<usize>,
+        documents: &mut Documents,
+    ) {
+        if self.files.is_empty() {
+            return;
+        }
+        let mut baseline = false;
+        let count = sidebar_count.unwrap_or_else(|| {
+            self.active_editor_mut().map_or(1, |editor| {
+                baseline = editor.active_baseline().is_some();
+                editor.take_hunk_count(documents)
+            })
+        });
+        let file = match motion {
+            HunkMotion::First => 0,
+            HunkMotion::Last => self.files.len() - 1,
+            _ => self.active,
+        };
+        self.hunk_jump = Some(HunkJump {
+            motion,
+            file,
+            baseline,
+            from_cursor: !motion.is_edge(),
+            remaining: if motion.is_edge() { 1 } else { count },
+            destination: None,
+        });
+    }
+
+    fn advance_hunk_jump(&mut self, documents: &mut Documents) -> bool {
+        let Some(mut jump) = self.hunk_jump.take() else {
+            return false;
+        };
+        while jump.remaining > 0 {
+            if self.needed(jump.file).is_some() {
+                self.hunk_jump = Some(jump);
+                return false;
+            }
+            if let Some(editor) = self.editor(jump.file) {
+                let Some(mut lines) =
+                    editor.hunk_lines(documents, jump.motion, jump.baseline, jump.from_cursor)
+                else {
+                    self.hunk_jump = Some(jump);
+                    return false;
+                };
+                while jump.remaining > 0 {
+                    let line = if jump.motion.forward() {
+                        lines.next()
+                    } else {
+                        lines.next_back()
+                    };
+                    let Some(line) = line else {
+                        break;
+                    };
+                    jump.destination = Some((jump.file, line));
+                    jump.remaining -= 1;
+                }
+            }
+            let next = if jump.motion.forward() {
+                (jump.file + 1 < self.files.len()).then_some(jump.file + 1)
+            } else {
+                jump.file.checked_sub(1)
+            };
+            let Some(file) = next else {
+                break;
+            };
+            jump.file = file;
+            jump.from_cursor = false;
+        }
+        let Some((file, line)) = jump.destination else {
+            return false;
+        };
+        let Some(editor) = self
+            .editor_mut(file)
+            .filter(|editor| editor.section_layout_ready(documents))
+        else {
+            return false;
+        };
+        editor
+            .goto_hunk_line(documents, jump.baseline, line)
+            .expect("the hunk came from a loaded document");
+        if file != self.active {
+            self.jump(file);
+        }
+        self.enter_row = None;
+        self.cursor = None;
+        true
     }
 
     fn viewport_read(&self, documents: &Documents) -> Option<DiffTarget> {
@@ -626,6 +737,7 @@ impl ProjectDiff {
             MouseKind::ScrollUp => self.scroll(-distance, documents),
             MouseKind::ScrollDown => self.scroll(distance, documents),
             MouseKind::Press | MouseKind::DoubleClick if !self.files.is_empty() => {
+                self.hunk_jump = None;
                 let y = usize::from(event.row) - area.y;
                 if y < area.height.saturating_sub(1) {
                     let position = self.shifted(
@@ -665,6 +777,41 @@ impl ProjectDiff {
 }
 
 impl Workbench {
+    pub(super) fn cancel_git_project_hunk_jump(&mut self) {
+        if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) {
+            project.hunk_jump = None;
+        }
+    }
+
+    pub(super) fn poll_git_project_hunk_jump(&mut self) -> bool {
+        if !self.active_git_project() && !self.git_sidebar_focused() {
+            self.cancel_git_project_hunk_jump();
+            return false;
+        }
+        let moved = self
+            .git
+            .as_mut()
+            .and_then(|git| git.project.as_mut())
+            .is_some_and(|project| project.advance_hunk_jump(&mut self.documents));
+        if moved {
+            self.focus_git_project_editor();
+            self.sync_git_project_sidebar();
+            self.activate_git_project();
+        } else {
+            self.read_git_project(ProjectRead::Hunk);
+        }
+        moved
+    }
+
+    pub(super) fn begin_git_project_hunk_jump(&mut self, motion: HunkMotion) {
+        let sidebar_count = self
+            .git_sidebar_focused()
+            .then(|| std::mem::take(&mut self.page_count).value().unwrap_or(1));
+        if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) {
+            project.begin_hunk_jump(motion, sidebar_count, &mut self.documents);
+            self.poll_git_project_hunk_jump();
+        }
+    }
     pub(super) fn open_git_project_symbols(&mut self, state: &SessionSnapshot) -> Result<()> {
         anyhow::ensure!(
             self.git_sidebar_focused() || self.active_git_project(),
@@ -778,6 +925,10 @@ impl Workbench {
         };
         let target = match scope {
             ProjectRead::Active => project.needed(project.active),
+            ProjectRead::Hunk => project
+                .hunk_jump
+                .as_ref()
+                .and_then(|jump| project.needed(jump.file)),
             ProjectRead::Viewport if matches!(git.query, ComparisonQuery::Idle) => {
                 project.viewport_read(&self.documents)
             }

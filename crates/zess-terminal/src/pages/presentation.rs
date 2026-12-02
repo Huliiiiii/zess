@@ -318,9 +318,12 @@ impl DiffPreview {
         let index = self.diff.index(self.presentation);
         let mut selection = self.patch_selection_at_cursor();
         match name {
-            "diff.move-next" | "diff.move-previous" | "diff.hunk-next" | "diff.hunk-previous" => {
+            name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
+                selection.move_hunk(index, motion, count);
+            }
+            "diff.move-next" | "diff.move-previous" => {
                 for _ in 0..count.max(1) {
-                    selection.move_by(index, name.ends_with("next"), name.starts_with("diff.hunk"));
+                    selection.move_by(index, name.ends_with("next"), false);
                 }
             }
             "diff.goto-first" | "diff.goto-last" => {

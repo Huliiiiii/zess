@@ -3629,7 +3629,10 @@ impl Session {
                 .map(|theme| theme.name().to_owned())
                 .collect(),
         );
-        for (alias, name) in commands::ALIASES {
+        for (alias, name) in commands::ALIASES
+            .iter()
+            .chain(zess_plugin::HunkMotion::ALIASES)
+        {
             runtime.register_command_alias(alias, name);
         }
         self.builtins.register(&mut runtime);

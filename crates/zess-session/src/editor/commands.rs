@@ -1,4 +1,5 @@
 use super::*;
+use zess_plugin::HunkMotion;
 
 macro_rules! native_commands {
     ($kind:ident, $table:ident, { $( $variant:ident => ($id:literal, $description:literal) ),+ $(,)? }) => {
@@ -105,8 +106,6 @@ native_commands!(PreviewCommand, PREVIEW_COMMANDS, {
     DiffCancelRangeSelection => ("diff.cancel-range-selection", "Cancel diff range selection"),
     DiffSelectHunk => ("diff.select-hunk", "Select current change block"),
     DiffApplySelection => ("diff.apply-selection", "Stage / unstage selected diff lines"),
-    DiffHunkNext => ("diff.hunk-next", "Next change block"),
-    DiffHunkPrevious => ("diff.hunk-previous", "Previous change block"),
     DiffEditSource => ("diff.edit-source", "Edit source at this line"),
     DiffToggleText => ("diff.toggle-text", "Switch between formatted diff and source text"),
     MoveLeft => ("preview.move-left", "Scroll preview left"),
@@ -153,15 +152,19 @@ const COUNT_COMMANDS: &[(u8, &str, &str)] = &[
 ];
 
 pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
-    EDITOR_COMMANDS.iter().copied().filter(|(id, _)| {
-        !matches!(
-            *id,
-            "command-prompt"
-                | "key-sequence-cancel"
-                | "browser.open-source"
-                | "workspace.search.close"
-        )
-    })
+    EDITOR_COMMANDS
+        .iter()
+        .copied()
+        .filter(|(id, _)| {
+            !matches!(
+                *id,
+                "command-prompt"
+                    | "key-sequence-cancel"
+                    | "browser.open-source"
+                    | "workspace.search.close"
+            )
+        })
+        .chain(HunkMotion::ALL.map(|motion| (motion.id(), motion.description())))
 }
 
 pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -173,6 +176,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
         .chain(PROMPT_COMMANDS)
         .chain(TEXT_COMMANDS)
         .copied()
+        .chain(HunkMotion::ALL.map(|motion| (motion.id(), motion.description())))
         .chain(
             COUNT_COMMANDS
                 .iter()
@@ -187,6 +191,7 @@ pub(super) enum NativeAction {
     Data(DataCommand),
     Help(HelpCommand),
     Preview(PreviewCommand),
+    Hunk(HunkMotion),
     Count(u8),
     Editor(EditorCommand),
 }
@@ -211,6 +216,9 @@ impl NativeAction {
         }
         if let Some(command) = PreviewCommand::parse(name) {
             return Ok(Self::Preview(command));
+        }
+        if let Some(motion) = HunkMotion::parse(name) {
+            return Ok(Self::Hunk(motion));
         }
         if let Some(command) = EditorCommand::parse(name) {
             return Ok(Self::Editor(command));
@@ -309,6 +317,19 @@ impl Session {
                 );
                 return self.help_command(command);
             }
+            NativeAction::Hunk(motion) => {
+                let view = self.client_state.views.get_mut(&origin).unwrap();
+                let count = std::mem::take(&mut view.count).value().unwrap_or(1);
+                if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
+                    view.location.diff_selection.move_hunk(
+                        diff.index(view.location.diff_presentation),
+                        motion,
+                        count,
+                    );
+                    view.location.scroll_mode = ScrollMode::FollowSelection;
+                }
+                return Ok(());
+            }
             NativeAction::Preview(command) => {
                 if origin != self.client_state.focus
                     && matches!(
@@ -337,8 +358,6 @@ impl Session {
                     }
                     PreviewCommand::DiffSelectHunk => self.select_diff_hunk(origin),
                     PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin),
-                    PreviewCommand::DiffHunkNext => self.move_diff(origin, true, true),
-                    PreviewCommand::DiffHunkPrevious => self.move_diff(origin, false, true),
                     PreviewCommand::DiffEditSource => self.edit_diff_source(origin),
                     PreviewCommand::DiffToggleText => {
                         bail!("switching diff presentation requires a terminal preview")

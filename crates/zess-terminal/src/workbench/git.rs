@@ -374,7 +374,7 @@ impl Workbench {
             return;
         };
         if let Some(project) = &mut git.project {
-            project.revision += 1;
+            project.invalidate_comparisons();
             self.read_git_project(ProjectRead::Active);
             return;
         }
@@ -445,7 +445,8 @@ impl Workbench {
             .comparison
             .as_mut()
             .is_some_and(|editor| editor.poll_comparison(&self.documents));
-        project_changed || comparison_changed
+        let hunk_changed = self.poll_git_project_hunk_jump();
+        project_changed || comparison_changed || hunk_changed
     }
 
     fn open_git_comparison(
@@ -688,6 +689,13 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
+        if let Some(motion) = zess_plugin::HunkMotion::parse(name)
+            && (self.git_sidebar_focused() || self.active_git_project())
+        {
+            self.begin_git_project_hunk_jump(motion);
+            return Ok(true);
+        }
+        self.cancel_git_project_hunk_jump();
         match name {
             "git-project-symbols" => {
                 self.open_git_project_symbols(state)?;
@@ -888,11 +896,8 @@ impl Workbench {
                     request,
                 }));
             }
-            "diff.hunk-next" | "diff.hunk-previous" => {
-                if comparison.active_baseline().is_some() {
-                    comparison.focus_other_side();
-                }
-                comparison.move_hunk(name == "diff.hunk-next", &mut self.documents)?;
+            name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
+                comparison.move_hunk(motion, &mut self.documents)?;
             }
             "git-diff.focus-other-side" => comparison.focus_other_side(),
             "write" | "write-quit" | "reload" if comparison.active_baseline().is_some() => {
