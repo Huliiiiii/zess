@@ -142,6 +142,20 @@ fn outline_and_staging_keys_follow_the_focused_buffer() {
     let outline_alias = ["space".into(), "o".into()];
     let apply = ["space".into(), "a".into()];
     for mode in ["normal", "select"] {
+        for (key, command) in [
+            ("a", "git.sidebar.apply-files"),
+            ("s", "git.sidebar.stage"),
+            ("u", "git.sidebar.unstage"),
+            ("Tab", "git.sidebar.toggle-comparison"),
+        ] {
+            assert!(
+                matches!(
+                    keymap.resolve(&["global", "data", "git-sidebar"], mode, &[key.into()]),
+                    KeyResolution::Command(resolved) if resolved == command
+                ),
+                "{mode}: {key} should invoke {command}"
+            );
+        }
         let text = ["global", "text"];
         for scopes in [
             &text[..],

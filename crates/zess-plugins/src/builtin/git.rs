@@ -1488,54 +1488,60 @@ impl BufferPlugin for Git {
     fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
         let event = Event::parse(&input.event);
         let sidebar = self.page == Page::Sidebar;
-        let pending_mutation = if self.page == Page::Changes || sidebar {
-            match event {
-                Event::Ignore | Event::Exclude if !sidebar => {
-                    Some(PendingMutation::Ignore(IgnoreRequest {
-                        destination: if event == Event::Ignore {
-                            IgnoreDestination::Repository
-                        } else {
-                            IgnoreDestination::Local
-                        },
-                        paths: selected_paths(&input.selection)?,
-                    }))
-                }
-                Event::Stage | Event::Unstage | Event::Discard
-                    if !sidebar || event != Event::Discard =>
-                {
-                    Some(PendingMutation::Files {
-                        operation: match event {
-                            Event::Stage => FileMutation::Stage,
-                            Event::Unstage => FileMutation::Unstage,
-                            Event::Discard => FileMutation::Discard,
-                            _ => unreachable!(),
-                        },
-                        paths: if sidebar {
-                            let requested_side = if event == Event::Stage {
-                                DiffSide::Unstaged
-                            } else {
-                                DiffSide::Staged
-                            };
-                            let ids = if input.selection.selected.is_empty() {
-                                input.selection.primary.as_slice()
-                            } else {
-                                input.selection.selected.as_slice()
-                            };
-                            ids.iter()
-                                .filter_map(|id| sidebar_file(id))
-                                .filter(|(side, _)| *side == requested_side)
-                                .map(|(_, path)| SelectedPath {
-                                    path: path.into(),
-                                    directory: false,
-                                })
-                                .collect()
-                        } else {
-                            selected_paths(&input.selection)?
-                        },
-                    })
-                }
-                _ => None,
+        let selection = &input.selection;
+        let selected_files = || {
+            let ids = if selection.selected.is_empty() {
+                selection.primary.as_slice()
+            } else {
+                selection.selected.as_slice()
+            };
+            ids.iter().filter_map(|id| sidebar_file(id))
+        };
+        let operation = match (self.page, event) {
+            (Page::Changes | Page::Sidebar, Event::Stage) => Some(FileMutation::Stage),
+            (Page::Changes | Page::Sidebar, Event::Unstage) => Some(FileMutation::Unstage),
+            (Page::Changes, Event::Discard) => Some(FileMutation::Discard),
+            (Page::Sidebar, Event::ApplyFiles) => {
+                let (side, _) = selection
+                    .primary
+                    .as_deref()
+                    .and_then(sidebar_file)
+                    .or_else(|| selected_files().next())
+                    .context("Select a Git file to stage or unstage")?;
+                Some(match side {
+                    DiffSide::Unstaged => FileMutation::Stage,
+                    DiffSide::Staged => FileMutation::Unstage,
+                })
             }
+            _ => None,
+        };
+        let pending_mutation = if let Some(operation) = operation {
+            let paths = if sidebar {
+                let requested_side = if operation == FileMutation::Stage {
+                    DiffSide::Unstaged
+                } else {
+                    DiffSide::Staged
+                };
+                selected_files()
+                    .filter(|(side, _)| *side == requested_side)
+                    .map(|(_, path)| SelectedPath {
+                        path: path.into(),
+                        directory: false,
+                    })
+                    .collect()
+            } else {
+                selected_paths(selection)?
+            };
+            Some(PendingMutation::Files { operation, paths })
+        } else if self.page == Page::Changes && matches!(event, Event::Ignore | Event::Exclude) {
+            Some(PendingMutation::Ignore(IgnoreRequest {
+                destination: if event == Event::Ignore {
+                    IgnoreDestination::Repository
+                } else {
+                    IgnoreDestination::Local
+                },
+                paths: selected_paths(selection)?,
+            }))
         } else {
             None
         };
