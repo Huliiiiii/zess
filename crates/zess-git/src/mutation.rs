@@ -288,8 +288,7 @@ impl FileMutationPlan {
                 let args: &[&str] = match operation {
                     IndexMutation::Stage => &["add", "-A"],
                     IndexMutation::Unstage => {
-                        let head = repository.git(&["rev-parse", "--verify", "HEAD"], execution)?;
-                        if head.status.success() {
+                        if repository.head_oid(execution)?.is_some() {
                             &["reset", "--quiet", "HEAD"]
                         } else {
                             &[

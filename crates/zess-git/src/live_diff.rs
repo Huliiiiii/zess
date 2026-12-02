@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use imara_diff::{Algorithm, Diff, InternedInput};
 use serde::{Deserialize, Serialize};
 
-use crate::{Execution, Repository, commit_oid};
+use crate::{Execution, Repository, commit_oid, git_query_output};
 
 #[cfg(test)]
 mod tests;
@@ -304,20 +304,8 @@ impl Repository {
         if let Some(entry) = &index.entry {
             return Ok(entry.mode.clone());
         }
-        let command = self.live_diff_command(
-            root,
-            &index.index,
-            &[
-                "--literal-pathspecs",
-                "check-ignore",
-                "-q",
-                "--",
-                &index.path,
-            ],
-        );
-        let output = execution.output(&command)?;
         ensure!(
-            output.status.code() == Some(1),
+            !self.is_ignored(root, &index.path, execution)?,
             "cannot stage an ignored file"
         );
         let metadata = self.file_system.symlink_metadata(document)?;
@@ -332,7 +320,7 @@ impl Repository {
                     &["config", "--type=bool", "--get", "core.filemode"],
                 );
                 let output = execution.output(&command)?;
-                if output.stdout != b"false\n" {
+                if git_query_output(output, "git config core.filemode")?.as_deref() != Some(b"false\n") {
                     return Ok("100755".into());
                 }
             }
@@ -375,9 +363,20 @@ impl Repository {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("copy Git index"),
         }
-        let command = self.live_diff_command(root, &index, &["update-index", "-z", "--index-info"]);
-        let input = format!("{} {}\t{}\0", entry.mode, entry.oid, expected.path);
-        let output = execution.output_mutation(&command, input.as_bytes())?;
+        // --cacheinfo without --replace preserves indexed paths that overlap this path.
+        let command = self.live_diff_command(
+            root,
+            &index,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &entry.mode,
+                &entry.oid,
+                &expected.path,
+            ],
+        );
+        let output = execution.output_mutation(&command, &[])?;
         ensure!(
             output.status.success(),
             "git update-index: {}",
