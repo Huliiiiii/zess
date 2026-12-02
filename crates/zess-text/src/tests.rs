@@ -340,6 +340,85 @@ fn command_count_applies_to_text_movement_and_is_consumed() {
 }
 
 #[test]
+fn paragraph_motion_counts_boundaries_and_extends_the_anchor_in_select_mode() {
+    let mut buffer = TextBuffer::new("one\n\ntwo\n\nthree\n");
+    buffer.push_command_count(1, 2);
+    buffer.execute(1, TextCommand::GotoNextParagraph).unwrap();
+    assert_eq!(buffer.view(1).selection().primary(), Range::new(0, 10));
+    assert_eq!(buffer.view(1).text_mode(), TextMode::Normal);
+    assert!(buffer.view(1).command_count().is_empty());
+
+    buffer.goto_line(1, 2);
+    buffer.execute(1, TextCommand::SelectMode).unwrap();
+    buffer
+        .execute(1, TextCommand::GotoPreviousParagraph)
+        .unwrap();
+    assert_eq!(buffer.view(1).selection().primary(), Range::new(6, 0));
+    assert_eq!(buffer.view(1).text_mode(), TextMode::Select);
+}
+
+#[test]
+fn adding_newlines_uses_each_selected_line_range_and_preserves_selection_mode() {
+    for (command, expected_text, expected_ranges) in [
+        (
+            TextCommand::AddNewlineAbove,
+            "\r\n\r\n  aa\r\n  bb\r\n\r\n\r\n  cc",
+            [Range::new(6, 14), Range::new(22, 23)],
+        ),
+        (
+            TextCommand::AddNewlineBelow,
+            "  aa\r\n  bb\r\n\r\n\r\n  cc\r\n\r\n",
+            [Range::new(2, 10), Range::new(18, 19)],
+        ),
+    ] {
+        let mut buffer = TextBuffer::new("  aa\r\n  bb\r\n  cc");
+        buffer.set_selections(
+            1,
+            &[
+                Cursor {
+                    row: 1,
+                    column: 3,
+                    anchor_row: 0,
+                    anchor_column: 2,
+                },
+                Cursor {
+                    row: 2,
+                    column: 2,
+                    anchor_row: 2,
+                    anchor_column: 2,
+                },
+            ],
+            1,
+        );
+        buffer.execute(1, TextCommand::SelectMode).unwrap();
+        buffer.push_command_count(1, 2);
+        let effect = buffer.execute(1, command).unwrap();
+        assert!(effect.changed);
+        assert_eq!(buffer.text(), expected_text);
+        assert_eq!(buffer.view(1).selection().ranges(), expected_ranges);
+        assert_eq!(buffer.view(1).selection().primary_index(), 1);
+        assert_eq!(buffer.view(1).text_mode(), TextMode::Select);
+        assert!(buffer.view(1).command_count().is_empty());
+    }
+}
+
+#[test]
+fn adding_newlines_to_a_readonly_buffer_leaves_its_text_and_selections_intact() {
+    let mut buffer = TextBuffer::new("a\nb");
+    buffer.execute(1, TextCommand::SelectAll).unwrap();
+    let selection = buffer.view(1).selection().clone();
+    buffer.set_readonly(true);
+
+    for command in [TextCommand::AddNewlineAbove, TextCommand::AddNewlineBelow] {
+        let effect = buffer.execute(1, command).unwrap();
+        assert!(!effect.changed);
+        assert_eq!(effect.message.as_deref(), Some("buffer is read-only"));
+        assert_eq!(buffer.text(), "a\nb");
+        assert_eq!(buffer.view(1).selection(), &selection);
+    }
+}
+
+#[test]
 fn horizontal_scroll_stays_at_zero_when_lines_fit_the_viewport() {
     let mut buffer = TextBuffer::new("abc\nwxyz");
 
