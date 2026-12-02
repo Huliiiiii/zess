@@ -582,7 +582,9 @@ fn comparison_reads(workbench: &Workbench) -> Vec<(u64, u64, DiffSide, DiffTarge
                     ResourceRequest::Update {
                         subscription_id,
                         input,
-                        event: ResourceEvent::OpenGitComparison { side, target },
+                        event:
+                            ResourceEvent::OpenGitComparison { side, target }
+                            | ResourceEvent::OpenGitSymbol { side, target, .. },
                     },
             } => Some((subscription_id, input.generation, side, target)),
             _ => None,
@@ -1852,7 +1854,7 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
 }
 
 #[test]
-fn selecting_a_project_symbol_loads_its_file_and_reveals_the_staged_source_line() {
+fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 6)),
@@ -1919,20 +1921,24 @@ fn selecting_a_project_symbol_loads_its_file_and_reveals_the_staged_source_line(
         .enumerate()
         .map(|(index, target)| ProjectSymbol {
             target,
+            source: zess_plugin::SymbolSourceFingerprint(
+                [u8::try_from(index).expect("the fixture document count fits the fingerprint byte");
+                    16],
+            ),
             symbol: zess_plugin::OutlineSymbol {
                 id: "function:duplicate".into(),
                 name: "duplicate".into(),
                 kind: "function_item".into(),
-                line: index * 12,
+                line: index * 11,
                 column: 0,
                 depth: 0,
             },
         })
-        .collect();
+        .collect::<Vec<_>>();
     workbench
         .apply_resource(
             ResourceUpdate {
-                kind: ResourceUpdateKind::ProjectSymbols(symbols),
+                kind: ResourceUpdateKind::ProjectSymbols(symbols.clone()),
                 subscription_id: symbols_id,
                 generation: 0,
                 document_scoped: false,
@@ -1947,7 +1953,7 @@ fn selecting_a_project_symbol_loads_its_file_and_reveals_the_staged_source_line(
         .unwrap();
     let frame = workbench.render(&state, 100, 12).unwrap();
     hit(&frame, "a.rs:1  function_item duplicate");
-    hit(&frame, "z.rs:13  function_item duplicate");
+    hit(&frame, "z.rs:12  function_item duplicate");
     workbench.pages.filter(Some(PageFilter {
         kind: FilterKind::Plain,
         text: "z.rs".into(),
@@ -1956,19 +1962,103 @@ fn selecting_a_project_symbol_loads_its_file_and_reveals_the_staged_source_line(
     let [second] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(second.2, DiffSide::Staged);
     assert_eq!(second.3.path, "z.rs");
+    let rejected = publish_git_update(
+        &mut workbench,
+        &state,
+        second.0,
+        second.1,
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Unavailable(
+            GitComparisonUnavailable::Failed {
+                message: "The source has changed".into(),
+            },
+        )),
+        Vec::new(),
+        None,
+    );
+    assert!(
+        matches!(rejected.as_slice(), [Effect::Notice(message)] if message.contains("select again"))
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("staged:a.rs")
+    );
+    let refreshed = workbench.pages.subscription().unwrap();
+    assert_ne!(refreshed, symbols_id);
+    assert!(
+        workbench
+            .pages
+            .take_requests()
+            .iter()
+            .any(|message| matches!(
+                message, ClientMessage::Resource {
+                    request: ResourceRequest::ProjectSymbols { subscription_id, .. }
+                } if *subscription_id == refreshed
+            ))
+    );
+    let mut symbols = symbols;
+    symbols[1].symbol.line = 12;
+    symbols[1].source = zess_plugin::SymbolSourceFingerprint([2; 16]);
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                kind: ResourceUpdateKind::ProjectSymbols(symbols),
+                subscription_id: refreshed,
+                generation: 0,
+                document_scoped: false,
+                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                metadata: None,
+                patch_revision: None,
+                document: None,
+                output: PluginOutput::default(),
+            },
+            &state,
+        )
+        .unwrap();
+    assert!(workbench.key("Enter", &state, 100).unwrap().is_empty());
+    let [second] = comparison_reads(&workbench).try_into().unwrap();
     let context = format!(
         "{}fn duplicate() {{}}\n{}",
         "// leading context\n".repeat(11),
         "// trailing context\n".repeat(8)
     );
-    publish_project_file(
+    publish_git_update(
         &mut workbench,
         &state,
-        &second,
-        8,
-        &format!("old z\n{context}old tail"),
-        &format!("new z\n{context}new tail"),
+        second.0,
+        second.1,
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Symbol {
+            document: GitComparisonDocument {
+                buffer_id: 8,
+                comparison: GitComparison::Staged {
+                    target: second.3,
+                    baseline: format!("old z\n{context}old tail"),
+                    patch_revision: None,
+                    hunks: Vec::new(),
+                },
+            },
+            version: 1,
+        }),
+        Vec::new(),
+        None,
     );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 8,
+                version: 1,
+                modified: false,
+                readonly: true,
+                language: Some("rust".into()),
+                path: None,
+                text: format!("new z\n{context}new tail"),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         workbench.poll_git_comparison();

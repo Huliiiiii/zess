@@ -19,7 +19,9 @@ pub use mutations::FileMutationTask;
 mod patches;
 pub use patches::{DocumentStageTask, PatchTask};
 mod project_symbols;
-pub use project_symbols::{ProjectSymbolSource, ProjectSymbolTask, SymbolSourceText};
+pub use project_symbols::{
+    ProjectSymbolSource, ProjectSymbolTask, ScannedSymbol, SymbolSourceText, SymbolValidationTask,
+};
 mod query;
 pub use query::{
     ComparisonFile, FileRead, IndexDocument, QueryPoll, QueryRequest, QueryResult, SearchCursor,

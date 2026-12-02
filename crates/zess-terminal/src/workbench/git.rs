@@ -10,7 +10,7 @@ use crate::statusline::loading_text;
 
 mod project;
 
-use project::{ProjectDiff, ProjectRead};
+use project::{ProjectDiff, ProjectRead, SymbolSelection};
 
 fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
     match reason {
@@ -27,6 +27,10 @@ enum ComparisonIntent {
     Project {
         revision: u64,
         loading_deadline: Instant,
+    },
+    Symbol {
+        revision: u64,
+        selected: SymbolSelection,
     },
 }
 
@@ -104,8 +108,13 @@ impl Sidebar {
     }
 
     fn read_comparison(&mut self, request: ComparisonRequest) {
-        self.pages
-            .open_git_comparison(request.side, request.target.clone());
+        if let ComparisonIntent::Symbol { selected, .. } = request.intent {
+            self.pages
+                .open_git_symbol(request.side, request.target.clone(), selected.source);
+        } else {
+            self.pages
+                .open_git_comparison(request.side, request.target.clone());
+        }
         self.query = ComparisonQuery::Reading(request);
     }
 }
@@ -667,6 +676,10 @@ impl Workbench {
             self.finish_git_project_read(request, revision, loading_deadline, outcome);
             return;
         }
+        if let ComparisonIntent::Symbol { revision, selected } = request.intent {
+            self.receive_git_project_symbol(request, revision, selected, outcome, effects);
+            return;
+        }
         match outcome {
             GitComparisonOutcome::Document(document) => {
                 self.open_git_comparison(document.buffer_id, document.comparison, &request, state);
@@ -674,6 +687,7 @@ impl Workbench {
             GitComparisonOutcome::Unavailable(reason) => {
                 effects.push(Effect::Notice(comparison_message(&reason).into()));
             }
+            GitComparisonOutcome::Symbol { .. } => {}
         }
     }
 
