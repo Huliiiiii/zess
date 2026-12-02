@@ -425,6 +425,7 @@ impl DiffPreview {
                         spans,
                         if matched { SELECTION_MATCH_STYLE } else { "" },
                         None,
+                        None,
                         viewport.horizontal_scroll,
                         focused
                             && self.diff.mapped_rendering()
@@ -451,6 +452,7 @@ impl DiffPreview {
                     vec![span(self.diff.display_line(i), style)],
                     style,
                     metadata.new_line.or(metadata.old_line),
+                    None,
                     viewport.horizontal_scroll,
                     focused && self.selection.contains(index, i),
                 )
@@ -978,12 +980,12 @@ impl Pane {
             Content::Diff(diff) if self.interactive && diff.text.is_some() => {
                 let text = diff.text.as_mut().unwrap();
                 let layout =
-                    DiffRowLayout::new(area.width, options, Some(diff.diff.line_number_width));
-                let change_marker_width = usize::from(layout.body_width() > 1);
+                    DiffRowLayout::new(area.width, options, Some(diff.diff.line_number_width))
+                        .with_change_gutter();
                 let body = PreviewArea {
-                    x: area.x + layout.body_start() + change_marker_width,
+                    x: area.x + layout.body_start(),
                     y: area.y + rows.len(),
-                    width: layout.body_width() - change_marker_width,
+                    width: layout.body_width(),
                     height,
                 };
                 self.text_body = Some(body);
@@ -1016,13 +1018,11 @@ impl Pane {
                     if let Some(change) = change {
                         change.paint(&mut spans, body.width);
                     }
-                    if change_marker_width > 0 {
-                        spans.insert(0, change.map_or_else(|| span(" ", ""), ChangedLine::gutter));
-                    }
                     rows.push(layout.render(
                         spans,
                         "",
                         metadata.new_line.or(metadata.old_line),
+                        change,
                         0,
                         focused && patch_selected && diff.selection.contains(&diff.diff.index, raw),
                     ));

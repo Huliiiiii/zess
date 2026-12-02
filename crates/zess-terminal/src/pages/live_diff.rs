@@ -15,7 +15,7 @@ use zess_text::{PreviewViewport, RenderResult, TextBuffer, TextEffect};
 use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
 
 use crate::documents::Documents;
-use crate::presentation::ChangedLine;
+use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, change_gutter};
 
 use super::presentation::put_rows;
 
@@ -213,18 +213,14 @@ fn header(title: &str, width: usize) -> FrameRow {
     }
 }
 
-fn number_line(row: &mut FrameRow, line: usize, gutter: usize, change: Option<ChangedLine>) {
+fn prepend_gutter(row: &mut FrameRow, line: usize, gutter: usize, change: Option<ChangedLine>) {
     if gutter == 0 {
         return;
     }
-    let digits = gutter - 2;
-    let number = span(format!("{:>digits$}", line + 1), "linenr");
-    if let Some(change) = change {
-        row.spans
-            .splice(..0, [number, change.gutter(), span(" ", "linenr")]);
-    } else {
-        row.spans.splice(..0, [number, span("  ", "linenr")]);
-    }
+    let digits = gutter - CHANGE_GUTTER_WIDTH - 1;
+    let [marker, gap] = change_gutter(change);
+    let number = span(format!("{:>digits$} ", line + 1), "linenr");
+    row.spans.splice(..0, [marker, gap, number]);
 }
 
 fn render_line(
@@ -237,11 +233,11 @@ fn render_line(
     if let Some(change) = change {
         change.paint(&mut row.spans, width - gutter);
     }
-    number_line(row, line, gutter, change);
+    prepend_gutter(row, line, gutter, change);
 }
 
 fn gutter_width(lines: usize, width: usize) -> usize {
-    let gutter = lines.to_string().len() + 2;
+    let gutter = CHANGE_GUTTER_WIDTH + lines.to_string().len() + 1;
     if gutter < width { gutter } else { 0 }
 }
 
@@ -819,7 +815,7 @@ impl Editor {
                         Some(ChangedLine::Deleted)
                     )
                 {
-                    number_line(&mut row, line, gutter, Some(ChangedLine::Deleted));
+                    prepend_gutter(&mut row, line, gutter, Some(ChangedLine::Deleted));
                 } else {
                     render_line(&mut row, line, worktree_area.width, gutter, change);
                 }

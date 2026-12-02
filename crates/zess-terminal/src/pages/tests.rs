@@ -700,8 +700,8 @@ fn the_diff_source_preview_uses_the_configured_gutter() {
     pages.apply(git_preview(pages.subscription().unwrap(), None));
 
     for (options, expected) in [
-        (json!({"gutter": false}), " before"),
-        (json!({"gutter-left-padding": 4}), "    1  before"),
+        (json!({"gutter": false}), "  before"),
+        (json!({"gutter-left-padding": 4}), "      1 before"),
     ] {
         let config = StatusConfig {
             view_options: [("diff".into(), options)].into(),

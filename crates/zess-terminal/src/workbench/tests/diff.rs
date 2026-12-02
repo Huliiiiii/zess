@@ -204,14 +204,28 @@ fn diff_styles() -> HashMap<String, TextStyle> {
     .collect()
 }
 
+fn assert_diff_gutter<'a>(frame: &'a Frame, column: u16, row: u16, role: &str) -> &'a Span {
+    let number = span_at(frame, column - 1, row);
+    assert_eq!(number.style, "linenr");
+    assert!(number.text.ends_with(' '));
+    assert!(number.text.trim().parse::<usize>().is_ok());
+
+    let gap_column = column
+        - u16::try_from(number.text.width()).expect("the fixture gutter fits the terminal width")
+        - 1;
+    let gap = span_at(frame, gap_column, row);
+    assert_eq!(gap.text, " ");
+    assert_eq!(gap.style, "linenr");
+    let marker = span_at(frame, gap_column - 1, row);
+    assert_eq!(marker.text, " ");
+    assert_eq!(marker.style, format!("{role}.gutter"));
+    marker
+}
+
 fn assert_solid_diff_line(frame: &Frame, text: &str, right: u16, role: &str) {
     let (column, row) = hit(frame, text);
     let terminal_row = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
-    let number = span_at(frame, column - 3, row);
-    assert_eq!(number.style, "linenr");
-    assert!(number.text.trim().parse::<usize>().is_ok());
-    let gutter = span_at(frame, column - 2, row);
-    assert_eq!(gutter.text, " ");
+    let gutter = assert_diff_gutter(frame, column, row, role);
     let gutter_style = crate::style::resolve_in(&format!("{role}.gutter"), &frame.styles);
     let body_style = crate::style::resolve_in(role, &frame.styles);
     assert!(gutter_style.background.is_some());
@@ -831,7 +845,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let (after_column, after_row) = hit(&split, "alpha live");
     assert_eq!(before_row, after_row);
     assert!(before_column < after_column);
-    assert_solid_diff_line(&split, "alpha base", after_column - 4, "diff.deleted");
+    assert_solid_diff_line(&split, "alpha base", after_column - 5, "diff.deleted");
     assert_solid_diff_line(&split, "alpha live", split.width, "diff.added");
     workbench
         .command(
@@ -1546,7 +1560,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     let (after_column, after_row) = hit(&split, "after");
     assert!(before_column < after_column);
     assert_eq!(before_row, after_row);
-    assert_solid_diff_line(&split, "-before", after_column - 5, "diff.deleted");
+    assert_solid_diff_line(&split, "-before", after_column - 6, "diff.deleted");
     assert_solid_diff_line(&split, "+after", split.width, "diff.added");
     let (last_column, last_row) = hit(&split, "last");
     assert_eq!(last_column + 1, after_column);
@@ -1705,9 +1719,7 @@ fn clicking_a_change_in_the_source_preview_keeps_its_whole_block_selected() {
     );
     for (text, role) in [("before", "diff.deleted"), ("after   ␛", "diff.added")] {
         let (column, row) = hit(&frame, text);
-        let gutter = span_at(&frame, column - 1, row);
-        assert_eq!(gutter.text, " ");
-        assert_eq!(gutter.style, format!("{role}.gutter"));
+        assert_diff_gutter(&frame, column, row, role);
         assert_eq!(span_at(&frame, column, row).style, role);
         assert_eq!(span_at(&frame, frame.width - 2, row).style, role);
     }
