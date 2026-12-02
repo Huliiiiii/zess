@@ -8,8 +8,13 @@ use std::{
     thread,
 };
 
-use helix_core::{ChangeSet, Language, Rope, indent::IndentStyle, syntax::Syntax};
+use helix_core::{
+    ChangeSet, Language, Rope, RopeSlice, Selection, indent::IndentStyle, movement::Direction,
+    syntax::Syntax,
+};
 use zess_plugin::OutlineSymbol;
+
+use crate::SyntaxObject;
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +23,8 @@ pub(crate) mod config;
 mod helix;
 
 pub use helix::HelixSyntaxProvider;
+
+pub(crate) const SYNTAX_UNAVAILABLE: &str = "Syntax tree is unavailable in the current buffer";
 
 /// Owns language resources, grammar loading, and syntax queries.
 ///
@@ -49,6 +56,15 @@ pub trait SyntaxProvider: Send + Sync {
         range: Range<usize>,
     ) -> Vec<(Range<usize>, usize)>;
     fn outline(&self, syntax: &Syntax, rope: &Rope) -> Vec<OutlineSymbol>;
+    fn move_to_text_object(
+        &self,
+        syntax: &Syntax,
+        text: RopeSlice<'_>,
+        range: helix_core::Range,
+        capture: &str,
+        direction: Direction,
+        count: usize,
+    ) -> helix_core::Range;
     fn scopes(&self) -> Arc<Vec<String>>;
 }
 
@@ -281,8 +297,7 @@ impl LanguageAttachment {
         }
     }
 
-    /// Explicit syntax-dependent commands need the current tree to finish the operation.
-    pub(crate) fn syntax_for_command(&mut self, rope: &Rope) -> Option<&Syntax> {
+    fn prepare_command_syntax(&mut self, rope: &Rope) {
         self.receive();
         if !self.finished() {
             let work =
@@ -293,7 +308,51 @@ impl LanguageAttachment {
                 };
             self.syntax = work.run(self.provider.as_ref(), self.language, rope).into();
         }
+    }
+
+    /// Explicit syntax-dependent commands need the current tree to finish the operation.
+    pub(crate) fn syntax_for_command(&mut self, rope: &Rope) -> Option<&Syntax> {
+        self.prepare_command_syntax(rope);
         self.ready_syntax()
+    }
+
+    pub(crate) fn move_to_text_object(
+        &mut self,
+        rope: &Rope,
+        selection: &Selection,
+        object: SyntaxObject,
+        direction: Direction,
+        count: usize,
+        extend: bool,
+    ) -> Result<Selection, String> {
+        self.prepare_command_syntax(rope);
+        let syntax = self.ready_syntax().ok_or_else(|| {
+            self.error().map_or_else(
+                || SYNTAX_UNAVAILABLE.into(),
+                |error| format!("{SYNTAX_UNAVAILABLE}: {error}"),
+            )
+        })?;
+        let text = rope.slice(..);
+        let capture = object.capture_name();
+        let selection = selection.clone().transform(|range| {
+            let destination = self
+                .provider
+                .move_to_text_object(syntax, text, range, capture, direction, count);
+            if destination == range {
+                return range;
+            }
+            if extend {
+                let head = if destination.head < range.anchor {
+                    destination.anchor
+                } else {
+                    destination.head
+                };
+                helix_core::Range::new(range.anchor, head)
+            } else {
+                destination.with_direction(direction)
+            }
+        });
+        Ok(selection.ensure_invariants(text))
     }
 
     pub(crate) fn update(&mut self, old: &Rope, changes: &ChangeSet) {

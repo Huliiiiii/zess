@@ -1592,6 +1592,72 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
 }
 
 #[test]
+fn project_diff_navigates_syntax_objects_on_the_focused_source_side() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["note.rs"],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        8,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline: index_snapshot(&read.3.path, &"a".repeat(40), "\nfn previous() {}\n"),
+        },
+    );
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 8,
+                version: 1,
+                modified: false,
+                readonly: false,
+                language: Some("rust".into()),
+                path: None,
+                text: "\nfn current() {}\n".into(),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    workbench.render(&state, 100, 12).unwrap();
+
+    for (baseline, expected) in [(false, "fn current() {}"), (true, "fn previous() {}")] {
+        assert_eq!(workbench.active_git_baseline().is_some(), baseline);
+        command(&mut workbench, &state, "text.goto-file-start");
+        command(&mut workbench, &state, "text.goto-next-function");
+        command(&mut workbench, &state, "text.yank");
+        let mut document = workbench.documents.draft("");
+        document.execute(1, TextCommand::PasteBefore).unwrap();
+        assert_eq!(document.text(), expected);
+        command(&mut workbench, &state, "git-diff.focus-other-side");
+    }
+}
+
+#[test]
 fn project_diff_text_object_hints_follow_the_focused_source_side() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {

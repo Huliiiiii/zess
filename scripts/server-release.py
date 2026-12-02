@@ -77,7 +77,7 @@ def runtime_files(binary, extension):
         Path("queries/NOTICE"),
         *queries,
     ]
-    for query in ("highlights.scm", "tags.scm"):
+    for query in ("highlights.scm", "tags.scm", "textobjects.scm"):
         if Path("queries/rust") / query not in queries:
             raise ValueError(f"Cargo runtime is missing the Rust query {query}")
     for path in files:
@@ -186,6 +186,7 @@ def smoke_windows_client(destination, version):
             "queries/NOTICE",
             "queries/rust/highlights.scm",
             "queries/rust/tags.scm",
+            "queries/rust/textobjects.scm",
             "grammars/LICENSE-rust",
         ):
             if not (runtime / relative_path).stat().st_size:

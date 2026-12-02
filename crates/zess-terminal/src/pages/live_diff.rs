@@ -1,5 +1,6 @@
 use std::{
     ops::{Range, RangeInclusive},
+    path::Path,
     sync::mpsc,
     thread,
 };
@@ -315,7 +316,16 @@ impl Editor {
         source: Source,
         baseline: &str,
     ) -> Self {
-        let mut index = TextBuffer::new(baseline);
+        let mut index = target.as_ref().map_or_else(
+            || TextBuffer::new(baseline),
+            |target| {
+                let path = match source {
+                    Source::Worktree(_) => &target.path,
+                    Source::Staged { .. } => target.original_path.as_ref().unwrap_or(&target.path),
+                };
+                TextBuffer::new_remote_preview(baseline, Path::new(path))
+            },
+        );
         index.set_readonly(true);
         index.ensure_view(BASELINE_VIEW);
         Self {
@@ -467,11 +477,11 @@ impl Editor {
     }
 
     pub(crate) fn poll_comparison(&mut self, documents: &Documents) -> bool {
+        let mut changed = self.index.poll_syntax();
         let Some(document) = documents.text(self.pane.buffer_id) else {
-            return false;
+            return changed;
         };
         let version = document.version();
-        let mut changed = false;
         if let Some(receiver) = &self.comparing {
             match receiver.try_recv() {
                 Ok((compared_version, changes)) => {
@@ -485,7 +495,7 @@ impl Editor {
                     );
                     changed = true;
                 }
-                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Empty) => return changed,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.comparing = None;
                 }

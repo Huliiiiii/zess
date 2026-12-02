@@ -2051,6 +2051,63 @@ fn rust_highlighting_and_outline_use_the_runtime() {
 }
 
 #[test]
+fn syntax_object_motions_apply_the_count_to_each_selection_and_extend_in_select_mode() {
+    let source = "\nfn one() {}\n\nfn two() {}\n\nfn three() {}\n\nfn four() {}\n\n";
+    let mut buffer = TextBuffer::new_with_path(source, Path::new("motional.rs"));
+    let first = 0;
+    let second = source.find("\n\nfn three").unwrap() + 1;
+    buffer
+        .restore_view(
+            1,
+            &[
+                zess_protocol::TextRange {
+                    anchor: first,
+                    head: first,
+                },
+                zess_protocol::TextRange {
+                    anchor: second,
+                    head: second,
+                },
+            ],
+            1,
+            "normal",
+            0,
+            0,
+        )
+        .unwrap();
+    buffer.push_command_count(1, 2);
+    let effect = buffer
+        .execute_command(1, "text.goto-next-function")
+        .unwrap();
+    assert_eq!(effect.message, None);
+    assert_eq!(buffer.view(1).command_count().value(), None);
+    let selection = buffer.view(1).selection();
+    let fragments = selection
+        .fragments(buffer.rope.slice(..))
+        .collect::<Vec<_>>();
+    assert_eq!(fragments, ["fn two() {}", "fn four() {}"]);
+    assert_eq!(selection.primary_index(), 1);
+
+    buffer.goto_line(1, 8);
+    buffer.execute(1, TextCommand::SelectMode).unwrap();
+    let anchor = buffer.view(1).selection().primary().anchor;
+    buffer
+        .execute_command(1, "text.goto-previous-function")
+        .unwrap();
+    assert_eq!(
+        buffer.view(1).selection().primary(),
+        Range::new(anchor, source.find("fn four()").unwrap())
+    );
+
+    let selection = buffer.view(1).selection().clone();
+    let effect = buffer
+        .execute_command(1, "text.goto-next-xml-element")
+        .unwrap();
+    assert_eq!(effect.message, None);
+    assert_eq!(buffer.view(1).selection(), &selection);
+}
+
+#[test]
 fn missing_runtime_keeps_text_editable() {
     if std::env::var_os("ZESS_TEST_MISSING_RUNTIME").is_some() {
         let mut buffer = TextBuffer::new_with_path("\nfn original() {}\n", Path::new("missing.rs"));
@@ -2066,6 +2123,15 @@ fn missing_runtime_keeps_text_editable() {
         );
         assert!(buffer.syntax_error().is_some());
         assert!(buffer.outline().is_empty());
+        let effect = buffer
+            .execute_command(1, "text.goto-next-function")
+            .unwrap();
+        assert!(
+            effect
+                .message
+                .unwrap()
+                .contains(buffer.syntax_error().unwrap())
+        );
         buffer.execute(1, TextCommand::Insert).unwrap();
         for ch in "hello".chars() {
             buffer.input_text(1, &ch.to_string()).unwrap();

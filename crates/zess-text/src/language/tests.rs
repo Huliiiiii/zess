@@ -61,6 +61,18 @@ impl SyntaxProvider for UnavailableSyntax {
         unreachable!()
     }
 
+    fn move_to_text_object(
+        &self,
+        _syntax: &Syntax,
+        _text: RopeSlice<'_>,
+        _range: helix_core::Range,
+        _capture: &str,
+        _direction: Direction,
+        _count: usize,
+    ) -> helix_core::Range {
+        unreachable!()
+    }
+
     fn scopes(&self) -> Arc<Vec<String>> {
         Arc::new(Vec::new())
     }
@@ -131,6 +143,19 @@ impl SyntaxProvider for ControlledSyntax {
 
     fn outline(&self, syntax: &Syntax, rope: &Rope) -> Vec<OutlineSymbol> {
         self.catalog.outline(syntax, rope)
+    }
+
+    fn move_to_text_object(
+        &self,
+        syntax: &Syntax,
+        text: RopeSlice<'_>,
+        range: helix_core::Range,
+        capture: &str,
+        direction: Direction,
+        count: usize,
+    ) -> helix_core::Range {
+        self.catalog
+            .move_to_text_object(syntax, text, range, capture, direction, count)
     }
 
     fn scopes(&self) -> Arc<Vec<String>> {
