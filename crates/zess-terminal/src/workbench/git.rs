@@ -833,8 +833,12 @@ impl Workbench {
             return Ok(false);
         };
         match name {
-            "diff.apply-selection" => comparison.stage(&mut self.documents)?,
-            "git-diff.unstage-hunk" => {
+            "diff.apply-selection"
+                if !matches!(comparison.target(), Some((DiffSide::Staged, _))) =>
+            {
+                comparison.stage(&mut self.documents)?;
+            }
+            "diff.apply-selection" | "git-diff.unstage-hunk" => {
                 let request = comparison.staged_patch(&self.documents)?;
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
                 effects.push(Effect::Command(CommandAction::ApplyPagePatch {

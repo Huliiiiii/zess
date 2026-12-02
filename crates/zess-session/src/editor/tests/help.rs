@@ -134,6 +134,46 @@ unmap-key "git" "select" (list "space" "/")
 }
 
 #[test]
+fn outline_and_staging_keys_follow_the_focused_buffer() {
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let keymap = session.binding_catalog().keymap();
+    let outline = ["space".into(), "s".into()];
+    let outline_alias = ["space".into(), "o".into()];
+    let apply = ["space".into(), "a".into()];
+    for mode in ["normal", "select"] {
+        let text = ["global", "text"];
+        for scopes in [
+            &text[..],
+            &["global", "text", "git-gutter"],
+            &["global", "text", "git-diff-editor"],
+        ] {
+            for keys in [&outline, &outline_alias] {
+                assert!(matches!(
+                    keymap.resolve(scopes, mode, keys),
+                    KeyResolution::Command("outline")
+                ));
+            }
+        }
+        assert!(matches!(
+            keymap.resolve(&text, mode, &apply),
+            KeyResolution::Unbound
+        ));
+        for scopes in [
+            &["global", "text", "git-gutter"][..],
+            &["global", "text", "git-diff-editor"],
+            &["global", "preview", "diff", "git-diff"],
+            &["global", "text", "preview", "git-diff", "diff-text"],
+        ] {
+            assert!(matches!(
+                keymap.resolve(scopes, mode, &apply),
+                KeyResolution::Command("diff.apply-selection")
+            ));
+        }
+    }
+}
+
+#[test]
 fn git_diff_escape_uses_the_focused_editing_mode() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);

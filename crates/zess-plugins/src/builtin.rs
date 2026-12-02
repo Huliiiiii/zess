@@ -371,7 +371,7 @@ impl BuiltinPlugins {
                 &["C-w", "l"],
                 "git.sidebar.focus-editor",
             );
-            registry.binding("git-gutter", mode, &["space", "s"], "diff.apply-selection");
+            registry.binding("git-gutter", mode, &["space", "a"], "diff.apply-selection");
             registry.binding("git-gutter", mode, &["]", "g"], "diff.hunk-next");
             registry.binding("git-gutter", mode, &["[", "g"], "diff.hunk-previous");
         }
@@ -517,7 +517,7 @@ impl BuiltinPlugins {
         }
         for mode in ["normal", "select"] {
             for (keys, command) in [
-                (vec!["space", "s"], "diff.apply-selection"),
+                (vec!["space", "a"], "diff.apply-selection"),
                 (vec!["a"], "diff.toggle-selection"),
                 (vec!["}"], "diff.hunk-next"),
                 (vec!["{"], "diff.hunk-previous"),
@@ -525,7 +525,7 @@ impl BuiltinPlugins {
                 registry.binding("git-diff", mode, &keys, command);
             }
             for (keys, command) in [
-                (&["space", "s"][..], "diff.apply-selection"),
+                (&["space", "a"][..], "diff.apply-selection"),
                 (&["space", "t"][..], "diff.toggle-text"),
                 (&["}"][..], "diff.hunk-next"),
                 (&["{"][..], "diff.hunk-previous"),

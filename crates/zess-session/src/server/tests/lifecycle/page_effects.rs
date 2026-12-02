@@ -144,6 +144,156 @@ impl Client {
 }
 
 #[test]
+fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
+    use cache::{git, page_input};
+    use zess_git::{DiffSide, DiffTarget};
+    use zess_protocol::resource::{GitComparisonOutcome, ResourceEvent, ResourceUpdateKind};
+
+    let server = Server::start("keep");
+    git(&server, &["init", "--quiet"]);
+    let path = server.root.join("changed.rs");
+    fs::write(&path, "fn original() {}\n").unwrap();
+    git(&server, &["add", "changed.rs"]);
+    git(&server, &["commit", "--quiet", "-m", "baseline"]);
+    fs::write(&path, "fn original() {}\n\nfn added_symbol() {}\n").unwrap();
+
+    let (mut client, _) = Client::attach(&server, "editor");
+    let sidebar = PageId {
+        context_epoch: client.epoch,
+        sequence: 1,
+    };
+    client.subscribe(1, sidebar, "git-sidebar", "unstaged:changed.rs");
+    client.send(ClientMessage::Resource {
+        request: ResourceRequest::Update {
+            subscription_id: 1,
+            input: page_input(1, "unstaged:changed.rs"),
+            event: ResourceEvent::OpenGitComparison {
+                side: DiffSide::Unstaged,
+                target: DiffTarget {
+                    path: "changed.rs".into(),
+                    original_path: None,
+                },
+            },
+        },
+    });
+    let buffer_id = loop {
+        if let ServerMessage::Resource { update } = receive(&mut client.reader)
+            && let ResourceUpdateKind::GitComparison(outcome) = update.kind
+        {
+            let GitComparisonOutcome::Document(document) = outcome else {
+                panic!("expected a Git comparison document");
+            };
+            break document.buffer_id;
+        }
+    };
+
+    client.command(
+        1,
+        CommandAction::Invoke {
+            target: CommandTarget::Document { buffer_id },
+            name: "outline".into(),
+            argument: json!({}),
+        },
+    );
+    let OperationResult::Completed {
+        outcome:
+            CommandOutcome::ClientRequest {
+                request: HostRequest::OpenBuffer { kind, argument },
+            },
+        ..
+    } = client.result(1)
+    else {
+        panic!("outline should open from the comparison document");
+    };
+    let outline = PageId {
+        context_epoch: client.epoch,
+        sequence: 2,
+    };
+    let source = PageSource { kind, argument };
+    let input = PageInput {
+        source_buffer: Some(buffer_id),
+        selection: ItemSelection::default(),
+        ..page_input(0, "")
+    };
+    client.send(ClientMessage::Resource {
+        request: ResourceRequest::Subscribe {
+            subscription_id: 2,
+            page_id: outline,
+            clone_from: None,
+            source: source.clone(),
+            input: input.clone(),
+        },
+    });
+    let symbol = loop {
+        if let ServerMessage::Resource { update } = receive(&mut client.reader)
+            && update.subscription_id == 2
+        {
+            let display = update.output.display.expect("outline rows");
+            break display
+                .rows
+                .into_iter()
+                .find(|row| row.text.contains("added_symbol"))
+                .expect("symbol in the comparison's changed file")
+                .id;
+        }
+    };
+    client.command(
+        2,
+        CommandAction::Invoke {
+            target: CommandTarget::Page {
+                subscription_id: 2,
+                input: PageCommandInput {
+                    selection: ItemSelection {
+                        primary: Some(symbol.clone()),
+                        anchor: Some(symbol.clone()),
+                        selected: vec![symbol],
+                    },
+                    ..Default::default()
+                },
+            },
+            name: "outline.open".into(),
+            argument: json!({}),
+        },
+    );
+    assert!(matches!(
+        client.result(2),
+        OperationResult::Completed {
+            outcome: CommandOutcome::PageApplied { document: Some(document), .. },
+            ..
+        } if document.buffer_id == buffer_id && document.line == 2
+    ));
+    client.send(ClientMessage::Resource {
+        request: ResourceRequest::Release { subscription_id: 2 },
+    });
+    client.send(ClientMessage::Resource {
+        request: ResourceRequest::Subscribe {
+            subscription_id: 3,
+            page_id: outline,
+            clone_from: None,
+            source,
+            input,
+        },
+    });
+    loop {
+        if let ServerMessage::Resource { update } = receive(&mut client.reader)
+            && update.subscription_id == 3
+        {
+            assert!(
+                update
+                    .output
+                    .display
+                    .expect("retained outline rows")
+                    .rows
+                    .iter()
+                    .any(|row| row.text.contains("added_symbol"))
+            );
+            break;
+        }
+    }
+    client.detach();
+}
+
+#[test]
 fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     use super::documents::event;
     use cache::{git, page_input};
