@@ -12,8 +12,10 @@ use zess_plugin::{
 use zess_protocol::{
     ClientMessage,
     document::{DocumentRequest, DocumentSnapshot},
-    resource::{GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
-        PagePatch, ResourceEvent, ResourceRequest, ResourceUpdateKind},
+    resource::{
+        GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
+        PagePatch, ResourceEvent, ResourceRequest, ResourceUpdateKind, StagedHunk,
+    },
 };
 use zess_ui::{Display, DisplayRow, Frame, MouseKind, Span, StyleColor, TextStyle};
 
@@ -346,7 +348,13 @@ fn text_bindings(workbench: &mut Workbench) {
             argument: Value::Null,
         },
     );
+    registry.register_action(
+        "outline",
+        "Open outline buffer",
+        CommandImplementation::External(()),
+    );
     for mode in ["normal", "select"] {
+        registry.binding("text", mode, &["space", "s"], "outline");
         for (scope, keys, command) in [
             ("text", &["h"][..], "text.move-left"),
             ("text", &["l"][..], "text.move-right"),
@@ -358,6 +366,11 @@ fn text_bindings(workbench: &mut Workbench) {
             ("text", &["space", "y"][..], "text.yank-to-clipboard"),
             ("diff", &["space", "t"][..], "diff.toggle-text"),
             ("diff-text", &["space", "t"][..], "diff.toggle-text"),
+            (
+                "git-diff-editor",
+                &["space", "a"][..],
+                "diff.apply-selection",
+            ),
         ] {
             registry.register_action(command, command, CommandImplementation::Native);
             registry.binding(scope, mode, keys, command);
@@ -844,6 +857,12 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
 #[test]
 fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let state = SessionSnapshot {
+        buffers: vec![zess_protocol::BufferSummary {
+            id: 8,
+            kind: BufferKind::Text { path: None },
+            modified: false,
+            definition_supported: false,
+        }],
         styles: diff_styles(),
         editor_options: zess_plugin::EditorOptions {
             mouse: true,
@@ -894,7 +913,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
         &beta,
         8,
         "beta base\n",
-        "beta live\n",
+        "beta live\nbeta symbol\n",
     );
 
     let frame = workbench.render(&state, 100, 12).unwrap();
@@ -963,7 +982,9 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert!(comparison_reads(&workbench).is_empty());
     assert!(workbench.documents.requests().is_empty());
 
-    command(&mut workbench, &state, "diff.apply-selection");
+    for key in ["space", "a"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 8, .. }]
@@ -980,6 +1001,59 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("unstaged:beta.txt")
     );
+    assert!(workbench.key("space", &state, 100).unwrap().is_empty());
+    assert!(matches!(
+        workbench.key("s", &state, 100).unwrap().as_slice(),
+        [Effect::Command(CommandAction::Invoke {
+            target: CommandTarget::Document { buffer_id: 8 },
+            name,
+            ..
+        })] if name == "outline"
+    ));
+    workbench
+        .apply_request(
+            HostRequest::OpenBuffer {
+                kind: "outline".into(),
+                argument: Value::Null,
+            },
+            &state,
+        )
+        .unwrap();
+    assert!(
+        workbench
+            .pages
+            .take_requests()
+            .iter()
+            .any(|message| matches!(
+                message,
+                ClientMessage::Resource {
+                    request: ResourceRequest::Subscribe { source, input, .. },
+                } if source.kind == "outline" && input.source_buffer == Some(8)
+            ))
+    );
+    let (page_id, origin) = workbench.pages.command_origin().unwrap();
+    assert_ne!(workbench.documents.position(8, 1).unwrap().0, 0);
+    assert!(
+        workbench
+            .apply_page_result(
+                page_id,
+                origin,
+                Vec::new(),
+                Some(PageDocument {
+                    buffer_id: 8,
+                    line: 0,
+                    fullscreen: false,
+                    live_diff: None,
+                }),
+                &state,
+            )
+            .unwrap()
+            .is_some()
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    assert!(workbench.active_git_comparison());
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+    assert_eq!(workbench.documents.position(8, 1).unwrap().0, 0);
 }
 
 #[test]
@@ -1273,6 +1347,7 @@ fn project_diff_uses_the_index_on_both_sides_of_the_scope_switch() {
         panes: Some(DocumentPanes::new(1, 7)),
         ..Default::default()
     };
+    text_bindings(&mut workbench);
     command(&mut workbench, &state, "git.sidebar");
     let subscription = workbench
         .git
@@ -1331,12 +1406,53 @@ fn project_diff_uses_the_index_on_both_sides_of_the_scope_switch() {
         .apply_paste("paste belongs to the active section", &state)
         .unwrap();
     assert_eq!(workbench.documents.text(7).unwrap().text(), "oo\n");
-    show_project_file(&mut workbench, &state, &staged, 9, "foo\n", "bar\n");
-    let frame = workbench.render(&state, 100, 12).unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &staged,
+        9,
+        GitComparison::Staged {
+            target: staged.3.clone(),
+            baseline: "foo\n".into(),
+            patch_revision: Some(7),
+            hunks: vec![StagedHunk {
+                lines: 0..=0,
+                rows: PatchRow(3)..=PatchRow(4),
+            }],
+        },
+    );
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 9,
+                version: 1,
+                modified: false,
+                readonly: true,
+                language: None,
+                path: None,
+                text: "bar\n".into(),
+                history: Default::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    let frame = project_frame_with_deletion(&mut workbench, &state, "foo");
     assert!(hit(&frame, "foo").1 < hit(&frame, "bar").1);
     assert_eq!(frame.rows[0].spans.last().unwrap().text.trim(), "note.txt");
     assert!(workbench.documents.text(9).unwrap().readonly());
     assert_eq!(workbench.documents.text(7).unwrap().text(), "oo\n");
+    assert!(workbench.key("space", &state, 100).unwrap().is_empty());
+    assert!(matches!(
+        workbench.key("a", &state, 100).unwrap().as_slice(),
+        [Effect::Command(CommandAction::ApplyPagePatch {
+            subscription_id,
+            request,
+        })] if *subscription_id == subscription
+            && request.side == DiffSide::Staged
+            && request.target == staged.3
+            && request.revision == 7
+            && request.rows == [PatchRow(3)..=PatchRow(4)]
+    ));
 
     let generation = sidebar_generation(&workbench);
     publish_sidebar(
@@ -1609,7 +1725,7 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
         (
             "git-diff-editor",
             "normal",
-            &["space", "s"][..],
+            &["space", "a"][..],
             "diff.apply-selection",
         ),
     ] {
@@ -1701,7 +1817,7 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
     assert_eq!(workbench.pages.subscription(), Some(*subscription_id));
     assert!(workbench.workspace_view(&state).page_document.is_none());
-    for key in ["i", "X", "Esc", "space", "s", "i", "Y"] {
+    for key in ["i", "X", "Esc", "space", "a", "i", "Y"] {
         assert!(workbench.key(key, &state, 100).unwrap().is_empty());
     }
     let requests = workbench.documents.requests();
