@@ -79,7 +79,7 @@ fn a_scrolled_fragment_keeps_its_source_highlights_and_cursor_columns() {
 fn selection_and_secondary_cursors_preserve_syntax_attributes() {
     use std::collections::HashMap;
 
-    use zess_ui::{StyleAttribute, StyleColor};
+    use zess_ui::{StyleAttribute, StyleColor, TextStyle};
 
     let mut line = line(0, 0, "x //hi");
     line.highlights = vec![SourceHighlight {
@@ -101,7 +101,14 @@ fn selection_and_secondary_cursors_preserve_syntax_attributes() {
             ..viewport()
         },
     );
-    let styles = HashMap::new();
+    let styles = HashMap::from([(
+        "comment".into(),
+        TextStyle {
+            foreground: Some(StyleColor::Indexed(8)),
+            attributes: vec![StyleAttribute::Italic],
+            ..TextStyle::default()
+        },
+    )]);
     let row = crate::TerminalRow::new(rows.first(), &styles);
     let spans = rows[0]
         .spans

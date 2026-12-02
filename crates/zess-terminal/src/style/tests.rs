@@ -96,6 +96,31 @@ fn headings_use_readable_upright_text() {
 }
 
 #[test]
+fn comment_roles_are_upright_in_the_default_style_and_respect_explicit_italics() {
+    let default_styles = HashMap::new();
+    let configured_styles = HashMap::from([(
+        "comment".into(),
+        TextStyle {
+            attributes: vec![StyleAttribute::Italic],
+            ..TextStyle::default()
+        },
+    )]);
+    for role in [
+        "comment.line",
+        "comment.line.documentation",
+        "comment.block.documentation",
+    ] {
+        let default = resolve_in(role, &default_styles);
+        assert_eq!(default.foreground, Some(StyleColor::Indexed(8)));
+        assert!(default.attributes.is_empty(), "{role}");
+        assert_eq!(
+            resolve_in(role, &configured_styles).attributes,
+            [StyleAttribute::Italic]
+        );
+    }
+}
+
+#[test]
 fn configured_attributes_do_not_leak_into_the_next_span() {
     crossterm::style::force_color_output(true);
     let mut output = Vec::new();
