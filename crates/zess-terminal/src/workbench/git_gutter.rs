@@ -203,8 +203,8 @@ impl Workbench {
         editor.pane = pane;
         match name {
             "diff.apply-selection" => editor.stage(&mut self.documents)?,
-            "diff.hunk-next" | "diff.hunk-previous" => {
-                editor.move_hunk(name == "diff.hunk-next", &mut self.documents)?;
+            name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
+                editor.move_hunk(motion, &mut self.documents)?;
             }
             _ => return Ok(false),
         }

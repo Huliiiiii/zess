@@ -46,6 +46,9 @@ pub use status::{
 mod count;
 pub use count::CommandCount;
 
+mod hunk;
+pub use hunk::HunkMotion;
+
 pub type BufferId = u64;
 pub type ViewId = u64;
 

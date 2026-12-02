@@ -6,8 +6,8 @@ use zess_git::{
     patch::PatchRow,
 };
 use zess_plugin::{
-    CommandImplementation, ItemSelection, PluginOutput, PluginRegistrar, PreviewContent,
-    PreviewLayout, PreviewPane, Registry,
+    CommandImplementation, HunkMotion, ItemSelection, PluginOutput, PluginRegistrar,
+    PreviewContent, PreviewLayout, PreviewPane, Registry,
 };
 use zess_protocol::{
     ClientMessage,
@@ -368,6 +368,14 @@ fn text_bindings(workbench: &mut Workbench) {
     }
     for mode in ["normal", "select"] {
         registry.binding("text", mode, &["space", "o"], "outline");
+        for motion in HunkMotion::ALL {
+            registry.register_action(
+                motion.id(),
+                motion.description(),
+                CommandImplementation::Native,
+            );
+            registry.binding("git-diff-editor", mode, &motion.keys(), motion.id());
+        }
         for (scope, keys, command) in [
             ("text", &["h"][..], "text.move-left"),
             ("text", &["l"][..], "text.move-right"),
@@ -1773,6 +1781,99 @@ fn selecting_a_project_symbol_loads_its_file_and_reveals_the_staged_source_line(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("staged:z.rs")
     );
+}
+
+#[test]
+fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_comparison() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["a.rs", "binary.dat", "z.rs"],
+    );
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    let context = (1..=26)
+        .map(|line| format!("context {line}\n"))
+        .collect::<String>();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &first,
+        7,
+        &format!("old first\n{context}old second\n"),
+        &format!("new first\n{context}new second\n"),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old first");
+    let mut reads = comparison_reads(&workbench);
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+
+    for key in ["2", "]", "g"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
+    reads.extend(comparison_reads(&workbench));
+    let (_, generation, side, target) = reads.last().expect("compare the intervening target");
+    assert_eq!(
+        (*side, target.path.as_str()),
+        (DiffSide::Staged, "binary.dat")
+    );
+    publish_git_update(
+        &mut workbench,
+        &state,
+        subscription,
+        *generation,
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Unavailable(
+            GitComparisonUnavailable::Binary,
+        )),
+        Vec::new(),
+        None,
+    );
+    workbench.poll_git_comparison();
+    let [last] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(last.3.path, "z.rs");
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &last,
+        8,
+        "header\nold target\n",
+        "header\nnew target\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old target");
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+    assert_eq!(workbench.documents.position(8, 1).unwrap().0, 1);
+    assert!(workbench.documents.text(8).unwrap().readonly());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("staged:z.rs")
+    );
+    for (prefix, key, buffer, line) in [("[", "g", 7, 27), ("[", "G", 7, 0), ("]", "G", 8, 1)] {
+        for key in [prefix, key] {
+            assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+        }
+        assert_eq!(workbench.active_document(&state).unwrap().buffer_id, buffer);
+        assert_eq!(workbench.documents.position(buffer, 1).unwrap().0, line);
+    }
 }
 
 #[test]

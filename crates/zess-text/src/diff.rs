@@ -1095,6 +1095,27 @@ impl Selection {
         }
     }
 
+    pub fn move_hunk(&mut self, diff: &DiffIndex, motion: zess_plugin::HunkMotion, count: usize) {
+        if motion.is_edge() {
+            let block = if motion.forward() {
+                diff.blocks.first()
+            } else {
+                diff.blocks.last()
+            };
+            if let Some(block) = block {
+                self.set_head(diff.selectable_at(*block.start()));
+            }
+            return;
+        }
+        for _ in 0..count {
+            let before = self.row();
+            self.move_by(diff, motion.forward(), true);
+            if self.row() == before {
+                break;
+            }
+        }
+    }
+
     pub fn move_by_lines(&mut self, diff: &DiffIndex, amount: isize) {
         let Some(row) = self.row() else {
             self.set_head(diff.initial_selection().head());

@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffTarget, IndexIdentity, IndexSnapshot, LineChange, compare_lines};
-use zess_plugin::PreviewArea;
+use zess_plugin::{HunkMotion, PreviewArea};
 use zess_protocol::{
     resource::{DocumentStage, GitComparison, PagePatch, StagedHunk},
     workspace_view::DocumentPane,
@@ -570,31 +570,108 @@ impl Editor {
         })
     }
 
-    pub(crate) fn move_hunk(&self, forward: bool, documents: &mut Documents) -> Result<()> {
-        let DocumentPane { buffer_id, view_id } = self.pane;
-        let document = documents
-            .text(buffer_id)
-            .context("document has not loaded")?;
-        ensure!(
-            self.compared_version == Some(document.version()),
-            "wait for the Git comparison to finish"
-        );
-        let cursor = documents.position(buffer_id, view_id).unwrap_or_default().0;
-        let last = document.line_count().saturating_sub(1);
-        let candidates = self
-            .changes
-            .iter()
-            .map(|change| change.lines.modified_rows(last).start);
-        let line = if forward {
-            candidates.filter(|&line| line > cursor).min()
-        } else {
-            candidates.filter(|&line| line < cursor).max()
+    pub(crate) fn take_hunk_count(&mut self, documents: &mut Documents) -> usize {
+        let take = |text: &mut TextBuffer, view| {
+            let count = text.view(view).command_count().value().unwrap_or(1);
+            text.cancel_pending_command(view);
+            count
         };
-        if let Some(line) = line {
+        if self.baseline_focused {
+            take(&mut self.index, BASELINE_VIEW)
+        } else {
+            let pane = self.pane;
+            documents
+                .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
+                    take(text, pane.view_id)
+                })
+                .unwrap_or(1)
+        }
+    }
+
+    pub(crate) fn hunk_lines(
+        &self,
+        documents: &Documents,
+        motion: HunkMotion,
+        baseline: bool,
+        from_cursor: bool,
+    ) -> Option<impl DoubleEndedIterator<Item = usize> + '_> {
+        let DocumentPane { buffer_id, view_id } = self.pane;
+        let document = documents.text(buffer_id)?;
+        if self.compared_version != Some(document.version()) {
+            return None;
+        }
+        let (cursor, last) = if baseline {
+            (
+                self.index.view(BASELINE_VIEW).cursor().0,
+                self.index.line_count().saturating_sub(1),
+            )
+        } else {
+            (
+                documents.position(buffer_id, view_id).unwrap_or_default().0,
+                document.line_count().saturating_sub(1),
+            )
+        };
+        Some(self.changes.iter().filter_map(move |change| {
+            let rows = if baseline {
+                &change.lines.original
+            } else {
+                &change.lines.modified
+            };
+            let line = rows.start.min(last);
+            let eligible = !from_cursor
+                || if motion.forward() {
+                    line > cursor
+                } else {
+                    line < cursor && rows.end <= cursor
+                };
+            eligible.then_some(line)
+        }))
+    }
+
+    pub(crate) fn goto_hunk_line(
+        &mut self,
+        documents: &mut Documents,
+        baseline: bool,
+        line: usize,
+    ) -> Result<()> {
+        let go = |text: &mut TextBuffer, view| {
+            let extend = text.view(view).mode() == "select";
+            let position = text.line_to_char(line.min(text.line_count().saturating_sub(1)));
+            text.select_at(view, position, extend);
+        };
+        self.baseline_focused = baseline;
+        if baseline {
+            go(&mut self.index, BASELINE_VIEW);
+        } else {
+            let DocumentPane { buffer_id, view_id } = self.pane;
             documents.edit(buffer_id, view_id, |text| {
-                text.goto_line(view_id, line);
+                go(text, view_id);
                 Ok(TextEffect::default())
             })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn move_hunk(
+        &mut self,
+        motion: HunkMotion,
+        documents: &mut Documents,
+    ) -> Result<()> {
+        let count = self.take_hunk_count(documents);
+        let baseline = self.baseline_focused;
+        let line = {
+            let lines = self
+                .hunk_lines(documents, motion, baseline, !motion.is_edge())
+                .context("wait for the Git comparison to finish")?;
+            let remaining = if motion.is_edge() { 1 } else { count };
+            if motion.forward() {
+                lines.take(remaining).last()
+            } else {
+                lines.rev().take(remaining).last()
+            }
+        };
+        if let Some(line) = line {
+            self.goto_hunk_line(documents, baseline, line)?;
         }
         Ok(())
     }
