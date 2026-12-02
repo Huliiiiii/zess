@@ -60,6 +60,33 @@ register-statusline "custom"
 }
 
 #[test]
+fn git_sidebar_status_keeps_the_title_separate_from_totals_at_narrow_widths() {
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    let config = runtime.binding_catalog().status;
+    let context = StatusContext {
+        kind: "git-sidebar".into(),
+        title: "Git".into(),
+        mode: Some("normal".into()),
+        active: true,
+        width: 34,
+        plugin_status: serde_json::json!({
+            "git": {"state": "ready", "additions": 9124, "deletions": 1401, "unknown_files": 1}
+        }),
+        ..Default::default()
+    };
+    let local = config.format_local("default", &context).unwrap();
+    let script = runtime.format_statusline("default", &context).unwrap();
+    for line in [local, script] {
+        let text = line
+            .render(context.width, context.right_inset, context.active)
+            .into_iter()
+            .map(|span| span.text)
+            .collect::<String>();
+        assert!(text.starts_with(" NOR  Git +9124  -1401"));
+    }
+}
+
+#[test]
 fn binding_catalog_exports_status_configuration_for_client_rendering() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();

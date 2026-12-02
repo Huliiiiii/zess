@@ -255,6 +255,14 @@ const REPLACEMENT: &str = concat!(
 
 fn text_bindings(workbench: &mut Workbench) {
     let mut registry = Registry::<()>::default();
+    registry.command(
+        "git.diff.toggle-layout",
+        "Switch Git comparison layout",
+        HostRequest::Action {
+            name: "git-diff.toggle-layout".into(),
+            argument: Value::Null,
+        },
+    );
     for mode in ["normal", "select"] {
         for (scope, keys, command) in [
             ("text", &["h"][..], "text.move-left"),
@@ -319,6 +327,81 @@ fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
             assert_eq!(workbench.editor_area(100, 18).x, 0);
         }
     }
+}
+
+#[test]
+fn git_sidebar_fits_wide_file_labels_while_leaving_room_for_the_editor() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench::default();
+    command(&mut workbench, &state, "git.sidebar");
+    let (subscription_id, generation) = workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::Subscribe {
+                        subscription_id,
+                        input,
+                        ..
+                    },
+            } => Some((subscription_id, input.generation)),
+            _ => None,
+        })
+        .unwrap();
+    let path = format!("src/{}.rs", "文".repeat(15));
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                cache: Default::default(),
+                kind: ResourceUpdateKind::Page,
+                document_scoped: false,
+                subscription_id,
+                generation,
+                metadata: None,
+                document: None,
+                patch_revision: None,
+                output: PluginOutput {
+                    display: Some(Display {
+                        rows: vec![DisplayRow {
+                            id: format!("unstaged:{path}"),
+                            text: path.clone(),
+                            prefix: vec![zess_ui::Span {
+                                base_style: None,
+                                text: "M ".into(),
+                                style: "modified".into(),
+                            }],
+                            style: "modified".into(),
+                            depth: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            &state,
+        )
+        .unwrap();
+
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    let file_row = frame.rows[0]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect::<String>();
+    assert!(file_row.starts_with(&format!("  M {path}│")));
+
+    let frame = workbench.render(&state, 50, 18).unwrap();
+    let file_row = frame.rows[0]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect::<String>();
+    let (sidebar, _) = file_row.split_once('│').unwrap();
+    assert!(sidebar.starts_with("  M src/文"));
+    assert!(sidebar.width() < usize::from(frame.width) / 2);
 }
 
 fn comparison_reads(workbench: &Workbench) -> Vec<(u64, u64, DiffSide, DiffTarget)> {
@@ -404,6 +487,415 @@ fn publish_comparison(
             git_comparison: Some(comparison),
         }),
     );
+}
+
+fn sidebar_generation(workbench: &Workbench) -> u64 {
+    let Some(CommandTarget::Page { input, .. }) =
+        workbench.git.as_ref().unwrap().pages.command_target(None)
+    else {
+        panic!("expected a Git sidebar subscription");
+    };
+    input.generation
+}
+
+fn publish_sidebar(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    subscription_id: u64,
+    generation: u64,
+    side: DiffSide,
+    files: &[&str],
+) {
+    let prefix = if side == DiffSide::Staged {
+        "staged"
+    } else {
+        "unstaged"
+    };
+    let rows: Vec<_> = files
+        .iter()
+        .map(|path| DisplayRow {
+            id: format!("{prefix}:{path}"),
+            text: (*path).into(),
+            ..DisplayRow::default()
+        })
+        .collect();
+    let primary = rows.first().map(|row| row.id.clone());
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                subscription_id,
+                generation,
+                kind: ResourceUpdateKind::Page,
+                document_scoped: false,
+                cache: Default::default(),
+                metadata: None,
+                patch_revision: None,
+                document: None,
+                output: PluginOutput {
+                    display: Some(Display {
+                        status_data: json!({ "side": side }),
+                        rows,
+                        ..Display::default()
+                    }),
+                    selection: Some(ItemSelection {
+                        selected: primary.iter().cloned().collect(),
+                        anchor: primary.clone(),
+                        primary,
+                    }),
+                    ..PluginOutput::default()
+                },
+            },
+            state,
+        )
+        .unwrap();
+}
+
+fn project_frame_with_deletion(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    original: &str,
+) -> Frame {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_git_comparison();
+        let frame = workbench.render(state, 100, 12).unwrap();
+        if frame.rows.iter().any(|row| {
+            row.spans
+                .iter()
+                .any(|span| span.text == original && span.style.starts_with("diff.deleted"))
+        }) {
+            return frame;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Git comparison did not finish"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn show_project_file(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    read: &(u64, u64, DiffSide, DiffTarget),
+    buffer_id: u64,
+    baseline: &str,
+    current: &str,
+) {
+    let (_, _, side, target) = read;
+    let comparison = match side {
+        DiffSide::Staged => GitComparison::Staged {
+            target: target.clone(),
+            baseline: baseline.into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+        DiffSide::Unstaged => GitComparison::Unstaged {
+            target: target.clone(),
+            baseline: index_snapshot(&target.path, &"a".repeat(40), baseline),
+        },
+    };
+    publish_comparison(workbench, state, read, buffer_id, comparison);
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id,
+                version: 1,
+                modified: false,
+                readonly: *side == DiffSide::Staged,
+                language: None,
+                path: None,
+                text: current.into(),
+                history: Default::default(),
+            }),
+            state,
+        )
+        .unwrap();
+    project_frame_with_deletion(workbench, state, baseline.trim_end_matches('\n'));
+}
+
+#[test]
+fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["alpha.txt", "beta.txt"],
+    );
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "alpha base\n",
+        "alpha staged\n",
+    );
+    let [prefetch] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(prefetch.3.path, "beta.txt");
+
+    workbench.reconnect_git_sidebar();
+    let [reconnected] = comparison_reads(&workbench).try_into().unwrap();
+    assert_ne!(reconnected.0, subscription);
+    assert_eq!(reconnected.2, DiffSide::Staged);
+    assert_eq!(reconnected.3, alpha.3);
+
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &prefetch,
+        8,
+        GitComparison::Staged {
+            target: prefetch.3.clone(),
+            baseline: "beta base\n".into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&frame, "alpha base").1 < hit(&frame, "alpha staged").1);
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("staged:alpha.txt")
+    );
+    assert!(workbench.documents.requests().is_empty());
+}
+
+#[test]
+fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
+    let state = SessionSnapshot {
+        editor_options: zess_plugin::EditorOptions {
+            mouse: true,
+            scroll_lines: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["alpha.txt", "beta.txt"],
+    );
+
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(alpha.3.path, "alpha.txt");
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "alpha base\n",
+        "alpha live\n",
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(beta.3.path, "beta.txt");
+    show_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        8,
+        "beta base\n",
+        "beta live\n",
+    );
+
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&frame, "alpha live").1 < hit(&frame, "beta live").1);
+    let mut effects = Vec::new();
+    workbench
+        .command(
+            "git.diff.toggle-layout".into(),
+            Value::Null,
+            &state,
+            &mut effects,
+        )
+        .unwrap();
+    assert!(effects.is_empty());
+    assert!(workbench.git_sidebar_focused());
+    let split = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&split, "alpha base").1, hit(&split, "alpha live").1);
+    assert!(hit(&split, "alpha base").0 < hit(&split, "alpha live").0);
+    workbench
+        .command(
+            "git.diff.toggle-layout".into(),
+            Value::Null,
+            &state,
+            &mut effects,
+        )
+        .unwrap();
+    assert!(effects.is_empty());
+    command(&mut workbench, &state, "data.move-down");
+    assert!(workbench.git_sidebar_focused());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&frame, "beta live").1, 2);
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "alpha.txt",
+    );
+    assert!(workbench.git_sidebar_focused());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "alpha live",
+    );
+    assert!(!workbench.git_sidebar_focused());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:beta.txt")
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert!(comparison_reads(&workbench).is_empty());
+    assert!(workbench.documents.requests().is_empty());
+
+    command(&mut workbench, &state, "diff.apply-selection");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 8, .. }]
+    ));
+    command(&mut workbench, &state, "text.move-up");
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:alpha.txt")
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    workbench.render(&state, 100, 12).unwrap();
+    command(&mut workbench, &state, "text.page-half-down");
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:beta.txt")
+    );
+}
+
+#[test]
+fn project_diff_uses_the_index_on_both_sides_of_the_scope_switch() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["note.txt"],
+    );
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(unstaged.2, DiffSide::Unstaged);
+    show_project_file(&mut workbench, &state, &unstaged, 7, "bar\n", "foo\n");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&frame, "bar").1 < hit(&frame, "foo").1);
+    let rendered = |frame: &Frame| {
+        frame
+            .rows
+            .iter()
+            .flat_map(|row| row.spans.iter())
+            .map(|span| span.text.as_str())
+            .collect::<String>()
+    };
+    assert!(!rendered(&frame).contains("Current Edit"));
+    assert!(!rendered(&frame).contains("Last Commit"));
+    assert_eq!(frame.rows[0].spans.last().unwrap().text.trim(), "note.txt");
+
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    workbench
+        .documents
+        .edit(7, 1, |text| text.execute(1, TextCommand::Delete))
+        .unwrap();
+    assert_eq!(workbench.documents.text(7).unwrap().text(), "oo\n");
+    workbench.documents.requests();
+    command(&mut workbench, &state, "git.sidebar-focus");
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["note.txt"],
+    );
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(staged.2, DiffSide::Staged);
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    workbench
+        .apply_paste("paste belongs to the active section", &state)
+        .unwrap();
+    assert_eq!(workbench.documents.text(7).unwrap().text(), "oo\n");
+    show_project_file(&mut workbench, &state, &staged, 9, "foo\n", "bar\n");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&frame, "foo").1 < hit(&frame, "bar").1);
+    assert_eq!(frame.rows[0].spans.last().unwrap().text.trim(), "note.txt");
+    assert!(workbench.documents.text(9).unwrap().readonly());
+    assert_eq!(workbench.documents.text(7).unwrap().text(), "oo\n");
+
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["note.txt"],
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "bar");
+    assert!(hit(&frame, "bar").1 < hit(&frame, "oo").1);
 }
 
 #[test]
@@ -885,6 +1377,159 @@ fn built_in_diff_yanks_source_text_with_ordinary_selections() {
     assert_eq!(
         patch(&mut workbench, &state).rows,
         [PatchRow(4)..=PatchRow(4)]
+    );
+}
+
+#[test]
+fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
+    let pane = DocumentPane {
+        view_id: 1,
+        buffer_id: 7,
+    };
+    let state = SessionSnapshot {
+        workspace_root: "/repo".into(),
+        editor_options: zess_plugin::EditorOptions {
+            mouse: true,
+            ..Default::default()
+        },
+        buffers: vec![zess_protocol::BufferSummary {
+            id: pane.buffer_id,
+            kind: BufferKind::Text {
+                path: Some("/repo/note.txt".into()),
+            },
+            modified: false,
+            definition_supported: false,
+        }],
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(pane.view_id, pane.buffer_id)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.diff");
+    let requests = comparison_reads(&workbench);
+    let [request] = requests.as_slice() else {
+        panic!("expected one Git comparison for the current file");
+    };
+    let (_, _, side, target) = request;
+    assert_eq!(*side, DiffSide::Unstaged);
+    assert_eq!(target.path, "note.txt");
+    publish_comparison(
+        &mut workbench,
+        &state,
+        request,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: target.clone(),
+            baseline: index_snapshot(
+                "note.txt",
+                &"a".repeat(40),
+                "intro\nbefore\ncontext\nremoved only\nlast\n",
+            ),
+        },
+    );
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: pane.buffer_id,
+                version: 1,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: None,
+                text: "intro\nafter\ncontext\nlast\n".into(),
+                history: Default::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !workbench.poll_git_comparison() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Git comparison did not finish"
+        );
+        std::thread::yield_now();
+    }
+    let split = workbench.render(&state, 100, 18).unwrap();
+    let (before_column, before_row) = hit(&split, "before");
+    let (after_column, after_row) = hit(&split, "after");
+    assert!(before_column < after_column);
+    assert_eq!(before_row, after_row);
+
+    let mut effects = Vec::new();
+    workbench
+        .command(
+            "git.diff.toggle-layout".into(),
+            Value::Null,
+            &state,
+            &mut effects,
+        )
+        .unwrap();
+    assert!(effects.is_empty());
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    let (before_column, before_row) = hit(&frame, "before");
+    let (after_column, after_row) = hit(&frame, "after");
+    assert_eq!(before_column, after_column);
+    assert_eq!(before_row + 1, after_row);
+    assert_eq!(hit(&frame, "context").1, after_row + 1);
+    assert_eq!(hit(&frame, "removed only").1, after_row + 2);
+    assert_eq!(hit(&frame, "last").1, after_row + 3);
+    assert!(
+        frame.rows[usize::from(before_row)]
+            .spans
+            .iter()
+            .any(|span| span.text == "before" && span.style == "diff.deleted")
+    );
+
+    command(&mut workbench, &state, "git-diff.focus-other-side");
+    let focused = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(focused.cursor.map(|(_, row)| row), Some(before_row));
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "before");
+    for key in ["v", "l", "l", "space"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(
+        workbench
+            .key("y", &state, 100)
+            .unwrap()
+            .iter()
+            .any(|effect| {
+                matches!(effect, Effect::ClipboardWrite { primary: false, text } if text == "bef")
+            })
+    );
+    assert!(matches!(
+        command(&mut workbench, &state, "text.delete").as_slice(),
+        [Effect::Notice(message)] if message == "buffer is read-only"
+    ));
+    assert!(
+        workbench
+            .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    assert!(workbench.documents.requests().is_empty());
+    assert_eq!(
+        workbench.documents.text(pane.buffer_id).unwrap().text(),
+        "intro\nafter\ncontext\nlast\n"
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    hit(&frame, "before");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "fter");
+    command(&mut workbench, &state, "diff.apply-selection");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { request, .. }] if request.lines == [1..=1]
+    ));
+    command(&mut workbench, &state, "git-diff.focus-other-side");
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "context");
+    command(&mut workbench, &state, "text.delete");
+    assert_eq!(
+        workbench.documents.text(pane.buffer_id).unwrap().text(),
+        "intro\nafter\nontext\nlast\n"
     );
 }
 

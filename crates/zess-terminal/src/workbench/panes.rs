@@ -107,6 +107,7 @@ impl Workbench {
     }
 
     pub(super) fn remove_pane_view(&mut self, view_id: u64) {
+        self.remove_git_project_view(view_id);
         self.documents.remove_view(view_id);
         self.positions.retain(|(_, view), _| *view != view_id);
         self.initial_lines.retain(|(_, view), _| *view != view_id);

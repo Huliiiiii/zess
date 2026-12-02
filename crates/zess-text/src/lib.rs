@@ -852,6 +852,10 @@ impl TextBuffer {
     pub fn line_count(&self) -> usize {
         self.rope.len_lines()
     }
+
+    pub fn line_to_char(&self, line: usize) -> usize {
+        self.rope.line_to_char(line)
+    }
     pub fn view(&self, id: u64) -> &TextView {
         &self.views[&id]
     }
@@ -2675,11 +2679,19 @@ impl TextBuffer {
         (row, cursor_column)
     }
 
-    pub fn render(&mut self, id: u64, width: usize, height: usize, focused: bool) -> RenderResult {
+    fn render_view(
+        &mut self,
+        id: u64,
+        width: usize,
+        height: usize,
+        first_line: Option<usize>,
+        focused: bool,
+    ) -> RenderResult {
         let (row, cursor_column) = self.layout_text_view(id, width, height);
         let tab_width = self.tab_width();
         let slice = self.rope.slice(..);
         let view = &self.views[&id];
+        let scroll = first_line.unwrap_or(view.scroll).min(slice.len_lines());
         let words = match &view.pending {
             PendingInput::GotoWord { words, .. } => words.as_slice(),
             _ => &[],
@@ -2704,7 +2716,7 @@ impl TextBuffer {
             tab_width,
             TextPaint {
                 viewport: PreviewViewport {
-                    scroll: view.scroll,
+                    scroll,
                     horizontal_scroll: view.horizontal_scroll,
                     width,
                     height,
@@ -2719,14 +2731,14 @@ impl TextBuffer {
         let cursor = if focused
             && width > 0
             && height > 0
-            && row >= view.scroll
-            && row < view.scroll + height
+            && row >= scroll
+            && row < scroll + height
             && cursor_column >= view.horizontal_scroll
             && cursor_column < view.horizontal_scroll + width
         {
             Some((
                 (cursor_column - view.horizontal_scroll) as u16,
-                (row - view.scroll) as u16,
+                (row - scroll) as u16,
             ))
         } else {
             None
@@ -2736,8 +2748,24 @@ impl TextBuffer {
             hit_positions,
             rows,
             cursor,
-            scroll: view.scroll,
+            scroll,
         }
+    }
+
+    /// Paints a source range chosen by a view that combines rows from other buffers.
+    pub fn render_at(
+        &mut self,
+        id: u64,
+        width: usize,
+        height: usize,
+        first_line: usize,
+        focused: bool,
+    ) -> RenderResult {
+        self.render_view(id, width, height, Some(first_line), focused)
+    }
+
+    pub fn render(&mut self, id: u64, width: usize, height: usize, focused: bool) -> RenderResult {
+        self.render_view(id, width, height, None, focused)
     }
 }
 

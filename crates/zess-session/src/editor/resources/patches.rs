@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 use zess_git::{DiffSide, DiffSource, DiffTarget, PatchRequest};
 use zess_protocol::resource::PagePatch;
@@ -5,18 +7,20 @@ use zess_protocol::resource::PagePatch;
 #[derive(Default)]
 pub(super) struct PublishedPatches {
     files: Vec<(DiffSide, DiffTarget, String)>,
+    staged: HashMap<DiffTarget, (u64, String)>,
     revision: u64,
     ready: bool,
 }
 
 impl PublishedPatches {
     pub(super) fn publish_staged_comparison(&mut self, target: DiffTarget, raw: String) -> u64 {
-        let changes = (DiffSide::Staged, target, raw);
-        if self.files.as_slice() != std::slice::from_ref(&changes) {
-            self.files = vec![changes];
-            self.revision += 1;
+        if let Some((revision, previous)) = self.staged.get(&target)
+            && raw == *previous
+        {
+            return *revision;
         }
-        self.ready = true;
+        self.revision += 1;
+        self.staged.insert(target, (self.revision, raw));
         self.revision
     }
 
@@ -74,15 +78,21 @@ impl PublishedPatches {
     }
 
     fn resolve(&self, selection: &PagePatch) -> Result<PatchRequest> {
-        anyhow::ensure!(
-            self.ready && self.revision == selection.revision,
-            "Git preview changed; select the changes again"
-        );
-        let (_, target, raw) = self
-            .files
-            .iter()
-            .find(|(side, target, _)| *side == selection.side && *target == selection.target)
-            .context("select the changes from the current Git preview")?;
+        let target = &selection.target;
+        let raw = if selection.side == DiffSide::Staged && !self.staged.is_empty() {
+            self.staged
+                .get(target)
+                .filter(|(revision, _)| *revision == selection.revision)
+                .map(|(_, raw)| raw)
+        } else if self.ready && self.revision == selection.revision {
+            self.files
+                .iter()
+                .find(|(side, file, _)| *side == selection.side && file == target)
+                .map(|(_, _, raw)| raw)
+        } else {
+            None
+        }
+        .context("Git preview changed; select the changes again")?;
         Ok(PatchRequest {
             side: selection.side,
             path: target.path.clone(),

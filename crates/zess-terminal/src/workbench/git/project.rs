@@ -1,0 +1,797 @@
+use std::collections::HashMap;
+
+use zess_plugin::{StatusContent, StatusContext, StatusPosition};
+use zess_ui::{FrameRow, Span, fit};
+
+use super::*;
+use crate::{
+    pages::live_diff::Layout,
+    statusline::{Statuslines, Target},
+};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct SectionPosition {
+    file: usize,
+    row: usize,
+}
+
+enum SectionEntry {
+    Row(usize),
+    Baseline(usize),
+    End,
+}
+
+struct CachedSection {
+    revision: u64,
+    editor: Option<DiffEditor>,
+}
+
+pub(super) struct ProjectDiff {
+    pub(super) view_id: u64,
+    pub(super) side: DiffSide,
+    files: Vec<DiffTarget>,
+    sections: HashMap<(DiffSide, DiffTarget), CachedSection>,
+    pub(super) previous: Option<DocumentPane>,
+    pub(super) revision: u64,
+    active: usize,
+    top: SectionPosition,
+    layout: Layout,
+    area: Option<PreviewArea>,
+    // The cursor can stay away from the viewport while reading with the mouse wheel.
+    cursor: Option<SectionPosition>,
+    enter_row: Option<SectionEntry>,
+    drag_file: Option<usize>,
+}
+
+impl ProjectDiff {
+    fn new(previous: Option<DocumentPane>, view_id: u64, side: DiffSide) -> Self {
+        Self {
+            previous,
+            view_id,
+            side,
+            files: Vec::new(),
+            sections: HashMap::new(),
+            revision: 0,
+            active: 0,
+            top: SectionPosition::default(),
+            layout: Layout::Unified,
+            area: None,
+            cursor: None,
+            enter_row: None,
+            drag_file: None,
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<usize> {
+        let (scope, path) = id.split_once(':')?;
+        if scope != self.prefix() {
+            return None;
+        }
+        self.files.iter().position(|target| target.path == path)
+    }
+
+    fn prefix(&self) -> &str {
+        match self.side {
+            DiffSide::Staged => "staged",
+            DiffSide::Unstaged => "unstaged",
+        }
+    }
+
+    fn selection(&self) -> Option<String> {
+        Some(format!(
+            "{}:{}",
+            self.prefix(),
+            self.files.get(self.active)?.path
+        ))
+    }
+
+    fn key(&self, file: usize) -> Option<(DiffSide, DiffTarget)> {
+        Some((self.side, self.files.get(file)?.clone()))
+    }
+
+    fn editor(&self, file: usize) -> Option<&DiffEditor> {
+        self.sections.get(&self.key(file)?)?.editor.as_ref()
+    }
+
+    fn editor_mut(&mut self, file: usize) -> Option<&mut DiffEditor> {
+        self.sections.get_mut(&self.key(file)?)?.editor.as_mut()
+    }
+
+    pub(super) fn active_editor(&self) -> Option<&DiffEditor> {
+        self.editor(self.active)
+    }
+
+    pub(super) fn active_editor_mut(&mut self) -> Option<&mut DiffEditor> {
+        self.editor_mut(self.active)
+    }
+
+    pub(super) fn active_fresh(&self) -> bool {
+        self.key(self.active)
+            .and_then(|key| self.sections.get(&key))
+            .is_some_and(|cached| cached.revision == self.revision)
+    }
+
+    fn jump(&mut self, file: usize) {
+        self.active = file;
+        self.top = SectionPosition { file, row: 0 };
+        self.cursor = None;
+        self.enter_row = Some(SectionEntry::Row(0));
+        self.drag_file = None;
+    }
+
+    fn update_files(&mut self, side: DiffSide, files: Vec<DiffTarget>, primary: Option<&str>) {
+        if self.side == side && self.files == files {
+            return;
+        }
+        let previous_active = self.files.get(self.active).cloned();
+        let previous_top = self.files.get(self.top.file).cloned();
+        let same_side = self.side == side;
+        self.side = side;
+        self.files = files;
+        let primary = primary.and_then(|id| self.find(id));
+        let active = primary.unwrap_or_else(|| self.active.min(self.files.len().saturating_sub(1)));
+        if same_side
+            && self.files.get(active) == previous_active.as_ref()
+            && let Some(top) = self
+                .files
+                .iter()
+                .position(|target| Some(target) == previous_top.as_ref())
+        {
+            if let Some(cursor) = &mut self.cursor {
+                cursor.file = active;
+            }
+            self.active = active;
+            self.top.file = top;
+        } else {
+            self.jump(active);
+        }
+    }
+
+    fn effective_layout(&self) -> Layout {
+        self.layout
+            .at_width(self.area.map_or(usize::MAX, |area| area.width))
+    }
+
+    fn rows(&self, file: usize, documents: &Documents) -> usize {
+        // The first row of every section is its file header.
+        1 + self.editor(file).map_or(1, |editor| {
+            editor.section_len(documents, self.effective_layout())
+        })
+    }
+
+    fn shifted(
+        &self,
+        mut position: SectionPosition,
+        delta: isize,
+        documents: &Documents,
+    ) -> SectionPosition {
+        let mut remaining = delta.unsigned_abs();
+        while remaining > 0 {
+            if delta >= 0 {
+                let rows = self.rows(position.file, documents);
+                let available = rows.saturating_sub(position.row);
+                if remaining < available {
+                    position.row += remaining;
+                    break;
+                }
+                if position.file + 1 == self.files.len() {
+                    position.row = rows.saturating_sub(1);
+                    break;
+                }
+                remaining -= available;
+                position.file += 1;
+                position.row = 0;
+            } else {
+                if remaining <= position.row {
+                    position.row -= remaining;
+                    break;
+                }
+                if position.file == 0 {
+                    position.row = 0;
+                    break;
+                }
+                remaining -= position.row + 1;
+                position.file -= 1;
+                position.row = self.rows(position.file, documents).saturating_sub(1);
+            }
+        }
+        position
+    }
+
+    fn scroll(&mut self, delta: isize, documents: &Documents) {
+        if self.files.is_empty() {
+            return;
+        }
+        let next = self.shifted(self.top, delta, documents);
+        if next.file != self.top.file || self.active != next.file {
+            self.active = next.file;
+            self.enter_row = Some(SectionEntry::Row(next.row.saturating_sub(1)));
+        }
+        self.top = next;
+    }
+
+    pub(super) fn toggle_layout(&mut self) {
+        self.layout.toggle();
+        self.cursor = None;
+    }
+
+    fn cursor_position(&self, documents: &Documents) -> Option<SectionPosition> {
+        let editor = self.active_editor()?;
+        Some(SectionPosition {
+            file: self.active,
+            row: 1 + editor.section_cursor(documents, self.effective_layout()),
+        })
+    }
+
+    pub(super) fn move_across_sections(&mut self, down: bool, documents: &Documents) -> bool {
+        if self.files.is_empty() {
+            return false;
+        }
+        let Some(editor) = self.active_editor() else {
+            return false;
+        };
+        if !editor.at_section_edge(documents, down) {
+            return false;
+        }
+        if down && self.active + 1 < self.files.len() {
+            self.active += 1;
+            self.enter_row = Some(SectionEntry::Row(0));
+        } else if !down && self.active > 0 {
+            self.active -= 1;
+            self.enter_row = Some(SectionEntry::End);
+        } else {
+            return false;
+        }
+        self.cursor = None;
+        true
+    }
+
+    pub(super) fn half_page(&mut self, down: bool, documents: &mut Documents) -> bool {
+        if self.files.is_empty() {
+            return false;
+        }
+        let take_count = |text: &mut zess_text::TextBuffer, view_id| {
+            let view = text.view(view_id);
+            if view.mode() != "normal" {
+                return None;
+            }
+            let count = view.command_count().value().unwrap_or(1);
+            text.cancel_pending_command(view_id);
+            Some(count)
+        };
+        let mut baseline = false;
+        let count = self.active_editor_mut().map_or(Some(1), |editor| {
+            if let Some(text) = editor.active_baseline_mut() {
+                baseline = true;
+                take_count(text, BASELINE_VIEW)
+            } else {
+                let pane = editor.pane;
+                documents
+                    .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
+                        take_count(text, pane.view_id)
+                    })
+                    .unwrap_or(Some(1))
+            }
+        });
+        let Some(count) = count else {
+            return false;
+        };
+        let direction = if down {
+            zess_ui::ScrollDirection::Down
+        } else {
+            zess_ui::ScrollDirection::Up
+        };
+        let height = self.area.map_or(1, |area| area.height.saturating_sub(1));
+        let motion = zess_ui::HalfPageScroll::new(height, count, direction);
+        let distance = motion.distance().min(isize::MAX as usize) as isize;
+        let delta = if down { distance } else { -distance };
+        let cursor = self.cursor_position(documents).unwrap_or(self.top);
+        let target = self.shifted(cursor, delta, documents);
+        self.top = self.shifted(self.top, delta, documents);
+        let row = target.row.saturating_sub(1);
+        self.enter_row = if target.file == self.active && baseline {
+            Some(SectionEntry::Baseline(row))
+        } else {
+            Some(SectionEntry::Row(row))
+        };
+        self.active = target.file;
+        self.cursor = None;
+        true
+    }
+
+    fn enter(&mut self, documents: &mut Documents) -> bool {
+        let (row, baseline) = match self.enter_row {
+            Some(SectionEntry::Row(row)) => (row, false),
+            Some(SectionEntry::Baseline(row)) => (row, true),
+            Some(SectionEntry::End) => (self.rows(self.active, documents).saturating_sub(2), false),
+            None => return false,
+        };
+        let layout = self.effective_layout();
+        if let Some(editor) = self.active_editor_mut()
+            && documents.text(editor.pane.buffer_id).is_some()
+        {
+            editor.goto_section_row(documents, layout, row, baseline);
+            self.enter_row = None;
+            self.cursor = (self.active == self.top.file)
+                .then(|| self.cursor_position(documents))
+                .flatten();
+            return true;
+        }
+        false
+    }
+
+    fn needed(&self, file: usize) -> Option<DiffTarget> {
+        let key = self.key(file)?;
+        if self
+            .sections
+            .get(&key)
+            .is_some_and(|cached| cached.revision == self.revision)
+        {
+            return None;
+        }
+        Some(key.1)
+    }
+
+    fn next_read(&self, documents: &Documents) -> Option<DiffTarget> {
+        if let Some(target) = self.needed(self.active) {
+            return Some(target);
+        }
+        let area = self.area?;
+        let mut remaining = area.height.saturating_sub(1);
+        let mut row = self.top.row;
+        for file in self.top.file..self.files.len() {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(target) = self.needed(file) {
+                return Some(target);
+            }
+            if self
+                .editor(file)
+                .is_some_and(|editor| documents.text(editor.pane.buffer_id).is_none())
+            {
+                // The document determines whether there are any more sections in the viewport.
+                break;
+            }
+            remaining = remaining.saturating_sub(self.rows(file, documents).saturating_sub(row));
+            row = 0;
+        }
+        None
+    }
+
+    pub(super) fn update_baseline(&mut self, buffer: u64, baseline: &IndexSnapshot) {
+        for cache in self.sections.values_mut() {
+            if let Some(editor) = &mut cache.editor
+                && editor.pane.buffer_id == buffer
+            {
+                editor.set_baseline(baseline.clone());
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self, documents: &mut Documents) -> bool {
+        let mut changed = false;
+        for cache in self.sections.values_mut() {
+            if let Some(editor) = &mut cache.editor {
+                changed |= editor.poll_comparison(documents);
+            }
+        }
+        changed | self.enter(documents)
+    }
+
+    fn render(
+        &mut self,
+        frame: &mut Frame,
+        area: PreviewArea,
+        documents: &mut Documents,
+        focused: bool,
+        loading: &str,
+        statuslines: &mut Statuslines,
+    ) {
+        self.area = Some(area);
+        if self.files.is_empty() {
+            return;
+        }
+        for cache in self.sections.values_mut() {
+            if let Some(editor) = &mut cache.editor {
+                editor.clear_section_hit();
+            }
+        }
+        let height = area.height.saturating_sub(1);
+        self.top.row = self
+            .top
+            .row
+            .min(self.rows(self.top.file, documents).saturating_sub(1));
+        let cursor = self.cursor_position(documents);
+        if cursor != self.cursor
+            && let Some(cursor) = cursor
+        {
+            let bottom = self.shifted(self.top, height.saturating_sub(1) as isize, documents);
+            if cursor < self.top {
+                self.top = cursor;
+            } else if cursor > bottom {
+                self.top = self.shifted(cursor, -(height.saturating_sub(1) as isize), documents);
+            }
+        }
+        self.cursor = cursor;
+
+        let layout = self.effective_layout();
+        let mut y = 0;
+        let mut row = self.top.row;
+        for file in self.top.file..self.files.len() {
+            if y == height {
+                break;
+            }
+            if row == 0 {
+                add_rows(
+                    frame,
+                    PreviewArea {
+                        y: area.y + y,
+                        height: 1,
+                        ..area
+                    },
+                    vec![FrameRow {
+                        spans: vec![Span {
+                            text: fit(&self.files[file].path, area.width),
+                            style: "status".into(),
+                            base_style: None,
+                        }],
+                    }],
+                );
+                y += 1;
+                row = 1;
+                if y == height {
+                    break;
+                }
+            }
+            let body_height = (height - y).min(self.rows(file, documents).saturating_sub(row));
+            let body = PreviewArea {
+                y: area.y + y,
+                height: body_height,
+                ..area
+            };
+            let active = self.active == file && focused;
+            if let Some(editor) = self.editor_mut(file) {
+                let text = if statuslines.show_document_loading(
+                    editor.pane,
+                    documents.is_waiting_for_document(editor.pane.buffer_id),
+                ) {
+                    loading
+                } else {
+                    ""
+                };
+                editor.render_section(frame, body, documents, layout, row - 1, active, text);
+            }
+            y += body_height;
+            row = 0;
+        }
+    }
+
+    fn mouse(
+        &mut self,
+        event: &MouseEvent,
+        scroll_lines: usize,
+        documents: &mut Documents,
+    ) -> Result<bool> {
+        if matches!(event.kind, MouseKind::Drag | MouseKind::Release)
+            && let Some(file) = self.drag_file
+        {
+            if event.kind == MouseKind::Release {
+                self.drag_file = None;
+            }
+            if let Some(editor) = self.editor_mut(file) {
+                editor.mouse(event, scroll_lines, documents)?;
+            }
+            return Ok(true);
+        }
+        let Some(area) = self.area else {
+            return Ok(false);
+        };
+        if !area.contains(event.column.into(), event.row.into()) {
+            return Ok(false);
+        }
+        let distance = scroll_lines.min(isize::MAX as usize) as isize;
+        match event.kind {
+            MouseKind::ScrollUp => self.scroll(-distance, documents),
+            MouseKind::ScrollDown => self.scroll(distance, documents),
+            MouseKind::Press | MouseKind::DoubleClick if !self.files.is_empty() => {
+                let y = usize::from(event.row) - area.y;
+                if y < area.height.saturating_sub(1) {
+                    let position = self.shifted(self.top, y as isize, documents);
+                    self.active = position.file;
+                    self.enter_row = Some(SectionEntry::Row(position.row.saturating_sub(1)));
+                    if let Some(editor) = self.active_editor_mut()
+                        && editor.mouse(event, scroll_lines, documents)?
+                    {
+                        self.drag_file = Some(position.file);
+                        self.enter_row = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+}
+
+impl Workbench {
+    pub(in crate::workbench) fn update_git_project(&mut self, state: &SessionSnapshot) {
+        let Some(git) = &mut self.git else {
+            return;
+        };
+        if !git.project_requested {
+            return;
+        }
+        let Some((side, targets)) = git.pages.git_sidebar_items() else {
+            return;
+        };
+        let mut previous = self.panes.as_ref().map(DocumentPanes::active);
+        if git.project.is_none()
+            && let Some(comparison) = git.comparison.take()
+        {
+            if comparison
+                .target()
+                .is_some_and(|(side, _)| side == DiffSide::Staged)
+            {
+                previous = git.previous.take().or(previous);
+            }
+            git.query = ComparisonQuery::Idle;
+        }
+        let project = git.project.get_or_insert_with(|| {
+            let view = previous.map_or_else(
+                || host_view(state).map_or(1, |host| host.view_id),
+                |pane| pane.view_id,
+            );
+            ProjectDiff::new(previous, view, side)
+        });
+        let primary = git.pages.primary_item();
+        let same_side = side == project.side;
+        let old_active = project.files.get(project.active).cloned();
+        project.update_files(side, targets, primary);
+        if same_side
+            && old_active.as_ref() == project.files.get(project.active)
+            && let Some(file) = primary.and_then(|id| project.find(id))
+            && file != project.active
+        {
+            project.jump(file);
+        }
+        self.activate_git_project();
+        self.read_git_project(true);
+    }
+
+    pub(super) fn jump_git_project(&mut self, state: &SessionSnapshot) {
+        let git = self.git.as_mut().unwrap();
+        let Some(project) = &mut git.project else {
+            git.project_requested = true;
+            self.update_git_project(state);
+            return;
+        };
+        let Some(file) = git.pages.primary_item().and_then(|id| project.find(id)) else {
+            return;
+        };
+        if file != project.active {
+            project.jump(file);
+            self.activate_git_project();
+            self.read_git_project(true);
+        }
+    }
+
+    pub(super) fn read_git_project(&mut self, prioritize: bool) {
+        let Some(git) = &mut self.git else {
+            return;
+        };
+        let Some(project) = &git.project else {
+            return;
+        };
+        let Some(target) = project.next_read(&self.documents) else {
+            return;
+        };
+        let side = project.side;
+        let revision = project.revision;
+        if let ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request) =
+            &git.query
+        {
+            let same = request.side == side
+                && request.target == target
+                && matches!(request.intent, ComparisonIntent::Project { revision: current } if current == revision);
+            if same || !prioritize {
+                return;
+            }
+        }
+        git.read_comparison(ComparisonRequest {
+            view_id: Some(project.view_id),
+            side,
+            target,
+            intent: ComparisonIntent::Project { revision },
+        });
+    }
+
+    pub(in crate::workbench) fn activate_git_project(&mut self) {
+        let Some(git) = &mut self.git else {
+            return;
+        };
+        let Some(project) = &mut git.project else {
+            return;
+        };
+        if let Some(id) = project.selection() {
+            git.pages.select_git_sidebar_item(&id);
+        }
+        project.enter(&mut self.documents);
+        let Some(editor) = project.active_editor() else {
+            return;
+        };
+        let pane = editor.pane;
+        self.panes
+            .get_or_insert_with(|| DocumentPanes::new(pane.view_id, pane.buffer_id))
+            .set_buffer(pane.view_id, pane.buffer_id);
+        if let Some(pages) = self.pages_mut(pane.view_id) {
+            pages.set_source_buffer(Some(pane.buffer_id));
+        }
+    }
+
+    pub(super) fn finish_git_project_read(
+        &mut self,
+        request: ComparisonRequest,
+        revision: u64,
+        document: Option<PageDocument>,
+    ) {
+        let git = self.git.as_mut().unwrap();
+        let Some(project) = git.project.as_mut().filter(|project| {
+            project.revision == revision && request.view_id == Some(project.view_id)
+        }) else {
+            return;
+        };
+        let key = (request.side, request.target);
+        let cache = project.sections.entry(key).or_insert(CachedSection {
+            revision,
+            editor: None,
+        });
+        cache.revision = revision;
+        if let Some(PageDocument {
+            buffer_id,
+            git_comparison: Some(comparison),
+            ..
+        }) = document
+        {
+            let pane = DocumentPane {
+                buffer_id,
+                view_id: project.view_id,
+            };
+            self.documents.open(buffer_id);
+            if let Some(editor) = &mut cache.editor {
+                editor.update_comparison(pane, comparison);
+            } else {
+                cache.editor = Some(DiffEditor::comparison(pane, comparison));
+            }
+        } else {
+            cache.editor = None;
+        }
+        self.activate_git_project();
+        self.read_git_project(false);
+    }
+
+    pub(super) fn git_project_mouse(
+        &mut self,
+        event: &MouseEvent,
+        scroll_lines: usize,
+    ) -> Result<bool> {
+        let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) else {
+            return Ok(false);
+        };
+        let view_id = project.view_id;
+        if (self
+            .active_pane()
+            .is_some_and(|pane| pane.view_id == view_id)
+            && self.pages.scope().is_some())
+            || self
+                .other_pages
+                .get(&view_id)
+                .is_some_and(|pages| pages.scope().is_some())
+        {
+            return Ok(false);
+        }
+        let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
+        if !project.mouse(event, scroll_lines, &mut self.documents)? {
+            return Ok(false);
+        }
+        self.activate_git_project();
+        self.read_git_project(true);
+        if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
+            self.focus_git_sidebar(false);
+            self.focus_pane(view_id);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn render_git_project(
+        &mut self,
+        frame: &mut Frame,
+        area: PreviewArea,
+        focused: bool,
+        state: &SessionSnapshot,
+    ) {
+        let git = self.git.as_mut().unwrap();
+        let project = git.project.as_mut().unwrap();
+        let config = self.editor.catalog().map(|catalog| &catalog.status);
+        let loading = loading_text(
+            config,
+            config.and_then(|config| config.view_options.get("diff")),
+        );
+        project.render(
+            frame,
+            area,
+            &mut self.documents,
+            focused,
+            loading,
+            &mut self.statuslines,
+        );
+        if area.height > 0
+            && let Some(target) = project.files.get(project.active)
+        {
+            let editor = project.active_editor();
+            let buffer_id = editor.map_or(0, |editor| editor.pane.buffer_id);
+            let view_id = project.view_id;
+            let (mode, position) = if let Some(text) = editor.and_then(DiffEditor::active_baseline)
+            {
+                let view = text.view(BASELINE_VIEW);
+                (view.mode(), Some(view.cursor()))
+            } else {
+                (
+                    self.documents.mode(buffer_id, view_id).unwrap_or("normal"),
+                    self.documents.position(buffer_id, view_id),
+                )
+            };
+            let config = self.editor.catalog().map(|catalog| &catalog.status);
+            let view = state.views.iter().find(|view| view.buffer_id == buffer_id);
+            let options = view
+                .and_then(|view| view.options.as_ref())
+                .or_else(|| config.and_then(|config| config.view_options.get("text")))
+                .unwrap_or(&state.text_options);
+            let content =
+                position.map_or(StatusContent::None, |(row, column)| StatusContent::Text {
+                    position: StatusPosition {
+                        row: row + 1,
+                        column: column + 1,
+                    },
+                    selection_count: self
+                        .documents
+                        .selection_count(buffer_id, view_id)
+                        .unwrap_or(1),
+                    encoding: "UTF-8".into(),
+                });
+            let context = StatusContext {
+                kind: "text".into(),
+                title: target.path.clone(),
+                view_id,
+                buffer_id,
+                active: focused,
+                modified: self.documents.modified(buffer_id).unwrap_or(false),
+                width: area.width,
+                mode: Some(mode.into()),
+                options: options.clone(),
+                content,
+                ..StatusContext::default()
+            };
+            let spans = self.statuslines.render(
+                Target::Document(view_id),
+                config,
+                options
+                    .get("statusline")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default"),
+                context,
+                view.and_then(|view| view.statusline.as_ref()),
+            );
+            add_rows(
+                frame,
+                PreviewArea {
+                    y: area.y + area.height - 1,
+                    height: 1,
+                    ..area
+                },
+                vec![FrameRow { spans }],
+            );
+        }
+        self.read_git_project(false);
+    }
+}

@@ -51,6 +51,55 @@ fn alternative_keys_for_the_same_command_share_one_help_row() {
 }
 
 #[test]
+fn an_old_git_command_name_resolves_to_the_namespaced_command() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        r#"map-key "git-sidebar" "normal" "F5" "git-sidebar.toggle-view"
+map-key "git-sidebar" "normal" "F6" "git.sidebar.toggle-comparison"
+"#,
+    );
+    let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    assert!(session.generation > 0, "{}", session.client_state.message);
+
+    let catalog = session.binding_catalog();
+    assert_eq!(
+        catalog
+            .commands
+            .resolve_command_line("git-sidebar.toggle-view")
+            .map(|command| command.id.as_str()),
+        Some("git.sidebar.toggle-comparison"),
+    );
+    let keymap = catalog.keymap();
+    let scopes = ["global", "data", "git-sidebar"];
+    let entries = zess_plugin::command_menu::binding_entries(
+        &catalog.commands,
+        keymap.effective_bindings(&scopes, "normal"),
+        &[],
+    );
+    let rows = entries
+        .iter()
+        .filter(|(_, description)| description == "Switch staged and unstaged changes")
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    let mut keys = rows[0].0.split(", ").collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, ["F5", "F6", "Tab"]);
+
+    let candidates = zess_plugin::command_menu::command_candidates(
+        &catalog.commands,
+        Some("git-sidebar"),
+        "git-sidebar.toggle-view",
+    );
+    assert_eq!(candidates[0].name, "git.sidebar.toggle-comparison");
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.name != "git-sidebar.toggle-view")
+    );
+}
+
+#[test]
 fn git_keeps_a_global_leader_binding_unless_unmapped() {
     let fixture = Fixture::new();
     let config = fixture.write(

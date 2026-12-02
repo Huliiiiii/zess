@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn sidebar_colors_each_file_by_its_status_in_that_section() {
+    let entries = [
+        ("both.txt", "A", "M"),
+        ("gone.txt", " ", "D"),
+        ("new.txt", "?", "?"),
+        ("conflict.txt", "U", "U"),
+    ]
+    .map(|(path, index, worktree)| GitEntry {
+        path: path.into(),
+        original_path: None,
+        index: index.into(),
+        worktree: worktree.into(),
+        untracked: index == "?",
+        line_stats: None,
+    });
+    let scoped = [
+        (
+            DiffSide::Staged,
+            &[
+                ("staged:both.txt", "git.added"),
+                ("staged:conflict.txt", "error"),
+            ][..],
+        ),
+        (
+            DiffSide::Unstaged,
+            &[
+                ("unstaged:both.txt", "modified"),
+                ("unstaged:gone.txt", "git.deleted"),
+                ("unstaged:new.txt", "git.added"),
+                ("unstaged:conflict.txt", "error"),
+            ][..],
+        ),
+    ];
+    for (side, expected) in scoped {
+        let rows = sidebar_rows(&entries, &Filter::default(), side);
+        let files = rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.style.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(files, expected);
+    }
+}
+
+#[test]
 fn pending_line_counts_are_distinct_from_completed_unknown_counts() {
     let mut tree = GitTree::default();
     let entry = GitEntry {

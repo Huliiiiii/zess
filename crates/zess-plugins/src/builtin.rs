@@ -292,13 +292,27 @@ impl BuiltinPlugins {
                 argument: serde_json::Value::Null,
             },
         );
+        registry.command(
+            "git.diff",
+            "Show Git comparison",
+            HostRequest::Action {
+                name: "git.diff".into(),
+                argument: serde_json::Value::Null,
+            },
+        );
         for (event, description, key) in [
-            ("open", "Open Git comparison", "Enter"),
             ("stage", "Stage whole files from disk", "s"),
             ("unstage", "Unstage whole files", "u"),
         ] {
             browser::bind_event(registry, "git-sidebar", event, description, &[key]);
         }
+        registry.buffer_command(
+            "git.sidebar.toggle-comparison",
+            "Switch staged and unstaged changes",
+            "git-sidebar",
+            "toggle-view",
+        );
+        registry.command_alias("git-sidebar.toggle-view", "git.sidebar.toggle-comparison");
         registry.view_defaults(
             "git-sidebar",
             [(
@@ -316,12 +330,37 @@ impl BuiltinPlugins {
         );
         register_renamed_action(
             registry,
+            "git.sidebar.open",
+            "git-sidebar.open",
+            "Focus selected file in the Project Diff",
+        );
+        register_renamed_action(
+            registry,
             "git.sidebar.focus-editor",
             "git-sidebar.focus-editor",
             "Focus editor",
         );
+        browser::register_buffer_command(
+            registry,
+            "git-sidebar",
+            "show-staged",
+            "Show staged changes",
+        );
+        browser::register_buffer_command(
+            registry,
+            "git-sidebar",
+            "show-unstaged",
+            "Show unstaged changes",
+        );
         for mode in ["normal", "select"] {
+            registry.binding(
+                "git-sidebar",
+                mode,
+                &["Tab"],
+                "git.sidebar.toggle-comparison",
+            );
             registry.binding("git-sidebar", mode, &["H"], "git.sidebar.history");
+            registry.binding("git-sidebar", mode, &["Enter"], "git.sidebar.open");
             registry.binding("git-sidebar", mode, &["Esc"], "git.sidebar.focus-editor");
             registry.binding(
                 "git-sidebar",
@@ -496,7 +535,14 @@ impl BuiltinPlugins {
             registry,
             "git.diff.toggle-layout",
             "git-diff.toggle-layout",
-            "Toggle stacked Git comparison",
+            "Switch Git comparison layout",
+        );
+        registry.command_alias("git.diff-layout", "git.diff.toggle-layout");
+        register_renamed_action(
+            registry,
+            "git.diff.focus-other-side",
+            "git-diff.focus-other-side",
+            "Focus the other side of the Git comparison",
         );
         register_renamed_action(
             registry,
@@ -505,6 +551,12 @@ impl BuiltinPlugins {
             "Unstage Git hunk",
         );
         for mode in ["normal", "select"] {
+            registry.binding(
+                "git-diff-editor",
+                mode,
+                &["space", "Tab"],
+                "git.diff.focus-other-side",
+            );
             registry.binding(
                 "git-diff-editor",
                 mode,

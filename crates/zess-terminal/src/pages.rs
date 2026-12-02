@@ -5,6 +5,7 @@ use std::{
     rc::Rc,
     time::Instant,
 };
+use unicode_width::UnicodeWidthStr;
 
 use serde_json::{Value, json};
 use zess_git::IndexSnapshot;
@@ -433,7 +434,9 @@ impl Page {
                     if self.is_git() {
                         self.preview_selection_pending();
                     }
-                    self.subscription.as_mut().unwrap().source_navigation = None;
+                    if self.position.source.kind != "git-sidebar" {
+                        self.subscription.as_mut().unwrap().source_navigation = None;
+                    }
                     if matches!(self.preview_focus, PreviewFocus::Requested(generation) if generation == update.generation)
                     {
                         self.preview_focus = PreviewFocus::Local(update.generation);
@@ -755,6 +758,55 @@ impl Pages {
 
     pub(crate) fn primary_item(&self) -> Option<&str> {
         self.stack.last()?.position.selection.primary.as_deref()
+    }
+
+    pub(crate) fn git_sidebar_items(
+        &self,
+    ) -> Option<(zess_git::DiffSide, Vec<zess_git::DiffTarget>)> {
+        let page = self.stack.last()?;
+        let data = &page.display.status_data;
+        let side = serde_json::from_value(data["side"].clone()).ok()?;
+        let targets = page
+            .display
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let (_, path) = row.id.split_once(':')?;
+                Some(zess_git::DiffTarget {
+                    path: path.into(),
+                    original_path: data["renames"][path].as_str().map(str::to_owned),
+                })
+            })
+            .collect();
+        Some((side, targets))
+    }
+
+    pub(crate) fn select_git_sidebar_item(&mut self, id: &str) {
+        let Some(page) = self.stack.last_mut() else {
+            return;
+        };
+        if page.position.selection.primary.as_deref() == Some(id) {
+            return;
+        }
+        let Some(row) = page.display.rows.iter().position(|row| row.id == id) else {
+            return;
+        };
+        let height = page.item_rows(self.height).len();
+        page.position.selection = ItemSelection {
+            primary: Some(id.into()),
+            selected: vec![id.into()],
+            anchor: Some(id.into()),
+        };
+        page.position.scroll = zess_ui::scroll_with_margin(page.position.scroll, row, height, 5);
+        self.update(ResourceEvent::Select {
+            navigation: ItemNavigation::Step,
+        });
+    }
+
+    pub(crate) fn label_width(&self) -> usize {
+        self.stack
+            .last()
+            .map_or(0, |page| page.columns.label_width())
     }
 
     pub(crate) fn publish_local_items(
@@ -2170,6 +2222,20 @@ impl Pages {
         }
         let page = self.stack.last_mut().filter(|page| page.ready())?;
         let item_rows = page.item_rows(self.height);
+        if page.position.source.kind == "git-sidebar"
+            && item_rows.start > 0
+            && event.row == 0
+            && matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick)
+        {
+            let mut start = 0;
+            for tab in &page.display.tabs {
+                let end = start + crate::pages::presentation::tab_label(tab).width();
+                if (start..end).contains(&usize::from(event.column)) {
+                    return Some(PageMouseHit::Command(tab.command.clone()));
+                }
+                start = end + 2;
+            }
+        }
         let height = item_rows.len();
         let register_cleared = if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
             page.jump = None;

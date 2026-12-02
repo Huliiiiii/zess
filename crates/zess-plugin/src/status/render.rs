@@ -284,6 +284,9 @@ impl Formatter<'_> {
                 if !show_git_totals || !self.git_pending() {
                     left.extend(self.component("loading")?);
                 }
+                if ctx.kind == "git-sidebar" {
+                    left.push(span(" ", ""));
+                }
                 let center = if files { plain("") } else { self.plugin()? };
                 let right = if show_git_totals
                     && (ctx.plugin_status["git"].is_object()

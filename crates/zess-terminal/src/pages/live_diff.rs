@@ -1,4 +1,8 @@
-use std::{ops::RangeInclusive, sync::mpsc, thread};
+use std::{
+    ops::{Range, RangeInclusive},
+    sync::mpsc,
+    thread,
+};
 
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffTarget, IndexIdentity, IndexSnapshot, LineChange, compare_lines};
@@ -7,23 +11,43 @@ use zess_protocol::{
     resource::{DocumentStage, GitComparison, PagePatch, StagedHunk},
     workspace_view::DocumentPane,
 };
-use zess_text::{PreviewViewport, TextBuffer, TextEffect};
-use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
+use zess_text::{PreviewViewport, RenderResult, TextBuffer, TextEffect};
+use zess_ui::{
+    CursorShape, Frame, FrameRow, MouseEvent, MouseKind, SELECTION_STYLE, Span, fit, spans_width,
+};
 
 use crate::documents::Documents;
 
 use super::presentation::put_rows;
 
+mod project;
 #[cfg(test)]
 mod tests;
 
 #[derive(Default)]
-struct WorktreeHit {
+struct TextHit {
     area: Option<PreviewArea>,
     gutter: usize,
-    positions: Vec<Vec<usize>>,
+    header_rows: usize,
+    positions: Vec<Option<Vec<usize>>>,
     dragging: bool,
 }
+
+impl TextHit {
+    fn contains(&self, event: &MouseEvent) -> bool {
+        self.area
+            .is_some_and(|area| area.contains(event.column.into(), event.row.into()))
+    }
+
+    fn position(&self, event: &MouseEvent) -> Option<usize> {
+        let area = self.area?;
+        let row = usize::from(event.row).checked_sub(area.y + self.header_rows)?;
+        let column = usize::from(event.column).saturating_sub(area.x + self.gutter);
+        self.positions.get(row)?.as_ref()?.get(column).copied()
+    }
+}
+
+pub(crate) const BASELINE_VIEW: u64 = 0;
 
 enum Source {
     Worktree(IndexIdentity),
@@ -34,10 +58,127 @@ enum Source {
 }
 
 #[derive(Clone, Copy, Default)]
-enum Layout {
+pub(crate) enum Layout {
     #[default]
-    Automatic,
-    Stacked,
+    Split,
+    Unified,
+}
+
+struct AlignedChange {
+    lines: LineChange,
+    display: Range<usize>,
+    split: Range<usize>,
+}
+
+impl AlignedChange {
+    fn project(changes: Vec<LineChange>) -> Vec<Self> {
+        let mut removed = 0;
+        let mut extra = 0;
+        changes
+            .into_iter()
+            .map(|lines| {
+                let start = lines.modified.start + removed;
+                removed += lines.original.len();
+                let end = lines.modified.end + removed;
+                let split_start = lines.modified.start + extra;
+                extra += lines.original.len().saturating_sub(lines.modified.len());
+                let split_end = lines.modified.end + extra;
+                Self {
+                    lines,
+                    display: start..end,
+                    split: split_start..split_end,
+                }
+            })
+            .collect()
+    }
+}
+
+enum UnifiedRow {
+    Removed(usize),
+    Current {
+        line: usize,
+        original: Option<usize>,
+    },
+}
+
+impl UnifiedRow {
+    fn at(changes: &[AlignedChange], row: usize) -> Self {
+        let next = changes.partition_point(|change| change.display.end <= row);
+        if let Some(change) = changes.get(next)
+            && change.display.contains(&row)
+        {
+            let offset = row - change.display.start;
+            if offset < change.lines.original.len() {
+                return Self::Removed(change.lines.original.start + offset);
+            }
+            let current_offset = offset - change.lines.original.len();
+            return Self::Current {
+                line: change.lines.modified.start + current_offset,
+                original: None,
+            };
+        }
+        let (original, current, end) = next.checked_sub(1).map_or((0, 0, 0), |i| {
+            let change = &changes[i];
+            (
+                change.lines.original.end,
+                change.lines.modified.end,
+                change.display.end,
+            )
+        });
+        let offset = row - end;
+        Self::Current {
+            line: current + offset,
+            original: Some(original + offset),
+        }
+    }
+
+    fn original(&self) -> Option<usize> {
+        match self {
+            Self::Removed(line) => Some(*line),
+            Self::Current { original, .. } => *original,
+        }
+    }
+
+    fn current(&self) -> Option<usize> {
+        match self {
+            Self::Removed(_) => None,
+            Self::Current { line, .. } => Some(*line),
+        }
+    }
+}
+
+fn display_row(changes: &[AlignedChange], line: usize, baseline: bool) -> usize {
+    let source_range = |change: &AlignedChange| {
+        if baseline {
+            change.lines.original.clone()
+        } else {
+            change.lines.modified.clone()
+        }
+    };
+    let next = changes.partition_point(|change| source_range(change).end <= line);
+    if let Some(change) = changes.get(next)
+        && source_range(change).contains(&line)
+    {
+        let start = if baseline {
+            change.display.start
+        } else {
+            change.display.start + change.lines.original.len()
+        };
+        let offset = line - source_range(change).start;
+        return start + offset;
+    }
+    next.checked_sub(1).map_or(line, |i| {
+        let change = &changes[i];
+        let offset = line - source_range(change).end;
+        change.display.end + offset
+    })
+}
+
+#[derive(Default)]
+struct UnifiedViewport {
+    scroll: usize,
+    cursor: Option<(bool, usize)>,
+    rows: Vec<UnifiedRow>,
 }
 
 pub(crate) struct Editor {
@@ -48,10 +189,13 @@ pub(crate) struct Editor {
     source: Source,
     layout: Layout,
     index: TextBuffer,
-    index_area: Option<PreviewArea>,
+    baseline_focused: bool,
+    baseline_hit: TextHit,
     viewport: PreviewViewport,
-    worktree: WorktreeHit,
-    changes: Vec<LineChange>,
+    worktree: TextHit,
+    unified: Option<UnifiedViewport>,
+    split_scroll: usize,
+    changes: Vec<AlignedChange>,
     compared_version: Option<u64>,
     comparing: Option<mpsc::Receiver<(u64, Vec<LineChange>)>>,
 }
@@ -89,21 +233,61 @@ fn gutter_width(lines: usize, width: usize) -> usize {
     if gutter < width { gutter } else { 0 }
 }
 
-fn original_line(changes: &[LineChange], line: usize) -> usize {
-    let i = changes.partition_point(|change| {
+fn original_line(changes: &[AlignedChange], line: usize) -> usize {
+    let i = changes.partition_point(|AlignedChange { lines: change, .. }| {
         change.modified.end < line || (!change.modified.is_empty() && change.modified.end == line)
     });
-    if let Some(change) = changes.get(i)
+    if let Some(AlignedChange { lines: change, .. }) = changes.get(i)
         && (change.modified.contains(&line) || change.modified.start == line)
     {
         return change.original.start
             + (line - change.modified.start).min(change.original.len().saturating_sub(1));
     }
     i.checked_sub(1).map_or(line, |i| {
-        let change = &changes[i];
+        let change = &changes[i].lines;
         let offset = line - change.modified.end;
         change.original.end + offset
     })
+}
+
+fn paint_removed(row: &mut FrameRow, width: usize) {
+    for span in &mut row.spans {
+        match span.style.as_str() {
+            "" => span.style = "diff.deleted".into(),
+            SELECTION_STYLE => span.style = "diff.deleted.selected".into(),
+            _ => span.base_style = Some("diff.deleted".into()),
+        }
+    }
+    let remaining = width.saturating_sub(spans_width(&row.spans));
+    if remaining > 0 {
+        row.spans.push(span(" ".repeat(remaining), "diff.deleted"));
+    }
+}
+
+fn rendered_row(
+    render: &mut Option<RenderResult>,
+    line: Option<usize>,
+) -> Option<(FrameRow, Vec<usize>)> {
+    let render = render.as_mut()?;
+    let row = line?.checked_sub(render.scroll)?;
+    Some((
+        std::mem::take(render.rows.get_mut(row)?),
+        std::mem::take(render.hit_positions.get_mut(row)?),
+    ))
+}
+
+fn projected_cursor(
+    render: &Option<RenderResult>,
+    area: PreviewArea,
+    gutter: usize,
+    rows: &[UnifiedRow],
+    source: fn(&UnifiedRow) -> Option<usize>,
+) -> Option<(u16, u16)> {
+    let render = render.as_ref()?;
+    let (x, y) = render.cursor?;
+    let line = render.scroll + usize::from(y);
+    let row = rows.iter().position(|row| source(row) == Some(line))?;
+    Some((x + (area.x + gutter) as u16, (area.y + row + 1) as u16))
 }
 
 impl Editor {
@@ -126,6 +310,7 @@ impl Editor {
     ) -> Self {
         let mut index = TextBuffer::new(baseline);
         index.set_readonly(true);
+        index.ensure_view(BASELINE_VIEW);
         Self {
             pane,
             primary,
@@ -134,9 +319,12 @@ impl Editor {
             source,
             layout: Layout::default(),
             index,
-            index_area: None,
+            baseline_focused: false,
+            baseline_hit: TextHit::default(),
             viewport: PreviewViewport::default(),
-            worktree: WorktreeHit::default(),
+            worktree: TextHit::default(),
+            unified: None,
+            split_scroll: 0,
             changes: Vec::new(),
             compared_version: None,
             comparing: None,
@@ -174,18 +362,80 @@ impl Editor {
     }
 
     pub(crate) fn update_comparison(&mut self, pane: DocumentPane, comparison: GitComparison) {
+        let comparison = match comparison {
+            GitComparison::Unstaged { target, baseline }
+                if self.pane == pane && self.target() == Some((DiffSide::Unstaged, &target)) =>
+            {
+                self.set_baseline(baseline);
+                return;
+            }
+            GitComparison::Staged {
+                target,
+                baseline,
+                patch_revision,
+                hunks,
+            } if self.pane == pane
+                && self.target() == Some((DiffSide::Staged, &target))
+                && self.index.text() == baseline =>
+            {
+                self.source = Source::Staged {
+                    patch_revision,
+                    hunks,
+                };
+                return;
+            }
+            comparison => comparison,
+        };
         let mut editor = Self::comparison(pane, comparison);
         if self.target() == editor.target() {
             editor.layout = self.layout;
+            editor.baseline_focused = self.baseline_focused;
+            editor.unified = self.unified.take();
+            editor.split_scroll = self.split_scroll;
+            let baseline = editor.index.text();
+            std::mem::swap(&mut editor.index, &mut self.index);
+            editor.index.replace_readonly(&baseline).unwrap();
         }
         *self = editor;
     }
 
+    pub(crate) fn active_baseline(&self) -> Option<&TextBuffer> {
+        self.baseline_focused.then_some(&self.index)
+    }
+
+    pub(crate) fn active_baseline_mut(&mut self) -> Option<&mut TextBuffer> {
+        self.baseline_focused.then_some(&mut self.index)
+    }
+
+    pub(crate) fn focus_other_side(&mut self) {
+        if self.baseline_focused {
+            self.index.cancel_pending_command(BASELINE_VIEW);
+            self.baseline_focused = false;
+        } else if let Some(viewport) = &self.unified {
+            let display_cursor = viewport.cursor.map_or(viewport.scroll, |(_, row)| row);
+            let line = self
+                .changes
+                .iter()
+                .filter(|change| !change.lines.original.is_empty())
+                .min_by_key(|change| change.display.start.abs_diff(display_cursor))
+                .map(|change| change.lines.original.start)
+                .or_else(|| viewport.rows.iter().find_map(UnifiedRow::original));
+            if let Some(line) = line {
+                self.index.goto_line(BASELINE_VIEW, line);
+                self.baseline_focused = true;
+            }
+        } else if let Some(area) = self.baseline_hit.area.filter(|area| area.height > 1) {
+            let view = self.index.view(BASELINE_VIEW);
+            let scroll = view.scroll();
+            if !(scroll..scroll + area.height.saturating_sub(1)).contains(&view.cursor().0) {
+                self.index.goto_line(BASELINE_VIEW, scroll);
+            }
+            self.baseline_focused = true;
+        }
+    }
+
     pub(crate) fn toggle_layout(&mut self) {
-        self.layout = match self.layout {
-            Layout::Automatic => Layout::Stacked,
-            Layout::Stacked => Layout::Automatic,
-        };
+        self.layout.toggle();
     }
 
     pub(crate) fn set_baseline(&mut self, baseline: IndexSnapshot) {
@@ -193,7 +443,7 @@ impl Editor {
             return;
         }
         if self.index.text() != baseline.text {
-            self.index.replace_from_replica(&baseline.text);
+            self.index.replace_readonly(&baseline.text).unwrap();
             self.changes.clear();
             self.compared_version = None;
             self.comparing = None;
@@ -212,7 +462,7 @@ impl Editor {
                 Ok((compared_version, changes)) => {
                     self.comparing = None;
                     self.compared_version = Some(compared_version);
-                    self.changes = changes;
+                    self.changes = AlignedChange::project(changes);
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => return false,
@@ -234,6 +484,10 @@ impl Editor {
     }
 
     fn selected_lines(&self, documents: &Documents) -> Result<Vec<RangeInclusive<usize>>> {
+        ensure!(
+            !self.baseline_focused,
+            "select lines on the new side of the Git comparison"
+        );
         let DocumentPane { buffer_id, view_id } = self.pane;
         let document = documents
             .text(buffer_id)
@@ -313,7 +567,7 @@ impl Editor {
         let candidates = self
             .changes
             .iter()
-            .map(|change| change.modified_rows(last).start);
+            .map(|change| change.lines.modified_rows(last).start);
         let line = if forward {
             candidates.filter(|&line| line > cursor).min()
         } else {
@@ -340,8 +594,8 @@ impl Editor {
         let last = lines.saturating_sub(1);
         let i = self
             .changes
-            .partition_point(|change| change.modified_rows(last).end <= line);
-        let change = self.changes.get(i)?;
+            .partition_point(|change| change.lines.modified_rows(last).end <= line);
+        let change = &self.changes.get(i)?.lines;
         if !change.modified_rows(last).contains(&line) {
             return None;
         }
@@ -352,54 +606,181 @@ impl Editor {
         }
     }
 
-    pub(crate) fn render(
+    fn render_unified(
         &mut self,
         frame: &mut Frame,
         area: PreviewArea,
         focused: bool,
         documents: &mut Documents,
+        heading: FrameRow,
         loading: &str,
     ) {
-        self.worktree.area = None;
-        self.index_area = None;
-        if area.width == 0 || area.height == 0 {
+        let pane = self.pane;
+        let Some(document) = documents.text(pane.buffer_id) else {
+            let mut rows = vec![heading];
+            if !loading.is_empty() {
+                rows.push(header(loading, area.width));
+            }
+            put_rows(frame, area, rows);
             return;
+        };
+        let comparison_ready = self.compared_version == Some(document.version());
+        let changes = if comparison_ready {
+            &self.changes[..]
+        } else {
+            &[]
+        };
+        let baseline_lines = self.index.line_count();
+        let current_lines = document.line_count();
+        let line_count = current_lines
+            + changes
+                .last()
+                .map_or(0, |change| change.display.end - change.lines.modified.end);
+        let height = area.height.saturating_sub(1);
+        let gutter = gutter_width(baseline_lines.max(current_lines), area.width);
+        let width = area.width - gutter;
+        let baseline_view = self.index.view(BASELINE_VIEW);
+        let baseline = self.baseline_focused;
+        let cursor_line = if baseline {
+            baseline_view.cursor().0
+        } else {
+            documents
+                .position(pane.buffer_id, pane.view_id)
+                .unwrap_or_default()
+                .0
+        };
+        let cursor_row = display_row(changes, cursor_line, baseline);
+        let viewport = self.unified.get_or_insert_with(|| UnifiedViewport {
+            scroll: display_row(changes, self.split_scroll, baseline),
+            ..UnifiedViewport::default()
+        });
+        if viewport.cursor != Some((baseline, cursor_row)) {
+            if cursor_row < viewport.scroll {
+                viewport.scroll = cursor_row;
+            } else if cursor_row >= viewport.scroll + height.max(1) {
+                viewport.scroll = cursor_row + 1 - height.max(1);
+            }
+            viewport.cursor = Some((baseline, cursor_row));
         }
-        let mut body = area;
-        if self.target.is_some() && area.height >= 3 {
-            body.height -= 1;
-        }
-        let (index_area, worktree_area) =
-            if body.width >= 24 && matches!(self.layout, Layout::Automatic) {
-                body.split_preview()
-            } else if self.target.is_some() && body.height >= 4 {
-                let height = body.height / 2;
-                (
-                    PreviewArea { height, ..body },
-                    PreviewArea {
-                        y: body.y + height,
-                        height: body.height - height,
-                        ..body
-                    },
-                )
+        viewport.scroll = viewport
+            .scroll
+            .min(line_count.saturating_sub(height.max(1)));
+        viewport.rows = (viewport.scroll..(viewport.scroll + height).min(line_count))
+            .map(|row| UnifiedRow::at(changes, row))
+            .collect();
+
+        let mut index = viewport
+            .rows
+            .iter()
+            .find_map(UnifiedRow::original)
+            .map(|line| {
+                self.index
+                    .render_at(BASELINE_VIEW, width, height, line, focused && baseline)
+            });
+        let mut current = viewport
+            .rows
+            .iter()
+            .find_map(UnifiedRow::current)
+            .and_then(|line| documents.render_at(pane, width, height, line, focused && !baseline));
+        let document = documents.text(pane.buffer_id).unwrap();
+        if focused {
+            let (render, source): (_, fn(&UnifiedRow) -> Option<usize>) = if baseline {
+                frame.cursor_shape = CursorShape::for_mode(self.index.view(BASELINE_VIEW).mode());
+                frame.prompt = self.index.pending_input(BASELINE_VIEW);
+                (&index, UnifiedRow::original)
             } else {
-                (PreviewArea { width: 0, ..body }, body)
+                let mode = documents
+                    .mode(pane.buffer_id, pane.view_id)
+                    .unwrap_or("normal");
+                frame.cursor_shape = CursorShape::for_mode(mode);
+                frame.prompt = document.pending_input(pane.view_id);
+                (&current, UnifiedRow::current)
             };
+            frame.cursor = projected_cursor(render, area, gutter, &viewport.rows, source);
+        }
+        self.baseline_hit.area = Some(area);
+        self.baseline_hit.gutter = gutter;
+        self.baseline_hit.positions.clear();
+        self.worktree.area = Some(area);
+        self.worktree.header_rows = 1;
+        self.baseline_hit.header_rows = 1;
+        self.worktree.gutter = gutter;
+        self.worktree.positions.clear();
+
+        let mut rows = vec![heading];
+        for row in &viewport.rows {
+            let (old, mut original_hit) = rendered_row(&mut index, row.original()).unzip();
+            let (new, mut current_hit) = rendered_row(&mut current, row.current()).unzip();
+            let (mut rendered, line, mark) = match row {
+                UnifiedRow::Removed(line) => {
+                    let mut rendered = old.unwrap_or_default();
+                    paint_removed(&mut rendered, width);
+                    (rendered, *line, Some(('-', "git.deleted")))
+                }
+                UnifiedRow::Current {
+                    line,
+                    original: None,
+                } => (new.unwrap_or_default(), *line, Some(('+', "git.added"))),
+                UnifiedRow::Current {
+                    line,
+                    original: Some(original),
+                } => {
+                    let show_baseline = baseline && comparison_ready;
+                    if comparison_ready
+                        && let (Some(original_hit), Some(current_hit)) =
+                            (&mut original_hit, &mut current_hit)
+                    {
+                        let original_start = self.index.line_to_char(*original);
+                        let current_start = document.line_to_char(*line);
+                        let (source, target, from, to) = if show_baseline {
+                            (original_hit, current_hit, original_start, current_start)
+                        } else {
+                            (current_hit, original_hit, current_start, original_start)
+                        };
+                        target.clear();
+                        target.extend(source.iter().map(|position| position - from + to));
+                    }
+                    if show_baseline && let Some(old) = old {
+                        (old, *line, None)
+                    } else {
+                        (new.unwrap_or_default(), *line, None)
+                    }
+                }
+            };
+            self.baseline_hit.positions.push(original_hit);
+            self.worktree.positions.push(current_hit);
+            number_line(&mut rendered, line, gutter, mark);
+            rows.push(rendered);
+        }
+        put_rows(frame, area, rows);
+    }
+
+    fn render_split(
+        &mut self,
+        frame: &mut Frame,
+        body: PreviewArea,
+        focused: bool,
+        documents: &mut Documents,
+        (before, after): (&str, &str),
+        loading: &str,
+    ) {
+        let (index_area, worktree_area) = if body.width >= 24 {
+            body.split_preview()
+        } else {
+            (PreviewArea { width: 0, ..body }, body)
+        };
+        if index_area.width == 0 || index_area.height <= 1 {
+            self.baseline_focused = false;
+        }
+        let baseline_focused = focused && self.baseline_focused;
+        let worktree_focused = focused && !self.baseline_focused;
         let DocumentPane { buffer_id, view_id } = self.pane;
         let cursor_shape =
             CursorShape::for_mode(documents.mode(buffer_id, view_id).unwrap_or("normal"));
-        let modified = documents.modified(buffer_id).unwrap_or(false);
         let version = documents.text(buffer_id).map(TextBuffer::version);
         let lines = documents.line_count(buffer_id).unwrap_or(1);
         let gutter = gutter_width(lines, worktree_area.width);
         let height = worktree_area.height - 1;
-        let (before, after) = match (self.target.is_some(), &self.source, modified) {
-            (_, Source::Staged { .. }, _) => ("Last Commit", "Staged"),
-            (true, Source::Worktree(_), true) => ("Staged", "Current Edit [+]"),
-            (true, Source::Worktree(_), false) => ("Staged", "Current Edit"),
-            (false, Source::Worktree(_), true) => ("Index", "Working Tree [+]"),
-            (false, Source::Worktree(_), false) => ("Index", "Working Tree"),
-        };
         let mut rows = vec![header(after, worktree_area.width)];
         let mut scroll = 0;
         if let Some(render) = documents.render(
@@ -407,7 +788,7 @@ impl Editor {
             view_id,
             worktree_area.width - gutter,
             height,
-            focused,
+            worktree_focused,
         ) {
             scroll = render.scroll;
             for (offset, mut row) in render.rows.into_iter().enumerate() {
@@ -416,9 +797,10 @@ impl Editor {
                 rows.push(row);
             }
             self.worktree.area = Some(worktree_area);
+            self.worktree.header_rows = 1;
             self.worktree.gutter = gutter;
-            self.worktree.positions = render.hit_positions;
-            if focused {
+            self.worktree.positions = render.hit_positions.into_iter().map(Some).collect();
+            if worktree_focused {
                 frame.cursor = render.cursor.map(|(x, y)| {
                     (
                         x + (worktree_area.x + gutter) as u16,
@@ -434,39 +816,121 @@ impl Editor {
             rows.push(header(loading, worktree_area.width));
         }
         if index_area.width > 0 {
-            self.index_area = Some(index_area);
+            self.baseline_hit.area = Some(index_area);
+            self.baseline_hit.header_rows = 1;
             let changes = if version == self.compared_version {
                 &self.changes[..]
             } else {
                 &[]
             };
             let gutter = gutter_width(self.index.line_count(), index_area.width);
-            self.viewport.scroll = original_line(changes, scroll);
             let mut index_rows = vec![header(before, index_area.width)];
-            let rendered = self.index.render_preview(
-                &mut self.viewport,
-                index_area.width - gutter,
-                index_area.height - 1,
-                false,
-            );
+            let (first_line, rendered) = if self.target.is_some() {
+                if !self.baseline_focused {
+                    let scroll = original_line(changes, scroll);
+                    let current = self.index.view(BASELINE_VIEW).scroll();
+                    self.index
+                        .scroll_view(BASELINE_VIEW, 0, scroll as isize - current as isize);
+                }
+                let render = self.index.render(
+                    BASELINE_VIEW,
+                    index_area.width - gutter,
+                    index_area.height - 1,
+                    baseline_focused,
+                );
+                self.baseline_hit.gutter = gutter;
+                self.baseline_hit.positions = render.hit_positions.into_iter().map(Some).collect();
+                if baseline_focused {
+                    frame.cursor = render.cursor.map(|(x, y)| {
+                        (
+                            x + (index_area.x + gutter) as u16,
+                            y + index_area.y as u16 + 1,
+                        )
+                    });
+                    frame.cursor_shape =
+                        CursorShape::for_mode(self.index.view(BASELINE_VIEW).mode());
+                    frame.prompt = self.index.pending_input(BASELINE_VIEW);
+                }
+                (render.scroll, render.rows)
+            } else {
+                self.viewport.scroll = original_line(changes, scroll);
+                let rendered = self.index.render_preview(
+                    &mut self.viewport,
+                    index_area.width - gutter,
+                    index_area.height - 1,
+                    false,
+                );
+                (self.viewport.scroll, rendered)
+            };
             for (offset, mut row) in rendered.into_iter().enumerate() {
-                let line = self.viewport.scroll + offset;
-                let i = changes.partition_point(|change| change.original.end <= line);
+                let line = first_line + offset;
+                let i = changes.partition_point(|change| change.lines.original.end <= line);
                 let mark = changes
                     .get(i)
-                    .filter(|change| change.original.contains(&line))
+                    .filter(|change| change.lines.original.contains(&line))
                     .map(|_| ('-', "git.deleted"));
+                if self.target.is_some() && mark.is_some() {
+                    paint_removed(&mut row, index_area.width - gutter);
+                }
                 number_line(&mut row, line, gutter, mark);
                 index_rows.push(row);
             }
             put_rows(frame, index_area, index_rows);
         }
         put_rows(frame, worktree_area, rows);
+        self.split_scroll = if self.baseline_focused {
+            self.index.view(BASELINE_VIEW).scroll()
+        } else {
+            scroll
+        };
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        frame: &mut Frame,
+        area: PreviewArea,
+        focused: bool,
+        documents: &mut Documents,
+        loading: &str,
+    ) {
+        self.worktree.area = None;
+        self.baseline_hit.area = None;
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let mut body = area;
+        if self.target.is_some() && area.height >= 3 {
+            body.height -= 1;
+        }
+        let DocumentPane { buffer_id, view_id } = self.pane;
+        let modified = documents.modified(buffer_id).unwrap_or(false);
+        let path = self.target.as_ref().map(|target| target.path.clone());
+        let (before, after) = if let Some(path) = path.as_deref() {
+            ("", path)
+        } else if modified {
+            ("Index", "Working Tree [+]")
+        } else {
+            ("Index", "Working Tree")
+        };
+        if self.target.is_some() && (body.width < 24 || matches!(self.layout, Layout::Unified)) {
+            let heading = header(after, body.width);
+            self.render_unified(frame, body, focused, documents, heading, loading);
+        } else {
+            self.unified = None;
+            self.render_split(frame, body, focused, documents, (before, after), loading);
+        }
         if body.height < area.height
             && let Some(target) = &self.target
         {
-            let mode = documents.mode(buffer_id, view_id).unwrap_or("normal");
-            let (row, column) = documents.position(buffer_id, view_id).unwrap_or_default();
+            let (mode, (row, column)) = if self.baseline_focused {
+                let view = self.index.view(BASELINE_VIEW);
+                (view.mode(), view.cursor())
+            } else {
+                (
+                    documents.mode(buffer_id, view_id).unwrap_or("normal"),
+                    documents.position(buffer_id, view_id).unwrap_or_default(),
+                )
+            };
             let status = format!("{mode}  {}  {}:{}", target.path, row + 1, column + 1);
             let status_area = PreviewArea {
                 y: area.y + body.height,
@@ -478,8 +942,7 @@ impl Editor {
     }
 
     pub(crate) fn index_hit(&self, event: &MouseEvent) -> bool {
-        self.index_area
-            .is_some_and(|area| area.contains(usize::from(event.column), usize::from(event.row)))
+        self.unified.is_none() && self.baseline_hit.contains(event)
     }
 
     pub(crate) fn mouse(
@@ -488,45 +951,83 @@ impl Editor {
         scroll_lines: usize,
         documents: &mut Documents,
     ) -> Result<bool> {
-        let baseline_scroll = self.target.is_some() && self.index_hit(event);
-        let hit = &mut self.worktree;
         if event.kind == MouseKind::Release {
-            return Ok(std::mem::take(&mut hit.dragging));
+            return Ok(std::mem::take(&mut self.baseline_hit.dragging)
+                | std::mem::take(&mut self.worktree.dragging));
         }
-        let (x, y) = (event.column.into(), event.row.into());
         let extend = event.kind == MouseKind::Drag;
         let scrolling = matches!(event.kind, MouseKind::ScrollUp | MouseKind::ScrollDown);
-        let area = hit.area.filter(|area| area.contains(x, y));
-        if area.is_none() && !(scrolling && baseline_scroll && hit.area.is_some()) {
-            return Ok(extend && hit.dragging);
+        let delta = match event.kind {
+            MouseKind::ScrollUp => -(scroll_lines.min(isize::MAX as usize) as isize),
+            MouseKind::ScrollDown => scroll_lines.min(isize::MAX as usize) as isize,
+            _ => 0,
+        };
+        let unified_baseline = if let Some(viewport) = &mut self.unified
+            && let Some(area) = self.worktree.area
+            && self.worktree.contains(event)
+        {
+            if scrolling {
+                self.baseline_hit.dragging = false;
+                self.worktree.dragging = false;
+                viewport.scroll = viewport.scroll.saturating_add_signed(delta);
+                return Ok(true);
+            }
+            let Some(row) = usize::from(event.row)
+                .checked_sub(area.y + self.worktree.header_rows)
+                .and_then(|offset| viewport.rows.get(offset))
+            else {
+                return Ok(true);
+            };
+            Some(match row {
+                UnifiedRow::Removed(_) => true,
+                UnifiedRow::Current { original, .. } => {
+                    extend && original.is_some() && self.baseline_hit.dragging
+                }
+            })
+        } else {
+            None
+        };
+        let baseline = unified_baseline
+            .unwrap_or_else(|| self.target.is_some() && self.baseline_hit.contains(event));
+        if baseline && (self.baseline_focused || !scrolling) {
+            if scrolling {
+                self.baseline_hit.dragging = false;
+                self.index.scroll_view(BASELINE_VIEW, 0, delta);
+            } else if !extend || self.baseline_hit.dragging {
+                if !self.baseline_focused {
+                    self.focus_other_side();
+                }
+                if let Some(position) = self.baseline_hit.position(event) {
+                    self.index.select_at(BASELINE_VIEW, position, extend);
+                    self.baseline_hit.dragging = true;
+                }
+            }
+            return Ok(true);
+        }
+        let worktree = self.worktree.contains(event);
+        if !worktree && !(baseline && self.worktree.area.is_some()) {
+            return Ok(extend && (self.baseline_hit.dragging || self.worktree.dragging));
         }
         let DocumentPane { buffer_id, view_id } = self.pane;
         if scrolling {
-            hit.dragging = false;
-            let lines = scroll_lines.min(isize::MAX as usize) as isize;
-            let delta = if event.kind == MouseKind::ScrollUp {
-                -lines
-            } else {
-                lines
-            };
+            self.worktree.dragging = false;
             documents.edit(buffer_id, view_id, |text| {
                 text.scroll_view(view_id, 0, delta);
                 Ok(TextEffect::default())
             })?;
-        } else if let Some(area) = area
-            && (!extend || hit.dragging)
+        } else if worktree
+            && (!extend || self.worktree.dragging)
             && !documents.is_reloading(buffer_id)
         {
-            let position = y
-                .checked_sub(area.y + 1)
-                .and_then(|line| hit.positions.get(line))
-                .and_then(|row| row.get(x.saturating_sub(area.x + hit.gutter)));
-            if let Some(&position) = position {
+            if self.baseline_focused {
+                self.focus_other_side();
+            }
+            if let Some(position) = self.worktree.position(event) {
                 documents.edit(buffer_id, view_id, |text| {
                     text.select_at(view_id, position, extend);
                     Ok(TextEffect::default())
                 })?;
-                hit.dragging = true;
+                self.worktree.dragging = true;
             }
         }
         Ok(true)

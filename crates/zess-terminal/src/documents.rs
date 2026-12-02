@@ -824,6 +824,22 @@ impl Documents {
         Some(doc.text.render(view, width, height, focused))
     }
 
+    pub(crate) fn render_at(
+        &mut self,
+        pane: DocumentPane,
+        width: usize,
+        height: usize,
+        first_line: usize,
+        focused: bool,
+    ) -> Option<RenderResult> {
+        let doc = self.copies.get_mut(&pane.buffer_id)?;
+        doc.ensure_view(pane.view_id);
+        Some(
+            doc.text
+                .render_at(pane.view_id, width, height, first_line, focused),
+        )
+    }
+
     pub(crate) fn line_count(&self, buffer: u64) -> Option<usize> {
         Some(self.copies.get(&buffer)?.text.line_count())
     }
