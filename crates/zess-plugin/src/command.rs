@@ -11,6 +11,8 @@ pub struct CommandInfo {
     pub command_line: Option<CommandLineEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     required_buffer_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) argument_completions: Vec<String>,
 }
 
 impl CommandInfo {
@@ -106,8 +108,16 @@ impl CommandCatalog {
                 description: description.to_owned(),
                 command_line: None,
                 required_buffer_kind: required_buffer_kind.map(str::to_owned),
+                argument_completions: Vec::new(),
             },
         );
+    }
+
+    pub(super) fn set_argument_completions(&mut self, id: &str, values: Vec<String>) {
+        self.commands
+            .get_mut(id)
+            .expect("the command must be registered before setting its argument completions")
+            .argument_completions = values;
     }
 
     pub(super) fn register_command_line(&mut self, id: &str, name: &str) {

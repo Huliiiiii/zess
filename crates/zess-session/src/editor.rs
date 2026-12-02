@@ -3619,6 +3619,13 @@ impl Session {
         for (id, description) in commands::command_line_infos() {
             runtime.register_native_command(id, description);
         }
+        runtime.set_command_argument_completions(
+            "theme",
+            Theme::ALL
+                .iter()
+                .map(|theme| theme.name().to_owned())
+                .collect(),
+        );
         for (alias, name) in commands::ALIASES {
             runtime.register_command_alias(alias, name);
         }
