@@ -12,6 +12,7 @@ fn live_document_stages_selected_text_into_the_index_only() {
     let repo = Repository::new();
     fs::write(repo.0.join(".gitattributes"), "file text eol=crlf\n").unwrap();
     repo.commit("first\nsecond\nthird\n");
+    fs::write(repo.0.join(".gitignore"), "file\n").unwrap();
     repo.git(&["update-index", "--chmod=+x", "file"]);
     let oid = repo.git(&["rev-parse", ":file"]);
     let mut command = ProcessSpec::new("git");
@@ -54,6 +55,150 @@ fn live_document_stages_selected_text_into_the_index_only() {
     );
     assert_eq!(repo.git(&["ls-files", "--stage", "other"]), unrelated_index);
     assert_eq!(fs::read_to_string(path).unwrap(), disk);
+}
+
+#[test]
+fn staging_selected_lines_adds_only_those_lines_from_an_untracked_file() {
+    let repo = Repository::new();
+    let path = repo.0.join("untracked.txt");
+    fs::write(&path, "disk file\n").unwrap();
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let original = repository.index_snapshot(&path, &Execute).unwrap();
+
+    repository
+        .stage_document_lines(&path, "first\nsecond\n", original.index, &[1..=1], &Execute)
+        .unwrap();
+
+    assert_eq!(repo.git(&["show", ":untracked.txt"]), "second\n");
+    assert_eq!(fs::read_to_string(path).unwrap(), "disk file\n");
+}
+
+#[test]
+fn staging_selected_lines_respects_an_ignored_parent_directory() {
+    let repo = Repository::new();
+    fs::write(repo.0.join(".gitignore"), "ignored/\n").unwrap();
+    fs::create_dir(repo.0.join("ignored")).unwrap();
+    let path = repo.0.join("ignored/notes.txt");
+    fs::write(&path, "disk file\n").unwrap();
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let original = repository.index_snapshot(&path, &Execute).unwrap();
+
+    let error = repository
+        .stage_document_lines(&path, "first\nsecond\n", original.index, &[1..=1], &Execute)
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), "cannot stage an ignored file");
+    assert!(repo.git(&["ls-files", "--cached"]).is_empty());
+    assert_eq!(fs::read_to_string(path).unwrap(), "disk file\n");
+}
+
+struct UnsupportedIgnoreQuery;
+
+impl Execution for UnsupportedIgnoreQuery {
+    fn check(&self) -> anyhow::Result<()> {
+        Execute.check()
+    }
+
+    fn output(&self, command: &ProcessSpec) -> anyhow::Result<Output> {
+        if !command.args.iter().any(|arg| arg == "check-ignore") {
+            return Execute.output(command);
+        }
+        let mut unsupported = ProcessSpec::new(&command.program);
+        unsupported
+            .current_dir(command.cwd.as_deref().expect("Git ignore query needs a worktree"))
+            .arg("--literal-pathspecs")
+            .args(&command.args);
+        Execute.output(&unsupported)
+    }
+
+    fn output_with_input(&self, command: &ProcessSpec, input: &[u8]) -> anyhow::Result<Output> {
+        Execute.output_with_input(command, input)
+    }
+}
+
+#[test]
+fn staging_reports_ignore_query_failure_and_preserves_the_index() {
+    let repo = Repository::new();
+    repo.commit("tracked\n");
+    let index_before = fs::read(repo.0.join(".git/index")).unwrap();
+    let path = repo.0.join("pending.txt");
+    fs::write(&path, "disk file\n").unwrap();
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let original = repository.index_snapshot(&path, &Execute).unwrap();
+
+    let error = repository
+        .stage_document_lines(&path, "editor text\n", original.index, &[0..=0], &UnsupportedIgnoreQuery)
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.starts_with("git check-ignore"), "{error}");
+    assert!(error.contains("literal"), "{error}");
+    assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), index_before);
+    assert_eq!(fs::read_to_string(path).unwrap(), "disk file\n");
+}
+
+#[test]
+fn staging_selected_lines_cannot_replace_a_tracked_ancestor() {
+    let repo = Repository::new();
+    repo.commit("tracked file\n");
+    let parent = repo.0.join("file");
+    fs::remove_file(&parent).unwrap();
+    fs::create_dir(&parent).unwrap();
+    let path = parent.join("notes.txt");
+    fs::write(&path, "disk file\n").unwrap();
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let original = repository.index_snapshot(&path, &Execute).unwrap();
+
+    let error = repository
+        .stage_document_lines(&path, "first\nsecond\n", original.index, &[1..=1], &Execute)
+        .unwrap_err();
+
+    assert!(error.to_string().starts_with("git update-index:"));
+    assert_eq!(repo.git(&["ls-files", "--cached"]), "file\n");
+    assert_eq!(repo.git(&["show", ":file"]), "tracked file\n");
+    assert_eq!(fs::read_to_string(path).unwrap(), "disk file\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn staging_selected_lines_checks_special_filenames_against_ignore_rules() {
+    let repo = Repository::new();
+    fs::write(repo.0.join(".gitignore"), "/file[[]1]\n").unwrap();
+    fs::write(repo.0.join("file1"), "tracked lookalike\n").unwrap();
+    repo.git(&["add", "file1"]);
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let ignored = repo.0.join("file[1]");
+    let untracked = repo.0.join(":(literal)notes.txt");
+    fs::write(&ignored, "ignored file\n").unwrap();
+    fs::write(&untracked, "disk file\n").unwrap();
+
+    let original = repository.index_snapshot(&ignored, &Execute).unwrap();
+    let error = repository
+        .stage_document_lines(
+            &ignored,
+            "first\nsecond\n",
+            original.index,
+            &[1..=1],
+            &Execute,
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "cannot stage an ignored file");
+
+    let original = repository.index_snapshot(&untracked, &Execute).unwrap();
+    repository
+        .stage_document_lines(
+            &untracked,
+            "first\nsecond\n",
+            original.index,
+            &[1..=1],
+            &Execute,
+        )
+        .unwrap();
+    assert_eq!(repo.git(&["show", "::(literal)notes.txt"]), "second\n");
+    assert_eq!(
+        repo.git(&["ls-files", "--cached", "-z"]),
+        ":(literal)notes.txt\0file1\0"
+    );
 }
 
 #[test]

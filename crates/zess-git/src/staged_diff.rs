@@ -19,10 +19,8 @@ impl Repository {
         self.path(&target.path)?;
         let original_path = target.original_path.as_deref().unwrap_or(&target.path);
         self.path(original_path)?;
-        let head = self.git(&["rev-parse", "--quiet", "--verify", "HEAD"], execution)?;
-        let (original, original_oid) = if head.status.success() {
-            let oid = std::str::from_utf8(&head.stdout)?.trim_end();
-            match self.blob(oid, original_path, execution)? {
+        let (original, original_oid) = if let Some(oid) = self.head_oid(execution)? {
+            match self.blob(&oid, original_path, execution)? {
                 BlobRead::File(blob) => {
                     let text =
                         std::str::from_utf8(&blob.bytes).context("Last Commit is not UTF-8")?;
@@ -36,7 +34,6 @@ impl Repository {
                 }
             }
         } else {
-            ensure!(head.status.code() == Some(1), "cannot read Git HEAD");
             (String::new(), String::new())
         };
 

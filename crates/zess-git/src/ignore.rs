@@ -3,7 +3,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::{Execution, Repository, SelectedPath, validate_relative};
 
@@ -164,7 +164,7 @@ impl Repository {
                 continue;
             }
             if existing.contains(pattern.as_bytes())
-                && self.is_ignored(&selected.path, execution)?
+                && self.is_ignored(&self.root, &selected.path, execution)?
             {
                 continue;
             }
@@ -184,7 +184,7 @@ impl Repository {
         }
         for selected in &paths {
             ensure!(
-                self.is_ignored(&selected.path, execution)?,
+                self.is_ignored(&self.root, &selected.path, execution)?,
                 "Git still does not ignore path {:?}; a higher-precedence rule may override it (the ignore file may have been updated)",
                 selected.path
             );
@@ -248,20 +248,4 @@ impl Repository {
         Ok(pattern)
     }
 
-    fn is_ignored(&self, path: &str, execution: &impl Execution) -> Result<bool> {
-        let output = self
-            .git(
-                &["check-ignore", "--quiet", "--no-index", "--", path],
-                execution,
-            )
-            .with_context(|| format!("check ignore status for path {path:?}"))?;
-        match output.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => bail!(
-                "check ignore status for path {path:?}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        }
-    }
 }

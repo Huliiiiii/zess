@@ -50,6 +50,18 @@ pub struct SelectedPath {
     pub directory: bool,
 }
 
+fn git_query_output(output: Output, query: &str) -> Result<Option<Vec<u8>>> {
+    match output.status.code() {
+        Some(0) => Ok(Some(output.stdout)),
+        Some(1) => Ok(None),
+        _ => bail!(
+            "{query}: {} ({})",
+            String::from_utf8_lossy(&output.stderr).trim(),
+            output.status
+        ),
+    }
+}
+
 pub mod ignore;
 mod live_diff;
 mod staged_diff;
@@ -406,11 +418,31 @@ impl Repository {
         })
     }
 
+    fn head_oid(&self, execution: &impl Execution) -> Result<Option<String>> {
+        let output = self.git(&["rev-parse", "--quiet", "--verify", "HEAD"], execution)?;
+        git_query_output(output, "git rev-parse HEAD")?
+            .map(|bytes| Ok(commit_oid(std::str::from_utf8(&bytes)?.trim_end())?.to_owned()))
+            .transpose()
+    }
+
+    fn is_ignored(&self, directory: &Path, path: &str, execution: &impl Execution) -> Result<bool> {
+        // check-ignore takes a pathname. A ./ prefix protects names beginning with ':'.
+        let pathname = format!("./{path}");
+        let mut command = self.git_command();
+        command.current_dir(directory).args([
+            "check-ignore",
+            "--quiet",
+            "--no-index",
+            "--",
+            &pathname,
+        ]);
+        let query = format!("git check-ignore {path:?}");
+        let output = execution.output(&command).with_context(|| query.clone())?;
+        Ok(git_query_output(output, &query)?.is_some())
+    }
+
     pub fn log(&self, cancellation: &impl Execution) -> Result<Vec<Commit>> {
-        let head = self.git(&["rev-parse", "--verify", "HEAD"], cancellation)?;
-        if !head.status.success() {
-            // A repository with an unborn HEAD has no commits.
-            self.git_checked(&["rev-parse", "--git-dir"], cancellation)?;
+        if self.head_oid(cancellation)?.is_none() {
             return Ok(Vec::new());
         }
         let output = self.git_checked(
