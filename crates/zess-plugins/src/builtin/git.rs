@@ -352,40 +352,58 @@ fn sidebar_file(id: &str) -> Option<(DiffSide, &str)> {
     }
 }
 
-fn sidebar_rows(entries: &[GitEntry], filter: &Filter) -> Vec<DisplayRow> {
-    let mut rows = Vec::new();
-    for (label, prefix, side) in [
-        ("Staged", "staged", DiffSide::Staged),
-        ("Unstaged", "unstaged", DiffSide::Unstaged),
-    ] {
-        rows.push(DisplayRow {
-            text: label.into(),
-            style: "status".into(),
-            ..DisplayRow::default()
-        });
-        rows.extend(entries.iter().filter_map(|entry| {
-            let status = match side {
-                DiffSide::Staged if !entry.untracked => &entry.index,
-                DiffSide::Staged => return None,
-                DiffSide::Unstaged => &entry.worktree,
-            };
-            if status == " " || !filter.is_match(&entry.path) {
+fn sidebar_status(entry: &GitEntry, side: DiffSide) -> Option<&str> {
+    let status = match side {
+        DiffSide::Staged if entry.untracked => return None,
+        DiffSide::Staged => &entry.index,
+        DiffSide::Unstaged => &entry.worktree,
+    };
+    (status != " ").then_some(status)
+}
+
+fn sidebar_id(side: DiffSide, path: &str) -> String {
+    let prefix = match side {
+        DiffSide::Staged => "staged",
+        DiffSide::Unstaged => "unstaged",
+    };
+    format!("{prefix}:{path}")
+}
+
+fn sidebar_rows(entries: &[GitEntry], filter: &Filter, side: DiffSide) -> Vec<DisplayRow> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            if !filter.is_match(&entry.path) {
                 return None;
             }
+            let status = sidebar_status(entry, side)?;
             let text = if let Some(original) = &entry.original_path {
                 format!("{original} → {}", entry.path)
             } else {
                 entry.path.clone()
             };
+            let style = if entry.staging_status() == StagingStatus::Conflict {
+                "error"
+            } else {
+                match status {
+                    "A" | "?" => "git.added",
+                    "D" => "git.deleted",
+                    _ => "modified",
+                }
+            };
             Some(DisplayRow {
-                id: format!("{prefix}:{}", entry.path),
-                text: format!("{status} {text}"),
-                depth: 1,
+                id: sidebar_id(side, &entry.path),
+                text,
+                prefix: vec![zess_ui::Span {
+                    base_style: None,
+                    text: format!("{status} "),
+                    style: String::new(),
+                }],
+                style: style.into(),
                 ..DisplayRow::default()
             })
-        }));
-    }
-    rows
+        })
+        .collect()
 }
 
 pub(super) struct Gutter;
@@ -1223,6 +1241,7 @@ struct Model {
 
 #[derive(Default)]
 struct GitView {
+    sidebar_side: Option<DiffSide>,
     options: ViewOptions<GitOptions>,
     filter: Filter,
     tree: GitTree,
@@ -1750,8 +1769,42 @@ impl BufferPlugin for Git {
                 }
             }
         }
+        let old_side = view.sidebar_side.unwrap_or(DiffSide::Unstaged);
+        if sidebar {
+            view.sidebar_side = match (input.event.as_str(), old_side) {
+                ("toggle-view", DiffSide::Unstaged) | ("show-staged", _) => Some(DiffSide::Staged),
+                ("toggle-view", DiffSide::Staged) | ("show-unstaged", _) => {
+                    Some(DiffSide::Unstaged)
+                }
+                _ => view.sidebar_side,
+            };
+        }
+        let side = view.sidebar_side.unwrap_or(DiffSide::Unstaged);
         let rows = if sidebar {
-            sidebar_rows(&model.entries, &view.filter)
+            let rows = sidebar_rows(&model.entries, &view.filter, side);
+            if old_side != side
+                && let Some((_, path)) = input
+                    .view_selection()
+                    .primary
+                    .as_deref()
+                    .and_then(sidebar_file)
+            {
+                if let Some(anchor) = model.entries.iter().position(|entry| entry.path == path) {
+                    let nearest = model
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            sidebar_status(entry, side).is_some()
+                                && view.filter.is_match(&entry.path)
+                        })
+                        .min_by_key(|(index, _)| (index.abs_diff(anchor), *index < anchor));
+                    output.selection = Some(browser::single(
+                        nearest.map(|(_, entry)| sidebar_id(side, &entry.path)),
+                    ));
+                }
+            }
+            rows
         } else if self.page == Page::History {
             model
                 .commits
@@ -1835,15 +1888,40 @@ impl BufferPlugin for Git {
         }
         output.display = Some(Display {
             title: "Git".into(),
-            tabs: [("Changes", Page::Changes), ("History", Page::History)]
+            tabs: if sidebar {
+                [
+                    ("Unstaged", DiffSide::Unstaged, "git.sidebar.show-unstaged"),
+                    ("Staged", DiffSide::Staged, "git.sidebar.show-staged"),
+                ]
                 .into_iter()
-                .filter(|_| !sidebar)
-                .map(|(label, page)| zess_ui::DisplayTab {
+                .map(|(label, tab, command)| zess_ui::DisplayTab {
                     label: label.into(),
-                    command: self.page.tab_command(page),
-                    active: self.page.tab() == page,
+                    command: command.into(),
+                    active: side == tab,
                 })
-                .collect(),
+                .collect()
+            } else {
+                [("Changes", Page::Changes), ("History", Page::History)]
+                    .into_iter()
+                    .map(|(label, page)| zess_ui::DisplayTab {
+                        label: label.into(),
+                        command: self.page.tab_command(page),
+                        active: self.page.tab() == page,
+                    })
+                    .collect()
+            },
+            status_data: if sidebar {
+                let renames = model
+                    .entries
+                    .iter()
+                    .filter_map(|entry| {
+                        Some((entry.path.as_str(), entry.original_path.as_deref()?))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                json!({ "side": side, "renames": renames })
+            } else {
+                Value::Null
+            },
             header,
             rows,
             rows_revision: matches!(self.page, Page::Changes | Page::CommitFiles)
@@ -1867,7 +1945,7 @@ impl BufferPlugin for Git {
             }]
         });
         browser::reconcile(event, input, &mut output);
-        if self.page != Page::History {
+        if !sidebar && self.page != Page::History {
             let rows = &output.display.as_ref().unwrap().rows;
             let missing = input
                 .view_selection()
@@ -1875,16 +1953,11 @@ impl BufferPlugin for Git {
                 .as_ref()
                 .is_none_or(|id| !rows.iter().any(|row| &row.id == id));
             if event == Event::FilterChanged || missing {
-                if let Some(file) = rows.iter().find(|row| {
-                    if sidebar {
-                        sidebar_file(&row.id).is_some()
-                    } else {
-                        matches!(view.tree.nodes[&row.id].kind, TreeNodeKind::File(_))
-                    }
-                }) {
+                if let Some(file) = rows
+                    .iter()
+                    .find(|row| matches!(view.tree.nodes[&row.id].kind, TreeNodeKind::File(_)))
+                {
                     output.selection = Some(browser::single(Some(file.id.clone())));
-                } else if sidebar {
-                    output.selection = Some(browser::single(None));
                 }
             }
         }
@@ -2049,20 +2122,6 @@ impl BufferPlugin for Git {
                 output.requests.push(HostRequest::Action {
                     name: "git.refresh-comparison".into(),
                     argument: Value::Null,
-                });
-            }
-            if event == Event::Open
-                && let Some((side, path)) =
-                    input.selection.primary.as_deref().and_then(sidebar_file)
-                && let Some(entry) = model.entries.iter().find(|entry| entry.path == path)
-            {
-                output.requests.push(HostRequest::Action {
-                    name: "git.open-comparison".into(),
-                    argument: json!({
-                        "side": side,
-                        "path": path,
-                        "original_path": entry.original_path,
-                    }),
                 });
             }
             finish_output(model, view, &mut output);

@@ -1827,6 +1827,14 @@ pub(super) fn put_rows(frame: &mut Frame, area: PreviewArea, pane: Vec<FrameRow>
     }
 }
 
+pub(super) fn tab_label(tab: &zess_ui::DisplayTab) -> String {
+    if tab.active {
+        format!("[{}]", tab.label)
+    } else {
+        tab.label.clone()
+    }
+}
+
 pub(super) fn render(
     frame: &mut Frame,
     page: &mut Page,
@@ -1885,17 +1893,7 @@ pub(super) fn render(
             .and_then(Value::as_str)
             .unwrap_or("default");
         let status = !status_name.is_empty();
-        let mut labels: Vec<_> = display
-            .tabs
-            .iter()
-            .map(|tab| {
-                if tab.active {
-                    format!("[{}]", tab.label)
-                } else {
-                    tab.label.clone()
-                }
-            })
-            .collect();
+        let mut labels: Vec<_> = display.tabs.iter().map(tab_label).collect();
         if !display.header.is_empty() {
             labels.push(display.header.clone());
         }

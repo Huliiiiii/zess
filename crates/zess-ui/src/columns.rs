@@ -60,6 +60,14 @@ impl RowColumns {
         columns
     }
 
+    pub fn label_width(&self) -> usize {
+        self.groups
+            .iter()
+            .map(|group| group.text_width)
+            .max()
+            .unwrap_or_default()
+    }
+
     pub fn layout(&self, row: usize, width: usize) -> RowLayout<'_> {
         self.row_groups
             .get(row)

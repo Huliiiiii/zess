@@ -271,16 +271,19 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     let server = Server::start("keep");
     git(&server, &["init", "--quiet"]);
     let path = server.root.join("note.txt");
+    let other_path = server.root.join("other.txt");
     let context = (1..=9)
         .map(|line| format!("context {line}\n"))
         .collect::<String>();
     let head = format!("first\n{context}last\n");
     fs::write(&path, &head).unwrap();
-    git(&server, &["add", "note.txt"]);
+    fs::write(&other_path, "other baseline\n").unwrap();
+    git(&server, &["add", "note.txt", "other.txt"]);
     git(&server, &["commit", "--quiet", "-m", "baseline"]);
     let staged = format!("staged first\n{context}staged last\n");
     fs::write(&path, &staged).unwrap();
-    git(&server, &["add", "note.txt"]);
+    fs::write(&other_path, "other staged\n").unwrap();
+    git(&server, &["add", "note.txt", "other.txt"]);
     let disk = format!("disk first\n{context}disk last\n");
     fs::write(&path, &disk).unwrap();
 
@@ -289,7 +292,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
         context_epoch: client.epoch,
         sequence: 1,
     };
-    client.subscribe(1, page_id, "git-sidebar", "staged:note.txt");
+    client.subscribe(1, page_id, "git-sidebar", "unstaged:note.txt");
     let target = DiffTarget {
         path: "note.txt".into(),
         original_path: None,
@@ -332,6 +335,33 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     assert!(index.readonly);
     assert_eq!(index.text, staged);
 
+    let other = DiffTarget {
+        path: "other.txt".into(),
+        original_path: None,
+    };
+    client.send(ClientMessage::Resource {
+        request: ResourceRequest::Update {
+            subscription_id: 1,
+            input: page_input(2, "staged:other.txt"),
+            event: ResourceEvent::OpenGitComparison {
+                side: DiffSide::Staged,
+                target: other.clone(),
+            },
+        },
+    });
+    let other_document = loop {
+        if let ServerMessage::Resource { update } = receive(&mut client.reader)
+            && matches!(update.kind, ResourceUpdateKind::SourceNavigation)
+        {
+            break update.document.expect("open another staged comparison");
+        }
+    };
+    assert!(matches!(
+        other_document.git_comparison,
+        Some(GitComparison::Staged { target, patch_revision: Some(other_revision), .. })
+            if target == other && other_revision != revision
+    ));
+
     client.command(
         1,
         CommandAction::ApplyPagePatch {
@@ -355,6 +385,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
         git(&server, &["show", ":note.txt"]),
         format!("first\n{context}staged last")
     );
+    assert_eq!(git(&server, &["show", ":other.txt"]), "other staged");
     assert_eq!(fs::read_to_string(&path).unwrap(), disk);
 }
 

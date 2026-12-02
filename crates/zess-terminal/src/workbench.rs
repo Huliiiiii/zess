@@ -23,7 +23,7 @@ use zess_ui::{MouseEvent, MouseKind};
 use crate::{
     documents::{DocumentUpdate, Documents},
     editor::{ClientEditor, ClientInput, KeyContext, PromptEvent},
-    pages::{PageMouseHit, Pages},
+    pages::{PageMouseHit, Pages, live_diff::BASELINE_VIEW},
 };
 
 mod events;
@@ -51,6 +51,7 @@ pub(super) enum Effect {
 #[derive(Clone, Copy)]
 enum TextTarget {
     Document(DocumentPane),
+    GitBaseline(DocumentPane),
     Preview(u64),
     Draft,
 }
@@ -160,13 +161,16 @@ impl Workbench {
         if self.pages.scope().is_some() {
             return self.pages.live_document();
         }
+        let pane = self.panes.as_ref()?.active();
+        if let Some(document) = self.git_project_document(pane) {
+            return document;
+        }
         if host_view(state).is_some()
             && self.host_document.is_none()
             && self.page_document.is_none()
         {
             return None;
         }
-        let pane = self.panes.as_ref()?.active();
         (is_document(state, pane.buffer_id)
             || self
                 .page_document
@@ -187,6 +191,8 @@ impl Workbench {
     fn command_count(&self, state: &SessionSnapshot) -> CommandCount {
         if let Some(draft) = &self.draft {
             draft.text.view(layer::VIEW).command_count()
+        } else if let Some((text, _)) = self.active_git_baseline() {
+            text.view(BASELINE_VIEW).command_count()
         } else if let Some(pane) = self.active_document(state) {
             self.documents.command_count(pane.buffer_id, pane.view_id)
         } else if self.git_sidebar_focused() || self.pages.scope().is_some() {
@@ -199,6 +205,8 @@ impl Workbench {
     fn cancel_active_command(&mut self, state: &SessionSnapshot) {
         if let Some(draft) = &mut self.draft {
             draft.text.cancel_pending_command(layer::VIEW);
+        } else if let Some((text, _)) = self.active_git_baseline_mut() {
+            text.cancel_pending_command(BASELINE_VIEW);
         } else if let Some(pane) = self.active_document(state) {
             self.documents
                 .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
@@ -225,6 +233,12 @@ impl Workbench {
             return (
                 vec!["global".into(), "data".into(), "git-sidebar".into()],
                 mode.into(),
+            );
+        }
+        if let Some((text, _)) = self.active_git_baseline() {
+            return (
+                vec!["global".into(), "text".into(), "git-diff-editor".into()],
+                text.view(BASELINE_VIEW).mode().into(),
             );
         }
         if let Some(pane) = self.pages.live_document() {
@@ -320,6 +334,15 @@ impl Workbench {
         {
             return Ok(target);
         }
+        ensure!(
+            self.pages.scope().is_some()
+                || !matches!(
+                    self.active_pane()
+                        .and_then(|pane| self.git_project_document(pane)),
+                    Some(None)
+                ),
+            "wait for the Git comparison to finish"
+        );
         self.view_target(state)
     }
 
@@ -359,6 +382,10 @@ impl Workbench {
             {
                 let (text, view) = self.pages.preview_text()?;
                 Some(apply(text, view))
+            }
+            TextTarget::GitBaseline(pane) if self.draft.is_none() => {
+                let (text, active) = self.active_git_baseline_mut()?;
+                (active == pane).then(|| apply(text, BASELINE_VIEW))
             }
             TextTarget::Document(pane)
                 if self.draft.is_none()
@@ -604,6 +631,9 @@ impl Workbench {
         if let Some(view) = host_view(state).filter(|v| is_document(state, v.buffer_id)) {
             self.pages.return_to_document();
             self.page_document = None;
+            if let Some(pane) = self.active_pane() {
+                self.remove_git_project_view(pane.view_id);
+            }
             let panes = self
                 .panes
                 .get_or_insert_with(|| DocumentPanes::new(view.view_id, view.buffer_id));
@@ -668,7 +698,8 @@ impl Workbench {
             let replacement = panes.active().buffer_id;
             return self.discard_unused_scratch(buffer_id, replacement, state);
         };
-        panes.set_buffer(view_id, buffer_id);
+        self.remove_git_project_view(view_id);
+        self.panes.as_mut().unwrap().set_buffer(view_id, buffer_id);
         self.documents.open(buffer_id);
         if let Some(pages) = self.pages_mut(view_id) {
             pages.return_to_document();
@@ -871,6 +902,7 @@ impl Workbench {
                 self.initial_lines.insert((buffer, view), line);
             }
         }
+        self.activate_git_project();
         self.apply_definition_jump(state)?;
         if let Some(pane) = close
             && (self.pages.live_document() == Some(pane)
@@ -1193,6 +1225,9 @@ impl Workbench {
                 if self.discarding_scratch.contains_key(&buffer_id) => {}
             HostRequest::FocusText { buffer_id, line } if is_document(state, buffer_id) => {
                 self.pages.return_to_document();
+                if let Some(pane) = self.active_pane() {
+                    self.remove_git_project_view(pane.view_id);
+                }
                 if let Some(panes) = &mut self.panes {
                     panes.activate_buffer(buffer_id);
                     let view = panes.active().view_id;
@@ -1475,6 +1510,9 @@ impl Workbench {
                     _ => {}
                 }
             }
+            if !publication.source_navigation {
+                self.update_git_project(state);
+            }
             self.page_effects(state, &mut effects)?;
             self.reconcile_text_prompt(state);
             return Ok(effects);
@@ -1535,7 +1573,7 @@ impl Workbench {
         if self.layer_command(name, effects)? {
             return Ok(());
         }
-        if self.git_native_command(name, effects)? {
+        if self.git_native_command(name, state, effects)? {
             return Ok(());
         }
         if matches!(name, "session.manager.open" | "session-manager") {
@@ -1749,6 +1787,7 @@ impl Workbench {
                     buffers.contains(&buffer),
                     "buffer {buffer} is not available"
                 );
+                self.remove_git_project_view(active.view_id);
                 self.panes.as_mut().unwrap().activate_buffer(buffer);
                 self.documents.open(buffer);
                 self.pages.set_source_buffer(Some(buffer));
@@ -1861,7 +1900,15 @@ impl Workbench {
             if self.layer_pending(key, &mut effects)? {
                 return Ok(effects);
             }
-            if let Some(pane) = self.active_document(state)
+            if let Some((text, pane)) = self.active_git_baseline_mut()
+                && text.has_pending_input(BASELINE_VIEW)
+            {
+                let effect = text.input_text(BASELINE_VIEW, key)?;
+                self.text_effect(TextTarget::GitBaseline(pane), effect, &mut effects);
+                return Ok(effects);
+            }
+            if self.active_git_baseline().is_none()
+                && let Some(pane) = self.active_document(state)
                 && self
                     .documents
                     .has_pending_input(pane.buffer_id, pane.view_id)
@@ -1952,7 +1999,13 @@ impl Workbench {
                 if self.layer_input(key, &mut effects)? {
                     return Ok(effects);
                 }
-                if let Some(pane) = self.active_document(state) {
+                if let Some((text, _)) = self.active_git_baseline_mut() {
+                    if let Some(digit) = key.parse::<u8>().ok().filter(|n| *n < 10) {
+                        text.push_command_count(BASELINE_VIEW, digit);
+                    } else {
+                        text.cancel_pending_command(BASELINE_VIEW);
+                    }
+                } else if let Some(pane) = self.active_document(state) {
                     if self.documents.is_reloading(pane.buffer_id) {
                         return Ok(effects);
                     }
@@ -2014,6 +2067,9 @@ impl Workbench {
             }
         } else if self.layer_paste(text, &mut effects)? {
             return Ok(effects);
+        } else if let Some((baseline, pane)) = self.active_git_baseline_mut() {
+            let effect = baseline.paste_text(BASELINE_VIEW, text)?;
+            self.text_effect(TextTarget::GitBaseline(pane), effect, &mut effects);
         } else if let Some(pane) = self.active_document(state) {
             let effect = self.documents.paste(pane.buffer_id, pane.view_id, text)?;
             self.text_effect(pane, effect, &mut effects);
@@ -2050,7 +2106,7 @@ impl Workbench {
         if !self.editor.mouse(event, width, height)
             && !self.layer_mouse(event, state.editor_options.scroll_lines)
         {
-            let hit = self.git_mouse(event, state.editor_options.scroll_lines)?;
+            let hit = self.git_mouse(event, state.editor_options.scroll_lines, state)?;
             let hit = if hit.is_some() {
                 hit
             } else {

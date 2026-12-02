@@ -254,6 +254,7 @@ define : default-statusline context
           status-get context 'title ""
           if (and (equal? kind "files") (not (equal? (status-pending context) ""))) "" : status-modified context
           if (and (not history) (status-git-pending? context)) "" : status-loading context
+          if (equal? kind "git-sidebar") " " ""
       if (hash? files)
         . ""
         status-plugin context

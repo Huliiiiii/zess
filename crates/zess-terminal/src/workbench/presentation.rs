@@ -305,6 +305,7 @@ impl Workbench {
         } else if sidebar_visible
             || rectangles.len() > 1
             || self.active_document(state).is_some()
+            || self.active_git_comparison()
             || self.pages.subscription().is_some()
         {
             frame.rows.resize_with(
@@ -388,6 +389,7 @@ impl Workbench {
                     &mut frame,
                     area,
                     focused && !self.editor.prompt_active() && !self.editor.help_focused(),
+                    state,
                 ) {
                     self.render_text(state, &mut frame, area, pane, focused);
                 }
