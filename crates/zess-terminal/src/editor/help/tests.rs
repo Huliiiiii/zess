@@ -274,7 +274,7 @@ fn an_item_jump_selects_the_help_binding_with_the_typed_label() {
         frame.rows[4]
             .spans
             .iter()
-            .any(|span| span.text == "ab" && span.style == "pending")
+            .any(|span| span.text == "ab" && span.style == "ui.virtual.jump-label")
     );
 
     assert!(help.pending_key("a", 11));

@@ -1388,7 +1388,7 @@ fn word_jump_labels_choose_nearby_words_in_both_directions() {
         rendered.rows[0]
             .spans
             .iter()
-            .any(|span| span.style == "pending")
+            .any(|span| span.style == "ui.virtual.jump-label")
     );
     buffer.input_text(1, "a").unwrap();
     assert!(buffer.has_pending_input(1));

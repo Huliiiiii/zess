@@ -90,7 +90,11 @@ fn a_jump_label_replaces_the_first_two_display_columns() {
             .collect::<Vec<_>>();
         assert_eq!(
             rendered,
-            [("  ", "body"), ("aa", "pending"), (visible_body, "body")],
+            [
+                ("  ", "body"),
+                ("aa", "ui.virtual.jump-label"),
+                (visible_body, "body"),
+            ],
             "{text}"
         );
     }

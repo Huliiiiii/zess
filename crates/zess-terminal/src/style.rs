@@ -6,8 +6,8 @@ use crossterm::{
     style::{Attribute, Color, SetAttribute, SetBackgroundColor, SetForegroundColor},
 };
 use zess_ui::{
-    MATCH_STYLE, SELECTION_MATCH_STYLE, SELECTION_STYLE, SelectionStyle, StyleAttribute,
-    StyleColor, TextStyle,
+    JUMP_LABEL_STYLE, MATCH_STYLE, SELECTION_MATCH_STYLE, SELECTION_STYLE, SelectionStyle,
+    StyleAttribute, StyleColor, TextStyle,
 };
 
 #[cfg(test)]
@@ -99,6 +99,7 @@ pub(super) fn resolve(role: &str) -> TextStyle {
     let (foreground, background, bold) = match role {
         "ui.heading" => (Some(15), None, true),
         MATCH_STYLE => (Some(11), None, true),
+        JUMP_LABEL_STYLE => (Some(0), Some(StyleColor::Indexed(11)), true),
         "status.normal" => (Some(0), Some(StyleColor::Indexed(14)), true),
         "status.insert" => (Some(0), Some(StyleColor::Indexed(10)), true),
         "status.select" => (Some(0), Some(StyleColor::Indexed(13)), true),

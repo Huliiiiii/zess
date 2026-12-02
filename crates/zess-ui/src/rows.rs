@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{DisplayCell, RowLayout, SelectionStyle, Span};
+use crate::{DisplayCell, JUMP_LABEL_STYLE, RowLayout, SelectionStyle, Span};
 
 #[cfg(test)]
 mod tests;
@@ -243,7 +243,7 @@ pub fn item_label(
         spans.push(Span {
             base_style: None,
             text: label,
-            style: "pending".into(),
+            style: JUMP_LABEL_STYLE.into(),
         });
         let (bytes, padding) = skipped_prefix(&row.text, 2);
         let rest = &row.text[bytes..];

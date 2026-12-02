@@ -9,8 +9,8 @@ use zess_plugin::{
     command_menu::{filter_help_rows, help_rows},
 };
 use zess_ui::{
-    DisplayRow, Frame, FrameRow, ItemJump, JumpInput, MATCH_STYLE, MouseEvent, MouseKind,
-    SELECTION_STYLE, ScrollMode, Span, clip_spans, fit, scroll_limit_with_margin,
+    DisplayRow, Frame, FrameRow, ItemJump, JUMP_LABEL_STYLE, JumpInput, MATCH_STYLE, MouseEvent,
+    MouseKind, SELECTION_STYLE, ScrollMode, Span, clip_spans, fit, scroll_limit_with_margin,
     scroll_with_margin, skip_columns,
 };
 
@@ -483,7 +483,7 @@ impl Help {
                     Span {
                         base_style: None,
                         text: label,
-                        style: "pending".into(),
+                        style: JUMP_LABEL_STYLE.into(),
                     },
                 );
                 spans = clip_spans(spans, width);

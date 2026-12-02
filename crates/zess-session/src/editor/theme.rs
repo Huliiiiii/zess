@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use zess_ui::{
-    MATCH_STYLE, SELECTION_MATCH_STYLE, SELECTION_STYLE,
+    JUMP_LABEL_STYLE, MATCH_STYLE, SELECTION_MATCH_STYLE, SELECTION_STYLE,
     StyleAttribute::{Bold, Italic},
     StyleColor, TextStyle,
 };
@@ -63,6 +63,12 @@ impl Palette {
         for (role, foreground, background, attributes) in [
             ("ui.background", self.text, Some(self.background), &[][..]),
             ("ui.heading", self.text, None, &[Bold]),
+            (
+                JUMP_LABEL_STYLE,
+                self.background,
+                Some(self.yellow),
+                &[Bold],
+            ),
             ("window", self.muted, None, &[]),
             ("linenr", self.muted, None, &[]),
             ("linenr.current", self.text, None, &[]),
