@@ -47,16 +47,37 @@ pub use language::{HelixSyntaxProvider, SyntaxProvider};
 mod tests;
 
 macro_rules! text_commands {
-    ($( $variant:ident => ($id:literal, $description:literal) ),+ $(,)?) => {
+    (
+        $( $variant:ident => ($id:literal, $description:literal) ),+ ;
+        $( $object:ident => ($capture:literal, $object_label:literal) ),+ $(,)?
+    ) => {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub enum SyntaxObject {
+            $( $object, )+
+        }
+
+        impl SyntaxObject {
+            fn capture_name(self) -> &'static str {
+                match self {
+                    $( Self::$object => $capture, )+
+                }
+            }
+        }
+
         #[derive(Clone, Copy, Debug, PartialEq)]
         pub enum TextCommand {
             $( $variant, )+
+            GotoSyntaxObject(SyntaxObject, Direction),
         }
 
         impl TextCommand {
             pub fn parse(id: &str) -> Option<Self> {
                 match id {
                     $( $id => Some(Self::$variant), )+
+                    $(
+                        concat!("text.goto-previous-", $capture) => Some(Self::GotoSyntaxObject(SyntaxObject::$object, Direction::Backward)),
+                        concat!("text.goto-next-", $capture) => Some(Self::GotoSyntaxObject(SyntaxObject::$object, Direction::Forward)),
+                    )+
                     _ => None,
                 }
             }
@@ -64,6 +85,10 @@ macro_rules! text_commands {
             pub fn id(self) -> &'static str {
                 match self {
                     $( Self::$variant => $id, )+
+                    $(
+                        Self::GotoSyntaxObject(SyntaxObject::$object, Direction::Backward) => concat!("text.goto-previous-", $capture),
+                        Self::GotoSyntaxObject(SyntaxObject::$object, Direction::Forward) => concat!("text.goto-next-", $capture),
+                    )+
                 }
             }
         }
@@ -71,6 +96,10 @@ macro_rules! text_commands {
         /// Named editing operations available to configurable keymaps and command callers.
         pub const TEXT_COMMANDS: &[(&str, &str)] = &[
             $( ($id, $description), )+
+            $(
+                (concat!("text.goto-previous-", $capture), concat!("Go to the previous ", $object_label)),
+                (concat!("text.goto-next-", $capture), concat!("Go to the next ", $object_label)),
+            )+
         ];
     };
 }
@@ -170,7 +199,14 @@ text_commands! {
     TillForward => ("text.till-forward", "Select until before the next occurrence of a character"),
     Undo => ("text.undo", "Undo edits"),
     Yank => ("text.yank", "Copy selections to a register"),
-    YankToClipboard => ("text.yank-to-clipboard", "Copy selections to the system clipboard"),
+    YankToClipboard => ("text.yank-to-clipboard", "Copy selections to the system clipboard");
+    Function => ("function", "function"),
+    Class => ("class", "type definition"),
+    Parameter => ("parameter", "argument or parameter"),
+    Comment => ("comment", "comment"),
+    Entry => ("entry", "data structure entry"),
+    Test => ("test", "test"),
+    XmlElement => ("xml-element", "XML element"),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

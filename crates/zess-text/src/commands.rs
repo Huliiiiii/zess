@@ -18,8 +18,9 @@ use zess_ui::ScrollMode;
 
 use super::{
     ClipboardRead, InsertEvent, InsertPlayback, InsertRecording, InsertReplay, PendingInput,
-    TextBuffer, TextCommand, TextEffect, TextInput, TextMode, TextPromptKind, document,
-    language::LanguageAttachment,
+    SyntaxObject, TextBuffer, TextCommand, TextEffect, TextInput, TextMode, TextPromptKind,
+    document,
+    language::{LanguageAttachment, SYNTAX_UNAVAILABLE},
 };
 
 impl TextCommand {
@@ -292,6 +293,37 @@ impl TextBuffer {
                 (range.from(), range.to(), Some(value.into()))
             });
         self.apply(id, transaction, None);
+    }
+
+    fn goto_syntax_object(
+        &mut self,
+        id: u64,
+        object: SyntaxObject,
+        direction: Direction,
+        count: usize,
+    ) -> Option<String> {
+        let view = self.views.get_mut(&id).unwrap();
+        let selection = self
+            .language
+            .as_mut()
+            .ok_or_else(|| SYNTAX_UNAVAILABLE.into())
+            .and_then(|language| {
+                language.move_to_text_object(
+                    &self.rope,
+                    &view.selection,
+                    object,
+                    direction,
+                    count,
+                    view.mode == TextMode::Select,
+                )
+            });
+        match selection {
+            Ok(selection) => {
+                view.selection = selection;
+                None
+            }
+            Err(error) => Some(error),
+        }
     }
 
     fn match_brackets(&mut self, id: u64) {
@@ -721,6 +753,9 @@ impl TextBuffer {
                         helix_core::object::expand_selection(syntax, slice, view.selection.clone())
                             .ensure_invariants(slice);
                 }
+            }
+            TextCommand::GotoSyntaxObject(object, direction) => {
+                effect.message = self.goto_syntax_object(id, object, direction, count)
             }
             TextCommand::MatchBrackets => self.match_brackets(id),
             TextCommand::Insert

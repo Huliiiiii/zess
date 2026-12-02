@@ -6,7 +6,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use helix_core::{
-    ChangeSet, Language, Rope,
+    ChangeSet, Language, Rope, RopeSlice,
+    movement::{self, Direction},
     syntax::{LanguageLoader, Loader, QueryMatchIterEvent, Syntax},
 };
 use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
@@ -216,6 +217,26 @@ impl SyntaxProvider for HelixSyntaxProvider {
             });
         }
         symbols
+    }
+
+    fn move_to_text_object(
+        &self,
+        syntax: &Syntax,
+        text: RopeSlice<'_>,
+        range: helix_core::Range,
+        capture: &str,
+        direction: Direction,
+        count: usize,
+    ) -> helix_core::Range {
+        movement::goto_treesitter_object(
+            text,
+            range,
+            capture,
+            direction,
+            syntax,
+            &self.loader,
+            count,
+        )
     }
 
     fn scopes(&self) -> Arc<Vec<String>> {
