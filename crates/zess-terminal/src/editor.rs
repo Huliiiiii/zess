@@ -646,12 +646,8 @@ impl ClientEditor {
         let grid = prompt.grid(catalog, width, height);
         match grid.hit(event.column.into(), event.row.into(), width.into()) {
             Some(Some(index)) => {
-                prompt.text = grid.entries[index].name.clone();
+                prompt.completion = Some(grid.complete(&mut prompt.text, index));
                 prompt.cursor = prompt.text.len();
-                prompt.completion = Some(Completion {
-                    prefix: grid.prefix,
-                    index,
-                });
                 true
             }
             Some(None) => true,

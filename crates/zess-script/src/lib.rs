@@ -537,6 +537,13 @@ impl ScriptRuntime {
             .register_command_line(id, name);
     }
 
+    pub fn set_command_argument_completions(&mut self, id: &str, values: Vec<String>) {
+        self.registry
+            .borrow_mut()
+            .plugins
+            .set_command_argument_completions(id, values);
+    }
+
     pub fn register_command_alias(&mut self, alias: &str, name: &str) {
         self.registry
             .borrow_mut()

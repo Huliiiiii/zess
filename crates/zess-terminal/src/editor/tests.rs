@@ -297,6 +297,43 @@ fn command_completion_submits_the_registered_action_with_its_arguments() {
 }
 
 #[test]
+fn keyboard_and_mouse_argument_completions_preserve_the_command_alias() {
+    let mut registry = commands();
+    registry.set_command_argument_completions("custom.align", vec!["left".into(), "right".into()]);
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog());
+
+    assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
+    assert!(editor.paste("al  "));
+    let candidates = frame(&editor).rows[8]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect::<String>();
+    assert_eq!(
+        candidates.split_whitespace().collect::<Vec<_>>(),
+        ["left", "right"]
+    );
+    assert!(matches!(send(&mut editor, "Tab"), ClientInput::Consumed));
+    assert_eq!(frame(&editor).prompt, ":al  right");
+    assert!(editor.mouse(
+        &MouseEvent {
+            kind: MouseKind::Press,
+            column: 0,
+            row: 8,
+        },
+        60,
+        10,
+    ));
+    assert_eq!(frame(&editor).prompt, ":al  left");
+    let ClientInput::Command { name, argument } = send(&mut editor, "Enter") else {
+        panic!("no command");
+    };
+    assert_eq!(name, "custom.align");
+    assert_eq!(argument, json!({ "argument": "left" }));
+}
+
+#[test]
 fn replacing_the_native_prompt_command_runs_the_registered_script() {
     let mut registry = commands();
     registry.register_action(

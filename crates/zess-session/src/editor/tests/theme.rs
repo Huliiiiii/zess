@@ -1,7 +1,38 @@
-use zess_protocol::{CommandAction, CommandOutcome, CommandTarget, SessionDelta};
+use zess_plugin::command_menu::{CompletionDirection, complete_command};
+use zess_protocol::{CommandAction, CommandOutcome, CommandTarget, ServerMessage, SessionDelta};
 use zess_ui::StyleColor;
 
 use super::*;
+
+#[test]
+fn the_published_command_catalog_completes_available_theme_names() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[]);
+    let message = ServerMessage::Bindings(session.binding_catalog());
+    let message = serde_json::to_vec(&message).unwrap();
+    let ServerMessage::Bindings(bindings) = serde_json::from_slice(&message).unwrap() else {
+        panic!("expected the binding catalog");
+    };
+
+    for (prefix, expected) in [
+        ("theme ca", "theme catppuccin-mocha"),
+        ("theme ze", "theme zed-one-dark"),
+        ("theme def", "theme default"),
+    ] {
+        let mut text = prefix.to_owned();
+        let mut completion = None;
+        complete_command(
+            &bindings.commands,
+            None,
+            &mut text,
+            &mut completion,
+            CompletionDirection::Next,
+            80,
+        );
+        assert_eq!(text, expected);
+        session.command(&text).unwrap();
+    }
+}
 
 #[test]
 fn theme_commands_publish_the_selected_palette_and_restore_the_default() {

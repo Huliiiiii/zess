@@ -11,6 +11,9 @@ use zess_ui::{DisplayRow, FrameRow, SELECTION_STYLE, Span, clip_spans, fit};
 
 use crate::{CommandCatalog, CommandInfo, CommandLineEntry, Keymap, ResolvedBinding};
 
+static MATCHER: LazyLock<Mutex<Matcher>> =
+    LazyLock::new(|| Mutex::new(Matcher::new(Config::DEFAULT)));
+
 pub struct Completion {
     pub prefix: String,
     pub index: usize,
@@ -22,6 +25,7 @@ pub struct CommandCandidate {
     description: String,
     aliases: Vec<String>,
     matches: Vec<usize>,
+    replace_from: usize,
 }
 
 impl CommandCandidate {
@@ -31,7 +35,13 @@ impl CommandCandidate {
             description: command.description.clone(),
             aliases: entry.aliases.clone(),
             matches,
+            replace_from: 0,
         }
+    }
+
+    fn complete(&self, text: &mut String, prefix: String, index: usize) -> Completion {
+        text.replace_range(self.replace_from.., &self.name);
+        Completion { prefix, index }
     }
 
     fn documentation(&self) -> Vec<(String, &'static str)> {
@@ -56,8 +66,6 @@ pub fn command_candidates(
     {
         return Vec::new();
     }
-    static MATCHER: LazyLock<Mutex<Matcher>> =
-        LazyLock::new(|| Mutex::new(Matcher::new(Config::DEFAULT)));
     let pattern = Atom::new(
         prefix,
         CaseMatching::Smart,
@@ -117,6 +125,66 @@ pub fn command_candidates(
         .collect()
 }
 
+fn completion_candidates(
+    catalog: &CommandCatalog,
+    buffer_kind: Option<&str>,
+    prefix: &str,
+) -> Vec<CommandCandidate> {
+    if !prefix.contains(char::is_whitespace) {
+        return command_candidates(catalog, buffer_kind, prefix);
+    }
+    let Some((name, arguments)) = prefix.trim_start().split_once(char::is_whitespace) else {
+        return Vec::new();
+    };
+    let Some(command) = catalog
+        .resolve_command_line(name)
+        .filter(|command| command.available_in(buffer_kind))
+    else {
+        return Vec::new();
+    };
+    let entry = command.command_line.as_ref().unwrap();
+    let argument = arguments.trim_start();
+    let replace_from = prefix.len() - argument.len();
+    let argument = argument.trim_end();
+    if command.argument_completions.is_empty() || argument.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+
+    let pattern = Atom::new(
+        argument,
+        CaseMatching::Smart,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+        false,
+    );
+    let mut matcher = MATCHER.lock().unwrap();
+    let mut buffer = Vec::new();
+    let mut candidates = command
+        .argument_completions
+        .iter()
+        .filter_map(|name| {
+            let mut matches = Vec::new();
+            let score =
+                pattern.indices(Utf32Str::new(name, &mut buffer), &mut matcher, &mut matches)?;
+            Some((
+                (name != argument, Reverse(score)),
+                CommandCandidate {
+                    name: name.clone(),
+                    description: command.description.clone(),
+                    aliases: entry.aliases.clone(),
+                    matches: matches.into_iter().map(|index| index as usize).collect(),
+                    replace_from,
+                },
+            ))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(rank, _)| *rank);
+    candidates
+        .into_iter()
+        .map(|(_, candidate)| candidate)
+        .collect()
+}
+
 pub fn fuzzy_command_name(
     catalog: &CommandCatalog,
     buffer_kind: Option<&str>,
@@ -163,10 +231,7 @@ pub fn complete_command(
     let prefix = completion
         .as_ref()
         .map_or(text.as_str(), |selection| selection.prefix.as_str());
-    if prefix.contains(char::is_whitespace) {
-        return;
-    }
-    let candidates = command_candidates(catalog, buffer_kind, prefix);
+    let candidates = completion_candidates(catalog, buffer_kind, prefix);
     if candidates.is_empty() {
         return;
     }
@@ -185,9 +250,7 @@ pub fn complete_command(
             (current + steps) % candidates.len()
         }
     };
-    let prefix = prefix.to_owned();
-    *text = candidates[index].name.clone();
-    *completion = Some(Completion { prefix, index });
+    *completion = Some(candidates[index].complete(text, prefix.to_owned(), index));
 }
 
 pub fn render_key_hints(
@@ -234,8 +297,8 @@ pub fn render_key_hints(
 
 #[derive(PartialEq)]
 pub struct CommandGrid {
-    pub entries: Vec<CommandCandidate>,
-    pub prefix: String,
+    entries: Vec<CommandCandidate>,
+    prefix: String,
     selected: Option<usize>,
     documentation: Vec<(String, &'static str)>,
     cell: usize,
@@ -255,11 +318,7 @@ impl CommandGrid {
         height: usize,
     ) -> Self {
         let prefix = completion.map_or(text, |completion| completion.prefix.as_str());
-        let entries = if prefix.contains(char::is_whitespace) {
-            Vec::new()
-        } else {
-            command_candidates(catalog, buffer_kind, prefix)
-        };
+        let entries = completion_candidates(catalog, buffer_kind, prefix);
         let selected =
             (!entries.is_empty()).then(|| completion.map_or(0, |completion| completion.index));
         let documentation = selected
@@ -328,6 +387,10 @@ impl CommandGrid {
             start,
             y,
         }
+    }
+
+    pub fn complete(&self, text: &mut String, index: usize) -> Completion {
+        self.entries[index].complete(text, self.prefix.clone(), index)
     }
 
     pub fn hit(&self, x: usize, y: usize, width: usize) -> Option<Option<usize>> {

@@ -170,6 +170,11 @@ impl<H> Registry<H> {
         self.catalog.register_command_line(id, name);
     }
 
+    pub fn set_command_argument_completions(&mut self, id: &str, values: Vec<String>) {
+        self.command_revision += 1;
+        self.catalog.set_argument_completions(id, values);
+    }
+
     pub fn register_command_alias(&mut self, alias: &str, name: &str) {
         self.command_revision += 1;
         self.catalog.register_alias(alias, name);
