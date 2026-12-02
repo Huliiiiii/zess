@@ -206,12 +206,20 @@ impl SessionSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DocumentDiagnostics {
+    pub version: u64,
+    pub ranges: Vec<std::ops::Range<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BufferSummary {
     pub id: u64,
     pub kind: BufferKind,
     pub modified: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub definition_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DocumentDiagnostics>,
 }
 
 pub const DEFINITION_KEY_SCOPE: &str = "lsp-definition";

@@ -114,6 +114,68 @@ except AssertionError:
     raise
 "#;
 
+const DIAGNOSTIC_SERVER: &str = r#"
+def send(message):
+    body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    sys.stdout.buffer.flush()
+
+def diagnostic(row, start, end):
+    return {
+        "range": {
+            "start": {"line": row, "character": start},
+            "end": {"line": row, "character": end},
+        },
+        "message": "fixture diagnostic",
+    }
+
+def publish(uri, diagnostics, version=None):
+    params = {"uri": uri, "diagnostics": diagnostics}
+    if version is not None:
+        params["version"] = version
+    send({"method": "textDocument/publishDiagnostics", "params": params})
+
+try:
+    init = receive()
+    assert init["params"]["capabilities"]["textDocument"]["publishDiagnostics"]["versionSupport"]
+    respond(init, {"capabilities": {
+        "textDocumentSync": {"openClose": True, "change": 1, "save": True},
+        "positionEncoding": "utf-16",
+    }})
+    assert receive()["method"] == "initialized"
+    opened = receive()
+    assert opened["method"] == "textDocument/didOpen"
+    doc = opened["params"]["textDocument"]
+    uri = doc["uri"]
+    publish(uri, [diagnostic(1, 1, 4), diagnostic(0, 6, 9)], doc["version"])
+    publish((Path.cwd() / "other.rs").as_uri(), [diagnostic(0, 0, 1)], doc["version"])
+
+    changed = receive()
+    assert changed["method"] == "textDocument/didChange"
+    current = changed["params"]["textDocument"]["version"]
+    publish(uri, [diagnostic(0, 1, 3)], current)
+    publish(uri, [], doc["version"])
+    send({"id": 10, "method": "workspace/configuration", "params": {"items": []}})
+    assert receive()["id"] == 10
+    Path("diagnostics-ack").touch()
+
+    saved = receive()
+    assert saved["method"] == "textDocument/didSave"
+    publish(uri, [])
+    while True:
+        request = receive()
+        if request["method"] == "shutdown":
+            respond(request, None)
+        if request["method"] == "exit":
+            break
+except EOFError:
+    pass
+except AssertionError:
+    import traceback
+    Path("server-error").write_text(traceback.format_exc())
+    raise
+"#;
+
 const RESTARTING_SERVER: &str = r#"
 try:
     respond(receive(), {"capabilities": {
@@ -329,6 +391,97 @@ fn definitions_use_the_current_document_and_the_servers_selection_range() {
     assert_eq!(text.path(), Some(target.canonicalize().unwrap().as_path()));
     assert_eq!(*position, "header\n// 🐱".chars().count());
     assert_eq!(*version, text.document_version());
+}
+
+#[test]
+fn diagnostic_keys_select_versioned_language_server_ranges_until_the_server_clears_them() {
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", "");
+    let source = fixture.write("main.rs", "// a🦀foo()\nvalue\n");
+    let script = fixture.write(
+        "server.py",
+        &format!("{SERVER_PROTOCOL}{DIAGNOSTIC_SERVER}"),
+    );
+    let services = NativeServices::with_backends(
+        fixture.0.clone(),
+        Arc::new(NativeFileSystem),
+        Arc::new(DefinitionServer {
+            script,
+            launches: AtomicUsize::new(0),
+        }),
+        Arc::new(NativeWatchBackend),
+    )
+    .unwrap();
+    let mut session = Session::with_services(fixture.0.clone(), &[source], None, services).unwrap();
+    let buffer = session.snapshot().workspace.current.unwrap();
+    let view = session.client_state.focus;
+    let diagnostics = |session: &mut Session| {
+        session
+            .snapshot()
+            .buffers
+            .into_iter()
+            .find(|summary| summary.id == buffer)
+            .unwrap()
+            .diagnostics
+    };
+    let selection = |session: &Session| {
+        let selection = session.document(buffer).unwrap().view(view).selection();
+        let range = selection.primary();
+        (range.anchor, range.head)
+    };
+    wait_until(&mut session, |session| diagnostics(session).is_some());
+    let initial = diagnostics(&mut session).unwrap();
+    assert_eq!(initial.ranges, [5..8, 12..15]);
+    assert!(
+        !session
+            .snapshot()
+            .buffers
+            .iter()
+            .find(|summary| summary.id == buffer)
+            .unwrap()
+            .definition_supported
+    );
+
+    for (keys, expected) in [
+        (&["2", "]", "d"][..], (5, 8)),
+        (&["]", "d"], (12, 15)),
+        (&["]", "d"], (12, 15)),
+        (&["[", "d"], (15, 12)),
+        (&["[", "d"], (8, 5)),
+        (&["[", "d"], (8, 5)),
+        (&["]", "D"], (12, 15)),
+        (&["[", "D"], (5, 8)),
+    ] {
+        for key in keys {
+            session.input(key);
+        }
+        assert_eq!(selection(&session), expected, "{keys:?}");
+    }
+
+    session
+        .edit_document(
+            buffer,
+            &[DocumentChange {
+                start: 0,
+                end: 0,
+                insert: " ".into(),
+            }],
+            None,
+        )
+        .unwrap();
+    assert!(diagnostics(&mut session).is_none());
+    wait_until(&mut session, |_| {
+        fixture.0.join("diagnostics-ack").is_file()
+    });
+    let refreshed = diagnostics(&mut session).unwrap();
+    assert_ne!(refreshed.version, initial.version);
+    assert_eq!(refreshed.ranges.as_slice(), std::slice::from_ref(&(1..3)));
+    session.command("write").unwrap();
+    wait_until(&mut session, |session| diagnostics(session).is_none());
+    let previous = selection(&session);
+    session.input("]");
+    session.input("D");
+    assert_eq!(selection(&session), previous);
 }
 
 #[test]

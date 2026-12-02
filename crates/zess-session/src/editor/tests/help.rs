@@ -197,6 +197,81 @@ fn outline_and_staging_keys_follow_the_focused_buffer() {
 }
 
 #[test]
+fn bracket_prefix_hints_cover_the_effective_text_and_git_commands() {
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let catalog = session.binding_catalog();
+    let keymap = catalog.keymap();
+    let scopes = ["global", "text", "git-gutter"];
+    for mode in ["normal", "select"] {
+        for (prefix, diagnostic, edge_diagnostic, newline, motion, edge_hunk, direction) in [
+            (
+                "[",
+                "text.goto-prev-diagnostic",
+                "text.goto-first-diagnostic",
+                "text.add-newline-above",
+                zess_plugin::HunkMotion::Previous,
+                zess_plugin::HunkMotion::First,
+                "previous",
+            ),
+            (
+                "]",
+                "text.goto-next-diagnostic",
+                "text.goto-last-diagnostic",
+                "text.add-newline-below",
+                zess_plugin::HunkMotion::Next,
+                zess_plugin::HunkMotion::Last,
+                "next",
+            ),
+        ] {
+            let bindings = keymap.effective_bindings(&scopes, mode);
+            let hints = zess_plugin::command_menu::binding_entries(
+                &catalog.commands,
+                bindings,
+                &[prefix.into()],
+            );
+            let commands = [
+                ("d", diagnostic.to_owned()),
+                ("D", edge_diagnostic.to_owned()),
+                ("g", motion.id().to_owned()),
+                ("G", edge_hunk.id().to_owned()),
+                ("space", newline.to_owned()),
+            ]
+            .into_iter()
+            .chain(
+                [
+                    ("f", "function"),
+                    ("t", "class"),
+                    ("a", "parameter"),
+                    ("c", "comment"),
+                    ("e", "entry"),
+                    ("T", "test"),
+                    ("p", "paragraph"),
+                    ("x", "xml-element"),
+                ]
+                .map(|(key, object)| (key, format!("text.goto-{direction}-{object}"))),
+            );
+            assert_eq!(hints.len(), 13, "{mode} {prefix}");
+            for (key, command) in commands {
+                assert!(
+                    matches!(
+                        keymap.resolve(&scopes, mode, &[prefix.into(), key.into()]),
+                        KeyResolution::Command(actual) if actual == command
+                    ),
+                    "{mode} {prefix}{key}"
+                );
+                let label = &catalog.commands.resolve(&command).unwrap().description;
+                assert!(
+                    hints
+                        .iter()
+                        .any(|(hint_key, hint)| hint_key == key && hint == label)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn git_diff_escape_uses_the_focused_editing_mode() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);

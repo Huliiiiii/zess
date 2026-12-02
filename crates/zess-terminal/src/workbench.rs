@@ -17,7 +17,7 @@ use zess_protocol::{
         WorkspaceView,
     },
 };
-use zess_text::{ClipboardRead, TextCommand, TextEffect, TextPromptKind};
+use zess_text::{ClipboardRead, DiagnosticDirection, TextCommand, TextEffect, TextPromptKind};
 use zess_ui::{MouseEvent, MouseKind};
 
 use crate::{
@@ -1621,6 +1621,36 @@ impl Workbench {
         }
         let doc = self.active_document(state);
         if self.pages.live_diff_command(name, &mut self.documents)? {
+            return Ok(());
+        }
+        if let Some(direction) = DiagnosticDirection::from_command(name) {
+            let current = doc.filter(|pane| {
+                self.draft.is_none()
+                    && self.active_git_baseline().is_none()
+                    && !self.documents.is_reloading(pane.buffer_id)
+                    && self
+                        .documents
+                        .text(pane.buffer_id)
+                        .is_some_and(|text| !text.readonly())
+            });
+            let diagnostics = current.and_then(|pane| {
+                let version = self.documents.synchronized_version(pane.buffer_id)?;
+                let diagnostics = state
+                    .buffers
+                    .iter()
+                    .find(|buffer| buffer.id == pane.buffer_id)?
+                    .diagnostics
+                    .as_ref()?;
+                (diagnostics.version == version).then_some((pane, &diagnostics.ranges))
+            });
+            if let Some((pane, ranges)) = diagnostics {
+                self.documents.edit(pane.buffer_id, pane.view_id, |text| {
+                    text.goto_diagnostic(pane.view_id, direction, ranges);
+                    Ok(TextEffect::default())
+                })?;
+            } else {
+                self.cancel_active_command(state);
+            }
             return Ok(());
         }
         if let Some(pane) = doc

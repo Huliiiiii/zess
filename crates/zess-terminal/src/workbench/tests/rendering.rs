@@ -21,6 +21,7 @@ fn document() -> (Workbench, SessionSnapshot) {
             kind: BufferKind::Text { path: None },
             modified: false,
             definition_supported: false,
+            diagnostics: None,
         }],
         ..Default::default()
     };
@@ -45,6 +46,45 @@ fn document() -> (Workbench, SessionSnapshot) {
         )
         .unwrap();
     (workbench, state)
+}
+
+#[test]
+fn diagnostic_jump_ignores_ranges_while_local_edits_are_pending() {
+    let (mut workbench, mut state) = document();
+    let DocumentPane { buffer_id, view_id } = workbench.active_pane().unwrap();
+    state.buffers[0].diagnostics = Some(zess_protocol::DocumentDiagnostics {
+        version: 1,
+        ranges: vec![8..9, 10..11],
+    });
+    let jump = |workbench: &mut Workbench| {
+        workbench
+            .native(
+                "text.goto-first-diagnostic",
+                Value::Null,
+                &state,
+                &mut Vec::new(),
+            )
+            .unwrap();
+    };
+    jump(&mut workbench);
+    assert_eq!(
+        workbench.documents.position(buffer_id, view_id),
+        Some((0, 8))
+    );
+
+    workbench
+        .documents
+        .edit(buffer_id, view_id, |text| {
+            text.select_at(view_id, 0, false);
+            text.execute(view_id, TextCommand::Delete)
+        })
+        .unwrap();
+    assert_eq!(workbench.documents.synchronized_version(buffer_id), None);
+    jump(&mut workbench);
+    assert_eq!(
+        workbench.documents.position(buffer_id, view_id),
+        Some((0, 0))
+    );
 }
 
 fn status_config() -> StatusConfig {

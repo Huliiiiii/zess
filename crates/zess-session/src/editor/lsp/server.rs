@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, mpsc::TryRecvError},
     time::{Duration, Instant},
@@ -8,8 +9,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use helix_core::{Rope, line_ending::line_end_char_index};
 use helix_lsp_types::{
-    GotoDefinitionResponse, OneOf, Position, PositionEncodingKind, ServerCapabilities,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncSaveOptions, Url,
+    GotoDefinitionResponse, OneOf, Position, PositionEncodingKind, PublishDiagnosticsParams,
+    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncSaveOptions, Url,
 };
 use serde_json::{Value, json};
 use zess_platform::{ProcessRunner, ProcessSpec};
@@ -78,6 +80,7 @@ impl Encoding {
 struct OpenDocument {
     version: u64,
     text: Rope,
+    diagnostics: Vec<Range<usize>>,
 }
 
 enum Phase {
@@ -93,6 +96,7 @@ pub(super) struct Server {
     settings: Option<Value>,
     timeout: Duration,
     documents: HashMap<Url, OpenDocument>,
+    diagnostics_changed: bool,
     requests: HashMap<u64, (PendingDefinition, Instant)>,
     next_id: u64,
 }
@@ -126,7 +130,10 @@ impl Server {
                     "initializationOptions": config.config,
                     "capabilities": {
                         "general": { "positionEncodings": ["utf-8", "utf-16", "utf-32"] },
-                        "textDocument": { "definition": { "linkSupport": true } },
+                        "textDocument": {
+                            "definition": { "linkSupport": true },
+                            "publishDiagnostics": { "versionSupport": true },
+                        },
                         "workspace": { "configuration": true, "workspaceFolders": true },
                     },
                 },
@@ -141,6 +148,7 @@ impl Server {
             settings: config.config.clone(),
             timeout,
             documents: HashMap::new(),
+            diagnostics_changed: false,
             requests: HashMap::new(),
             next_id: 2,
         })
@@ -212,16 +220,18 @@ impl Server {
                 }
                 _ => None,
             };
-            if let Some(contents) = contents {
-                self.notify(
-                    "textDocument/didChange",
-                    json!({
-                        "textDocument": { "uri": uri, "version": version },
-                        "contentChanges": [contents],
-                    }),
-                    Some(DocumentText::Change(text.rope().clone())),
-                )?;
-            }
+            let Some(contents) = contents else {
+                return Ok(());
+            };
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": version },
+                    "contentChanges": [contents],
+                }),
+                Some(DocumentText::Change(text.rope().clone())),
+            )?;
+            self.diagnostics_changed |= !previous.diagnostics.is_empty();
         } else if self.open_close() {
             self.notify(
                 "textDocument/didOpen",
@@ -238,6 +248,7 @@ impl Server {
             OpenDocument {
                 version,
                 text: text.rope().clone(),
+                diagnostics: Vec::new(),
             },
         );
         Ok(())
@@ -265,12 +276,15 @@ impl Server {
     }
 
     pub(super) fn close(&mut self, uri: &Url) {
-        if self.documents.remove(uri).is_some() && self.open_close() {
-            let _ = self.notify(
-                "textDocument/didClose",
-                json!({ "textDocument": { "uri": uri } }),
-                None,
-            );
+        if let Some(document) = self.documents.remove(uri) {
+            self.diagnostics_changed |= !document.diagnostics.is_empty();
+            if self.open_close() {
+                let _ = self.notify(
+                    "textDocument/didClose",
+                    json!({ "textDocument": { "uri": uri } }),
+                    None,
+                );
+            }
         }
     }
 
@@ -368,8 +382,51 @@ impl Server {
         }))
     }
 
+    pub(super) fn diagnostics(&self, uri: &Url, version: u64) -> &[Range<usize>] {
+        self.documents
+            .get(uri)
+            .filter(|document| document.version == version)
+            .map_or(&[], |document| document.diagnostics.as_slice())
+    }
+
+    fn publish_diagnostics(&mut self, params: PublishDiagnosticsParams) {
+        let Some(capabilities) = self.capabilities() else {
+            return;
+        };
+        let encoding = Encoding::negotiated(capabilities);
+        let Some(document) = self.documents.get_mut(&params.uri) else {
+            return;
+        };
+        if params
+            .version
+            .is_some_and(|version| u64::try_from(version) != Ok(document.version))
+        {
+            return;
+        }
+        let mut ranges = params
+            .diagnostics
+            .into_iter()
+            .filter_map(|diagnostic| {
+                let start = encoding.offset(&document.text, diagnostic.range.start)?;
+                let end = encoding.offset(&document.text, diagnostic.range.end)?;
+                (start <= end).then_some(start..end)
+            })
+            .collect::<Vec<_>>();
+        ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        ranges.dedup();
+        if document.diagnostics != ranges {
+            document.diagnostics = ranges;
+            self.diagnostics_changed = true;
+        }
+    }
+
     fn message(&mut self, message: Value, responses: &mut Vec<Response>) -> Result<()> {
         let Some(id) = message.get("id") else {
+            if message["method"] == "textDocument/publishDiagnostics"
+                && let Ok(params) = serde_json::from_value(message["params"].clone())
+            {
+                self.publish_diagnostics(params);
+            }
             return Ok(());
         };
         if let Some(method) = message["method"].as_str() {
@@ -425,7 +482,7 @@ impl Server {
         Ok(())
     }
 
-    pub(super) fn poll(&mut self, now: Instant, responses: &mut Vec<Response>) -> Result<()> {
+    pub(super) fn poll(&mut self, now: Instant, responses: &mut Vec<Response>) -> Result<bool> {
         if let Err(error) = self.receive(now, responses) {
             for (_, (pending, _)) in self.requests.drain() {
                 responses.push(Response {
@@ -450,7 +507,7 @@ impl Server {
             });
             let _ = self.notify("$/cancelRequest", json!({ "id": id }), None);
         }
-        Ok(())
+        Ok(std::mem::take(&mut self.diagnostics_changed))
     }
 
     pub(super) const fn shutting_down(&self) -> bool {
