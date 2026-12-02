@@ -96,6 +96,7 @@ fn diff_rows(
                 spans,
                 &source.style,
                 source.line_number,
+                None,
                 viewport.horizontal_scroll,
                 selected.contains(&source.id),
             )

@@ -68,8 +68,20 @@ impl ChangedLine {
     }
 }
 
+pub(crate) const CHANGE_GUTTER_WIDTH: usize = 2;
+
+pub(crate) fn change_gutter(change: Option<ChangedLine>) -> [Span; CHANGE_GUTTER_WIDTH] {
+    let gap = Span {
+        text: " ".into(),
+        style: "linenr".into(),
+        base_style: None,
+    };
+    [change.map_or_else(|| gap.clone(), ChangedLine::gutter), gap]
+}
+
 pub(crate) struct DiffRowLayout {
     edge_gutters: bool,
+    change_gutter: bool,
     number_width: usize,
     body_width: usize,
 }
@@ -80,9 +92,18 @@ impl DiffRowLayout {
         let number_width = digits.map_or(0, |digits| gutter_width(options, digits, inside));
         Self {
             edge_gutters: inside != width,
+            change_gutter: false,
             number_width,
             body_width: inside - number_width,
         }
+    }
+
+    pub(crate) fn with_change_gutter(mut self) -> Self {
+        if self.body_width > CHANGE_GUTTER_WIDTH {
+            self.change_gutter = true;
+            self.body_width -= CHANGE_GUTTER_WIDTH;
+        }
+        self
     }
 
     pub(crate) fn body_width(&self) -> usize {
@@ -90,7 +111,9 @@ impl DiffRowLayout {
     }
 
     pub(crate) fn body_start(&self) -> usize {
-        usize::from(self.edge_gutters) + self.number_width
+        usize::from(self.edge_gutters)
+            + self.number_width
+            + usize::from(self.change_gutter) * CHANGE_GUTTER_WIDTH
     }
 
     pub(crate) fn render(
@@ -98,6 +121,7 @@ impl DiffRowLayout {
         mut spans: Vec<Span>,
         fill_style: &str,
         number: Option<usize>,
+        change: Option<ChangedLine>,
         horizontal_scroll: usize,
         selected: bool,
     ) -> FrameRow {
@@ -121,6 +145,9 @@ impl DiffRowLayout {
                     base_style: None,
                 },
             );
+        }
+        if self.change_gutter {
+            spans.splice(..0, change_gutter(change));
         }
         if self.edge_gutters {
             let marker = |symbol: &str| Span {

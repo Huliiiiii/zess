@@ -291,6 +291,7 @@ fn diff_gutter_markers_use_the_theme_alongside_pager_colors() {
         }],
         "",
         None,
+        None,
         0,
         true,
     );
