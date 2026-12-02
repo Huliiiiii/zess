@@ -22,7 +22,7 @@ use zess_ui::{
 
 use super::Page;
 use crate::documents::Documents;
-use crate::presentation::{DiffRowLayout, gutter_width, header_style};
+use crate::presentation::{ChangedLine, DiffRowLayout, gutter_width, header_style};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
 
 const STALE_GIT_PREVIEW_GRACE: Duration = Duration::from_millis(200);
@@ -1007,30 +1007,21 @@ impl Pane {
                         continue;
                     };
                     let metadata = &diff.diff.index.rows[raw];
-                    let (marker, style) = match metadata.kind {
-                        Some(LineKind::Addition) => ('+', "git.added"),
-                        Some(LineKind::Deletion) => ('-', "git.deleted"),
-                        _ => (' ', ""),
+                    let change = match metadata.kind {
+                        Some(LineKind::Addition) => Some(ChangedLine::Added),
+                        Some(LineKind::Deletion) => Some(ChangedLine::Deleted),
+                        _ => None,
                     };
                     let mut spans = row.spans;
-                    for span in &mut spans {
-                        if span.style.is_empty() {
-                            span.style = style.into();
-                        } else if !style.is_empty() {
-                            span.base_style = Some(style.into());
-                        }
+                    if let Some(change) = change {
+                        change.paint(&mut spans, body.width);
                     }
                     if change_marker_width > 0 {
-                        if let Some(first) = spans.first_mut().filter(|first| first.style == style)
-                        {
-                            first.text.insert(0, marker);
-                        } else {
-                            spans.insert(0, span(marker.to_string(), style));
-                        }
+                        spans.insert(0, change.map_or_else(|| span(" ", ""), ChangedLine::gutter));
                     }
                     rows.push(layout.render(
                         spans,
-                        style,
+                        "",
                         metadata.new_line.or(metadata.old_line),
                         0,
                         focused && patch_selected && diff.selection.contains(&diff.diff.index, raw),

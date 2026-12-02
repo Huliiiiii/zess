@@ -12,11 +12,10 @@ use zess_protocol::{
     workspace_view::DocumentPane,
 };
 use zess_text::{PreviewViewport, RenderResult, TextBuffer, TextEffect};
-use zess_ui::{
-    CursorShape, Frame, FrameRow, MouseEvent, MouseKind, SELECTION_STYLE, Span, fit, spans_width,
-};
+use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
 
 use crate::documents::Documents;
+use crate::presentation::ChangedLine;
 
 use super::presentation::put_rows;
 
@@ -214,18 +213,31 @@ fn header(title: &str, width: usize) -> FrameRow {
     }
 }
 
-fn number_line(row: &mut FrameRow, line: usize, width: usize, mark: Option<(char, &str)>) {
-    if width == 0 {
+fn number_line(row: &mut FrameRow, line: usize, gutter: usize, change: Option<ChangedLine>) {
+    if gutter == 0 {
         return;
     }
-    let (glyph, style) = mark.unwrap_or((' ', "linenr"));
-    row.spans.insert(
-        0,
-        span(
-            format!("{:>digits$}{glyph} ", line + 1, digits = width - 2),
-            style,
-        ),
-    );
+    let digits = gutter - 2;
+    let number = span(format!("{:>digits$}", line + 1), "linenr");
+    if let Some(change) = change {
+        row.spans
+            .splice(..0, [number, change.gutter(), span(" ", "linenr")]);
+    } else {
+        row.spans.splice(..0, [number, span("  ", "linenr")]);
+    }
+}
+
+fn render_line(
+    row: &mut FrameRow,
+    line: usize,
+    width: usize,
+    gutter: usize,
+    change: Option<ChangedLine>,
+) {
+    if let Some(change) = change {
+        change.paint(&mut row.spans, width - gutter);
+    }
+    number_line(row, line, gutter, change);
 }
 
 fn gutter_width(lines: usize, width: usize) -> usize {
@@ -248,20 +260,6 @@ fn original_line(changes: &[AlignedChange], line: usize) -> usize {
         let offset = line - change.modified.end;
         change.original.end + offset
     })
-}
-
-fn paint_removed(row: &mut FrameRow, width: usize) {
-    for span in &mut row.spans {
-        match span.style.as_str() {
-            "" => span.style = "diff.deleted".into(),
-            SELECTION_STYLE => span.style = "diff.deleted.selected".into(),
-            _ => span.base_style = Some("diff.deleted".into()),
-        }
-    }
-    let remaining = width.saturating_sub(spans_width(&row.spans));
-    if remaining > 0 {
-        row.spans.push(span(" ".repeat(remaining), "diff.deleted"));
-    }
 }
 
 fn rendered_row(
@@ -590,7 +588,7 @@ impl Editor {
         version: Option<u64>,
         lines: usize,
         line: usize,
-    ) -> Option<(char, &'static str)> {
+    ) -> Option<ChangedLine> {
         if version != self.compared_version {
             return None;
         }
@@ -603,9 +601,9 @@ impl Editor {
             return None;
         }
         if change.modified.is_empty() {
-            Some(('-', "git.deleted"))
+            Some(ChangedLine::Deleted)
         } else {
-            Some(('+', "git.added"))
+            Some(ChangedLine::Added)
         }
     }
 
@@ -714,16 +712,14 @@ impl Editor {
         for row in &viewport.rows {
             let (old, mut original_hit) = rendered_row(&mut index, row.original()).unzip();
             let (new, mut current_hit) = rendered_row(&mut current, row.current()).unzip();
-            let (mut rendered, line, mark) = match row {
+            let (mut rendered, line, change) = match row {
                 UnifiedRow::Removed(line) => {
-                    let mut rendered = old.unwrap_or_default();
-                    paint_removed(&mut rendered, width);
-                    (rendered, *line, Some(('-', "git.deleted")))
+                    (old.unwrap_or_default(), *line, Some(ChangedLine::Deleted))
                 }
                 UnifiedRow::Current {
                     line,
                     original: None,
-                } => (new.unwrap_or_default(), *line, Some(('+', "git.added"))),
+                } => (new.unwrap_or_default(), *line, Some(ChangedLine::Added)),
                 UnifiedRow::Current {
                     line,
                     original: Some(original),
@@ -752,7 +748,7 @@ impl Editor {
             };
             self.baseline_hit.positions.push(original_hit);
             self.worktree.positions.push(current_hit);
-            number_line(&mut rendered, line, gutter, mark);
+            render_line(&mut rendered, line, area.width, gutter, change);
             rows.push(rendered);
         }
         put_rows(frame, area, rows);
@@ -781,6 +777,11 @@ impl Editor {
         let cursor_shape =
             CursorShape::for_mode(documents.mode(buffer_id, view_id).unwrap_or("normal"));
         let version = documents.text(buffer_id).map(TextBuffer::version);
+        let changes = if version == self.compared_version {
+            &self.changes[..]
+        } else {
+            &[]
+        };
         let lines = documents.line_count(buffer_id).unwrap_or(1);
         let gutter = gutter_width(lines, worktree_area.width);
         let height = worktree_area.height - 1;
@@ -796,7 +797,22 @@ impl Editor {
             scroll = render.scroll;
             for (offset, mut row) in render.rows.into_iter().enumerate() {
                 let line = scroll + offset;
-                number_line(&mut row, line, gutter, self.line_mark(version, lines, line));
+                let i = changes.partition_point(|change| change.lines.modified.end <= line);
+                let change = changes
+                    .get(i)
+                    .filter(|change| change.lines.modified.contains(&line))
+                    .map(|_| ChangedLine::Added);
+                if change.is_none()
+                    && index_area.width == 0
+                    && matches!(
+                        self.line_mark(version, lines, line),
+                        Some(ChangedLine::Deleted)
+                    )
+                {
+                    number_line(&mut row, line, gutter, Some(ChangedLine::Deleted));
+                } else {
+                    render_line(&mut row, line, worktree_area.width, gutter, change);
+                }
                 rows.push(row);
             }
             self.worktree.area = Some(worktree_area);
@@ -821,11 +837,6 @@ impl Editor {
         if index_area.width > 0 {
             self.baseline_hit.area = Some(index_area);
             self.baseline_hit.header_rows = 1;
-            let changes = if version == self.compared_version {
-                &self.changes[..]
-            } else {
-                &[]
-            };
             let gutter = gutter_width(self.index.line_count(), index_area.width);
             let mut index_rows = vec![header(before, index_area.width)];
             let (first_line, rendered) = if self.target.is_some() {
@@ -870,14 +881,11 @@ impl Editor {
             for (offset, mut row) in rendered.into_iter().enumerate() {
                 let line = first_line + offset;
                 let i = changes.partition_point(|change| change.lines.original.end <= line);
-                let mark = changes
+                let change = changes
                     .get(i)
                     .filter(|change| change.lines.original.contains(&line))
-                    .map(|_| ('-', "git.deleted"));
-                if self.target.is_some() && mark.is_some() {
-                    paint_removed(&mut row, index_area.width - gutter);
-                }
-                number_line(&mut row, line, gutter, mark);
+                    .map(|_| ChangedLine::Deleted);
+                render_line(&mut row, line, index_area.width, gutter, change);
                 index_rows.push(row);
             }
             put_rows(frame, index_area, index_rows);

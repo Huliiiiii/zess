@@ -3629,6 +3629,9 @@ impl Session {
         runtime.validate_bindings()?;
         runtime.validate_view_options()?;
         runtime.validate_statusline_layouts()?;
+        for name in runtime.theme_overrides().keys() {
+            anyhow::ensure!(Theme::named(name).is_some(), "unknown theme {name:?}");
+        }
         for (kind, modified) in self.plugin_buffers() {
             if !runtime.has_buffer_kind(kind) {
                 bail!(
@@ -3787,6 +3790,14 @@ impl Session {
     fn session_styles(&self) -> HashMap<String, zess_ui::TextStyle> {
         let mut styles = self.services.borrow().git_styles();
         self.theme.apply(&mut styles);
+        if let Some(runtime) = &self.scripts
+            && let Some(overrides) = runtime.theme_overrides().get(self.theme.name())
+        {
+            for (scope, color) in overrides {
+                let style = styles.entry(scope.clone()).or_default();
+                *style = std::mem::take(style).patch(color);
+            }
+        }
         for buffer in self.buffers.values() {
             if let Buffer::PreviewDiff { diff, .. } = buffer
                 && let Some(rendered) = &diff.rendered

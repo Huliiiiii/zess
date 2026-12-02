@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::time::Instant;
 
-use crate::presentation::{gutter_width, header_style};
+use crate::presentation::{ChangedLine, gutter_width, header_style};
 use crate::statusline::{Target, loading_text};
 use anyhow::Result;
 use serde_json::Value;
@@ -140,10 +140,10 @@ impl Workbench {
                     );
                 }
                 if mark_width > 0 {
-                    let (glyph, style) = self
+                    let marker = self
                         .git_gutter_mark(document, lines, render.scroll + i)
-                        .unwrap_or((' ', "linenr"));
-                    row.spans.insert(0, span(glyph.to_string(), style));
+                        .map_or_else(|| span(" ", "linenr"), ChangedLine::gutter);
+                    row.spans.insert(0, marker);
                 }
                 rows.push(row);
             }

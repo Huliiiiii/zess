@@ -105,26 +105,6 @@ pub(super) fn resolve(role: &str) -> TextStyle {
         "status.inactive" => (Some(7), popup_background, false, false),
         "linenr.current" => (Some(15), None, false, false),
         "diff.selection" => (Some(14), None, false, false),
-        "diff.deleted" => (
-            None,
-            Some(StyleColor::Rgb {
-                red: 67,
-                green: 31,
-                blue: 40,
-            }),
-            false,
-            false,
-        ),
-        "diff.deleted.selected" => (
-            None,
-            Some(StyleColor::Rgb {
-                red: 112,
-                green: 51,
-                blue: 67,
-            }),
-            false,
-            false,
-        ),
         "popup.secondary" => (Some(7), popup_background, false, false),
         "popup.match" => (Some(11), popup_background, true, false),
         "popup" => (Some(15), popup_background, false, false),
