@@ -781,7 +781,7 @@ fn project_frame_with_deletion(
     }
 }
 
-fn show_project_file(
+fn publish_project_file(
     workbench: &mut Workbench,
     state: &SessionSnapshot,
     read: &(u64, u64, DiffSide, DiffTarget),
@@ -819,6 +819,17 @@ fn show_project_file(
             state,
         )
         .unwrap();
+}
+
+fn show_project_file(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    read: &(u64, u64, DiffSide, DiffTarget),
+    buffer_id: u64,
+    baseline: &str,
+    current: &str,
+) {
+    publish_project_file(workbench, state, read, buffer_id, baseline, current);
     project_frame_with_deletion(workbench, state, baseline.trim_end_matches('\n'));
 }
 
@@ -884,6 +895,184 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
         Some("staged:alpha.txt")
     );
     assert!(workbench.documents.requests().is_empty());
+}
+
+#[test]
+fn project_diff_prefetches_only_adjacent_offscreen_files_in_scroll_order() {
+    let state = SessionSnapshot {
+        editor_options: zess_plugin::EditorOptions {
+            mouse: true,
+            scroll_lines: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    workbench.set_terminal_focused(false);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"],
+    );
+    comparison_reads(&workbench);
+    command(&mut workbench, &state, "data.move-down");
+    comparison_reads(&workbench);
+    command(&mut workbench, &state, "data.move-down");
+    let [middle] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(middle.3.path, "c.txt");
+
+    let additions: String = (0..13)
+        .map(|line| format!("added line {line:02}\n"))
+        .collect();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &middle,
+        7,
+        "middle old\n",
+        &format!("middle current\n{additions}"),
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "middle old");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "middle current",
+    );
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    let before = workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+
+    workbench.set_terminal_focused(true);
+    workbench.render(&state, 100, 12).unwrap();
+    let [below] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(below.3.path, "d.txt");
+    workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &below,
+        8,
+        "below old\n",
+        "below current\n",
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    let [above] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(above.3.path, "b.txt");
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &above,
+        9,
+        "above old\n",
+        "above current\n",
+    );
+    let after = workbench.render(&state, 100, 12).unwrap();
+
+    assert!(comparison_reads(&workbench).is_empty());
+    assert_eq!(hit(&after, "added line 05"), hit(&before, "added line 05"));
+    assert_eq!(after.cursor, before.cursor);
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert!(!workbench.git_sidebar_focused());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:c.txt")
+    );
+}
+
+#[test]
+fn selecting_project_diff_files_reuses_or_supersedes_pending_prefetch() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["a.txt", "b.txt", "c.txt"],
+    );
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    let additions = "added line\n".repeat(10);
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &first,
+        7,
+        "first old\n",
+        &format!("first current\n{additions}"),
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+    project_frame_with_deletion(&mut workbench, &state, "first old");
+    let [prefetch] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(prefetch.3.path, "b.txt");
+
+    command(&mut workbench, &state, "data.move-down");
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:b.txt")
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+    command(&mut workbench, &state, "data.move-down");
+    let [selected] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(selected.3.path, "c.txt");
+    assert!(selected.1 > prefetch.1);
+
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &prefetch,
+        8,
+        GitComparison::Unstaged {
+            target: prefetch.3.clone(),
+            baseline: index_snapshot("b.txt", &"a".repeat(40), "ignored\n"),
+        },
+    );
+    assert!(workbench.documents.requests().is_empty());
+    show_project_file(
+        &mut workbench,
+        &state,
+        &selected,
+        9,
+        "selected old\n",
+        "selected current\n",
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("unstaged:c.txt")
+    );
 }
 
 #[test]

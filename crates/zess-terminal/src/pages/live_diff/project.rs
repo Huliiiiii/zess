@@ -108,8 +108,14 @@ fn section_cursor(
 }
 
 impl Editor {
+    pub(crate) fn section_layout_ready(&self, documents: &Documents) -> bool {
+        documents
+            .text(self.pane.buffer_id)
+            .is_some_and(|document| self.compared_version == Some(document.version()))
+    }
+
     fn section_changes(&self, documents: &Documents) -> &[AlignedChange] {
-        if documents.text(self.pane.buffer_id).map(TextBuffer::version) == self.compared_version {
+        if self.section_layout_ready(documents) {
             &self.changes
         } else {
             &[]

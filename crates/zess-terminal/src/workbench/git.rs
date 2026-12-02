@@ -8,7 +8,7 @@ use crate::statusline::loading_text;
 
 mod project;
 
-use project::ProjectDiff;
+use project::{ProjectDiff, ProjectRead};
 
 fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
     match reason {
@@ -373,7 +373,7 @@ impl Workbench {
         };
         if let Some(project) = &mut git.project {
             project.revision += 1;
-            self.read_git_project(true);
+            self.read_git_project(ProjectRead::Active);
             return;
         }
         match std::mem::take(&mut git.query) {
@@ -629,7 +629,7 @@ impl Workbench {
             {
                 self.sync_git_project_sidebar();
                 self.activate_git_project();
-                self.read_git_project(true);
+                self.read_git_project(ProjectRead::Active);
             }
             "text.move-down" | "text.move-up" if project.active_unavailable() => {}
             "text.escape"
@@ -641,7 +641,7 @@ impl Workbench {
             {
                 self.sync_git_project_sidebar();
                 self.activate_git_project();
-                self.read_git_project(true);
+                self.read_git_project(ProjectRead::Active);
             }
             "diff.apply-selection" | "git-diff.unstage-hunk" if !project.active_fresh() => {
                 anyhow::bail!("wait for the Git comparison to finish");

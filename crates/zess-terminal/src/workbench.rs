@@ -92,6 +92,7 @@ pub(super) struct Workbench {
     pub(crate) statuslines: crate::statusline::Statuslines,
     width: u16,
     height: u16,
+    terminal_unfocused: bool,
     // A view can arrive before its document is fully transferred.
     positions: BTreeMap<(u64, u64), DocumentViewState>,
     host_document: Option<u64>,
@@ -154,6 +155,11 @@ pub(super) fn page_count_digit(name: &str) -> Option<u8> {
 }
 
 impl Workbench {
+    pub(super) fn set_terminal_focused(&mut self, focused: bool) -> bool {
+        let unfocused = !focused;
+        std::mem::replace(&mut self.terminal_unfocused, unfocused) != unfocused
+    }
+
     fn active_document(&self, state: &SessionSnapshot) -> Option<DocumentPane> {
         if state.prompt.is_some() || self.git_sidebar_focused() {
             return None;

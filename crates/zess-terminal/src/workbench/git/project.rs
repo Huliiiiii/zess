@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use zess_plugin::{StatusContent, StatusContext, StatusPosition};
-use zess_ui::{FrameRow, Span, fit};
+use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 
 use super::*;
 use crate::{
@@ -27,6 +27,11 @@ struct CachedSection {
     content: Result<DiffEditor, GitComparisonUnavailable>,
 }
 
+pub(super) enum ProjectRead {
+    Active,
+    Viewport,
+}
+
 pub(super) struct ProjectDiff {
     pub(super) view_id: u64,
     pub(super) side: DiffSide,
@@ -36,6 +41,7 @@ pub(super) struct ProjectDiff {
     pub(super) revision: u64,
     active: usize,
     top: SectionPosition,
+    direction: ScrollDirection,
     layout: Layout,
     area: Option<PreviewArea>,
     // The cursor can stay away from the viewport while reading with the mouse wheel.
@@ -55,6 +61,7 @@ impl ProjectDiff {
             revision: 0,
             active: 0,
             top: SectionPosition::default(),
+            direction: ScrollDirection::Down,
             layout: Layout::Unified,
             area: None,
             cursor: None,
@@ -122,9 +129,18 @@ impl ProjectDiff {
             .is_some_and(|cached| cached.revision == self.revision && cached.content.is_err())
     }
 
+    fn set_top(&mut self, top: SectionPosition) {
+        self.direction = match top.cmp(&self.top) {
+            std::cmp::Ordering::Less => ScrollDirection::Up,
+            std::cmp::Ordering::Greater => ScrollDirection::Down,
+            std::cmp::Ordering::Equal => return,
+        };
+        self.top = top;
+    }
+
     fn jump(&mut self, file: usize) {
         self.active = file;
-        self.top = SectionPosition { file, row: 0 };
+        self.set_top(SectionPosition { file, row: 0 });
         self.cursor = None;
         self.enter_row = Some(SectionEntry::Row(0));
         self.drag_file = None;
@@ -224,7 +240,7 @@ impl ProjectDiff {
             self.active = next.file;
             self.enter_row = Some(SectionEntry::Row(next.row.saturating_sub(1)));
         }
-        self.top = next;
+        self.set_top(next);
     }
 
     pub(super) fn toggle_layout(&mut self) {
@@ -298,9 +314,9 @@ impl ProjectDiff {
             return false;
         };
         let direction = if down {
-            zess_ui::ScrollDirection::Down
+            ScrollDirection::Down
         } else {
-            zess_ui::ScrollDirection::Up
+            ScrollDirection::Up
         };
         let height = self.area.map_or(1, |area| area.height.saturating_sub(1));
         let motion = zess_ui::HalfPageScroll::new(height, count, direction);
@@ -308,7 +324,7 @@ impl ProjectDiff {
         let delta = if down { distance } else { -distance };
         let cursor = self.cursor_position(documents).unwrap_or(self.top);
         let target = self.shifted(cursor, delta, documents);
-        self.top = self.shifted(self.top, delta, documents);
+        self.set_top(self.shifted(self.top, delta, documents));
         let row = target.row.saturating_sub(1);
         self.enter_row = if target.file == self.active && baseline {
             Some(SectionEntry::Baseline(row))
@@ -369,28 +385,49 @@ impl ProjectDiff {
         Some(key.1)
     }
 
-    fn next_read(&self, documents: &Documents) -> Option<DiffTarget> {
+    fn viewport_read(&self, documents: &Documents) -> Option<DiffTarget> {
         if let Some(target) = self.needed(self.active) {
             return Some(target);
         }
-        let area = self.area?;
-        let mut remaining = area.height.saturating_sub(1);
+        let height = self.area?.height.saturating_sub(1);
+        if height == 0 {
+            return None;
+        }
+        let mut remaining = height;
         let mut row = self.top.row;
         for file in self.top.file..self.files.len() {
-            if remaining == 0 {
-                break;
-            }
             if let Some(target) = self.needed(file) {
                 return Some(target);
             }
             if self
                 .editor(file)
-                .is_some_and(|editor| documents.text(editor.pane.buffer_id).is_none())
+                .is_some_and(|editor| !editor.section_layout_ready(documents))
             {
-                // The document determines whether there are any more sections in the viewport.
-                break;
+                // Wait for the real layout before looking beyond this section.
+                return None;
             }
-            remaining = remaining.saturating_sub(self.rows(file, documents).saturating_sub(row));
+            let rows = self.rows(file, documents).saturating_sub(row);
+            if remaining <= rows {
+                let margin = height.div_ceil(2);
+                let above = if self.top.row <= margin {
+                    self.top
+                        .file
+                        .checked_sub(1)
+                        .and_then(|file| self.needed(file))
+                } else {
+                    None
+                };
+                let below = if rows - remaining <= margin {
+                    self.needed(file + 1)
+                } else {
+                    None
+                };
+                return match self.direction {
+                    ScrollDirection::Up => above.or(below),
+                    ScrollDirection::Down => below.or(above),
+                };
+            }
+            remaining -= rows;
             row = 0;
         }
         None
@@ -445,9 +482,9 @@ impl ProjectDiff {
         {
             let bottom = self.shifted(self.top, height.saturating_sub(1) as isize, documents);
             if cursor < self.top {
-                self.top = cursor;
+                self.set_top(cursor);
             } else if cursor > bottom {
-                self.top = self.shifted(cursor, -(height.saturating_sub(1) as isize), documents);
+                self.set_top(self.shifted(cursor, -(height.saturating_sub(1) as isize), documents));
             }
         }
         self.cursor = cursor;
@@ -617,7 +654,7 @@ impl Workbench {
         self.focus_git_project_editor();
         self.sync_git_project_sidebar();
         self.activate_git_project();
-        self.read_git_project(true);
+        self.read_git_project(ProjectRead::Active);
         Ok(())
     }
 
@@ -662,7 +699,7 @@ impl Workbench {
             project.jump(file);
         }
         self.activate_git_project();
-        self.read_git_project(true);
+        self.read_git_project(ProjectRead::Active);
     }
 
     pub(super) fn jump_git_project(&mut self, state: &SessionSnapshot) {
@@ -678,18 +715,25 @@ impl Workbench {
         if file != project.active {
             project.jump(file);
             self.activate_git_project();
-            self.read_git_project(true);
+            self.read_git_project(ProjectRead::Active);
         }
     }
 
-    pub(super) fn read_git_project(&mut self, prioritize: bool) {
+    pub(super) fn read_git_project(&mut self, scope: ProjectRead) {
         let Some(git) = &mut self.git else {
             return;
         };
         let Some(project) = &git.project else {
             return;
         };
-        let Some(target) = project.next_read(&self.documents) else {
+        let target = match scope {
+            ProjectRead::Active => project.needed(project.active),
+            ProjectRead::Viewport if matches!(git.query, ComparisonQuery::Idle) => {
+                project.viewport_read(&self.documents)
+            }
+            ProjectRead::Viewport => return,
+        };
+        let Some(target) = target else {
             return;
         };
         let side = project.side;
@@ -700,7 +744,7 @@ impl Workbench {
             let same = request.side == side
                 && request.target == target
                 && matches!(request.intent, ComparisonIntent::Project { revision: current } if current == revision);
-            if same || !prioritize {
+            if same {
                 return;
             }
         }
@@ -754,6 +798,7 @@ impl Workbench {
             return;
         };
         let key = (request.side, request.target);
+        let active = project.key(project.active).as_ref() == Some(&key);
         let content = match outcome {
             GitComparisonOutcome::Unavailable(reason) => Err(reason),
             GitComparisonOutcome::Document(document) => {
@@ -777,8 +822,9 @@ impl Workbench {
         project
             .sections
             .insert(key, CachedSection { revision, content });
-        self.activate_git_project();
-        self.read_git_project(false);
+        if active {
+            self.activate_git_project();
+        }
     }
 
     pub(super) fn git_project_mouse(
@@ -807,7 +853,7 @@ impl Workbench {
         }
         self.sync_git_project_sidebar();
         self.activate_git_project();
-        self.read_git_project(true);
+        self.read_git_project(ProjectRead::Active);
         if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
             self.focus_git_sidebar(false);
             self.focus_pane(view_id);
@@ -822,8 +868,11 @@ impl Workbench {
         focused: bool,
         state: &SessionSnapshot,
     ) {
+        let active_pane = self.active_pane();
+        let prefetch = !self.terminal_unfocused && !self.modal_input_active();
         let git = self.git.as_mut().unwrap();
         let project = git.project.as_mut().unwrap();
+        let view_id = project.view_id;
         let config = self.editor.catalog().map(|catalog| &catalog.status);
         let loading = loading_text(
             config,
@@ -842,7 +891,6 @@ impl Workbench {
         {
             let editor = project.active_editor();
             let buffer_id = editor.map_or(0, |editor| editor.pane.buffer_id);
-            let view_id = project.view_id;
             let (mode, position, selection_count) =
                 if let Some(text) = editor.and_then(DiffEditor::active_baseline) {
                     let view = text.view(BASELINE_VIEW);
@@ -904,6 +952,8 @@ impl Workbench {
                 vec![FrameRow { spans }],
             );
         }
-        self.read_git_project(false);
+        if prefetch && active_pane.is_some_and(|pane| pane.view_id == view_id) {
+            self.read_git_project(ProjectRead::Viewport);
+        }
     }
 }

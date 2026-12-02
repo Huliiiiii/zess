@@ -2513,6 +2513,7 @@ fn run_client<C: Clipboard>(
             _ => new_input.then_some(true),
         };
         if let Some(focused) = observed_focus {
+            ui.dirty |= workbench.set_terminal_focused(focused);
             terminal_focus.observe(focused, &mut workbench, &mut connection)?;
         }
         if matches!(event, Event::FocusGained | Event::FocusLost) {
