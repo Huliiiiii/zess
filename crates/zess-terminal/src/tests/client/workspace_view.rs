@@ -24,6 +24,7 @@ fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is
         kind: BufferKind::Text { path: path.clone() },
         modified: false,
         definition_supported: false,
+        diagnostics: None,
     });
     let private_document = DocumentSnapshot {
         buffer_id: 8,
@@ -244,6 +245,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         },
         modified: false,
         definition_supported: false,
+        diagnostics: None,
     });
     let result = || ServerMessage::CommandResult {
         request_id: RequestId(1),
@@ -421,6 +423,7 @@ fn complete_document_open(
         },
         modified: false,
         definition_supported: false,
+        diagnostics: None,
     });
     state.workspace.buffers.push(8);
     let mut panes = DocumentPanes::new(3, 7);
@@ -483,6 +486,7 @@ fn complete_document_open(
             kind: BufferKind::Text { path: None },
             modified: false,
             definition_supported: false,
+            diagnostics: None,
         });
     }
     let snapshot = snapshot_with_bindings(2, state, bindings);
@@ -681,6 +685,7 @@ fn quitting_the_new_scratch_exits_after_replacing_the_unused_default_scratch() {
         kind: BufferKind::Text { path: None },
         modified: false,
         definition_supported: false,
+        diagnostics: None,
     });
     state.workspace.buffers.push(8);
     let opened = snapshot_with_bindings(2, state.clone(), bindings.clone());

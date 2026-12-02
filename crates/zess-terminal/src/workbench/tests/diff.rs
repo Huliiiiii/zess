@@ -1385,6 +1385,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
             kind: BufferKind::Text { path: None },
             modified: false,
             definition_supported: false,
+            diagnostics: None,
         }],
         styles: diff_styles(),
         editor_options: zess_plugin::EditorOptions {
@@ -2314,6 +2315,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
             },
             modified: false,
             definition_supported: false,
+            diagnostics: None,
         }],
         ..Default::default()
     };
@@ -2802,6 +2804,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
             },
             modified: false,
             definition_supported: false,
+            diagnostics: None,
         }],
         ..Default::default()
     };

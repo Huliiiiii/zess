@@ -1,5 +1,6 @@
 use super::*;
 use zess_plugin::HunkMotion;
+use zess_text::DiagnosticDirection;
 
 macro_rules! native_commands {
     ($kind:ident, $table:ident, { $( $variant:ident => ($id:literal, $description:literal) ),+ $(,)? }) => {
@@ -165,6 +166,10 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
             )
         })
         .chain(HunkMotion::ALL.map(|motion| (motion.id(), motion.description())))
+        .chain(
+            DiagnosticDirection::ALL
+                .map(|direction| (direction.command(), direction.description())),
+        )
 }
 
 pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -177,6 +182,10 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
         .chain(TEXT_COMMANDS)
         .copied()
         .chain(HunkMotion::ALL.map(|motion| (motion.id(), motion.description())))
+        .chain(
+            DiagnosticDirection::ALL
+                .map(|direction| (direction.command(), direction.description())),
+        )
         .chain(
             COUNT_COMMANDS
                 .iter()
@@ -192,6 +201,7 @@ pub(super) enum NativeAction {
     Help(HelpCommand),
     Preview(PreviewCommand),
     Hunk(HunkMotion),
+    Diagnostic(DiagnosticDirection),
     Count(u8),
     Editor(EditorCommand),
 }
@@ -216,6 +226,9 @@ impl NativeAction {
         }
         if let Some(command) = PreviewCommand::parse(name) {
             return Ok(Self::Preview(command));
+        }
+        if let Some(direction) = DiagnosticDirection::from_command(name) {
+            return Ok(Self::Diagnostic(direction));
         }
         if let Some(motion) = HunkMotion::parse(name) {
             return Ok(Self::Hunk(motion));
@@ -316,6 +329,10 @@ impl Session {
                     "help interaction requires the focused view"
                 );
                 return self.help_command(command);
+            }
+            NativeAction::Diagnostic(direction) => {
+                self.goto_diagnostic(origin, direction);
+                return Ok(());
             }
             NativeAction::Hunk(motion) => {
                 let view = self.client_state.views.get_mut(&origin).unwrap();

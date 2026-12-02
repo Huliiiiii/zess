@@ -30,8 +30,10 @@ use zess_plugin::{CommandCount, OutlineSymbol};
 use zess_ui::{FrameRow, JUMP_LABEL_STYLE, SELECTION_STYLE, ScrollMode, Span};
 
 mod commands;
+mod diagnostics;
 pub mod diff;
 mod source;
+pub use diagnostics::DiagnosticDirection;
 pub use source::SourceLine;
 pub use zess_protocol::editor_events::Cursor;
 

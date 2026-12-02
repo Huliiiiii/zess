@@ -4,7 +4,8 @@ mod transport;
 use helix_core::syntax::config::{LanguageConfiguration, LanguageServerFeature};
 use helix_lsp_types::{Position, Url};
 use zess_platform::{FileSystem, ProcessRunner};
-use zess_protocol::CommandOutcome;
+use zess_protocol::{CommandOutcome, DocumentDiagnostics};
+use zess_text::DiagnosticDirection;
 
 use super::*;
 use server::{Encoding, Server};
@@ -15,12 +16,18 @@ struct ServerKey {
     root: PathBuf,
 }
 
+struct DocumentServer {
+    key: ServerKey,
+    definition: bool,
+    diagnostics: bool,
+}
+
 struct Document {
     path: PathBuf,
     language: String,
     language_id: String,
     uri: Url,
-    servers: Vec<ServerKey>,
+    servers: Vec<DocumentServer>,
 }
 
 enum DefinitionTarget {
@@ -107,17 +114,19 @@ impl LanguageServers {
         processes: Arc<dyn ProcessRunner>,
     ) -> bool {
         let now = Instant::now();
+        let mut diagnostics_changed = false;
         self.servers.retain(|_, state| {
             let ServerState::Running(server) = state else {
                 return true;
             };
-            if server.poll(now, &mut self.responses).is_ok() {
-                return true;
+            match server.poll(now, &mut self.responses) {
+                Ok(changed) => diagnostics_changed |= changed,
+                Err(_) if server.shutting_down() => return false,
+                Err(_) => {
+                    *state = ServerState::Failed;
+                    diagnostics_changed = true;
+                }
             }
-            if server.shutting_down() {
-                return false;
-            }
-            *state = ServerState::Failed;
             true
         });
         let mut released = Vec::new();
@@ -126,7 +135,8 @@ impl LanguageServers {
                 && matches!(buffers.get(&buffer), Some(Buffer::Text(text))
                     if text.path() == Some(&document.path) && text.language_id() == Some(&document.language));
             if !retain {
-                released.push((document.uri.clone(), document.servers.clone()));
+                released.push((document.uri.clone(), document.servers.iter().map(|server| server.key.clone()).collect::<Vec<_>>()));
+                diagnostics_changed = true;
             }
             retain
         });
@@ -160,7 +170,9 @@ impl LanguageServers {
             let mut servers = Vec::new();
             let mut root = None;
             for features in &config.language_servers {
-                if !features.has_feature(LanguageServerFeature::GotoDefinition) {
+                let definition = features.has_feature(LanguageServerFeature::GotoDefinition);
+                let diagnostics = features.has_feature(LanguageServerFeature::Diagnostics);
+                if !definition && !diagnostics {
                     continue;
                 }
                 let Some(server) = syntax.language_server(&features.name) else {
@@ -184,7 +196,11 @@ impl LanguageServers {
                 if matches!(self.servers.get(&key), Some(ServerState::Failed)) {
                     self.servers.remove(&key);
                 }
-                servers.push(key);
+                servers.push(DocumentServer {
+                    key,
+                    definition,
+                    diagnostics,
+                });
             }
             self.documents.insert(
                 buffer,
@@ -208,7 +224,8 @@ impl LanguageServers {
             let Buffer::Text(text) = &buffers[&buffer] else {
                 unreachable!("only editable text documents attach to language servers");
             };
-            for key in &document.servers {
+            for route in &document.servers {
+                let key = &route.key;
                 referenced.insert(key);
                 let state = self.servers.entry(key.clone()).or_insert_with(|| {
                     let config = syntax.language_server(&key.name).unwrap();
@@ -217,13 +234,14 @@ impl LanguageServers {
                         Err(_) => ServerState::Failed,
                     }
                 });
-                if let ServerState::Running(server) = state
-                    && server.supports_definition()
-                    && server
-                        .sync(&document.uri, &document.language_id, text)
-                        .is_ok()
-                {
-                    capable.insert(buffer);
+                if let ServerState::Running(server) = state {
+                    let synchronized = (route.diagnostics || server.supports_definition())
+                        && server
+                            .sync(&document.uri, &document.language_id, text)
+                            .is_ok();
+                    if route.definition && server.supports_definition() && synchronized {
+                        capable.insert(buffer);
+                    }
                 }
             }
         }
@@ -236,13 +254,36 @@ impl LanguageServers {
                 ServerState::Failed => false,
             }
         });
-        let changed = self.capable != capable;
+        let changed = diagnostics_changed || self.capable != capable;
         self.capable = capable;
         changed
     }
 
     pub(super) fn supports_definition(&self, buffer: BufferId) -> bool {
         self.capable.contains(&buffer)
+    }
+
+    pub(super) fn diagnostics(
+        &self,
+        buffer: BufferId,
+        text: &TextBuffer,
+    ) -> Option<DocumentDiagnostics> {
+        let document = self.documents.get(&buffer)?;
+        if text.path() != Some(&document.path) || text.language_id() != Some(&document.language) {
+            return None;
+        }
+        let version = text.document_version();
+        let mut ranges = Vec::new();
+        for route in &document.servers {
+            if route.diagnostics
+                && let Some(ServerState::Running(server)) = self.servers.get(&route.key)
+            {
+                ranges.extend_from_slice(server.diagnostics(&document.uri, version));
+            }
+        }
+        ranges.sort_unstable_by_key(|range| (range.start, range.end));
+        ranges.dedup();
+        (!ranges.is_empty()).then_some(DocumentDiagnostics { version, ranges })
     }
 
     fn request(
@@ -264,6 +305,8 @@ impl LanguageServers {
         let key = document
             .servers
             .iter()
+            .filter(|route| route.definition)
+            .map(|route| &route.key)
             .find(|key| {
                 matches!(self.servers.get(*key), Some(ServerState::Running(server))
                     if server.supports_definition())
@@ -295,9 +338,9 @@ impl LanguageServers {
         if text.path() != Some(&document.path) || text.language_id() != Some(&document.language) {
             return;
         }
-        for key in &document.servers {
-            if let Some(ServerState::Running(server)) = self.servers.get_mut(key)
-                && server.supports_definition()
+        for route in &document.servers {
+            if let Some(ServerState::Running(server)) = self.servers.get_mut(&route.key)
+                && (route.diagnostics || server.supports_definition())
                 && server
                     .sync(&document.uri, &document.language_id, text)
                     .is_ok()
@@ -365,6 +408,18 @@ impl Session {
         self.request_definition(buffer, cursor, DefinitionTarget::Client(operation.clone()))?;
         self.client_state.pending_operations.insert(operation);
         Ok(CommandOutcome::Applied)
+    }
+
+    pub(super) fn goto_diagnostic(&mut self, view: ViewId, direction: DiagnosticDirection) {
+        let buffer = self.client_state.views[&view].location.buffer;
+        if let Some(Buffer::Text(text)) = self.buffers.get_mut(&buffer) {
+            let diagnostics = self.language_servers.diagnostics(buffer, text);
+            text.goto_diagnostic(
+                view,
+                direction,
+                diagnostics.as_ref().map_or(&[], |data| &data.ranges),
+            );
+        }
     }
 
     pub(super) fn goto_definition(&mut self, view: ViewId) -> Result<()> {

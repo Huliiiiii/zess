@@ -90,6 +90,7 @@ fn pasting_reports_only_the_resulting_selection_change() {
             kind: BufferKind::Text { path: None },
             modified: false,
             definition_supported: false,
+            diagnostics: None,
         }],
         editor_hooks: EditorHooks {
             input: true,

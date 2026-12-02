@@ -763,6 +763,10 @@ impl Session {
                         kind,
                         modified,
                         definition_supported: self.language_servers.supports_definition(id),
+                        diagnostics: match buffer {
+                            Buffer::Text(text) => self.language_servers.diagnostics(id, text),
+                            _ => None,
+                        },
                     }
                 })
                 .collect(),

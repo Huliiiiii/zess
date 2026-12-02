@@ -23,6 +23,7 @@ fn state() -> SessionSnapshot {
                 kind: BufferKind::Text { path: None },
                 modified: false,
                 definition_supported: false,
+                diagnostics: None,
             })
             .collect(),
         editor_options: zess_plugin::EditorOptions {
