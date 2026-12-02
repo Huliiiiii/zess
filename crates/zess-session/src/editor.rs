@@ -528,6 +528,7 @@ fn private_buffer(
     id: BufferId,
 ) -> bool {
     resources.fullscreen_documents.contains(&id)
+        || resources.comparison_documents.contains(&id)
         || views
             .values()
             .any(|view| view.location.buffer == id && views.layer_content(view.id).is_some())

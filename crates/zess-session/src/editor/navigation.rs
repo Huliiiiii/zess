@@ -296,6 +296,20 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn add_snapshot_buffer(&mut self, snapshot: FileSnapshot) -> BufferId {
+        let mut text = TextBuffer::new_with_path_and_capabilities(
+            &snapshot.text,
+            &self.absolute(Path::new(&snapshot.id.path)),
+            self.services.borrow().file_system(),
+            self.syntax_provider.clone(),
+        );
+        text.set_readonly(true);
+        self.add_buffer(Buffer::Snapshot {
+            id: snapshot.id,
+            text,
+        })
+    }
+
     pub(super) fn snapshot_buffer(
         &mut self,
         snapshot: FileSnapshot,
@@ -313,19 +327,7 @@ impl Session {
         } else {
             None
         };
-        buffer.unwrap_or_else(|| {
-            let mut text = TextBuffer::new_with_path_and_capabilities(
-                &snapshot.text,
-                &self.absolute(Path::new(&snapshot.id.path)),
-                self.services.borrow().file_system(),
-                self.syntax_provider.clone(),
-            );
-            text.set_readonly(true);
-            self.add_buffer(Buffer::Snapshot {
-                id: snapshot.id,
-                text,
-            })
-        })
+        buffer.unwrap_or_else(|| self.add_snapshot_buffer(snapshot))
     }
 
     pub(super) fn open_snapshot(

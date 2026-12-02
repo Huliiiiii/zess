@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -84,6 +84,7 @@ pub(super) struct Workbench {
     pub(super) documents: Documents,
     pub(super) pages: Pages,
     git: Option<git::Sidebar>,
+    comparison_documents: BTreeSet<u64>,
     git_gutter: Option<git_gutter::Gutter>,
     other_pages: BTreeMap<u64, Pages>,
     page_drag: Option<u64>,
@@ -611,7 +612,7 @@ impl Workbench {
         self.positions.is_empty() && self.initial_lines.is_empty() && self.definition_jump.is_none()
     }
 
-    pub(super) fn workspace_view(&self, _state: &SessionSnapshot) -> WorkspaceView {
+    pub(super) fn workspace_view(&self, state: &SessionSnapshot) -> WorkspaceView {
         let ids = self.panes.as_ref().map_or_default(|panes| {
             panes
                 .panes()
@@ -635,8 +636,13 @@ impl Workbench {
             .collect::<Vec<_>>();
         pages.sort_unstable_by_key(|pane| pane.view_id);
         WorkspaceView {
-            text_panes: self.panes.clone(),
-            documents: self.documents.view_states(&ids),
+            text_panes: self.persistent_git_panes(state),
+            documents: self
+                .documents
+                .view_states(&ids)
+                .into_iter()
+                .filter(|view| !self.comparison_documents.contains(&view.buffer_id))
+                .collect(),
             pages,
             page_watermarks: self.pages.page_watermarks(),
             page_document: self.page_document.clone(),
@@ -1503,6 +1509,13 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
+        if let zess_protocol::resource::ResourceUpdateKind::GitComparison(
+            zess_protocol::resource::GitComparisonOutcome::Document(document),
+        ) = &update.kind
+            && document.comparison.is_temporary()
+        {
+            self.comparison_documents.insert(document.buffer_id);
+        }
         let subscription_id = update.subscription_id;
         if self.git_gutter_subscription(subscription_id) {
             self.apply_git_gutter_update(update);

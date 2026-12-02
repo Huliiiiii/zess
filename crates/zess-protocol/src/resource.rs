@@ -256,6 +256,12 @@ pub enum GitComparison {
     },
 }
 
+impl GitComparison {
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Self::Staged { .. })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GitComparisonDocument {
     pub buffer_id: u64,

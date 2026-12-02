@@ -322,6 +322,11 @@ impl Documents {
             .or_insert(SubscriptionRead::Queued);
     }
 
+    pub(super) fn discard_comparison(&mut self, buffer: u64) {
+        self.subscriptions.remove(&buffer);
+        self.copies.remove(&buffer);
+    }
+
     pub(super) fn mark_subscribed(&mut self, buffer: u64) {
         if let Some(read) = self.subscriptions.get_mut(&buffer) {
             *read = SubscriptionRead::Settled;

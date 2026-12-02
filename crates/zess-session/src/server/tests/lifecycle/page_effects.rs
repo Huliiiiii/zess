@@ -596,6 +596,153 @@ fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged(
 }
 
 #[test]
+fn comparison_snapshots_are_released_without_closing_another_terminals_comparison_or_source() {
+    use super::documents::event;
+    use cache::{git, page_input};
+    use zess_git::{DiffSide, DiffTarget};
+    use zess_protocol::document::{DocumentEvent, DocumentRequest};
+    use zess_protocol::resource::{GitComparisonOutcome, ResourceEvent, ResourceUpdateKind};
+
+    let server = Server::start("keep");
+    git(&server, &["init", "--quiet"]);
+    let path = server.root.join("note.txt");
+    fs::write(&path, "base\n").unwrap();
+    git(&server, &["add", "note.txt"]);
+    git(&server, &["commit", "--quiet", "-m", "baseline"]);
+    fs::write(&path, "index zero\n").unwrap();
+    git(&server, &["add", "note.txt"]);
+    fs::write(&path, "worktree change\n").unwrap();
+
+    let setup = |id| {
+        let (mut client, _) = Client::attach(&server, id);
+        let page = PageId {
+            context_epoch: client.epoch,
+            sequence: 1,
+        };
+        client.subscribe(1, page, "git-sidebar", "unstaged:note.txt");
+        client
+    };
+    let compare = |client: &mut Client, generation| {
+        client.send(ClientMessage::Resource {
+            request: ResourceRequest::Update {
+                subscription_id: 1,
+                input: page_input(generation, "staged:note.txt"),
+                event: ResourceEvent::OpenGitComparison {
+                    side: DiffSide::Staged,
+                    target: DiffTarget {
+                        path: "note.txt".into(),
+                        original_path: None,
+                    },
+                },
+            },
+        });
+        loop {
+            if let ServerMessage::Resource { update } = receive(&mut client.reader)
+                && let ResourceUpdateKind::GitComparison(GitComparisonOutcome::Document(document)) =
+                    update.kind
+            {
+                return document.buffer_id;
+            }
+        }
+    };
+    let read = |client: &mut Client, buffer_id| {
+        client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+        event(&mut client.reader)
+    };
+    let release = |client: &mut Client, id, buffer_id| {
+        client.command(
+            id,
+            CommandAction::ClosePageDocument {
+                buffer_id,
+                force: false,
+            },
+        );
+        assert!(matches!(
+            client.result(id),
+            OperationResult::Completed { outcome: CommandOutcome::PageDocumentClosed { buffer_id: actual }, .. }
+                if actual == buffer_id
+        ));
+        assert!(
+            matches!(read(client, buffer_id), DocumentEvent::Failed { buffer_id: actual, .. } if actual == buffer_id)
+        );
+    };
+
+    let mut first = setup("first");
+    let mut second = setup("second");
+    first.command(
+        1,
+        CommandAction::OpenDocument {
+            path: Some(path.to_string_lossy().into_owned()),
+        },
+    );
+    let OperationResult::Completed {
+        outcome: CommandOutcome::DocumentOpened {
+            buffer_id: workspace,
+        },
+        ..
+    } = first.result(1)
+    else {
+        panic!("expected editable workspace buffer");
+    };
+
+    let mut previous = compare(&mut first, 1);
+    let other = compare(&mut second, 1);
+    assert_ne!(previous, other);
+    assert!(matches!(
+        read(&mut first, other),
+        DocumentEvent::Failed { .. }
+    ));
+    for generation in 2..=5 {
+        let contents = format!("index {generation}\n");
+        fs::write(&path, &contents).unwrap();
+        git(&server, &["add", "note.txt"]);
+        let replacement = compare(&mut first, generation);
+        assert!(matches!(
+            read(&mut first, replacement),
+            DocumentEvent::Snapshot(document) if document.readonly && document.text == contents
+        ));
+        release(&mut first, generation, previous);
+        previous = replacement;
+    }
+    release(&mut first, 6, previous);
+    assert!(
+        matches!(read(&mut second, other), DocumentEvent::Snapshot(document) if document.text == "index zero\n")
+    );
+    second.detach();
+
+    let (mut reattached, _) = Client::attach(&server, "second");
+    assert!(matches!(
+        read(&mut reattached, other),
+        DocumentEvent::Failed { .. }
+    ));
+    assert!(
+        matches!(read(&mut first, workspace), DocumentEvent::Snapshot(document) if !document.readonly && document.buffer_id == workspace)
+    );
+    fs::write(&path, "later worktree change\n").unwrap();
+    let page = PageId {
+        context_epoch: reattached.epoch,
+        sequence: 2,
+    };
+    reattached.subscribe(1, page, "git-sidebar", "unstaged:note.txt");
+    let abandoned = compare(&mut reattached, 1);
+    assert!(matches!(
+        read(&mut reattached, abandoned),
+        DocumentEvent::Snapshot(_)
+    ));
+    let wait_for_buffer = |client: &mut Client, present| loop {
+        if let ServerMessage::Delta { delta, .. } = receive(&mut client.reader)
+            && delta.buffers.iter().any(|summary| summary.id == abandoned) == present
+        {
+            break;
+        }
+    };
+    wait_for_buffer(&mut first, true);
+    drop(reattached);
+    wait_for_buffer(&mut first, false);
+    first.detach();
+}
+
+#[test]
 fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_disk_changes() {
     use super::documents::event;
     use cache::{git, page_input};
