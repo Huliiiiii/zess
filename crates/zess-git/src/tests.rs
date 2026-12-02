@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::{self, Read},
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
@@ -9,7 +10,43 @@ use super::{
     PatchRequest,
     patch::{PatchRow, RawPatch},
 };
-use crate::{DiffSide, Execution};
+use crate::{ComparisonContent, DiffSide, Execution};
+
+struct UnreadBinaryBody;
+
+impl Read for UnreadBinaryBody {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        panic!("a comparison read should stop at the binary prefix");
+    }
+}
+
+#[test]
+fn comparison_reads_stop_at_a_binary_prefix() {
+    for prefix in [b"\x7fELF\xff".as_slice(), b"valid\0utf8".as_slice()] {
+        assert!(matches!(
+            ComparisonContent::read_text(prefix.chain(UnreadBinaryBody)).unwrap(),
+            ComparisonContent::Binary
+        ));
+    }
+}
+
+#[test]
+fn comparison_reads_validate_text_across_the_prefix_boundary() {
+    let prefix = b"first line\n\xe6".as_slice();
+    let suffix = b"\x96\x87\nlast line".as_slice();
+    assert!(matches!(
+        ComparisonContent::read_text(prefix.chain(suffix)).unwrap(),
+        ComparisonContent::Text(text) if text == "first line\n文\nlast line"
+    ));
+    assert!(matches!(
+        ComparisonContent::read_text(prefix).unwrap(),
+        ComparisonContent::Binary
+    ));
+    assert!(matches!(
+        ComparisonContent::read_text(prefix.chain(b"\x96\x87\0".as_slice())).unwrap(),
+        ComparisonContent::Binary
+    ));
+}
 
 #[test]
 fn decorations_are_empty_outside_a_repository_but_status_reports_the_error() {

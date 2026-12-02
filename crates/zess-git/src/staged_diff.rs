@@ -1,6 +1,9 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
-use crate::{BlobRead, DiffSide, DiffTarget, Execution, Repository, live_diff::parse_index_entry};
+use crate::{
+    BlobRead, ComparisonContent, DiffSide, DiffTarget, Execution, Repository,
+    live_diff::parse_index_entry,
+};
 
 #[derive(Debug)]
 pub struct StagedDiff {
@@ -15,17 +18,19 @@ impl Repository {
         &self,
         target: &DiffTarget,
         execution: &impl Execution,
-    ) -> Result<StagedDiff> {
+    ) -> Result<ComparisonContent<StagedDiff>> {
         self.path(&target.path)?;
         let original_path = target.original_path.as_deref().unwrap_or(&target.path);
         self.path(original_path)?;
         let (original, original_oid) = if let Some(oid) = self.head_oid(execution)? {
             match self.blob(&oid, original_path, execution)? {
                 BlobRead::File(blob) => {
-                    let text =
-                        std::str::from_utf8(&blob.bytes).context("Last Commit is not UTF-8")?;
-                    ensure!(!text.contains('\0'), "Last Commit is binary");
-                    (text.to_owned(), blob.oid)
+                    let ComparisonContent::Text(text) =
+                        ComparisonContent::from_bytes(blob.bytes.to_vec())
+                    else {
+                        return Ok(ComparisonContent::Binary);
+                    };
+                    (text, blob.oid)
                 }
                 BlobRead::Missing => (String::new(), String::new()),
                 BlobRead::UnsupportedObject => anyhow::bail!("Last Commit is not a regular file"),
@@ -56,11 +61,10 @@ impl Repository {
                 "Staged exceeds the comparison size limit"
             );
             let staged = self.git_checked(&["cat-file", "blob", &entry.oid], execution)?;
-            ensure!(!staged.contains(&0), "Staged is binary");
-            (
-                String::from_utf8(staged).context("Staged is not UTF-8")?,
-                entry.oid,
-            )
+            let ComparisonContent::Text(staged) = ComparisonContent::from_bytes(staged) else {
+                return Ok(ComparisonContent::Binary);
+            };
+            (staged, entry.oid)
         } else {
             (String::new(), String::new())
         };
@@ -91,11 +95,11 @@ impl Repository {
         } else {
             None
         };
-        Ok(StagedDiff {
+        Ok(ComparisonContent::Text(StagedDiff {
             original,
             staged,
             staged_oid,
             patch,
-        })
+        }))
     }
 }

@@ -947,7 +947,6 @@ fn late_results_for_a_closed_page_release_its_fullscreen_document() {
         line: 0,
         fullscreen: true,
         live_diff: None,
-        git_comparison: None,
     });
     let publication = pages.apply(update);
 
@@ -1020,7 +1019,6 @@ fn source_navigation_tracks_its_target_across_local_interaction() {
                 line: 0,
                 fullscreen,
                 live_diff: None,
-                git_comparison: None,
             }),
             patch_revision: None,
             output: PluginOutput::default(),

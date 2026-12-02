@@ -1,4 +1,5 @@
 use super::*;
+use zess_git::ComparisonContent;
 use zess_services::{FileRead, QueryPoll, QueryResult};
 
 pub(super) struct FileWatch {
@@ -91,6 +92,12 @@ impl FileWatch {
 }
 
 impl Session {
+    fn register_file_buffer(&mut self, text: TextBuffer, watch: FileWatch) -> BufferId {
+        let buffer = self.add_buffer(Buffer::Text(text));
+        self.file_watches.insert(buffer, watch);
+        buffer
+    }
+
     /// Bind before reading, so changes during the initial read remain observable.
     pub(super) fn open_file_buffer(&mut self, path: &Path) -> Result<BufferId> {
         let watch = FileWatch::new(path, &mut self.services.borrow_mut())?;
@@ -99,9 +106,41 @@ impl Session {
             self.services.borrow().file_system(),
             self.syntax_provider.clone(),
         )?;
-        let buffer = self.add_buffer(Buffer::Text(text));
-        self.file_watches.insert(buffer, watch);
-        Ok(buffer)
+        Ok(self.register_file_buffer(text, watch))
+    }
+
+    pub(super) fn load_comparison_file(
+        &mut self,
+        path: &Path,
+    ) -> Result<ComparisonContent<BufferId>> {
+        let path = self.document_path(path);
+        if let Some(buffer) = self.workspace_document_at(&path) {
+            return Ok(ComparisonContent::Text(buffer));
+        }
+
+        let watch = FileWatch::new(&path, &mut self.services.borrow_mut())?;
+        let filesystem = self.services.borrow().file_system();
+        let target = filesystem
+            .canonicalize(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        let file = filesystem
+            .open_read(&target)
+            .with_context(|| format!("read {}", path.display()))?;
+        let ComparisonContent::Text(contents) = ComparisonContent::read_text(file)
+            .with_context(|| format!("read {}", path.display()))?
+        else {
+            return Ok(ComparisonContent::Binary);
+        };
+        let text = TextBuffer::from_saved_file(
+            &path,
+            target,
+            &contents,
+            filesystem,
+            self.syntax_provider.clone(),
+        );
+        Ok(ComparisonContent::Text(
+            self.register_file_buffer(text, watch),
+        ))
     }
 
     pub(super) fn rebind_file_watch(&mut self, buffer: BufferId) -> Result<()> {

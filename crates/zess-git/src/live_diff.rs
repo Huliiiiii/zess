@@ -4,11 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use imara_diff::{Algorithm, Diff, InternedInput};
 use serde::{Deserialize, Serialize};
 
-use crate::{Execution, Repository, commit_oid, git_query_output};
+use crate::{ComparisonContent, Execution, Repository, commit_oid, git_query_output};
 
 #[cfg(test)]
 mod tests;
@@ -258,9 +258,9 @@ impl Repository {
         root: &Path,
         index: &IndexIdentity,
         execution: &impl Execution,
-    ) -> Result<String> {
+    ) -> Result<ComparisonContent<String>> {
         let Some(entry) = &index.entry else {
-            return Ok(String::new());
+            return Ok(ComparisonContent::Text(String::new()));
         };
         let command = self.live_diff_command(
             root,
@@ -278,20 +278,21 @@ impl Repository {
             "git cat-file: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        ensure!(!output.stdout.contains(&0), "Git index file is binary");
-        String::from_utf8(output.stdout).context("Git index file is not UTF-8")
+        Ok(ComparisonContent::from_bytes(output.stdout))
     }
 
     pub fn index_snapshot(
         &self,
         document: &Path,
         execution: &impl Execution,
-    ) -> Result<IndexSnapshot> {
+    ) -> Result<ComparisonContent<IndexSnapshot>> {
         let (root, index, path) = self.index_location(document, execution)?;
         let entry = self.read_index_entry(&root, &index, &path, execution)?;
         let index = IndexIdentity { index, path, entry };
-        let text = self.filtered_index_text(&root, &index, execution)?;
-        Ok(IndexSnapshot { index, text })
+        Ok(match self.filtered_index_text(&root, &index, execution)? {
+            ComparisonContent::Text(text) => ComparisonContent::Text(IndexSnapshot { index, text }),
+            ComparisonContent::Binary => ComparisonContent::Binary,
+        })
     }
 
     fn stage_mode(
@@ -320,7 +321,9 @@ impl Repository {
                     &["config", "--type=bool", "--get", "core.filemode"],
                 );
                 let output = execution.output(&command)?;
-                if git_query_output(output, "git config core.filemode")?.as_deref() != Some(b"false\n") {
+                if git_query_output(output, "git config core.filemode")?.as_deref()
+                    != Some(b"false\n")
+                {
                     return Ok("100755".into());
                 }
             }
@@ -415,7 +418,11 @@ impl Repository {
             "Git index changed; refresh the comparison and select again"
         );
 
-        let original = self.filtered_index_text(&root, &expected, execution)?;
+        let ComparisonContent::Text(original) =
+            self.filtered_index_text(&root, &expected, execution)?
+        else {
+            bail!("Git index file is binary");
+        };
         let staged = select_lines(&original, contents, selection)?;
         let mode = self.stage_mode(&root, &expected, document, execution)?;
         Ok(DocumentStagePlan {
@@ -462,7 +469,10 @@ impl Repository {
             path: expected.path.clone(),
             entry: Some(entry.clone()),
         };
-        let text = self.filtered_index_text(&root, &index, execution)?;
+        let ComparisonContent::Text(text) = self.filtered_index_text(&root, &index, execution)?
+        else {
+            bail!("Git index file is binary after filtering");
+        };
         self.write_stage_zero(&root, &expected, &entry, execution)?;
         Ok(IndexSnapshot { index, text })
     }

@@ -147,7 +147,6 @@ fn reopening_a_cached_page_does_not_apply_an_open_from_its_previous_activation()
                 line: 0,
                 fullscreen: true,
                 live_diff: None,
-                git_comparison: None,
             }),
             &state,
         )
@@ -662,7 +661,6 @@ fn a_document_opened_from_an_unfocused_page_uses_its_own_pane() {
         line: 0,
         fullscreen: false,
         live_diff: None,
-        git_comparison: None,
     });
     workbench.apply_resource(update, &state).unwrap();
     workbench

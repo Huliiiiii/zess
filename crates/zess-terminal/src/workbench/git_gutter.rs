@@ -1,5 +1,5 @@
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
-use zess_protocol::resource::GitComparison;
+use zess_protocol::resource::{GitComparison, GitComparisonOutcome};
 use zess_text::TextBuffer;
 
 use super::{presentation::relative_title, *};
@@ -120,7 +120,7 @@ impl Workbench {
     pub(super) fn apply_git_gutter_update(&mut self, update: ResourceUpdate) {
         let gutter = self.git_gutter.as_mut().unwrap();
         let publication = gutter.pages.apply(update);
-        if publication.source_navigation {
+        if let Some(outcome) = publication.git_comparison {
             match std::mem::take(&mut gutter.query) {
                 BaselineQuery::Idle => return,
                 BaselineQuery::Reading => {}
@@ -129,17 +129,18 @@ impl Workbench {
                     return;
                 }
             }
-            if let Some(document) = publication.document
-                && document.buffer_id == gutter.pane.buffer_id
-                && let Some(GitComparison::Unstaged { baseline, .. }) = document.git_comparison
-            {
-                if let Some(editor) = &mut gutter.comparison {
-                    editor.set_baseline(baseline);
-                } else {
-                    gutter.comparison = Some(Editor::new(gutter.pane, String::new(), baseline));
+            match outcome {
+                GitComparisonOutcome::Document(document) if document.buffer_id == gutter.pane.buffer_id => {
+                    if let GitComparison::Unstaged { baseline, .. } = document.comparison {
+                        if let Some(editor) = &mut gutter.comparison {
+                            editor.set_baseline(baseline);
+                        } else {
+                            gutter.comparison = Some(Editor::new(gutter.pane, String::new(), baseline));
+                        }
+                    }
                 }
-            } else if !publication.requests.is_empty() {
-                gutter.comparison = None;
+                GitComparisonOutcome::Unavailable(_) => gutter.comparison = None,
+                GitComparisonOutcome::Document(_) => {}
             }
         } else if publication.requests.into_iter().any(|request| {
             matches!(request, HostRequest::Action { name, .. } if name == "git.refresh-gutter")

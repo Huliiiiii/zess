@@ -1498,25 +1498,29 @@ impl Workbench {
             return Ok(effects);
         }
         if self.git_sidebar_subscription(subscription_id) {
+            let comparison_update = matches!(
+                update.kind,
+                zess_protocol::resource::ResourceUpdateKind::GitComparison(_)
+            );
             let publication = self.git.as_mut().unwrap().pages.apply(update);
-            if publication.source_navigation
-                && !self.complete_git_comparison(publication.document, state)
-            {
-                return Ok(effects);
-            }
-            for request in publication.requests {
-                match request {
-                    HostRequest::Action { name, argument } if name == "git.open-comparison" => {
-                        self.git_open_from_sidebar(argument)?;
+            if comparison_update {
+                let Some(outcome) = publication.git_comparison else {
+                    return Ok(effects);
+                };
+                self.complete_git_comparison(outcome, state, &mut effects);
+            } else {
+                for request in publication.requests {
+                    match request {
+                        HostRequest::Action { name, argument } if name == "git.open-comparison" => {
+                            self.git_open_from_sidebar(argument)?;
+                        }
+                        HostRequest::Action { name, .. } if name == "git.refresh-comparison" => {
+                            self.refresh_git_comparison();
+                        }
+                        HostRequest::Message { text } => effects.push(Effect::Notice(text)),
+                        _ => {}
                     }
-                    HostRequest::Action { name, .. } if name == "git.refresh-comparison" => {
-                        self.refresh_git_comparison();
-                    }
-                    HostRequest::Message { text } => effects.push(Effect::Notice(text)),
-                    _ => {}
                 }
-            }
-            if !publication.source_navigation {
                 self.update_git_project(state);
             }
             self.page_effects(state, &mut effects)?;

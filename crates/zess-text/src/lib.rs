@@ -743,29 +743,41 @@ impl TextBuffer {
         Self::open_with_capabilities(path, filesystem, HelixSyntaxProvider::shared())
     }
 
+    /// Opens a document from contents already read at the resolved file path.
+    pub fn from_saved_file(
+        path: &Path,
+        target: PathBuf,
+        contents: &str,
+        filesystem: Arc<dyn FileSystem>,
+        syntax_provider: Arc<dyn SyntaxProvider>,
+    ) -> Self {
+        let mut buffer =
+            Self::new_with_path_and_capabilities(contents, path, filesystem, syntax_provider);
+        buffer.saved_file = Some(SavedFile {
+            target,
+            contents: buffer.rope.clone(),
+        });
+        buffer
+    }
+
     pub fn open_with_capabilities(
         path: &Path,
         filesystem: Arc<dyn FileSystem>,
         syntax_provider: Arc<dyn SyntaxProvider>,
     ) -> Result<Self> {
-        let file = match filesystem.read_text_file(path) {
-            Ok(file) => Some(file),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-        };
-        let mut buffer = Self::new_with_path_and_capabilities(
-            file.as_ref().map_or("", |(_, contents)| contents.as_str()),
-            path,
-            filesystem,
-            syntax_provider,
-        );
-        if let Some((target, _)) = file {
-            buffer.saved_file = Some(SavedFile {
+        match filesystem.read_text_file(path) {
+            Ok((target, contents)) => Ok(Self::from_saved_file(
+                path,
                 target,
-                contents: buffer.rope.clone(),
-            });
+                &contents,
+                filesystem,
+                syntax_provider,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(
+                Self::new_with_path_and_capabilities("", path, filesystem, syntax_provider),
+            ),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
         }
-        Ok(buffer)
     }
 
     pub fn save(&mut self, path: Option<&Path>) -> Result<()> {

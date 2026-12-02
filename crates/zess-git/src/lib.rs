@@ -62,6 +62,37 @@ fn git_query_output(output: Output, query: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum ComparisonContent<T> {
+    Text(T),
+    Binary,
+}
+
+impl ComparisonContent<String> {
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => Self::Text(text),
+            _ => Self::Binary,
+        }
+    }
+
+    pub fn read_text(file: impl std::io::Read) -> std::io::Result<Self> {
+        use std::io::{BufRead, BufReader, Read};
+
+        let mut file = BufReader::new(file);
+        let prefix = file.fill_buf()?;
+        let binary_prefix = prefix.contains(&0)
+            || std::str::from_utf8(prefix).is_err_and(|error| error.error_len().is_some());
+        if binary_prefix {
+            return Ok(Self::Binary);
+        }
+
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Self::from_bytes(bytes))
+    }
+}
+
 pub mod ignore;
 mod live_diff;
 mod staged_diff;

@@ -246,14 +246,18 @@ pub enum GitComparison {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GitComparisonDocument {
+    pub buffer_id: u64,
+    pub comparison: GitComparison,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PageDocument {
     pub buffer_id: u64,
     pub line: usize,
     pub fullscreen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_diff: Option<zess_git::IndexSnapshot>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_comparison: Option<GitComparison>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -263,12 +267,27 @@ pub struct PageMetadata {
     pub options: serde_json::Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitComparisonUnavailable {
+    Binary,
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum GitComparisonOutcome {
+    Document(GitComparisonDocument),
+    Unavailable(GitComparisonUnavailable),
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceUpdateKind {
     #[default]
     Page,
     SourceNavigation,
+    GitComparison(GitComparisonOutcome),
     SubscriptionRejected,
 }
 

@@ -1109,11 +1109,9 @@ impl Session {
                                     .unwrap()
                                     .pending_source = Some(pending);
                             }
-                            Err(error) => self.publish_source_navigation(
-                                subscription_id,
-                                generation,
-                                Err(error),
-                            ),
+                            Err(error) => {
+                                self.publish_git_comparison(subscription_id, generation, Err(error))
+                            }
                         }
                         return;
                     }

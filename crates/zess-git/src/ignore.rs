@@ -247,5 +247,4 @@ impl Repository {
         }
         Ok(pattern)
     }
-
 }

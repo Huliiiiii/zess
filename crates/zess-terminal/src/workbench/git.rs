@@ -1,5 +1,5 @@
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
-use zess_protocol::resource::GitComparison;
+use zess_protocol::resource::{GitComparison, GitComparisonOutcome, GitComparisonUnavailable};
 use zess_ui::Frame;
 
 use super::{presentation::add_rows, *};
@@ -9,6 +9,13 @@ use crate::statusline::loading_text;
 mod project;
 
 use project::ProjectDiff;
+
+fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
+    match reason {
+        GitComparisonUnavailable::Binary => "Binary file",
+        GitComparisonUnavailable::Failed { message } => message,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ComparisonIntent {
@@ -428,20 +435,22 @@ impl Workbench {
         &mut self,
         buffer_id: u64,
         comparison: GitComparison,
-        request: ComparisonRequest,
+        request: &ComparisonRequest,
         state: &SessionSnapshot,
     ) {
         let git = self.git.as_mut().unwrap();
         let panes = self.panes.get_or_insert_with(|| {
             DocumentPanes::new(host_view(state).map_or(1, |view| view.view_id), buffer_id)
         });
-        let Some(previous) = (match request.view_id {
-            Some(view_id) => panes
-                .panes()
-                .into_iter()
-                .find(|pane| pane.view_id == view_id),
-            None => Some(panes.active()),
-        }) else {
+        let Some(previous) = request.view_id.map_or_else(
+            || Some(panes.active()),
+            |view_id| {
+                panes
+                    .panes()
+                    .into_iter()
+                    .find(|pane| pane.view_id == view_id)
+            },
+        ) else {
             return;
         };
         let pane = DocumentPane {
@@ -503,28 +512,31 @@ impl Workbench {
 
     pub(super) fn complete_git_comparison(
         &mut self,
-        document: Option<PageDocument>,
+        outcome: GitComparisonOutcome,
         state: &SessionSnapshot,
-    ) -> bool {
+        effects: &mut Vec<Effect>,
+    ) {
         let git = self.git.as_mut().unwrap();
         let request = match std::mem::take(&mut git.query) {
-            ComparisonQuery::Idle => return false,
+            ComparisonQuery::Idle => return,
             ComparisonQuery::Reading(request) => request,
             ComparisonQuery::Invalidated(request) => {
                 git.read_comparison(request);
-                return false;
+                return;
             }
         };
         if let ComparisonIntent::Project { revision } = request.intent {
-            self.finish_git_project_read(request, revision, document);
-            return true;
+            self.finish_git_project_read(request, revision, outcome);
+            return;
         }
-        if let Some(document) = document
-            && let Some(comparison) = document.git_comparison
-        {
-            self.open_git_comparison(document.buffer_id, comparison, request, state);
+        match outcome {
+            GitComparisonOutcome::Document(document) => {
+                self.open_git_comparison(document.buffer_id, document.comparison, &request, state);
+            }
+            GitComparisonOutcome::Unavailable(reason) => {
+                effects.push(Effect::Notice(comparison_message(&reason).into()));
+            }
         }
-        true
     }
 
     pub(super) fn close_git_comparison(&mut self, pane: DocumentPane) -> bool {
@@ -606,6 +618,11 @@ impl Workbench {
                 self.activate_git_project();
                 self.read_git_project(true);
             }
+            "text.move-down" | "text.move-up" if project.active_unavailable() => {}
+            "text.escape"
+                if project
+                    .active_editor()
+                    .is_none_or(|editor| self.documents.text(editor.pane.buffer_id).is_none()) => {}
             "text.page-half-down" | "text.page-half-up"
                 if project.half_page(name == "text.page-half-down", &mut self.documents) =>
             {
