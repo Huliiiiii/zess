@@ -96,31 +96,31 @@ pub(super) fn resolve(role: &str) -> TextStyle {
         green: 40,
         blue: 48,
     });
-    let (foreground, background, bold, italic) = match role {
-        "ui.heading" => (Some(15), None, true, false),
-        MATCH_STYLE => (Some(11), None, true, false),
-        "status.normal" => (Some(0), Some(StyleColor::Indexed(14)), true, false),
-        "status.insert" => (Some(0), Some(StyleColor::Indexed(10)), true, false),
-        "status.select" => (Some(0), Some(StyleColor::Indexed(13)), true, false),
-        "status.inactive" => (Some(7), popup_background, false, false),
-        "linenr.current" => (Some(15), None, false, false),
-        "diff.selection" => (Some(14), None, false, false),
-        "popup.secondary" => (Some(7), popup_background, false, false),
-        "popup.match" => (Some(11), popup_background, true, false),
-        "popup" => (Some(15), popup_background, false, false),
+    let (foreground, background, bold) = match role {
+        "ui.heading" => (Some(15), None, true),
+        MATCH_STYLE => (Some(11), None, true),
+        "status.normal" => (Some(0), Some(StyleColor::Indexed(14)), true),
+        "status.insert" => (Some(0), Some(StyleColor::Indexed(10)), true),
+        "status.select" => (Some(0), Some(StyleColor::Indexed(13)), true),
+        "status.inactive" => (Some(7), popup_background, false),
+        "linenr.current" => (Some(15), None, false),
+        "diff.selection" => (Some(14), None, false),
+        "popup.secondary" => (Some(7), popup_background, false),
+        "popup.match" => (Some(11), popup_background, true),
+        "popup" => (Some(15), popup_background, false),
         _ => match role.split('.').next().unwrap_or(role) {
-            "primary" => (Some(0), Some(StyleColor::Indexed(11)), true, false),
-            "cursor" => (Some(0), Some(StyleColor::Indexed(15)), true, false),
-            "comment" => (Some(8), None, false, true),
-            "string" | "added" => (Some(10), None, false, false),
-            "keyword" => (Some(14), None, true, false),
-            "type" | "modified" => (Some(11), None, false, false),
-            "function" | "directory" => (Some(12), None, true, false),
-            "constant" | "symbol" => (Some(13), None, false, false),
-            "operator" => (Some(14), None, false, false),
-            "deleted" => (Some(9), None, false, false),
-            "warn" | "warning" | "pending" => (Some(11), None, true, false),
-            "linenr" | "window" => (Some(8), None, false, false),
+            "primary" => (Some(0), Some(StyleColor::Indexed(11)), true),
+            "cursor" => (Some(0), Some(StyleColor::Indexed(15)), true),
+            "comment" => (Some(8), None, false),
+            "string" | "added" => (Some(10), None, false),
+            "keyword" => (Some(14), None, true),
+            "type" | "modified" => (Some(11), None, false),
+            "function" | "directory" => (Some(12), None, true),
+            "constant" | "symbol" => (Some(13), None, false),
+            "operator" => (Some(14), None, false),
+            "deleted" => (Some(9), None, false),
+            "warn" | "warning" | "pending" => (Some(11), None, true),
+            "linenr" | "window" => (Some(8), None, false),
             "status" => (
                 Some(15),
                 Some(StyleColor::Rgb {
@@ -129,18 +129,14 @@ pub(super) fn resolve(role: &str) -> TextStyle {
                     blue: 78,
                 }),
                 false,
-                false,
             ),
-            "error" => (Some(9), None, true, false),
-            _ => (None, None, false, false),
+            "error" => (Some(9), None, true),
+            _ => (None, None, false),
         },
     };
     let mut attributes = Vec::new();
     if bold {
         attributes.push(StyleAttribute::Bold);
-    }
-    if italic {
-        attributes.push(StyleAttribute::Italic);
     }
     TextStyle {
         foreground: foreground.map(StyleColor::Indexed),
