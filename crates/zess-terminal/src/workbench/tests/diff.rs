@@ -3575,6 +3575,113 @@ fn clicking_a_scrolled_external_preview_focuses_the_clicked_file() {
 }
 
 #[test]
+fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
+    let state = SessionSnapshot {
+        styles: diff_styles(),
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["deleted.txt"],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let baseline = index_snapshot("deleted.txt", &"a".repeat(40), "first line\nsecond line");
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        8,
+        GitComparison::UnstagedDeletion {
+            target: read.3.clone(),
+            baseline: baseline.clone(),
+        },
+    );
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 8,
+                version: 1,
+                modified: false,
+                readonly: true,
+                language: None,
+                path: None,
+                text: String::new(),
+                history: Default::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    let frame = project_frame_with_deletion(&mut workbench, &state, "first line");
+    assert!(hit(&frame, "first line").1 < hit(&frame, "second line").1);
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    assert!(workbench.active_git_baseline().unwrap().0.readonly());
+
+    workbench.key("j", &state, 100).unwrap();
+    assert_eq!(
+        workbench
+            .active_git_baseline()
+            .unwrap()
+            .0
+            .view(BASELINE_VIEW)
+            .cursor()
+            .0,
+        1
+    );
+    for key in HunkMotion::First.keys() {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(
+        workbench
+            .active_git_baseline()
+            .unwrap()
+            .0
+            .view(BASELINE_VIEW)
+            .cursor()
+            .0,
+        0
+    );
+    for key in ["j", "v", "l", "l", "space"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(
+        workbench
+            .key("y", &state, 100)
+            .unwrap()
+            .iter()
+            .any(|effect| {
+                matches!(effect, Effect::ClipboardWrite { text, .. } if text == "sec")
+            })
+    );
+    command(&mut workbench, &state, "text.escape");
+    workbench.key("space", &state, 100).unwrap();
+    assert!(
+        matches!(workbench.key("a", &state, 100).unwrap().as_slice(),
+        [Effect::Command(CommandAction::StageWorktreeDeletion { subscription_id, path, index })]
+        if *subscription_id == subscription && path == "deleted.txt" && *index == baseline.index)
+    );
+    assert_eq!(workbench.documents.text(8).unwrap().text(), "");
+}
+
+#[test]
 fn a_mapped_range_with_an_unresolved_row_cannot_be_staged() {
     let (mut workbench, state) = browser();
     let rendered = concat!(

@@ -479,6 +479,7 @@ impl Editor {
         row: usize,
         baseline: bool,
     ) {
+        let baseline = baseline || self.is_worktree_deleted();
         let row = row.min(self.section_len(documents, layout).saturating_sub(1));
         let row = self
             .section_raw_row(documents, layout, row)

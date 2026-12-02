@@ -45,7 +45,10 @@ impl DocumentStageTask {
 }
 
 impl crate::NativeServices {
-    pub fn start_patch(&self, request: PatchRequest) -> Result<PatchTask> {
+    fn start_patch_worker(
+        &self,
+        run: impl FnOnce(&crate::Workspace, &Cancellation) -> Result<()> + Send + 'static,
+    ) -> Result<PatchTask> {
         let workspace = self.workspace.clone();
         let command = MutationCommand::default();
         let execution =
@@ -54,13 +57,31 @@ impl crate::NativeServices {
         std::thread::Builder::new()
             .name("zess-git-patch".into())
             .spawn(move || {
-                let outcome = workspace
-                    .repository()
-                    .and_then(|repository| repository.apply_patch(request, &execution))
-                    .map_err(|error| format!("{error:#}"));
+                let outcome = run(&workspace, &execution).map_err(|error| format!("{error:#}"));
                 let _ = sender.send(outcome);
             })?;
         Ok(PatchTask { result, command })
+    }
+
+    pub fn start_patch(&self, request: PatchRequest) -> Result<PatchTask> {
+        self.start_patch_worker(move |workspace, execution| {
+            workspace.repository()?.apply_patch(request, execution)
+        })
+    }
+
+    pub fn start_worktree_deletion(
+        &self,
+        relative: PathBuf,
+        index: IndexIdentity,
+    ) -> Result<PatchTask> {
+        self.start_patch_worker(move |workspace, execution| {
+            let path = workspace
+                .filesystem
+                .workspace_path(&workspace.root, &relative)?;
+            workspace
+                .repository()?
+                .stage_worktree_deletion(&path, index, execution)
+        })
     }
 
     pub fn start_document_stage(

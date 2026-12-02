@@ -22,7 +22,8 @@ mod project_symbols;
 pub use project_symbols::{ProjectSymbolSource, ProjectSymbolTask, SymbolSourceText};
 mod query;
 pub use query::{
-    FileRead, QueryPoll, QueryRequest, QueryResult, SearchCursor, SearchMatch, StatusProgress,
+    FileRead, IndexDocument, QueryPoll, QueryRequest, QueryResult, SearchCursor, SearchMatch,
+    StatusProgress,
 };
 mod jobs;
 mod search;

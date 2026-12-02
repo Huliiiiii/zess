@@ -1180,6 +1180,30 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn start_git_index_update(
+        &mut self,
+        target: PatchTarget,
+        start: impl FnOnce(&NativeServices) -> Result<zess_services::PatchTask>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.client_state.git_patch.is_none(),
+            "a Git index update is already running"
+        );
+        let task = start(&self.services.borrow())?;
+        self.client_state.git_patch = Some(PendingPatch {
+            operation_id: self.client_state.current_operation.clone(),
+            target,
+            command: task.command(),
+            task,
+        });
+        if let Some(operation_id) = &self.client_state.current_operation {
+            self.client_state
+                .pending_operations
+                .insert(operation_id.clone());
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_diff_selection(&mut self, origin: ViewId) -> Result<()> {
         let source = self
             .preview_source(origin)

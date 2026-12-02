@@ -492,6 +492,107 @@ fn applying_the_sidebar_selection_changes_only_the_selected_files_on_their_compa
 }
 
 #[test]
+fn project_diff_stages_a_tracked_worktree_deletion_without_recreating_the_file() {
+    use super::documents::event;
+    use cache::{git, page_input};
+    use zess_git::{DiffSide, DiffTarget};
+    use zess_protocol::{
+        document::{DocumentEvent, DocumentRequest},
+        resource::{GitComparison, GitComparisonOutcome, ResourceEvent, ResourceUpdateKind},
+    };
+
+    let server = Server::start("keep");
+    git(&server, &["init", "--quiet"]);
+    let original = "first line\nlast line without a newline";
+    let path = server.root.join("deleted.txt");
+    fs::write(&path, original).unwrap();
+    git(&server, &["add", "deleted.txt"]);
+    git(&server, &["commit", "--quiet", "-m", "baseline"]);
+    fs::remove_file(&path).unwrap();
+    fs::write(server.root.join("unrelated.txt"), "leave this staged\n").unwrap();
+    git(&server, &["add", "unrelated.txt"]);
+
+    let (mut client, _) = Client::attach(&server, "sidebar");
+    let page_id = PageId {
+        context_epoch: client.epoch,
+        sequence: 1,
+    };
+    let selected = "unstaged:deleted.txt";
+    client.subscribe(1, page_id, "git-sidebar", selected);
+    let target = DiffTarget {
+        path: "deleted.txt".into(),
+        original_path: None,
+    };
+    client.send(ClientMessage::Resource {
+        request: ResourceRequest::Update {
+            subscription_id: 1,
+            input: page_input(1, selected),
+            event: ResourceEvent::OpenGitComparison {
+                side: DiffSide::Unstaged,
+                target: target.clone(),
+            },
+        },
+    });
+    let document = loop {
+        if let ServerMessage::Resource { update } = receive(&mut client.reader)
+            && let ResourceUpdateKind::GitComparison(outcome) = update.kind
+        {
+            let GitComparisonOutcome::Document(document) = outcome else {
+                panic!("expected a worktree deletion comparison, got {outcome:?}");
+            };
+            break document;
+        }
+    };
+    let GitComparison::UnstagedDeletion {
+        target: compared,
+        baseline,
+    } = document.comparison
+    else {
+        panic!("expected the comparison to identify the missing worktree side");
+    };
+    assert_eq!(compared, target);
+    assert_eq!(baseline.text, original);
+    client.send(ClientMessage::Document(DocumentRequest::Read {
+        buffer_id: document.buffer_id,
+    }));
+    let DocumentEvent::Snapshot(right) = event(&mut client.reader) else {
+        panic!("expected the read-only stand-in for the missing worktree file");
+    };
+    assert!(right.readonly);
+    assert!(right.text.is_empty());
+
+    client.command(
+        1,
+        CommandAction::StageWorktreeDeletion {
+            subscription_id: 1,
+            path: target.path,
+            index: baseline.index,
+        },
+    );
+    let result = client.result(1);
+    assert!(
+        matches!(
+            result,
+            OperationResult::Completed {
+                outcome: CommandOutcome::Applied,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        git(&server, &["diff", "--cached", "--name-status"]),
+        "D\tdeleted.txt\nA\tunrelated.txt"
+    );
+    assert_eq!(
+        git(&server, &["show", ":unrelated.txt"]),
+        "leave this staged"
+    );
+    assert!(!path.exists());
+    client.detach();
+}
+
+#[test]
 fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged() {
     use cache::{git, page_input};
     use zess_git::{DiffSide, DiffTarget};

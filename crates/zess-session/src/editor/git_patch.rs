@@ -39,25 +39,11 @@ impl Session {
         target: PatchTarget,
         request: zess_git::PatchRequest,
     ) -> Result<()> {
-        anyhow::ensure!(
-            self.client_state.git_patch.is_none(),
-            "a Git index update is already running"
-        );
-        // Reject unsupported or empty selections before starting an index operation.
-        zess_git::patch::RawPatch::parse(&request.raw)?.selection(request.side, &request.rows)?;
-        let task = self.services.borrow().start_patch(request)?;
-        self.client_state.git_patch = Some(PendingPatch {
-            operation_id: self.client_state.current_operation.clone(),
-            target,
-            command: task.command(),
-            task,
-        });
-        if let Some(operation_id) = &self.client_state.current_operation {
-            self.client_state
-                .pending_operations
-                .insert(operation_id.clone());
-        }
-        Ok(())
+        self.start_git_index_update(target, |services| {
+            zess_git::patch::RawPatch::parse(&request.raw)?
+                .selection(request.side, &request.rows)?;
+            services.start_patch(request)
+        })
     }
 
     pub(super) fn poll_git_patch(&mut self) -> bool {

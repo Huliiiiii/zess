@@ -7,7 +7,7 @@ use zess_protocol::resource::{
     GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
     StagedHunk,
 };
-use zess_services::QueryResult;
+use zess_services::{IndexDocument, QueryResult};
 
 pub(super) enum PageEffect {
     Request(HostRequest),
@@ -185,6 +185,29 @@ impl Session {
                 hunks,
             },
         })
+    }
+
+    pub(super) fn deleted_worktree_comparison(
+        &mut self,
+        target: DiffTarget,
+        baseline: ComparisonContent<zess_git::IndexSnapshot>,
+    ) -> Result<ComparisonContent<GitComparisonDocument>> {
+        let ComparisonContent::Text(baseline) = baseline else {
+            return Ok(ComparisonContent::Binary);
+        };
+        let buffer_id = self.comparison_snapshot(FileSnapshot {
+            id: zess_plugin::SnapshotId {
+                repository: self.workspace.to_string_lossy().into_owned(),
+                commit: "deleted-worktree".into(),
+                path: target.path.clone(),
+                blob: String::new(),
+            },
+            text: String::new(),
+        });
+        Ok(ComparisonContent::Text(GitComparisonDocument {
+            buffer_id,
+            comparison: GitComparison::UnstagedDeletion { target, baseline },
+        }))
     }
 
     pub(super) fn open_page_worktree_source(
@@ -366,7 +389,12 @@ impl Session {
         result: QueryResult,
     ) -> Result<ComparisonContent<GitComparisonDocument>> {
         match (result, worktree) {
-            (QueryResult::IndexDocument(ComparisonContent::Text(baseline)), Some(path)) => {
+            (
+                QueryResult::IndexDocument(IndexDocument::Present(ComparisonContent::Text(
+                    baseline,
+                ))),
+                Some(path),
+            ) => {
                 let ComparisonContent::Text(buffer_id) = self.load_comparison_file(&path)? else {
                     return Ok(ComparisonContent::Binary);
                 };
@@ -379,7 +407,13 @@ impl Session {
             (QueryResult::StagedDocument(ComparisonContent::Text(snapshot)), None) => self
                 .staged_comparison(subscription, target, snapshot)
                 .map(ComparisonContent::Text),
-            (QueryResult::IndexDocument(ComparisonContent::Binary), Some(_))
+            (QueryResult::IndexDocument(IndexDocument::Deleted(baseline)), Some(_)) => {
+                self.deleted_worktree_comparison(target, baseline)
+            }
+            (
+                QueryResult::IndexDocument(IndexDocument::Present(ComparisonContent::Binary)),
+                Some(_),
+            )
             | (QueryResult::StagedDocument(ComparisonContent::Binary), None) => {
                 Ok(ComparisonContent::Binary)
             }
@@ -413,7 +447,10 @@ impl Session {
                 continue;
             }
             let document = result.and_then(|result| match (result, pending.target) {
-                (QueryResult::IndexDocument(snapshot), PendingSourceTarget::LiveDiff { path }) => {
+                (
+                    QueryResult::IndexDocument(IndexDocument::Present(snapshot)),
+                    PendingSourceTarget::LiveDiff { path },
+                ) => {
                     let ComparisonContent::Text(snapshot) = snapshot else {
                         bail!("Git index file is binary");
                     };

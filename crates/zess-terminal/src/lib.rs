@@ -921,6 +921,7 @@ impl QueuedCommand {
             }
             | CommandAction::AcknowledgeClientAction { .. }
             | CommandAction::ApplyPagePatch { .. }
+            | CommandAction::StageWorktreeDeletion { .. }
             | CommandAction::PagePrompt { .. }
             | CommandAction::OpenDocument { .. } => CommandScope::Independent,
         }
