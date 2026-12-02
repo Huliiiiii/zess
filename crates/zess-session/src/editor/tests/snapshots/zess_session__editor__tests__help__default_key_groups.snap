@@ -164,36 +164,36 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     ":                    Enter a command"
   ],
   [
-    "C-w C-h, C-w h",
-    "C-w C-h, C-w h       Focus left"
+    "C-w C-h, C-w h, space w C-h, space w h",
+    "C-w C-h, C-w h, space w C-h, space w h Focus left"
   ],
   [
-    "C-w C-j, C-w j",
-    "C-w C-j, C-w j       Focus down"
+    "C-w C-j, C-w j, space w C-j, space w j",
+    "C-w C-j, C-w j, space w C-j, space w j Focus down"
   ],
   [
-    "C-w C-k, C-w k",
-    "C-w C-k, C-w k       Focus up"
+    "C-w C-k, C-w k, space w C-k, space w k",
+    "C-w C-k, C-w k, space w C-k, space w k Focus up"
   ],
   [
-    "C-w C-l, C-w l",
-    "C-w C-l, C-w l       Focus right"
+    "C-w C-l, C-w l, space w C-l, space w l",
+    "C-w C-l, C-w l, space w C-l, space w l Focus right"
   ],
   [
-    "C-w C-s, C-w s",
-    "C-w C-s, C-w s       Split horizontally"
+    "C-w C-s, C-w s, space w C-s, space w s",
+    "C-w C-s, C-w s, space w C-s, space w s Split horizontally"
   ],
   [
-    "C-w C-v, C-w v",
-    "C-w C-v, C-w v       Split vertically"
+    "C-w C-v, C-w v, space w C-v, space w v",
+    "C-w C-v, C-w v, space w C-v, space w v Split vertically"
   ],
   [
-    "C-w C-w, C-w w",
-    "C-w C-w, C-w w       Focus next window"
+    "C-w C-w, C-w w, space w C-w, space w w",
+    "C-w C-w, C-w w, space w C-w, space w w Focus next window"
   ],
   [
-    "C-w q",
-    "C-w q                Close the current view or quit when the last editor pane closes"
+    "C-w q, space w q",
+    "C-w q, space w q     Close the current view or quit when the last editor pane closes"
   ],
   [
     "space /",
