@@ -1,4 +1,5 @@
 use super::*;
+use zess_plugin::ProjectDiffFoldCommand;
 
 #[derive(Clone, Copy)]
 struct SectionRow {
@@ -57,6 +58,7 @@ struct SectionFold {
     split_start: usize,
     unified_start: usize,
     hidden_before: usize,
+    open: bool,
 }
 
 impl SectionFold {
@@ -76,7 +78,11 @@ impl SectionFold {
     }
 
     fn hidden_rows(&self) -> usize {
-        self.original.len() - 1
+        if self.open {
+            0
+        } else {
+            self.original.len() - 1
+        }
     }
 
     const fn display_row(&self, layout: Layout) -> usize {
@@ -86,8 +92,10 @@ impl SectionFold {
 
 #[derive(Default)]
 pub(super) struct SectionFolds {
-    collapsed: Vec<SectionFold>,
-    expanded: Vec<Range<usize>>,
+    folds: Vec<SectionFold>,
+    default_open: bool,
+    // Navigation and closing a fold may put the caret on its marker.
+    cursor_on_closed_fold: Option<(bool, usize)>,
 }
 
 impl SectionFolds {
@@ -100,7 +108,7 @@ impl SectionFolds {
         const CONTEXT: usize = 3;
         const MINIMUM_FOLD: usize = 3;
 
-        self.collapsed.clear();
+        let previous = std::mem::take(&mut self.folds);
         let Some(last) = changes.last() else {
             return;
         };
@@ -120,12 +128,12 @@ impl SectionFolds {
         {
             let original = previous_original_end + preceding_context
                 ..next_start.saturating_sub(following_context);
-            if original.len() >= MINIMUM_FOLD
-                && !self
-                    .expanded
+            if original.len() >= MINIMUM_FOLD {
+                let first = previous.partition_point(|fold| fold.original.end <= original.start);
+                let overridden = previous[first..]
                     .iter()
-                    .any(|expanded| expanded.start < original.end && original.start < expanded.end)
-            {
+                    .take_while(|fold| fold.original.start < original.end)
+                    .any(|fold| fold.open != self.default_open);
                 let offset = original.start - previous_original_end;
                 let fold = SectionFold {
                     original,
@@ -133,9 +141,10 @@ impl SectionFolds {
                     split_start: previous_split_end + offset,
                     unified_start: previous_unified_end + offset,
                     hidden_before,
+                    open: self.default_open != overridden,
                 };
                 hidden_before += fold.hidden_rows();
-                self.collapsed.push(fold);
+                self.folds.push(fold);
             }
             if let Some(change) = changes.get(index) {
                 previous_original_end = change.lines.original.end;
@@ -148,35 +157,33 @@ impl SectionFolds {
     }
 
     fn hidden_rows(&self) -> usize {
-        self.collapsed
+        self.folds
             .last()
             .map_or(0, |fold| fold.hidden_before + fold.hidden_rows())
     }
 
     fn raw_row(&self, layout: Layout, display: usize) -> Result<usize, usize> {
         let preceding = self
-            .collapsed
+            .folds
             .partition_point(|fold| fold.display_row(layout) < display);
         if self
-            .collapsed
+            .folds
             .get(preceding)
-            .is_some_and(|fold| fold.display_row(layout) == display)
+            .is_some_and(|fold| !fold.open && fold.display_row(layout) == display)
         {
             return Err(preceding);
         }
         let hidden = preceding.checked_sub(1).map_or(0, |index| {
-            let fold = &self.collapsed[index];
+            let fold = &self.folds[index];
             fold.hidden_before + fold.hidden_rows()
         });
         Ok(display + hidden)
     }
 
     fn display_row(&self, layout: Layout, raw: usize) -> usize {
-        let preceding = self
-            .collapsed
-            .partition_point(|fold| fold.start(layout) <= raw);
+        let preceding = self.folds.partition_point(|fold| fold.start(layout) <= raw);
         preceding.checked_sub(1).map_or(raw, |index| {
-            let fold = &self.collapsed[index];
+            let fold = &self.folds[index];
             raw - fold.hidden_before - (raw - fold.start(layout)).min(fold.hidden_rows())
         })
     }
@@ -192,13 +199,14 @@ impl SectionFolds {
         let bounds = |fold: &SectionFold| fold.source_lines(baseline);
         if down {
             let mut target = row.saturating_add(count);
-            let first = self
-                .collapsed
-                .partition_point(|fold| bounds(fold).end <= row);
-            for fold in &self.collapsed[first..] {
+            let first = self.folds.partition_point(|fold| bounds(fold).end <= row);
+            for fold in &self.folds[first..] {
                 let hidden = bounds(fold);
                 if target < hidden.start {
                     break;
+                }
+                if fold.open {
+                    continue;
                 }
                 if hidden.end >= lines {
                     target = hidden.start.saturating_sub(1);
@@ -209,13 +217,14 @@ impl SectionFolds {
             target.min(lines - 1).saturating_sub(row)
         } else {
             let mut target = row.saturating_sub(count);
-            let end = self
-                .collapsed
-                .partition_point(|fold| bounds(fold).start < row);
-            for fold in self.collapsed[..end].iter().rev() {
+            let end = self.folds.partition_point(|fold| bounds(fold).start < row);
+            for fold in self.folds[..end].iter().rev() {
                 let hidden = bounds(fold);
                 if target >= hidden.end {
                     break;
+                }
+                if fold.open {
+                    continue;
                 }
                 if hidden.start == 0 {
                     target = hidden.end.min(row);
@@ -227,18 +236,36 @@ impl SectionFolds {
         }
     }
 
-    fn expand(&mut self, index: usize) {
-        let fold = self.collapsed.remove(index);
-        let hidden = fold.hidden_rows();
-        self.expanded.push(fold.original);
-        for following in &mut self.collapsed[index..] {
-            following.hidden_before -= hidden;
+    fn reproject(&mut self, start: usize) {
+        let mut hidden = self.folds.get(start).map_or(0, |fold| fold.hidden_before);
+        for fold in &mut self.folds[start..] {
+            fold.hidden_before = hidden;
+            hidden += fold.hidden_rows();
         }
+    }
+
+    fn set_open(&mut self, index: usize, open: bool) {
+        self.folds[index].open = open;
+        self.reproject(index);
+    }
+
+    fn set_all_open(&mut self, open: bool) {
+        self.default_open = open;
+        self.cursor_on_closed_fold = None;
+        for fold in &mut self.folds {
+            fold.open = open;
+        }
+        self.reproject(0);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.folds.clear();
+        self.cursor_on_closed_fold = None;
     }
 }
 
 impl Layout {
-    pub(crate) fn toggle(&mut self) {
+    pub(crate) const fn toggle(&mut self) {
         *self = match self {
             Self::Unified => Self::Split,
             Self::Split => Self::Unified,
@@ -321,6 +348,16 @@ impl Editor {
             .is_some_and(|document| self.compared_version == Some(document.version()))
     }
 
+    fn section_mode<'a>(&'a self, documents: &'a Documents) -> &'a str {
+        if self.baseline_focused {
+            self.index.view(BASELINE_VIEW).mode()
+        } else {
+            documents
+                .mode(self.pane.buffer_id, self.pane.view_id)
+                .unwrap_or("normal")
+        }
+    }
+
     fn section_changes(&self, documents: &Documents) -> &[AlignedChange] {
         if self.section_layout_ready(documents) {
             &self.changes
@@ -346,26 +383,45 @@ impl Editor {
         current + offset - hidden
     }
 
-    fn section_cursor_raw(&self, documents: &Documents, layout: Layout) -> usize {
-        let baseline = self.baseline_focused;
-        let line = if baseline {
+    fn section_source_cursor(&self, documents: &Documents) -> usize {
+        if self.baseline_focused {
             self.index.view(BASELINE_VIEW).cursor().0
         } else {
             documents
                 .position(self.pane.buffer_id, self.pane.view_id)
                 .unwrap_or_default()
                 .0
-        };
-        section_source_row(self.section_changes(documents), layout, line, baseline)
+        }
     }
 
-    pub(crate) fn section_cursor(&self, documents: &Documents, layout: Layout) -> usize {
-        let raw = self.section_cursor_raw(documents, layout);
+    fn section_cursor_raw(&self, documents: &Documents, layout: Layout) -> usize {
+        section_source_row(
+            self.section_changes(documents),
+            layout,
+            self.section_source_cursor(documents),
+            self.baseline_focused,
+        )
+    }
+
+    pub(crate) fn section_display_row(
+        &self,
+        documents: &Documents,
+        layout: Layout,
+        raw: usize,
+    ) -> usize {
         if self.section_layout_ready(documents) {
             self.section_folds.display_row(layout, raw)
         } else {
             raw
         }
+    }
+
+    pub(crate) fn section_cursor(&self, documents: &Documents, layout: Layout) -> usize {
+        self.section_display_row(
+            documents,
+            layout,
+            self.section_cursor_raw(documents, layout),
+        )
     }
 
     fn section_raw_row(
@@ -381,6 +437,16 @@ impl Editor {
         }
     }
 
+    pub(crate) fn section_unfolded_row(
+        &self,
+        documents: &Documents,
+        layout: Layout,
+        row: usize,
+    ) -> usize {
+        self.section_raw_row(documents, layout, row)
+            .unwrap_or_else(|index| self.section_folds.folds[index].start(layout))
+    }
+
     pub(crate) fn expand_section_row(
         &mut self,
         documents: &Documents,
@@ -390,13 +456,58 @@ impl Editor {
         let Err(index) = self.section_raw_row(documents, layout, row) else {
             return false;
         };
-        self.section_folds.expand(index);
+        self.section_folds.set_open(index, true);
         true
     }
 
+    pub(crate) fn set_section_folds_open(&mut self, open: bool) {
+        self.section_folds.set_all_open(open);
+    }
+
+    pub(crate) fn sync_section_fold_default(&mut self, open: bool) {
+        if self.section_folds.default_open != open {
+            self.set_section_folds_open(open);
+        }
+    }
+
+    pub(crate) fn keep_section_cursor_on_fold(&mut self, documents: &Documents, layout: Layout) {
+        let row = self.section_cursor(documents, layout);
+        self.section_folds.cursor_on_closed_fold = self
+            .section_raw_row(documents, layout, row)
+            .err()
+            .map(|_| (self.baseline_focused, self.section_source_cursor(documents)));
+    }
+
     pub(crate) fn reveal_section_cursor(&mut self, documents: &Documents, layout: Layout) {
+        let cursor = (self.baseline_focused, self.section_source_cursor(documents));
+        if self.section_folds.cursor_on_closed_fold == Some(cursor)
+            && self.section_mode(documents) == "normal"
+        {
+            return;
+        }
+        self.section_folds.cursor_on_closed_fold = None;
+
         let row = self.section_cursor(documents, layout);
         self.expand_section_row(documents, layout, row);
+    }
+
+    fn folded_cursor(
+        &self,
+        documents: &Documents,
+        layout: Layout,
+        start: usize,
+        area: PreviewArea,
+    ) -> Option<(u16, u16)> {
+        let row = self.section_cursor(documents, layout);
+        let offset = row.checked_sub(start).filter(|&row| row < area.height)?;
+        self.section_raw_row(documents, layout, row)
+            .err()
+            .and_then(|_| {
+                Some((
+                    u16::try_from(area.x).ok()?,
+                    u16::try_from(area.y + offset).ok()?,
+                ))
+            })
     }
 
     pub(crate) fn at_section_edge(&self, documents: &Documents, down: bool) -> bool {
@@ -436,7 +547,7 @@ impl Editor {
         documents: &mut Documents,
         down: bool,
     ) -> Result<bool> {
-        if self.section_folds.collapsed.is_empty() || !self.section_layout_ready(documents) {
+        if self.section_folds.hidden_rows() == 0 || !self.section_layout_ready(documents) {
             return Ok(false);
         }
         let command = if down {
@@ -482,18 +593,28 @@ impl Editor {
         row: usize,
         baseline: bool,
     ) {
-        let baseline = baseline || self.is_worktree_deleted();
         let row = row.min(self.section_len(documents, layout).saturating_sub(1));
         let row = self
             .section_raw_row(documents, layout, row)
             .unwrap_or_else(|index| {
-                let fold = &self.section_folds.collapsed[index];
+                let fold = &self.section_folds.folds[index];
                 if row + 1 < self.section_len(documents, layout) {
                     fold.start(layout) + fold.original.len()
                 } else {
                     fold.start(layout).saturating_sub(1)
                 }
             });
+        self.goto_section_raw_row(documents, layout, row, baseline);
+    }
+
+    fn goto_section_raw_row(
+        &mut self,
+        documents: &mut Documents,
+        layout: Layout,
+        row: usize,
+        baseline: bool,
+    ) {
+        let baseline = baseline || self.is_worktree_deleted();
         let changes = self.section_changes(documents);
         let entry = SectionRow::at(changes, row, layout);
         let line = if baseline {
@@ -537,6 +658,58 @@ impl Editor {
             text.goto_line(pane.view_id, line);
             Ok(TextEffect::default())
         });
+    }
+
+    pub(crate) fn section_fold_command(
+        &mut self,
+        documents: &mut Documents,
+        layout: Layout,
+        command: ProjectDiffFoldCommand,
+    ) {
+        use ProjectDiffFoldCommand::*;
+
+        let count = self.take_hunk_count(documents);
+        if !self.section_layout_ready(documents) {
+            return;
+        }
+        let raw = self.section_cursor_raw(documents, layout);
+        let folds = &self.section_folds.folds;
+        match command {
+            Next | Previous => {
+                let target = if matches!(command, Next) {
+                    let next = folds.partition_point(|fold| fold.start(layout) <= raw);
+                    folds.get(next.saturating_add(count - 1))
+                } else {
+                    let previous = folds
+                        .partition_point(|fold| fold.start(layout) + fold.original.len() - 1 < raw);
+                    previous
+                        .checked_sub(count)
+                        .and_then(|index| folds.get(index))
+                };
+                if let Some(fold) = target {
+                    let row = if matches!(command, Previous) {
+                        fold.start(layout) + fold.original.len() - 1
+                    } else {
+                        fold.start(layout)
+                    };
+                    self.goto_section_raw_row(documents, layout, row, self.baseline_focused);
+                    self.keep_section_cursor_on_fold(documents, layout);
+                }
+            }
+            Toggle | Open | Close => {
+                let end = folds.partition_point(|fold| fold.start(layout) <= raw);
+                if let Some(index) = end.checked_sub(1) {
+                    let fold = &folds[index];
+                    if raw - fold.start(layout) < fold.original.len() {
+                        let open =
+                            matches!(command, Open) || (matches!(command, Toggle) && !fold.open);
+                        self.section_folds.set_open(index, open);
+                        self.keep_section_cursor_on_fold(documents, layout);
+                    }
+                }
+            }
+            OpenAll | CloseAll => unreachable!("all folds are changed by Project Diff"),
+        }
     }
 
     pub(crate) fn goto_section_source_line(
@@ -659,6 +832,9 @@ impl Editor {
                     });
                 (documents.text(pane.buffer_id).unwrap(), pane.view_id)
             };
+            frame.cursor = frame
+                .cursor
+                .or_else(|| self.folded_cursor(documents, layout, start, area));
             frame.cursor_shape = CursorShape::for_mode(text.view(view_id).mode());
             frame.prompt = text.pending_input(view_id);
         }
@@ -671,9 +847,7 @@ impl Editor {
         self.worktree.header_rows = 0;
         self.worktree.positions.clear();
         self.unified = unified_rows.map(|rows| UnifiedViewport {
-            scroll: self
-                .section_raw_row(documents, layout, start)
-                .unwrap_or_else(|fold| self.section_folds.collapsed[fold].start(layout)),
+            scroll: self.section_unfolded_row(documents, layout, start),
             cursor: Some((
                 self.baseline_focused,
                 self.section_cursor_raw(documents, layout),
@@ -689,7 +863,7 @@ impl Editor {
                 Ok(row) => row,
                 Err(_) => {
                     let marker = FrameRow {
-                        spans: vec![span("▸", "linenr")],
+                        spans: vec![span("+", "linenr")],
                     };
                     put_row(frame, PreviewArea { y, ..area }, marker);
                     self.baseline_hit.positions.push(None);

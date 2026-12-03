@@ -47,6 +47,9 @@ pub use status::{
 mod count;
 pub use count::CommandCount;
 
+mod fold;
+pub use fold::ProjectDiffFoldCommand;
+
 mod hunk;
 pub use hunk::HunkMotion;
 

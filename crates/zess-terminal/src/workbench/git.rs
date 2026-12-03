@@ -846,6 +846,9 @@ impl Workbench {
         }
         let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
         match name {
+            name if let Some(command) = zess_plugin::ProjectDiffFoldCommand::parse(name) => {
+                project.fold_command(command, &mut self.documents);
+            }
             "diff.toggle-text" | "preview.return" => {
                 self.close_git_comparison(pane);
             }

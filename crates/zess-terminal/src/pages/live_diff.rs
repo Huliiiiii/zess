@@ -668,7 +668,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn toggle_layout(&mut self) {
+    pub(crate) const fn toggle_layout(&mut self) {
         self.layout.toggle();
     }
 
@@ -679,7 +679,7 @@ impl Editor {
         if self.index.rope() != baseline.text.as_str() {
             self.index.replace_readonly(&baseline.text).unwrap();
             self.changes = Rc::default();
-            self.section_folds = project::SectionFolds::default();
+            self.section_folds.clear();
             self.compared_version = None;
             self.comparison_lines = ComparisonLines::default();
         }
