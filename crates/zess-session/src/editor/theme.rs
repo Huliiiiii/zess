@@ -136,6 +136,67 @@ const DEFAULT_DIFF: DiffPalette = DiffPalette {
 
 // https://github.com/catppuccin/palette/blob/main/palette.json
 // Copyright (c) 2021 Catppuccin. See ../theme-licenses/MIT.
+const CATPPUCCIN_LATTE: Palette = Palette {
+    background: rgb(0xeff1f5),
+    surface: rgb(0xccd0da),
+    selection: rgb(0xbcc0cc),
+    text: rgb(0x4c4f69),
+    muted: rgb(0x5c5f77),
+    // Darken the accents for contrast against the light editor and diff backgrounds.
+    red: rgb(0x990b2a),
+    green: rgb(0x245a18),
+    yellow: rgb(0x6d460e),
+    orange: rgb(0xa03f07),
+    blue: rgb(0x1955cb),
+    cyan: rgb(0x0d5559),
+    purple: rgb(0x7933d5),
+    diff: DiffPalette {
+        added_line: rgb(0xd1e3d3),
+        deleted_line: rgb(0xebd1db),
+        selected_deleted_line: rgb(0xe8bbc8),
+    },
+};
+
+const CATPPUCCIN_FRAPPE: Palette = Palette {
+    background: rgb(0x303446),
+    surface: rgb(0x414559),
+    selection: rgb(0x51576d),
+    text: rgb(0xc6d0f5),
+    muted: rgb(0x949cbb),
+    red: rgb(0xe78284),
+    green: rgb(0xa6d189),
+    yellow: rgb(0xe5c890),
+    orange: rgb(0xef9f76),
+    blue: rgb(0x8caaee),
+    cyan: rgb(0x81c8be),
+    purple: rgb(0xca9ee6),
+    diff: DiffPalette {
+        added_line: rgb(0x3c4d43),
+        deleted_line: rgb(0x503c4b),
+        selected_deleted_line: rgb(0x654657),
+    },
+};
+
+const CATPPUCCIN_MACCHIATO: Palette = Palette {
+    background: rgb(0x24273a),
+    surface: rgb(0x363a4f),
+    selection: rgb(0x494d64),
+    text: rgb(0xcad3f5),
+    muted: rgb(0x939ab7),
+    red: rgb(0xed8796),
+    green: rgb(0xa6da95),
+    yellow: rgb(0xeed49f),
+    orange: rgb(0xf5a97f),
+    blue: rgb(0x8aadf4),
+    cyan: rgb(0x8bd5ca),
+    purple: rgb(0xc6a0f6),
+    diff: DiffPalette {
+        added_line: rgb(0x354637),
+        deleted_line: rgb(0x483043),
+        selected_deleted_line: rgb(0x623b50),
+    },
+};
+
 const CATPPUCCIN_MOCHA: Palette = Palette {
     background: rgb(0x1e1e2e),
     surface: rgb(0x313244),
@@ -182,16 +243,29 @@ const ZED_ONE_DARK: Palette = Palette {
 pub(super) enum Theme {
     #[default]
     Default,
+    CatppuccinLatte,
+    CatppuccinFrappe,
+    CatppuccinMacchiato,
     CatppuccinMocha,
     ZedOneDark,
 }
 
 impl Theme {
-    pub(super) const ALL: [Self; 3] = [Self::Default, Self::CatppuccinMocha, Self::ZedOneDark];
+    pub(super) const ALL: [Self; 6] = [
+        Self::Default,
+        Self::CatppuccinLatte,
+        Self::CatppuccinFrappe,
+        Self::CatppuccinMacchiato,
+        Self::CatppuccinMocha,
+        Self::ZedOneDark,
+    ];
 
-    pub(super) fn name(&self) -> &'static str {
+    pub(super) const fn name(&self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::CatppuccinLatte => "catppuccin-latte",
+            Self::CatppuccinFrappe => "catppuccin-frappe",
+            Self::CatppuccinMacchiato => "catppuccin-macchiato",
             Self::CatppuccinMocha => "catppuccin-mocha",
             Self::ZedOneDark => "zed-one-dark",
         }
@@ -206,6 +280,9 @@ impl Theme {
             Self::Default => {
                 DEFAULT_DIFF.apply(styles, StyleColor::Indexed(10), StyleColor::Indexed(9))
             }
+            Self::CatppuccinLatte => CATPPUCCIN_LATTE.apply(styles),
+            Self::CatppuccinFrappe => CATPPUCCIN_FRAPPE.apply(styles),
+            Self::CatppuccinMacchiato => CATPPUCCIN_MACCHIATO.apply(styles),
             Self::CatppuccinMocha => CATPPUCCIN_MOCHA.apply(styles),
             Self::ZedOneDark => ZED_ONE_DARK.apply(styles),
         }

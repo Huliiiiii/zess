@@ -15,7 +15,10 @@ fn the_published_command_catalog_completes_available_theme_names() {
     };
 
     for (prefix, expected) in [
-        ("theme ca", "theme catppuccin-mocha"),
+        ("theme catppuccin-l", "theme catppuccin-latte"),
+        ("theme catppuccin-f", "theme catppuccin-frappe"),
+        ("theme catppuccin-ma", "theme catppuccin-macchiato"),
+        ("theme catppuccin-mo", "theme catppuccin-mocha"),
         ("theme ze", "theme zed-one-dark"),
         ("theme def", "theme default"),
     ] {
@@ -45,6 +48,9 @@ fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
     };
 
     for (name, red, green, blue) in [
+        ("catppuccin-latte", 239, 241, 245),
+        ("catppuccin-frappe", 48, 52, 70),
+        ("catppuccin-macchiato", 36, 39, 58),
         ("catppuccin-mocha", 30, 30, 46),
         ("zed-one-dark", 40, 44, 51),
     ] {
@@ -70,7 +76,9 @@ fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
     session.command("theme").unwrap();
     let listing = &session.client_state.message;
     assert!(listing.contains("Theme: zed-one-dark"));
-    assert!(listing.contains("default, catppuccin-mocha, zed-one-dark"));
+    assert!(listing.contains(
+        "default, catppuccin-latte, catppuccin-frappe, catppuccin-macchiato, catppuccin-mocha, zed-one-dark"
+    ));
 
     let error = session.command("theme missing").unwrap_err().to_string();
     assert!(error.contains("Unknown theme \"missing\""), "{error}");
@@ -95,7 +103,7 @@ fn configured_diff_colors_follow_the_active_theme_and_configuration_reload() {
   diff.deleted.selected bg "#713865"
 configure-theme default
   diff.added fg 231
-configure-theme catppuccin-mocha
+configure-theme catppuccin-latte
   diff.added bg "#242c46"
 "##,
     )
@@ -150,7 +158,7 @@ configure-theme catppuccin-mocha
         defaults["diff.deleted"].background
     );
 
-    session.command("theme catppuccin-mocha").unwrap();
+    session.command("theme catppuccin-latte").unwrap();
     SessionDelta::between(&terminal, &session.snapshot()).apply(&mut terminal);
     assert_eq!(
         terminal.styles["diff.added"].background,
@@ -168,7 +176,7 @@ configure-theme catppuccin-mocha
 
     fs::write(
         &config,
-        "configure-theme catppuccin-mocha\n  diff.added bg 29\n",
+        "configure-theme catppuccin-latte\n  diff.added bg 29\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();
