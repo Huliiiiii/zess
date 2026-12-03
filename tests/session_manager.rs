@@ -2,7 +2,7 @@ use std::{
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -101,7 +101,7 @@ struct TestDaemons {
     stops: Arc<AtomicUsize>,
     reject_watch: AtomicBool,
     cancel_after_spawn: std::sync::Mutex<Option<(CancellationToken, std::sync::mpsc::Sender<u32>)>>,
-    legacy_exit: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+    fixture_exit: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl TestDaemons {
@@ -120,12 +120,12 @@ impl TestDaemons {
 struct TestStopPeer {
     target: Box<dyn ProcessStop>,
     stops: Arc<AtomicUsize>,
-    legacy_exit: Option<mpsc::Receiver<()>>,
+    fixture_exit: Option<mpsc::Receiver<()>>,
 }
 
 impl ProcessWait for TestStopPeer {
     fn wait(&self, timeout: Duration) -> io::Result<bool> {
-        if let Some(exit) = &self.legacy_exit {
+        if let Some(exit) = &self.fixture_exit {
             return match exit.recv_timeout(timeout) {
                 Ok(()) => Ok(true),
                 Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
@@ -143,8 +143,8 @@ impl ProcessStop for TestStopPeer {
 
     fn terminate(&self) -> Result<()> {
         assert!(
-            self.legacy_exit.is_none(),
-            "the test process serves the legacy endpoint"
+            self.fixture_exit.is_none(),
+            "the test process serves the fixture endpoint"
         );
         self.stops.fetch_add(1, Ordering::Relaxed);
         self.target.terminate()
@@ -169,7 +169,7 @@ impl DaemonControl for TestDaemons {
             Box::new(TestStopPeer {
                 target,
                 stops: self.stops.clone(),
-                legacy_exit: self.legacy_exit.lock().unwrap().take(),
+                fixture_exit: self.fixture_exit.lock().unwrap().take(),
             }),
         ))
     }
@@ -209,8 +209,8 @@ impl Server {
             spawns: AtomicUsize::new(0),
             stops: Arc::default(),
             reject_watch: AtomicBool::new(false),
-            cancel_after_spawn: Default::default(),
-            legacy_exit: Default::default(),
+            cancel_after_spawn: Mutex::default(),
+            fixture_exit: Mutex::default(),
         });
         let ipc = Arc::new(ScopedIpc {
             endpoint: endpoint.clone(),
@@ -504,71 +504,133 @@ fn restarting_replaces_the_daemon_and_preserves_the_workspace_endpoint() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn opening_a_clean_protocol_six_session_restarts_it_automatically() -> Result<()> {
-    let server = Server::new();
-    let listener = NativeLocalIpc.bind(&server.endpoint)?;
-    let (exited, legacy_exit) = mpsc::channel();
-    *server.daemons.legacy_exit.lock().unwrap() = Some(legacy_exit);
-    let workspace = server.workspace.clone();
-    let worker = thread::spawn(move || -> Result<()> {
-        use serde_json::{Value, json};
+#[expect(
+    clippy::too_many_lines,
+    reason = "The legacy fixture serves status, guard attachment, quit, and exit in wire order while checking the same session and protected instance."
+)]
+fn serve_legacy_replacement(listener: Listener, protocol: u32, workspace: &Path) -> Result<()> {
+    use serde_json::{Value, json};
 
-        let accept = || -> Result<BufReader<Stream>> {
-            let timeout = Duration::from_secs(3);
-            let stream = listener.accept_timeout(timeout)?;
-            stream.set_read_timeout(Some(timeout))?;
-            Ok(BufReader::new(stream))
-        };
-        let request = |stream: &mut BufReader<Stream>| -> Result<Value> {
-            let frame = framing::read(stream, 1024)?.expect("legacy management request");
-            Ok(serde_json::from_slice(&frame)?)
-        };
-        let mut status = accept()?;
-        assert_eq!(request(&mut status)?, json!({"type": "status"}));
-        framing::write(
-            status.get_mut(),
-            &json!({
-                "type": "status",
-                "protocol_version": 6,
-                "build_id": "legacy-build",
-                "session_id": "legacy-session",
-                "name": "legacy",
-                "server_instance": "legacy-instance",
-                "state_revision": 0,
-                "pid": std::process::id(),
-                "workspace": workspace,
-                "attached": false,
-                "modified": false,
-                "pending": false,
-            }),
-        )?;
-        drop(status);
+    let accept = || -> Result<BufReader<Stream>> {
+        let timeout = Duration::from_secs(3);
+        let stream = listener.accept_timeout(timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        Ok(BufReader::new(stream))
+    };
+    let request = |stream: &mut BufReader<Stream>| -> Result<Value> {
+        let frame = framing::read(stream, 1024)?.expect("legacy management request");
+        Ok(serde_json::from_slice(&frame)?)
+    };
+    let mut status = accept()?;
+    assert_eq!(request(&mut status)?, json!({"type": "status"}));
+    framing::write(
+        status.get_mut(),
+        &json!({
+            "type": "status",
+            "protocol_version": protocol,
+            "build_id": "legacy-build",
+            "session_id": "legacy-session",
+            "name": "legacy",
+            "server_instance": "legacy-instance",
+            "state_revision": 0,
+            "pid": std::process::id(),
+            "workspace": workspace,
+            "attached": false,
+            "modified": false,
+            "pending": false,
+        }),
+    )?;
+    drop(status);
 
-        let mut guard = accept()?;
-        let mut management = accept()?;
-        for stream in [&mut management, &mut guard] {
-            let hello = request(stream)?;
-            assert_eq!(hello["type"], "hello");
-            assert_eq!(hello["protocol_version"], 6);
-            framing::write(
-                stream.get_mut(),
-                &json!({"type": "hello", "protocol_version": 6, "build_id": "legacy-build"}),
-            )?;
-        }
-        let attach = request(&mut guard)?;
-        assert_eq!(attach["type"], "attach");
-        assert_eq!(attach["expected_session"], "legacy-session");
+    let mut guard = accept()?;
+    let mut management = if protocol == 6 { Some(accept()?) } else { None };
+    for stream in management.iter_mut().chain([&mut guard]) {
+        let hello = request(stream)?;
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["protocol_version"], protocol);
         framing::write(
-            guard.get_mut(),
-            &json!({"type": "attached", "server_instance": "legacy-instance", "context_epoch": 0}),
+            stream.get_mut(),
+            &json!({"type": "hello", "protocol_version": protocol, "build_id": "legacy-build"}),
         )?;
+    }
+    let attach = request(&mut guard)?;
+    assert_eq!(attach["type"], "attach");
+    assert_eq!(attach["expected_session"], "legacy-session");
+    framing::write(
+        guard.get_mut(),
+        &json!({"type": "attached", "server_instance": "legacy-instance", "context_epoch": 0}),
+    )?;
+    if let Some(mut management) = management {
         assert_eq!(
             request(&mut management)?,
             json!({"type": "stop", "force": false})
         );
         framing::write(management.get_mut(), &json!({"type": "exited"}))?;
-        drop(listener);
+    } else {
+        framing::write(
+            guard.get_mut(),
+            &json!({
+                "type": "snapshot",
+                "session_id": "legacy-session",
+                "server_instance": "legacy-instance",
+                "state": {
+                    "focused_view": 42,
+                    "views": [{"view_id": 42, "buffer_id": 15}],
+                },
+            }),
+        )?;
+        let quit = request(&mut guard)?;
+        assert_eq!(quit["server_instance"], "legacy-instance");
+        assert_eq!(
+            quit["action"],
+            json!({
+                "kind": "request",
+                "target": {"kind": "view", "view_id": 42, "buffer_id": 15},
+                "request": {"type": "action", "name": "quit", "argument": null},
+            })
+        );
+        framing::write(
+            guard.get_mut(),
+            &json!({
+                "type": "delta",
+                "delta": {"client_actions": [{
+                    "id": 73,
+                    "kind": {"kind": "close", "buffer_id": 15, "force": false},
+                }]},
+            }),
+        )?;
+        framing::write(
+            guard.get_mut(),
+            &json!({
+                "type": "command_result",
+                "request_id": quit["request_id"],
+                "result": {"status": "completed", "outcome": {"kind": "applied"}},
+            }),
+        )?;
+        let exit = request(&mut guard)?;
+        assert_eq!(exit["server_instance"], "legacy-instance");
+        assert_eq!(
+            exit["action"],
+            json!({"kind": "client_exit", "action_id": 73, "buffer_id": 15})
+        );
+        framing::write(
+            guard.get_mut(),
+            &json!({"type": "detached", "disposition": "stopping"}),
+        )?;
+    }
+    drop(listener);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_legacy_replacement(protocol: u32) -> Result<()> {
+    let server = Server::new();
+    let listener = NativeLocalIpc.bind(&server.endpoint)?;
+    let (exited, fixture_exit) = mpsc::channel();
+    *server.daemons.fixture_exit.lock().unwrap() = Some(fixture_exit);
+    let workspace = server.workspace.clone();
+    let worker = thread::spawn(move || -> Result<()> {
+        serve_legacy_replacement(listener, protocol, &workspace)?;
         exited.send(())?;
         Ok(())
     });
@@ -580,20 +642,175 @@ fn opening_a_clean_protocol_six_session_restarts_it_automatically() -> Result<()
         Some(&server.config),
         |_| panic!("a clean detached session does not require confirmation"),
     );
-    let (mut stream, replacement, _, previous_protocol) = opened?;
+    let opened = opened?;
+    let mut stream = opened.stream;
+    let replacement = opened.info;
     worker.join().unwrap()?;
-    assert_eq!(previous_protocol, Some(6));
+    assert_eq!(opened.replaced_protocol, Some(protocol));
     assert_eq!(replacement.version.protocol_version, PROTOCOL_VERSION);
     assert_ne!(replacement.session_id.0, "legacy-session");
     assert_eq!(replacement.name.as_deref(), Some("legacy"));
     assert_eq!(Path::new(&replacement.workspace), server.workspace);
     assert_eq!(Path::new(&replacement.endpoint), server.endpoint.as_path());
+    assert!(opened.process.is_peer(&stream)?);
     framing::write(&mut stream, &ClientMessage::Status)?;
     assert!(matches!(
         receive_server_message(&mut BufReader::new(stream)),
         ServerMessage::Status { session_id, .. } if session_id == replacement.session_id
     ));
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_a_clean_legacy_session_restarts_it_automatically() -> Result<()> {
+    for protocol in [6, 9] {
+        check_legacy_replacement(protocol)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn with_session_on_newer_edit_protocol(
+    expected_force: Option<bool>,
+    run: impl FnOnce(&Server, &server::SessionTarget) -> Result<()>,
+) -> Result<()> {
+    use serde_json::{Value, json};
+
+    let protocol = PROTOCOL_VERSION + 1;
+    let server = Server::new();
+    let listener = NativeLocalIpc.bind(&server.endpoint)?;
+    let (exited, fixture_exit) = mpsc::channel();
+    *server.daemons.fixture_exit.lock().unwrap() = Some(fixture_exit);
+    let workspace = server.workspace.clone();
+    let worker = thread::spawn(move || -> Result<()> {
+        let accept = || -> Result<BufReader<Stream>> {
+            let timeout = Duration::from_secs(3);
+            let stream = listener.accept_timeout(timeout)?;
+            stream.set_read_timeout(Some(timeout))?;
+            Ok(BufReader::new(stream))
+        };
+        let mut status = accept()?;
+        let frame = framing::read(&mut status, 1024)?.expect("the manager must probe status");
+        assert_eq!(framing::decode::<Value>(&frame)?, json!({"type": "status"}));
+        framing::write(
+            status.get_mut(),
+            &json!({
+                "type": "status",
+                "protocol_version": protocol,
+                "build_id": "newer-build",
+                "session_id": "newer-session",
+                "name": "newer",
+                "server_instance": "newer-instance",
+                "state_revision": 0,
+                "pid": std::process::id(),
+                "workspace": workspace,
+                "attached": expected_force == Some(true),
+                "modified": expected_force == Some(true),
+                "pending": false,
+                "stop_for_replacement": expected_force.is_some(),
+            }),
+        )?;
+        drop(status);
+
+        let mut management = accept()?;
+        let request = framing::read(&mut management, 1024)?;
+        if let Some(force) = expected_force {
+            let frame = request.expect("the advertised management request must be used");
+            assert_eq!(
+                framing::decode::<Value>(&frame)?,
+                json!({
+                    "type": "stop_for_replacement",
+                    "expected_session": "newer-session",
+                    "expected_instance": "newer-instance",
+                    "force": force,
+                }),
+            );
+            framing::write(management.get_mut(), &json!({"type": "exited"}))?;
+            drop(listener);
+            exited.send(())?;
+        } else {
+            assert!(request.is_none());
+        }
+        Ok(())
+    });
+
+    let target = server::SessionTarget::Instance {
+        endpoint: server.endpoint.clone(),
+        id: zess_protocol::SessionId("newer-session".into()),
+    };
+    let outcome = run(&server, &target);
+    worker.join().unwrap()?;
+    outcome
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_a_session_on_a_newer_edit_protocol_uses_its_advertised_replacement_capability()
+-> Result<()> {
+    with_session_on_newer_edit_protocol(Some(false), |server, target| {
+        let opened =
+            server
+                .manager
+                .connect_or_replace_selected(target, Some(&server.config), |_| {
+                    panic!("a clean session should not require confirmation")
+                })?;
+        let replacement = opened.info;
+        assert_eq!(opened.replaced_protocol, Some(PROTOCOL_VERSION + 1));
+        assert_eq!(replacement.version.protocol_version, PROTOCOL_VERSION);
+        assert_ne!(replacement.session_id.0, "newer-session");
+        assert_eq!(replacement.name.as_deref(), Some("newer"));
+        assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_a_session_with_an_unknown_management_contract_preserves_the_session() -> Result<()> {
+    with_session_on_newer_edit_protocol(None, |server, target| {
+        let opened =
+            server
+                .manager
+                .connect_or_replace_selected(target, Some(&server.config), |_| {
+                    panic!("an unknown management contract does not permit replacement")
+                });
+        let error = opened
+            .err()
+            .expect("unknown management contract must be rejected");
+        let cause = error.into_cause();
+        let mismatch = cause.downcast_ref::<ProtocolMismatch>().unwrap();
+        assert_eq!(mismatch.actual.protocol_version, PROTOCOL_VERSION + 1);
+        assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 0);
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn force_stopping_a_session_on_a_newer_edit_protocol_uses_its_advertised_management_request()
+-> Result<()> {
+    with_session_on_newer_edit_protocol(Some(true), |server, target| {
+        server.manager.stop_target(target, true)?;
+        assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 0);
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn force_restarting_a_session_on_a_newer_edit_protocol_uses_its_advertised_management_request()
+-> Result<()> {
+    with_session_on_newer_edit_protocol(Some(true), |server, target| {
+        let replacement =
+            server
+                .manager
+                .restart_target(target, None, Some(&server.config), true, None)?;
+        assert_ne!(replacement.session_id.0, "newer-session");
+        assert_eq!(replacement.name.as_deref(), Some("newer"));
+        assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
 }
 
 #[test]
@@ -687,7 +904,11 @@ fn operations_by_session_id_reject_a_replacement_at_the_same_endpoint() {
         .unwrap_err();
     assert_eq!(error.to_string(), unavailable);
 
-    let current = server.manager.inspect(&server.endpoint).unwrap();
+    let target = server
+        .manager
+        .session_at(server.endpoint.as_path(), replacement.session_id.clone())
+        .unwrap();
+    let current = server.manager.inspect_target(&target).unwrap();
     assert_eq!(current.session_id, replacement.session_id);
 }
 
@@ -765,6 +986,7 @@ fn a_protocol_mismatch_does_not_start_another_session() {
                 attached: false,
                 modified: true,
                 pending: false,
+                stop_for_replacement: false,
             })
             .unwrap(),
         )
@@ -819,6 +1041,7 @@ fn an_incompatible_session_does_not_block_another_workspace() {
                     attached: false,
                     modified: true,
                     pending: false,
+                    stop_for_replacement: false,
                 })
                 .unwrap(),
             )
@@ -890,6 +1113,7 @@ fn multiple_sessions_remain_visible_when_one_has_an_incompatible_protocol() {
                             attached: false,
                             modified: false,
                             pending: false,
+                            stop_for_replacement: false,
                         })
                         .unwrap(),
                     )
@@ -982,6 +1206,7 @@ fn management_responses_can_arrive_across_poll_intervals() {
         attached: false,
         modified: false,
         pending: false,
+        stop_for_replacement: false,
     })
     .unwrap();
     let middle = response.len() / 2;

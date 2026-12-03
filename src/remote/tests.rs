@@ -66,6 +66,7 @@ fn attaching_a_remote_session_uses_the_managers_ipc_route() -> Result<()> {
                 attached: false,
                 modified: false,
                 pending: false,
+                stop_for_replacement: false,
             },
         )?;
         let mut peer = listener.accept()?;
@@ -143,6 +144,7 @@ fn a_session_that_gains_an_attached_terminal_is_not_stopped_for_replacement() ->
                 attached: false,
                 modified: false,
                 pending: false,
+                stop_for_replacement: false,
             },
         )?;
         drop(status);
@@ -194,6 +196,75 @@ fn a_session_that_gains_an_attached_terminal_is_not_stopped_for_replacement() ->
     };
     assert!(!error.is_retriable());
     assert!(format!("{error:#}").contains("another terminal is attached"));
+    Ok(())
+}
+
+#[test]
+fn force_restarting_a_remote_session_accepts_only_a_y_or_n_keypress() -> Result<()> {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use zess_terminal::{ConnectionPage, ConnectionTask};
+
+    let timeout = Duration::from_secs(1);
+    for (key, modifiers, expected) in [
+        ('y', KeyModifiers::NONE, true),
+        ('Y', KeyModifiers::SHIFT, true),
+        ('n', KeyModifiers::NONE, false),
+        ('N', KeyModifiers::SHIFT, false),
+    ] {
+        let wake = Arc::new(WakeSignal::default());
+        let mut task = ConnectionTask::start(None, wake.clone(), |context| {
+            confirm_remote_replacement(
+                context,
+                &SessionReplacement {
+                    session_id: SessionId("legacy-session".into()),
+                    name: None,
+                    workspace: "/project".into(),
+                    protocol_version: 4,
+                    attached: true,
+                    modified: true,
+                },
+            )
+        })?;
+        let mut page = ConnectionPage::new("remote".into());
+        assert!(wake.wait(timeout));
+        task.update(&mut page);
+        let frame = page.frame(80, 24, None);
+        assert_eq!(frame.status, "Y/N · Esc/Ctrl-c cancel");
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|row| { row.spans[0].text == "Force restart remote session legacy-session?" })
+        );
+
+        for event in [
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)),
+            Event::Paste("yes".into()),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ] {
+            assert!(page.event(&event));
+            assert!(
+                page.awaiting_input(),
+                "{event:?} dismissed the confirmation"
+            );
+        }
+
+        assert!(page.event(&Event::Key(KeyEvent::new(KeyCode::Char(key), modifiers))));
+        assert!(!page.awaiting_input());
+        let deadline = Instant::now() + timeout;
+        let confirmed = loop {
+            if let Some(result) = task.finish() {
+                break result??;
+            }
+            assert!(
+                wake.wait(deadline.saturating_duration_since(Instant::now())),
+                "the confirmation worker did not reply"
+            );
+        };
+        assert_eq!(confirmed, expected);
+    }
     Ok(())
 }
 
@@ -283,6 +354,7 @@ fn declining_replacement_keeps_a_protected_session_running() -> Result<()> {
                 attached: true,
                 modified: true,
                 pending: false,
+                stop_for_replacement: false,
             },
         )?;
         drop(stream);

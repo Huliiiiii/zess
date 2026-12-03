@@ -172,6 +172,125 @@ fn stopping_requires_a_matching_protocol_version() {
     );
 }
 
+fn request_replacement(
+    server: &Server,
+    session_id: SessionId,
+    server_instance: ServerInstanceId,
+    force: bool,
+) -> ServerMessage {
+    let (mut stream, mut reader) = server.connect();
+    framing::write(
+        &mut stream,
+        &ClientMessage::StopForReplacement {
+            expected_session: session_id,
+            expected_instance: server_instance,
+            force,
+        },
+    )
+    .unwrap();
+    receive(&mut reader)
+}
+
+#[test]
+fn replacing_a_session_checks_its_identity_and_whether_a_terminal_is_attached() {
+    let mut server = Server::start("keep");
+    let ServerMessage::Status {
+        session_id,
+        server_instance,
+        stop_for_replacement: true,
+        attached: false,
+        modified: false,
+        ..
+    } = server.status()
+    else {
+        panic!("a clean detached session must advertise replacement support");
+    };
+
+    let (mut terminal, mut reader) = server.connect();
+    hello(&mut terminal, &mut reader);
+    framing::write(
+        &mut terminal,
+        &ClientMessage::Attach {
+            expected_session: Some(session_id.clone()),
+            client_id: "active-terminal".into(),
+            width: 80,
+            height: 24,
+            files: Vec::new(),
+            initial_documents: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        receive(&mut reader),
+        ServerMessage::Attached { .. }
+    ));
+    assert!(matches!(
+        receive(&mut reader),
+        ServerMessage::Snapshot { .. }
+    ));
+
+    assert!(matches!(
+        request_replacement(
+            &server,
+            session_id.clone(),
+            ServerInstanceId("different-instance".into()),
+            true,
+        ),
+        ServerMessage::Rejected { .. },
+    ));
+    assert!(matches!(
+        request_replacement(&server, session_id.clone(), server_instance.clone(), false),
+        ServerMessage::Rejected { .. },
+    ));
+
+    framing::write(&mut terminal, &ClientMessage::Detach).unwrap();
+    assert!(matches!(
+        receive(&mut reader),
+        ServerMessage::Detached { .. }
+    ));
+    assert!(matches!(
+        request_replacement(&server, session_id, server_instance, false),
+        ServerMessage::Exited,
+    ));
+    server.thread.take().unwrap().join().unwrap().unwrap();
+}
+
+#[test]
+fn replacing_a_detached_session_with_unsaved_changes_requires_force() {
+    let mut server = Server::start_with("keep", |workspace, config| {
+        let file = workspace.join("note.txt");
+        fs::write(&file, "original")?;
+        let mut session = Session::new(workspace, &[file], Some(config))?;
+        for key in ["i", "x", "Esc"] {
+            session.input(key);
+        }
+        Ok(session)
+    });
+    let ServerMessage::Status {
+        session_id,
+        server_instance,
+        attached: false,
+        modified: true,
+        ..
+    } = server.status()
+    else {
+        panic!("the detached session must have an unsaved edit");
+    };
+    assert!(matches!(
+        request_replacement(&server, session_id.clone(), server_instance.clone(), false),
+        ServerMessage::Rejected { .. },
+    ));
+    assert!(matches!(
+        request_replacement(&server, session_id, server_instance, true),
+        ServerMessage::Exited,
+    ));
+    server.thread.take().unwrap().join().unwrap().unwrap();
+    assert_eq!(
+        fs::read_to_string(server.root.join("note.txt")).unwrap(),
+        "original"
+    );
+}
+
 #[test]
 fn attaching_requires_a_matching_protocol_version() {
     let server = Server::start("keep");

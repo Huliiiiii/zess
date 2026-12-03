@@ -399,6 +399,7 @@ impl PublishedState {
             attached,
             modified: session.modified(),
             pending,
+            stop_for_replacement: true,
         }
     }
 
@@ -735,6 +736,7 @@ pub fn serve_with_platform_on_ready(
                             ClientMessage::Hello { .. }
                                 | ClientMessage::Status
                                 | ClientMessage::ClaimPendingSession { .. }
+                                | ClientMessage::StopForReplacement { .. }
                         )
                     {
                         connection.send(&ServerMessage::Rejected {
@@ -839,6 +841,37 @@ pub fn serve_with_platform_on_ready(
                                 state = ServerState::Draining {
                                     deadline: Instant::now() + DRAIN_TIMEOUT,
                                 };
+                            }
+                            break;
+                        }
+                        ClientMessage::StopForReplacement {
+                            expected_session,
+                            expected_instance,
+                            force,
+                        } if matches!(connection.role, ConnectionRole::AwaitHello { .. }) => {
+                            let attached = earlier
+                                .iter()
+                                .chain(later.iter())
+                                .any(|other| other.role.attached());
+                            let reason = if expected_session != published.session_id
+                                || expected_instance != server_instance
+                            {
+                                Some("session identity changed before replacement")
+                            } else if !force && (attached || session.modified()) {
+                                Some("session has attached terminals or unsaved changes")
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = reason {
+                                connection.send(&ServerMessage::Rejected {
+                                    reason: reason.into(),
+                                })?;
+                                connection.close_after_flush();
+                            } else {
+                                state = ServerState::Draining {
+                                    deadline: Instant::now() + DRAIN_TIMEOUT,
+                                };
+                                connection.send(&ServerMessage::Exited)?;
                             }
                             break;
                         }
