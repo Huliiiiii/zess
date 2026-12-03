@@ -58,11 +58,11 @@ impl CommandCandidate {
     }
 }
 
-pub fn command_candidates(
-    catalog: &CommandCatalog,
+fn ranked_commands<'a>(
+    catalog: &'a CommandCatalog,
     context: CommandContext<'_>,
     prefix: &str,
-) -> Vec<CommandCandidate> {
+) -> Vec<(&'a CommandInfo, &'a CommandLineEntry, Vec<usize>)> {
     if let Some(command) = catalog.resolve_command_line(prefix)
         && !command.available_in(context)
     {
@@ -105,7 +105,7 @@ pub fn command_candidates(
                     }
                     (
                         rank,
-                        CommandCandidate::new(
+                        (
                             command,
                             entry,
                             indices.into_iter().map(|index| index as usize).collect(),
@@ -119,6 +119,43 @@ pub fn command_candidates(
         .into_iter()
         .map(|(_, candidate)| candidate)
         .collect()
+}
+
+pub fn command_candidates(
+    catalog: &CommandCatalog,
+    context: CommandContext<'_>,
+    prefix: &str,
+) -> Vec<CommandCandidate> {
+    ranked_commands(catalog, context, prefix)
+        .into_iter()
+        .map(|(command, entry, matches)| CommandCandidate::new(command, entry, matches))
+        .collect()
+}
+
+pub fn command_prompt_selection<'a>(
+    catalog: &'a CommandCatalog,
+    context: CommandContext<'_>,
+    text: &str,
+    completion: Option<&Completion>,
+    width: usize,
+    height: usize,
+) -> Option<&'a CommandInfo> {
+    let prefix = completion.map_or(text, |completion| completion.prefix.as_str());
+    if prefix.contains(char::is_whitespace) {
+        return None;
+    }
+    if completion.is_none()
+        && (prefix.is_empty()
+            || width == 0
+            || height == 0
+            || catalog.resolve_command_line(prefix).is_some())
+    {
+        return None;
+    }
+    let index = completion.map_or(0, |completion| completion.index);
+    ranked_commands(catalog, context, prefix)
+        .get(index)
+        .map(|(command, ..)| *command)
 }
 
 fn completion_candidates(
@@ -183,23 +220,6 @@ fn completion_candidates(
         .into_iter()
         .map(|(_, candidate)| candidate)
         .collect()
-}
-
-pub fn fuzzy_command_name(
-    catalog: &CommandCatalog,
-    context: CommandContext<'_>,
-    input: &str,
-) -> Option<String> {
-    if input.is_empty()
-        || input.contains(char::is_whitespace)
-        || catalog.resolve_command_line(input).is_some()
-    {
-        return None;
-    }
-    command_candidates(catalog, context, input)
-        .into_iter()
-        .next()
-        .map(|candidate| candidate.name)
 }
 
 fn grid_cell_width(entries: &[CommandCandidate], width: usize) -> usize {

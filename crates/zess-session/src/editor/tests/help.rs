@@ -517,15 +517,30 @@ map-modal "project/custom" "z" "files.rename"
 }
 
 #[test]
-fn the_best_fuzzy_command_match_is_submitted_without_completion() {
+fn enter_opens_help_from_a_prefix_or_fuzzy_match() {
+    let fixture = Fixture::new();
+    for input in ["hel", "hlp"] {
+        let mut session = fixture.session(&[]);
+        session.input(":");
+        for key in input.chars() {
+            session.input(&key.to_string());
+        }
+        session.input("Enter");
+        assert!(session.client_state.help.is_some());
+    }
+}
+
+#[test]
+fn programmatic_command_execution_requires_an_exact_command_name() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    session.input(":");
-    for key in "hlp".chars() {
-        session.input(&key.to_string());
+
+    for input in ["set-languag", "hlp"] {
+        let error = session
+            .command(input)
+            .expect_err("programmatic execution resolves only exact commands");
+        assert_eq!(error.to_string(), format!("unknown command: {input}"));
     }
-    session.input("Enter");
-    assert!(session.client_state.help.is_some());
 }
 
 #[test]

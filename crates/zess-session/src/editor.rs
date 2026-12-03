@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use smallvec::{SmallVec, smallvec};
 use zess_filter::{Query, QueryKind};
 use zess_plugin::CommandContext;
-use zess_plugin::command_menu::{Completion, CompletionDirection, complete_command};
+use zess_plugin::command_menu::{
+    Completion, CompletionDirection, command_prompt_selection, complete_command,
+};
 use zess_plugin::{
     BufferId, CommandCount, FileSnapshot, HostRequest, IdentityRegistry, ItemNavigation,
     ItemSelection, KeyState, Navigation, PluginContext, PluginInput, PreviewArea as Rect,
@@ -2301,6 +2303,55 @@ impl Session {
         Ok(())
     }
 
+    fn execute_command_line(&mut self, command: &str, prompt: Option<&Prompt>) -> Result<()> {
+        self.client_state.message.clear();
+        let command = command.trim();
+        let (name, argument) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
+        if name.is_empty() {
+            return Ok(());
+        }
+        let origin = self.client_state.focus;
+        let result = (|| {
+            let id = {
+                let scripts = self
+                    .scripts
+                    .as_ref()
+                    .context("plugin runtime unavailable")?;
+                let (scopes, _) = self.underlying_view_key_context(origin);
+                scripts.with_commands(|catalog| {
+                    let context = CommandContext {
+                        scopes: &scopes,
+                        buffer_kind: self.command_buffer_kind(origin),
+                        ..Default::default()
+                    };
+                    let selected = prompt.and_then(|prompt| {
+                        command_prompt_selection(
+                            catalog,
+                            context,
+                            command,
+                            prompt.completion.as_ref(),
+                            self.client_state.width.into(),
+                            self.client_state.height.saturating_sub(1).into(),
+                        )
+                    });
+                    let command = selected
+                        .or_else(|| catalog.resolve_command_line(name))
+                        .with_context(|| format!("unknown command: {name}"))?;
+                    command.require_available(context, name)?;
+                    Ok::<_, anyhow::Error>(command.id.clone())
+                })?
+            };
+            let command = self.resolve_command(&id, &json!({"argument":argument.trim()}));
+            self.execute_view_command(origin, command)
+        })();
+        if result.is_err() && self.active_prompt().is_none() {
+            self.cancel_text_command(self.client_state.focus);
+        }
+        result
+    }
+
     fn prompt_command(&mut self, command: PromptCommand, argument: &Value) -> Result<()> {
         if matches!(command, PromptCommand::Cancel) {
             return self.cancel_prompt();
@@ -2353,13 +2404,7 @@ impl Session {
                 }
                 match &prompt.kind {
                     PromptKind::Command => {
-                        let command = if prompt.completion.is_none() {
-                            self.fuzzy_command_name(prompt.target.view, &prompt.text)
-                                .unwrap_or(prompt.text)
-                        } else {
-                            prompt.text
-                        };
-                        self.command(&command)?;
+                        self.execute_command_line(&prompt.text, Some(&prompt))?;
                     }
                     PromptKind::WorkspaceSearch => {
                         if prompt.text.is_empty() {
@@ -3805,44 +3850,7 @@ impl Session {
     }
 
     pub fn command(&mut self, command: &str) -> Result<()> {
-        self.client_state.message.clear();
-        let (name, argument) = command
-            .trim()
-            .split_once(char::is_whitespace)
-            .unwrap_or((command.trim(), ""));
-        if name.is_empty() {
-            return Ok(());
-        }
-        let origin = self.client_state.focus;
-        let result = (|| {
-            let id = {
-                let scripts = self
-                    .scripts
-                    .as_ref()
-                    .context("plugin runtime unavailable")?;
-                let (scopes, _) = self.underlying_view_key_context(origin);
-                scripts.with_commands(|catalog| {
-                    let command = catalog
-                        .resolve_command_line(name)
-                        .with_context(|| format!("unknown command: {name}"))?;
-                    command.require_available(
-                        CommandContext {
-                            scopes: &scopes,
-                            buffer_kind: self.command_buffer_kind(origin),
-                            ..Default::default()
-                        },
-                        name,
-                    )?;
-                    Ok::<_, anyhow::Error>(command.id.clone())
-                })?
-            };
-            let command = self.resolve_command(&id, &json!({"argument":argument.trim()}));
-            self.execute_view_command(origin, command)
-        })();
-        if result.is_err() && self.active_prompt().is_none() {
-            self.cancel_text_command(self.client_state.focus);
-        }
-        result
+        self.execute_command_line(command, None)
     }
 
     fn theme_style_context(&self) -> zess_ui::ThemeStyleContext {
