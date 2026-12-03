@@ -1,52 +1,166 @@
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
+
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome};
-use zess_text::TextBuffer;
 
 use super::{presentation::relative_title, *};
-use crate::pages::live_diff::Editor;
-use crate::presentation::ChangedLine;
+use crate::pages::live_diff::{ComparisonLines, stage_worktree_selection};
 
-#[derive(Default)]
-enum BaselineQuery {
-    #[default]
-    Idle,
-    Reading,
-    Invalidated,
+#[derive(Clone, PartialEq, Eq)]
+struct File {
+    buffer: u64,
+    path: String,
+}
+
+struct Reading {
+    file: File,
+    revision: u64,
+}
+
+struct Comparison {
+    baseline: Arc<IndexSnapshot>,
+    lines: ComparisonLines,
+}
+
+struct CachedComparison {
+    path: String,
+    revision: u64,
+    comparison: Option<Comparison>,
 }
 
 pub(super) struct Gutter {
     pages: Pages,
-    pane: DocumentPane,
-    path: String,
-    query: BaselineQuery,
-    comparison: Option<Editor>,
+    workspace: String,
+    active: Option<File>,
+    visible: Vec<File>,
+    reading: Option<Reading>,
+    revision: u64,
+    cache: HashMap<u64, CachedComparison>,
+}
+
+pub(super) fn file_path(state: &SessionSnapshot, id: u64) -> Option<Cow<'_, str>> {
+    if state.workspace_root.is_empty() {
+        return None;
+    }
+    let buffer = state.buffers.iter().find(|buffer| buffer.id == id)?;
+    let BufferKind::Text { path: Some(path) } = &buffer.kind else {
+        return None;
+    };
+    let relative = relative_title(path, &state.workspace_root)?;
+    if path[..path.len() - relative.len()].ends_with('\\') && relative.contains('\\') {
+        return Some(relative.replace('\\', "/").into());
+    }
+    Some(relative.into())
 }
 
 impl Gutter {
-    fn read_baseline(&mut self) {
-        self.query = BaselineQuery::Reading;
+    fn new(pages: &Pages, workspace: &str) -> Self {
+        let mut pages = pages.sibling();
+        pages.set_source_buffer(None);
+        pages.set_focused(false);
+        pages.open("git-gutter", json!({}));
+        Self {
+            pages,
+            workspace: workspace.to_owned(),
+            active: None,
+            visible: Vec::new(),
+            reading: None,
+            revision: 0,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn next_read(&self) -> Option<&File> {
+        if let Some(file) = self.active.as_ref()
+            && self
+                .cache
+                .get(&file.buffer)
+                .is_none_or(|cached| cached.path != file.path || cached.revision != self.revision)
+        {
+            return (!self.reading.as_ref().is_some_and(|read| &read.file == file)).then_some(file);
+        }
+        if self.reading.is_some() {
+            return None;
+        }
+        self.visible.iter().find(|file| {
+            self.cache
+                .get(&file.buffer)
+                .is_some_and(|cached| cached.path == file.path && cached.revision != self.revision)
+        })
+    }
+
+    fn read(&mut self, file: File) {
         self.pages.open_git_comparison(
             DiffSide::Unstaged,
             DiffTarget {
-                path: self.path.clone(),
+                path: file.path.clone(),
                 original_path: None,
             },
         );
+        self.reading = Some(Reading {
+            file,
+            revision: self.revision,
+        });
     }
 
-    fn refresh(&mut self) {
-        match self.query {
-            BaselineQuery::Idle => self.read_baseline(),
-            BaselineQuery::Reading | BaselineQuery::Invalidated => {
-                self.query = BaselineQuery::Invalidated;
-            }
+    fn publish(&mut self, file: File, baseline: IndexSnapshot) -> ComparisonLines {
+        let previous = self.cache.remove(&file.buffer);
+        let lines = previous
+            .filter(|cached| cached.path == file.path)
+            .and_then(|cached| cached.comparison)
+            .filter(|comparison| comparison.baseline.text == baseline.text)
+            .map_or_else(ComparisonLines::default, |comparison| comparison.lines);
+        self.cache.insert(
+            file.buffer,
+            CachedComparison {
+                path: file.path,
+                revision: self.revision,
+                comparison: Some(Comparison {
+                    baseline: Arc::new(baseline),
+                    lines: lines.clone(),
+                }),
+            },
+        );
+        if self
+            .reading
+            .as_ref()
+            .is_some_and(|read| read.file.buffer == file.buffer)
+        {
+            self.reading = None;
         }
+        lines
+    }
+
+    fn comparison(&self, buffer: u64, path: &str) -> Option<&Comparison> {
+        let entry = self.cache.get(&buffer).filter(|entry| entry.path == path)?;
+        entry.comparison.as_ref()
     }
 }
 
 impl Workbench {
+    fn read_git_gutter(&mut self) {
+        if let Some(file) = self.git_gutter.as_ref().and_then(Gutter::next_read)
+            && !self.reading_git_worktree(&file.path)
+        {
+            let file = file.clone();
+            self.git_gutter.as_mut().unwrap().read(file);
+        }
+    }
+
+    fn git_gutter_for(&mut self, root: &str) -> &mut Gutter {
+        if self
+            .git_gutter
+            .as_ref()
+            .is_some_and(|gutter| gutter.workspace != root)
+        {
+            self.git_gutter.take().unwrap().pages.discard();
+        }
+        self.git_gutter
+            .get_or_insert_with(|| Gutter::new(&self.pages, root))
+    }
+
     pub(super) fn ensure_git_gutter(&mut self, state: &SessionSnapshot) {
-        let target = self
+        let file = self
             .active_pane()
             .filter(|pane| self.pages.scope().is_none() && !self.git_comparison_pane(*pane))
             .filter(|_| {
@@ -55,58 +169,77 @@ impl Workbench {
                     .is_some_and(|catalog| catalog.implementation("git.sidebar").is_some())
             })
             .and_then(|pane| {
-                let buffer = state
-                    .buffers
-                    .iter()
-                    .find(|buffer| buffer.id == pane.buffer_id)?;
-                let BufferKind::Text { path: Some(path) } = &buffer.kind else {
-                    return None;
-                };
-                let path = relative_title(path, &state.workspace_root)?;
-                Some((pane, path))
+                Some(File {
+                    buffer: pane.buffer_id,
+                    path: file_path(state, pane.buffer_id)?.into_owned(),
+                })
             });
-        if let Some((pane, path)) = target {
-            if let Some(gutter) = &mut self.git_gutter
-                && gutter.pane.buffer_id == pane.buffer_id
-                && gutter.path == path
-            {
-                gutter.pane = pane;
-                if let Some(editor) = &mut gutter.comparison {
-                    editor.pane = pane;
-                }
-                return;
-            }
-            if let Some(gutter) = self.git_gutter.take() {
-                gutter.pages.discard();
-            }
-            let mut pages = self.pages.sibling();
-            pages.set_source_buffer(None);
-            pages.set_focused(false);
-            pages.open("git-gutter", json!({}));
-            let mut gutter = Gutter {
-                pages,
-                pane,
-                path: path.to_owned(),
-                query: BaselineQuery::Idle,
-                comparison: None,
-            };
-            gutter.read_baseline();
-            self.git_gutter = Some(gutter);
-        } else if let Some(gutter) = self.git_gutter.take() {
-            gutter.pages.discard();
+        if file.is_none() && self.git_gutter.is_none() {
+            return;
         }
+        let visible = self
+            .panes
+            .as_ref()
+            .into_iter()
+            .flat_map(DocumentPanes::panes)
+            .filter(|pane| !self.git_comparison_pane(*pane))
+            .filter_map(|pane| {
+                Some(File {
+                    buffer: pane.buffer_id,
+                    path: file_path(state, pane.buffer_id)?.into_owned(),
+                })
+            })
+            .collect();
+        let gutter = self.git_gutter_for(&state.workspace_root);
+        gutter.active = file;
+        gutter.visible = visible;
+        self.read_git_gutter();
+    }
+
+    pub(super) fn retain_git_gutter(&mut self, state: &SessionSnapshot, documents: &[u64]) {
+        if let Some(gutter) = &mut self.git_gutter {
+            gutter.cache.retain(|buffer, _| documents.contains(buffer));
+        }
+        if self
+            .git_gutter
+            .as_ref()
+            .is_some_and(|gutter| gutter.workspace != state.workspace_root)
+        {
+            self.git_gutter.take().unwrap().pages.discard();
+        }
+    }
+
+    pub(super) fn cache_git_worktree(
+        &mut self,
+        root: &str,
+        buffer: u64,
+        path: &str,
+        baseline: &IndexSnapshot,
+    ) -> ComparisonLines {
+        if root.is_empty() {
+            return ComparisonLines::default();
+        }
+        self.git_gutter_for(root).publish(
+            File {
+                buffer,
+                path: path.into(),
+            },
+            baseline.clone(),
+        )
     }
 
     pub(super) fn refresh_git_gutter(&mut self) {
         if let Some(gutter) = &mut self.git_gutter {
-            gutter.refresh();
+            gutter.revision += 1;
+            self.read_git_gutter();
         }
     }
 
     pub(super) fn reconnect_git_gutter(&mut self) {
         if let Some(gutter) = &mut self.git_gutter {
             gutter.pages.reconnect();
-            gutter.read_baseline();
+            gutter.reading = None;
+            self.refresh_git_gutter();
         }
     }
 
@@ -117,94 +250,129 @@ impl Workbench {
             == Some(id)
     }
 
-    pub(super) fn apply_git_gutter_update(&mut self, update: ResourceUpdate) {
+    pub(super) fn apply_git_gutter_update(
+        &mut self,
+        update: ResourceUpdate,
+        state: &SessionSnapshot,
+    ) {
         let gutter = self.git_gutter.as_mut().unwrap();
         let publication = gutter.pages.apply(update);
         if let Some(outcome) = publication.git_comparison {
-            match std::mem::take(&mut gutter.query) {
-                BaselineQuery::Idle => return,
-                BaselineQuery::Reading => {}
-                BaselineQuery::Invalidated => {
-                    gutter.read_baseline();
-                    return;
+            let Some(read) = gutter.reading.take() else {
+                return;
+            };
+            if read.revision == gutter.revision
+                && file_path(state, read.file.buffer).as_deref() == Some(read.file.path.as_str())
+            {
+                if let GitComparisonOutcome::Document(document) = outcome
+                    && document.buffer_id == read.file.buffer
+                    && let GitComparison::Unstaged { target, baseline } = document.comparison
+                    && target.path == read.file.path
+                {
+                    self.publish_git_worktree(
+                        &state.workspace_root,
+                        document.buffer_id,
+                        &read.file.path,
+                        &baseline,
+                    );
+                } else {
+                    gutter.cache.insert(read.file.buffer, CachedComparison {
+                        path: read.file.path,
+                        revision: read.revision,
+                        comparison: None,
+                    });
                 }
             }
-            match outcome {
-                GitComparisonOutcome::Document(document) if document.buffer_id == gutter.pane.buffer_id => {
-                    if let GitComparison::Unstaged { baseline, .. } = document.comparison {
-                        if let Some(editor) = &mut gutter.comparison {
-                            editor.set_baseline(baseline);
-                        } else {
-                            gutter.comparison = Some(Editor::new(gutter.pane, String::new(), baseline));
-                        }
-                    }
-                }
-                GitComparisonOutcome::Unavailable(_) => gutter.comparison = None,
-                GitComparisonOutcome::Document(_) | GitComparisonOutcome::Symbol { .. } => {}
-            }
+            self.read_git_gutter();
         } else if publication.requests.into_iter().any(|request| {
             matches!(request, HostRequest::Action { name, .. } if name == "git.refresh-gutter")
         }) {
-            gutter.refresh();
+            self.refresh_git_gutter();
         }
     }
 
-    pub(super) fn update_git_gutter(&mut self, buffer: u64, baseline: &IndexSnapshot) {
-        if let Some(editor) = self
-            .git_gutter
-            .as_mut()
-            .and_then(|gutter| gutter.comparison.as_mut())
-            && editor.pane.buffer_id == buffer
-        {
-            editor.set_baseline(baseline.clone());
+    pub(super) fn poll_git_gutter(&self) -> bool {
+        let (Some(gutter), Some(panes)) = (&self.git_gutter, &self.panes) else {
+            return false;
+        };
+        let mut changed = false;
+        for pane in panes.panes() {
+            if self.git_comparison_pane(pane) {
+                continue;
+            }
+            if let Some(comparison) = gutter
+                .cache
+                .get(&pane.buffer_id)
+                .and_then(|entry| entry.comparison.as_ref())
+                && let Some(document) = self.documents.text(pane.buffer_id)
+            {
+                let baseline = comparison.baseline.clone();
+                changed |= comparison
+                    .lines
+                    .poll(document, move || baseline.text.clone());
+            }
         }
+        changed
     }
 
-    pub(super) fn poll_git_gutter(&mut self) -> bool {
-        self.git_gutter
-            .as_mut()
-            .and_then(|gutter| gutter.comparison.as_mut())
-            .is_some_and(|editor| editor.poll_comparison(&self.documents))
-    }
-
-    pub(super) fn git_gutter_is_ready(&self, pane: DocumentPane) -> bool {
-        self.git_gutter
-            .as_ref()
-            .and_then(|gutter| gutter.comparison.as_ref())
-            .is_some_and(|editor| editor.pane.buffer_id == pane.buffer_id)
-    }
-
-    pub(super) fn git_gutter_mark(
+    fn git_gutter_comparison(
         &self,
         pane: DocumentPane,
-        lines: usize,
-        line: usize,
-    ) -> Option<ChangedLine> {
-        let editor = self.git_gutter.as_ref()?.comparison.as_ref()?;
-        if editor.pane.buffer_id != pane.buffer_id {
-            return None;
-        }
-        editor.line_mark(
-            self.documents.text(pane.buffer_id).map(TextBuffer::version),
-            lines,
-            line,
-        )
+        state: &SessionSnapshot,
+    ) -> Option<&Comparison> {
+        let gutter = self
+            .git_gutter
+            .as_ref()
+            .filter(|gutter| gutter.workspace == state.workspace_root)?;
+        gutter.comparison(pane.buffer_id, &file_path(state, pane.buffer_id)?)
     }
 
-    pub(super) fn git_gutter_command(&mut self, name: &str, pane: DocumentPane) -> Result<bool> {
-        let Some(editor) = self
+    pub(super) fn git_gutter_is_ready(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {
+        self.git_gutter_comparison(pane, state).is_some()
+    }
+
+    pub(super) fn git_gutter_reserved(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {
+        self.editor
+            .catalog()
+            .is_some_and(|catalog| catalog.implementation("git.sidebar").is_some())
+            && file_path(state, pane.buffer_id).is_some()
+    }
+
+    pub(super) fn git_gutter_lines(
+        &self,
+        pane: DocumentPane,
+        state: &SessionSnapshot,
+    ) -> Option<(&ComparisonLines, u64)> {
+        let comparison = self.git_gutter_comparison(pane, state)?;
+        let version = self.documents.text(pane.buffer_id)?.version();
+        Some((&comparison.lines, version))
+    }
+
+    pub(super) fn git_gutter_command(
+        &mut self,
+        name: &str,
+        pane: DocumentPane,
+        state: &SessionSnapshot,
+    ) -> Result<bool> {
+        let Some(path) = file_path(state, pane.buffer_id) else {
+            return Ok(false);
+        };
+        let Some(comparison) = self
             .git_gutter
-            .as_mut()
-            .and_then(|gutter| gutter.comparison.as_mut())
-            .filter(|editor| editor.pane.buffer_id == pane.buffer_id)
+            .as_ref()
+            .filter(|gutter| gutter.workspace == state.workspace_root)
+            .and_then(|gutter| gutter.comparison(pane.buffer_id, &path))
         else {
             return Ok(false);
         };
-        editor.pane = pane;
         match name {
-            "diff.apply-selection" => editor.stage(&mut self.documents)?,
+            "diff.apply-selection" => {
+                stage_worktree_selection(pane, &comparison.baseline.index, &mut self.documents)?;
+            }
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
-                editor.move_hunk(motion, &mut self.documents)?;
+                comparison
+                    .lines
+                    .move_worktree_hunk(pane, motion, &mut self.documents)?;
             }
             _ => return Ok(false),
         }

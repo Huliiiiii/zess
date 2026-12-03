@@ -631,6 +631,7 @@ impl Pages {
         &mut self,
         buffer_id: u64,
         baseline: IndexSnapshot,
+        comparison_lines: Option<live_diff::ComparisonLines>,
     ) -> Option<(DocumentPane, bool)> {
         let page = self.stack.last_mut()?;
         let primary = page.position.selection.primary.clone()?;
@@ -639,6 +640,9 @@ impl Pages {
             && editor.pane.buffer_id == buffer_id
         {
             editor.set_baseline(baseline);
+            if let Some(lines) = comparison_lines {
+                editor.share_comparison_lines(lines);
+            }
             return Some((editor.pane, false));
         }
         let pane = DocumentPane {
@@ -648,7 +652,11 @@ impl Pages {
                 |editor| editor.pane.view_id,
             ),
         };
-        page.live_diff = Some(live_diff::Editor::new(pane, primary, baseline));
+        let mut editor = live_diff::Editor::new(pane, primary, baseline);
+        if let Some(lines) = comparison_lines {
+            editor.share_comparison_lines(lines);
+        }
+        page.live_diff = Some(editor);
         Some((pane, true))
     }
 
@@ -671,7 +679,12 @@ impl Pages {
         page.live_diff.as_mut().unwrap().poll_comparison(documents)
     }
 
-    pub(crate) fn update_live_diff(&mut self, buffer: u64, baseline: Option<&IndexSnapshot>) {
+    pub(crate) fn update_live_diff(
+        &mut self,
+        buffer: u64,
+        baseline: Option<&IndexSnapshot>,
+        comparison_lines: Option<&live_diff::ComparisonLines>,
+    ) {
         let Some(page) = self.stack.last_mut() else {
             return;
         };
@@ -680,6 +693,9 @@ impl Pages {
         {
             if let Some(baseline) = baseline {
                 editor.set_baseline(baseline.clone());
+                if let Some(lines) = comparison_lines {
+                    editor.share_comparison_lines(lines.clone());
+                }
             } else if page.live_diff_visible() {
                 // Retry after the index changed outside this editor.
                 page.live_diff_request = None;

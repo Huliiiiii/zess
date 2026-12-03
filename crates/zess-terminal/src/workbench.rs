@@ -326,7 +326,7 @@ impl Workbench {
                 if self.active_git_project() {
                     scopes.push("git-project-diff".into());
                 }
-            } else if self.git_gutter_is_ready(pane) {
+            } else if self.git_gutter_is_ready(pane, state) {
                 scopes.push("git-gutter".into());
             }
             return (
@@ -483,6 +483,7 @@ impl Workbench {
             self.page_document_closed(layer.buffer_id);
         }
         self.documents.retain(&documents);
+        self.retain_git_gutter(state, &documents);
         self.positions
             .retain(|(buffer, _), _| documents.contains(buffer));
         self.initial_lines
@@ -935,14 +936,11 @@ impl Workbench {
         } = self.documents.receive(event);
         let mut effects = notice.map(Effect::Notice).into_iter().collect::<Vec<_>>();
         if let Some((buffer, baseline)) = staged {
-            for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
-                pages.update_live_diff(buffer, Some(&baseline));
-            }
-            self.update_git_comparison(buffer, baseline);
+            self.update_git_comparison(buffer, baseline, state);
         }
         if let Some(buffer) = stage_failed {
             for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
-                pages.update_live_diff(buffer, None);
+                pages.update_live_diff(buffer, None, None);
             }
             if self
                 .active_pane()
@@ -1442,10 +1440,19 @@ impl Workbench {
             return Ok(false);
         }
         if let Some(baseline) = &document.live_diff {
+            let comparison_lines = git_gutter::file_path(state, document.buffer_id).map(|path| {
+                self.publish_git_worktree(
+                    &state.workspace_root,
+                    document.buffer_id,
+                    &path,
+                    baseline,
+                )
+            });
             let pages = owner
                 .and_then(|id| self.other_pages.get_mut(&id))
                 .unwrap_or(&mut self.pages);
-            let Some((pane, new)) = pages.bind_live_diff(document.buffer_id, baseline.clone())
+            let Some((pane, new)) =
+                pages.bind_live_diff(document.buffer_id, baseline.clone(), comparison_lines)
             else {
                 return Ok(false);
             };
@@ -1568,7 +1575,7 @@ impl Workbench {
         }
         let subscription_id = update.subscription_id;
         if self.git_gutter_subscription(subscription_id) {
-            self.apply_git_gutter_update(update);
+            self.apply_git_gutter_update(update, state);
             return Ok(effects);
         }
         if self.git_sidebar_subscription(subscription_id) {
@@ -1726,7 +1733,7 @@ impl Workbench {
             return Ok(());
         }
         if let Some(pane) = doc
-            && self.git_gutter_command(name, pane)?
+            && self.git_gutter_command(name, pane, state)?
         {
             return Ok(());
         }

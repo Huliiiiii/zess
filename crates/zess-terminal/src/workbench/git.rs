@@ -5,7 +5,7 @@ use zess_protocol::resource::{GitComparison, GitComparisonOutcome, GitComparison
 use zess_ui::Frame;
 
 use super::{presentation::add_rows, *};
-use crate::pages::live_diff::{BASELINE_VIEW, Editor as DiffEditor};
+use crate::pages::live_diff::{BASELINE_VIEW, ComparisonLines, Editor as DiffEditor};
 use crate::statusline::loading_text;
 
 mod project;
@@ -138,6 +138,16 @@ impl Workbench {
 
     pub(super) fn git_sidebar_subscription(&self, id: u64) -> bool {
         self.git.as_ref().and_then(|git| git.pages.subscription()) == Some(id)
+    }
+
+    pub(super) fn reading_git_worktree(&self, path: &str) -> bool {
+        matches!(
+            self.git.as_ref().map(|git| &git.query),
+            Some(ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request))
+                if request.side == DiffSide::Unstaged
+                    && request.target.path == path
+                    && !matches!(request.intent, ComparisonIntent::Symbol { .. })
+        )
     }
 
     pub(super) fn editor_area(&self, width: u16, height: u16) -> PreviewArea {
@@ -557,15 +567,60 @@ impl Workbench {
         }
     }
 
-    pub(super) fn update_git_comparison(&mut self, buffer: u64, baseline: IndexSnapshot) {
-        self.update_git_gutter(buffer, &baseline);
+    fn apply_worktree_baseline_to_views(
+        &mut self,
+        buffer: u64,
+        baseline: &IndexSnapshot,
+        lines: Option<&ComparisonLines>,
+    ) {
+        for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
+            pages.update_live_diff(buffer, Some(baseline), lines);
+        }
         if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) {
-            project.update_baseline(buffer, &baseline);
+            project.update_baseline(buffer, baseline, lines);
         }
         if let Some(comparison) = self.git.as_mut().and_then(|git| git.comparison.as_mut())
             && comparison.pane.buffer_id == buffer
         {
-            comparison.set_baseline(baseline);
+            comparison.set_baseline(baseline.clone());
+            if let Some(lines) = lines {
+                comparison.share_comparison_lines(lines.clone());
+            }
+        }
+    }
+
+    pub(super) fn publish_git_worktree(
+        &mut self,
+        workspace: &str,
+        buffer: u64,
+        path: &str,
+        baseline: &IndexSnapshot,
+    ) -> ComparisonLines {
+        let lines = self.cache_git_worktree(workspace, buffer, path, baseline);
+        self.apply_worktree_baseline_to_views(buffer, baseline, Some(&lines));
+        lines
+    }
+
+    pub(super) fn update_git_comparison(
+        &mut self,
+        buffer: u64,
+        baseline: IndexSnapshot,
+        state: &SessionSnapshot,
+    ) {
+        if let Some(path) = super::git_gutter::file_path(state, buffer) {
+            if let Some(git) = &mut self.git {
+                git.query = match std::mem::take(&mut git.query) {
+                    ComparisonQuery::Reading(request)
+                        if request.side == DiffSide::Unstaged && request.target.path == &*path =>
+                    {
+                        ComparisonQuery::Invalidated(request)
+                    }
+                    query => query,
+                };
+            }
+            self.publish_git_worktree(&state.workspace_root, buffer, &path, &baseline);
+        } else {
+            self.apply_worktree_baseline_to_views(buffer, &baseline, None);
         }
     }
 
@@ -592,6 +647,15 @@ impl Workbench {
         request: &ComparisonRequest,
         state: &SessionSnapshot,
     ) {
+        let comparison_lines = match &comparison {
+            GitComparison::Unstaged { target, baseline } => Some(self.publish_git_worktree(
+                &state.workspace_root,
+                buffer_id,
+                &target.path,
+                baseline,
+            )),
+            _ => None,
+        };
         let git = self.git.as_mut().unwrap();
         let panes = self.panes.get_or_insert_with(|| {
             DocumentPanes::new(host_view(state).map_or(1, |view| view.view_id), buffer_id)
@@ -649,6 +713,12 @@ impl Workbench {
             git.previous = Some(previous);
             git.comparison = Some(DiffEditor::comparison(pane, comparison));
         }
+        if let Some(lines) = comparison_lines {
+            git.comparison
+                .as_mut()
+                .unwrap()
+                .share_comparison_lines(lines);
+        }
         panes.set_buffer(pane.view_id, pane.buffer_id);
         self.documents.open(pane.buffer_id);
         if let Some((row, _)) = previous_position {
@@ -685,11 +755,24 @@ impl Workbench {
             loading_deadline,
         } = request.intent
         {
-            self.finish_git_project_read(request, revision, loading_deadline, outcome);
+            self.finish_git_project_read(
+                request,
+                revision,
+                loading_deadline,
+                outcome,
+                &state.workspace_root,
+            );
             return;
         }
         if let ComparisonIntent::Symbol { revision, selected } = request.intent {
-            self.receive_git_project_symbol(request, revision, selected, outcome, effects);
+            self.receive_git_project_symbol(
+                request,
+                revision,
+                selected,
+                outcome,
+                effects,
+                &state.workspace_root,
+            );
             return;
         }
         match outcome {

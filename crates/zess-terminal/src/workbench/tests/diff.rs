@@ -2648,7 +2648,9 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
             &state,
         )
         .unwrap();
-    workbench.render(&state, 100, 18).unwrap();
+    let cold = workbench.render(&state, 100, 18).unwrap();
+    let (cold_column, cold_row) = hit(&cold, "worktree");
+    assert_eq!(span_at(&cold, 0, cold_row).style, "linenr");
     let [initial] = comparison_reads(&workbench).try_into().unwrap();
     let (subscription, generation, side, target) = &initial;
     assert_eq!(
@@ -2668,7 +2670,11 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     );
     workbench.poll_syntax();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while workbench.git_gutter_mark(pane, 2, 0).is_none() {
+    while workbench
+        .git_gutter_lines(pane, &state)
+        .and_then(|(changes, version)| changes.line_mark(version, 2, 0))
+        .is_none()
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "expected the gutter mark"
@@ -2705,6 +2711,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
     let (column, row) = hit(&frame, "worktree");
+    assert_eq!(column, cold_column);
     let gutter = span_at(&frame, 0, row);
     assert_eq!(gutter.text, " ");
     assert_eq!(gutter.style, "diff.added.gutter");
@@ -2727,11 +2734,174 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
         },
     );
     command(&mut workbench, &state, "diff.apply-selection");
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            sequence,
+            version,
+            request,
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected a stage request for the refreshed baseline");
+    };
+    assert_eq!(
+        (*buffer_id, &request.index),
+        (pane.buffer_id, &fresh_baseline.index)
+    );
+
+    command(&mut workbench, &state, "git.sidebar");
+    let sidebar = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_git_update(
+        &mut workbench,
+        &state,
+        sidebar,
+        generation,
+        ResourceUpdateKind::Page,
+        vec![HostRequest::Action {
+            name: "git.open-comparison".into(),
+            argument: json!({ "side": "unstaged", "path": &target.path }),
+        }],
+        None,
+    );
+    let [earlier] = comparison_reads(&workbench).try_into().unwrap();
+    let written = index_snapshot(&target.path, "written", "staged\n");
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id: pane.buffer_id,
+                sequence: *sequence,
+                version: *version,
+                index: written.index.clone(),
+                text: written.text.clone(),
+            },
+            &state,
+        )
+        .unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &earlier,
+        pane.buffer_id,
+        baseline("late", "stale\n"),
+    );
+    let [retried] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!((retried.0, &retried.3), (sidebar, target));
+    assert!(retried.1 > earlier.1);
+
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "diff.apply-selection");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id, request, .. }]
-            if *buffer_id == pane.buffer_id && request.index == fresh_baseline.index
+            if *buffer_id == pane.buffer_id && request.index == written.index
     ));
+}
+
+#[test]
+fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
+    let state = SessionSnapshot {
+        workspace_root: r"C:\repo".into(),
+        buffers: [(7, r"C:\repo\nested\review.txt"), (8, r"C:\repo\other.txt")]
+            .map(|(id, path)| zess_protocol::BufferSummary {
+                id,
+                kind: BufferKind::Text {
+                    path: Some(path.into()),
+                },
+                modified: false,
+                definition_supported: false,
+                diagnostics: None,
+            })
+            .into(),
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "git.sidebar",
+        "Toggle Git sidebar",
+        CommandImplementation::Native,
+    );
+    workbench.editor.set_catalog(registry.binding_catalog());
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["nested/review.txt"],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &read, 7, "before\n", "after\n");
+    project_frame_with_deletion(&mut workbench, &state, "before");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "quit");
+
+    let render_mark = |workbench: &mut Workbench| {
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        let (_, row) = hit(&frame, "after");
+        let column = u16::try_from(workbench.editor_area(frame.width, frame.height).x)
+            .expect("the editor area begins within the terminal width");
+        assert_eq!(span_at(&frame, column, row).style, "diff.added.gutter");
+        assert!(comparison_reads(workbench).is_empty());
+    };
+    render_mark(&mut workbench);
+
+    command(&mut workbench, &state, "buffer-next");
+    workbench.render(&state, 100, 12).unwrap();
+    let [other] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(other.3.path, "other.txt");
+    command(&mut workbench, &state, "buffer-previous");
+    render_mark(&mut workbench);
+
+    command(&mut workbench, &state, "vsplit");
+    command(&mut workbench, &state, "buffer-next");
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 2);
+    render_mark(&mut workbench);
+
+    let baseline = GitComparison::Unstaged {
+        target: other.3.clone(),
+        baseline: index_snapshot(&other.3.path, "other", "old other\n"),
+    };
+    publish_comparison(&mut workbench, &state, &other, 8, baseline.clone());
+    publish_git_update(
+        &mut workbench,
+        &state,
+        other.0,
+        other.1,
+        ResourceUpdateKind::Page,
+        vec![HostRequest::Action {
+            name: "git.refresh-gutter".into(),
+            argument: Value::Null,
+        }],
+        None,
+    );
+    let [active] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(active.3.path, "other.txt");
+    publish_comparison(&mut workbench, &state, &active, 8, baseline);
+    let [inactive] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(inactive.3.path, "nested/review.txt");
 }
 
 #[test]
