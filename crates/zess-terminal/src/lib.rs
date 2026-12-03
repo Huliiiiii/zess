@@ -1448,6 +1448,39 @@ impl Detach {
     }
 }
 
+enum OfflineExit {
+    Quit,
+    StopServer,
+}
+
+impl OfflineExit {
+    fn for_action(
+        action: &CommandAction,
+        workbench: &workbench::Workbench,
+        state: &zess_protocol::SessionSnapshot,
+    ) -> Option<Self> {
+        let CommandAction::Request {
+            target,
+            request: HostRequest::Action { name, .. },
+        } = action
+        else {
+            return None;
+        };
+        match name.as_str() {
+            "exit" => Some(Self::StopServer),
+            "quit" => match target {
+                CommandTarget::View { buffer_id, .. } | CommandTarget::Document { buffer_id }
+                    if workbench.is_last_document_pane(*buffer_id, state) =>
+                {
+                    Some(Self::Quit)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 struct EmbeddedSessionMenu {
     layer: session_menu::SessionManagerLayer,
     presented: Option<Frame>,
@@ -2782,6 +2815,24 @@ fn run_client<C: Clipboard>(
             Ok(next) => {
                 for effect in next {
                     if !synchronized && let workbench::Effect::Command(action) = &effect {
+                        if let Some(exit) = OfflineExit::for_action(action, &workbench, state) {
+                            if let Some(notice) = workbench.offline_leave_notice(state) {
+                                ui.notice = Some(notice);
+                            } else if !ui.commands.is_empty() || !ledger.operations.is_empty() {
+                                ui.notice = Some(
+                                    "Workspace unavailable; reconnect to resolve pending commands before leaving"
+                                        .into(),
+                                );
+                            } else {
+                                match exit {
+                                    OfflineExit::Quit => return Ok(None),
+                                    OfflineExit::StopServer => anyhow::bail!(
+                                        "Workspace unavailable; the client exited and the server stop was not requested"
+                                    ),
+                                }
+                            }
+                            continue;
+                        }
                         let reason = "Workspace unavailable; command was not submitted";
                         OperationCompletion::for_action(action).not_submitted(
                             &mut workbench,

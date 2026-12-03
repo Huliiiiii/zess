@@ -895,6 +895,15 @@ impl Workbench {
             && self.discarding_scratch.is_empty()
     }
 
+    pub(super) fn offline_leave_notice(&self, state: &SessionSnapshot) -> Option<String> {
+        self.leave_notice(state).or_else(|| {
+            (!self.detach_synchronized() || self.draft.is_some()).then(|| {
+                "Workspace unavailable; reconnect to synchronize pending changes before leaving"
+                    .into()
+            })
+        })
+    }
+
     pub(super) fn set_pages_available(&mut self, available: bool) {
         self.pages.set_files_available(available);
         if let Some(git) = &mut self.git {
