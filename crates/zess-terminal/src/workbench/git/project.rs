@@ -3,7 +3,9 @@ use std::{
     time::Instant,
 };
 
-use zess_plugin::{HunkMotion, StatusContent, StatusContext, StatusPosition};
+use zess_plugin::{
+    HunkMotion, ProjectDiffFoldCommand, StatusContent, StatusContext, StatusPosition,
+};
 use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 
 use super::*;
@@ -76,6 +78,7 @@ pub(super) struct ProjectDiff {
     top: SectionPosition,
     direction: ScrollDirection,
     layout: Layout,
+    folds_open: bool,
     area: Option<PreviewArea>,
     // The cursor can stay away from the viewport while reading with the mouse wheel.
     cursor: Option<SectionPosition>,
@@ -98,6 +101,7 @@ impl ProjectDiff {
             top: SectionPosition::default(),
             direction: ScrollDirection::Down,
             layout: Layout::Unified,
+            folds_open: false,
             area: None,
             cursor: None,
             enter_row: None,
@@ -321,6 +325,43 @@ impl ProjectDiff {
 
     pub(super) fn toggle_layout(&mut self) {
         self.layout.toggle();
+        self.cursor = None;
+    }
+
+    pub(super) fn fold_command(
+        &mut self,
+        command: ProjectDiffFoldCommand,
+        documents: &mut Documents,
+    ) {
+        use ProjectDiffFoldCommand::*;
+
+        let layout = self.effective_layout();
+        let top = self.top.row.checked_sub(1).and_then(|row| {
+            self.editor(self.top.file)
+                .map(|editor| editor.section_unfolded_row(documents, layout, row))
+        });
+        if matches!(command, OpenAll | CloseAll) {
+            let open = matches!(command, OpenAll);
+            self.folds_open = open;
+            for cache in self.sections.values_mut() {
+                if let Ok(editor) = &mut cache.content {
+                    editor.set_section_folds_open(open);
+                }
+            }
+            if let Some(editor) = self.active_editor_mut() {
+                editor.take_hunk_count(documents);
+                if !open {
+                    editor.keep_section_cursor_on_fold(documents, layout);
+                }
+            }
+        } else if let Some(editor) = self.active_editor_mut() {
+            editor.section_fold_command(documents, layout, command);
+        }
+        if let Some(top) = top
+            && let Some(editor) = self.editor(self.top.file)
+        {
+            self.top.row = 1 + editor.section_display_row(documents, layout, top);
+        }
         self.cursor = None;
     }
 
@@ -1255,10 +1296,11 @@ impl Workbench {
             }
             GitComparisonOutcome::Symbol { .. } => return,
         };
-        if let Ok(editor) = &mut content
-            && let Some(lines) = comparison_lines
-        {
-            editor.share_comparison_lines(lines);
+        if let Ok(editor) = &mut content {
+            editor.sync_section_fold_default(project.folds_open);
+            if let Some(lines) = comparison_lines {
+                editor.share_comparison_lines(lines);
+            }
         }
         project.sections.insert(
             key,

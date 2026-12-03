@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use anyhow::Result;
 use serde_json::Value;
-use zess_plugin::{HostRequest, HunkMotion};
+use zess_plugin::{HostRequest, HunkMotion, ProjectDiffFoldCommand};
 use zess_services::NativeServices;
 
 use zess_plugin::{BufferPluginHandle, PluginRegistrar};
@@ -378,6 +378,11 @@ impl BuiltinPlugins {
             ),
         ] {
             register_renamed_action(registry, command, action, description);
+        }
+        for fold in ProjectDiffFoldCommand::ALL {
+            let command = fold.command_id();
+            register_renamed_action(registry, &command, &fold.action_id(), fold.description());
+            registry.binding("git-project-diff", "normal", &fold.keys(), &command);
         }
         for mode in ["normal", "select"] {
             registry.binding(

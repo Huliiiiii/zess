@@ -7,7 +7,7 @@ use zess_git::{
 };
 use zess_plugin::{
     CommandImplementation, HunkMotion, ItemSelection, PluginOutput, PluginRegistrar,
-    PreviewContent, PreviewLayout, PreviewPane, Registry,
+    PreviewContent, PreviewLayout, PreviewPane, ProjectDiffFoldCommand, Registry,
 };
 use zess_protocol::{
     ClientMessage,
@@ -377,6 +377,18 @@ fn text_bindings(workbench: &mut Workbench) {
         "Open outline buffer",
         CommandImplementation::External(()),
     );
+    for fold in ProjectDiffFoldCommand::ALL {
+        let command = fold.command_id();
+        registry.command(
+            &command,
+            fold.description(),
+            HostRequest::Action {
+                name: fold.action_id(),
+                argument: Value::Null,
+            },
+        );
+        registry.binding("git-project-diff", "normal", &fold.keys(), &command);
+    }
     for (command, action) in [
         ("git.project-diff.symbols", "git-project-symbols"),
         ("git.project-diff.symbols.open", "git-project-symbols.open"),
@@ -1249,7 +1261,7 @@ fn selecting_project_diff_files_reuses_or_supersedes_pending_prefetch() {
     );
 }
 
-fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {
+fn open_project_diff_for(files: &[&str]) -> (Workbench, SessionSnapshot) {
     let state = SessionSnapshot {
         editor_options: zess_plugin::EditorOptions {
             mouse: true,
@@ -1277,8 +1289,13 @@ fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {
         subscription,
         generation,
         DiffSide::Unstaged,
-        &["review.txt"],
+        files,
     );
+    (workbench, state)
+}
+
+fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {
+    let (mut workbench, state) = open_project_diff_for(&["review.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     let context: String = (1..=18)
         .map(|line| format!("context {line:02}\n"))
@@ -1298,7 +1315,7 @@ fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {
 }
 
 fn assert_fold_marker(workbench: &Workbench, frame: &Frame) -> u16 {
-    let (column, row) = hit(frame, "▸");
+    let (column, row) = hit(frame, "+");
     assert_eq!(
         usize::from(column),
         workbench.editor_area(frame.width, frame.height).x
@@ -1309,7 +1326,7 @@ fn assert_fold_marker(workbench: &Workbench, frame: &Frame) -> u16 {
         .iter()
         .map(|span| span.text.as_str())
         .collect();
-    assert!(text.split_once('▸').unwrap().1.trim().is_empty());
+    assert!(text.split_once('+').unwrap().1.trim().is_empty());
     row
 }
 
@@ -1351,7 +1368,7 @@ fn project_diff_opens_the_worktree_at_the_focused_baseline_line() {
 fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
     let (mut workbench, state) = show_folded_project_diff();
     let previous = workbench.render(&state, 100, 12).unwrap();
-    hit(&previous, "▸");
+    assert_fold_marker(&workbench, &previous);
     let pane = workbench.active_pane().unwrap();
 
     workbench.key("l", &state, 100).unwrap();
@@ -1368,7 +1385,8 @@ fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
         workbench.documents.position(pane.buffer_id, pane.view_id),
         Some((18, 1))
     );
-    hit(&workbench.render(&state, 100, 12).unwrap(), "▸");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_fold_marker(&workbench, &frame);
 
     workbench.key("v", &state, 100).unwrap();
     command(&mut workbench, &state, "text.count-2");
@@ -1380,7 +1398,8 @@ fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
         .selections(pane.view_id);
     assert_eq!((selections[0].row, selections[0].column), (4, 1));
     assert_eq!(selections[0].anchor_row, 18);
-    hit(&workbench.render(&state, 100, 12).unwrap(), "▸");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_fold_marker(&workbench, &frame);
 }
 
 #[test]
@@ -1421,7 +1440,7 @@ fn clicking_a_project_diff_fold_reveals_the_unchanged_source_lines() {
         )
         .unwrap();
     let split = workbench.render(&state, 100, 12).unwrap();
-    mouse(&mut workbench, &state, &split, MouseKind::Press, "▸");
+    mouse(&mut workbench, &state, &split, MouseKind::Press, "+");
     let expanded = workbench.render(&state, 100, 12).unwrap();
     hit(&expanded, "context 04");
     let (column, _) = hit(&expanded, "context 05");
@@ -1432,7 +1451,7 @@ fn clicking_a_project_diff_fold_reveals_the_unchanged_source_lines() {
             .rows
             .iter()
             .flat_map(|row| &row.spans)
-            .any(|span| span.text.contains('▸'))
+            .any(|span| span.text == "+" && span.style == "linenr")
     );
 
     mouse(
@@ -1455,10 +1474,122 @@ fn a_project_diff_fold_remains_clickable_when_the_gutter_has_no_line_numbers() {
     let (mut workbench, state) = show_folded_project_diff();
     let narrow = workbench.render(&state, 4, 12).unwrap();
     assert_fold_marker(&workbench, &narrow);
-    mouse(&mut workbench, &state, &narrow, MouseKind::Press, "▸");
+    mouse(&mut workbench, &state, &narrow, MouseKind::Press, "+");
 
     let expanded = workbench.render(&state, 100, 12).unwrap();
     hit(&expanded, "context 04");
+}
+
+#[test]
+fn project_diff_fold_keys_act_on_the_focused_fold_and_preserve_its_source_position() {
+    let (mut workbench, state) = open_project_diff_for(&["review.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let first: String = (1..=18).map(|line| format!("first {line:02}\n")).collect();
+    let second: String = (1..=18).map(|line| format!("second {line:02}\n")).collect();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        &format!("old opening\n{first}old middle\n{second}old closing"),
+        &format!("new opening\n{first}new middle\n{second}new closing"),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old opening");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    let pane = workbench.active_pane().unwrap();
+
+    for key in ["z", "j", "z", "j"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let frame = workbench.render(&state, 100, 48).unwrap();
+    assert_eq!(frame.cursor.unwrap().1, hit(&frame, "second 03").1 + 1);
+    for key in ["z", "o", "j", "l"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let expanded = workbench.render(&state, 100, 48).unwrap();
+    hit(&expanded, "second 04");
+    assert_eq!(
+        assert_fold_marker(&workbench, &expanded),
+        hit(&expanded, "first 03").1 + 1
+    );
+    let source_position = workbench.documents.position(pane.buffer_id, pane.view_id);
+
+    for key in ["z", "c"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let closed = workbench.render(&state, 100, 48).unwrap();
+    assert_eq!(closed.cursor.unwrap().1, hit(&closed, "second 03").1 + 1);
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        source_position
+    );
+    for key in ["z", "a", "z", "k", "z", "a"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let opened = workbench.render(&state, 100, 48).unwrap();
+    hit(&opened, "first 04");
+    hit(&opened, "second 04");
+}
+
+#[test]
+fn project_diff_fold_all_keys_apply_to_files_loaded_after_the_command() {
+    let (mut workbench, state) = open_project_diff_for(&["first.txt", "second.txt", "third.txt"]);
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    let context: String = (1..=18)
+        .map(|line| format!("context {line:02}\n"))
+        .collect();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &first,
+        7,
+        &format!("first old\n{context}first old end"),
+        &format!("first new\n{context}first new end"),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "first old");
+    workbench.render(&state, 100, 48).unwrap();
+    let [second] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(second.3.path, "second.txt");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    for key in ["z", "R"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let later: String = (1..=18).map(|line| format!("later {line:02}\n")).collect();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &second,
+        8,
+        &format!("second old\n{later}second old end"),
+        &format!("second new\n{later}second new end"),
+    );
+    let opened = project_frame_with_deletion_at_height(&mut workbench, &state, "second old", 60);
+    hit(&opened, "context 04");
+    hit(&opened, "later 04");
+
+    for key in ["z", "M"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let [third] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(third.3.path, "third.txt");
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &third,
+        9,
+        &format!("third old\n{context}third old end"),
+        &format!("third new\n{context}third new end"),
+    );
+    let closed = project_frame_with_deletion_at_height(&mut workbench, &state, "third old", 48);
+    assert_eq!(
+        closed
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .filter(|span| span.text == "+" && span.style == "linenr")
+            .count(),
+        3,
+    );
 }
 
 #[test]
