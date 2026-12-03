@@ -18,7 +18,7 @@ use zess_git::{
 use zess_plugin::{
     BufferId, HostRequest, Navigation, OperationCompletion, OperationResult, PageNavigationSource,
     PluginInput, PluginOutput, PreviewContent, PreviewLayout, PreviewPane, QueryWatch,
-    SnapshotPresentation, ViewId,
+    SnapshotPresentation, ViewId, compare_file_paths,
 };
 use zess_services::{QueryRequest, QueryResult};
 use zess_ui::{ColumnAlignment, Display, DisplayRow};
@@ -327,7 +327,8 @@ impl TreeNode {
             TreeNodeKind::Directory { path, .. } => path,
             TreeNodeKind::File(file) => file.path(),
         };
-        file.cmp(&other_file).then(path.cmp(other_path))
+        file.cmp(&other_file)
+            .then_with(|| compare_file_paths(path, other_path))
     }
 }
 
@@ -659,6 +660,27 @@ impl GitTree {
         let mut rows = Vec::new();
         visit(self, &self.roots, &mut rows);
         rows
+    }
+
+    fn sidebar_file_near(&self, path: &str, side: DiffSide) -> Option<String> {
+        let target = sidebar_id(side, path);
+        if self.nodes.contains_key(&target) {
+            return Some(target);
+        }
+        let files = || {
+            self.nodes.keys().filter_map(|id| {
+                let (_, path) = sidebar_file(id)?;
+                Some((id, path))
+            })
+        };
+        let compare = |(_, left): &(&String, &str), (_, right): &(&String, &str)| {
+            compare_file_paths(left, right)
+        };
+        files()
+            .filter(|(_, candidate)| compare_file_paths(candidate, path).is_ge())
+            .min_by(compare)
+            .or_else(|| files().max_by(compare))
+            .map(|(id, _)| id.clone())
     }
 
     fn reveal(&mut self, id: &str) {
@@ -1865,20 +1887,7 @@ impl BufferPlugin for Git {
                 && old_side != side
                 && let Some((_, path)) = primary.and_then(sidebar_file)
             {
-                let target = sidebar_id(side, path);
-                let id = view
-                    .tree
-                    .nodes
-                    .range(target..)
-                    .map(|(id, _)| id)
-                    .find(|id| sidebar_file(id).is_some())
-                    .or_else(|| {
-                        view.tree
-                            .nodes
-                            .keys()
-                            .rfind(|id| sidebar_file(id).is_some())
-                    })
-                    .cloned();
+                let id = view.tree.sidebar_file_near(path, side);
                 if let Some(id) = &id {
                     view.tree.reveal(id);
                 }

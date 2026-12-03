@@ -322,6 +322,7 @@ impl FindSession {
         show_ignored: bool,
         output: &mut PluginOutput,
     ) -> Result<()> {
+        let previous_len = self.traversal.entries.len();
         let mut complete = Vec::new();
         for (path, task) in &mut self.traversal.tasks {
             match task.poll() {
@@ -365,7 +366,11 @@ impl FindSession {
             self.traversal.visited.insert(path.clone());
             self.traversal.tasks.insert(path, task);
         }
-        self.traversal.entries.sort_by(|a, b| a.path.cmp(&b.path));
+        if self.traversal.entries.len() != previous_len {
+            self.traversal
+                .entries
+                .sort_by(|a, b| zess_plugin::compare_file_paths(&a.path, &b.path));
+        }
         Ok(())
     }
 

@@ -54,6 +54,87 @@ fn sidebar_colors_each_file_by_its_status_in_that_section() {
 }
 
 #[test]
+fn sidebar_orders_flat_paths_and_tree_siblings_naturally() {
+    let mut tree = GitTree::default();
+    for (mode, expected) in [
+        (
+            ViewMode::Flat,
+            &[
+                "unstaged:.env2",
+                "unstaged:.env10",
+                "unstaged:Readme",
+                "unstaged:SRC2/Case2",
+                "unstaged:SRC2/case2",
+                "unstaged:SRC2/File2",
+                "unstaged:SRC2/file02",
+                "unstaged:SRC2/FILE10",
+                "unstaged:src10/file1",
+            ][..],
+        ),
+        (
+            ViewMode::Tree,
+            &[
+                "directory:SRC2",
+                "unstaged:SRC2/Case2",
+                "unstaged:SRC2/case2",
+                "unstaged:SRC2/File2",
+                "unstaged:SRC2/file02",
+                "unstaged:SRC2/FILE10",
+                "directory:src10",
+                "unstaged:src10/file1",
+                "unstaged:.env2",
+                "unstaged:.env10",
+                "unstaged:Readme",
+            ][..],
+        ),
+    ] {
+        let files = [
+            ("SRC2/FILE10", "M"),
+            ("Readme", "M"),
+            (".env10", "M"),
+            ("SRC2/File2", "?"),
+            ("src10/file1", "M"),
+            ("SRC2/file02", "M"),
+            (".env2", "?"),
+            ("SRC2/case2", "M"),
+            ("SRC2/Case2", "M"),
+        ]
+        .into_iter()
+        .map(|(path, worktree)| {
+            TreeFile::Changed(GitEntry {
+                path: path.into(),
+                original_path: None,
+                index: " ".into(),
+                worktree: worktree.into(),
+                untracked: worktree == "?",
+                line_stats: None,
+            })
+        })
+        .collect();
+        tree.rebuild(
+            files,
+            mode,
+            Some(DiffSide::Unstaged),
+            1,
+            &Filter::default(),
+            LineCountState::Ready,
+        );
+        assert_eq!(
+            tree.rows()
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            tree.sidebar_file_near("SRC2/file9", DiffSide::Unstaged)
+                .as_deref(),
+            Some("unstaged:SRC2/FILE10")
+        );
+    }
+}
+
+#[test]
 fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_layouts() {
     let services = std::rc::Rc::new(std::cell::RefCell::new(
         zess_services::NativeServices::new(std::env::current_dir().unwrap()).unwrap(),

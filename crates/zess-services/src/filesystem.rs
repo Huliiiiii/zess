@@ -385,7 +385,7 @@ impl Workspace {
         entries.sort_by(|a, b| {
             (b.kind == DirectoryEntryKind::Directory)
                 .cmp(&(a.kind == DirectoryEntryKind::Directory))
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| zess_plugin::compare_file_paths(&a.name, &b.name))
         });
 
         cancellation.check()?;

@@ -14,6 +14,67 @@ fn type_text(session: &mut Session, text: &str) {
 }
 
 #[test]
+fn files_lists_names_naturally_and_recursive_find_orders_full_paths() {
+    let fixture = Fixture::new();
+    for directory in ["Zfolder2", "zfolder10"] {
+        fs::create_dir(fixture.0.join(directory)).unwrap();
+    }
+    for path in [
+        "Zfolder2/file10.txt",
+        "zfolder10/file2.txt",
+        ".env10",
+        ".env2",
+        "apple02.txt",
+        "Apple2.txt",
+        "apple10.txt",
+        "Banana.txt",
+        "chapter２.txt",
+        "chapter10.txt",
+    ] {
+        fs::write(fixture.0.join(path), path).unwrap();
+    }
+    let mut session = fixture.session(&[]);
+    session.command("files").unwrap();
+    settle(&mut session);
+    let view = session.client_state.focus;
+    assert_eq!(
+        session.client_state.views[&view].item_ids(),
+        [
+            "Zfolder2",
+            "zfolder10",
+            ".env2",
+            ".env10",
+            "Apple2.txt",
+            "apple02.txt",
+            "apple10.txt",
+            "Banana.txt",
+            "chapter２.txt",
+            "chapter10.txt",
+        ]
+    );
+
+    session.input("f");
+    session.input("A-r");
+    type_text(&mut session, ".*");
+    settle(&mut session);
+    assert_eq!(
+        session.client_state.views[&view].item_ids(),
+        [
+            ".env2",
+            ".env10",
+            "Apple2.txt",
+            "apple02.txt",
+            "apple10.txt",
+            "Banana.txt",
+            "chapter２.txt",
+            "chapter10.txt",
+            "Zfolder2/file10.txt",
+            "zfolder10/file2.txt",
+        ]
+    );
+}
+
+#[test]
 fn recursive_queries_match_file_paths_and_open_the_selected_match() {
     let fixture = Fixture::new();
     nested_files(&fixture);

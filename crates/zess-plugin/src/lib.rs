@@ -24,7 +24,7 @@ pub use buffer::{
 
 mod file_tree;
 pub use file_tree::{
-    FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, FileTreeRow,
+    FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, FileTreeRow, compare_file_paths,
     file_tree_parent, set_file_tree_expanded,
 };
 
