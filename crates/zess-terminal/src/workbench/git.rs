@@ -742,7 +742,7 @@ impl Workbench {
         }
     }
 
-    fn git_project_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
+    fn git_project_command(&mut self, name: &str) -> Result<bool> {
         let Some(pane) = self.active_pane() else {
             return Ok(false);
         };
@@ -752,21 +752,6 @@ impl Workbench {
         let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
         match name {
             "diff.toggle-text" | "preview.return" => {
-                self.close_git_comparison(pane);
-            }
-            "preview.open-source" => {
-                anyhow::ensure!(
-                    !project
-                        .active_editor()
-                        .is_some_and(DiffEditor::is_worktree_deleted),
-                    "Git worktree file is deleted"
-                );
-                if let Some((_, target)) = project.active_editor().and_then(DiffEditor::target) {
-                    effects.push(Effect::OpenDocument {
-                        view_id: pane.view_id,
-                        path: Some(target.path.clone()),
-                    });
-                }
                 self.close_git_comparison(pane);
             }
             "text.move-down" | "text.move-up"
@@ -1008,13 +993,27 @@ impl Workbench {
             return Ok(self.close_git_comparison(pane));
         }
         if self.git.as_ref().is_some_and(|git| git.project.is_some())
-            && self.git_project_command(name, effects)?
+            && self.git_project_command(name)?
         {
             return Ok(true);
         }
         let registers = self.documents.registers();
         let git = self.git.as_mut().unwrap();
         let subscription = git.pages.subscription();
+        if name == "preview.open-source" {
+            let editor = git
+                .active_editor()
+                .context("wait for the Git comparison to finish")?;
+            let (_, target) = editor
+                .target()
+                .context("Git comparison has no source file")?;
+            effects.push(Effect::OpenComparisonSource {
+                source: editor.pane,
+                path: target.path.clone(),
+                line: editor.source_line(&self.documents)?,
+            });
+            return Ok(true);
+        }
         let Some(comparison) = git.active_editor_mut() else {
             return Ok(false);
         };
@@ -1050,16 +1049,6 @@ impl Workbench {
             }
             "diff.toggle-text" | "preview.return" => {
                 let pane = comparison.pane;
-                self.close_git_comparison(pane);
-            }
-            "preview.open-source" => {
-                let pane = comparison.pane;
-                if let Some((DiffSide::Staged, target)) = comparison.target() {
-                    effects.push(Effect::OpenDocument {
-                        view_id: pane.view_id,
-                        path: Some(target.path.clone()),
-                    });
-                }
                 self.close_git_comparison(pane);
             }
             _ => {

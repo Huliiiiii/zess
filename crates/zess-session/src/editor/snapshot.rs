@@ -404,6 +404,19 @@ impl Session {
             CommandAction::OpenDocument { path } => self
                 .open_workspace_document(path.as_deref().map(Path::new))
                 .map(|buffer_id| CommandOutcome::DocumentOpened { buffer_id }),
+            CommandAction::OpenComparisonSource {
+                source_buffer_id,
+                path,
+                line,
+            } => self
+                .open_comparison_source(*source_buffer_id, path, *line)
+                .map(
+                    |(buffer_id, position, version)| CommandOutcome::DocumentLocationOpened {
+                        buffer_id,
+                        position: Some(position),
+                        version,
+                    },
+                ),
             CommandAction::GotoDefinition {
                 buffer_id,
                 row,

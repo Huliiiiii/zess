@@ -623,7 +623,7 @@ impl BuiltinPlugins {
         registry.binding(
             "git-diff-editor",
             "normal",
-            &["g", "f"],
+            &["g", "space"],
             "preview.open-source",
         );
         for (keys, command) in [
@@ -642,7 +642,7 @@ impl BuiltinPlugins {
             (vec!["C-d"], "diff.page-half-down"),
             (vec!["C-u"], "diff.page-half-up"),
             (vec!["e"], "diff.edit-source"),
-            (vec!["g", "f"], "preview.open-source"),
+            (vec!["g", "space"], "preview.open-source"),
             (vec!["}"], HunkMotion::Next.id()),
             (vec!["{"], HunkMotion::Previous.id()),
             (vec!["Esc"], "diff.cancel-range-selection"),

@@ -368,7 +368,7 @@ fn historical_diff_source_opens_the_complete_readonly_blob_from_that_commit() {
     session.input("Enter");
     settle(&mut session);
     assert_ne!(session.client_state.focus, source);
-    for key in ["g", "f"] {
+    for key in ["g", "space"] {
         session.input(key);
     }
     settle(&mut session);

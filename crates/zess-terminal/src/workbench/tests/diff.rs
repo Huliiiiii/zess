@@ -420,6 +420,11 @@ fn text_bindings(workbench: &mut Workbench) {
             ("diff-text", &["space", "t"][..], "diff.toggle-text"),
             (
                 "git-diff-editor",
+                &["g", "space"][..],
+                "preview.open-source",
+            ),
+            (
+                "git-diff-editor",
                 &["space", "a"][..],
                 "diff.apply-selection",
             ),
@@ -1318,6 +1323,40 @@ fn assert_fold_marker(workbench: &Workbench, frame: &Frame) -> u16 {
         .collect();
     assert!(text.split_once('▸').unwrap().1.trim().is_empty());
     row
+}
+
+#[test]
+fn project_diff_opens_the_worktree_at_the_focused_baseline_line() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "old opening",
+    );
+    let source = workbench.active_pane().unwrap();
+    command(&mut workbench, &state, "text.count-1");
+    command(&mut workbench, &state, "text.count-7");
+    command(&mut workbench, &state, "text.goto-file-start");
+    let (baseline, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(
+        baseline
+            .view(crate::pages::live_diff::BASELINE_VIEW)
+            .cursor()
+            .0,
+        16
+    );
+
+    assert!(workbench.key("g", &state, 100).unwrap().is_empty());
+    let effects = workbench.key("space", &state, 100).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenComparisonSource { source: actual, path, line: 17 }]
+            if *actual == source && path == "review.txt"
+    ));
+    assert!(workbench.active_git_project());
 }
 
 #[test]

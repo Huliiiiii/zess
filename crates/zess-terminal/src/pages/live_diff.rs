@@ -428,8 +428,30 @@ impl Editor {
         self.baseline_focused.then_some(&self.index)
     }
 
-    pub(crate) fn is_worktree_deleted(&self) -> bool {
+    pub(crate) const fn is_worktree_deleted(&self) -> bool {
         matches!(self.source, Source::WorktreeDeletion(_))
+    }
+
+    pub(crate) fn source_line(&self, documents: &Documents) -> Result<usize> {
+        ensure!(!self.is_worktree_deleted(), "Git worktree file is deleted");
+        let document = documents
+            .text(self.pane.buffer_id)
+            .context("wait for the Git comparison to finish")?;
+        if self.baseline_focused {
+            ensure!(
+                self.compared_version == Some(document.version()),
+                "wait for the Git comparison to finish"
+            );
+            let line = self.index.view(BASELINE_VIEW).cursor().0;
+            return Ok(LineChange::map_old_line(
+                self.changes.iter().map(|change| &change.lines),
+                line,
+            ));
+        }
+        documents
+            .position(self.pane.buffer_id, self.pane.view_id)
+            .map(|(row, _)| row)
+            .context("wait for the Git comparison to finish")
     }
 
     pub(crate) fn active_baseline_mut(&mut self) -> Option<&mut TextBuffer> {

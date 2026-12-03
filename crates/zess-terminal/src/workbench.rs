@@ -41,9 +41,23 @@ mod tests;
 
 pub(super) enum Effect {
     Command(CommandAction),
-    OpenDocument { view_id: u64, path: Option<String> },
-    ClipboardRead { id: u64, primary: bool },
-    ClipboardWrite { primary: bool, text: String },
+    OpenDocument {
+        view_id: u64,
+        path: Option<String>,
+    },
+    OpenComparisonSource {
+        source: DocumentPane,
+        path: String,
+        line: usize,
+    },
+    ClipboardRead {
+        id: u64,
+        primary: bool,
+    },
+    ClipboardWrite {
+        primary: bool,
+        text: String,
+    },
     Notice(String),
     OpenSessionManager,
 }
@@ -72,7 +86,7 @@ enum PromptTarget {
     },
 }
 
-struct DefinitionJump {
+struct DocumentJump {
     pane: DocumentPane,
     position: usize,
     version: u64,
@@ -100,7 +114,7 @@ pub(super) struct Workbench {
     discarding_scratch: BTreeMap<u64, u64>,
     page_document: Option<DocumentLayer>,
     initial_lines: BTreeMap<(u64, u64), usize>,
-    definition_jump: Option<DefinitionJump>,
+    document_jump: Option<DocumentJump>,
     prompt: Option<PromptTarget>,
     clipboard: Option<(TextTarget, ClipboardRead)>,
     draft: Option<Draft>,
@@ -262,7 +276,7 @@ impl Workbench {
             let kind = self.pages.kind().unwrap_or(scope);
             let mut scopes = vec!["global".into()];
             if kind == "preview-items" {
-                scopes.extend(["data".into(), "preview".into()]);
+                scopes.extend(["data".into(), "preview-source".into(), "preview".into()]);
             } else if kind == "diff-text" {
                 scopes.extend(["text".into(), "preview".into()]);
                 if scope != kind {
@@ -273,6 +287,9 @@ impl Workbench {
             } else if matches!(kind, "diff" | "preview" | "preview-rows") {
                 if kind == "preview" {
                     scopes.push("text".into());
+                }
+                if kind != "diff" {
+                    scopes.push("preview-source".into());
                 }
                 scopes.push("preview".into());
             } else {
@@ -608,8 +625,8 @@ impl Workbench {
         Ok(())
     }
 
-    pub(super) fn workspace_view_ready(&self) -> bool {
-        self.positions.is_empty() && self.initial_lines.is_empty() && self.definition_jump.is_none()
+    pub(super) const fn workspace_view_ready(&self) -> bool {
+        self.positions.is_empty() && self.initial_lines.is_empty() && self.document_jump.is_none()
     }
 
     pub(super) fn workspace_view(&self, state: &SessionSnapshot) -> WorkspaceView {
@@ -732,8 +749,8 @@ impl Workbench {
         self.discard_unused_scratch(previous.buffer_id, buffer_id, state)
     }
 
-    fn apply_definition_jump(&mut self, state: &SessionSnapshot) -> Result<()> {
-        let Some(jump) = self.definition_jump.take() else {
+    fn apply_document_jump(&mut self, state: &SessionSnapshot) -> Result<()> {
+        let Some(jump) = self.document_jump.take() else {
             return Ok(());
         };
         if self.active_document(state) != Some(jump.pane) {
@@ -748,9 +765,35 @@ impl Workbench {
                 })?;
             }
             Some(version) if version > jump.version => {}
-            _ => self.definition_jump = Some(jump),
+            _ => self.document_jump = Some(jump),
         }
         Ok(())
+    }
+
+    pub(super) fn document_location_opened(
+        &mut self,
+        source: DocumentPane,
+        buffer_id: u64,
+        position: Option<usize>,
+        version: u64,
+        state: &SessionSnapshot,
+    ) -> Result<Option<Effect>> {
+        if self.active_pane() != Some(source) {
+            return Ok(None);
+        }
+        let effect = self.document_opened(source.view_id, buffer_id, state);
+        if let Some(position) = position {
+            self.document_jump = Some(DocumentJump {
+                pane: DocumentPane {
+                    buffer_id,
+                    view_id: source.view_id,
+                },
+                position,
+                version,
+            });
+            self.apply_document_jump(state)?;
+        }
+        Ok(effect)
     }
 
     pub(super) fn definition_found(
@@ -780,17 +823,17 @@ impl Workbench {
             buffer_id,
             view_id: source.view_id,
         };
-        self.definition_jump = Some(DefinitionJump {
+        self.document_jump = Some(DocumentJump {
             pane,
             position,
             version,
         });
-        self.apply_definition_jump(state)?;
+        self.apply_document_jump(state)?;
         Ok(effect)
     }
 
-    pub(super) fn cancel_definition_jump(&mut self) {
-        self.definition_jump = None;
+    pub(super) const fn cancel_document_jump(&mut self) {
+        self.document_jump = None;
     }
 
     pub(super) fn scratch_discard_result(&mut self, buffer_id: u64) {
@@ -835,7 +878,7 @@ impl Workbench {
     }
 
     pub(super) fn reconnect(&mut self) {
-        self.cancel_definition_jump();
+        self.cancel_document_jump();
         self.documents.reconnect();
         self.pages.clear_cache();
         if matches!(
@@ -927,7 +970,7 @@ impl Workbench {
         }
         self.activate_git_project();
         self.finish_git_project_symbol(&mut effects);
-        self.apply_definition_jump(state)?;
+        self.apply_document_jump(state)?;
         if let Some(pane) = close
             && (self.pages.live_document() == Some(pane)
                 || self

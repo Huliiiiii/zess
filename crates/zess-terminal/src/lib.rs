@@ -655,6 +655,9 @@ enum OperationCompletion {
     OpenDocument {
         view_id: u64,
     },
+    DocumentLocationOpened {
+        source: zess_protocol::workspace_view::DocumentPane,
+    },
     DiscardScratch {
         buffer_id: u64,
     },
@@ -714,7 +717,8 @@ impl OperationCompletion {
             | Self::PageCommand
             | Self::Definition
             | Self::WorkspaceAction { .. }
-            | Self::OpenDocument { .. } => {}
+            | Self::OpenDocument { .. }
+            | Self::DocumentLocationOpened { .. } => {}
         }
     }
 }
@@ -917,6 +921,9 @@ impl QueuedCommand {
             | CommandAction::DiscardScratch { buffer_id, .. }
             | CommandAction::GotoDefinition { buffer_id, .. }
             | CommandAction::Save { buffer_id, .. } => CommandScope::Document(*buffer_id),
+            CommandAction::OpenComparisonSource {
+                source_buffer_id, ..
+            } => CommandScope::Document(*source_buffer_id),
             CommandAction::Observe {
                 source: EventSource::Page { .. },
                 ..
@@ -1899,6 +1906,7 @@ fn run_client<C: Clipboard>(
                                 if matches!(
                                     operation.completion,
                                     OperationCompletion::OpenDocument { .. }
+                                        | OperationCompletion::DocumentLocationOpened { .. }
                                         | OperationCompletion::DiscardScratch { .. }
                                         | OperationCompletion::PageCommand
                                         | OperationCompletion::Definition
@@ -2050,6 +2058,7 @@ fn run_client<C: Clipboard>(
                             zess_protocol::OperationResult::Completed {
                                 outcome:
                                     zess_protocol::CommandOutcome::DocumentOpened { .. }
+                                    | zess_protocol::CommandOutcome::DocumentLocationOpened { .. }
                                     | zess_protocol::CommandOutcome::DefinitionFound { .. }
                                     | zess_protocol::CommandOutcome::ScratchDiscarded { .. }
                                     | zess_protocol::CommandOutcome::PageApplied { .. },
@@ -2092,6 +2101,29 @@ fn run_client<C: Clipboard>(
                                                     *buffer_id,
                                                     &state.state,
                                                 ));
+                                                ui.dirty = true;
+                                            }
+                                        }
+                                        OperationCompletion::DocumentLocationOpened { source } => {
+                                            if operation.interaction == interaction
+                                                && let (
+                                                    CommandOutcome::DocumentLocationOpened {
+                                                        buffer_id,
+                                                        position,
+                                                        version,
+                                                    },
+                                                    Some(state),
+                                                ) = (&outcome, &remote_state)
+                                            {
+                                                effects.extend(
+                                                    workbench.document_location_opened(
+                                                        source,
+                                                        *buffer_id,
+                                                        *position,
+                                                        *version,
+                                                        &state.state,
+                                                    )?,
+                                                );
                                                 ui.dirty = true;
                                             }
                                         }
@@ -2228,7 +2260,8 @@ fn run_client<C: Clipboard>(
                                         OperationCompletion::None
                                         | OperationCompletion::PageCommand
                                         | OperationCompletion::Definition
-                                        | OperationCompletion::OpenDocument { .. } => {}
+                                        | OperationCompletion::OpenDocument { .. }
+                                        | OperationCompletion::DocumentLocationOpened { .. } => {}
                                     }
                                     ui.notice = Some(reason.into());
                                     ui.dirty = true;
@@ -2342,7 +2375,10 @@ fn run_client<C: Clipboard>(
                         ui.notice = Some(reason.into());
                     }
                 }
-                workbench::Effect::OpenDocument { .. } if !synchronized => {
+                workbench::Effect::OpenDocument { .. }
+                | workbench::Effect::OpenComparisonSource { .. }
+                    if !synchronized =>
+                {
                     ui.notice = Some("Workspace unavailable; command was not submitted".into());
                 }
                 workbench::Effect::OpenDocument { view_id, path } => {
@@ -2354,6 +2390,21 @@ fn run_client<C: Clipboard>(
                             .context("command before attach")?,
                         action: CommandAction::OpenDocument { path },
                         completion: OperationCompletion::OpenDocument { view_id },
+                    });
+                }
+                workbench::Effect::OpenComparisonSource { source, path, line } => {
+                    ui.commands.push_back(QueuedCommand {
+                        interaction,
+                        server_instance: ledger
+                            .server_instance
+                            .clone()
+                            .context("command before attach")?,
+                        action: CommandAction::OpenComparisonSource {
+                            source_buffer_id: source.buffer_id,
+                            path,
+                            line,
+                        },
+                        completion: OperationCompletion::DocumentLocationOpened { source },
                     });
                 }
                 workbench::Effect::ClipboardRead { id, primary } => {
@@ -2667,7 +2718,7 @@ fn run_client<C: Clipboard>(
             _ => continue,
         };
         interaction = interaction.wrapping_add(1);
-        workbench.cancel_definition_jump();
+        workbench.cancel_document_jump();
         match result {
             Ok(next) => {
                 for effect in next {

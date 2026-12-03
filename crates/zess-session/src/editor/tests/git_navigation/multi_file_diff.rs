@@ -207,7 +207,7 @@ fn a_historical_directory_opens_the_selected_second_file_blob() {
     assert_eq!(session.client_state.views.parent(layer), Some(preview));
     session.command("quit").unwrap();
     assert_eq!(session.client_state.focus, preview);
-    for key in ["g", "f"] {
+    for key in ["g", "space"] {
         session.input(key);
     }
     settle(&mut session);
@@ -407,7 +407,7 @@ fn a_split_diff_opens_its_selected_worktree_file_in_an_editor() {
     );
     session.command("quit").unwrap();
     assert_eq!(session.client_state.focus, independent);
-    for key in ["g", "f"] {
+    for key in ["g", "space"] {
         session.input(key);
     }
     assert_eq!(session.client_state.focus, independent);
@@ -530,7 +530,7 @@ register-command "raw-diff" "Read a patch with an explicit source file"
     assert_eq!(text.view(editor).cursor().0, 1);
     session.command("quit").unwrap();
     assert_eq!(session.client_state.focus, preview);
-    for key in ["g", "f"] {
+    for key in ["g", "space"] {
         session.input(key);
     }
     let editor = session.client_state.focus;
@@ -711,7 +711,7 @@ register-command "raw-diff" "Read a patch for an explicit new file"
     assert!(!fixture.0.join("new.txt").exists());
     session.command("quit").unwrap();
     assert_eq!(session.client_state.focus, preview);
-    for key in ["g", "f"] {
+    for key in ["g", "space"] {
         session.input(key);
     }
     let Buffer::Text(text) = &session.buffers[&session.client_state.views

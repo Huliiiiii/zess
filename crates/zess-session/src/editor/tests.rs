@@ -1495,7 +1495,7 @@ fn opening_git_source_finishes_browsing_even_when_the_file_already_has_a_view() 
     fs::write(&path, "source").unwrap();
     for (read_diff, keys) in [
         (false, vec!["g", "f"]),
-        (true, vec!["g", "f"]),
+        (true, vec!["g", "space"]),
         (false, vec!["g", "f"]),
     ] {
         let mut session = fixture.session(std::slice::from_ref(&path));

@@ -41,6 +41,47 @@ fn open_git_page(session: &mut Session, subscription_id: u64) -> PageInput {
 }
 
 #[test]
+fn opening_an_index_comparison_source_resolves_its_line_in_the_worktree() {
+    let fixture = Fixture::new();
+    let path = fixture.write("note.txt", "preface\nfirst\nsecond\n");
+    let mut session = fixture.session(std::slice::from_ref(&path));
+    let target = session.snapshot().views[0].buffer_id;
+    let source_buffer_id = session.add_snapshot_buffer(zess_plugin::FileSnapshot {
+        id: zess_plugin::SnapshotId {
+            repository: fixture.0.to_string_lossy().into_owned(),
+            commit: "index".into(),
+            path: "note.txt".into(),
+            blob: "staged".into(),
+        },
+        text: "first\nsecond\n".into(),
+    });
+    let action = CommandAction::OpenComparisonSource {
+        source_buffer_id,
+        path: "note.txt".into(),
+        line: 1,
+    };
+
+    assert_eq!(
+        session.begin_operation("open-index-source", &action),
+        Some(CommandOutcome::DocumentLocationOpened {
+            buffer_id: target,
+            position: Some("preface\nfirst\n".len()),
+            version: session.document(target).unwrap().document_version(),
+        })
+    );
+
+    fs::remove_file(&path).unwrap();
+    let before = session.snapshot().buffers;
+    assert_eq!(
+        session.begin_operation("open-deleted-source", &action),
+        Some(CommandOutcome::Failed {
+            message: "Git source file no longer exists".into(),
+        })
+    );
+    assert_eq!(session.snapshot().buffers, before);
+}
+
+#[test]
 fn staging_the_selected_file_finishes_after_its_page_detaches() {
     let (fixture, _) = repository();
     fixture.write("another.txt", "untracked");
@@ -608,7 +649,7 @@ fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
         Some("addition")
     );
     assert_eq!(session.client_state.views[&target].location.buffer, buffer);
-    for key in ["g", "f"] {
+    for key in ["g", "space"] {
         session.input(key);
     }
     let editor = session.client_state.focus;
@@ -738,7 +779,7 @@ fn staged_source_navigation_accounts_for_unstaged_insertions_before_the_selected
     assert_eq!(text.text().lines().nth(2), Some("B*"));
     session.command("quit").unwrap();
     assert_eq!(session.client_state.focus, staged);
-    for key in ["g", "f"] {
+    for key in ["g", "space"] {
         session.input(key);
     }
     assert_eq!(session.client_state.focus, source);
@@ -814,7 +855,7 @@ fn staged_source_navigation_waits_while_the_unstaged_pane_is_loading() {
     assert!(!session.client_state.views[&source].location.display.loading);
     assert!(!session.client_state.views[&staged].location.display.loading);
     session.focus_view(staged).unwrap();
-    for keys in [vec!["e"], vec!["g", "f"]] {
+    for keys in [vec!["e"], vec!["g", "space"]] {
         for key in keys {
             session.input(key);
         }
