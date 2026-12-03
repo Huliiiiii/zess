@@ -275,16 +275,18 @@ impl Theme {
         Self::ALL.into_iter().find(|theme| theme.name() == name)
     }
 
-    pub(super) fn apply(&self, styles: &mut HashMap<String, TextStyle>) {
+    pub(super) fn palette(&self) -> HashMap<String, TextStyle> {
+        let mut styles = HashMap::new();
         match self {
             Self::Default => {
-                DEFAULT_DIFF.apply(styles, StyleColor::Indexed(10), StyleColor::Indexed(9))
+                DEFAULT_DIFF.apply(&mut styles, StyleColor::Indexed(10), StyleColor::Indexed(9))
             }
-            Self::CatppuccinLatte => CATPPUCCIN_LATTE.apply(styles),
-            Self::CatppuccinFrappe => CATPPUCCIN_FRAPPE.apply(styles),
-            Self::CatppuccinMacchiato => CATPPUCCIN_MACCHIATO.apply(styles),
-            Self::CatppuccinMocha => CATPPUCCIN_MOCHA.apply(styles),
-            Self::ZedOneDark => ZED_ONE_DARK.apply(styles),
+            Self::CatppuccinLatte => CATPPUCCIN_LATTE.apply(&mut styles),
+            Self::CatppuccinFrappe => CATPPUCCIN_FRAPPE.apply(&mut styles),
+            Self::CatppuccinMacchiato => CATPPUCCIN_MACCHIATO.apply(&mut styles),
+            Self::CatppuccinMocha => CATPPUCCIN_MOCHA.apply(&mut styles),
+            Self::ZedOneDark => ZED_ONE_DARK.apply(&mut styles),
         }
+        styles
     }
 }

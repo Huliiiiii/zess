@@ -297,10 +297,18 @@ impl Workbench {
         let source_height = self.editor.source_height(height);
         self.resize_pages(width, source_height);
         self.hits.regions.clear();
+        let styles = self.editor.theme_preview().map_or_else(
+            || state.styles.clone(),
+            |theme| {
+                state
+                    .theme_style_context
+                    .styles(theme.palette.clone(), Some(&theme.overrides))
+            },
+        );
         let mut frame = Frame {
             width,
             height: source_height,
-            styles: state.styles.clone(),
+            styles,
             mouse_enabled: state.editor_options.mouse,
             status: state.status.clone(),
             ..Frame::default()
@@ -325,6 +333,7 @@ impl Workbench {
                     source_height,
                     config,
                     &mut self.statuslines,
+                    frame.styles,
                 )?;
             }
         } else if sidebar_visible
@@ -359,6 +368,7 @@ impl Workbench {
                         source_height,
                         self.editor.catalog().map(|catalog| &catalog.status),
                         &mut self.statuslines,
+                        part.styles,
                     )?;
                 }
                 if focused {
@@ -418,6 +428,7 @@ impl Workbench {
                 source_height,
                 self.editor.catalog().map(|catalog| &catalog.status),
                 &mut self.statuslines,
+                frame.styles,
             )?;
         }
         self.statuslines.finish_frame();

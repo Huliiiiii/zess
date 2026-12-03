@@ -138,6 +138,7 @@ impl<H> Registry<H> {
         BindingCatalog {
             commands: self.catalog.clone(),
             status: crate::StatusConfig::default(),
+            themes: BTreeMap::new(),
             implementations,
             keymap: self.keymap.definition(),
         }

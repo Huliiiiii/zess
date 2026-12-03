@@ -1,6 +1,7 @@
 use zess_protocol::bindings::BindingCatalog;
+use zess_ui::ThemeStyleLayer;
 
-use super::Session;
+use super::{Session, Theme};
 
 impl Session {
     pub fn binding_revision(&self) -> (u64, u64) {
@@ -13,8 +14,22 @@ impl Session {
     }
 
     pub fn binding_catalog(&self) -> BindingCatalog {
-        self.scripts
-            .as_ref()
-            .map_or_else(BindingCatalog::default, |scripts| scripts.binding_catalog())
+        let Some(runtime) = &self.scripts else {
+            return BindingCatalog::default();
+        };
+        let mut catalog = runtime.binding_catalog();
+        let overrides = runtime.theme_overrides();
+        catalog.themes = Theme::ALL
+            .into_iter()
+            .map(|theme| {
+                let name = theme.name();
+                let layer = ThemeStyleLayer {
+                    palette: theme.palette(),
+                    overrides: overrides.get(name).cloned().unwrap_or_default(),
+                };
+                (name.to_owned(), layer)
+            })
+            .collect();
+        catalog
     }
 }

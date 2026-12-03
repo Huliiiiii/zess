@@ -2,6 +2,7 @@ mod clipboard_order;
 mod command_order;
 mod document_reload;
 mod page_yank;
+mod theme_preview;
 mod workspace_view;
 
 use std::sync::{

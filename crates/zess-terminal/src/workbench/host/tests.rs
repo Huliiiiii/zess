@@ -57,7 +57,15 @@ fn review() -> SessionSnapshot {
 #[test]
 fn a_plugin_view_projects_the_selected_item_and_its_columns_at_the_terminal_width() {
     let state = review();
-    let wide = render(&state, 28, 5, None, &mut Statuslines::default()).unwrap();
+    let wide = render(
+        &state,
+        28,
+        5,
+        None,
+        &mut Statuslines::default(),
+        state.styles.clone(),
+    )
+    .unwrap();
     assert_eq!(wide.rows[0].spans[0].text.trim_end(), "Review queue");
     assert_eq!(wide.rows[1].spans[0].text, "  Chapter");
     assert_eq!(wide.rows[1].spans[0].style, "selection.item");
@@ -67,7 +75,15 @@ fn a_plugin_view_projects_the_selected_item_and_its_columns_at_the_terminal_widt
             .iter()
             .any(|s| s.style == "selection.comment" && s.text == "draft")
     );
-    let narrow = render(&state, 8, 3, None, &mut Statuslines::default()).unwrap();
+    let narrow = render(
+        &state,
+        8,
+        3,
+        None,
+        &mut Statuslines::default(),
+        state.styles.clone(),
+    )
+    .unwrap();
     let visible = narrow.rows[1]
         .spans
         .iter()
@@ -99,7 +115,15 @@ fn scrolled_diff_selections_stay_within_their_split() {
     right_area.x = 8;
     state.layout.push(right_area);
 
-    let frame = render(&state, 15, 5, None, &mut Statuslines::default()).unwrap();
+    let frame = render(
+        &state,
+        15,
+        5,
+        None,
+        &mut Statuslines::default(),
+        state.styles.clone(),
+    )
+    .unwrap();
     let row = &frame.rows[0].spans;
     assert_eq!(
         row.iter()
@@ -108,7 +132,15 @@ fn scrolled_diff_selections_stay_within_their_split() {
         " abcde │▏cdefg▕"
     );
     assert_eq!(&row[row.len() - 2], &span("cdefg".into(), "ansi.diff"));
-    let narrow = render(&state, 1, 5, None, &mut Statuslines::default()).unwrap();
+    let narrow = render(
+        &state,
+        1,
+        5,
+        None,
+        &mut Statuslines::default(),
+        state.styles.clone(),
+    )
+    .unwrap();
     assert_eq!(narrow.rows[0].spans, [span("c".into(), "ansi.diff")]);
 }
 
@@ -116,7 +148,17 @@ fn scrolled_diff_selections_stay_within_their_split() {
 fn a_layout_cannot_display_a_view_whose_buffer_has_been_replaced() {
     let mut state = review();
     state.layout[0].buffer_id = 8;
-    assert!(render(&state, 28, 5, None, &mut Statuslines::default()).is_err());
+    assert!(
+        render(
+            &state,
+            28,
+            5,
+            None,
+            &mut Statuslines::default(),
+            state.styles.clone()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -135,7 +177,15 @@ fn a_prompt_cursor_must_address_a_character_boundary_in_its_owners_input() {
     state.prompt.as_mut().unwrap().cursor = 2;
     assert!(state.validate().is_ok());
     for (width, height) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 2), (80, 24)] {
-        let frame = render(&state, width, height, None, &mut Statuslines::default()).unwrap();
+        let frame = render(
+            &state,
+            width,
+            height,
+            None,
+            &mut Statuslines::default(),
+            state.styles.clone(),
+        )
+        .unwrap();
         assert_eq!(frame.rows.len(), usize::from(height.saturating_sub(1)));
     }
     state.prompt.as_mut().unwrap().owner_buffer = 8;
@@ -178,7 +228,15 @@ fn a_surface_uses_the_loading_format_after_the_display_delay() {
     let mut statuslines = Statuslines::default();
     let mut heading = |at, config| {
         statuslines.begin_frame(at);
-        let frame = render(&state, 28, 5, Some(config), &mut statuslines).unwrap();
+        let frame = render(
+            &state,
+            28,
+            5,
+            Some(config),
+            &mut statuslines,
+            state.styles.clone(),
+        )
+        .unwrap();
         statuslines.finish_frame();
         frame.rows[0].spans[0].text.trim_end().to_owned()
     };

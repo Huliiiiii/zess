@@ -700,6 +700,14 @@ impl Session {
             error: prompt.error.clone(),
             owner_view: prompt.target.view,
         });
+        let theme_style_context = self.theme_style_context();
+        let overrides = self.scripts.as_ref().map(ScriptRuntime::theme_overrides);
+        let styles = theme_style_context.styles(
+            self.theme.palette(),
+            overrides
+                .as_ref()
+                .and_then(|overrides| overrides.get(self.theme.name())),
+        );
         SessionSnapshot {
             editor_hooks: zess_protocol::editor_events::EditorHooks {
                 input: self
@@ -722,7 +730,8 @@ impl Session {
                 .as_ref()
                 .map(|runtime| runtime.view_options("text"))
                 .unwrap_or_default(),
-            styles: self.session_styles(),
+            styles,
+            theme_style_context,
             views,
             surfaces,
             layout,

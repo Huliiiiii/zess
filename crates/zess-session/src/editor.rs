@@ -3849,24 +3849,18 @@ impl Session {
         result
     }
 
-    fn session_styles(&self) -> HashMap<String, zess_ui::TextStyle> {
-        let mut styles = self.services.borrow().git_styles();
-        self.theme.apply(&mut styles);
-        if let Some(runtime) = &self.scripts
-            && let Some(overrides) = runtime.theme_overrides().get(self.theme.name())
-        {
-            for (scope, color) in overrides {
-                let style = styles.entry(scope.clone()).or_default();
-                *style = std::mem::take(style).patch(color);
-            }
-        }
+    fn theme_style_context(&self) -> zess_ui::ThemeStyleContext {
+        let mut external_diff = HashMap::new();
         for buffer in self.buffers.values() {
             if let Buffer::PreviewDiff { diff, .. } = buffer
                 && let Some(rendered) = &diff.rendered
             {
-                styles.extend(rendered.styles.clone());
+                external_diff.extend(rendered.styles.clone());
             }
         }
-        styles
+        zess_ui::ThemeStyleContext {
+            git: self.services.borrow().git_styles(),
+            external_diff,
+        }
     }
 }

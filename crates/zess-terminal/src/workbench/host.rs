@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, bail, ensure};
 use zess_plugin::StatusConfig;
 use zess_protocol::{
@@ -6,7 +8,7 @@ use zess_protocol::{
 use zess_text::PreviewViewport;
 use zess_ui::{
     ColumnAlignment, CursorShape, DisplayCell, DisplayRow, Frame, FrameRow, RowColumns, Span,
-    clip_spans, fit, skip_columns, spans_width,
+    TextStyle, clip_spans, fit, skip_columns, spans_width,
 };
 
 use crate::pages::item_rows;
@@ -283,13 +285,14 @@ pub(crate) fn render(
     height: u16,
     config: Option<&StatusConfig>,
     statuslines: &mut Statuslines,
+    styles: HashMap<String, TextStyle>,
 ) -> Result<Frame> {
     let body_height = usize::from(height.saturating_sub(1));
     let mut frame = Frame {
         width,
         height,
         rows: vec![FrameRow::default(); body_height],
-        styles: state.styles.clone(),
+        styles,
         mouse_enabled: state.editor_options.mouse,
         status: state.status.clone(),
         ..Frame::default()
