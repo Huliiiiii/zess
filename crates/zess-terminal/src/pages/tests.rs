@@ -46,8 +46,24 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
 
 #[test]
 fn a_worktree_symbol_scan_waits_for_edits_and_closing_cancels_it() {
+    let targets = vec![
+        (
+            DiffSide::Staged,
+            zess_git::DiffTarget {
+                path: "index.rs".into(),
+                original_path: None,
+            },
+        ),
+        (
+            DiffSide::Unstaged,
+            zess_git::DiffTarget {
+                path: "worktree.rs".into(),
+                original_path: None,
+            },
+        ),
+    ];
     let mut pages = Pages::default();
-    pages.open_project_symbols(DiffSide::Unstaged, Vec::new());
+    pages.open_project_symbols(targets.clone());
     assert!(pages.take_ready_requests(false).is_empty());
     assert!(pages.close(false));
     assert!(
@@ -62,16 +78,13 @@ fn a_worktree_symbol_scan_waits_for_edits_and_closing_cancels_it() {
             ))
     );
 
-    pages.open_project_symbols(DiffSide::Unstaged, Vec::new());
+    pages.open_project_symbols(targets.clone());
     assert!(pages.take_ready_requests(false).is_empty());
     assert!(matches!(
         pages.take_ready_requests(true).as_slice(),
         [ClientMessage::Resource {
-            request: ResourceRequest::ProjectSymbols {
-                side: DiffSide::Unstaged,
-                ..
-            },
-        }]
+            request: ResourceRequest::ProjectSymbols { targets: requested, .. },
+        }] if requested == &targets
     ));
 }
 

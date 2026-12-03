@@ -64,8 +64,8 @@ fn an_old_git_command_name_resolves_to_the_namespaced_command() {
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        r#"map-key "git-sidebar" "normal" "F5" "git-sidebar.toggle-view"
-map-key "git-sidebar" "normal" "F6" "git.sidebar.toggle-comparison"
+        r#"map-key "git" "normal" "F5" "git.toggle-view"
+map-key "git" "normal" "F6" "git.files.toggle-layout"
 "#,
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -75,15 +75,15 @@ map-key "git-sidebar" "normal" "F6" "git.sidebar.toggle-comparison"
     assert_eq!(
         catalog
             .commands
-            .resolve_command_line("git-sidebar.toggle-view")
+            .resolve_command_line("git.toggle-view")
             .map(|command| command.id.as_str()),
-        Some("git.sidebar.toggle-comparison"),
+        Some("git.files.toggle-layout"),
     );
     let keymap = catalog.keymap();
-    let scopes = ["global", "data", "git-sidebar"];
+    let scopes = ["global", "data", "git"];
     let context = CommandContext {
         scopes: &scopes,
-        buffer_kind: Some("git-sidebar"),
+        buffer_kind: Some("git"),
         ..Default::default()
     };
     let entries = zess_plugin::command_menu::binding_entries(
@@ -94,23 +94,23 @@ map-key "git-sidebar" "normal" "F6" "git.sidebar.toggle-comparison"
     );
     let rows = entries
         .iter()
-        .filter(|(_, description)| description == "Switch staged and unstaged changes")
+        .filter(|(_, description)| description == "Toggle tree / flat view")
         .collect::<Vec<_>>();
     assert_eq!(rows.len(), 1);
     let mut keys = rows[0].0.split(", ").collect::<Vec<_>>();
     keys.sort_unstable();
-    assert_eq!(keys, ["F5", "F6", "Tab"]);
+    assert_eq!(keys, ["F5", "F6"]);
 
     let candidates = zess_plugin::command_menu::command_candidates(
         &catalog.commands,
         context,
-        "git-sidebar.toggle-view",
+        "git.toggle-view",
     );
-    assert_eq!(candidates[0].name, "git.sidebar.toggle-comparison");
+    assert_eq!(candidates[0].name, "git.files.toggle-layout");
     assert!(
         candidates
             .iter()
-            .all(|candidate| candidate.name != "git-sidebar.toggle-view")
+            .all(|candidate| candidate.name != "git.toggle-view")
     );
 }
 
@@ -201,19 +201,25 @@ fn outline_and_staging_keys_follow_the_focused_buffer() {
     let outline_alias = ["space".into(), "o".into()];
     let apply = ["space".into(), "a".into()];
     for mode in ["normal", "select"] {
-        for (key, command) in [
-            ("a", "git.sidebar.apply-files"),
-            ("s", "git.sidebar.stage"),
-            ("u", "git.sidebar.unstage"),
-            ("Tab", "git.sidebar.toggle-comparison"),
-        ] {
-            assert!(
-                matches!(
-                    keymap.resolve(&["global", "data", "git-sidebar"], mode, &[key.into()]),
-                    KeyResolution::Command(resolved) if resolved == command
-                ),
-                "{mode}: {key} should invoke {command}"
-            );
+        let base = ["global", "data"];
+        let sidebar = ["global", "data", "git-sidebar"];
+        assert!(matches!(
+            keymap.resolve(&sidebar, mode, &["a".into()]),
+            KeyResolution::Command("git.sidebar.apply-files")
+        ));
+        for key in ["s", "u", "Tab"] {
+            let keys = [key.into()];
+            match (
+                keymap.resolve(&sidebar, mode, &keys),
+                keymap.resolve(&base, mode, &keys),
+            ) {
+                (KeyResolution::Command(sidebar), KeyResolution::Command(inherited)) => {
+                    assert_eq!(sidebar, inherited, "{mode}: {key}");
+                }
+                (KeyResolution::Prefix, KeyResolution::Prefix)
+                | (KeyResolution::Unbound, KeyResolution::Unbound) => {}
+                _ => panic!("{mode}: {key} should follow the inherited binding"),
+            }
         }
         let text = ["global", "text"];
         for scopes in [
@@ -237,20 +243,86 @@ fn outline_and_staging_keys_follow_the_focused_buffer() {
                 KeyResolution::Command("git.project-diff.symbols")
             ));
         }
-        assert!(matches!(
-            keymap.resolve(&text, mode, &apply),
-            KeyResolution::Unbound
-        ));
         for scopes in [
-            &["global", "text", "git-gutter"][..],
+            &text[..],
+            &["global", "text", "git-gutter"],
             &["global", "text", "git-diff-editor"],
             &["global", "preview", "diff", "git-diff"],
             &["global", "text", "preview", "git-diff", "diff-text"],
         ] {
             assert!(matches!(
                 keymap.resolve(scopes, mode, &apply),
-                KeyResolution::Command("diff.apply-selection")
+                KeyResolution::Unbound
             ));
+        }
+        assert!(matches!(
+            keymap.resolve(
+                &["global", "text", "git-diff-editor"],
+                mode,
+                &["space".into(), "u".into()],
+            ),
+            KeyResolution::Unbound
+        ));
+        for (scope, keys) in [
+            (
+                "git-sidebar-unstaged",
+                [
+                    Some("git.sidebar.stage"),
+                    None,
+                    Some("git.sidebar.discard"),
+                    None,
+                ],
+            ),
+            (
+                "git-sidebar-staged",
+                [None, Some("git.sidebar.unstage"), None, None],
+            ),
+            (
+                "git-hunk-unstaged",
+                [
+                    Some("git.diff.stage-hunk"),
+                    None,
+                    Some("git.diff.restore-hunk"),
+                    None,
+                ],
+            ),
+            (
+                "git-hunk-deleted-file",
+                [
+                    Some("git.diff.stage-hunk"),
+                    None,
+                    Some("git.diff.restore-deleted-file"),
+                    None,
+                ],
+            ),
+            (
+                "git-hunk-staged",
+                [None, Some("git.diff.unstage-hunk"), None, None],
+            ),
+            (
+                "git-hunk-overlap",
+                [
+                    Some("git.diff.show-staged"),
+                    None,
+                    None,
+                    Some("git.diff.show-unstaged"),
+                ],
+            ),
+        ] {
+            assert!(matches!(
+                keymap.resolve(&[scope], mode, &["C-g".into()]),
+                KeyResolution::Prefix
+            ));
+            for (key, command) in ["s", "u", "r", "w"].into_iter().zip(keys) {
+                let resolved = keymap.resolve(&[scope], mode, &["C-g".into(), key.into()]);
+                match (resolved, command) {
+                    (KeyResolution::Command(resolved), Some(expected)) => {
+                        assert_eq!(resolved, expected, "{scope} {mode}: C-g {key}");
+                    }
+                    (KeyResolution::Unbound, None) => {}
+                    _ => panic!("{scope} {mode}: unexpected resolution for C-g {key}"),
+                }
+            }
         }
     }
 }

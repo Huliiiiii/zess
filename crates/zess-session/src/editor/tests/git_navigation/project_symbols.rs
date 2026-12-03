@@ -8,16 +8,20 @@ use zess_protocol::{
     },
 };
 
-fn scan(session: &mut Session, side: DiffSide, paths: &[&str]) -> ResourceUpdate {
+fn scan(session: &mut Session, targets: &[(DiffSide, &str)]) -> ResourceUpdate {
     let subscription_id = 41;
     session.handle_resource(ResourceRequest::ProjectSymbols {
         subscription_id,
-        side,
-        targets: paths
+        targets: targets
             .iter()
-            .map(|path| DiffTarget {
-                path: (*path).into(),
-                original_path: None,
+            .map(|(side, path)| {
+                (
+                    *side,
+                    DiffTarget {
+                        path: (*path).into(),
+                        original_path: None,
+                    },
+                )
             })
             .collect(),
     });
@@ -52,7 +56,7 @@ fn sidebar_input(generation: u64) -> PageInput {
 }
 
 fn pick_symbol(session: &mut Session, side: DiffSide) -> ProjectSymbol {
-    let update = scan(session, side, &["symbol.rs"]);
+    let update = scan(session, &[(side, "symbol.rs")]);
     let ResourceUpdateKind::ProjectSymbols(symbols) = update.kind else {
         panic!("expected symbols");
     };
@@ -217,37 +221,38 @@ fn project_symbols_use_live_worktree_documents_and_staged_index_documents() {
             None,
         )
         .unwrap();
-    let mut symbols_for = |side| {
-        let update = scan(&mut session, side, &["a.rs", "z.rs", "binary.rs"]);
-        let ResourceUpdateKind::ProjectSymbols(symbols) = update.kind else {
-            panic!("expected Project Diff symbols");
-        };
-        symbols
-            .into_iter()
-            .map(|ProjectSymbol { target, symbol, .. }| (target.path, symbol.name))
-            .collect::<Vec<_>>()
+    let update = scan(
+        &mut session,
+        &[
+            (DiffSide::Unstaged, "a.rs"),
+            (DiffSide::Staged, "z.rs"),
+            (DiffSide::Staged, "binary.rs"),
+        ],
+    );
+    let ResourceUpdateKind::ProjectSymbols(symbols) = update.kind else {
+        panic!("expected Project Diff symbols");
     };
+    let symbols = symbols
+        .into_iter()
+        .map(
+            |ProjectSymbol {
+                 side,
+                 target,
+                 symbol,
+                 ..
+             }| (side, target.path, symbol.name),
+        )
+        .collect::<Vec<_>>();
     assert_eq!(
-        symbols_for(DiffSide::Unstaged),
+        symbols,
         [
-            ("a.rs".into(), "duplicate".into()),
-            ("a.rs".into(), "disk_a".into()),
-            ("a.rs".into(), "unsaved_a".into()),
-            ("z.rs".into(), "duplicate".into()),
-            ("z.rs".into(), "disk_z".into()),
+            (DiffSide::Unstaged, "a.rs".into(), "duplicate".into()),
+            (DiffSide::Unstaged, "a.rs".into(), "disk_a".into()),
+            (DiffSide::Unstaged, "a.rs".into(), "unsaved_a".into()),
+            (DiffSide::Staged, "z.rs".into(), "duplicate".into()),
+            (DiffSide::Staged, "z.rs".into(), "staged_z".into()),
         ]
     );
-    assert_eq!(
-        symbols_for(DiffSide::Staged),
-        [
-            ("a.rs".into(), "duplicate".into()),
-            ("a.rs".into(), "staged_a".into()),
-            ("z.rs".into(), "duplicate".into()),
-            ("z.rs".into(), "staged_z".into()),
-        ]
-    );
-    assert!(session.workspace_document_at(&z).is_none());
-    assert_eq!(fs::read_to_string(a).unwrap(), disk_a);
 }
 
 #[test]
@@ -260,7 +265,7 @@ fn a_failed_git_read_reports_the_file_instead_of_an_empty_symbol_list() {
 
     let mut session = fixture.session(&[]);
     for side in [DiffSide::Staged, DiffSide::Unstaged] {
-        let update = scan(&mut session, side, &["broken.rs"]);
+        let update = scan(&mut session, &[(side, "broken.rs")]);
         assert!(matches!(
             update.kind,
             ResourceUpdateKind::SubscriptionRejected

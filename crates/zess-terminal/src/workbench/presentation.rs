@@ -463,7 +463,10 @@ impl Workbench {
                 };
             }
         }
-        let (scopes, mode) = self.key_context(state);
+        let (mut scopes, mode) = self.key_context(state);
+        if self.editor.git_operation_context_pending() {
+            self.git_operation_key_scopes(state, &mut scopes);
+        }
         self.editor.render(
             &mut frame,
             KeyContext {

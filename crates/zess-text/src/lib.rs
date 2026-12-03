@@ -1756,6 +1756,32 @@ impl TextBuffer {
         self.registers.write(register, values)
     }
 
+    pub fn replace_line_range(
+        &mut self,
+        id: u64,
+        lines: std::ops::Range<usize>,
+        replacement: String,
+    ) -> Result<TextEffect> {
+        anyhow::ensure!(!self.readonly, "buffer is read-only");
+        self.ensure_view(id);
+        self.commit_group();
+        let previous = self.version;
+        let transaction = Transaction::change(
+            &self.rope,
+            std::iter::once((
+                self.rope.line_to_char(lines.start),
+                self.rope.line_to_char(lines.end),
+                (!replacement.is_empty()).then_some(replacement.into()),
+            )),
+        );
+        self.apply(id, transaction, None);
+        self.commit_group();
+        Ok(TextEffect {
+            changed: self.version != previous,
+            ..TextEffect::default()
+        })
+    }
+
     pub fn paste_text(&mut self, id: u64, text: &str) -> Result<TextEffect> {
         anyhow::ensure!(!self.readonly, "buffer is read-only");
         self.ensure_view(id);

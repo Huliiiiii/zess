@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use zess_filter::QueryKind;
+use zess_git::DiffSide;
 use zess_plugin::{CommandCount, HostRequest, Navigation, PreviewArea};
 use zess_protocol::{
     BufferKind, CommandAction, CommandTarget, SessionSnapshot, ViewSelection, ViewSnapshot,
@@ -371,6 +372,33 @@ impl Workbench {
             host_view(state).map_or("normal", |view| view.mode.as_str())
         };
         (scopes, mode.into())
+    }
+
+    fn git_operation_key_scopes(&self, state: &SessionSnapshot, scopes: &mut Vec<String>) {
+        if let Some(git) = self.git.as_ref().filter(|_| self.git_sidebar_focused()) {
+            for (side, scope) in [
+                (DiffSide::Unstaged, "git-sidebar-unstaged"),
+                (DiffSide::Staged, "git-sidebar-staged"),
+            ] {
+                if git.pages.git_sidebar_selection_has_changes(side) {
+                    scopes.push(scope.into());
+                }
+            }
+        } else if scopes
+            .iter()
+            .any(|scope| matches!(scope.as_str(), "git-diff-editor" | "git-gutter"))
+            && let Some(hunk) = self.git_cursor_hunk(state)
+        {
+            use git::CursorHunk;
+            scopes.push(match hunk {
+                CursorHunk::Exact(DiffSide::Unstaged) if self.git_hunk_is_file_deletion() => {
+                    "git-hunk-deleted-file".into()
+                }
+                CursorHunk::Exact(DiffSide::Unstaged) => "git-hunk-unstaged".into(),
+                CursorHunk::Exact(DiffSide::Staged) => "git-hunk-staged".into(),
+                CursorHunk::Overlap => "git-hunk-overlap".into(),
+            });
+        }
     }
 
     fn target(&self, state: &SessionSnapshot, register: Option<char>) -> Result<CommandTarget> {
@@ -1627,8 +1655,11 @@ impl Workbench {
                         HostRequest::Action { name, argument } if name == "git.open-comparison" => {
                             self.git_open_from_sidebar(argument)?;
                         }
-                        HostRequest::Action { name, .. } if name == "git.refresh-comparison" => {
-                            self.refresh_git_comparison();
+                        HostRequest::Action { name, argument }
+                            if name == "git.refresh-comparison" =>
+                        {
+                            let paths = serde_json::from_value::<Vec<String>>(argument).ok();
+                            self.invalidate_git_sidebar_comparison(paths.as_deref());
                         }
                         HostRequest::Message { text } => effects.push(Effect::Notice(text)),
                         _ => {}
@@ -2129,7 +2160,13 @@ impl Workbench {
                 return Ok(effects);
             }
         }
-        let (scopes, mode) = self.key_context(state);
+        let (mut scopes, mode) = self.key_context(state);
+        if !editor_focused
+            && matches!(mode.as_str(), "normal" | "select")
+            && self.editor.git_operations_key(key)
+        {
+            self.git_operation_key_scopes(state, &mut scopes);
+        }
         let command_buffer_kind = self.command_buffer_kind(state).map(str::to_owned);
         let command_prompt_was_active = self.editor.command_prompt_active();
         let input = self.editor.handle_key(

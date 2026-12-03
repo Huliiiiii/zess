@@ -16,11 +16,13 @@ pub struct SymbolSourceText {
 }
 
 pub struct ProjectSymbolSource {
+    pub side: DiffSide,
     pub target: DiffTarget,
     pub live: Option<SymbolSourceText>,
 }
 
 pub struct ScannedSymbol {
+    pub side: DiffSide,
     pub target: DiffTarget,
     pub symbol: OutlineSymbol,
     pub source: SymbolSourceFingerprint,
@@ -106,7 +108,6 @@ fn worktree_source(
 impl NativeServices {
     pub fn start_project_symbols(
         &mut self,
-        side: DiffSide,
         sources: Vec<ProjectSymbolSource>,
         parse: impl Fn(&Path, SymbolSourceText) -> Result<Vec<OutlineSymbol>> + Send + 'static,
     ) -> Result<ProjectSymbolTask> {
@@ -120,7 +121,7 @@ impl NativeServices {
             .start_project_symbols(move |workspace, cancellation| {
                 let repository = workspace.repository()?;
                 let mut symbols = Vec::new();
-                for ProjectSymbolSource { target, live } in sources {
+                for ProjectSymbolSource { side, target, live } in sources {
                     cancellation.check()?;
                     let relative = Path::new(&target.path);
                     anyhow::ensure!(
@@ -153,6 +154,7 @@ impl NativeServices {
                         format!("parse symbols in {}", target.path.escape_debug())
                     })?;
                     symbols.extend(file_symbols.into_iter().map(|symbol| ScannedSymbol {
+                        side,
                         source: identity,
                         target: target.clone(),
                         symbol,

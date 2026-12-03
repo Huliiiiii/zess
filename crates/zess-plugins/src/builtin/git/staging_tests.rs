@@ -1,11 +1,13 @@
 use super::*;
+use zess_git::DiffTarget;
 
 #[test]
-fn sidebar_colors_each_file_by_its_status_in_that_section() {
+fn sidebar_displays_index_and_worktree_statuses_in_one_row_per_file() {
     let entries = [
         ("both.txt", "A", "M"),
         ("gone.txt", " ", "D"),
         ("new.txt", "?", "?"),
+        ("staged.txt", "M", " "),
         ("conflict.txt", "U", "U"),
     ]
     .map(|(path, index, worktree)| GitEntry {
@@ -16,41 +18,36 @@ fn sidebar_colors_each_file_by_its_status_in_that_section() {
         untracked: index == "?",
         line_stats: None,
     });
-    let scoped = [
-        (
-            DiffSide::Staged,
-            &[
-                ("staged:both.txt", "git.added"),
-                ("staged:conflict.txt", "error"),
-            ][..],
-        ),
-        (
-            DiffSide::Unstaged,
-            &[
-                ("unstaged:both.txt", "modified"),
-                ("unstaged:conflict.txt", "error"),
-                ("unstaged:gone.txt", "git.deleted"),
-                ("unstaged:new.txt", "git.added"),
-            ][..],
-        ),
-    ];
-    for (side, expected) in scoped {
-        let mut tree = GitTree::default();
-        tree.rebuild(
-            entries.iter().cloned().map(TreeFile::Changed).collect(),
-            ViewMode::Flat,
-            Some(side),
-            1,
-            &Filter::default(),
-            LineCountState::Ready,
-        );
-        let rows = tree.rows();
-        let files = rows
-            .iter()
-            .map(|row| (row.id.as_str(), row.style.as_str()))
-            .collect::<Vec<_>>();
-        assert_eq!(files, expected);
-    }
+    let mut tree = GitTree::default();
+    tree.rebuild(
+        TreeFiles::Sidebar(&entries),
+        ViewMode::Flat,
+        1,
+        &Filter::default(),
+        LineCountState::Ready,
+    );
+    let rows = tree.projection.rows();
+    let files = rows
+        .iter()
+        .map(|row| {
+            (
+                row.id.as_str(),
+                row.prefix[0].text.as_str(),
+                row.prefix[1].text.as_str(),
+                row.style.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        files,
+        [
+            ("file:both.txt", "A", "M", "git.added"),
+            ("file:conflict.txt", "U", "U", "error"),
+            ("file:gone.txt", " ", "D", "git.deleted"),
+            ("file:new.txt", " ", "?", "git.added"),
+            ("file:staged.txt", "M", " ", "modified"),
+        ]
+    );
 }
 
 #[test]
@@ -60,31 +57,31 @@ fn sidebar_orders_flat_paths_and_tree_siblings_naturally() {
         (
             ViewMode::Flat,
             &[
-                "unstaged:.env2",
-                "unstaged:.env10",
-                "unstaged:Readme",
-                "unstaged:SRC2/Case2",
-                "unstaged:SRC2/case2",
-                "unstaged:SRC2/File2",
-                "unstaged:SRC2/file02",
-                "unstaged:SRC2/FILE10",
-                "unstaged:src10/file1",
+                "file:.env2",
+                "file:.env10",
+                "file:Readme",
+                "file:SRC2/Case2",
+                "file:SRC2/case2",
+                "file:SRC2/File2",
+                "file:SRC2/file02",
+                "file:SRC2/FILE10",
+                "file:src10/file1",
             ][..],
         ),
         (
             ViewMode::Tree,
             &[
                 "directory:SRC2",
-                "unstaged:SRC2/Case2",
-                "unstaged:SRC2/case2",
-                "unstaged:SRC2/File2",
-                "unstaged:SRC2/file02",
-                "unstaged:SRC2/FILE10",
+                "file:SRC2/Case2",
+                "file:SRC2/case2",
+                "file:SRC2/File2",
+                "file:SRC2/file02",
+                "file:SRC2/FILE10",
                 "directory:src10",
-                "unstaged:src10/file1",
-                "unstaged:.env2",
-                "unstaged:.env10",
-                "unstaged:Readme",
+                "file:src10/file1",
+                "file:.env2",
+                "file:.env10",
+                "file:Readme",
             ][..],
         ),
     ] {
@@ -100,36 +97,33 @@ fn sidebar_orders_flat_paths_and_tree_siblings_naturally() {
             ("SRC2/Case2", "M"),
         ]
         .into_iter()
-        .map(|(path, worktree)| {
-            TreeFile::Changed(GitEntry {
-                path: path.into(),
-                original_path: None,
-                index: " ".into(),
-                worktree: worktree.into(),
-                untracked: worktree == "?",
-                line_stats: None,
-            })
+        .map(|(path, worktree)| GitEntry {
+            path: path.into(),
+            original_path: None,
+            index: " ".into(),
+            worktree: worktree.into(),
+            untracked: worktree == "?",
+            line_stats: None,
         })
-        .collect();
+        .collect::<Vec<_>>();
         tree.rebuild(
-            files,
+            TreeFiles::Sidebar(&files),
             mode,
-            Some(DiffSide::Unstaged),
             1,
             &Filter::default(),
             LineCountState::Ready,
         );
         assert_eq!(
-            tree.rows()
+            tree.projection
+                .rows()
                 .iter()
                 .map(|row| row.id.as_str())
                 .collect::<Vec<_>>(),
             expected
         );
         assert_eq!(
-            tree.sidebar_file_near("SRC2/file9", DiffSide::Unstaged)
-                .as_deref(),
-            Some("unstaged:SRC2/FILE10")
+            tree.projection.sidebar_file_near("SRC2/file9").as_deref(),
+            Some("file:SRC2/FILE10")
         );
     }
 }
@@ -164,15 +158,16 @@ fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_lay
     );
     let mut input = super::scheduling_tests::input();
     input.event = "render".into();
-    input.selection = browser::single(Some("unstaged:src/z.txt".into()));
+    input.selection = browser::single(Some("file:src/z.txt".into()));
     let flat = git.update(&input).unwrap().display.unwrap();
     assert_eq!(
         flat.rows
             .iter()
             .map(|row| row.text.as_str())
             .collect::<Vec<_>>(),
-        ["src/b.txt", "src/nested/a.txt", "src/z.txt"]
+        ["a.txt", "src/b.txt", "src/nested/a.txt", "src/z.txt"]
     );
+    assert!(flat.tabs.is_empty());
     assert!(flat.rows.iter().all(|row| row.depth == 0));
 
     input.event = "toggle-layout".into();
@@ -192,7 +187,8 @@ fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_lay
             ("▾ nested", 1),
             ("a.txt", 2),
             ("b.txt", 1),
-            ("z.txt", 1)
+            ("z.txt", 1),
+            ("a.txt", 0)
         ]
     );
 
@@ -202,48 +198,25 @@ fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_lay
     assert_eq!(input.selection.primary.as_deref(), Some("directory:src"));
     let collapsed = git.update(&input).unwrap().display.unwrap();
     assert_eq!(collapsed.rows[0].text, "▸ src");
-    assert_eq!(collapsed.rows.len(), 1);
-    let targets: Vec<DiffTarget> =
-        serde_json::from_value(collapsed.status_data["targets"].clone()).unwrap();
+    assert_eq!(collapsed.rows.len(), 2);
+    let paths = |field: &str| {
+        serde_json::from_value::<Vec<DiffTarget>>(collapsed.status_data[field].clone())
+            .unwrap()
+            .into_iter()
+            .map(|target| target.path)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        targets
-            .iter()
-            .map(|target| target.path.as_str())
-            .collect::<Vec<_>>(),
+        paths("targets"),
+        ["src/nested/a.txt", "src/b.txt", "src/z.txt", "a.txt"]
+    );
+    assert_eq!(
+        paths("unstaged"),
         ["src/nested/a.txt", "src/b.txt", "src/z.txt"]
     );
-
-    input.event = "toggle-view".into();
-    let staged = git.update(&input).unwrap();
-    assert_eq!(staged.selection.unwrap().primary, input.selection.primary);
-    let staged = staged.display.unwrap();
-    assert_eq!(staged.status_data["side"], "staged");
-    assert_eq!(
-        staged
-            .rows
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect::<Vec<_>>(),
-        ["directory:src", "staged:a.txt"]
-    );
-    input.event = "right".into();
-    let expanded = git.update(&input).unwrap();
-    assert_eq!(expanded.display.unwrap().rows[1].id, "staged:src/z.txt");
-    input.selection = git.update(&input).unwrap().selection.unwrap();
-    assert_eq!(input.selection.primary.as_deref(), Some("staged:src/z.txt"));
-
-    input.event = "toggle-view".into();
-    let unstaged = git.update(&input).unwrap();
-    assert_eq!(
-        unstaged.selection.unwrap().primary.as_deref(),
-        Some("unstaged:src/z.txt")
-    );
-
-    input.event = "left".into();
-    input.selection = browser::single(Some("directory:src".into()));
-    assert_eq!(git.update(&input).unwrap().display.unwrap().rows.len(), 1);
+    assert_eq!(paths("staged"), ["src/z.txt", "a.txt"]);
     input.event = "select".into();
-    input.selection = browser::single(Some("unstaged:src/nested/a.txt".into()));
+    input.selection = browser::single(Some("file:src/nested/a.txt".into()));
     let revealed = git.update(&input).unwrap();
     assert_eq!(revealed.selection.unwrap().primary, input.selection.primary);
     assert!(
@@ -252,13 +225,13 @@ fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_lay
             .unwrap()
             .rows
             .iter()
-            .any(|row| row.id == "unstaged:src/nested/a.txt")
+            .any(|row| row.id == "file:src/nested/a.txt")
     );
 
     input.event = "toggle-layout".into();
     let flat = git.update(&input).unwrap();
     assert_eq!(flat.selection.unwrap().primary, input.selection.primary);
-    assert_eq!(flat.display.unwrap().rows[1].text, "src/nested/a.txt");
+    assert_eq!(flat.display.unwrap().rows[2].text, "src/nested/a.txt");
 }
 
 #[test]
@@ -273,26 +246,24 @@ fn pending_line_counts_are_distinct_from_completed_unknown_counts() {
         line_stats: None,
     };
     tree.rebuild(
-        vec![TreeFile::Changed(entry.clone())],
+        TreeFiles::Changes(std::slice::from_ref(&entry)),
         ViewMode::Flat,
-        None,
         1,
         &Filter::default(),
         LineCountState::Loading,
     );
-    let row = &tree.nodes["file:binary.bin"].row;
+    let row = &tree.projection.rows()[0];
     assert!(row.cells[0].spans[0].text.trim().is_empty());
     assert!(row.cells[1].spans[0].text.trim().is_empty());
     tree.rebuild(
-        vec![TreeFile::Changed(entry)],
+        TreeFiles::Changes(&[entry]),
         ViewMode::Flat,
-        None,
         2,
         &Filter::default(),
         LineCountState::Ready,
     );
     assert_eq!(
-        tree.nodes["file:binary.bin"].row.cells[0].spans[0].text,
+        tree.projection.rows()[0].cells[0].spans[0].text,
         "uncounted"
     );
 }
@@ -310,7 +281,7 @@ fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
     ] {
         let mut tree = GitTree::default();
         tree.rebuild(
-            vec![TreeFile::Changed(GitEntry {
+            TreeFiles::Changes(&[GitEntry {
                 path: "folder/note.txt".into(),
                 original_path: None,
                 index: index.into(),
@@ -320,14 +291,13 @@ fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
                     additions: 3,
                     deletions: 2,
                 }),
-            })],
+            }]),
             ViewMode::Tree,
-            None,
             1,
             &Filter::default(),
             LineCountState::Ready,
         );
-        let row = &tree.nodes["file:folder/note.txt"].row;
+        let row = &tree.projection.rows()[1];
         assert_eq!(row.text, "note.txt");
         assert_eq!(row.depth, 1);
         assert_eq!(row.style, style);
@@ -365,7 +335,7 @@ fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
 fn untracked_files_keep_their_names_and_counts_without_question_marks() {
     let mut tree = GitTree::default();
     tree.rebuild(
-        vec![TreeFile::Changed(GitEntry {
+        TreeFiles::Changes(&[GitEntry {
             path: "new.txt".into(),
             original_path: None,
             index: "?".into(),
@@ -375,14 +345,13 @@ fn untracked_files_keep_their_names_and_counts_without_question_marks() {
                 additions: 3,
                 deletions: 0,
             }),
-        })],
+        }]),
         ViewMode::Tree,
-        None,
         1,
         &Filter::default(),
         LineCountState::Ready,
     );
-    let row = &tree.nodes["file:new.txt"].row;
+    let row = &tree.projection.rows()[0];
     assert_eq!(row.text, "new.txt");
     assert_eq!(row.style, "git.added");
     assert!(row.prefix.iter().all(|span| span.text.trim().is_empty()));
@@ -398,21 +367,18 @@ fn directory_targets_follow_the_filtered_tree_beyond_collapsed_children() {
         ("dir/skip.txt", "M", " ", None),
     ]
     .into_iter()
-    .map(|(path, index, worktree, original)| {
-        TreeFile::Changed(GitEntry {
-            path: path.into(),
-            original_path: original.map(str::to_owned),
-            index: index.into(),
-            worktree: worktree.into(),
-            untracked: false,
-            line_stats: None,
-        })
+    .map(|(path, index, worktree, original)| GitEntry {
+        path: path.into(),
+        original_path: original.map(str::to_owned),
+        index: index.into(),
+        worktree: worktree.into(),
+        untracked: false,
+        line_stats: None,
     })
-    .collect();
+    .collect::<Vec<_>>();
     tree.rebuild(
-        files,
+        TreeFiles::Changes(&files),
         ViewMode::Tree,
-        None,
         1,
         &Filter::compile(
             &zess_filter::Query {
@@ -424,8 +390,11 @@ fn directory_targets_follow_the_filtered_tree_beyond_collapsed_children() {
         .unwrap(),
         LineCountState::Ready,
     );
-    tree.collapsed.insert("dir/nested".into());
-    let targets = tree.file_targets("directory:dir", Some(DiffSide::Unstaged));
+    tree.projection
+        .navigate(Event::Left, Some("directory:dir/nested"));
+    let targets = tree
+        .projection
+        .file_targets("directory:dir", Some(DiffSide::Unstaged));
     assert_eq!(
         targets
             .iter()
@@ -437,7 +406,9 @@ fn directory_targets_follow_the_filtered_tree_beyond_collapsed_children() {
         targets[1].original_path.as_deref(),
         Some("dir/old\tname\n.txt")
     );
-    let staged = tree.file_targets("directory:dir", Some(DiffSide::Staged));
+    let staged = tree
+        .projection
+        .file_targets("directory:dir", Some(DiffSide::Staged));
     assert_eq!(staged.len(), 1);
     assert_eq!(staged[0].path, "dir/keep.txt");
 }

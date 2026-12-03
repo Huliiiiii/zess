@@ -958,6 +958,7 @@ impl QueuedCommand {
             | CommandAction::AcknowledgeClientAction { .. }
             | CommandAction::ApplyPagePatch { .. }
             | CommandAction::StageWorktreeDeletion { .. }
+            | CommandAction::RestoreWorktreeDeletion { .. }
             | CommandAction::PagePrompt { .. }
             | CommandAction::OpenDocument { .. }
             | CommandAction::OpenFileReferences { .. } => CommandScope::Independent,

@@ -1,6 +1,7 @@
 use super::scheduling_tests::input;
 use super::*;
 use std::{cell::RefCell, fs, process::Command, rc::Rc, time::Duration};
+use zess_git::{DiffRenderOptions, DiffSource, DiffTarget};
 use zess_services::NativeServices;
 
 struct Workspace(std::path::PathBuf);
@@ -72,6 +73,33 @@ fn initialize(git: &mut Git) -> PluginInput {
     git.update(&input).unwrap();
     ready(git, &mut input);
     input
+}
+
+#[test]
+fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_comparison() {
+    let workspace = Workspace::new();
+    fs::write(workspace.0.join("first.txt"), "selected\n").unwrap();
+    fs::write(workspace.0.join("second.txt"), "already staged\n").unwrap();
+    workspace.git(&["add", "second.txt"]);
+    let mut git = workspace.plugin();
+    git.page = Page::Sidebar;
+    let mut input = initialize(&mut git);
+    input.selection = browser::single(Some("file:first.txt".into()));
+    input.selection.selected.push("file:second.txt".into());
+    input.event = "apply-files".into();
+    let fs_revision = git.services.borrow().fs_revision();
+    git.update(&input).unwrap();
+
+    let refreshed = ready(&mut git, &mut input);
+    let selected = refreshed.selection.unwrap();
+    assert_eq!(selected.primary, input.selection.primary);
+    assert_eq!(selected.selected, input.selection.selected);
+    assert_eq!(git.services.borrow().fs_revision(), fs_revision);
+    assert!(refreshed.requests.iter().any(|request| matches!(
+        request,
+        HostRequest::Action { name, argument }
+        if name == "git.refresh-comparison" && *argument == json!(["first.txt"])
+    )));
 }
 
 #[cfg(target_os = "linux")]
@@ -290,13 +318,12 @@ fn directory_selection_includes_collapsed_children_once_and_warns_before_deletin
     fs::write(workspace.0.join("dir/nested/new"), "new\n").unwrap();
     let mut git = workspace.plugin();
     let mut input = initialize(&mut git);
-    git.views
-        .get_mut(&(1, 1))
-        .unwrap()
-        .tree
-        .collapsed
-        .insert("dir".into());
-    input.selection.primary = Some("directory:dir".into());
+    input.selection = browser::single(Some("directory:dir".into()));
+    input.event = "left".into();
+    let collapsed = git.update(&input).unwrap().display.unwrap();
+    assert_eq!(collapsed.rows.len(), 1);
+    assert_eq!(collapsed.rows[0].id, "directory:dir");
+
     input.selection.selected = vec!["directory:dir".into(), "file:dir/nested/new".into()];
     input.event = "discard".into();
     let output = git.update(&input).unwrap();
@@ -612,6 +639,7 @@ fn leaving_during_a_status_refresh_preserves_the_pending_diff_refresh() {
         task: Task::start(&git.services, QueryRequest::Status {}).unwrap(),
         generation: git.models[&1].load_generation,
         published_revision: git.models[&1].revision,
+        comparison_paths: None,
     });
 
     input.event = "view_leaving".into();
@@ -933,9 +961,9 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
     workspace.git(&["commit", "--quiet", "-m", "baseline"]);
     fs::write(workspace.0.join("a"), "worktree a\n").unwrap();
     fs::write(workspace.0.join("b"), "worktree b\n").unwrap();
+    let gate = CleanFilterGate::failing(&workspace);
     let mut git = workspace.plugin();
     let mut input = initialize(&mut git);
-    let gate = CleanFilterGate::failing(&workspace);
     input.view_id = 2;
     input.event = "render".into();
     git.update(&input).unwrap();
@@ -1136,9 +1164,9 @@ fn a_started_write_reports_its_actual_failure_after_its_buffer_is_removed() {
     workspace.git(&["add", "."]);
     workspace.git(&["commit", "--quiet", "-m", "baseline"]);
     fs::write(workspace.0.join("b"), "worktree b\n").unwrap();
+    let gate = CleanFilterGate::failing(&workspace);
     let mut git = workspace.plugin();
     let mut input = initialize(&mut git);
-    let gate = CleanFilterGate::failing(&workspace);
     input.event = "stage".into();
     input.selection = browser::single(Some("file:b".into()));
     input.context.operation_id = Some("blocked-stage".into());
@@ -1176,11 +1204,11 @@ fn a_started_write_reports_its_actual_failure_after_its_buffer_is_removed() {
     );
     assert_eq!(workspace.git(&["show", ":b"]), "head b\n");
     assert!(git.poll_operations().is_empty());
-    assert_eq!(git.services.borrow().fs_revision(), revision + 1);
+    assert_eq!(git.services.borrow().fs_revision(), revision);
 }
 
 #[test]
-fn a_background_completion_refreshes_status_and_invalidates_the_cache_once() {
+fn a_background_index_write_refreshes_status_without_invalidating_the_filesystem_cache() {
     for operation_id in [Some("stage-operation"), None] {
         let workspace = Workspace::new();
         fs::write(workspace.0.join("file"), "worktree\n").unwrap();
@@ -1200,7 +1228,7 @@ fn a_background_completion_refreshes_status_and_invalidates_the_cache_once() {
             assert_eq!(completions[0].operation_id, operation_id);
             assert!(matches!(completions[0].result, OperationResult::Completed));
         }
-        assert_eq!(git.services.borrow().fs_revision(), revision + 1);
+        assert_eq!(git.services.borrow().fs_revision(), revision);
         assert!(git.poll_operations().is_empty());
 
         input.context.operation_id = None;
@@ -1212,7 +1240,7 @@ fn a_background_completion_refreshes_status_and_invalidates_the_cache_once() {
         assert_eq!(rows[0].prefix[1].text, " ");
         assert!(output.completed_operations.is_empty());
         assert!(git.poll_operations().is_empty());
-        assert_eq!(git.services.borrow().fs_revision(), revision + 1);
+        assert_eq!(git.services.borrow().fs_revision(), revision);
         assert_eq!(workspace.git(&["show", ":file"]), "worktree\n");
     }
 }
@@ -1234,7 +1262,7 @@ fn removing_the_buffer_does_not_reprocess_a_write_that_already_completed() {
     ));
     git.remove_buffer(1);
     assert!(git.poll_operations().is_empty());
-    assert_eq!(git.services.borrow().fs_revision(), revision + 1);
+    assert_eq!(git.services.borrow().fs_revision(), revision);
 }
 
 #[test]

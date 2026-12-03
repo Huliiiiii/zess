@@ -1,5 +1,4 @@
 use std::{
-    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     time::Instant,
 };
@@ -10,26 +9,33 @@ use zess_git::mutation::{FileMutation, FileMutationRequest};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use zess_git::GitPath;
 use zess_git::{
-    Commit, CommitFile, CommitFileList, DiffRenderOptions, DiffSide, DiffSource, DiffTarget,
-    FileStatus, GitEntry, LineStats, PagerCommand, StagingStatus,
+    Commit, CommitFile, CommitFileList, DiffSide, GitEntry, LineStats, PagerCommand, StagingStatus,
 };
 use zess_plugin::{
     BufferId, HostRequest, Navigation, OperationCompletion, OperationResult, PageNavigationSource,
     PluginInput, PluginOutput, PreviewContent, PreviewLayout, PreviewPane, QueryWatch,
-    SnapshotPresentation, ViewId, compare_file_paths,
+    SnapshotPresentation, ViewId,
 };
 use zess_services::{QueryRequest, QueryResult};
 use zess_ui::{ColumnAlignment, Display, DisplayRow};
 
 use super::{
     Event, Services, ViewOptions,
-    browser::{self, Browser, PreviewQuery, Task},
+    browser::{self, Browser, Task},
     file_actions::{Source, Target, TargetKind, Yanks},
     schedule::QueryState,
 };
 use zess_plugin::BufferPlugin;
+
+mod preview;
+mod snapshot;
+mod tree;
+
+use preview::PreviewUpdate;
+use snapshot::{PendingSnapshot, SnapshotUpdate, SourceEdit};
+
+use tree::{GitTree, ItemPath, LineCountState, TreeFile, TreeFiles, ViewMode, line_stats_cells};
 
 #[cfg(test)]
 mod history_preview_tests;
@@ -112,27 +118,6 @@ impl Page {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum ViewMode {
-    #[default]
-    Tree,
-    Flat,
-}
-
-impl ViewMode {
-    fn parse(page: Page, options: &Value) -> Result<Self> {
-        match options.get("git-view") {
-            None if page == Page::Sidebar => Ok(Self::Flat),
-            None => Ok(Self::Tree),
-            Some(value) => match value.as_str() {
-                Some("tree") => Ok(Self::Tree),
-                Some("flat") => Ok(Self::Flat),
-                _ => bail!("git-view must be \"tree\" or \"flat\""),
-            },
-        }
-    }
-}
-
 struct GitOptions {
     diff_pager: Option<PagerCommand>,
     diff_file_header: bool,
@@ -191,187 +176,6 @@ impl GitOptions {
     }
 }
 
-fn line_stats_cells(stats: LineStats) -> Vec<zess_ui::DisplayCell> {
-    [
-        (format!("+{}", stats.additions), "git.added"),
-        (format!("-{}", stats.deletions), "git.deleted"),
-    ]
-    .into_iter()
-    .map(|(text, style)| zess_ui::DisplayCell {
-        spans: vec![zess_ui::Span {
-            base_style: None,
-            text,
-            style: style.into(),
-        }],
-    })
-    .collect()
-}
-
-enum TreeFile {
-    Changed(GitEntry),
-    Committed(CommitFile),
-}
-
-#[derive(Clone, Copy)]
-enum LineCountState {
-    Loading,
-    Ready,
-    Failed,
-}
-
-impl TreeFile {
-    fn line_stats(&self) -> Option<LineStats> {
-        match self {
-            Self::Changed(entry) => entry.line_stats,
-            Self::Committed(file) => file.line_stats(),
-        }
-    }
-
-    fn path(&self) -> &str {
-        match self {
-            Self::Changed(entry) => &entry.path,
-            Self::Committed(file) => &file.path,
-        }
-    }
-
-    fn original_path(&self) -> Option<&str> {
-        match self {
-            Self::Changed(entry) => entry.original_path.as_deref(),
-            Self::Committed(file) => file.original_path.as_deref(),
-        }
-    }
-
-    fn status_prefix(&self) -> Vec<zess_ui::Span> {
-        let mut spans = match self {
-            Self::Changed(entry) if entry.untracked => vec![zess_ui::Span {
-                base_style: None,
-                text: "  ".into(),
-                style: String::new(),
-            }],
-            Self::Changed(entry) => {
-                let conflict = entry.staging_status() == StagingStatus::Conflict;
-                let (index, worktree) = match (entry.index.as_str(), entry.worktree.as_str()) {
-                    ("M", " ") => ("✓", " "),
-                    (" ", "M") => (" ", " "),
-                    markers => markers,
-                };
-                [(index, "git.added"), (worktree, "git.deleted")]
-                    .into_iter()
-                    .map(|(text, style)| zess_ui::Span {
-                        base_style: None,
-                        text: text.into(),
-                        style: if conflict { "error" } else { style }.into(),
-                    })
-                    .collect()
-            }
-            Self::Committed(file) => vec![zess_ui::Span {
-                base_style: None,
-                text: file.status.clone(),
-                style: self.style().into(),
-            }],
-        };
-        spans.push(zess_ui::Span {
-            base_style: None,
-            text: " ".into(),
-            style: String::new(),
-        });
-        spans
-    }
-
-    fn style(&self) -> &str {
-        match self {
-            Self::Changed(entry) if entry.staging_status() == StagingStatus::Conflict => "error",
-            Self::Changed(entry) => match entry.status() {
-                FileStatus::Added => "git.added",
-                FileStatus::Modified => "modified",
-                FileStatus::Deleted => "git.deleted",
-            },
-            Self::Committed(file) => match file.status.chars().next() {
-                Some('A') => "git.added",
-                Some('D') => "git.deleted",
-                _ => "modified",
-            },
-        }
-    }
-}
-
-enum TreeNodeKind {
-    Directory { path: String, children: Vec<String> },
-    File(TreeFile),
-}
-
-#[derive(Clone)]
-struct DirectoryId(String);
-
-impl DirectoryId {
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-struct TreeNode {
-    kind: TreeNodeKind,
-    parent: Option<DirectoryId>,
-    row: DisplayRow,
-}
-
-impl TreeNode {
-    fn compare(&self, other: &Self) -> Ordering {
-        let file = matches!(self.kind, TreeNodeKind::File(_));
-        let other_file = matches!(other.kind, TreeNodeKind::File(_));
-        let path = match &self.kind {
-            TreeNodeKind::Directory { path, .. } => path,
-            TreeNodeKind::File(file) => file.path(),
-        };
-        let other_path = match &other.kind {
-            TreeNodeKind::Directory { path, .. } => path,
-            TreeNodeKind::File(file) => file.path(),
-        };
-        file.cmp(&other_file)
-            .then_with(|| compare_file_paths(path, other_path))
-    }
-}
-
-#[derive(Default)]
-struct GitTree {
-    mode: ViewMode,
-    sidebar_side: Option<DiffSide>,
-    source_revision: Option<u64>,
-    rows_revision: u64,
-    filter: String,
-    nodes: BTreeMap<String, TreeNode>,
-    roots: Vec<String>,
-    collapsed: BTreeSet<String>,
-}
-
-const FILE_ID_PREFIX: &str = "file:";
-const DIRECTORY_ID_PREFIX: &str = "directory:";
-
-fn sidebar_file(id: &str) -> Option<(DiffSide, &str)> {
-    if let Some(path) = id.strip_prefix("unstaged:") {
-        Some((DiffSide::Unstaged, path))
-    } else {
-        Some((DiffSide::Staged, id.strip_prefix("staged:")?))
-    }
-}
-
-fn sidebar_status(entry: &GitEntry, side: DiffSide) -> Option<&str> {
-    let status = match side {
-        DiffSide::Staged if entry.untracked => return None,
-        DiffSide::Staged => &entry.index,
-        DiffSide::Unstaged => &entry.worktree,
-    };
-    (status != " ").then_some(status)
-}
-
-fn sidebar_id(side: DiffSide, path: &str) -> String {
-    let prefix = match side {
-        DiffSide::Staged => "staged",
-        DiffSide::Unstaged => "unstaged",
-    };
-    format!("{prefix}:{path}")
-}
-
 pub(super) struct Gutter;
 
 impl BufferPlugin for Gutter {
@@ -395,338 +199,6 @@ impl BufferPlugin for Gutter {
             });
         }
         Ok(output)
-    }
-}
-
-impl GitTree {
-    fn rebuild(
-        &mut self,
-        files: Vec<TreeFile>,
-        mode: ViewMode,
-        sidebar_side: Option<DiffSide>,
-        revision: u64,
-        filter: &Filter,
-        counts: LineCountState,
-    ) {
-        self.rows_revision += 1;
-        self.mode = mode;
-        self.sidebar_side = sidebar_side;
-        self.source_revision = Some(revision);
-        self.filter = filter.source().into();
-        self.nodes.clear();
-        self.roots.clear();
-        for file in files {
-            let path = file.path();
-            let full_path = if let Some(original) = file.original_path() {
-                format!("{original} → {path}")
-            } else {
-                path.to_owned()
-            };
-            let status = if let (Some(side), TreeFile::Changed(entry)) = (sidebar_side, &file) {
-                let Some(status) = sidebar_status(entry, side) else {
-                    continue;
-                };
-                Some((entry, side, status))
-            } else {
-                None
-            };
-            let matches = filter.is_match(path)
-                || (status.is_none()
-                    && match &file {
-                        TreeFile::Changed(entry) => filter
-                            .is_match(&format!("{}{} {full_path}", entry.index, entry.worktree)),
-                        TreeFile::Committed(file) => {
-                            filter.is_match(&format!("{} {full_path}", file.status))
-                        }
-                    });
-            if !matches {
-                continue;
-            }
-            let parent = if mode == ViewMode::Tree {
-                GitPath::new(path)
-                    .parent_and_name()
-                    .0
-                    .map(|path| self.directory(path.as_str()))
-            } else {
-                None
-            };
-            let name = if mode == ViewMode::Tree {
-                GitPath::new(path).parent_and_name().1
-            } else {
-                path
-            };
-            let label = match file.original_path() {
-                Some(original) => format!("{original} → {name}"),
-                None => name.to_owned(),
-            };
-            let id = match status {
-                Some((_, side, _)) => sidebar_id(side, path),
-                None => format!("{FILE_ID_PREFIX}{path}"),
-            };
-            let depth = if mode == ViewMode::Tree {
-                GitPath::new(path).depth()
-            } else {
-                0
-            };
-            let row = if let Some((entry, _, status)) = status {
-                let style = if entry.staging_status() == StagingStatus::Conflict {
-                    "error"
-                } else {
-                    match status {
-                        "A" | "?" => "git.added",
-                        "D" => "git.deleted",
-                        _ => "modified",
-                    }
-                };
-                DisplayRow {
-                    id: id.clone(),
-                    text: label,
-                    prefix: vec![zess_ui::Span {
-                        base_style: None,
-                        text: format!("{status} "),
-                        style: String::new(),
-                    }],
-                    style: style.into(),
-                    depth,
-                    ..DisplayRow::default()
-                }
-            } else {
-                let cells =
-                    file.line_stats()
-                        .map(line_stats_cells)
-                        .unwrap_or_else(|| match counts {
-                            LineCountState::Loading => vec![
-                                zess_ui::DisplayCell {
-                                    spans: vec![zess_ui::Span {
-                                        base_style: None,
-                                        text: "  ".into(),
-                                        style: "comment".into(),
-                                    }],
-                                };
-                                2
-                            ],
-                            LineCountState::Ready | LineCountState::Failed => {
-                                vec![zess_ui::DisplayCell {
-                                    spans: vec![zess_ui::Span {
-                                        base_style: None,
-                                        text: match counts {
-                                            LineCountState::Failed => "count failed",
-                                            _ => "uncounted",
-                                        }
-                                        .into(),
-                                        style: "comment".into(),
-                                    }],
-                                }]
-                            }
-                        });
-                DisplayRow {
-                    id: id.clone(),
-                    text: label,
-                    prefix: file.status_prefix(),
-                    cells,
-                    style: file.style().into(),
-                    depth,
-                }
-            };
-            self.nodes.insert(
-                id.clone(),
-                TreeNode {
-                    kind: TreeNodeKind::File(file),
-                    parent: parent.clone(),
-                    row,
-                },
-            );
-            self.append(parent.as_ref(), id);
-        }
-        if mode == ViewMode::Tree || sidebar_side.is_some() {
-            let nodes = &self.nodes;
-            self.roots
-                .sort_by(|left, right| nodes[left].compare(&nodes[right]));
-            let directories = self
-                .nodes
-                .iter()
-                .filter_map(|(id, node)| match &node.kind {
-                    TreeNodeKind::Directory { children, .. } => {
-                        Some((id.clone(), children.clone()))
-                    }
-                    TreeNodeKind::File(_) => None,
-                })
-                .collect::<Vec<_>>();
-            for (id, mut children) in directories {
-                children.sort_by(|left, right| self.nodes[left].compare(&self.nodes[right]));
-                let TreeNodeKind::Directory {
-                    children: target, ..
-                } = &mut self.nodes.get_mut(&id).unwrap().kind
-                else {
-                    unreachable!()
-                };
-                *target = children;
-            }
-        }
-    }
-
-    fn directory(&mut self, path: &str) -> DirectoryId {
-        let id = format!("{DIRECTORY_ID_PREFIX}{path}");
-        if self.nodes.contains_key(&id) {
-            return DirectoryId(id);
-        }
-        let parent = GitPath::new(path)
-            .parent_and_name()
-            .0
-            .map(|path| self.directory(path.as_str()));
-        self.nodes.insert(
-            id.clone(),
-            TreeNode {
-                kind: TreeNodeKind::Directory {
-                    path: path.into(),
-                    children: Vec::new(),
-                },
-                parent: parent.clone(),
-                row: DisplayRow {
-                    id: id.clone(),
-                    text: GitPath::new(path).parent_and_name().1.into(),
-                    style: "directory".into(),
-                    depth: GitPath::new(path).depth(),
-                    ..DisplayRow::default()
-                },
-            },
-        );
-        self.append(parent.as_ref(), id.clone());
-        DirectoryId(id)
-    }
-
-    fn append(&mut self, parent: Option<&DirectoryId>, id: String) {
-        if let Some(parent) = parent {
-            let TreeNodeKind::Directory { children, .. } =
-                &mut self.nodes.get_mut(parent.as_str()).unwrap().kind
-            else {
-                unreachable!()
-            };
-            children.push(id);
-        } else {
-            self.roots.push(id);
-        }
-    }
-
-    fn file_targets(&self, id: &str, side: Option<DiffSide>) -> Vec<DiffTarget> {
-        fn visit(tree: &GitTree, id: &str, side: Option<DiffSide>, targets: &mut Vec<DiffTarget>) {
-            match &tree.nodes[id].kind {
-                TreeNodeKind::Directory { children, .. } => {
-                    for child in children {
-                        visit(tree, child, side, targets);
-                    }
-                }
-                TreeNodeKind::File(file) => {
-                    if let (TreeFile::Changed(entry), Some(side)) = (file, side) {
-                        let staged = !entry.untracked && entry.index != " ";
-                        let visible = match side {
-                            DiffSide::Staged => staged,
-                            DiffSide::Unstaged => !staged || entry.worktree != " ",
-                        };
-                        if !visible {
-                            return;
-                        }
-                    }
-                    targets.push(DiffTarget {
-                        path: file.path().into(),
-                        original_path: file.original_path().map(str::to_owned),
-                    });
-                }
-            }
-        }
-        let mut targets = Vec::new();
-        visit(self, id, side, &mut targets);
-        targets
-    }
-
-    fn rows(&self) -> Vec<DisplayRow> {
-        fn visit(tree: &GitTree, ids: &[String], rows: &mut Vec<DisplayRow>) {
-            for id in ids {
-                let node = &tree.nodes[id];
-                let mut row = node.row.clone();
-                match &node.kind {
-                    TreeNodeKind::Directory { path, children } => {
-                        let expanded = !tree.collapsed.contains(path) || !tree.filter.is_empty();
-                        row.text = format!("{}{}", zess_ui::tree_disclosure(expanded), row.text);
-                        rows.push(row);
-                        if expanded {
-                            visit(tree, children, rows);
-                        }
-                    }
-                    TreeNodeKind::File(_) => rows.push(row),
-                }
-            }
-        }
-        let mut rows = Vec::new();
-        visit(self, &self.roots, &mut rows);
-        rows
-    }
-
-    fn sidebar_file_near(&self, path: &str, side: DiffSide) -> Option<String> {
-        let target = sidebar_id(side, path);
-        if self.nodes.contains_key(&target) {
-            return Some(target);
-        }
-        let files = || {
-            self.nodes.keys().filter_map(|id| {
-                let (_, path) = sidebar_file(id)?;
-                Some((id, path))
-            })
-        };
-        let compare = |(_, left): &(&String, &str), (_, right): &(&String, &str)| {
-            compare_file_paths(left, right)
-        };
-        files()
-            .filter(|(_, candidate)| compare_file_paths(candidate, path).is_ge())
-            .min_by(compare)
-            .or_else(|| files().max_by(compare))
-            .map(|(id, _)| id.clone())
-    }
-
-    fn reveal(&mut self, id: &str) {
-        if !self.filter.is_empty() {
-            return;
-        }
-        let mut parent = self
-            .nodes
-            .get(id)
-            .and_then(|node| node.parent.as_ref().map(DirectoryId::as_str));
-        while let Some(id) = parent {
-            let node = &self.nodes[id];
-            if let TreeNodeKind::Directory { path, .. } = &node.kind
-                && self.collapsed.remove(path)
-            {
-                self.rows_revision += 1;
-            }
-            parent = node.parent.as_ref().map(DirectoryId::as_str);
-        }
-    }
-
-    fn navigate(
-        &mut self,
-        event: Event,
-        primary: Option<&str>,
-    ) -> Option<zess_plugin::ItemSelection> {
-        let node = self.nodes.get(primary?)?;
-        let target = match (&node.kind, event) {
-            (TreeNodeKind::Directory { path, .. }, Event::Left)
-                if !self.collapsed.contains(path) =>
-            {
-                self.collapsed.insert(path.clone());
-                self.rows_revision += 1;
-                return None;
-            }
-            (_, Event::Left) => node.parent.as_ref().map(|id| id.0.clone()),
-            (TreeNodeKind::Directory { path, children }, Event::Right) => {
-                if self.collapsed.remove(path) {
-                    self.rows_revision += 1;
-                    return None;
-                }
-                children.first().cloned()
-            }
-            _ => None,
-        };
-        target.map(|id| browser::single(Some(id)))
     }
 }
 
@@ -897,7 +369,7 @@ impl HistoryPreview {
                     }
                     summary_rows.push(DisplayRow::default());
                     for file in files {
-                        let file = TreeFile::Committed(file.clone());
+                        let file = TreeFile::Committed(file);
                         let path = match file.original_path() {
                             Some(original) => format!("{original} → {}", file.path()),
                             None => file.path().to_owned(),
@@ -920,7 +392,7 @@ impl HistoryPreview {
                         summary_rows.push(DisplayRow {
                             id: file.path().to_owned(),
                             text: path,
-                            prefix: file.status_prefix(),
+                            prefix: file.status_prefix(false),
                             cells,
                             style: file.style().into(),
                             ..DisplayRow::default()
@@ -1047,14 +519,6 @@ impl HistoryPreview {
     }
 }
 
-struct PendingSnapshot {
-    operation_id: Option<String>,
-    commit: String,
-    view_primary: Option<String>,
-    presentation: SnapshotPresentation,
-    task: Task,
-}
-
 #[derive(Default)]
 enum ChangeTotals {
     #[default]
@@ -1158,7 +622,10 @@ fn operation_failed(operation_id: Option<String>, message: String, output: &mut 
 }
 
 enum MutationOperation {
-    Files,
+    Files {
+        operation: FileMutation,
+        paths: Vec<String>,
+    },
     Ignore(IgnoreDestination),
 }
 
@@ -1172,7 +639,16 @@ impl RunningMutation {
     fn poll(&mut self, services: &Services) -> Option<PluginOutput> {
         let result = self.task.poll()?;
         let operation_id = self.operation_id.take();
-        services.borrow_mut().invalidate_fs();
+        if matches!(
+            self.operation,
+            MutationOperation::Ignore(_)
+                | MutationOperation::Files {
+                    operation: FileMutation::Discard,
+                    ..
+                }
+        ) {
+            services.borrow_mut().invalidate_fs();
+        }
         let mut output = PluginOutput {
             changed: true,
             ..PluginOutput::default()
@@ -1208,6 +684,7 @@ enum MutationState {
     },
     RefreshingStatus {
         epoch: u64,
+        paths: Option<Vec<String>>,
     },
 }
 
@@ -1222,7 +699,7 @@ impl MutationState {
         match self {
             Self::Idle { epoch }
             | Self::Writing { epoch, .. }
-            | Self::RefreshingStatus { epoch } => *epoch,
+            | Self::RefreshingStatus { epoch, .. } => *epoch,
         }
     }
 
@@ -1251,18 +728,53 @@ impl MutationState {
         }
     }
 
+    fn start_files(
+        &mut self,
+        services: &Services,
+        request: FileMutationRequest,
+        operation_id: Option<String>,
+        output: &mut PluginOutput,
+    ) {
+        let operation = MutationOperation::Files {
+            operation: request.operation,
+            paths: request
+                .entries
+                .iter()
+                .flat_map(|entry| std::iter::once(&entry.path).chain(entry.original_path.as_ref()))
+                .cloned()
+                .collect(),
+        };
+        self.start(
+            services.borrow().start_file_mutation(request),
+            operation,
+            operation_id,
+            output,
+        );
+    }
+
     fn poll(&mut self, services: &Services) -> Option<PluginOutput> {
         let Self::Writing { epoch, mutation } = self else {
             return None;
         };
         let output = mutation.poll(services)?;
-        *self = Self::RefreshingStatus { epoch: *epoch + 1 };
+        let paths = match &mut mutation.operation {
+            MutationOperation::Files { paths, .. } => Some(std::mem::take(paths)),
+            MutationOperation::Ignore(_) => None,
+        };
+        *self = Self::RefreshingStatus {
+            epoch: *epoch + 1,
+            paths,
+        };
         Some(output)
     }
 
-    fn status_settled(&mut self) {
-        if let Self::RefreshingStatus { epoch } = self {
+    fn status_settled(&mut self) -> Option<Vec<String>> {
+        if let Self::RefreshingStatus { epoch, paths } = self {
+            let paths = paths.take();
             *self = Self::Idle { epoch: *epoch };
+            paths
+        } else {
+            None
         }
     }
 }
@@ -1301,14 +813,7 @@ impl GitView {
     fn cancel_operations(&mut self) -> Vec<OperationCompletion> {
         let mut completions = self.yanks.cancel();
         completions.extend(std::mem::take(&mut self.mutation).cancel());
-        if let Some(pending) = self.snapshot.take()
-            && let Some(operation_id) = pending.operation_id
-        {
-            completions.push(OperationCompletion {
-                operation_id,
-                result: OperationResult::Cancelled,
-            });
-        }
+        completions.extend(PendingSnapshot::cancel(&mut self.snapshot));
         completions
     }
 }
@@ -1318,6 +823,7 @@ struct GitLoad {
     epoch: u64,
     generation: u64,
     published_revision: u64,
+    comparison_paths: Option<BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -1367,35 +873,45 @@ impl DiffRefresh {
     }
 }
 
+enum FileAction {
+    Explicit(FileMutation),
+    ToggleStage,
+}
+
 enum PendingMutation {
     Files {
-        operation: FileMutation,
+        action: FileAction,
         paths: Vec<SelectedPath>,
     },
     Ignore(IgnoreRequest),
 }
 
-fn selected_paths(selection: &zess_plugin::ItemSelection) -> Result<Vec<SelectedPath>> {
+fn selected_paths(
+    selection: &zess_plugin::ItemSelection,
+    files_only: bool,
+) -> Result<Vec<SelectedPath>> {
     let ids = if selection.selected.is_empty() {
         selection.primary.as_slice()
     } else {
         selection.selected.as_slice()
     };
-    ids.iter()
-        .map(|id| {
-            let (path, directory) = if let Some(path) = id.strip_prefix(FILE_ID_PREFIX) {
-                (path, false)
-            } else if let Some(path) = id.strip_prefix(DIRECTORY_ID_PREFIX) {
-                (path, true)
-            } else {
-                bail!("Selected path is unavailable: {id}");
-            };
-            Ok(SelectedPath {
-                path: path.into(),
-                directory,
-            })
-        })
-        .collect()
+    let mut paths = Vec::new();
+    for id in ids {
+        let (path, directory) = match ItemPath::parse(id) {
+            Some(ItemPath::File(path)) => (path, false),
+            Some(ItemPath::Directory(_)) if files_only => continue,
+            Some(ItemPath::Directory(path)) => (path, true),
+            None => bail!("Selected path is unavailable: {id}"),
+        };
+        paths.push(SelectedPath {
+            path: path.into(),
+            directory,
+        });
+    }
+    if files_only && paths.is_empty() {
+        bail!("Select a Git file");
+    }
+    Ok(paths)
 }
 
 fn entry_matches_path(entry: &GitEntry, path: &SelectedPath) -> bool {
@@ -1511,50 +1027,22 @@ impl BufferPlugin for Git {
         let event = Event::parse(&input.event);
         let sidebar = self.page == Page::Sidebar;
         let selection = &input.selection;
-        let selected_files = || {
-            let ids = if selection.selected.is_empty() {
-                selection.primary.as_slice()
-            } else {
-                selection.selected.as_slice()
-            };
-            ids.iter().filter_map(|id| sidebar_file(id))
-        };
         let operation = match (self.page, event) {
             (Page::Changes | Page::Sidebar, Event::Stage) => Some(FileMutation::Stage),
             (Page::Changes | Page::Sidebar, Event::Unstage) => Some(FileMutation::Unstage),
-            (Page::Changes, Event::Discard) => Some(FileMutation::Discard),
-            (Page::Sidebar, Event::ApplyFiles) => {
-                let (side, _) = selection
-                    .primary
-                    .as_deref()
-                    .and_then(sidebar_file)
-                    .or_else(|| selected_files().next())
-                    .context("Select a Git file to stage or unstage")?;
-                Some(match side {
-                    DiffSide::Unstaged => FileMutation::Stage,
-                    DiffSide::Staged => FileMutation::Unstage,
-                })
-            }
+            (Page::Changes | Page::Sidebar, Event::Discard) => Some(FileMutation::Discard),
             _ => None,
         };
         let pending_mutation = if let Some(operation) = operation {
-            let paths = if sidebar {
-                let requested_side = if operation == FileMutation::Stage {
-                    DiffSide::Unstaged
-                } else {
-                    DiffSide::Staged
-                };
-                selected_files()
-                    .filter(|(side, _)| *side == requested_side)
-                    .map(|(_, path)| SelectedPath {
-                        path: path.into(),
-                        directory: false,
-                    })
-                    .collect()
-            } else {
-                selected_paths(selection)?
-            };
-            Some(PendingMutation::Files { operation, paths })
+            Some(PendingMutation::Files {
+                action: FileAction::Explicit(operation),
+                paths: selected_paths(selection, sidebar)?,
+            })
+        } else if sidebar && event == Event::ApplyFiles {
+            Some(PendingMutation::Files {
+                action: FileAction::ToggleStage,
+                paths: selected_paths(selection, true)?,
+            })
         } else if self.page == Page::Changes && matches!(event, Event::Ignore | Event::Exclude) {
             Some(PendingMutation::Ignore(IgnoreRequest {
                 destination: if event == Event::Ignore {
@@ -1562,7 +1050,7 @@ impl BufferPlugin for Git {
                 } else {
                     IgnoreDestination::Local
                 },
-                paths: selected_paths(selection)?,
+                paths: selected_paths(selection, false)?,
             }))
         } else {
             None
@@ -1576,11 +1064,7 @@ impl BufferPlugin for Git {
                 key,
                 GitView {
                     filter: old.filter.clone(),
-                    tree: GitTree {
-                        sidebar_side: old.tree.sidebar_side,
-                        collapsed: old.tree.collapsed.clone(),
-                        ..GitTree::default()
-                    },
+                    tree: old.tree.cloned(),
                     browser: Browser::cloned(),
                     diffs: [Browser::cloned(), Browser::cloned()],
                     ..GitView::default()
@@ -1605,7 +1089,7 @@ impl BufferPlugin for Git {
         }
         let confirmation = input.argument["confirmation"].as_str();
         if event == Event::LayerResult
-            && self.page == Page::Changes
+            && matches!(self.page, Page::Changes | Page::Sidebar)
             && (confirmation.is_some()
                 || matches!(view.mutation, MutationIntent::ConfirmingDiscard(_)))
         {
@@ -1625,9 +1109,9 @@ impl BufferPlugin for Git {
                     .is_some_and(|text| text.trim() == "yes")
             {
                 if matches!(model.mutation, MutationState::Idle { .. }) && pending.epoch == epoch {
-                    model.mutation.start(
-                        self.services.borrow().start_file_mutation(pending.request),
-                        MutationOperation::Files,
+                    model.mutation.start_files(
+                        &self.services,
+                        pending.request,
                         pending.operation_id,
                         &mut output,
                     );
@@ -1649,20 +1133,13 @@ impl BufferPlugin for Git {
             Page::History => false,
         };
         if toggle_tree {
-            tree_mode = match tree_mode {
-                ViewMode::Tree => ViewMode::Flat,
-                ViewMode::Flat => ViewMode::Tree,
-            };
-            let mode = match tree_mode {
-                ViewMode::Tree => "tree",
-                ViewMode::Flat => "flat",
-            };
+            tree_mode = tree_mode.toggled();
             output.requests.push(HostRequest::ConfigureView {
-                options: json!({"git-view": mode}),
+                options: json!({"git-view": tree_mode.as_str()}),
             });
         }
         let mut received_files = false;
-        let mut sidebar_status_ready = false;
+        let mut sidebar_comparison_refresh = None;
         let request = match self.page {
             Page::Changes | Page::Sidebar => QueryRequest::Status {},
             Page::History => QueryRequest::Log {},
@@ -1710,13 +1187,14 @@ impl BufferPlugin for Git {
                 browser.leave();
             }
         } else {
+            let mut comparison_paths = None;
             if view.load.as_ref().is_some_and(|load| {
                 load.epoch != epoch
                     || load.generation < model.published_generation
                     || (load.generation == model.published_generation
                         && load.published_revision != model.revision)
             }) {
-                view.load = None;
+                comparison_paths = view.load.take().and_then(|load| load.comparison_paths);
             }
             if matches!(
                 event,
@@ -1727,6 +1205,21 @@ impl BufferPlugin for Git {
                 || (matches!(model.mutation, MutationState::RefreshingStatus { .. })
                     && view.load.is_none())
             {
+                if sidebar && event == Event::Refresh {
+                    comparison_paths =
+                        serde_json::from_value::<Vec<String>>(input.argument.clone())
+                            .ok()
+                            .map(|paths| {
+                                let mut combined = view
+                                    .load
+                                    .take()
+                                    .and_then(|load| load.comparison_paths)
+                                    .or(comparison_paths)
+                                    .unwrap_or_default();
+                                combined.extend(paths);
+                                combined
+                            });
+                }
                 model.load_generation += 1;
                 match Task::start(&self.services, request.clone()) {
                     Ok(task) => {
@@ -1735,6 +1228,7 @@ impl BufferPlugin for Git {
                             epoch,
                             generation: model.load_generation,
                             published_revision: model.revision,
+                            comparison_paths,
                         });
                     }
                     Err(error) => {
@@ -1743,7 +1237,7 @@ impl BufferPlugin for Git {
                         model.result =
                             LoadResult::Failed(format!("{}: {error:#}", request.operation()));
                         model.totals = ChangeTotals::Unavailable;
-                        model.mutation.status_settled();
+                        let _ = model.mutation.status_settled();
                         model.revision += 1;
                         output.changed = true;
                     }
@@ -1790,12 +1284,15 @@ impl BufferPlugin for Git {
                             _ => bail!("Git query returned another kind of result"),
                         };
                         model.published_generation = load.generation;
+                        let mut comparison_paths = load.comparison_paths.take();
                         view.load = None;
                         model.result = LoadResult::Ready;
-                        model.mutation.status_settled();
+                        if let Some(paths) = model.mutation.status_settled() {
+                            comparison_paths.get_or_insert_default().extend(paths);
+                        }
                         model.revision += 1;
                         output.changed = true;
-                        sidebar_status_ready = sidebar;
+                        sidebar_comparison_refresh = sidebar.then(|| json!(comparison_paths));
                     }
                     Ok(None) => {
                         if matches!(self.page, Page::Changes | Page::Sidebar)
@@ -1816,20 +1313,13 @@ impl BufferPlugin for Git {
                         model.result =
                             LoadResult::Failed(format!("{}: {error:#}", request.operation()));
                         model.totals = ChangeTotals::Unavailable;
-                        model.mutation.status_settled();
+                        let _ = model.mutation.status_settled();
                         model.revision += 1;
                         output.changed = true;
                     }
                 }
             }
         }
-        let old_side = view.tree.sidebar_side.unwrap_or(DiffSide::Unstaged);
-        let side = match (input.event.as_str(), old_side) {
-            ("toggle-view", DiffSide::Unstaged) | ("show-staged", _) => DiffSide::Staged,
-            ("toggle-view", DiffSide::Staged) | ("show-unstaged", _) => DiffSide::Unstaged,
-            _ => old_side,
-        };
-        let sidebar_side = sidebar.then_some(side);
         let rows = if self.page == Page::History {
             model
                 .commits
@@ -1846,64 +1336,46 @@ impl BufferPlugin for Git {
                 .filter(|row| view.filter.is_match(&row.text))
                 .collect()
         } else {
-            let mode = tree_mode;
-            if view.tree.source_revision != Some(model.revision)
-                || view.tree.mode != mode
-                || view.tree.sidebar_side != sidebar_side
-                || view.tree.filter != view.filter.source()
-            {
-                let files = match self.page {
-                    Page::Changes | Page::Sidebar => model
-                        .entries
-                        .iter()
-                        .cloned()
-                        .map(TreeFile::Changed)
-                        .collect(),
-                    Page::CommitFiles => model
-                        .files
-                        .iter()
-                        .cloned()
-                        .map(TreeFile::Committed)
-                        .collect(),
-                    Page::History => unreachable!(),
-                };
-                view.tree.rebuild(
-                    files,
-                    mode,
-                    sidebar_side,
-                    model.revision,
-                    &view.filter,
-                    match (&model.result, &model.totals) {
-                        (_, ChangeTotals::Failed(_)) | (LoadResult::Failed(_), _) => {
-                            LineCountState::Failed
-                        }
-                        (LoadResult::Ready, _) => LineCountState::Ready,
-                        (LoadResult::Partial | LoadResult::Unloaded, _) => LineCountState::Loading,
-                    },
-                );
-            }
+            let files = match self.page {
+                Page::Changes => TreeFiles::Changes(&model.entries),
+                Page::Sidebar => TreeFiles::Sidebar(&model.entries),
+                Page::CommitFiles => TreeFiles::Commit(&model.files),
+                Page::History => unreachable!(),
+            };
+            view.tree.rebuild(
+                files,
+                tree_mode,
+                model.revision,
+                &view.filter,
+                match (&model.result, &model.totals) {
+                    (_, ChangeTotals::Failed(_)) | (LoadResult::Failed(_), _) => {
+                        LineCountState::Failed
+                    }
+                    (LoadResult::Ready, _) => LineCountState::Ready,
+                    (LoadResult::Partial | LoadResult::Unloaded, _) => LineCountState::Loading,
+                },
+            );
             let primary = input.view_selection().primary.as_deref();
-            if sidebar
-                && old_side != side
-                && let Some((_, path)) = primary.and_then(sidebar_file)
-            {
-                let id = view.tree.sidebar_file_near(path, side);
-                if let Some(id) = &id {
-                    view.tree.reveal(id);
+            if sidebar && let Some(primary) = primary {
+                if event == Event::Select {
+                    view.tree.projection.reveal(primary);
                 }
-                output.selection = Some(browser::single(id));
-            } else {
-                if sidebar
-                    && event == Event::Select
-                    && let Some(id) = primary
+                if event != Event::FilterChanged
+                    && view.tree.projection.item_path(primary).is_none()
+                    && let Some(ItemPath::File(path)) = ItemPath::parse(primary)
+                    && let Some(id) = view.tree.projection.sidebar_file_near(path)
                 {
-                    view.tree.reveal(id);
+                    view.tree.projection.reveal(&id);
+                    output.selection = Some(browser::single(Some(id)));
                 }
+            }
+            if output.selection.is_none() {
                 output.selection = view
                     .tree
+                    .projection
                     .navigate(event, input.selection.primary.as_deref());
             }
-            view.tree.rows()
+            view.tree.projection.rows()
         };
         let header = match self.page {
             Page::Changes | Page::Sidebar | Page::History => String::new(),
@@ -1934,17 +1406,7 @@ impl BufferPlugin for Git {
         output.display = Some(Display {
             title: "Git".into(),
             tabs: if sidebar {
-                [
-                    ("Unstaged", DiffSide::Unstaged, "git.sidebar.show-unstaged"),
-                    ("Staged", DiffSide::Staged, "git.sidebar.show-staged"),
-                ]
-                .into_iter()
-                .map(|(label, tab, command)| zess_ui::DisplayTab {
-                    label: label.into(),
-                    command: command.into(),
-                    active: side == tab,
-                })
-                .collect()
+                Vec::new()
             } else {
                 [("Changes", Page::Changes), ("History", Page::History)]
                     .into_iter()
@@ -1956,20 +1418,14 @@ impl BufferPlugin for Git {
                     .collect()
             },
             status_data: if sidebar {
-                let targets = view
-                    .tree
-                    .roots
-                    .iter()
-                    .flat_map(|root| view.tree.file_targets(root, None))
-                    .collect::<Vec<_>>();
-                json!({ "side": side, "targets": targets })
+                view.tree.projection.sidebar_status()
             } else {
                 Value::Null
             },
             header,
             rows,
             rows_revision: matches!(self.page, Page::Changes | Page::CommitFiles)
-                .then_some(view.tree.rows_revision),
+                .then_some(view.tree.projection.revision),
             column_alignment: if self.page == Page::History {
                 ColumnAlignment::All
             } else {
@@ -2005,7 +1461,7 @@ impl BufferPlugin for Git {
                     .is_none_or(|id| !rows.iter().any(|row| &row.id == id)))
         {
             rows.iter()
-                .find(|row| matches!(view.tree.nodes[&row.id].kind, TreeNodeKind::File(_)))
+                .find(|row| matches!(ItemPath::parse(&row.id), Some(ItemPath::File(_))))
                 .map(|row| row.id.clone())
         } else {
             None
@@ -2077,7 +1533,7 @@ impl BufferPlugin for Git {
                         &mut output,
                     );
                 }
-                (LoadResult::Ready, None, PendingMutation::Files { operation, paths }) => {
+                (LoadResult::Ready, None, PendingMutation::Files { action, paths }) => {
                     let entries = model
                         .entries
                         .iter()
@@ -2093,13 +1549,26 @@ impl BufferPlugin for Git {
                             &mut output,
                         );
                     } else {
+                        let operation = match action {
+                            FileAction::Explicit(operation) => operation,
+                            FileAction::ToggleStage => {
+                                if entries
+                                    .iter()
+                                    .any(|entry| entry.has_changes(DiffSide::Unstaged))
+                                {
+                                    FileMutation::Stage
+                                } else {
+                                    FileMutation::Unstage
+                                }
+                            }
+                        };
                         let entries = entries
                             .into_iter()
                             .filter(|entry| match operation {
                                 FileMutation::Stage | FileMutation::Discard => {
-                                    entry.untracked || entry.worktree != " "
+                                    entry.has_changes(DiffSide::Unstaged)
                                 }
-                                FileMutation::Unstage => !entry.untracked && entry.index != " ",
+                                FileMutation::Unstage => entry.has_changes(DiffSide::Staged),
                             })
                             .cloned()
                             .collect::<Vec<_>>();
@@ -2153,9 +1622,9 @@ impl BufferPlugin for Git {
                                         request,
                                     });
                             } else {
-                                model.mutation.start(
-                                    self.services.borrow().start_file_mutation(request),
-                                    MutationOperation::Files,
+                                model.mutation.start_files(
+                                    &self.services,
+                                    request,
                                     operation_id,
                                     &mut output,
                                 );
@@ -2171,10 +1640,10 @@ impl BufferPlugin for Git {
             }
         }
         if sidebar {
-            if sidebar_status_ready {
+            if let Some(argument) = sidebar_comparison_refresh {
                 output.requests.push(HostRequest::Action {
                     name: "git.refresh-comparison".into(),
-                    argument: Value::Null,
+                    argument,
                 });
             }
             finish_output(model, view, &mut output);
@@ -2197,23 +1666,26 @@ impl BufferPlugin for Git {
                 .selected
                 .iter()
                 .map(|id| {
-                    let node = view
+                    let item = view
                         .tree
-                        .nodes
-                        .get(id)
+                        .projection
+                        .item_path(id)
                         .with_context(|| format!("Selected path is unavailable: {id}"))?;
-                    let (path, kind) = match &node.kind {
-                        TreeNodeKind::Directory { path, .. } => {
-                            (path.as_str(), TargetKind::Directory)
-                        }
-                        TreeNodeKind::File(file) => (
-                            file.path(),
+                    let (path, kind) = match item {
+                        ItemPath::Directory(path) => (path, TargetKind::Directory),
+                        ItemPath::File(path) => (
+                            path,
                             TargetKind::File {
-                                source: match file {
-                                    TreeFile::Changed(_) => Source::Worktree,
-                                    TreeFile::Committed(_) => Source::Commit(model.commit.clone()),
+                                source: if self.page == Page::CommitFiles {
+                                    Source::Commit(model.commit.clone())
+                                } else {
+                                    Source::Worktree
                                 },
-                                original_path: file.original_path().map(str::to_owned),
+                                original_path: view
+                                    .tree
+                                    .projection
+                                    .original_path(id)
+                                    .map(str::to_owned),
                             },
                         ),
                     };
@@ -2240,7 +1712,7 @@ impl BufferPlugin for Git {
         {
             let available = match self.page {
                 Page::History => model.commits.iter().any(|commit| commit.oid == id),
-                Page::Changes | Page::CommitFiles => view.tree.nodes.contains_key(id),
+                Page::Changes | Page::CommitFiles => view.tree.projection.item_path(id).is_some(),
                 Page::Sidebar => unreachable!(),
             };
             if !available {
@@ -2252,383 +1724,53 @@ impl BufferPlugin for Git {
                 );
             }
         }
-        let primary = match event {
-            Event::Open | Event::Preview => command_primary.or(view_primary),
-            _ => view_primary,
-        };
-        let preview_event = match event {
-            Event::Open | Event::Preview if command_primary.is_none() => Event::Unknown,
-            Event::Open if self.page != Page::History => Event::Preview,
-            _ => event,
-        };
-        let selected = primary
-            .and_then(|id| view.tree.nodes.get(id))
-            .map(|node| &node.kind);
-        match &mut view.diff_refresh {
-            DiffRefresh::WaitingForStatus { focus, .. }
-            | DiffRefresh::LoadingDiffs { focus, .. } => {
-                if preview_event == Event::Preview {
-                    *focus = primary.map(str::to_owned);
-                }
-                if focus.as_deref() != primary || event == Event::ViewLeaving {
-                    *focus = None;
-                }
-            }
-            DiffRefresh::Current { .. } => {}
+        PreviewUpdate {
+            services: &self.services,
+            input,
+            output: &mut output,
+            view,
+            model,
+            options: &options,
+            event,
+            epoch,
         }
-        let refresh_diffs = matches!(view.diff_refresh, DiffRefresh::WaitingForStatus { .. })
-            && event != Event::ViewLeaving
-            && view.load.is_none()
-            && matches!(model.mutation, MutationState::Idle { .. })
-            && matches!(model.result, LoadResult::Ready);
-        if refresh_diffs {
-            let DiffRefresh::WaitingForStatus { epoch, focus } =
-                std::mem::take(&mut view.diff_refresh)
-            else {
-                unreachable!();
-            };
-            view.diff_refresh = DiffRefresh::LoadingDiffs { epoch, focus };
-        }
-        match (self.page, selected) {
-            (Page::Sidebar, _) => unreachable!(),
-            (Page::History, _) => {
-                let commit = model
-                    .commits
-                    .iter()
-                    .find(|commit| Some(commit.oid.as_str()) == primary);
-                view.history.column_alignment = options.column_alignment;
-                view.history
-                    .update(&self.services, preview_event, input, commit, &mut output)?;
-                if !matches!(model.result, LoadResult::Failed(_)) {
-                    let display = output.display.as_mut().unwrap();
-                    display.status = view.history.status(view_primary, display.loading);
-                }
-                if matches!(event, Event::Open | Event::Edit)
-                    && let Some(oid) = command_primary
-                {
-                    let files = view
-                        .history
-                        .published
-                        .as_ref()
-                        .filter(|summary| summary.commit == oid)
-                        .and_then(|summary| summary.files.as_ref());
-                    output.requests.push(HostRequest::Navigate {
-                        navigation: Navigation::Push {
-                            kind: "git-commit-files".into(),
-                            argument: json!({
-                                "commit": oid,
-                                "files": files.map(|list| &list.files),
-                                "path_warning": files.and_then(|list| list.path_warning.as_ref()),
-                                "line_count_error": files.and_then(|list| list.line_count_error.as_ref()),
-                            }),
-                        },
-                    });
-                }
-            }
-            (Page::Changes, Some(node)) => {
-                view.browser
-                    .idle(&self.services, event, input, &mut output)?;
-                let path = match node {
-                    TreeNodeKind::Directory { path, .. } => path.as_str(),
-                    TreeNodeKind::File(file) => file.path(),
-                };
-                let sides = [
-                    (DiffSide::Unstaged, "unstaged", "Unstaged"),
-                    (DiffSide::Staged, "staged", "Staged"),
-                ]
-                .map(|(side, id, header)| {
-                    (
-                        side,
-                        id,
-                        header,
-                        view.tree.file_targets(primary.unwrap(), Some(side)),
-                    )
-                });
-                let [(_, _, _, unstaged), (_, _, _, staged)] = &sides;
-                let shared_file_header = matches!(
-                    (unstaged.as_slice(), staged.as_slice()),
-                    ([unstaged], [staged]) if unstaged == staged
-                );
-                let layout = PreviewLayout::Responsive { min_pane_width: 60 };
-                let count = sides
-                    .iter()
-                    .filter(|(_, _, _, files)| !files.is_empty())
-                    .count();
-                let mut areas = input
-                    .preview_area
-                    .map(|area| layout.rectangles(area, count))
-                    .unwrap_or_default()
-                    .into_iter();
-                let mut panes = Vec::new();
-                for (browser, (side, id, header, files)) in view.diffs.iter_mut().zip(sides) {
-                    if matches!(view.diff_refresh, DiffRefresh::WaitingForStatus { .. }) {
-                        browser.defer(preview_event, input)?;
-                        continue;
-                    }
-                    let visible = !files.is_empty();
-                    let query = visible.then(|| PreviewQuery {
-                        request: QueryRequest::DiffFiles {
-                            source: DiffSource::Changes { side },
-                            files,
-                            render: DiffRenderOptions {
-                                file_header: options.diff_file_header
-                                    && (!shared_file_header || side == DiffSide::Unstaged),
-                                width: areas
-                                    .next()
-                                    .map(|area| area.width)
-                                    .filter(|width| *width > 0),
-                                pager: options.diff_pager.clone(),
-                            },
-                        },
-                        path: path.into(),
-                    });
-                    if refresh_diffs {
-                        browser.invalidate(query.clone());
-                    }
-                    if let Some(pane) = browser.pane(
-                        &self.services,
-                        preview_event,
-                        input,
-                        &mut output,
-                        query,
-                        PreviewPane::View {
-                            id: id.into(),
-                            path: String::new(),
-                            header: header.into(),
-                            key_scope: Some("git-diff".into()),
-                            loading: false,
-                            content: PreviewContent::Diff {
-                                text: String::new(),
-                            },
-                        },
-                    )? && visible
-                    {
-                        panes.push(pane);
-                    }
-                }
-                if !panes.is_empty() && panes.iter().all(|pane| !pane.loading()) {
-                    let mut focus = false;
-                    for browser in &mut view.diffs {
-                        focus |= browser.take_focus_request();
-                    }
-                    if let DiffRefresh::LoadingDiffs {
-                        epoch,
-                        focus: requested_focus,
-                    } = &mut view.diff_refresh
-                    {
-                        focus |= requested_focus.take().is_some();
-                        view.diff_refresh = DiffRefresh::Current { epoch: *epoch };
-                    }
-                    output.requests.push(HostRequest::PreviewGroup {
-                        panes,
-                        layout,
-                        focus,
-                    });
-                } else if !panes.is_empty() {
-                    let panes = panes
-                        .into_iter()
-                        .map(|pane| {
-                            let PreviewPane::View { id, header, .. } = pane else {
-                                unreachable!("Git diff browser produces view panes");
-                            };
-                            PreviewPane::Surface {
-                                id,
-                                path: path.into(),
-                                header,
-                                loading: true,
-                                content: PreviewContent::Diff {
-                                    text: String::new(),
-                                },
-                            }
-                        })
-                        .collect();
-                    output.requests.push(HostRequest::PreviewGroup {
-                        panes,
-                        layout,
-                        focus: false,
-                    });
-                } else {
-                    output.requests.push(HostRequest::PreviewPending);
-                }
-            }
-            (Page::CommitFiles, Some(node)) => {
-                let path = match node {
-                    TreeNodeKind::Directory { path, .. } => path.as_str(),
-                    TreeNodeKind::File(file) => file.path(),
-                };
-                let query = Some(PreviewQuery {
-                    request: QueryRequest::DiffFiles {
-                        source: DiffSource::Commit {
-                            commit: model.commit.clone(),
-                        },
-                        files: view.tree.file_targets(primary.unwrap(), None),
-                        render: DiffRenderOptions {
-                            file_header: options.diff_file_header,
-                            width: input
-                                .preview_area
-                                .map(|area| area.width)
-                                .filter(|width| *width > 0),
-                            pager: options.diff_pager.clone(),
-                        },
-                    },
-                    path: path.into(),
-                });
-                view.browser
-                    .update(&self.services, preview_event, input, &mut output, query)?;
-                if view.browser.pending() {
-                    output.requests.push(HostRequest::PreviewPending);
-                }
-            }
-            (Page::Changes, None)
-                if matches!(view.diff_refresh, DiffRefresh::WaitingForStatus { .. }) =>
-            {
-                for browser in &mut view.diffs {
-                    browser.defer(preview_event, input)?;
-                }
-                output.requests.push(HostRequest::PreviewPending);
-            }
-            (Page::Changes | Page::CommitFiles, None) => {
-                if matches!(view.diff_refresh, DiffRefresh::LoadingDiffs { .. }) {
-                    view.diff_refresh = DiffRefresh::Current { epoch };
-                }
-                for browser in &mut view.diffs {
-                    browser.idle(&self.services, event, input, &mut output)?;
-                }
-                if matches!(model.result, LoadResult::Failed(_)) {
-                    view.browser
-                        .idle(&self.services, event, input, &mut output)?;
-                } else {
-                    view.browser.show_content(
-                        &self.services,
-                        event,
-                        input,
-                        &mut output,
-                        "",
-                        || PreviewContent::Directory {
-                            rows: Vec::new(),
-                            column_alignment: Default::default(),
-                        },
-                    )?;
-                }
-            }
-        }
-        let edit = matches!(event, Event::Edit | Event::EditLayer);
-        let target = command_primary
-            .and_then(|id| view.tree.nodes.get(id))
-            .and_then(|node| match &node.kind {
-                TreeNodeKind::File(file) => Some(file.path()),
-                TreeNodeKind::Directory { .. } => None,
-            });
-        if edit
-            && self.page == Page::Changes
-            && let Some(path) = target
-        {
-            output.requests.push(HostRequest::OpenWorktreeSource {
-                path: path.into(),
-                line: 0,
-                presentation: if event == Event::EditLayer {
-                    SnapshotPresentation::Fullscreen
-                } else {
-                    SnapshotPresentation::Editor
-                },
-            });
-        }
-        if self.page == Page::CommitFiles {
-            if event == Event::Back {
-                output.requests.push(HostRequest::Navigate {
-                    navigation: Navigation::Back,
-                });
-            }
-            let stale = view.snapshot.as_ref().is_some_and(|pending| {
-                pending.view_primary.as_deref() != view_primary || pending.commit != model.commit
-            });
-            if (stale || event == Event::ViewLeaving)
-                && let Some(pending) = view.snapshot.take()
-            {
-                self.operation_completions
-                    .extend(cancelled_operation(pending.operation_id));
-            }
-            if edit && let Some(path) = target {
-                if let Some(pending) = view.snapshot.take() {
-                    self.operation_completions
-                        .extend(cancelled_operation(pending.operation_id));
-                }
-                let task = Task::start(
-                    &self.services,
-                    QueryRequest::Blob {
-                        commit: model.commit.clone(),
-                        path: path.into(),
-                    },
-                );
-                let task = match task {
-                    Ok(task) => Some(task),
-                    Err(error) => {
-                        operation_failed(
-                            input.context.operation_id.clone(),
-                            format!("{error:#}"),
-                            &mut output,
-                        );
-                        None
-                    }
-                };
-                if let Some(task) = task {
-                    if let Some(operation_id) = &input.context.operation_id {
-                        output.pending_operations.push(operation_id.clone());
-                    }
-                    view.snapshot = Some(PendingSnapshot {
-                        operation_id: input.context.operation_id.clone(),
-                        commit: model.commit.clone(),
-                        view_primary: view_primary.map(str::to_owned),
-                        task,
+        .run(self.page, view_primary, command_primary)?;
+        let edit = if matches!(event, Event::Edit | Event::EditLayer) {
+            command_primary
+                .and_then(|id| view.tree.projection.item_path(id))
+                .and_then(|item| match item {
+                    ItemPath::File(path) => Some(SourceEdit {
+                        path,
                         presentation: if event == Event::EditLayer {
                             SnapshotPresentation::Fullscreen
                         } else {
                             SnapshotPresentation::Editor
                         },
+                    }),
+                    ItemPath::Directory(_) => None,
+                })
+        } else {
+            None
+        };
+        match self.page {
+            Page::Changes => {
+                if let Some(edit) = edit {
+                    output.requests.push(HostRequest::OpenWorktreeSource {
+                        path: edit.path.into(),
+                        line: 0,
+                        presentation: edit.presentation,
                     });
                 }
             }
-            if let Some(pending) = &mut view.snapshot {
-                match pending.task.poll() {
-                    Ok(Some(QueryResult::Snapshot { snapshot })) => {
-                        complete_operation(
-                            pending.operation_id.take(),
-                            OperationResult::DocumentOpened,
-                            &mut output,
-                        );
-                        output.requests.push(HostRequest::OpenSnapshot {
-                            snapshot,
-                            presentation: pending.presentation,
-                        });
-                        view.snapshot = None;
-                    }
-                    Ok(Some(QueryResult::Unsupported { message })) => {
-                        operation_failed(pending.operation_id.take(), message, &mut output);
-                        view.snapshot = None;
-                    }
-                    Ok(Some(_)) => {
-                        operation_failed(
-                            pending.operation_id.take(),
-                            "historical file query returned another kind of result".into(),
-                            &mut output,
-                        );
-                        view.snapshot = None;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        operation_failed(
-                            pending.operation_id.take(),
-                            format!("{error:#}"),
-                            &mut output,
-                        );
-                        view.snapshot = None;
-                    }
-                }
+            Page::CommitFiles => SnapshotUpdate {
+                services: &self.services,
+                input,
+                output: &mut output,
+                completions: &mut self.operation_completions,
+                event,
             }
-            if view.snapshot.is_some() {
-                output.display.as_mut().unwrap().loading = true;
-                output.requests.push(HostRequest::Schedule { after_ms: 50 });
-            }
+            .run(&mut view.snapshot, &model.commit, view_primary, edit),
+            Page::Sidebar | Page::History => {}
         }
         let target_page = match event {
             Event::PageChanges => Some(Page::Changes),

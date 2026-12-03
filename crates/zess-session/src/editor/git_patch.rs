@@ -1,7 +1,7 @@
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::{BufferId, Session, ViewId};
+use super::{BufferId, NativeServices, Session, ViewId};
 
 pub(super) enum PatchTarget {
     View { source: ViewId, buffer: BufferId },
@@ -11,8 +11,10 @@ pub(super) enum PatchTarget {
 pub(super) struct PendingPatch {
     operation_id: Option<String>,
     target: PatchTarget,
+    refresh_paths: Vec<String>,
     task: zess_services::PatchTask,
     command: Option<String>,
+    success_message: &'static str,
 }
 
 impl PendingPatch {
@@ -34,12 +36,43 @@ impl PendingPatch {
 }
 
 impl Session {
+    pub(super) fn start_git_patch_task(
+        &mut self,
+        target: PatchTarget,
+        refresh_paths: Vec<String>,
+        success_message: &'static str,
+        start: impl FnOnce(&NativeServices) -> Result<zess_services::PatchTask>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.client_state.git_patch.is_none(),
+            "a Git patch operation is already running"
+        );
+        let task = start(&self.services.borrow())?;
+        self.client_state.git_patch = Some(PendingPatch {
+            operation_id: self.client_state.current_operation.clone(),
+            target,
+            refresh_paths,
+            command: task.command(),
+            task,
+            success_message,
+        });
+        if let Some(operation_id) = &self.client_state.current_operation {
+            self.client_state
+                .pending_operations
+                .insert(operation_id.clone());
+        }
+        Ok(())
+    }
+
     pub(super) fn start_git_patch(
         &mut self,
         target: PatchTarget,
         request: zess_git::PatchRequest,
     ) -> Result<()> {
-        self.start_git_index_update(target, |services| {
+        let refresh_paths = std::iter::once(request.path.clone())
+            .chain(request.original_path.clone())
+            .collect();
+        self.start_git_patch_task(target, refresh_paths, "Git index updated", |services| {
             zess_git::patch::RawPatch::parse(&request.raw)?
                 .selection(request.side, &request.rows)?;
             services.start_patch(request)
@@ -57,7 +90,7 @@ impl Session {
             }
             pending.command = command;
             if let PatchTarget::Subscription { buffer } = pending.target
-                && let Err(error) = self.dispatch_patch_page(buffer, "render")
+                && let Err(error) = self.dispatch_patch_page(buffer, "render", Value::Null)
             {
                 self.client_state.message = format!("Git patch status: {error:#}");
             }
@@ -74,7 +107,7 @@ impl Session {
             self.finish_operation(operation_id, outcome);
         }
         let message = match result {
-            Ok(()) => "Git index updated".into(),
+            Ok(()) => pending.success_message.into(),
             Err(error) => error,
         };
         let refresh = match pending.target {
@@ -87,7 +120,9 @@ impl Session {
             {
                 self.dispatch(source, "refresh", Value::Null)
             }
-            PatchTarget::Subscription { buffer } => self.dispatch_patch_page(buffer, "refresh"),
+            PatchTarget::Subscription { buffer } => {
+                self.dispatch_patch_page(buffer, "refresh", json!(pending.refresh_paths))
+            }
             PatchTarget::View { .. } => Ok(()),
         };
         if let Err(error) = refresh {

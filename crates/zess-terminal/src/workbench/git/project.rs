@@ -1,8 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Range,
-    time::Instant,
-};
+use std::{collections::HashMap, ops::Range, time::Instant};
 
 use zess_plugin::{
     HunkMotion, ProjectDiffFoldCommand, StatusContent, StatusContext, StatusPosition,
@@ -11,7 +7,10 @@ use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 
 use super::*;
 use crate::{
-    pages::live_diff::{Layout, SectionSource},
+    pages::{
+        GitSidebarItems,
+        live_diff::{CombinedSection, Layout, ProjectHunk, SectionSource},
+    },
     statusline::{LOADING_DELAY, Statuslines, Target},
 };
 
@@ -24,7 +23,26 @@ struct SectionPosition {
 enum SectionEntry {
     Row(usize),
     Baseline(usize),
+    SourceLine(usize),
     End,
+}
+
+type ComparisonKey = (DiffSide, DiffTarget);
+
+#[derive(PartialEq, Eq)]
+struct ProjectFile {
+    path: String,
+    staged: Option<DiffTarget>,
+    unstaged: Option<DiffTarget>,
+}
+
+impl ProjectFile {
+    fn target(&self, side: DiffSide) -> Option<&DiffTarget> {
+        match side {
+            DiffSide::Staged => self.staged.as_ref(),
+            DiffSide::Unstaged => self.unstaged.as_ref(),
+        }
+    }
 }
 
 struct CachedSection {
@@ -55,6 +73,7 @@ pub(super) struct SymbolSelection {
 struct PendingSymbolJump {
     selected: SymbolSelection,
     target: DiffTarget,
+    side: DiffSide,
     version: u64,
     buffer: u64,
     revision: u64,
@@ -131,11 +150,14 @@ impl ProjectSelection {
 
 pub(super) struct ProjectDiff {
     pub(super) view_id: u64,
-    pub(super) side: DiffSide,
-    files: Vec<DiffTarget>,
-    sections: HashMap<(DiffSide, DiffTarget), CachedSection>,
+    files: Vec<ProjectFile>,
+    explicit_comparison: Option<(String, DiffSide)>,
+    sections: HashMap<ComparisonKey, CachedSection>,
+    combined: HashMap<String, CombinedSection>,
+    path_revisions: HashMap<String, u64>,
     pub(super) previous: Option<DocumentPane>,
-    pub(super) revision: u64,
+    revision: u64,
+    default_revision: u64,
     active: usize,
     top: SectionPosition,
     direction: ScrollDirection,
@@ -152,14 +174,17 @@ pub(super) struct ProjectDiff {
 }
 
 impl ProjectDiff {
-    fn new(previous: Option<DocumentPane>, view_id: u64, side: DiffSide) -> Self {
+    fn new(previous: Option<DocumentPane>, view_id: u64) -> Self {
         Self {
             previous,
             view_id,
-            side,
             files: Vec::new(),
+            explicit_comparison: None,
             sections: HashMap::new(),
+            combined: HashMap::new(),
+            path_revisions: HashMap::new(),
             revision: 0,
+            default_revision: 0,
             active: 0,
             top: SectionPosition::default(),
             direction: ScrollDirection::Down,
@@ -175,43 +200,244 @@ impl ProjectDiff {
         }
     }
 
-    fn find(&self, id: &str) -> Option<usize> {
-        let (scope, path) = id.split_once(':')?;
-        if scope != self.prefix() {
-            return None;
-        }
-        self.files.iter().position(|target| target.path == path)
+    fn file(&self, path: &str) -> Option<usize> {
+        self.files.iter().position(|file| file.path == path)
     }
 
-    fn prefix(&self) -> &str {
-        match self.side {
-            DiffSide::Staged => "staged",
-            DiffSide::Unstaged => "unstaged",
-        }
+    fn find(&self, id: &str) -> Option<usize> {
+        self.file(id.strip_prefix("file:")?)
     }
 
     fn selection(&self) -> Option<String> {
-        Some(format!(
-            "{}:{}",
-            self.prefix(),
-            self.files.get(self.active)?.path
-        ))
+        Some(format!("file:{}", self.files.get(self.active)?.path))
     }
 
-    fn key(&self, file: usize) -> Option<(DiffSide, DiffTarget)> {
-        Some((self.side, self.files.get(file)?.clone()))
+    fn revision(&self, path: &str) -> u64 {
+        self.path_revisions
+            .get(path)
+            .copied()
+            .unwrap_or(self.default_revision)
+    }
+
+    fn explicit_side(&self, file: &ProjectFile) -> Option<DiffSide> {
+        let (path, side) = self.explicit_comparison.as_ref()?;
+        (path == &file.path).then_some(*side)
+    }
+
+    fn key(&self, file: usize) -> Option<ComparisonKey> {
+        let file = self.files.get(file)?;
+        let side = self.explicit_side(file).unwrap_or_else(|| {
+            if file.unstaged.is_some() {
+                DiffSide::Unstaged
+            } else {
+                DiffSide::Staged
+            }
+        });
+        Some((side, file.target(side)?.clone()))
+    }
+
+    fn symbol_targets(&self) -> Vec<ComparisonKey> {
+        (0..self.files.len())
+            .filter_map(|file| self.key(file))
+            .collect()
+    }
+
+    fn includes(&self, side: DiffSide, target: &DiffTarget) -> bool {
+        self.file(&target.path)
+            .is_some_and(|file| self.files[file].target(side) == Some(target))
+    }
+
+    fn combined_path(&self, file: usize) -> Option<&str> {
+        let file = self.files.get(file)?;
+        (file.staged.is_some() && file.unstaged.is_some() && self.explicit_side(file).is_none())
+            .then_some(&file.path)
     }
 
     fn editor(&self, file: usize) -> Option<&DiffEditor> {
+        if let Some(combined) = self
+            .combined_path(file)
+            .and_then(|path| self.combined.get(path))
+        {
+            return Some(&combined.editor);
+        }
         self.sections.get(&self.key(file)?)?.content.as_ref().ok()
     }
 
     fn editor_mut(&mut self, file: usize) -> Option<&mut DiffEditor> {
+        if let Some(path) = self.combined_path(file).map(str::to_owned)
+            && let Some(combined) = self.combined.get_mut(&path)
+        {
+            return Some(&mut combined.editor);
+        }
         self.sections
             .get_mut(&self.key(file)?)?
             .content
             .as_mut()
             .ok()
+    }
+
+    fn toggle_comparison(&mut self, side: DiffSide, documents: &Documents) -> Result<()> {
+        let file = self
+            .files
+            .get(self.active)
+            .context("no file in the Project Diff")?;
+        anyhow::ensure!(
+            file.staged.is_some() && file.unstaged.is_some(),
+            "the current file has only one Git comparison"
+        );
+        let explicit = if self.explicit_side(file) == Some(side) {
+            None
+        } else {
+            Some((file.path.clone(), side))
+        };
+        let previous_side = self.explicit_side(file);
+        let next_side = explicit.as_ref().map(|(_, side)| *side);
+        if let Some(editor) = self.active_editor()
+            && let Ok(mut line) = editor.source_line(documents)
+        {
+            if let Some(target) = &file.unstaged
+                && let Some(unstaged) = self
+                    .sections
+                    .get(&(DiffSide::Unstaged, target.clone()))
+                    .and_then(|cached| cached.content.as_ref().ok())
+            {
+                if previous_side == Some(DiffSide::Staged) {
+                    line = unstaged.map_section_line(SectionSource::Baseline, line, documents);
+                } else if next_side == Some(DiffSide::Staged) {
+                    line = unstaged.map_section_line(SectionSource::Current, line, documents);
+                }
+            }
+            self.enter_row = Some(SectionEntry::SourceLine(line));
+        }
+        self.invalidate_selection();
+        self.hunk_jump = None;
+        self.explicit_comparison = explicit;
+        Ok(())
+    }
+
+    fn combined_hunk(&self, documents: &Documents) -> Option<ProjectHunk> {
+        self.combined
+            .get(self.combined_path(self.active)?)?
+            .hunk(documents, self.effective_layout())
+    }
+
+    pub(super) fn cursor_hunk(&self, documents: &Documents) -> Option<CursorHunk> {
+        if !self.active_fresh() || self.has_text_selection() {
+            return None;
+        }
+        if self
+            .combined_path(self.active)
+            .is_some_and(|path| self.combined.contains_key(path))
+        {
+            return match self.combined_hunk(documents)? {
+                ProjectHunk::Staged { baseline, line } => {
+                    let staged = self.files[self.active].staged.as_ref()?;
+                    let editor = self
+                        .sections
+                        .get(&(DiffSide::Staged, staged.clone()))?
+                        .content
+                        .as_ref()
+                        .ok()?;
+                    editor
+                        .staged_hunk_patch_at(Self::hunk_source(baseline), line, documents)
+                        .ok()?;
+                    Some(CursorHunk::Exact(DiffSide::Staged))
+                }
+                ProjectHunk::Unstaged { .. } => Some(CursorHunk::Exact(DiffSide::Unstaged)),
+                ProjectHunk::Overlap => Some(CursorHunk::Overlap),
+            };
+        }
+        self.active_editor()?
+            .cursor_hunk_side(documents)
+            .map(CursorHunk::Exact)
+    }
+
+    fn hunk_source(baseline: bool) -> SectionSource {
+        if baseline {
+            SectionSource::Baseline
+        } else {
+            SectionSource::Current
+        }
+    }
+
+    fn combined_hunk_command(
+        &self,
+        name: &str,
+        documents: &mut Documents,
+        subscription_id: Option<u64>,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool> {
+        let file = &self.files[self.active];
+        let Some(path) = self.combined_path(self.active) else {
+            return Ok(false);
+        };
+        if !self.combined.contains_key(path) {
+            return Ok(false);
+        }
+        let hunk = self
+            .combined_hunk(documents)
+            .context("move the cursor onto a Git hunk")?;
+        match hunk {
+            ProjectHunk::Overlap => {
+                anyhow::bail!(
+                    "this hunk contains overlapping edits; open the exact Git comparison"
+                );
+            }
+            ProjectHunk::Staged { baseline, line } if name == "git-diff.unstage-hunk" => {
+                let target = file
+                    .staged
+                    .clone()
+                    .context("no staged comparison is available")?;
+                let editor = self
+                    .sections
+                    .get(&(DiffSide::Staged, target))
+                    .and_then(|cached| cached.content.as_ref().ok())
+                    .context("wait for the staged comparison to finish")?;
+                let request =
+                    editor.staged_hunk_patch_at(Self::hunk_source(baseline), line, documents)?;
+                let subscription_id = subscription_id.context("Git sidebar is disconnected")?;
+                effects.push(Effect::Command(CommandAction::ApplyPagePatch {
+                    subscription_id,
+                    request,
+                }));
+            }
+            ProjectHunk::Unstaged { baseline, line } if name != "git-diff.unstage-hunk" => {
+                let target = file
+                    .unstaged
+                    .clone()
+                    .context("no unstaged comparison is available")?;
+                let editor = self
+                    .sections
+                    .get(&(DiffSide::Unstaged, target))
+                    .and_then(|cached| cached.content.as_ref().ok())
+                    .context("wait for the unstaged comparison to finish")?;
+                let source = Self::hunk_source(baseline);
+                if editor.is_worktree_deleted() {
+                    let (path, index) = editor.deleted_file_hunk()?;
+                    let subscription_id = subscription_id.context("Git sidebar is disconnected")?;
+                    let action = if name == "git-diff.stage-hunk" {
+                        CommandAction::StageWorktreeDeletion {
+                            subscription_id,
+                            path: path.into(),
+                            index: index.clone(),
+                        }
+                    } else {
+                        CommandAction::RestoreWorktreeDeletion {
+                            subscription_id,
+                            path: path.into(),
+                            index: index.clone(),
+                        }
+                    };
+                    effects.push(Effect::Command(action));
+                } else if name == "git-diff.stage-hunk" {
+                    editor.stage_hunk_at(source, line, documents)?;
+                } else {
+                    editor.restore_hunk_at(source, line, documents)?;
+                }
+            }
+            _ => anyhow::bail!("choose an action for the current hunk's staging state"),
+        }
+        Ok(true)
     }
 
     fn source_revision(
@@ -262,7 +488,7 @@ impl ProjectDiff {
         changed
     }
 
-    fn selection_read(&self) -> Option<DiffTarget> {
+    fn selection_read(&self) -> Option<ComparisonKey> {
         let selection = self
             .text_selection
             .as_ref()
@@ -360,15 +586,24 @@ impl ProjectDiff {
         let target = &self.files[file];
         let cache = self
             .sections
-            .get(&(self.side, target.clone()))
-            .filter(|cache| cache.revision == self.revision)
+            .get(
+                &self
+                    .key(file)
+                    .context("the selected file is no longer in the Project Diff")?,
+            )
+            .filter(|cache| cache.revision == self.revision(&target.path))
             .with_context(|| {
                 format!(
                     "wait for the selected Git comparison for {} to finish",
                     target.path
                 )
             })?;
-        let editor = cache.content.as_ref().map_err(|error| {
+        let editor = self.editor(file).ok_or_else(|| {
+            let error = cache
+                .content
+                .as_ref()
+                .err()
+                .expect("a cached section has an editor or a comparison error");
             anyhow::anyhow!(
                 "cannot select {}: {}",
                 target.path,
@@ -542,8 +777,21 @@ impl ProjectDiff {
         owns: &BTreeSet<u64>,
         in_use: &mut BTreeSet<u64>,
     ) {
-        let files = self.files.iter().collect::<HashSet<_>>();
-        self.sections.retain(|(side, target), cached| {
+        let keys = self
+            .files
+            .iter()
+            .flat_map(|file| {
+                file.staged
+                    .iter()
+                    .map(|target| (DiffSide::Staged, target.clone()))
+                    .chain(
+                        file.unstaged
+                            .iter()
+                            .map(|target| (DiffSide::Unstaged, target.clone())),
+                    )
+            })
+            .collect::<std::collections::HashSet<_>>();
+        self.sections.retain(|key, cached| {
             let Ok(editor) = &cached.content else {
                 return true;
             };
@@ -551,7 +799,7 @@ impl ProjectDiff {
             if !owns.contains(&buffer) {
                 return true;
             }
-            if *side != self.side || !files.contains(target) {
+            if !keys.contains(key) {
                 return false;
             }
             in_use.insert(buffer);
@@ -571,6 +819,8 @@ impl ProjectDiff {
         {
             self.invalidate_selection();
         }
+        self.combined
+            .retain(|_, combined| !owns.contains(&combined.editor.pane.buffer_id));
         self.sections.retain(|_, cached| {
             !cached
                 .content
@@ -588,15 +838,18 @@ impl ProjectDiff {
     }
 
     pub(super) fn active_fresh(&self) -> bool {
-        self.key(self.active)
-            .and_then(|key| self.sections.get(&key))
-            .is_some_and(|cached| cached.revision == self.revision)
+        self.key(self.active).is_some_and(|key| self.fresh(&key))
+            && self.needed(self.active).is_none()
     }
 
     pub(super) fn active_unavailable(&self) -> bool {
-        self.key(self.active)
-            .and_then(|key| self.sections.get(&key))
-            .is_some_and(|cached| cached.revision == self.revision && cached.content.is_err())
+        self.key(self.active).is_some_and(|key| {
+            self.fresh(&key)
+                && self
+                    .sections
+                    .get(&key)
+                    .is_some_and(|cached| cached.content.is_err())
+        })
     }
 
     fn set_top(&mut self, top: SectionPosition) {
@@ -618,48 +871,110 @@ impl ProjectDiff {
         self.drag = None;
     }
 
-    fn update_files(&mut self, side: DiffSide, files: Vec<DiffTarget>, primary: Option<&str>) {
-        if self.side == side && self.files == files {
+    fn update_files(
+        &mut self,
+        items: GitSidebarItems,
+        primary: Option<&str>,
+        documents: &Documents,
+    ) {
+        let mut staged: HashMap<_, _> = items
+            .staged
+            .into_iter()
+            .map(|target| (target.path.clone(), target))
+            .collect();
+        let mut unstaged: HashMap<_, _> = items
+            .unstaged
+            .into_iter()
+            .map(|target| (target.path.clone(), target))
+            .collect();
+        let files = items
+            .targets
+            .into_iter()
+            .map(|target| {
+                let path = target.path;
+                ProjectFile {
+                    staged: staged.remove(&path),
+                    unstaged: unstaged.remove(&path),
+                    path,
+                }
+            })
+            .collect::<Vec<_>>();
+        if self.files == files {
+            if let Some(file) = primary.and_then(|id| self.find(id))
+                && file != self.active
+            {
+                self.jump(file);
+            }
             return;
         }
+
         self.hunk_jump = None;
         self.invalidate_selection();
-        let previous_active = self.files.get(self.active).cloned();
-        let previous_top = self.files.get(self.top.file).cloned();
-        let same_side = self.side == side;
-        self.side = side;
+        let previous_active = self.files.get(self.active).map(|file| file.path.clone());
+        let previous_top = self.files.get(self.top.file).map(|file| file.path.clone());
+        let previous_key = self.key(self.active);
+        let previous_line = self
+            .active_editor()
+            .and_then(|editor| editor.source_line(documents).ok());
         self.files = files;
-        let primary = primary.and_then(|id| self.find(id));
         let active = primary
-            .or_else(|| {
-                self.files
-                    .iter()
-                    .position(|target| Some(target) == previous_active.as_ref())
-            })
+            .and_then(|id| self.find(id))
+            .or_else(|| self.file(previous_active.as_deref()?))
             .unwrap_or_else(|| self.active.min(self.files.len().saturating_sub(1)));
-        if same_side
-            && self.files.get(active) == previous_active.as_ref()
-            && let Some(top) = self
-                .files
-                .iter()
-                .position(|target| Some(target) == previous_top.as_ref())
+        if self.explicit_comparison.as_ref().is_some_and(|(path, _)| {
+            self.file(path).is_none_or(|index| {
+                self.files[index].staged.is_none() || self.files[index].unstaged.is_none()
+            })
+        }) {
+            self.explicit_comparison = None;
+        }
+        if self.files.get(active).map(|file| &file.path) == previous_active.as_ref()
+            && let Some(top) = previous_top.as_deref().and_then(|path| self.file(path))
         {
             if let Some(cursor) = &mut self.cursor {
                 cursor.file = active;
             }
             self.active = active;
             self.top.file = top;
+            if self.key(active) != previous_key {
+                self.enter_row = previous_line.map(SectionEntry::SourceLine);
+            }
         } else {
             let selection = self.text_selection.take();
             self.jump(active);
             self.text_selection = selection;
         }
+        let files = &self.files;
+        self.combined.retain(|path, _| {
+            files
+                .iter()
+                .any(|file| &file.path == path && file.staged.is_some() && file.unstaged.is_some())
+        });
+        self.sections.retain(|(side, target), _| {
+            files.iter().any(|file| file.target(*side) == Some(target))
+        });
     }
 
-    pub(super) fn invalidate_comparisons(&mut self) {
-        self.hunk_jump = None;
-        self.invalidate_selection();
+    pub(super) fn invalidate_comparisons(&mut self, paths: Option<&[String]>) {
         self.revision += 1;
+        if let Some(paths) = paths {
+            for path in paths {
+                self.path_revisions.insert(path.clone(), self.revision);
+            }
+            if self
+                .files
+                .get(self.active)
+                .is_some_and(|file| paths.contains(&file.path))
+            {
+                self.hunk_jump = None;
+                self.invalidate_selection();
+            }
+        } else {
+            self.hunk_jump = None;
+            self.invalidate_selection();
+            self.default_revision = self.revision;
+            self.path_revisions.clear();
+        }
     }
 
     fn effective_layout(&self) -> Layout {
@@ -750,6 +1065,9 @@ impl ProjectDiff {
                 if let Ok(editor) = &mut cache.content {
                     editor.set_section_folds_open(open);
                 }
+            }
+            for combined in self.combined.values_mut() {
+                combined.editor.set_section_folds_open(open);
             }
             if let Some(editor) = self.active_editor_mut() {
                 editor.take_hunk_count(documents);
@@ -867,13 +1185,26 @@ impl ProjectDiff {
     }
 
     fn enter(&mut self, documents: &mut Documents) -> bool {
+        let layout = self.effective_layout();
+        if let Some(SectionEntry::SourceLine(line)) = self.enter_row {
+            let Some(editor) = self
+                .active_editor_mut()
+                .filter(|editor| editor.section_layout_ready(documents))
+            else {
+                return false;
+            };
+            editor.goto_section_source_line(documents, layout, line);
+            self.enter_row = None;
+            self.cursor = self.cursor_position(documents);
+            return true;
+        }
         let (row, baseline) = match self.enter_row {
             Some(SectionEntry::Row(row)) => (row, false),
             Some(SectionEntry::Baseline(row)) => (row, true),
             Some(SectionEntry::End) => (self.rows(self.active, documents).saturating_sub(2), false),
+            Some(SectionEntry::SourceLine(_)) => unreachable!("a source line enters above"),
             None => return false,
         };
-        let layout = self.effective_layout();
         if let Some(editor) = self.active_editor_mut()
             && editor.section_layout_ready(documents)
         {
@@ -887,16 +1218,19 @@ impl ProjectDiff {
         false
     }
 
-    fn needed(&self, file: usize) -> Option<DiffTarget> {
+    fn fresh(&self, key: &ComparisonKey) -> bool {
+        self.sections
+            .get(key)
+            .is_some_and(|cached| cached.revision == self.revision(&key.1.path))
+    }
+
+    fn needed(&self, file: usize) -> Option<ComparisonKey> {
         let key = self.key(file)?;
-        if self
-            .sections
-            .get(&key)
-            .is_some_and(|cached| cached.revision == self.revision)
-        {
-            return None;
+        if !self.fresh(&key) {
+            return Some(key);
         }
-        Some(key.1)
+        let staged = (DiffSide::Staged, self.files[file].staged.clone()?);
+        (self.combined_path(file).is_some() && !self.fresh(&staged)).then_some(staged)
     }
 
     fn begin_hunk_jump(
@@ -991,7 +1325,7 @@ impl ProjectDiff {
         true
     }
 
-    fn viewport_read(&self, documents: &Documents) -> Option<DiffTarget> {
+    fn viewport_read(&self, documents: &Documents) -> Option<ComparisonKey> {
         if let Some(target) = self.needed(self.active) {
             return Some(target);
         }
@@ -1064,6 +1398,39 @@ impl ProjectDiff {
                 changed |= editor.poll_comparison(documents);
             }
         }
+        for file in &self.files {
+            let (Some(staged), Some(unstaged)) = (&file.staged, &file.unstaged) else {
+                continue;
+            };
+            let staged = (DiffSide::Staged, staged.clone());
+            let unstaged = (DiffSide::Unstaged, unstaged.clone());
+            if !self.fresh(&staged) || !self.fresh(&unstaged) {
+                continue;
+            }
+            let (Ok(staged), Ok(unstaged)) = (
+                &self.sections[&staged].content,
+                &self.sections[&unstaged].content,
+            ) else {
+                changed |= self.combined.remove(&file.path).is_some();
+                continue;
+            };
+            if let Some(combined) = self.combined.get_mut(&file.path)
+                && combined.matches_sources(staged, unstaged)
+            {
+                changed |= combined.editor.poll_section_syntax();
+                continue;
+            }
+            let previous = self.combined.remove(&file.path);
+            let was_combined = previous.is_some();
+            if let Some(mut combined) =
+                CombinedSection::update(previous, staged, unstaged, documents, self.folds_open)
+            {
+                changed |= !was_combined || combined.editor.poll_section_syntax();
+                self.combined.insert(file.path.clone(), combined);
+            } else {
+                changed |= was_combined;
+            }
+        }
         changed | self.enter_selection_head(documents) | self.enter(documents)
     }
 
@@ -1085,6 +1452,9 @@ impl ProjectDiff {
             if let Ok(editor) = &mut cache.content {
                 editor.clear_section_hit();
             }
+        }
+        for combined in self.combined.values_mut() {
+            combined.editor.clear_section_hit();
         }
         let layout = self.effective_layout();
         if self.enter_row.is_none()
@@ -1144,13 +1514,33 @@ impl ProjectDiff {
                 height: body_height,
                 ..area
             };
-            let target = &self.files[file];
+            let Some(key) = self.key(file) else {
+                return;
+            };
+            let revision = self.revision(&key.1.path);
             let selected = self.text_selection.as_ref().and_then(|selection| {
                 let source = selection.anchor.source;
                 let text = self.editor(file)?.section_source(documents, source)?;
                 Some((source, selection.range(file, text)?))
             });
-            let cache = self.sections.get_mut(&(self.side, target.clone()));
+            if let Some(path) = self.combined_path(file).map(str::to_owned)
+                && let Some(combined) = self.combined.get_mut(&path)
+                && documents.contains(combined.editor.pane.buffer_id)
+            {
+                combined.render(
+                    frame,
+                    body,
+                    documents,
+                    layout,
+                    row - 1,
+                    self.active == file && focused,
+                    selected,
+                );
+                y += body_height;
+                row = 0;
+                continue;
+            }
+            let cache = self.sections.get_mut(&key);
             match cache {
                 Some(CachedSection {
                     content: Ok(editor),
@@ -1165,17 +1555,18 @@ impl ProjectDiff {
                         row - 1,
                         active,
                         selected,
+                        None,
                     );
                 }
                 cache if row == 1 && body_height > 0 && body.width > 0 => {
                     let deadline = loading
                         .comparison
-                        .filter(|(pending, _)| *pending == target)
+                        .filter(|(pending, _)| *pending == &key.1)
                         .map(|(_, deadline)| deadline)
                         .or_else(|| {
                             let cache = cache.as_ref()?;
                             let editor = cache.content.as_ref().ok()?;
-                            (cache.revision == self.revision
+                            (cache.revision == revision
                                 && documents.is_waiting_for_document(editor.pane.buffer_id))
                             .then_some(cache.loading_deadline)
                         });
@@ -1452,7 +1843,9 @@ impl Workbench {
             None if matches!(
                 name,
                 "diff.apply-selection"
+                    | "git-diff.stage-hunk"
                     | "git-diff.unstage-hunk"
+                    | "git-diff.restore-hunk"
                     | "write"
                     | "write-quit"
                     | "reload"
@@ -1517,17 +1910,17 @@ impl Workbench {
             .as_ref()
             .and_then(|git| git.project.as_ref())
             .context("wait for Git changes to finish loading")?;
-        let side = project.side;
-        let targets = project.files.clone();
+        let targets = project.symbol_targets();
         self.focus_git_project_editor();
-        self.pages.open_project_symbols(side, targets);
+        self.pages.open_project_symbols(targets);
         Ok(())
     }
 
     pub(super) fn open_git_project_symbol(&mut self) -> Result<()> {
-        let Some((side, entry)) = self.pages.selected_project_symbol() else {
+        let Some(entry) = self.pages.selected_project_symbol() else {
             return Ok(());
         };
+        let side = entry.side;
         let selected = SymbolSelection {
             subscription: self
                 .pages
@@ -1540,10 +1933,9 @@ impl Workbench {
         let project = git
             .project
             .as_mut()
-            .filter(|project| project.side == side)
             .context("the Project Diff has changed")?;
         anyhow::ensure!(
-            project.files.contains(&entry.target),
+            project.includes(side, &entry.target),
             "the file is no longer in the Project Diff"
         );
         project.pending_symbol = None;
@@ -1552,7 +1944,7 @@ impl Workbench {
             side,
             target: entry.target.clone(),
             intent: ComparisonIntent::Symbol {
-                revision: project.revision,
+                revision: project.revision(&entry.target.path),
                 selected,
             },
         };
@@ -1567,26 +1959,22 @@ impl Workbench {
         selected: SymbolSelection,
     ) -> bool {
         self.pages.subscription() == Some(selected.subscription)
-            && self
-                .pages
-                .selected_project_symbol()
-                .is_some_and(|(current_side, entry)| {
-                    current_side == side
-                        && &entry.target == target
-                        && entry.symbol.line == selected.line
-                        && entry.source == selected.source
-                })
+            && self.pages.selected_project_symbol().is_some_and(|entry| {
+                entry.side == side
+                    && &entry.target == target
+                    && entry.symbol.line == selected.line
+                    && entry.source == selected.source
+            })
     }
 
     fn refresh_project_symbol_search(&mut self, message: &str, effects: &mut Vec<Effect>) {
         let Some(project) = self.git.as_ref().and_then(|git| git.project.as_ref()) else {
             return;
         };
-        let side = project.side;
-        let targets = project.files.clone();
+        let targets = project.symbol_targets();
         let filter = self.pages.current_filter().cloned();
         self.pages.close(false);
-        self.pages.open_project_symbols(side, targets);
+        self.pages.open_project_symbols(targets);
         self.pages.filter(filter);
         effects.push(Effect::Notice(format!(
             "{message}. Symbol results refreshed; select again"
@@ -1610,10 +1998,9 @@ impl Workbench {
             .as_ref()
             .and_then(|git| git.project.as_ref())
             .is_some_and(|project| {
-                project.revision == revision
+                project.revision(&request.target.path) == revision
                     && request.view_id == Some(project.view_id)
-                    && project.side == request.side
-                    && project.files.contains(&request.target)
+                    && project.includes(request.side, &request.target)
             })
         {
             self.refresh_project_symbol_search("The Project Diff has changed", effects);
@@ -1633,6 +2020,7 @@ impl Workbench {
         let jump = PendingSymbolJump {
             selected,
             target: request.target.clone(),
+            side: request.side,
             version,
             buffer: document.buffer_id,
             revision,
@@ -1661,22 +2049,18 @@ impl Workbench {
         let Some(jump) = project.pending_symbol.take() else {
             return;
         };
-        let side = project.side;
-        if !self.still_selects_symbol(side, &jump.target, jump.selected) {
+        if !self.still_selects_symbol(jump.side, &jump.target, jump.selected) {
             return;
         }
         let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
-        let Some(file) = project
-            .files
-            .iter()
-            .position(|target| target == &jump.target)
-            .filter(|&file| {
-                project.revision == jump.revision
-                    && project
-                        .editor(file)
-                        .is_some_and(|editor| editor.pane.buffer_id == jump.buffer)
-            })
-        else {
+        let Some(file) = project.file(&jump.target.path).filter(|_| {
+            project.revision(&jump.target.path) == jump.revision
+                && project
+                    .sections
+                    .get(&(jump.side, jump.target.clone()))
+                    .and_then(|cache| cache.content.as_ref().ok())
+                    .is_some_and(|editor| editor.pane.buffer_id == jump.buffer)
+        }) else {
             self.refresh_project_symbol_search("The Project Diff has changed", effects);
             return;
         };
@@ -1696,6 +2080,9 @@ impl Workbench {
             return;
         }
         let layout = project.effective_layout();
+        if project.key(file).is_some_and(|key| key.0 != jump.side) {
+            project.explicit_comparison = Some((jump.target.path.clone(), jump.side));
+        }
         project.editor_mut(file).unwrap().goto_section_source_line(
             &mut self.documents,
             layout,
@@ -1716,7 +2103,7 @@ impl Workbench {
         if !git.project_requested {
             return;
         }
-        let Some((side, targets)) = git.pages.git_sidebar_items() else {
+        let Some(items) = git.pages.git_sidebar_items() else {
             return;
         };
         let mut previous = self.panes.as_ref().map(DocumentPanes::active);
@@ -1736,21 +2123,51 @@ impl Workbench {
                 || host_view(state).map_or(1, |host| host.view_id),
                 |pane| pane.view_id,
             );
-            ProjectDiff::new(previous, view, side)
+            ProjectDiff::new(previous, view)
         });
         let primary = git.pages.primary_item();
-        let same_side = side == project.side;
-        let old_active = project.files.get(project.active).cloned();
-        project.update_files(side, targets, primary);
-        if same_side
-            && old_active.as_ref() == project.files.get(project.active)
-            && let Some(file) = primary.and_then(|id| project.find(id))
-            && file != project.active
-        {
-            project.jump(file);
-        }
+        project.update_files(items, primary, &self.documents);
         self.activate_git_project();
         self.read_git_project(ProjectRead::Active);
+    }
+
+    pub(super) fn toggle_git_project_comparison(
+        &mut self,
+        side: DiffSide,
+        state: &SessionSnapshot,
+    ) -> Result<()> {
+        self.update_git_project(state);
+        let project = self
+            .git
+            .as_mut()
+            .and_then(|git| git.project.as_mut())
+            .context("open a Project Diff to show the file comparison")?;
+        project.toggle_comparison(side, &self.documents)?;
+        self.activate_git_project();
+        self.read_git_project(ProjectRead::Active);
+        self.focus_git_project_editor();
+        Ok(())
+    }
+
+    pub(super) fn git_project_hunk_command(
+        &mut self,
+        name: &str,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool> {
+        let Some(git) = &self.git else {
+            return Ok(false);
+        };
+        let Some(project) = &git.project else {
+            return Ok(false);
+        };
+        if !self.active_git_project() {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            project.active_fresh(),
+            "wait for the Git comparison to finish"
+        );
+        project.combined_hunk_command(name, &mut self.documents, git.pages.subscription(), effects)
     }
 
     pub(super) fn jump_git_project(&mut self, state: &SessionSnapshot) {
@@ -1797,11 +2214,10 @@ impl Workbench {
             }
             ProjectRead::Viewport => return,
         };
-        let Some(target) = target else {
+        let Some((side, target)) = target else {
             return;
         };
-        let side = project.side;
-        let revision = project.revision;
+        let revision = project.revision(&target.path);
         if let ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request) =
             &git.query
         {
@@ -1868,7 +2284,9 @@ impl Workbench {
     ) {
         let git = self.git.as_ref().unwrap();
         let Some(_) = git.project.as_ref().filter(|project| {
-            project.revision == revision && request.view_id == Some(project.view_id)
+            project.revision(&request.target.path) == revision
+                && request.view_id == Some(project.view_id)
+                && project.includes(request.side, &request.target)
         }) else {
             return;
         };
@@ -1991,14 +2409,12 @@ impl Workbench {
                 config.and_then(|config| config.view_options.get("diff")),
             ),
             comparison: match &git.query {
-                ComparisonQuery::Reading(request)
-                    if request.view_id == Some(view_id) && request.side == project.side =>
-                {
+                ComparisonQuery::Reading(request) if request.view_id == Some(view_id) => {
                     match request.intent {
                         ComparisonIntent::Project {
                             revision,
                             loading_deadline,
-                        } if revision == project.revision => {
+                        } if revision == project.revision(&request.target.path) => {
                             Some((&request.target, loading_deadline))
                         }
                         _ => None,

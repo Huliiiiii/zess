@@ -49,6 +49,11 @@ enum ComparisonQuery {
     Invalidated(ComparisonRequest),
 }
 
+pub(super) enum CursorHunk {
+    Exact(DiffSide),
+    Overlap,
+}
+
 pub(super) struct Sidebar {
     pub(super) pages: Pages,
     visible: bool,
@@ -494,19 +499,35 @@ impl Workbench {
         Ok(())
     }
 
+    pub(super) fn invalidate_git_sidebar_comparison(&mut self, paths: Option<&[String]>) {
+        if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) {
+            project.invalidate_comparisons(paths);
+        } else {
+            self.refresh_git_comparison_paths(paths);
+        }
+    }
+
     pub(super) fn refresh_git_comparison(&mut self) {
+        self.refresh_git_comparison_paths(None);
+    }
+
+    fn refresh_git_comparison_paths(&mut self, paths: Option<&[String]>) {
         let Some(git) = &mut self.git else {
             return;
         };
         if let Some(project) = &mut git.project {
-            project.invalidate_comparisons();
+            project.invalidate_comparisons(paths);
             self.read_git_project(ProjectRead::Active);
             return;
         }
         match std::mem::take(&mut git.query) {
             ComparisonQuery::Idle => {}
             ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request) => {
-                git.query = ComparisonQuery::Invalidated(request);
+                git.query = if paths.is_none_or(|paths| paths.contains(&request.target.path)) {
+                    ComparisonQuery::Invalidated(request)
+                } else {
+                    ComparisonQuery::Reading(request)
+                };
                 return;
             }
         }
@@ -514,6 +535,9 @@ impl Workbench {
             return;
         };
         let (side, target) = comparison.target().unwrap();
+        if paths.is_some_and(|paths| !paths.contains(&target.path)) {
+            return;
+        }
         if self
             .panes
             .as_ref()
@@ -629,6 +653,10 @@ impl Workbench {
                 };
             }
             self.publish_git_worktree(&state.workspace_root, buffer, &path, &baseline);
+            if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) {
+                project.invalidate_comparisons(Some(&[path.into_owned()]));
+                self.read_git_project(ProjectRead::Active);
+            }
         } else {
             self.apply_worktree_baseline_to_views(buffer, &baseline, None);
         }
@@ -892,7 +920,12 @@ impl Workbench {
                 self.activate_git_project();
                 self.read_git_project(ProjectRead::Active);
             }
-            "diff.apply-selection" | "git-diff.unstage-hunk" if !project.active_fresh() => {
+            "diff.apply-selection"
+            | "git-diff.stage-hunk"
+            | "git-diff.unstage-hunk"
+            | "git-diff.restore-hunk"
+                if !project.active_fresh() =>
+            {
                 anyhow::bail!("wait for the Git comparison to finish");
             }
             _ if project.active_editor().is_none_or(|editor| {
@@ -904,7 +937,9 @@ impl Workbench {
                         | "write-quit"
                         | "reload"
                         | "diff.apply-selection"
+                        | "git-diff.stage-hunk"
                         | "git-diff.unstage-hunk"
+                        | "git-diff.restore-hunk"
                 )) =>
             {
                 anyhow::bail!("wait for the Git comparison to finish");
@@ -912,6 +947,40 @@ impl Workbench {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    pub(super) fn git_cursor_hunk(&self, state: &SessionSnapshot) -> Option<CursorHunk> {
+        if self.git_sidebar_focused() {
+            return None;
+        }
+        if self.active_git_project() {
+            let project = self.git.as_ref()?.project.as_ref()?;
+            return project.cursor_hunk(&self.documents);
+        }
+        if self.active_git_comparison() {
+            let comparison = self.git.as_ref()?.active_editor()?;
+            return comparison
+                .cursor_hunk_side(&self.documents)
+                .map(CursorHunk::Exact);
+        }
+        if self.pages.live_document().is_some() {
+            return self
+                .pages
+                .live_hunk_side(&self.documents)
+                .map(CursorHunk::Exact);
+        }
+        self.active_document(state)
+            .filter(|&pane| self.git_gutter_has_hunk(pane, state))
+            .map(|_| CursorHunk::Exact(DiffSide::Unstaged))
+    }
+
+    pub(super) fn git_hunk_is_file_deletion(&self) -> bool {
+        self.active_git_comparison()
+            && self
+                .git
+                .as_ref()
+                .and_then(Sidebar::active_editor)
+                .is_some_and(DiffEditor::is_worktree_deleted)
     }
 
     pub(super) fn git_native_command(
@@ -1004,6 +1073,15 @@ impl Workbench {
                     },
                     intent: ComparisonIntent::Open,
                 });
+                return Ok(true);
+            }
+            "git-diff.show-staged" | "git-diff.show-unstaged" => {
+                let side = if name == "git-diff.show-staged" {
+                    DiffSide::Staged
+                } else {
+                    DiffSide::Unstaged
+                };
+                self.toggle_git_project_comparison(side, state)?;
                 return Ok(true);
             }
             "git-diff.toggle-layout" => {
@@ -1111,6 +1189,13 @@ impl Workbench {
         {
             return Ok(true);
         }
+        if matches!(
+            name,
+            "git-diff.stage-hunk" | "git-diff.unstage-hunk" | "git-diff.restore-hunk"
+        ) && self.git_project_hunk_command(name, effects)?
+        {
+            return Ok(true);
+        }
         let registers = self.documents.registers();
         let git = self.git.as_mut().unwrap();
         let subscription = git.pages.subscription();
@@ -1132,8 +1217,12 @@ impl Workbench {
             return Ok(false);
         };
         match name {
-            "diff.apply-selection" if comparison.is_worktree_deleted() => {
-                let (path, index) = comparison.stage_worktree_deletion()?;
+            "diff.apply-selection" | "git-diff.stage-hunk" if comparison.is_worktree_deleted() => {
+                let (path, index) = if name == "git-diff.stage-hunk" {
+                    comparison.deleted_file_hunk()?
+                } else {
+                    comparison.stage_worktree_deletion()?
+                };
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
                 effects.push(Effect::Command(CommandAction::StageWorktreeDeletion {
                     subscription_id,
@@ -1146,8 +1235,23 @@ impl Workbench {
             {
                 comparison.stage(&mut self.documents)?;
             }
+            "git-diff.stage-hunk" => comparison.stage_hunk(&mut self.documents)?,
+            "git-diff.restore-hunk" if comparison.is_worktree_deleted() => {
+                let (path, index) = comparison.deleted_file_hunk()?;
+                let subscription_id = subscription.context("Git sidebar is disconnected")?;
+                effects.push(Effect::Command(CommandAction::RestoreWorktreeDeletion {
+                    subscription_id,
+                    path: path.into(),
+                    index: index.clone(),
+                }));
+            }
+            "git-diff.restore-hunk" => comparison.restore_hunk(&mut self.documents)?,
             "diff.apply-selection" | "git-diff.unstage-hunk" => {
-                let request = comparison.staged_patch(&self.documents)?;
+                let request = if name == "git-diff.unstage-hunk" {
+                    comparison.staged_hunk_patch(&self.documents)?
+                } else {
+                    comparison.staged_patch(&self.documents)?
+                };
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
                 effects.push(Effect::Command(CommandAction::ApplyPagePatch {
                     subscription_id,
