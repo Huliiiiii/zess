@@ -85,8 +85,18 @@ fn default_yank_register_requires_one_writable_character() {
 fn aliases_follow_command_replacement_and_reassignment() {
     let mut registry = Registry::default();
     registry.register_command_alias("open", "files");
-    registry.register_command("files", "Files", CommandImplementation::External(1));
-    registry.register_command("files", "Updated files", CommandImplementation::External(2));
+    registry.register_command(
+        "files",
+        "Files",
+        crate::CommandScope::Workspace,
+        CommandImplementation::External(1),
+    );
+    registry.register_command(
+        "files",
+        "Updated files",
+        crate::CommandScope::Workspace,
+        CommandImplementation::External(2),
+    );
     let info = registry.catalog().resolve("open").unwrap();
     assert_eq!(info.id, "files");
     assert_eq!(info.description, "Updated files");
@@ -96,7 +106,12 @@ fn aliases_follow_command_replacement_and_reassignment() {
         Ok(("files", CommandImplementation::External(2)))
     ));
 
-    registry.register_command("search", "Search", CommandImplementation::External(3));
+    registry.register_command(
+        "search",
+        "Search",
+        crate::CommandScope::Workspace,
+        CommandImplementation::External(3),
+    );
     registry.register_command_alias("open", "search");
     registry.register_command_alias("open", "search");
     assert!(
@@ -130,7 +145,12 @@ fn aliases_follow_command_replacement_and_reassignment() {
 #[test]
 fn internal_actions_have_no_command_line_entry() {
     let mut registry = Registry::default();
-    registry.register_action("move", "Move selection", CommandImplementation::External(1));
+    registry.register_action(
+        "move",
+        "Move selection",
+        crate::CommandScope::Workspace,
+        CommandImplementation::External(1),
+    );
     registry.register_command_alias("step", "move");
     assert!(registry.catalog().resolve_command_line("move").is_none());
     assert!(registry.catalog().resolve_command_line("step").is_none());
@@ -144,7 +164,12 @@ fn internal_actions_have_no_command_line_entry() {
 #[test]
 fn command_line_names_and_aliases_share_one_action() {
     let mut registry = Registry::default();
-    registry.register_action("file.save", "Save file", CommandImplementation::External(1));
+    registry.register_action(
+        "file.save",
+        "Save file",
+        crate::CommandScope::Workspace,
+        CommandImplementation::External(1),
+    );
     registry.register_command_line("file.save", "write");
     registry.register_command_alias("w", "write");
     let entries = registry
@@ -180,11 +205,13 @@ fn command_line_aliases_do_not_replace_action_ids() {
     registry.register_action(
         "test",
         "Internal action",
+        crate::CommandScope::Workspace,
         CommandImplementation::External(1),
     );
     registry.register_command(
         "check",
         "Public command",
+        crate::CommandScope::Workspace,
         CommandImplementation::External(2),
     );
     registry.register_command_alias("test", "check");

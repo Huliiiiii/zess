@@ -373,6 +373,7 @@ fn text_bindings(workbench: &mut Workbench) {
     registry.command(
         "git.diff.toggle-layout",
         "Switch Git comparison layout",
+        zess_plugin::CommandScope::focused(&["git-diff-editor"]),
         HostRequest::Action {
             name: "git-diff.toggle-layout".into(),
             argument: Value::Null,
@@ -381,6 +382,7 @@ fn text_bindings(workbench: &mut Workbench) {
     registry.register_action(
         "outline",
         "Open outline buffer",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::External(()),
     );
     for fold in ProjectDiffFoldCommand::ALL {
@@ -388,6 +390,7 @@ fn text_bindings(workbench: &mut Workbench) {
         registry.command(
             &command,
             fold.description(),
+            zess_plugin::CommandScope::focused(&["git-project-diff"]),
             HostRequest::Action {
                 name: fold.action_id(),
                 argument: Value::Null,
@@ -402,6 +405,7 @@ fn text_bindings(workbench: &mut Workbench) {
         registry.command(
             command,
             command,
+            zess_plugin::CommandScope::Workspace,
             HostRequest::Action {
                 name: action.into(),
                 argument: Value::Null,
@@ -414,6 +418,7 @@ fn text_bindings(workbench: &mut Workbench) {
             registry.register_action(
                 motion.id(),
                 motion.description(),
+                zess_plugin::CommandScope::focused(&["git-diff-editor"]),
                 CommandImplementation::Native,
             );
             registry.binding("git-diff-editor", mode, &motion.keys(), motion.id());
@@ -441,7 +446,12 @@ fn text_bindings(workbench: &mut Workbench) {
                 "diff.apply-selection",
             ),
         ] {
-            registry.register_action(command, command, CommandImplementation::Native);
+            registry.register_action(
+                command,
+                command,
+                zess_plugin::CommandScope::Workspace,
+                CommandImplementation::Native,
+            );
             registry.binding(scope, mode, keys, command);
         }
         for (scope, keys, command) in [
@@ -480,10 +490,20 @@ fn modal_diff_bindings(workbench: &mut Workbench) {
         ("text", "insert", "Esc", "text.escape"),
         ("diff", "normal", "Esc", "diff.cancel-range-selection"),
     ] {
-        registry.register_action(name, name, CommandImplementation::Native);
+        registry.register_action(
+            name,
+            name,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry.binding(scope, mode, &[key], name);
     }
-    registry.register_action("quit", "Close", CommandImplementation::Native);
+    registry.register_action(
+        "quit",
+        "Close",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     registry.register_command_line("quit", "quit");
     registry.register_command_alias("q", "quit");
     workbench.editor.set_catalog(registry.binding_catalog());
@@ -496,6 +516,7 @@ fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
         registry.register_action(
             "git",
             "Open Git",
+            zess_plugin::CommandScope::Workspace,
             CommandImplementation::Request(HostRequest::OpenBuffer {
                 kind: "git".into(),
                 argument: json!({}),
@@ -506,6 +527,7 @@ fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
             registry.register_action(
                 "git.sidebar",
                 "Toggle Git sidebar",
+                zess_plugin::CommandScope::Workspace,
                 CommandImplementation::Native,
             );
         }
@@ -766,7 +788,13 @@ fn publish_sidebar(
 #[test]
 fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
     let mut registry = Registry::<()>::default();
-    registry.buffer_command("git.files.toggle-layout", "", "git", "toggle-view");
+    registry.scoped_buffer_command(
+        "git.files.toggle-layout",
+        "",
+        zess_plugin::CommandScope::Buffer(vec!["git".into(), "git-sidebar".into()]),
+        "git",
+        "toggle-view",
+    );
     registry.command_alias("git.toggle-view", "git.files.toggle-layout");
     registry.buffer_command(
         "git.sidebar.toggle-layout",
@@ -778,7 +806,12 @@ fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
         ("normal", ":", "command-prompt"),
         ("prompt", "Enter", "prompt.submit"),
     ] {
-        registry.register_action(action, "", CommandImplementation::Native);
+        registry.register_action(
+            action,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry.binding("global", mode, &[key], action);
     }
     let state = SessionSnapshot::default();
@@ -2852,6 +2885,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     registry.register_action(
         "git.sidebar",
         "Toggle Git sidebar",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     workbench.editor.set_catalog(registry.binding_catalog());
@@ -3055,6 +3089,7 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
     registry.register_action(
         "git.sidebar",
         "Toggle Git sidebar",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     workbench.editor.set_catalog(registry.binding_catalog());
@@ -3255,7 +3290,12 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
             "diff.apply-selection",
         ),
     ] {
-        registry.register_action(name, name, CommandImplementation::Native);
+        registry.register_action(
+            name,
+            name,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry.binding(scope, mode, keys, name);
     }
     workbench.editor.set_catalog(registry.binding_catalog());
@@ -4403,7 +4443,12 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
         ("global", "prompt", "Enter", "prompt.submit"),
         ("global", "prompt", "Esc", "prompt.cancel"),
     ] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry
             .keymap
             .map(scope, mode, vec![key.into()], Some(command.into()));

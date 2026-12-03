@@ -84,7 +84,7 @@ pub(super) struct SessionManagerLayer {
 
 impl SessionManagerLayer {
     pub(super) fn new(menu: Box<dyn SessionMenu>, catalog: BindingCatalog) -> Self {
-        let mut editor = ClientEditor::default();
+        let mut editor = ClientEditor::session_manager();
         editor.set_catalog(catalog);
         Self {
             menu,
@@ -148,8 +148,14 @@ impl SessionManagerLayer {
             .render(&mut frame, None, &mut self.statuslines, true);
         self.statuslines.finish_frame();
         frame.height = height;
-        self.editor
-            .render(&mut frame, SCOPES, self.pages.mode().unwrap_or("normal"));
+        self.editor.render(
+            &mut frame,
+            &KeyContext {
+                scopes: SCOPES,
+                mode: self.pages.mode().unwrap_or("normal"),
+                command_buffer_kind: None,
+            },
+        );
         if let Some(page) = self.menu.connection_prompt() {
             frame = page.frame(width, height, Some(&frame));
             frame.mouse_enabled = false;
@@ -313,7 +319,7 @@ impl SessionManagerLayer {
                     KeyContext {
                         scopes: SCOPES,
                         mode,
-                        command_buffer_kind: Some(KIND),
+                        command_buffer_kind: None,
                     },
                     width,
                     height,

@@ -20,7 +20,12 @@ fn workspace_search_from_git_sends_the_submitted_pattern_to_the_server() {
         ("global", "prompt", vec!["Enter"], "prompt.submit"),
         ("minibuffer", "prompt", vec!["Left"], "prompt.move-left"),
     ] {
-        bindings.register_action(command, command, CommandImplementation::Native);
+        bindings.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         bindings.keymap.map(
             scope,
             mode,

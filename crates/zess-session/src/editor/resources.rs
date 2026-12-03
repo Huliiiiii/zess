@@ -223,6 +223,14 @@ impl Subscriptions {
 }
 
 impl Session {
+    pub(super) fn page_buffer_kind(&self, id: u64) -> Option<&str> {
+        self.client_state
+            .resources
+            .active
+            .get(&id)
+            .map(|page| page.source.kind.as_str())
+    }
+
     pub(super) fn page_event_source(&self, id: u64) -> Option<(ViewId, BufferId)> {
         let page = self.client_state.resources.active.get(&id)?;
         Some((page.view, page.buffer))

@@ -201,7 +201,7 @@ fn script_actions_use_the_language_command() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "require \"zess/ui\"\nregister-command \"choose-language\" \"Choose language\"\n  lambda : argument\n    request-action \"set-language\" argument\n",
+        "require \"zess/ui\"\nregister-command \"choose-language\" 'workspace \"Choose language\"\n  lambda : argument\n    request-action \"set-language\" argument\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -219,7 +219,7 @@ fn a_script_command_uses_its_target_after_focus_moves() {
     let config = fixture.write(
         "config.w",
         r#"require "zess/ui"
-register-command "choose-language" "Choose language"
+register-command "choose-language" 'workspace "Choose language"
   lambda : argument
     request-action "set-language" argument
 register-command-alias "choose" "choose-language"
@@ -291,15 +291,16 @@ register-command-alias "choose" "choose-language"
 fn language_command_supports_read_only_text_and_rejects_non_text_buffers() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    let buffer = session.client_state.views[&session.client_state.focus]
-        .location
-        .buffer;
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
+    let mut text = TextBuffer::new("preview");
+    text.ensure_view(view);
     session.buffers.insert(
         buffer,
         Buffer::PreviewText {
             path: "preview".into(),
             snapshot: None,
-            text: TextBuffer::new("preview"),
+            text,
         },
     );
     session.command("lang rust").unwrap();
@@ -316,7 +317,7 @@ fn language_command_supports_read_only_text_and_rejects_non_text_buffers() {
         },
     );
     let error = session.command("lang wisp").unwrap_err();
-    assert_eq!(error.to_string(), "command requires a text buffer");
+    assert_eq!(error.to_string(), "command lang requires focus in text");
     assert!(
         matches!(&session.buffers[&buffer], Buffer::Data { kind, modified: false, .. } if kind == "test")
     );
@@ -331,7 +332,7 @@ fn language_command_supports_read_only_text_and_rejects_non_text_buffers() {
         },
     );
     let error = session.command("lang wisp").unwrap_err();
-    assert_eq!(error.to_string(), "command requires a text buffer");
+    assert_eq!(error.to_string(), "command lang requires focus in text");
     assert!(
         matches!(&session.buffers[&buffer], Buffer::Items { kind, path, .. } if kind == "test-items" && path == "items")
     );

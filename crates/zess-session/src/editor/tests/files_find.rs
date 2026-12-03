@@ -381,7 +381,7 @@ fn minibuffer_input_preserves_the_text_and_its_mode() {
             "text-prompt.w",
             r#"
 require "zess/ui"
-register-command "ask" "Ask for input"
+register-command "ask" 'workspace "Ask for input"
   lambda : argument
     request-mini-buffer "answer" ""
 map-key "text" "insert" "x" "text.insert-newline"

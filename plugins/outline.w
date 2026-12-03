@@ -118,7 +118,7 @@ register-context "outline" "text.symbols"
   array "init" "refresh" "render" "open" "view_cloned" "view_entered" "mode_changed" "toggle" "fold" "unfold" "filter_changed"
 define-mode "outline" "filter"
 
-register-command "outline" "Open outline buffer"
+register-command "outline" (list "text") "Open outline buffer"
   lambda : argument
     request-open-buffer "outline" argument
 

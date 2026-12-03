@@ -33,6 +33,7 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
     registry.register_command(
         "files",
         "",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::OpenBuffer {
             kind: "files".into(),
             argument: serde_json::json!({}),
@@ -41,13 +42,19 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
     registry.register_command(
         "files.create",
         "",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::BufferEvent {
             kind: "files".into(),
             event: "create".into(),
         },
     );
     for command in ["exit", "document.use-workspace"] {
-        registry.register_command(command, "", CommandImplementation::Native);
+        registry.register_command(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     for (scope, mode, key, command) in [
         ("global", "normal", ":", "command-prompt"),
@@ -65,7 +72,12 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
         "data.escape",
         "prompt.submit",
     ] {
-        registry.register_action(command, "", CommandImplementation::Native);
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
 
     let mut events = VecDeque::from([
@@ -331,6 +343,7 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
     registry.register_action(
         "git",
         "",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::OpenBuffer {
             kind: "git".into(),
             argument: serde_json::json!({}),
@@ -339,12 +352,18 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
     registry.register_action(
         "git.stage",
         "",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::BufferEvent {
             kind: "git".into(),
             event: "stage".into(),
         },
     );
-    registry.register_command("exit", "", CommandImplementation::Native);
+    registry.register_command(
+        "exit",
+        "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     for (scope, mode, key, command) in [
         ("global", "normal", "g", "git"),
         ("git", "normal", "s", "git.stage"),
@@ -354,7 +373,12 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
         registry.binding(scope, mode, &[key], command);
     }
     for command in ["command-prompt", "prompt.submit"] {
-        registry.register_action(command, "", CommandImplementation::Native);
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     let bindings = registry.binding_catalog();
 

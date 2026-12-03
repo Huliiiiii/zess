@@ -10,7 +10,8 @@ use zess_plugin::command_menu::{
     fuzzy_command_name, render_key_hints,
 };
 use zess_protocol::bindings::{
-    BindingCatalog, BindingCommand, HostRequest, KeyResolution, KeyState, Keymap,
+    BindingCatalog, BindingCommand, CommandContext, CommandInfo, CommandSurface, HostRequest,
+    KeyResolution, KeyState, Keymap,
 };
 use zess_ui::{CursorShape, Frame, MouseEvent, MouseKind};
 
@@ -53,6 +54,8 @@ struct Prompt {
     text: String,
     cursor: usize,
     completion: Option<Completion>,
+    command_surface: CommandSurface,
+    command_scopes: Vec<String>,
     command_buffer_kind: Option<String>,
 }
 
@@ -190,9 +193,18 @@ impl Prompt {
                 if !matches!(self.kind, PromptKind::Command) {
                     return true;
                 }
+                let scopes = self
+                    .command_scopes
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
                 complete_command(
                     &catalog.commands,
-                    self.command_buffer_kind.as_deref(),
+                    CommandContext {
+                        surface: self.command_surface,
+                        scopes: &scopes,
+                        buffer_kind: self.command_buffer_kind.as_deref(),
+                    },
                     &mut self.text,
                     &mut self.completion,
                     direction,
@@ -204,26 +216,56 @@ impl Prompt {
         true
     }
 
-    fn submit(self, catalog: &BindingCatalog) -> Result<ClientInput> {
-        let text = if self.completion.is_none() {
-            fuzzy_command_name(
-                &catalog.commands,
-                self.command_buffer_kind.as_deref(),
-                &self.text,
-            )
-            .unwrap_or(self.text)
-        } else {
-            self.text
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(ClientInput::Consumed);
-        }
-        let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    fn resolve_command_line<'a>(
+        &self,
+        catalog: &'a BindingCatalog,
+        name: &str,
+    ) -> Result<&'a CommandInfo> {
         let command = catalog
             .commands
             .resolve_command_line(name)
             .with_context(|| format!("unknown command: {name}"))?;
+        let scopes = self
+            .command_scopes
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        command.require_available(
+            CommandContext {
+                surface: self.command_surface,
+                scopes: &scopes,
+                buffer_kind: self.command_buffer_kind.as_deref(),
+            },
+            name,
+        )?;
+        Ok(command)
+    }
+
+    fn submit(self, catalog: &BindingCatalog) -> Result<ClientInput> {
+        let scopes = self
+            .command_scopes
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let completed = if self.completion.is_none() {
+            fuzzy_command_name(
+                &catalog.commands,
+                CommandContext {
+                    surface: self.command_surface,
+                    scopes: &scopes,
+                    buffer_kind: self.command_buffer_kind.as_deref(),
+                },
+                &self.text,
+            )
+        } else {
+            None
+        };
+        let text = completed.as_deref().unwrap_or(&self.text).trim();
+        if text.is_empty() {
+            return Ok(ClientInput::Consumed);
+        }
+        let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let command = self.resolve_command_line(catalog, name)?;
         Ok(ClientInput::Command {
             name: command.id.clone(),
             argument: json!({ "argument": argument.trim() }),
@@ -259,9 +301,18 @@ impl Prompt {
     }
 
     fn grid(&self, catalog: &BindingCatalog, width: u16, height: u16) -> CommandGrid {
+        let scopes = self
+            .command_scopes
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         CommandGrid::new(
             &catalog.commands,
-            self.command_buffer_kind.as_deref(),
+            CommandContext {
+                surface: self.command_surface,
+                scopes: &scopes,
+                buffer_kind: self.command_buffer_kind.as_deref(),
+            },
             &self.text,
             self.completion.as_ref(),
             width.into(),
@@ -309,6 +360,7 @@ pub(super) struct KeyContext<'a> {
 
 #[derive(Default)]
 pub(super) struct ClientEditor {
+    surface: CommandSurface,
     bindings: Option<Bindings>,
     prompt: Option<Prompt>,
     help: Option<OpenHelp>,
@@ -317,6 +369,13 @@ pub(super) struct ClientEditor {
 }
 
 impl ClientEditor {
+    pub(super) fn session_manager() -> Self {
+        Self {
+            surface: CommandSurface::SessionManager,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn set_catalog(&mut self, catalog: BindingCatalog) {
         let keymap = catalog.keymap();
         if let Some(help) = &mut self.help {
@@ -518,13 +577,24 @@ impl ClientEditor {
             KeyResolution::Command(command) => command,
         };
         self.prefix.clear();
-        let name = bindings
+        let action = bindings
             .catalog
             .commands
             .resolve(command)
-            .with_context(|| format!("unknown command: {command}"))?
-            .id
-            .clone();
+            .with_context(|| format!("unknown command: {command}"))?;
+        action.require_available(
+            CommandContext {
+                surface: self.surface,
+                scopes: &key_scopes,
+                buffer_kind: if self.help_focused() {
+                    None
+                } else {
+                    context.command_buffer_kind
+                },
+            },
+            command,
+        )?;
+        let name = action.id.clone();
         self.dispatch(name, json!({}), context, width, height)
     }
 
@@ -549,7 +619,17 @@ impl ClientEditor {
                     key_context(self.prompt.as_ref(), None, context.scopes, context.mode);
                 let title = keymap.scope_label(scopes.last().copied().unwrap_or("global"));
                 self.help = Some(OpenHelp {
-                    page: Help::new(catalog, keymap, &scopes, mode, title),
+                    page: Help::new(
+                        catalog,
+                        keymap,
+                        CommandContext {
+                            surface: self.surface,
+                            scopes: &scopes,
+                            buffer_kind: context.command_buffer_kind,
+                        },
+                        mode,
+                        title,
+                    ),
                     suspended: self.prompt.take(),
                 });
             }
@@ -584,7 +664,11 @@ impl ClientEditor {
                 } else {
                     context.command_buffer_kind.map(str::to_owned)
                 };
+                let (scopes, _) =
+                    key_context(None, self.help.as_ref(), context.scopes, context.mode);
                 self.prompt = Some(Prompt {
+                    command_surface: self.surface,
+                    command_scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
                     command_buffer_kind,
                     ..Prompt::default()
                 });
@@ -660,7 +744,7 @@ impl ClientEditor {
         }
     }
 
-    pub(super) fn render(&self, frame: &mut Frame, scopes: &[&str], mode: &str) {
+    pub(super) fn render(&self, frame: &mut Frame, context: &KeyContext<'_>) {
         let Some(Bindings { catalog, keymap }) = &self.bindings else {
             return;
         };
@@ -674,10 +758,27 @@ impl ClientEditor {
         if let Some(prompt) = &self.prompt {
             prompt.render(catalog, frame);
         } else if !self.prefix.is_empty() {
-            let (scopes, mode) =
-                key_context(self.prompt.as_ref(), self.help.as_ref(), scopes, mode);
+            let (scopes, mode) = key_context(
+                self.prompt.as_ref(),
+                self.help.as_ref(),
+                context.scopes,
+                context.mode,
+            );
             let bindings = keymap.effective_bindings(&scopes, mode);
-            let entries = binding_entries(&catalog.commands, bindings, &self.prefix);
+            let entries = binding_entries(
+                &catalog.commands,
+                bindings,
+                CommandContext {
+                    surface: self.surface,
+                    scopes: &scopes,
+                    buffer_kind: if self.help_focused() {
+                        None
+                    } else {
+                        context.command_buffer_kind
+                    },
+                },
+                &self.prefix,
+            );
             let keys = self.prefix.join(" ");
             render_key_hints(&mut frame.rows, frame.width.into(), &keys, &entries);
             frame.cursor = None;

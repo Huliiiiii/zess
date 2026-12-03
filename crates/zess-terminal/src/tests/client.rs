@@ -378,12 +378,18 @@ fn review_snapshot(revision: u64) -> ServerMessage {
         ("w", "review.annotate"),
         ("Enter", "review.open"),
     ] {
-        registry.register_command(command, "", CommandImplementation::External(()));
+        registry.register_command(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::External(()),
+        );
         registry.binding("review", "normal", &[key], command);
     }
     registry.register_action(
         "command-prompt",
         "Enter a command",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     registry.binding("global", "normal", &[":"], "command-prompt");
@@ -451,6 +457,7 @@ fn session_menu_registry() -> Registry<()> {
     registry.register_action(
         "session.manager.open",
         "Open Session Manager",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     registry.binding("global", "normal", &["space", "m"], "session.manager.open");
@@ -467,17 +474,32 @@ fn session_menu_registry() -> Registry<()> {
             "Enter",
         ),
     ] {
-        registry.register_action(command, "", CommandImplementation::Native);
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::focused(&[scope]),
+            CommandImplementation::Native,
+        );
         registry.binding(scope, mode, &[key], command);
     }
-    registry.register_command("quit", "", CommandImplementation::Native);
+    registry.register_command(
+        "quit",
+        "",
+        zess_plugin::CommandScope::focused(&["global"]),
+        CommandImplementation::Native,
+    );
     registry.register_command_alias("q", "quit");
     registry
 }
 
 fn session_menu_snapshot() -> ServerMessage {
     let mut registry = session_menu_registry();
-    registry.register_command("review.archive", "", CommandImplementation::External(()));
+    registry.register_command(
+        "review.archive",
+        "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::External(()),
+    );
     registry.binding("global", "normal", &["x"], "review.archive");
     let state = view_state(
         BufferKind::Data {

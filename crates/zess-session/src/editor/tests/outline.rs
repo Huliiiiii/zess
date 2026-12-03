@@ -148,7 +148,7 @@ register-buffer "text-info"
         buffer-display (text-context-path (input-text input)) "" '() #f ""
         . #f '()
 register-context "text-info" "text.path" : array "init"
-register-command "source-info" "Show text source"
+register-command "source-info" 'workspace "Show text source"
   lambda : argument
     request-open-buffer "text-info" argument
 "#,

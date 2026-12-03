@@ -26,7 +26,7 @@ fn the_published_command_catalog_completes_available_theme_names() {
         let mut completion = None;
         complete_command(
             &bindings.commands,
-            None,
+            zess_plugin::CommandContext::default(),
             &mut text,
             &mut completion,
             CompletionDirection::Next,

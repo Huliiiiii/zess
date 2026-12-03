@@ -500,7 +500,7 @@ fn script_diff_previews_open_their_explicit_source_path_without_git_metadata() {
         r#"
 require "zess/buffer"
 require "zess/ui"
-register-command "raw-diff" "Read a patch with an explicit source file"
+register-command "raw-diff" 'workspace "Read a patch with an explicit source file"
   lambda : argument
     request-preview "note.txt" (preview-diff "@@ -2 +2 @@\n-old\n+changed\n") #t
 "#,
@@ -685,7 +685,7 @@ fn script_diff_sources_keep_the_ability_to_open_a_file_that_does_not_yet_exist()
         r#"
 require "zess/buffer"
 require "zess/ui"
-register-command "raw-diff" "Read a patch for an explicit new file"
+register-command "raw-diff" 'workspace "Read a patch for an explicit new file"
   lambda : argument
     request-preview "new.txt" (preview-diff "@@ -0,0 +1 @@\n+new\n") #t
 "#,

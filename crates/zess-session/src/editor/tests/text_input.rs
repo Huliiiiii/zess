@@ -163,7 +163,7 @@ fn script_commands_can_forward_counted_text_actions() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "register-command \"custom-right\" \"Move right\"\n  lambda : argument\n    obj 'type \"action\" 'name \"text.move-right\"\nmap-modal \"text\" \"z\" \"custom-right\"\n",
+        "register-command \"custom-right\" 'workspace \"Move right\"\n  lambda : argument\n    obj 'type \"action\" 'name \"text.move-right\"\nmap-modal \"text\" \"z\" \"custom-right\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();

@@ -505,18 +505,30 @@ impl ScriptRuntime {
         }
     }
 
-    pub fn register_native_command(&mut self, id: &str, description: &str) {
+    pub fn register_native_command(
+        &mut self,
+        id: &str,
+        description: &str,
+        scope: zess_plugin::CommandScope,
+    ) {
         self.registry.borrow_mut().plugins.register_command(
             id,
             description,
+            scope,
             CommandImplementation::Native,
         );
     }
 
-    pub fn register_native_action(&mut self, id: &str, description: &str) {
+    pub fn register_native_action(
+        &mut self,
+        id: &str,
+        description: &str,
+        scope: zess_plugin::CommandScope,
+    ) {
         self.registry.borrow_mut().plugins.register_action(
             id,
             description,
+            scope,
             CommandImplementation::Native,
         );
     }
@@ -902,14 +914,14 @@ fn script_error(error: SteelErr) -> anyhow::Error {
 const HELPERS: &str = r#"
 (define (obj . entries) (apply hash entries))
 (define (array . entries) (list->vector entries))
-(define (register-command name description-or-handler . handler)
+(define (register-command name scope description-or-handler . handler)
   (if (null? handler)
-      (%register-command name "" description-or-handler)
-      (%register-command name description-or-handler (car handler))))
-(define (register-action name description-or-handler . handler)
+      (%register-command name scope "" description-or-handler)
+      (%register-command name scope description-or-handler (car handler))))
+(define (register-action name scope description-or-handler . handler)
   (if (null? handler)
-      (%register-action name "" description-or-handler)
-      (%register-action name description-or-handler (car handler))))
+      (%register-action name scope "" description-or-handler)
+      (%register-action name scope description-or-handler (car handler))))
 (define (register-context kind field . events)
   (%register-context kind field (if (null? events) (array) (car events))))
 (define (get object key . fallback)
@@ -947,22 +959,38 @@ impl PluginRegistrar for ScriptRuntime {
         self.registry.borrow_mut().plugins.buffer(kind, backend);
     }
 
-    fn command(&mut self, name: &str, description: &str, request: HostRequest) {
+    fn command(
+        &mut self,
+        name: &str,
+        description: &str,
+        scope: zess_plugin::CommandScope,
+        request: HostRequest,
+    ) {
         self.registry
             .borrow_mut()
             .plugins
-            .command(name, description, request);
+            .command(name, description, scope, request);
     }
 
     fn command_alias(&mut self, alias: &str, name: &str) {
         self.register_command_alias(alias, name);
     }
 
-    fn buffer_command(&mut self, name: &str, description: &str, kind: &str, event: &str) {
-        self.registry
-            .borrow_mut()
-            .plugins
-            .buffer_command(name, description, kind, event);
+    fn scoped_buffer_command(
+        &mut self,
+        name: &str,
+        description: &str,
+        scope: zess_plugin::CommandScope,
+        kind: &str,
+        event: &str,
+    ) {
+        self.registry.borrow_mut().plugins.scoped_buffer_command(
+            name,
+            description,
+            scope,
+            kind,
+            event,
+        );
     }
 
     fn binding(&mut self, scope: &str, mode: &str, keys: &[&str], command: &str) {

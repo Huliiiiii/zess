@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use smallvec::{SmallVec, smallvec};
 use zess_filter::{Query, QueryKind};
+use zess_plugin::CommandContext;
 use zess_plugin::command_menu::{Completion, CompletionDirection, complete_command};
 use zess_plugin::{
     BufferId, CommandCount, FileSnapshot, HostRequest, IdentityRegistry, ItemNavigation,
@@ -1771,6 +1772,10 @@ impl Session {
                 (smallvec!["global"], "prompt")
             };
         }
+        self.underlying_view_key_context(id)
+    }
+
+    fn underlying_view_key_context(&self, id: ViewId) -> (SmallVec<[&str; 4]>, &str) {
         let view = &self.client_state.views[&id];
         let (mut scopes, mode) = match &self.buffers[&view.location.buffer] {
             Buffer::Text(text) | Buffer::Snapshot { text, .. } => {
@@ -1784,6 +1789,14 @@ impl Session {
             Buffer::PreviewRows { .. } => (
                 smallvec!["global", "preview-source", "preview", "preview-rows"],
                 "normal",
+            ),
+            Buffer::Items {
+                kind,
+                role: ItemsRole::Preview,
+                ..
+            } => (
+                smallvec!["global", "data", "preview", kind.as_str()],
+                view.location.mode.as_str(),
             ),
             Buffer::Items { kind, .. } => (
                 smallvec!["global", "data", kind.as_str()],
@@ -2453,11 +2466,16 @@ impl Session {
                     _ => CompletionDirection::Next,
                 };
                 if let Some(scripts) = &self.scripts {
+                    let (scopes, _) = self.underlying_view_key_context(prompt.target.view);
                     let buffer_kind = self.command_buffer_kind(prompt.target.view);
                     scripts.with_commands(|catalog| {
                         complete_command(
                             catalog,
-                            buffer_kind,
+                            CommandContext {
+                                scopes: &scopes,
+                                buffer_kind,
+                                ..Default::default()
+                            },
                             &mut prompt.text,
                             &mut prompt.completion,
                             direction,
@@ -3620,10 +3638,10 @@ impl Session {
             self.script_compiler.clone(),
         )?;
         for (id, description) in commands::command_infos() {
-            runtime.register_native_action(id, description);
+            runtime.register_native_action(id, description, commands::native_scope(id));
         }
         for (id, description) in commands::command_line_infos() {
-            runtime.register_native_command(id, description);
+            runtime.register_native_command(id, description, commands::native_scope(id));
         }
         runtime.set_command_argument_completions(
             "theme",
@@ -3795,12 +3813,32 @@ impl Session {
         if name.is_empty() {
             return Ok(());
         }
-        let result = self
-            .scripts
-            .as_ref()
-            .context("plugin runtime unavailable")?
-            .resolve_command_line(name)
-            .and_then(|name| self.execute_command(&name, json!({"argument":argument.trim()})));
+        let origin = self.client_state.focus;
+        let result = (|| {
+            let id = {
+                let scripts = self
+                    .scripts
+                    .as_ref()
+                    .context("plugin runtime unavailable")?;
+                let (scopes, _) = self.underlying_view_key_context(origin);
+                scripts.with_commands(|catalog| {
+                    let command = catalog
+                        .resolve_command_line(name)
+                        .with_context(|| format!("unknown command: {name}"))?;
+                    command.require_available(
+                        CommandContext {
+                            scopes: &scopes,
+                            buffer_kind: self.command_buffer_kind(origin),
+                            ..Default::default()
+                        },
+                        name,
+                    )?;
+                    Ok::<_, anyhow::Error>(command.id.clone())
+                })?
+            };
+            let command = self.resolve_command(&id, &json!({"argument":argument.trim()}));
+            self.execute_view_command(origin, command)
+        })();
         if result.is_err() && self.active_prompt().is_none() {
             self.cancel_text_command(self.client_state.focus);
         }

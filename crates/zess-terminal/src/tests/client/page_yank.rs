@@ -18,7 +18,12 @@ fn page_yank_uses_the_register_only_for_the_next_command() {
         ("j", "data.move-down"),
         ("2", "data.count-2"),
     ] {
-        registry.register_action(command, "", CommandImplementation::Native);
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry.binding("files", "normal", &[key], command);
     }
     let mut workbench = workbench::Workbench::default();
@@ -111,6 +116,7 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
     registry.register_command(
         "files",
         "",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::OpenBuffer {
             kind: "files".into(),
             argument: serde_json::json!({}),
@@ -119,6 +125,7 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
     registry.register_command(
         "files.yank-content",
         "",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::BufferEvent {
             kind: "files".into(),
             event: "yank-content".into(),
@@ -127,6 +134,7 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
     registry.register_command(
         "replace-register",
         "",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::Yank {
             values: vec!["newer".into()],
             register: Some('a'),
@@ -149,7 +157,12 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
         "text.select-register",
         "text.paste-after",
     ] {
-        registry.register_action(command, "", CommandImplementation::Native);
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     let receipt = |request_id, server_instance| ServerMessage::CommandResult {
         request_id,

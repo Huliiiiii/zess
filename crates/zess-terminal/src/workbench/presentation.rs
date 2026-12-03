@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::time::Instant;
 
+use crate::editor::KeyContext;
 use crate::presentation::{ChangedLine, gutter_width, header_style};
 use crate::statusline::{Target, loading_text};
 use anyhow::Result;
@@ -464,8 +465,11 @@ impl Workbench {
         let (scopes, mode) = self.key_context(state);
         self.editor.render(
             &mut frame,
-            &scopes.iter().map(String::as_str).collect::<Vec<_>>(),
-            &mode,
+            &KeyContext {
+                scopes: &scopes.iter().map(String::as_str).collect::<Vec<_>>(),
+                mode: &mode,
+                command_buffer_kind: self.command_buffer_kind(state),
+            },
         );
         Ok(frame)
     }
@@ -537,7 +541,7 @@ impl Workbench {
                         Ok(TextEffect::default())
                     })?;
                     if let Some(command) = command {
-                        self.command(command, serde_json::json!({}), state, effects)?;
+                        self.click_command(&command, state, effects)?;
                     } else {
                         self.hits.drag = Some(doc);
                     }

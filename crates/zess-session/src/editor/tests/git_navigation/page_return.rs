@@ -127,7 +127,7 @@ fn preview_commands_update_the_containing_page_and_release_retired_slots() {
                         r#"
 require "zess/buffer"
 require "zess/ui"
-register-command "trio" "Show three previews"
+register-command "trio" 'workspace "Show three previews"
   lambda : argument
     request-preview-group
       list
@@ -136,7 +136,7 @@ register-command "trio" "Show three previews"
         preview-pane "three" "three" : preview-text "three"
       preview-layout-rows
       . #f
-register-command "pair" "Show paired previews"
+register-command "pair" 'workspace "Show paired previews"
   lambda : argument
     request-preview-group
       list
@@ -634,10 +634,8 @@ fn pending_file_operations_block_return_to_the_editor() {
         session.input(key);
     }
     assert!(!fixture.0.join("new.txt").exists());
-    session.focus_preview(session.client_state.focus).unwrap();
-    let preview = session.client_state.focus;
     assert!(session.command("q").is_err());
-    assert_eq!(session.client_state.focus, preview);
+    assert_eq!(session.client_state.focus, editor);
     assert!(
         session
             .client_state
@@ -649,10 +647,6 @@ fn pending_file_operations_block_return_to_the_editor() {
     );
     assert_ne!(session.client_state.views[&editor].location.buffer, buffer);
     assert!(!session.exiting());
-    session
-        .execute_command("preview.return", serde_json::json!({}))
-        .unwrap();
-    assert_eq!(session.client_state.focus, editor);
     session.command("w").unwrap();
     wait_until(&mut session, |_| fixture.0.join("new.txt").exists());
     settle(&mut session);

@@ -5,8 +5,18 @@ fn registry() -> Registry<()> {
     let mut registry = Registry::default();
     registry.keymap.register_scope("text", "Document");
     registry.keymap.register_scope("global", "Everywhere");
-    registry.register_action("save", "Save revision", CommandImplementation::Native);
-    registry.register_action("exit", "Exit editor", CommandImplementation::Native);
+    registry.register_action(
+        "save",
+        "Save revision",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.register_action(
+        "exit",
+        "Exit editor",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     registry
         .keymap
         .map("global", "normal", vec!["q".into()], Some("exit".into()));
@@ -52,7 +62,11 @@ fn pinned_help_keeps_source_content_visible_when_focus_moves() {
     let mut help = Help::new(
         &catalog,
         &registry.keymap,
-        &["global", "text"],
+        CommandContext {
+            scopes: &["global", "text"],
+            buffer_kind: None,
+            ..Default::default()
+        },
         "normal",
         "Text",
     );
@@ -101,7 +115,11 @@ fn help_refreshes_groups_and_bindings_for_its_original_context() {
     let mut help = Help::new(
         &registry.binding_catalog(),
         &registry.keymap,
-        &["global", "text"],
+        CommandContext {
+            scopes: &["global", "text"],
+            buffer_kind: None,
+            ..Default::default()
+        },
         "normal",
         "Text",
     );
@@ -133,7 +151,12 @@ fn scrolling_past_a_group_heading_keeps_its_label_above_the_bindings() {
     registry.keymap.register_scope("global", "Global keys");
     for name in 'a'..='z' {
         let name = name.to_string();
-        registry.register_action(&name, &name, CommandImplementation::Native);
+        registry.register_action(
+            &name,
+            &name,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry
             .keymap
             .map("global", "normal", vec![name.clone()], Some(name));
@@ -142,7 +165,11 @@ fn scrolling_past_a_group_heading_keeps_its_label_above_the_bindings() {
     let mut help = Help::new(
         &registry.binding_catalog(),
         &registry.keymap,
-        &["global"],
+        CommandContext {
+            scopes: &["global"],
+            buffer_kind: None,
+            ..Default::default()
+        },
         "normal",
         "Text",
     );
@@ -167,7 +194,11 @@ fn an_invalid_filter_keeps_the_last_matching_help_rows() {
     let mut help = Help::new(
         &registry.binding_catalog(),
         &registry.keymap,
-        &["global", "text"],
+        CommandContext {
+            scopes: &["global", "text"],
+            buffer_kind: None,
+            ..Default::default()
+        },
         "normal",
         "Text",
     );
@@ -205,14 +236,23 @@ fn an_invalid_filter_keeps_the_last_matching_help_rows() {
 fn help_highlights_filter_matches_within_the_selected_binding() {
     let mut registry = Registry::<()>::default();
     registry.keymap.register_scope("text", "İ Save");
-    registry.register_action("save", "İ Save Save", CommandImplementation::Native);
+    registry.register_action(
+        "save",
+        "İ Save Save",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     registry
         .keymap
         .map("text", "normal", vec!["s".into()], Some("save".into()));
     let mut help = Help::new(
         &registry.binding_catalog(),
         &registry.keymap,
-        &["text"],
+        CommandContext {
+            scopes: &["text"],
+            buffer_kind: None,
+            ..Default::default()
+        },
         "normal",
         "Text",
     );
@@ -263,7 +303,11 @@ fn an_item_jump_selects_the_help_binding_with_the_typed_label() {
     let mut help = Help::new(
         &registry.binding_catalog(),
         &registry.keymap,
-        &["global", "text"],
+        CommandContext {
+            scopes: &["global", "text"],
+            buffer_kind: None,
+            ..Default::default()
+        },
         "normal",
         "Text",
     );
@@ -303,7 +347,11 @@ fn selecting_all_help_bindings_excludes_group_headings() {
     let mut help = Help::new(
         &registry.binding_catalog(),
         &registry.keymap,
-        &["global", "text", "project/custom"],
+        CommandContext {
+            scopes: &["global", "text", "project/custom"],
+            buffer_kind: None,
+            ..Default::default()
+        },
         "normal",
         "Text",
     );

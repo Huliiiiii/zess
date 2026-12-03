@@ -147,9 +147,10 @@ impl<H> Registry<H> {
         &mut self,
         id: &str,
         description: &str,
+        scope: crate::CommandScope,
         implementation: CommandImplementation<H>,
     ) {
-        self.register_action(id, description, implementation);
+        self.register_action(id, description, scope, implementation);
         self.register_command_line(id, id);
     }
 
@@ -157,11 +158,11 @@ impl<H> Registry<H> {
         &mut self,
         id: &str,
         description: &str,
+        scope: crate::CommandScope,
         implementation: CommandImplementation<H>,
     ) {
         self.command_revision += 1;
-        self.catalog
-            .register_action(id, description, implementation.required_buffer_kind());
+        self.catalog.register_action(id, description, scope);
         self.commands.insert(id.to_owned(), implementation);
     }
 
@@ -367,18 +368,37 @@ impl<H> PluginRegistrar for Registry<H> {
         self.register_buffer(kind, BufferBackend::Native(backend));
     }
 
-    fn command(&mut self, name: &str, description: &str, request: HostRequest) {
-        self.register_command(name, description, CommandImplementation::Request(request));
+    fn command(
+        &mut self,
+        name: &str,
+        description: &str,
+        scope: crate::CommandScope,
+        request: HostRequest,
+    ) {
+        self.register_command(
+            name,
+            description,
+            scope,
+            CommandImplementation::Request(request),
+        );
     }
 
     fn command_alias(&mut self, alias: &str, name: &str) {
         self.register_command_alias(alias, name);
     }
 
-    fn buffer_command(&mut self, name: &str, description: &str, kind: &str, event: &str) {
+    fn scoped_buffer_command(
+        &mut self,
+        name: &str,
+        description: &str,
+        scope: crate::CommandScope,
+        kind: &str,
+        event: &str,
+    ) {
         self.register_command(
             name,
             description,
+            scope,
             CommandImplementation::BufferEvent {
                 kind: kind.into(),
                 event: event.into(),

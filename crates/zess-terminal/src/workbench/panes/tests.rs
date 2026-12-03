@@ -55,7 +55,12 @@ fn a_scratch_is_kept_when_a_pane_split_during_the_open_still_displays_it() {
         ..Default::default()
     };
     let mut registry = Registry::<()>::default();
-    registry.register_action("new", "New scratch", CommandImplementation::Native);
+    registry.register_action(
+        "new",
+        "New scratch",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     registry.binding("global", "normal", &["n"], "new");
     workbench.editor.set_catalog(registry.binding_catalog());
     let effects = workbench.apply_key("n", &state, 80).unwrap();
@@ -234,7 +239,12 @@ fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current
         ("prompt.submit", "prompt", "Enter"),
         ("prompt.cancel", "prompt", "Esc"),
     ] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry
             .keymap
             .map("global", mode, vec![key.into()], Some(command.into()));
@@ -300,6 +310,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
     registry.register_action(
         "prompt.submit",
         "Submit prompt",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     registry.keymap.map(
@@ -358,7 +369,12 @@ fn cancelling_a_page_minibuffer_preserves_the_filter() {
     let state = state();
     let mut registry = Registry::<()>::default();
     for (command, key) in [("prompt.cancel", "Esc"), ("prompt.toggle-regex", "C-r")] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry
             .keymap
             .map("global", "prompt", vec![key.into()], Some(command.into()));
@@ -436,6 +452,7 @@ fn a_late_confirmation_preserves_an_open_command_prompt() {
     registry.register_action(
         "command-prompt",
         "Command prompt",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     registry.keymap.map(
@@ -842,7 +859,12 @@ fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
     let state = state();
     let mut registry = Registry::<()>::default();
     for command in ["text.insert", "buffer-next", "quit"] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     let mut workbench = open_document(&state);
     workbench.editor.set_catalog(registry.binding_catalog());
@@ -879,7 +901,12 @@ fn interrupting_a_counted_command_clears_its_count_and_register() {
         "vsplit",
         "focus-next",
     ] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     registry.binding("text", "select", &["l"], "text.move-right");
     registry.binding("global", "select", &[":"], "command-prompt");
@@ -983,7 +1010,12 @@ fn write_quit_keeps_its_pane_open_with_later_local_edits() {
         "write-quit",
         "text.insert",
     ] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
 
     for replay in [false, true] {
@@ -1089,7 +1121,12 @@ fn write_quit_closes_its_pane_after_earlier_saves_fail(tc: TestCase) {
     let mut workbench = open_document(&state);
     let mut registry = Registry::<()>::default();
     for command in ["vsplit", "focus-next", "write", "write-quit"] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     workbench.editor.set_catalog(registry.binding_catalog());
     assert_eq!(
@@ -1211,7 +1248,12 @@ fn a_clipboard_reply_after_the_document_closes_leaves_the_replacement_untouched(
 fn closing_the_document_dismisses_its_search_prompt() {
     let mut registry = Registry::<()>::default();
     for command in ["help", "help.close"] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     registry.binding("global", "prompt", &["F1"], "help");
     registry.binding("help", "normal", &["q"], "help.close");
@@ -1368,6 +1410,7 @@ fn gd_opens_the_definition_buffer_at_the_target_character_when_supported() {
     registry.register_action(
         definition,
         "Go to definition",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     registry.binding(scope, "normal", &["g", "d"], definition);

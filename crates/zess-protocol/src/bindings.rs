@@ -1,4 +1,4 @@
 pub use zess_plugin::{
-    BindingCatalog, BindingCommand, CommandCatalog, CommandInfo, CommandLineEntry, HostRequest,
-    KeyResolution, KeyState, Keymap, ResolvedBinding,
+    BindingCatalog, BindingCommand, CommandCatalog, CommandContext, CommandInfo, CommandLineEntry,
+    CommandScope, CommandSurface, HostRequest, KeyResolution, KeyState, Keymap, ResolvedBinding,
 };

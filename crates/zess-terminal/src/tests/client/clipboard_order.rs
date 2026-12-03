@@ -136,7 +136,12 @@ fn local_editor_and_server_share_the_windows_primary_selection() {
         ("p", "text.paste-after"),
         ("y", "text.yank"),
     ] {
-        registry.register_action(command, "", CommandImplementation::Native);
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry.binding("text", "normal", &[key], command);
     }
     let mut state = view_state(
