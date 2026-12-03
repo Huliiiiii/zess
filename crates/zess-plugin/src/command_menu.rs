@@ -167,7 +167,11 @@ fn completion_candidates(
             let score =
                 pattern.indices(Utf32Str::new(name, &mut buffer), &mut matcher, &mut matches)?;
             Some((
-                (name != argument, Reverse(score)),
+                (
+                    name != argument,
+                    !name.starts_with(argument),
+                    Reverse(score),
+                ),
                 CommandCandidate {
                     name: name.clone(),
                     description: command.description.clone(),
@@ -240,8 +244,18 @@ pub fn complete_command(
         }
         CompletionDirection::Next | CompletionDirection::Previous => 1,
     };
+    let first = &candidates[0];
+    let argument = prefix[first.replace_from..].trim_end();
     let current = completion.as_ref().map_or(0, |selection| selection.index);
     let index = match direction {
+        CompletionDirection::Next
+            if completion.is_none()
+                && first.replace_from != 0
+                && !argument.is_empty()
+                && first.name.starts_with(argument) =>
+        {
+            0
+        }
         CompletionDirection::Previous | CompletionDirection::Up => {
             (current + candidates.len() - steps % candidates.len()) % candidates.len()
         }
