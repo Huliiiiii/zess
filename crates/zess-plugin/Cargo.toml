@@ -7,6 +7,7 @@ edition.workspace = true
 zess-filter.workspace = true
 zess-git.workspace = true
 anyhow.workspace = true
+icu_collator.workspace = true
 nucleo-matcher.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true

@@ -1,7 +1,33 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
+
+use icu_collator::{
+    Collator, CollatorBorrowed, CollatorPreferences,
+    options::{CollatorOptions, Strength},
+    preferences::CollationNumericOrdering,
+};
 
 use serde::{Deserialize, Serialize};
 use zess_ui::{DisplayRow, tree_disclosure};
+
+/// Orders displayed names and relative paths consistently across locales.
+pub fn compare_file_paths(left: &str, right: &str) -> Ordering {
+    static COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
+        let mut preferences = CollatorPreferences::default();
+        preferences.numeric_ordering = Some(CollationNumericOrdering::True);
+        let mut options = CollatorOptions::default();
+        options.strength = Some(Strength::Secondary);
+        Collator::try_new(preferences, options)
+            .expect("compiled ICU data includes the root collator")
+    });
+    COLLATOR
+        .compare(left, right)
+        .then_with(|| left.chars().count().cmp(&right.chars().count()))
+        .then_with(|| left.cmp(right))
+}
 
 pub fn file_tree_parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)

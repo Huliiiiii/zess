@@ -17,6 +17,7 @@ hegel = { package = "hegeltest", version = "0.50.3", features = ["static-engine"
 globset = "0.4.21"
 regex = "1.13.1"
 ignore = "0.4.33"
+icu_collator = "2.4.0"
 notify = "8.2.1"
 nucleo-matcher = "0.3.1"
 serde = { version = "1.0.229", features = ["derive"] }
