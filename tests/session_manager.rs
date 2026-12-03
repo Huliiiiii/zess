@@ -1129,6 +1129,12 @@ fn multiple_sessions_remain_visible_when_one_has_an_incompatible_protocol() {
 #[test]
 fn cancelling_a_force_stop_wait_does_not_signal_the_daemon() {
     let server = Server::new();
+    // Resolve the build ID before timing the handshake.
+    // Development builds may hash the entire executable here.
+    server
+        .manager
+        .check_protocol(&VersionInfo::new("fixture-peer"))
+        .unwrap();
     let listener = NativeLocalIpc.bind(&server.endpoint).unwrap();
     let cancellation = CancellationToken::new();
     let manager = server
