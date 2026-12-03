@@ -588,6 +588,10 @@ pub enum CommandAction {
         path: String,
         line: usize,
     },
+    OpenFileReferences {
+        source_path: Option<String>,
+        references: Vec<String>,
+    },
     GotoDefinition {
         buffer_id: u64,
         row: usize,

@@ -4098,6 +4098,7 @@ dependencies = [
  "hegeltest",
  "helix-core",
  "helix-lsp-types",
+ "helix-stdx",
  "insta",
  "serde",
  "serde_json",

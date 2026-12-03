@@ -932,7 +932,8 @@ impl QueuedCommand {
             | CommandAction::ApplyPagePatch { .. }
             | CommandAction::StageWorktreeDeletion { .. }
             | CommandAction::PagePrompt { .. }
-            | CommandAction::OpenDocument { .. } => CommandScope::Independent,
+            | CommandAction::OpenDocument { .. }
+            | CommandAction::OpenFileReferences { .. } => CommandScope::Independent,
         }
     }
 }
@@ -2377,6 +2378,7 @@ fn run_client<C: Clipboard>(
                 }
                 workbench::Effect::OpenDocument { .. }
                 | workbench::Effect::OpenComparisonSource { .. }
+                | workbench::Effect::OpenFileReferences { .. }
                     if !synchronized =>
                 {
                     ui.notice = Some("Workspace unavailable; command was not submitted".into());
@@ -2403,6 +2405,24 @@ fn run_client<C: Clipboard>(
                             source_buffer_id: source.buffer_id,
                             path,
                             line,
+                        },
+                        completion: OperationCompletion::DocumentLocationOpened { source },
+                    });
+                }
+                workbench::Effect::OpenFileReferences {
+                    source,
+                    source_path,
+                    references,
+                } => {
+                    ui.commands.push_back(QueuedCommand {
+                        interaction,
+                        server_instance: ledger
+                            .server_instance
+                            .clone()
+                            .context("command before attach")?,
+                        action: CommandAction::OpenFileReferences {
+                            source_path,
+                            references,
                         },
                         completion: OperationCompletion::DocumentLocationOpened { source },
                     });

@@ -334,6 +334,18 @@ impl Workbench {
         Some((comparison.active_baseline()?, comparison.pane))
     }
 
+    pub(super) fn git_file_reference_path(&self) -> Option<&str> {
+        if !self.active_git_comparison() {
+            return None;
+        }
+        let editor = self.git.as_ref()?.active_editor()?;
+        let (_, target) = editor.target()?;
+        if editor.active_baseline().is_some() {
+            return Some(target.original_path.as_deref().unwrap_or(&target.path));
+        }
+        Some(&target.path)
+    }
+
     pub(super) fn active_git_baseline_mut(
         &mut self,
     ) -> Option<(&mut zess_text::TextBuffer, DocumentPane)> {
