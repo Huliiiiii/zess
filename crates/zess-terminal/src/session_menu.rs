@@ -2,10 +2,11 @@ use std::{collections::HashMap, time::Instant};
 
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use zess_filter::{Case, Filter, Query};
 use zess_plugin::{BindingCatalog, CommandCount};
-use zess_protocol::SessionId;
-use zess_ui::{DisplayRow, Frame, MouseEvent, TextStyle};
+use zess_ui::{DisplayCell, DisplayRow, Frame, MouseEvent, Span, TextStyle, fit, fitting_prefix};
 
 use crate::{
     ClickTracker, ConnectionFactory, ConnectionPage, EVENT_POLL_INTERVAL, TerminalIo,
@@ -20,15 +21,78 @@ use crate::{
 const KIND: &str = "session-manager";
 const SCOPES: &[&str] = &["global", "data", KIND];
 const OPEN: &str = "session.manager.attach";
+const CREATE: &str = "session.manager.create";
+const FILTER: &str = "data.filter";
 
 pub struct SessionMenuEntry {
-    pub id: SessionId,
-    pub label: String,
+    /// Stable selection identity assigned by the menu provider.
+    pub id: String,
+    pub name: Option<String>,
+    pub workspace: String,
+    pub host: String,
+    pub current: bool,
+    pub dirty: bool,
+    pub attached: bool,
+    pub stale: bool,
+}
+
+impl SessionMenuEntry {
+    fn state_labels(&self) -> impl Iterator<Item = &'static str> {
+        let labels = if self.stale {
+            [Some("cached"), None, None]
+        } else {
+            [
+                self.current.then_some("current"),
+                self.dirty.then_some("unsaved"),
+                (self.attached && !self.current).then_some("attached"),
+            ]
+        };
+        labels.into_iter().flatten()
+    }
+
+    fn matches(&self, filter: &Filter) -> bool {
+        [
+            self.name.as_deref(),
+            Some(&self.workspace),
+            Some(&self.host),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| filter.is_match(field))
+            || self.state_labels().any(|label| filter.is_match(label))
+    }
+}
+
+fn session_field(text: &str, width: usize) -> String {
+    if text.width() <= width || width == 0 {
+        return fit(text, width);
+    }
+    let (end, _) = fitting_prefix(std::iter::once(text), width - 1);
+    fit(&format!("{}…", &text[..end]), width)
+}
+
+fn workspace_label(path: &str, width: usize) -> String {
+    if path.width() <= width {
+        return path.to_owned();
+    }
+    let Some(width) = width.checked_sub(1) else {
+        return String::new();
+    };
+    let mut remaining = width;
+    let mut start = path.len();
+    for (index, grapheme) in path.grapheme_indices(true).rev() {
+        let Some(space) = remaining.checked_sub(grapheme.width()) else {
+            break;
+        };
+        remaining = space;
+        start = index;
+    }
+    format!("…{}", &path[start..])
 }
 
 pub struct SessionMenuEntries {
     pub rows: Vec<SessionMenuEntry>,
-    pub preferred: Option<SessionId>,
+    pub preferred: Option<String>,
 }
 
 pub enum SessionMenuCommand<'a> {
@@ -58,7 +122,7 @@ pub trait SessionMenu {
     fn command(
         &mut self,
         command: SessionMenuCommand<'_>,
-        selected: Option<&SessionId>,
+        selected: Option<&str>,
     ) -> Result<SessionMenuAction>;
     fn connection_prompt(&mut self) -> Option<&mut ConnectionPage> {
         None
@@ -77,6 +141,7 @@ pub(super) struct SessionManagerLayer {
     editor: ClientEditor,
     statuslines: Statuslines,
     rows: Vec<SessionMenuEntry>,
+    width: usize,
     count: CommandCount,
     filter: Filter,
     prompt: Option<Prompt>,
@@ -88,29 +153,155 @@ impl SessionManagerLayer {
         editor.set_catalog(catalog);
         Self {
             menu,
-            pages: Pages::local_items(KIND, "Zess Session Manager", OPEN),
+            pages: Pages::local_items(KIND, "Session Manager", OPEN),
             editor,
             statuslines: Statuslines::default(),
             rows: Vec::new(),
+            width: 0,
             count: CommandCount::default(),
             filter: Filter::default(),
             prompt: None,
         }
     }
 
-    fn publish(&mut self, preferred: Option<&SessionId>) {
+    fn publish(&mut self, preferred: Option<&str>) {
+        let host_width = self
+            .rows
+            .iter()
+            .map(|row| row.host.width())
+            .max()
+            .unwrap_or_default();
+        let name_width = self
+            .rows
+            .iter()
+            .filter_map(|row| row.name.as_deref())
+            .map(UnicodeWidthStr::width)
+            .max()
+            .unwrap_or_default();
+        let state_width = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.state_labels()
+                    .map(|label| label.len() + 1)
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or_default();
+        let state_column = state_width > 0 && state_width < self.width / 2;
+        let workspace_end = if state_column {
+            self.width - state_width - 1
+        } else {
+            self.width
+        };
+        let identity_end = if state_column {
+            workspace_end
+        } else {
+            self.width - state_width.min(self.width / 2)
+        };
+        let identity_fields = usize::from(host_width > 0) + usize::from(name_width > 0);
+        let gap = if host_width + name_width + identity_fields * 2 + 8 <= identity_end {
+            "  "
+        } else {
+            " "
+        };
+        let identity_width = identity_end.saturating_sub(identity_fields * gap.len() + 1);
+        let host_width =
+            host_width.min((identity_width / 2).max(identity_width.saturating_sub(name_width)));
+        let name_width = name_width.min(identity_width - host_width);
         let rows = self
             .rows
             .iter()
-            .filter(|row| self.filter.is_match(&row.label))
-            .map(|row| DisplayRow {
-                id: row.id.0.clone(),
-                text: row.label.clone(),
-                ..DisplayRow::default()
+            .filter(|row| row.matches(&self.filter))
+            .map(|row| {
+                let mut text = String::new();
+                if host_width > 0 {
+                    text.push_str(&session_field(&row.host, host_width));
+                    text.push_str(gap);
+                }
+                if name_width > 0 {
+                    text.push_str(&session_field(
+                        row.name.as_deref().unwrap_or(""),
+                        name_width,
+                    ));
+                    text.push_str(gap);
+                }
+                let states = row.state_labels().collect::<Vec<_>>().join(" ");
+                let mut cells = Vec::new();
+                if state_column {
+                    cells.push(DisplayCell {
+                        spans: vec![Span {
+                            base_style: None,
+                            style: String::new(),
+                            text: states,
+                        }],
+                    });
+                } else if !states.is_empty() {
+                    text.push_str(&states);
+                    text.push_str("  ");
+                }
+                let workspace_width = workspace_end.saturating_sub(text.width());
+                text.push_str(&workspace_label(&row.workspace, workspace_width));
+                DisplayRow {
+                    id: row.id.clone(),
+                    text,
+                    cells,
+                    ..DisplayRow::default()
+                }
             })
             .collect();
-        self.pages
-            .publish_local_items(rows, preferred.map(|id| id.0.as_str()));
+        self.pages.publish_local_items(rows, preferred);
+    }
+
+    fn status(&self) -> String {
+        let status = self.menu.status();
+        if !status.is_empty() {
+            return status.into();
+        }
+        let selected = self.pages.primary_item();
+        let mut status = if self.rows.is_empty() {
+            "No sessions".into()
+        } else if selected.is_none() {
+            "No matching sessions".into()
+        } else {
+            String::new()
+        };
+        let context = KeyContext {
+            scopes: SCOPES,
+            mode: self.pages.mode().unwrap_or("normal"),
+            command_buffer_kind: None,
+        };
+        let (command, label) = match self
+            .rows
+            .iter()
+            .find(|row| Some(row.id.as_str()) == selected)
+        {
+            Some(row) if !row.current => (OPEN, "switch"),
+            Some(_) => (CREATE, "create"),
+            None if self.rows.is_empty() => (CREATE, "create"),
+            None => (FILTER, "edit filter"),
+        };
+        let mut append = |text: &str| {
+            if status.is_empty() {
+                status.push_str(text);
+            } else if status.width() + 2 + text.width() <= self.width {
+                status.push_str("  ");
+                status.push_str(text);
+            }
+        };
+        if let Some(key) = self.editor.command_key(&context, command) {
+            append(&format!("{key} {label}"));
+        }
+        if !self.filter.is_empty() {
+            append(&format!("Filter: {}", self.filter.query().text));
+        }
+        if command != FILTER
+            && !self.rows.is_empty()
+            && let Some(key) = self.editor.command_key(&context, FILTER)
+        {
+            append(&format!("{key} filter"));
+        }
+        status
     }
 
     pub(super) fn frame(
@@ -121,25 +312,19 @@ impl SessionManagerLayer {
         mouse: bool,
     ) -> Frame {
         self.pages.resize(width, self.editor.source_height(height));
+        let width_changed = self.width != usize::from(width);
+        self.width = usize::from(width);
         if let Some(update) = self.menu.update() {
-            let preferred = update.preferred;
             self.rows = update.rows;
-            self.publish(preferred.as_ref());
+            self.publish(update.preferred.as_deref());
+        } else if width_changed {
+            self.publish(None);
         }
-        let status = self.menu.status();
         let mut frame = Frame {
             width,
             height: self.editor.source_height(height),
             styles,
-            status: if !status.is_empty() {
-                status.into()
-            } else if self.rows.is_empty() {
-                "No sessions".into()
-            } else if self.pages.primary_item().is_none() {
-                "No matching sessions".into()
-            } else {
-                String::new()
-            },
+            status: self.status(),
             mouse_enabled: mouse,
             ..Frame::default()
         };
@@ -164,12 +349,7 @@ impl SessionManagerLayer {
     }
 
     fn menu_command(&mut self, command: SessionMenuCommand<'_>) -> Result<SessionMenuAction> {
-        let selected = self.pages.primary_item();
-        let selected = self
-            .rows
-            .iter()
-            .find(|row| Some(row.id.0.as_str()) == selected);
-        let action = self.menu.command(command, selected.map(|row| &row.id))?;
+        let action = self.menu.command(command, self.pages.primary_item())?;
         if let SessionMenuAction::Prompt {
             label,
             text,
@@ -238,7 +418,7 @@ impl SessionManagerLayer {
         let count = std::mem::take(&mut self.count).value().unwrap_or(1);
         let command = match name {
             "quit" if typed => return Ok(SessionMenuAction::Close),
-            "data.filter" => {
+            FILTER => {
                 self.prompt = Some(Prompt::Filter(self.filter.clone()));
                 let query = self.filter.query();
                 self.editor.open_prompt(
@@ -250,7 +430,7 @@ impl SessionManagerLayer {
                 return Ok(SessionMenuAction::Continue);
             }
             OPEN | "session-manager.attach" => SessionMenuCommand::Attach,
-            "session.manager.create" | "session-manager.create" => SessionMenuCommand::Create,
+            CREATE | "session-manager.create" => SessionMenuCommand::Create,
             "session.manager.stop" | "session-manager.stop" => SessionMenuCommand::Stop,
             "session.manager.restart" | "session-manager.restart" => SessionMenuCommand::Restart,
             "data.refresh" => SessionMenuCommand::Refresh,

@@ -114,6 +114,7 @@ pub struct SshTarget {
     pub cancellation: Option<CancellationToken>,
     pub progress: Option<Arc<dyn ProgressReporter>>,
     pub askpass: Option<AskpassConfig>,
+    pub request_deadline: Option<Instant>,
     pub(crate) bootstrap_cache: Option<PathBuf>,
 }
 
@@ -129,6 +130,7 @@ impl SshTarget {
             cancellation: None,
             progress: None,
             askpass: None,
+            request_deadline: None,
             bootstrap_cache: None,
         }
     }
@@ -629,8 +631,9 @@ pub(crate) struct Deadline<'a> {
 
 impl<'a> Deadline<'a> {
     pub(crate) fn new(target: &'a SshTarget) -> Self {
+        let default = Instant::now() + Duration::from_secs(120);
         Self {
-            expires: Instant::now() + Duration::from_secs(120),
+            expires: target.request_deadline.unwrap_or(default).min(default),
             cancellation: target.cancellation.as_ref(),
         }
     }

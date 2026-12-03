@@ -149,6 +149,15 @@ pub enum ProxyOperation {
         target: StopTarget,
         force: bool,
     },
+    StopInstance {
+        endpoint: String,
+        session_id: zess_protocol::SessionId,
+    },
+    RestartInstance {
+        endpoint: String,
+        session_id: zess_protocol::SessionId,
+        config: Option<String>,
+    },
     Status,
 }
 

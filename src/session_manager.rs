@@ -1,12 +1,18 @@
 use std::{
-    io::{IsTerminal, stdin, stdout},
+    collections::BTreeMap,
+    fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{BufReader, IsTerminal, stdin, stdout},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
-use zess_ipc::{LocalIpc, SocketPath, WakeSignal};
+use serde::{Deserialize, Serialize};
+use zess_ipc::{LocalIpc, NativeLocalIpc, SocketPath, WakeSignal};
+use zess_platform::{NativePlatform, Platform};
 use zess_protocol::SessionId;
+use zess_remote::SshTarget;
 use zess_terminal::{
     ConnectionContext, ConnectionFactory, ConnectionPage, ConnectionTask, CrosstermTerminal,
     SessionMenu, SessionMenuAction, SessionMenuCommand, SessionMenuEntries, SessionMenuEntry,
@@ -19,8 +25,88 @@ use crate::{
     server::{SessionInfo, SessionManager, SessionTarget},
 };
 
+const LOCAL: &str = "local";
+
+#[derive(Hash, Serialize, Deserialize)]
+struct RemoteRoute {
+    host: String,
+    user: Option<String>,
+    port: Option<u16>,
+    identity_file: Option<PathBuf>,
+    config_file: Option<PathBuf>,
+    jump_host: Option<String>,
+}
+
+impl From<&SshTarget> for RemoteRoute {
+    fn from(target: &SshTarget) -> Self {
+        Self {
+            host: target.host.clone(),
+            user: target.user.clone(),
+            port: target.port,
+            identity_file: target.identity_file.clone(),
+            config_file: target.config_file.clone(),
+            jump_host: target.jump_host.clone(),
+        }
+    }
+}
+
+impl RemoteRoute {
+    fn source(&self) -> String {
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        format!("ssh-{:016x}", hash.finish())
+    }
+
+    fn into_target(self) -> SshTarget {
+        let mut target = SshTarget::new(self.host);
+        target.user = self.user;
+        target.port = self.port;
+        target.identity_file = self.identity_file;
+        target.config_file = self.config_file;
+        target.jump_host = self.jump_host;
+        target
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RemoteHistory {
+    route: RemoteRoute,
+    sessions: Vec<SessionInfo>,
+}
+
+fn history_directory() -> Option<PathBuf> {
+    Some(
+        NativePlatform
+            .user_dirs()
+            .ok()?
+            .cache
+            .join("zess/session-manager"),
+    )
+}
+
+pub(crate) fn remote_source(target: &SshTarget) -> String {
+    RemoteRoute::from(target).source()
+}
+
+pub(crate) fn remember_remote(target: &SshTarget, sessions: Vec<SessionInfo>) {
+    let Some(directory) = history_directory() else {
+        return;
+    };
+    let result = (|| -> Result<()> {
+        let route = RemoteRoute::from(target);
+        let destination = directory.join(format!("{}.json", route.source()));
+        fs::create_dir_all(&directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(file.as_file_mut(), &RemoteHistory { route, sessions })?;
+        file.persist(destination)?;
+        Ok(())
+    })();
+    // History is a best-effort cache. The live connection can be used independently.
+    let _ = result;
+}
+
 #[derive(Clone)]
-pub(crate) enum Target {
+enum Target {
     Local {
         manager: SessionManager,
         config: Option<PathBuf>,
@@ -34,8 +120,26 @@ pub(crate) enum Target {
 }
 
 impl Target {
-    fn supports_session_change(&self) -> bool {
-        matches!(self, Self::Local { .. })
+    fn name(&self) -> String {
+        match self {
+            Self::Local { .. } => "Local".to_owned(),
+            Self::Remote { options, .. } => {
+                let target = &options.target;
+                let host = if target.port.is_some() && target.host.contains(':') {
+                    format!("[{}]", target.host)
+                } else {
+                    target.host.clone()
+                };
+                let address = match &target.user {
+                    Some(user) => format!("{user}@{host}"),
+                    None => host,
+                };
+                match target.port {
+                    Some(port) => format!("{address}:{port}"),
+                    None => address,
+                }
+            }
+        }
     }
 
     fn attach(&self, session: &SessionInfo) -> Box<dyn ConnectionFactory> {
@@ -62,6 +166,71 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
+struct Source {
+    target: Target,
+    sessions: Vec<SessionInfo>,
+    stale: bool,
+}
+
+impl Source {
+    fn new(target: Target) -> Self {
+        Self {
+            target,
+            sessions: Vec::new(),
+            stale: true,
+        }
+    }
+}
+
+fn remote_history() -> BTreeMap<String, Source> {
+    let Some(directory) = history_directory() else {
+        return BTreeMap::new();
+    };
+    let Ok(entries) = fs::read_dir(directory) else {
+        return BTreeMap::new();
+    };
+    let Ok(program) = NativePlatform.current_exe() else {
+        return BTreeMap::new();
+    };
+    let mut sources = BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        let Ok(RemoteHistory { route, sessions }) = serde_json::from_reader(BufReader::new(file))
+        else {
+            continue;
+        };
+        let source = route.source();
+        let Ok(options) = crate::remote_options(route.into_target()) else {
+            continue;
+        };
+        sources.insert(
+            source,
+            Source {
+                target: Target::Remote {
+                    options,
+                    config: None,
+                    ipc: Arc::new(NativeLocalIpc),
+                    program: program.clone(),
+                },
+                sessions,
+                stale: true,
+            },
+        );
+    }
+    sources
+}
+
+fn row_id(source: &str, session: &SessionId) -> String {
+    format!("{source}:{}", session.0)
+}
+
 #[derive(Clone, Copy)]
 enum SessionChange {
     Stop,
@@ -69,39 +238,54 @@ enum SessionChange {
 }
 
 enum Operation {
-    Refresh,
+    Open {
+        current_source: String,
+    },
+    Refresh {
+        source: String,
+    },
     Create {
+        source: String,
         workspace: PathBuf,
         name: String,
     },
     Change {
+        source: String,
         action: SessionChange,
-        endpoint: String,
-        id: SessionId,
+        session: SessionInfo,
     },
 }
 
 impl Operation {
+    fn source(&self) -> &str {
+        match self {
+            Self::Open { .. } => LOCAL,
+            Self::Refresh { source }
+            | Self::Create { source, .. }
+            | Self::Change { source, .. } => source,
+        }
+    }
+
     fn perform_local(
-        self,
+        &self,
         manager: &SessionManager,
         config: Option<&Path>,
     ) -> Result<Option<SessionId>> {
         match self {
-            Self::Refresh => Ok(None),
-            Self::Create { workspace, name } => {
+            Self::Open { .. } | Self::Refresh { .. } => Ok(None),
+            Self::Create {
+                workspace, name, ..
+            } => {
                 let name = (!name.is_empty()).then_some(name.as_str());
-                let session = manager.create(&workspace, config, &[], name)?;
+                let session = manager.create(workspace, config, &[], name)?;
                 Ok(Some(session.session_id))
             }
             Self::Change {
-                action,
-                endpoint,
-                id,
+                action, session, ..
             } => {
                 let target = SessionTarget::Instance {
-                    endpoint: SocketPath::from(PathBuf::from(endpoint)),
-                    id,
+                    endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),
+                    id: session.session_id.clone(),
                 };
                 match action {
                     SessionChange::Stop => {
@@ -118,106 +302,191 @@ impl Operation {
     }
 
     fn perform_remote(
-        self,
+        &self,
         options: &RemoteOptions,
         config: Option<String>,
     ) -> Result<Option<SessionId>> {
         match self {
-            Self::Refresh => Ok(None),
-            Self::Create { workspace, name } => {
+            Self::Open { .. } | Self::Refresh { .. } => Ok(None),
+            Self::Create {
+                workspace, name, ..
+            } => {
                 let session = options.create(
-                    crate::remote::path_string(&workspace)?,
+                    crate::remote::path_string(workspace)?,
                     config,
                     Vec::new(),
-                    (!name.is_empty()).then_some(name),
+                    (!name.is_empty()).then(|| name.clone()),
                 )?;
                 Ok(Some(session.session_id))
             }
-            Self::Change { .. } => {
-                anyhow::bail!("Stopping or restarting a session requires a local manager")
-            }
+            Self::Change {
+                action, session, ..
+            } => match action {
+                SessionChange::Stop => {
+                    options.stop_instance(session)?;
+                    Ok(None)
+                }
+                SessionChange::Restart => {
+                    Ok(Some(options.restart_instance(session, config)?.session_id))
+                }
+            },
         }
     }
 
-    fn perform(self, target: Target, context: &ConnectionContext) -> Result<Completion> {
-        Ok(match target {
-            Target::Local { manager, config } => {
-                let manager = manager.with_cancellation(context.cancellation().clone());
-                let operation = self.perform_local(&manager, config.as_deref());
-                let sessions = manager.entries();
-                Completion {
-                    operation,
-                    sessions,
+    fn perform(
+        self,
+        mut sources: BTreeMap<String, Source>,
+        context: &ConnectionContext,
+    ) -> Completion {
+        if matches!(self, Self::Open { .. }) {
+            for (key, cached) in remote_history() {
+                let source = sources
+                    .entry(key)
+                    .or_insert_with(|| Source::new(cached.target));
+                source.sessions = cached.sessions;
+            }
+        }
+
+        let mut preferred = None;
+        let mut errors = Vec::new();
+        for (key, source) in &mut sources {
+            let selected = key == self.source();
+            let refresh = match &source.target {
+                Target::Local { manager, config } => {
+                    let manager = manager
+                        .clone()
+                        .with_cancellation(context.cancellation().clone());
+                    if selected {
+                        match self.perform_local(&manager, config.as_deref()) {
+                            Ok(id) => preferred = id.map(|id| row_id(key, &id)),
+                            Err(error) => errors.push(format!("{error:#}")),
+                        }
+                    }
+                    manager.entries()
+                }
+                Target::Remote {
+                    options,
+                    config,
+                    ipc,
+                    program,
+                } if selected => {
+                    match options.with_connection_context(ipc.clone(), program.clone(), context) {
+                        Ok((options, _broker)) => {
+                            match self.perform_remote(&options, config.clone()) {
+                                Ok(id) => preferred = id.map(|id| row_id(key, &id)),
+                                Err(error) => errors.push(format!("{error:#}")),
+                            }
+                            options.sessions()
+                        }
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                Target::Remote {
+                    options,
+                    ipc,
+                    program,
+                    ..
+                } if matches!(&self, Self::Open { current_source } if key == current_source) => {
+                    let mut options = options.clone();
+                    options.target.cancellation = Some(context.cancellation().clone());
+                    options.existing_sessions(ipc.clone(), program)
+                }
+                Target::Remote { .. } => continue,
+            };
+            match refresh {
+                Ok(sessions) => {
+                    source.sessions = sessions;
+                    source.stale = false;
+                }
+                Err(error) => {
+                    source.stale = true;
+                    if selected || key == LOCAL {
+                        let name = source.target.name();
+                        errors.push(format!("Could not refresh {name}: {error:#}"));
+                    }
                 }
             }
-            Target::Remote {
-                options,
-                config,
-                ipc,
-                program,
-            } => {
-                let (options, _broker) = options.with_connection_context(ipc, program, context)?;
-                let operation = self.perform_remote(&options, config);
-                let sessions = options.sessions();
-                Completion {
-                    operation,
-                    sessions,
-                }
-            }
-        })
+        }
+        Completion {
+            sources,
+            preferred,
+            errors,
+        }
     }
 }
 
 struct Completion {
-    operation: Result<Option<SessionId>>,
-    sessions: Result<Vec<SessionInfo>>,
+    sources: BTreeMap<String, Source>,
+    preferred: Option<String>,
+    errors: Vec<String>,
 }
 
 enum State {
     Browsing,
     Working {
         label: &'static str,
-        task: ConnectionTask<Result<Completion>>,
+        task: ConnectionTask<Completion>,
         page: Box<ConnectionPage>,
     },
-    Workspace,
-    Name(PathBuf),
+    Workspace {
+        source: String,
+        default: PathBuf,
+    },
+    Name {
+        source: String,
+        workspace: PathBuf,
+    },
     Confirm(Operation),
 }
 
 struct SessionList {
-    target: Target,
+    targets: Arc<Mutex<BTreeMap<String, Target>>>,
+    sources: BTreeMap<String, Source>,
+    local_workspace: PathBuf,
     workspace: PathBuf,
-    current: Option<SessionId>,
+    current: Option<(String, SessionId)>,
+    current_source: String,
     wake: Arc<WakeSignal>,
-    entries: Vec<SessionInfo>,
     status: String,
     state: State,
 }
 
 impl SessionList {
     fn new(
-        target: Target,
+        targets: Arc<Mutex<BTreeMap<String, Target>>>,
+        local_workspace: PathBuf,
         workspace: PathBuf,
-        current: Option<SessionId>,
+        session: Option<&SessionId>,
+        current_source: String,
         wake: Arc<WakeSignal>,
     ) -> Result<Self> {
+        let sources = targets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, target)| (key.clone(), Source::new(target.clone())))
+            .collect();
+        let operation = Operation::Open {
+            current_source: current_source.clone(),
+        };
         let mut list = Self {
-            target,
+            targets,
+            sources,
+            local_workspace,
             workspace,
-            current,
+            current: session.map(|session| (current_source.clone(), session.clone())),
+            current_source,
             wake,
-            entries: Vec::new(),
             status: String::new(),
             state: State::Browsing,
         };
-        list.request(Operation::Refresh)?;
+        list.request(operation)?;
         Ok(list)
     }
 
     fn request(&mut self, operation: Operation) -> Result<()> {
         let label = match &operation {
-            Operation::Refresh => "Reading sessions…",
+            Operation::Open { .. } | Operation::Refresh { .. } => "Reading sessions…",
             Operation::Create { .. } => "Creating session…",
             Operation::Change {
                 action: SessionChange::Stop,
@@ -228,13 +497,15 @@ impl SessionList {
                 ..
             } => "Restarting session…",
         };
-        let target_name = match &self.target {
-            Target::Local { .. } => "zess".to_owned(),
-            Target::Remote { options, .. } => options.target.host.clone(),
-        };
-        let target = self.target.clone();
+        let target_name = self
+            .sources
+            .get(operation.source())
+            .context("Session host is no longer available")?
+            .target
+            .name();
+        let sources = self.sources.clone();
         let task = ConnectionTask::start(None, self.wake.clone(), move |context| {
-            operation.perform(target, context)
+            operation.perform(sources, context)
         })
         .context("start session management operation")?;
         self.status.clear();
@@ -244,6 +515,24 @@ impl SessionList {
             page: Box::new(ConnectionPage::new(target_name)),
         };
         Ok(())
+    }
+
+    fn is_current(&self, source: &str, id: &SessionId) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|(current_source, current_id)| {
+                current_source == source && current_id == id
+            })
+    }
+
+    fn selected(&self, selected: Option<&str>) -> Option<(&str, &Source, &SessionInfo)> {
+        let (key, id) = selected?.split_once(':')?;
+        let (key, source) = self.sources.get_key_value(key)?;
+        let session = source
+            .sessions
+            .iter()
+            .find(|session| session.session_id.0 == id)?;
+        Some((key, source, session))
     }
 }
 
@@ -256,53 +545,57 @@ impl SessionMenu for SessionList {
         let completion = task.finish()?;
         self.state = State::Browsing;
         let Completion {
-            operation,
-            sessions,
-        } = match completion.and_then(|result| result) {
+            sources,
+            preferred,
+            errors,
+        } = match completion {
             Ok(completion) => completion,
             Err(error) => {
                 self.status = format!("{error:#}");
                 return None;
             }
         };
-        let preferred = match operation {
-            Ok(preferred) => preferred,
-            Err(error) => {
-                self.status = format!("{error:#}");
-                None
+        if !errors.is_empty() {
+            self.status = errors.join(" · ");
+        }
+        {
+            let mut targets = self.targets.lock().unwrap();
+            for (key, source) in &sources {
+                targets
+                    .entry(key.clone())
+                    .or_insert_with(|| source.target.clone());
             }
-        };
-        let entries = match sessions {
-            Ok(entries) => entries,
-            Err(error) => {
-                if !self.status.is_empty() {
-                    self.status.push_str(" · ");
-                }
-                self.status
-                    .push_str(&format!("Could not refresh sessions: {error:#}"));
+        }
+        let preferred = preferred.or_else(|| {
+            if self
+                .sources
+                .values()
+                .any(|source| !source.sessions.is_empty())
+            {
                 return None;
             }
-        };
-        let preferred =
-            preferred.or_else(|| self.current.clone().filter(|_| self.entries.is_empty()));
-        self.entries = entries;
+            self.current.as_ref().map(|(key, id)| row_id(key, id))
+        });
+        self.sources = sources;
         let rows = self
-            .entries
+            .sources
             .iter()
-            .map(|entry| {
-                let name = entry.name.as_deref().unwrap_or("unnamed");
-                let attached = if self.current.as_ref() == Some(&entry.session_id) {
-                    "current"
-                } else if entry.attached {
-                    "attached"
-                } else {
-                    "detached"
-                };
-                let modified = if entry.modified { ", modified" } else { "" };
-                SessionMenuEntry {
-                    id: entry.session_id.clone(),
-                    label: format!("{name} [{attached}{modified}]  {}", entry.workspace),
-                }
+            .flat_map(|(key, source)| {
+                let host = source.target.name();
+                source
+                    .sessions
+                    .iter()
+                    .map(move |session| (key, source.stale, host.clone(), session))
+            })
+            .map(|(key, stale, host, session)| SessionMenuEntry {
+                id: row_id(key, &session.session_id),
+                name: session.name.clone(),
+                workspace: session.workspace.clone(),
+                host,
+                current: self.is_current(key, &session.session_id),
+                dirty: session.modified,
+                attached: session.attached,
+                stale,
             })
             .collect();
         Some(SessionMenuEntries { rows, preferred })
@@ -318,7 +611,7 @@ impl SessionMenu for SessionList {
     fn command(
         &mut self,
         command: SessionMenuCommand<'_>,
-        selected: Option<&SessionId>,
+        selected: Option<&str>,
     ) -> Result<SessionMenuAction> {
         if matches!(self.state, State::Working { .. }) {
             return Ok(SessionMenuAction::Continue);
@@ -326,20 +619,21 @@ impl SessionMenu for SessionList {
         match command {
             SessionMenuCommand::Submit(input) => {
                 match std::mem::replace(&mut self.state, State::Browsing) {
-                    State::Workspace => {
+                    State::Workspace { source, default } => {
                         let workspace = if input.is_empty() {
-                            self.workspace.clone()
+                            default
                         } else {
                             PathBuf::from(input)
                         };
-                        self.state = State::Name(workspace);
+                        self.state = State::Name { source, workspace };
                         return Ok(SessionMenuAction::Prompt {
                             label: "Name".into(),
                             text: String::new(),
                             confirm: false,
                         });
                     }
-                    State::Name(workspace) => self.request(Operation::Create {
+                    State::Name { source, workspace } => self.request(Operation::Create {
+                        source,
                         workspace,
                         name: input.to_owned(),
                     })?,
@@ -349,36 +643,62 @@ impl SessionMenu for SessionList {
             }
             SessionMenuCommand::Cancel => self.state = State::Browsing,
             SessionMenuCommand::Create => {
-                self.state = State::Workspace;
+                let source = self
+                    .selected(selected)
+                    .map(|(key, _, _)| key)
+                    .unwrap_or(&self.current_source);
+                let default = if source == self.current_source {
+                    self.workspace.clone()
+                } else if source == LOCAL {
+                    self.local_workspace.clone()
+                } else {
+                    PathBuf::from(".")
+                };
+                let Some(target) = self.sources.get(source) else {
+                    self.status = "Session host is no longer available".into();
+                    return Ok(SessionMenuAction::Continue);
+                };
+                let host = target.target.name();
+                let label = format!("Workspace on {host} [{}]", default.display());
+                self.state = State::Workspace {
+                    source: source.to_owned(),
+                    default,
+                };
                 return Ok(SessionMenuAction::Prompt {
-                    label: format!("Workspace [{}]", self.workspace.display()),
+                    label,
                     text: String::new(),
                     confirm: false,
                 });
             }
-            SessionMenuCommand::Refresh => self.request(Operation::Refresh)?,
+            SessionMenuCommand::Refresh => {
+                let source = self
+                    .selected(selected)
+                    .map(|(key, _, _)| key)
+                    .unwrap_or(&self.current_source);
+                self.request(Operation::Refresh {
+                    source: source.to_owned(),
+                })?;
+            }
             command @ (SessionMenuCommand::Attach
             | SessionMenuCommand::Stop
             | SessionMenuCommand::Restart) => {
-                let Some(entry) = self
-                    .entries
-                    .iter()
-                    .find(|entry| Some(&entry.session_id) == selected)
-                else {
+                let Some((key, source, session)) = self.selected(selected) else {
                     return Ok(SessionMenuAction::Continue);
                 };
                 if matches!(command, SessionMenuCommand::Attach) {
-                    if self.current.as_ref() != Some(&entry.session_id) {
-                        return Ok(SessionMenuAction::Switch(self.target.attach(entry)));
+                    if !self.is_current(key, &session.session_id) {
+                        return Ok(SessionMenuAction::Switch(source.target.attach(session)));
                     }
                     return Ok(SessionMenuAction::Continue);
                 }
-                if !self.target.supports_session_change() {
-                    return Ok(SessionMenuAction::Continue);
-                }
-                if self.current.as_ref() == Some(&entry.session_id) {
+                if self.is_current(key, &session.session_id) {
                     self.status =
                         "Switch sessions before stopping or restarting the current session".into();
+                    return Ok(SessionMenuAction::Continue);
+                }
+                if source.stale {
+                    self.status =
+                        "Refresh this host before stopping or restarting a session".into();
                     return Ok(SessionMenuAction::Continue);
                 }
                 let (action, label) = if matches!(command, SessionMenuCommand::Stop) {
@@ -390,9 +710,9 @@ impl SessionMenu for SessionList {
                     )
                 };
                 self.state = State::Confirm(Operation::Change {
+                    source: key.to_owned(),
                     action,
-                    endpoint: entry.endpoint.clone(),
-                    id: entry.session_id.clone(),
+                    session: session.clone(),
                 });
                 return Ok(SessionMenuAction::Prompt {
                     label: label.into(),
@@ -419,17 +739,72 @@ impl SessionMenu for SessionList {
     }
 }
 
-impl SessionMenuLauncher for Target {
+pub(crate) struct Launcher {
+    targets: Arc<Mutex<BTreeMap<String, Target>>>,
+    local_workspace: PathBuf,
+}
+
+impl Launcher {
+    pub(crate) fn local(
+        manager: SessionManager,
+        workspace: PathBuf,
+        config: Option<PathBuf>,
+    ) -> Self {
+        let local = Target::Local { manager, config };
+        Self {
+            targets: Arc::new(Mutex::new(BTreeMap::from([(LOCAL.to_owned(), local)]))),
+            local_workspace: workspace,
+        }
+    }
+
+    pub(crate) fn with_remote(
+        self,
+        options: RemoteOptions,
+        config: Option<String>,
+        ipc: Arc<dyn LocalIpc>,
+        program: PathBuf,
+    ) -> Self {
+        let key = remote_source(&options.target);
+        let target = Target::Remote {
+            options,
+            config,
+            ipc,
+            program,
+        };
+        self.targets.lock().unwrap().insert(key, target);
+        self
+    }
+
+    fn list(
+        &self,
+        session: Option<&SessionId>,
+        workspace: PathBuf,
+        source: Option<&str>,
+        wake: Arc<WakeSignal>,
+    ) -> Result<SessionList> {
+        SessionList::new(
+            self.targets.clone(),
+            self.local_workspace.clone(),
+            workspace,
+            session,
+            source.unwrap_or(LOCAL).to_owned(),
+            wake,
+        )
+    }
+}
+
+impl SessionMenuLauncher for Launcher {
     fn open(
         &self,
         session: &SessionId,
         workspace: &str,
+        source: Option<&str>,
         wake: Arc<WakeSignal>,
     ) -> Result<Box<dyn SessionMenu>> {
-        Ok(Box::new(SessionList::new(
-            self.clone(),
+        Ok(Box::new(self.list(
+            Some(session),
             PathBuf::from(workspace),
-            Some(session.clone()),
+            source,
             wake,
         )?))
     }
@@ -453,16 +828,11 @@ pub(crate) fn run(
             state.editor_options,
         )
     };
-    let target = Target::Local { manager, config };
+    let launcher = Launcher::local(manager, workspace.clone(), config);
     let mut attach_error: Option<anyhow::Error> = None;
     loop {
         let mut terminal = CrosstermTerminal::enter()?;
-        let mut list = SessionList::new(
-            target.clone(),
-            workspace.clone(),
-            None,
-            terminal.wake_signal(),
-        )?;
+        let mut list = launcher.list(None, workspace.clone(), None, terminal.wake_signal())?;
         if let Some(error) = attach_error.take() {
             list.status = format!("Could not attach: {error:#}");
         }
@@ -478,6 +848,6 @@ pub(crate) fn run(
             return Ok(());
         };
         drop(terminal);
-        attach_error = zess_terminal::run_with_session_menu(factory, &[], &target).err();
+        attach_error = zess_terminal::run_with_session_menu(factory, &[], &launcher).err();
     }
 }

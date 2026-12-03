@@ -110,6 +110,11 @@ pub trait ConnectionFactory: Send {
     fn display_target(&self) -> &str {
         "zess"
     }
+
+    /// The Session Manager source key for this connection, when it names a remote host.
+    fn session_menu_source(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Opens a session menu for the current attachment and its connection host.
@@ -118,6 +123,7 @@ pub trait SessionMenuLauncher {
         &self,
         session: &SessionId,
         workspace: &str,
+        source: Option<&str>,
         wake: Arc<WakeSignal>,
     ) -> Result<Box<dyn SessionMenu>>;
 }
@@ -132,6 +138,8 @@ pub trait ConnectionStream: Read + Write + Send {
     fn session_id(&self) -> Option<&zess_protocol::SessionId> {
         None
     }
+    /// Runs after the session has accepted this attachment.
+    fn attached(&mut self) {}
     fn take_attach_notice(&mut self) -> Option<String> {
         None
     }
@@ -2011,6 +2019,7 @@ fn run_client<C: Clipboard>(
                     if let Some(message) = terminal_focus.message() {
                         active.send(&message)?;
                     }
+                    active.stream.attached();
                     ui.notice = active.stream.take_attach_notice().or_else(|| {
                         if terminal_focus.is_remote() {
                             zess_text::HelixSyntaxProvider::shared()
@@ -2515,6 +2524,9 @@ fn run_client<C: Clipboard>(
                                 launcher.open(
                                     &state.session_id,
                                     &state.state.workspace_root,
+                                    factory
+                                        .as_ref()
+                                        .and_then(|factory| factory.session_menu_source()),
                                     wake.clone(),
                                 )
                             },

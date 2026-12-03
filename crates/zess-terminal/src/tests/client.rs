@@ -400,7 +400,7 @@ fn review_snapshot(revision: u64) -> ServerMessage {
 #[derive(Default)]
 struct ScriptedSessionMenu {
     published: bool,
-    selected: Arc<Mutex<Vec<SessionId>>>,
+    selected: Arc<Mutex<Vec<String>>>,
 }
 
 impl SessionMenuLauncher for ScriptedSessionMenu {
@@ -408,6 +408,7 @@ impl SessionMenuLauncher for ScriptedSessionMenu {
         &self,
         session: &SessionId,
         _: &str,
+        _: Option<&str>,
         _: Arc<WakeSignal>,
     ) -> Result<Box<dyn SessionMenu>> {
         assert_eq!(session.0, "session");
@@ -423,12 +424,24 @@ impl SessionMenu for ScriptedSessionMenu {
         Some(SessionMenuEntries {
             rows: vec![
                 SessionMenuEntry {
-                    id: SessionId("alpha-id".into()),
-                    label: "alpha".into(),
+                    id: "alpha-id".into(),
+                    name: Some("project".into()),
+                    workspace: "/workspace/alpha".into(),
+                    host: "local".into(),
+                    current: true,
+                    dirty: false,
+                    attached: true,
+                    stale: false,
                 },
                 SessionMenuEntry {
-                    id: SessionId("beta-id".into()),
-                    label: "beta".into(),
+                    id: "beta-id".into(),
+                    name: Some("project".into()),
+                    workspace: "/workspace/alpha".into(),
+                    host: "remote-beta".into(),
+                    current: false,
+                    dirty: true,
+                    attached: true,
+                    stale: true,
                 },
             ],
             preferred: None,
@@ -442,12 +455,12 @@ impl SessionMenu for ScriptedSessionMenu {
     fn command(
         &mut self,
         command: SessionMenuCommand<'_>,
-        selected: Option<&SessionId>,
+        selected: Option<&str>,
     ) -> Result<SessionMenuAction> {
         if matches!(command, SessionMenuCommand::Attach)
             && let Some(selected) = selected
         {
-            self.selected.lock().unwrap().push(selected.clone());
+            self.selected.lock().unwrap().push(selected.to_owned());
         }
         Ok(SessionMenuAction::Continue)
     }
@@ -468,12 +481,8 @@ fn session_menu_registry() -> Registry<()> {
         ("prompt.cancel", "global", "prompt", "Esc"),
         ("data.escape", "data", "normal", "Esc"),
         ("data.filter", "data", "normal", "/"),
-        (
-            "session.manager.attach",
-            "session-manager",
-            "normal",
-            "Enter",
-        ),
+        ("session.manager.attach", "session-manager", "normal", "a"),
+        ("session.manager.create", "session-manager", "normal", "c"),
     ] {
         registry.register_action(
             command,
@@ -626,11 +635,11 @@ fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
     let mut terminal = ScriptedTerminal {
         phase: Arc::default(),
         events: VecDeque::from([
-            key(KeyCode::Enter),
+            key(KeyCode::Char('a')),
             key(KeyCode::Char('/')),
             Some(Event::Paste("beta".into())),
             key(KeyCode::Enter),
-            key(KeyCode::Enter),
+            key(KeyCode::Char('a')),
             key(KeyCode::Char(':')),
             key(KeyCode::Char('q')),
             key(KeyCode::Enter),
@@ -652,10 +661,21 @@ fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
     )
     .unwrap();
     assert!(matches!(action, SessionMenuAction::Close));
-    assert_eq!(
-        *selected.lock().unwrap(),
-        [SessionId("alpha-id".into()), SessionId("beta-id".into())]
-    );
+    assert_eq!(*selected.lock().unwrap(), ["alpha-id", "beta-id"]);
+    let output = String::from_utf8_lossy(&terminal.output);
+    for field in [
+        "project",
+        "/workspace/alpha",
+        "remote-beta",
+        "current",
+        "cached",
+        "c create",
+        "a switch",
+    ] {
+        assert!(output.contains(field), "missing {field:?} in {output:?}");
+    }
+    assert!(!output.contains("unsaved"));
+    assert!(!output.contains("attached"));
 }
 
 #[test]

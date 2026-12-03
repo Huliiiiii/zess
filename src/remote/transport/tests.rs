@@ -28,7 +28,7 @@ fn close_if_idle_obeys_channel_reservations_and_transport_identity() -> Result<(
             instance: transport.instance,
         };
 
-        let lease = ChannelLease::reserve(&transport.lifecycle).unwrap();
+        let lease = ChannelLease::reserve(&transport.lifecycle, true).unwrap();
         assert!(matches!(
             read_control(&mut exchange(close())?)?,
             Some(CloseReply::Busy)
@@ -41,9 +41,19 @@ fn close_if_idle_obeys_channel_reservations_and_transport_identity() -> Result<(
             })?)?,
             Some(CloseReply::DifferentInstance)
         ));
-        let next = ChannelLease::reserve(&transport.lifecycle).unwrap();
-        drop(next);
+        let mut passive = exchange(Request::OpenExisting {
+            profile: "profile".into(),
+        })?;
+        assert!(matches!(
+            read_control(&mut passive)?,
+            Some(OpenReply::Reserved)
+        ));
+        assert!(matches!(
+            read_control(&mut passive)?,
+            Some(OpenReply::Failed { .. })
+        ));
 
+        let _passive = ChannelLease::reserve(&transport.lifecycle, false).unwrap();
         assert!(matches!(
             read_control(&mut exchange(close())?)?,
             Some(CloseReply::Closing)
