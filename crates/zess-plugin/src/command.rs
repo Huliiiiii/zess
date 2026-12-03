@@ -2,24 +2,103 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{HostRequest, Navigation};
+use crate::HostRequest;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CommandSurface {
+    #[default]
+    Workspace,
+    SessionManager,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum CommandScope {
+    Workspace,
+    Focused {
+        scopes: Vec<String>,
+        surface: Option<CommandSurface>,
+    },
+    Buffer(Vec<String>),
+}
+
+impl CommandScope {
+    pub fn focused(scopes: &[&str]) -> Self {
+        Self::Focused {
+            scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+            surface: None,
+        }
+    }
+
+    pub fn buffer(kind: &str) -> Self {
+        Self::Buffer(vec![kind.to_owned()])
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct CommandContext<'a> {
+    pub surface: CommandSurface,
+    pub scopes: &'a [&'a str],
+    pub buffer_kind: Option<&'a str>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommandInfo {
     pub id: String,
     pub description: String,
     pub command_line: Option<CommandLineEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    required_buffer_kind: Option<String>,
+    pub scope: CommandScope,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) argument_completions: Vec<String>,
 }
 
 impl CommandInfo {
-    pub(super) fn available_in(&self, buffer_kind: Option<&str>) -> bool {
-        self.required_buffer_kind
-            .as_deref()
-            .is_none_or(|required| buffer_kind == Some(required))
+    pub fn available_in(&self, context: CommandContext<'_>) -> bool {
+        match &self.scope {
+            CommandScope::Workspace => context.surface == CommandSurface::Workspace,
+            CommandScope::Focused { scopes, surface } => {
+                surface.is_none_or(|surface| context.surface == surface)
+                    && scopes
+                        .iter()
+                        .any(|scope| context.scopes.contains(&scope.as_str()))
+            }
+            CommandScope::Buffer(kinds) => {
+                kinds.iter().any(|kind| context.buffer_kind == Some(kind))
+            }
+        }
+    }
+
+    pub fn require_available(&self, context: CommandContext<'_>, name: &str) -> anyhow::Result<()> {
+        if self.available_in(context) {
+            return Ok(());
+        }
+        match &self.scope {
+            CommandScope::Workspace => anyhow::bail!("command {name} requires a workspace"),
+            CommandScope::Focused {
+                surface: Some(CommandSurface::Workspace),
+                ..
+            } if context.surface != CommandSurface::Workspace => {
+                anyhow::bail!("command {name} requires a workspace")
+            }
+            CommandScope::Focused { scopes, .. } => {
+                anyhow::bail!("command {name} requires focus in {}", scopes.join(" or "))
+            }
+            CommandScope::Buffer(kinds) => {
+                anyhow::bail!("command requires a {} buffer ({name})", kinds.join(" or "))
+            }
+        }
+    }
+
+    pub fn require_buffer(&self, buffer_kind: Option<&str>, name: &str) -> anyhow::Result<()> {
+        if matches!(self.scope, CommandScope::Buffer(_)) {
+            self.require_available(
+                CommandContext {
+                    buffer_kind,
+                    ..Default::default()
+                },
+                name,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -35,23 +114,6 @@ pub enum CommandImplementation<H> {
     Request(HostRequest),
     External(H),
     BufferEvent { kind: String, event: String },
-}
-
-impl<H> CommandImplementation<H> {
-    pub(super) fn required_buffer_kind(&self) -> Option<&str> {
-        match self {
-            Self::BufferEvent { kind, .. }
-            | Self::Request(HostRequest::BufferEvent { kind, .. }) => Some(kind),
-            Self::Request(HostRequest::Navigate {
-                navigation:
-                    Navigation::Page {
-                        source: Some(source),
-                        ..
-                    },
-            }) => Some(&source.kind),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -95,19 +157,14 @@ impl CommandCatalog {
             .map(|(command, _)| command)
     }
 
-    pub(super) fn register_action(
-        &mut self,
-        id: &str,
-        description: &str,
-        required_buffer_kind: Option<&str>,
-    ) {
+    pub(super) fn register_action(&mut self, id: &str, description: &str, scope: CommandScope) {
         self.commands.insert(
             id.to_owned(),
             CommandInfo {
                 id: id.to_owned(),
                 description: description.to_owned(),
                 command_line: None,
-                required_buffer_kind: required_buffer_kind.map(str::to_owned),
+                scope,
                 argument_completions: Vec::new(),
             },
         );

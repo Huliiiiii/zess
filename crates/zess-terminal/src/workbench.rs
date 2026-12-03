@@ -250,6 +250,18 @@ impl Workbench {
         }
     }
 
+    fn command_buffer_kind<'a>(&'a self, state: &'a SessionSnapshot) -> Option<&'a str> {
+        if self.git_sidebar_focused() {
+            Some("git-sidebar")
+        } else if self.draft.is_some() || self.active_document(state).is_some() {
+            None
+        } else {
+            self.pages
+                .command_buffer_kind()
+                .or_else(|| host_view(state).and_then(|view| view.command_buffer_kind.as_deref()))
+        }
+    }
+
     fn key_context(&self, state: &SessionSnapshot) -> (Vec<String>, String) {
         if let Some(draft) = &self.draft {
             return (vec!["global".into(), "text".into()], draft.mode().into());
@@ -2109,23 +2121,14 @@ impl Workbench {
             }
         }
         let (scopes, mode) = self.key_context(state);
-        let command_buffer_kind = if self.git_sidebar_focused() {
-            Some("git-sidebar")
-        } else if self.draft.is_some() || self.active_document(state).is_some() {
-            None
-        } else {
-            self.pages.command_buffer_kind().or_else(|| {
-                host_view(state)
-                    .map(|view| view.command_buffer_kind.as_deref().unwrap_or(&view.kind))
-            })
-        };
+        let command_buffer_kind = self.command_buffer_kind(state).map(str::to_owned);
         let command_prompt_was_active = self.editor.command_prompt_active();
         let input = self.editor.handle_key(
             key,
             KeyContext {
                 scopes: &scopes.iter().map(String::as_str).collect::<Vec<_>>(),
                 mode: &mode,
-                command_buffer_kind,
+                command_buffer_kind: command_buffer_kind.as_deref(),
             },
             width,
             self.height,
@@ -2262,6 +2265,31 @@ impl Workbench {
         Ok(effects)
     }
 
+    fn click_command(
+        &mut self,
+        name: String,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<()> {
+        let (scopes, _) = self.key_context(state);
+        let scopes = scopes.iter().map(String::as_str).collect::<Vec<_>>();
+        let command = self
+            .editor
+            .catalog()
+            .and_then(|catalog| catalog.commands.resolve(&name))
+            .with_context(|| format!("unknown command: {name}"))?;
+        command.require_available(
+            zess_plugin::CommandContext {
+                scopes: &scopes,
+                buffer_kind: self.command_buffer_kind(state),
+                ..Default::default()
+            },
+            &name,
+        )?;
+        let id = command.id.clone();
+        self.command(id, json!({}), state, effects)
+    }
+
     fn apply_mouse(
         &mut self,
         event: &MouseEvent,
@@ -2288,7 +2316,7 @@ impl Workbench {
                     self.page_count.clear();
                 }
                 if let PageMouseHit::Command(name) = hit {
-                    self.command(name, json!({}), state, &mut effects)?;
+                    self.click_command(name, state, &mut effects)?;
                 }
             } else {
                 self.mouse_text(event, state, &mut effects)?;

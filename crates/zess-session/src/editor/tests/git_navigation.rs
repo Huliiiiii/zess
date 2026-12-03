@@ -1123,10 +1123,10 @@ define : custom-statusline context
   statusline "CUSTOM STATUS" "" ""
 register-statusline "custom" custom-statusline
 set-view-options! "git" : obj 'header-style "keyword"
-register-command "customize-git"
+register-command "customize-git" 'workspace
   lambda : argument
     configure-view : obj 'key-scope "user/git" 'statusline "custom"
-register-command "custom-key"
+register-command "custom-key" 'workspace
   lambda : argument
     request-message "USER KEY"
 map-modal "user/git" "z" "custom-key"

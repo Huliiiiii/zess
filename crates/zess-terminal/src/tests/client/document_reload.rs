@@ -51,7 +51,12 @@ fn reload_bindings() -> Registry<()> {
         ("text", "normal", "]", "buffer-next"),
         ("text", "normal", "[", "buffer-previous"),
     ] {
-        registry.register_action(command, "", CommandImplementation::Native);
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry.binding(scope, mode, &[key], command);
     }
     registry.register_command_line("reload", "reload");
@@ -138,7 +143,12 @@ fn reload_waits_for_earlier_edits_and_pauses_input_until_the_reloaded_document_a
     let phase = Arc::new(Phase::default());
     let state = two_file_state();
     let mut registry = reload_bindings();
-    registry.register_command("fixture.other", "", CommandImplementation::External(()));
+    registry.register_command(
+        "fixture.other",
+        "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::External(()),
+    );
     registry.binding("text", "normal", &["x"], "fixture.other");
     let mut stream = ScriptedStream::new(
         phase.clone(),
@@ -404,7 +414,12 @@ fn an_interrupted_reload_resumes_editing_after_its_failure_and_a_fresh_read() {
 fn an_exit_is_dispatched_between_earlier_and_later_reloads() {
     let phase = Arc::new(Phase::default());
     let mut registry = reload_bindings();
-    registry.register_action("exit", "", CommandImplementation::Native);
+    registry.register_action(
+        "exit",
+        "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     registry.binding("global", "normal", &["e"], "exit");
     let mut stream = ScriptedStream::new(
         phase.clone(),

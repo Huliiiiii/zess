@@ -6,10 +6,19 @@ fn file_yank_bindings_are_exported_in_both_modes() {
     let session = fixture.session(&[]);
     let catalog = session.binding_catalog();
     let keymap = catalog.keymap();
+    let context = CommandContext {
+        scopes: &["global", "data", "files"],
+        buffer_kind: Some("files"),
+        ..Default::default()
+    };
     for mode in ["normal", "select"] {
-        let bindings = keymap.effective_bindings(&["global", "data", "files"], mode);
-        let entries =
-            zess_plugin::command_menu::binding_entries(&catalog.commands, bindings, &["y".into()]);
+        let bindings = keymap.effective_bindings(context.scopes, mode);
+        let entries = zess_plugin::command_menu::binding_entries(
+            &catalog.commands,
+            bindings,
+            context,
+            &["y".into()],
+        );
         for description in [
             "Yank relative paths",
             "Yank absolute paths",
@@ -72,9 +81,15 @@ map-key "git-sidebar" "normal" "F6" "git.sidebar.toggle-comparison"
     );
     let keymap = catalog.keymap();
     let scopes = ["global", "data", "git-sidebar"];
+    let context = CommandContext {
+        scopes: &scopes,
+        buffer_kind: Some("git-sidebar"),
+        ..Default::default()
+    };
     let entries = zess_plugin::command_menu::binding_entries(
         &catalog.commands,
         keymap.effective_bindings(&scopes, "normal"),
+        context,
         &[],
     );
     let rows = entries
@@ -88,7 +103,7 @@ map-key "git-sidebar" "normal" "F6" "git.sidebar.toggle-comparison"
 
     let candidates = zess_plugin::command_menu::command_candidates(
         &catalog.commands,
-        Some("git-sidebar"),
+        context,
         "git-sidebar.toggle-view",
     );
     assert_eq!(candidates[0].name, "git.sidebar.toggle-comparison");
@@ -97,6 +112,50 @@ map-key "git-sidebar" "normal" "F6" "git.sidebar.toggle-comparison"
             .iter()
             .all(|candidate| candidate.name != "git-sidebar.toggle-view")
     );
+}
+
+#[test]
+fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let catalog = session.binding_catalog();
+    for (scopes, buffer_kind, sidebar, diff) in [
+        (&["global", "text"][..], None, false, false),
+        (
+            &["global", "data", "git-sidebar"][..],
+            Some("git-sidebar"),
+            true,
+            false,
+        ),
+        (
+            &["global", "text", "git-diff-editor", "git-project-diff"][..],
+            None,
+            false,
+            true,
+        ),
+    ] {
+        let context = CommandContext {
+            scopes,
+            buffer_kind,
+            ..Default::default()
+        };
+        let candidates =
+            zess_plugin::command_menu::command_candidates(&catalog.commands, context, "");
+        for (name, expected) in [
+            ("theme", true),
+            ("git.sidebar", true),
+            ("git.sidebar.open", sidebar),
+            ("git.files.toggle-layout", sidebar),
+            ("git.diff.focus-other-side", diff),
+            ("git.project-diff.symbols", sidebar || diff),
+        ] {
+            assert_eq!(
+                candidates.iter().any(|candidate| candidate.name == name),
+                expected,
+                "{scopes:?}: {name}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -228,6 +287,11 @@ fn bracket_prefix_hints_cover_the_effective_text_and_git_commands() {
             let hints = zess_plugin::command_menu::binding_entries(
                 &catalog.commands,
                 bindings,
+                CommandContext {
+                    scopes: &scopes,
+                    buffer_kind: None,
+                    ..Default::default()
+                },
                 &[prefix.into()],
             );
             let commands = [
@@ -422,7 +486,7 @@ fn unregistered_scope_uses_its_id_as_the_group_label() {
     fs::write(
         &config,
         r#"require "zess/ui"
-register-command "custom-scope"
+register-command "custom-scope" 'workspace
   lambda : argument
     configure-view : obj 'key-scope "project/custom"
 map-modal "project/custom" "z" "files.rename"
@@ -462,7 +526,7 @@ fn the_best_fuzzy_command_match_is_submitted_without_completion() {
 }
 
 #[test]
-fn navigation_moves_from_the_first_matching_command() {
+fn tab_completes_the_first_match_then_cycles_through_matches() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
     session.resize(80, 24);
@@ -472,12 +536,24 @@ fn navigation_moves_from_the_first_matching_command() {
     session.input("Tab");
     assert_eq!(
         session.client_state.prompt.as_ref().unwrap().text,
+        candidates[0].name
+    );
+    session.input("Tab");
+    assert_eq!(
+        session.client_state.prompt.as_ref().unwrap().text,
         candidates[1].name
     );
     session.input("S-Tab");
     assert_eq!(
         session.client_state.prompt.as_ref().unwrap().text,
         candidates[0].name
+    );
+    session.input("Esc");
+    session.input(":");
+    session.input("S-Tab");
+    assert_eq!(
+        session.client_state.prompt.as_ref().unwrap().text,
+        candidates.last().unwrap().name
     );
 }
 
@@ -604,7 +680,11 @@ fn command_line_names_complete_independently_of_action_ids() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
     let scripts = session.scripts.as_mut().unwrap();
-    scripts.register_native_action("custom.save", "Save a custom buffer");
+    scripts.register_native_action(
+        "custom.save",
+        "Save a custom buffer",
+        zess_plugin::CommandScope::Workspace,
+    );
     scripts.register_command_line("custom.save", "save-custom");
     scripts.register_command_alias("save-alias", "save-custom");
     let candidates = session.command_candidates("save-alias");

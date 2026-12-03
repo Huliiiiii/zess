@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::HunkMotion;
+use zess_plugin::{CommandScope, CommandSurface, HunkMotion};
 use zess_text::DiagnosticDirection;
 
 macro_rules! native_commands {
@@ -242,6 +242,86 @@ impl NativeAction {
         }
         bail!("unknown native action {name}")
     }
+}
+
+pub(super) fn native_scope(id: &str) -> CommandScope {
+    let action =
+        NativeAction::resolve(id).expect("registered native actions should have a handler");
+    let scopes = match action {
+        NativeAction::Editor(
+            EditorCommand::AttachSession
+            | EditorCommand::CreateSession
+            | EditorCommand::StopSession
+            | EditorCommand::RestartSession,
+        ) => &["session-manager"][..],
+        NativeAction::Editor(EditorCommand::CloseWorkspaceSearch) => &["workspace-search"],
+        NativeAction::Editor(
+            EditorCommand::SetLanguage
+            | EditorCommand::Reload
+            | EditorCommand::KeepLocal
+            | EditorCommand::UseWorkspace
+            | EditorCommand::GotoFile,
+        )
+        | NativeAction::Text(_)
+        | NativeAction::Diagnostic(_) => &["text"],
+        NativeAction::Editor(EditorCommand::GotoDefinition) => {
+            &[zess_protocol::DEFINITION_KEY_SCOPE]
+        }
+        NativeAction::Editor(EditorCommand::Write | EditorCommand::WriteQuit) => {
+            return CommandScope::Focused {
+                scopes: vec!["text".into(), "data".into()],
+                surface: Some(CommandSurface::Workspace),
+            };
+        }
+        NativeAction::Editor(
+            EditorCommand::Quit
+            | EditorCommand::Help
+            | EditorCommand::CommandPrompt
+            | EditorCommand::KeySequenceCancel,
+        )
+        | NativeAction::Prompt(_) => &["global"],
+        NativeAction::Editor(_) => return CommandScope::Workspace,
+        NativeAction::Help(_) => &["help"],
+        NativeAction::Data(DataCommand::MoveDown | DataCommand::MoveUp) => &["data", "files.find"],
+        NativeAction::Data(_) | NativeAction::Count(_) => &["data"],
+        NativeAction::Preview(PreviewCommand::Focus) => &["text", "data"],
+        NativeAction::Preview(PreviewCommand::Return) => {
+            &["preview", "git-diff-editor", "git-history-preview"]
+        }
+        NativeAction::Preview(PreviewCommand::OpenSource) => {
+            &["preview-source", "diff", "git-diff-editor"]
+        }
+        NativeAction::Preview(PreviewCommand::DiffApplySelection) => {
+            &["diff", "diff-text", "git-diff-editor", "git-gutter"]
+        }
+        NativeAction::Preview(
+            PreviewCommand::DiffSearchForward
+            | PreviewCommand::DiffSearchBackward
+            | PreviewCommand::DiffSearchNext
+            | PreviewCommand::DiffSearchPrevious
+            | PreviewCommand::DiffMoveNext
+            | PreviewCommand::DiffMovePrevious
+            | PreviewCommand::DiffGotoFirst
+            | PreviewCommand::DiffGotoLast
+            | PreviewCommand::DiffPageHalfDown
+            | PreviewCommand::DiffPageHalfUp
+            | PreviewCommand::DiffToggleSelection
+            | PreviewCommand::DiffRangeSelection
+            | PreviewCommand::DiffCancelRangeSelection
+            | PreviewCommand::DiffSelectHunk
+            | PreviewCommand::DiffEditSource
+            | PreviewCommand::DiffToggleText,
+        ) => &["diff", "diff-text", "git-diff-editor"],
+        NativeAction::Preview(_) => &["preview", "data", "text"],
+        NativeAction::Hunk(_) => &[
+            "git-gutter",
+            "diff",
+            "diff-text",
+            "git-diff-editor",
+            "git-sidebar",
+        ],
+    };
+    CommandScope::focused(scopes)
 }
 
 pub(super) const ALIASES: &[(&str, &str)] = &[
@@ -723,7 +803,30 @@ impl Session {
     }
 
     pub(super) fn execute_command(&mut self, name: &str, argument: Value) -> Result<()> {
-        let command = self.resolve_command(name, &argument);
-        self.execute_view_command(self.client_state.focus, command)
+        let origin = self.client_state.focus;
+        let command = (|| {
+            {
+                let scripts = self
+                    .scripts
+                    .as_ref()
+                    .context("plugin runtime unavailable")?;
+                let (scopes, _) = self.view_key_context(origin);
+                scripts.with_commands(|catalog| {
+                    let command = catalog
+                        .resolve(name)
+                        .with_context(|| format!("unknown command: {name}"))?;
+                    command.require_available(
+                        CommandContext {
+                            scopes: &scopes,
+                            buffer_kind: self.command_buffer_kind(origin),
+                            ..Default::default()
+                        },
+                        name,
+                    )
+                })?
+            }
+            self.resolve_command(name, &argument)
+        })();
+        self.execute_view_command(origin, command)
     }
 }

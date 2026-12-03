@@ -327,7 +327,7 @@ fn dynamic_callbacks_preserve_nested_json_numbers_exactly() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, value| value).unwrap();
     runtime.load(&directory.write("numbers.scm", r#"
-        (register-command "echo" "Echo dynamic data" (lambda (argument) (host-call "echo" argument)))
+        (register-command "echo" 'workspace "Echo dynamic data" (lambda (argument) (host-call "echo" argument)))
         (register-event "echo" (lambda (argument) (host-call "echo" argument)))
     "#)).unwrap();
     let value = serde_json::json!({"nested": [i64::MIN, i64::MAX, u64::MAX, 9007199254740993_u64, 1.25, null, true]});
@@ -599,13 +599,13 @@ fn yank_requests_accept_an_optional_character_register() {
             "register-yank.w",
             r#"
 require "zess/ui"
-register-command "default-yank" "Yank to the current register"
+register-command "default-yank" 'workspace "Yank to the current register"
   lambda : argument
     request-yank : list "saved"
-register-command "named-yank" "Yank to a named register"
+register-command "named-yank" 'workspace "Yank to a named register"
   lambda : argument
     request-yank (list "saved") #\a
-register-command "invalid-yank" "Reject a string register"
+register-command "invalid-yank" 'workspace "Reject a string register"
   lambda : argument
     request-yank (list "saved") "a"
 "#,
@@ -639,13 +639,13 @@ fn minibuffer_requests_accept_an_optional_key_scope() {
             "input.w",
             r#"
 require "zess/ui"
-register-command "plain-input" "Ask for input"
+register-command "plain-input" 'workspace "Ask for input"
   lambda : argument
     request-mini-buffer "answer" "initial"
-register-command "scoped-input" "Ask for scoped input"
+register-command "scoped-input" 'workspace "Ask for scoped input"
   lambda : argument
     request-mini-buffer "answer" "initial" "custom.input"
-register-command "extra-input-argument" "Reject an extra argument"
+register-command "extra-input-argument" 'workspace "Reject an extra argument"
   lambda : argument
     request-mini-buffer "answer" "initial" "custom.input" "extra"
 "#,
@@ -685,7 +685,7 @@ fn scripts_can_declare_typed_responsive_preview_groups() {
             r#"
 require "zess/buffer"
 require "zess/ui"
-register-command "pair" "Show paired previews"
+register-command "pair" 'workspace "Show paired previews"
   lambda : argument
     request-preview-group
       list
@@ -1002,9 +1002,9 @@ fn commands_can_register_commands_while_they_run() {
     runtime
         .load(&directory.write(
             "commands.scm",
-            r#"(register-command "install" "Install a command"
+            r#"(register-command "install" 'workspace "Install a command"
             (lambda (argument)
-                (register-command "installed" "Installed command" (lambda (value) value))
+                (register-command "installed" 'workspace "Installed command" (lambda (value) value))
                 argument))"#,
         ))
         .unwrap();
@@ -1025,11 +1025,16 @@ fn commands_can_register_commands_while_they_run() {
 #[test]
 fn command_implementations_preserve_their_argument_sources() {
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
-    runtime.register_native_command("action", "Native action");
+    runtime.register_native_command(
+        "action",
+        "Native action",
+        zess_plugin::CommandScope::Workspace,
+    );
     PluginRegistrar::command(
         &mut runtime,
         "request",
         "Fixed request",
+        zess_plugin::CommandScope::Workspace,
         HostRequest::Action {
             name: "fixed".into(),
             argument: Value::from(1),
@@ -1126,7 +1131,7 @@ fn passive_preview_surfaces_reject_view_key_scopes() {
             r#"
 require "zess/buffer"
 require "zess/ui"
-register-command "invalid-surface" "Assign a view key scope to a surface"
+register-command "invalid-surface" 'workspace "Assign a view key scope to a surface"
   lambda : argument
     request-preview-group
       list
@@ -1158,6 +1163,7 @@ fn transmitted_bindings_resolve_configured_keys_and_command_aliases() {
         &mut runtime,
         "announce",
         "Show a message",
+        zess_plugin::CommandScope::Workspace,
         HostRequest::Message {
             text: "ready".into(),
         },
@@ -1169,7 +1175,7 @@ fn transmitted_bindings_resolve_configured_keys_and_command_aliases() {
 require "zess/keys"
 register-key-scope "review" "Review changes"
 register-command-alias "say" "announce"
-register-action "inspect" "Inspect the change"
+register-action "inspect" 'workspace "Inspect the change"
   lambda : argument
     . argument
 map-key "global" "normal" "z" "say"
@@ -1264,11 +1270,11 @@ fn internal_actions_execute_without_a_command_line_entry() {
         .load(&directory.write(
             "actions.w",
             r#"
-register-action "internal.move" "Move selection"
+register-action "internal.move" 'workspace "Move selection"
   lambda : argument
     string-append "" "moved"
 register-command-alias "step" "internal.move"
-register-command "public-move" "Move through the command line"
+register-command "public-move" 'workspace "Move through the command line"
   lambda : argument
     string-append "" "moved publicly"
 "#,
@@ -1287,7 +1293,7 @@ register-command "public-move" "Move through the command line"
     runtime
         .load(&directory.write(
             "publish.w",
-            r#"register-command "internal.move" "Publish movement"
+            r#"register-command "internal.move" 'workspace "Publish movement"
   lambda : argument
     string-append "" "published"
 "#,
@@ -1300,7 +1306,7 @@ register-command "public-move" "Move through the command line"
     runtime
         .load(&directory.write(
             "internal.w",
-            r#"register-action "internal.move" "Internal movement"
+            r#"register-action "internal.move" 'workspace "Internal movement"
   lambda : argument
     string-append "" "private"
 "#,

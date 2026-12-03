@@ -556,7 +556,12 @@ fn text_object_hints_follow_pending_input_in_documents_and_preview_text() {
             ("i", "text.textobject-inside"),
             ("a", "text.textobject-around"),
         ] {
-            registry.register_action(command, "", zess_plugin::CommandImplementation::Native);
+            registry.register_action(
+                command,
+                "",
+                zess_plugin::CommandScope::Workspace,
+                zess_plugin::CommandImplementation::Native,
+            );
             registry.binding("text", "normal", &["m", key], command);
         }
         workbench.editor.set_catalog(registry.binding_catalog());
@@ -651,7 +656,12 @@ fn a_git_yank_submitted_through_the_command_prompt_uses_the_selected_register_on
         ("global", "prompt", "Enter", "prompt.submit"),
         ("global", "prompt", "Esc", "prompt.cancel"),
     ] {
-        registry.register_action(command, "", zess_plugin::CommandImplementation::Native);
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            zess_plugin::CommandImplementation::Native,
+        );
         registry.binding(scope, mode, &[key], command);
     }
     workbench.editor.set_catalog(registry.binding_catalog());

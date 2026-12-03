@@ -14,6 +14,7 @@ fn registered_hooks_report_the_key_and_resulting_preview_selection() {
     registry.register_action(
         "text.move-right",
         "Move right",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     registry.binding("text", "normal", &["l"], "text.move-right");

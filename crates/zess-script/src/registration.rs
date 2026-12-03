@@ -18,6 +18,43 @@ thread_local! {
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
+fn name_string(value: SteelVal) -> steel::rvals::Result<String> {
+    match value {
+        SteelVal::StringV(name) | SteelVal::SymbolV(name) => Ok(name.to_string()),
+        _ => Err(SteelErr::new(
+            ErrorKind::TypeMismatch,
+            "expected string or symbol name".into(),
+        )),
+    }
+}
+
+fn command_scope(value: SteelVal) -> steel::rvals::Result<zess_plugin::CommandScope> {
+    use zess_plugin::CommandScope;
+    match value {
+        SteelVal::SymbolV(name) if name.as_str() == "workspace" => Ok(CommandScope::Workspace),
+        value @ SteelVal::ListV(_) => {
+            let scopes = Vec::<SteelVal>::from_steelval(&value)?
+                .into_iter()
+                .map(name_string)
+                .collect::<steel::rvals::Result<Vec<_>>>()?;
+            if scopes.is_empty() || scopes.iter().any(String::is_empty) {
+                return Err(SteelErr::new(
+                    ErrorKind::TypeMismatch,
+                    "expected a non-empty list of focus scopes".into(),
+                ));
+            }
+            Ok(CommandScope::Focused {
+                scopes,
+                surface: Some(zess_plugin::CommandSurface::Workspace),
+            })
+        }
+        _ => Err(SteelErr::new(
+            ErrorKind::TypeMismatch,
+            "expected 'workspace or a list of focus scopes".into(),
+        )),
+    }
+}
+
 enum HandlerKind {
     Buffer,
     Api,
@@ -370,6 +407,7 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
     engine.register_fn(
         "%register-command",
         move |name: SteelVal,
+              scope: SteelVal,
               description: String,
               function: SteelVal|
               -> steel::rvals::Result<()> {
@@ -383,6 +421,7 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             registry_for(id)?.borrow_mut().plugins.register_command(
                 &name_string(name)?,
                 &description,
+                command_scope(scope)?,
                 CommandImplementation::External(Handler { function }),
             );
 
@@ -393,6 +432,7 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
     engine.register_fn(
         "%register-action",
         move |name: SteelVal,
+              scope: SteelVal,
               description: String,
               function: SteelVal|
               -> steel::rvals::Result<()> {
@@ -406,6 +446,7 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             registry_for(id)?.borrow_mut().plugins.register_action(
                 &name_string(name)?,
                 &description,
+                command_scope(scope)?,
                 CommandImplementation::External(Handler { function }),
             );
 
@@ -420,13 +461,11 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
               kind: SteelVal,
               event: SteelVal|
               -> steel::rvals::Result<()> {
-            registry_for(id)?.borrow_mut().plugins.register_command(
+            registry_for(id)?.borrow_mut().plugins.buffer_command(
                 &name_string(name)?,
                 &description,
-                CommandImplementation::BufferEvent {
-                    kind: name_string(kind)?,
-                    event: name_string(event)?,
-                },
+                &name_string(kind)?,
+                &name_string(event)?,
             );
 
             Ok(())
@@ -530,16 +569,6 @@ fn registry_for(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> 
                 "script runtime is no longer available".into(),
             )
         })
-}
-
-fn name_string(value: SteelVal) -> steel::rvals::Result<String> {
-    match value {
-        SteelVal::StringV(name) | SteelVal::SymbolV(name) => Ok(name.to_string()),
-        _ => Err(SteelErr::new(
-            ErrorKind::TypeMismatch,
-            "expected string or symbol name".into(),
-        )),
-    }
 }
 
 fn status_element(value: SteelVal) -> steel::rvals::Result<zess_plugin::StatusElement> {

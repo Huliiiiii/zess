@@ -115,7 +115,12 @@ impl Terminal {
     fn bindings(&mut self, bindings: &[(&str, &str, &[&str], &str)]) {
         let mut registry = Registry::<()>::default();
         for &(scope, mode, keys, command) in bindings {
-            registry.register_action(command, command, CommandImplementation::Native);
+            registry.register_action(
+                command,
+                command,
+                zess_plugin::CommandScope::Workspace,
+                CommandImplementation::Native,
+            );
             registry.keymap.map(
                 scope,
                 mode,
@@ -319,6 +324,45 @@ fn double_clicks_run_the_clicked_document_views_command() {
     assert_eq!(terminal.selection(), (1, 1));
 }
 
+#[test]
+fn double_click_rejects_a_command_outside_the_clicked_views_scope() {
+    let mut terminal = Terminal::document("abcdef\n");
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "text.move-right",
+        "Move right",
+        zess_plugin::CommandScope::focused(&["git-diff-editor"]),
+        CommandImplementation::Native,
+    );
+    terminal
+        .workbench
+        .editor
+        .set_catalog(registry.binding_catalog());
+    terminal.state.views[0].options = Some(json!({"double-click-command": "text.move-right"}));
+
+    let frame = terminal.render();
+    let (column, row) = cell(&frame, "abcdef");
+    let error = terminal
+        .workbench
+        .mouse(
+            &MouseEvent {
+                kind: MouseKind::DoubleClick,
+                column,
+                row,
+            },
+            &terminal.state,
+            terminal.width,
+            terminal.height,
+        )
+        .err()
+        .expect("the scoped action should be rejected from ordinary text");
+    assert_eq!(
+        error.to_string(),
+        "command text.move-right requires focus in git-diff-editor"
+    );
+    assert_eq!(terminal.selection(), (0, 0));
+}
+
 fn prompt_terminal() -> Terminal {
     let mut terminal = Terminal::document("abcdef\n");
     let mut registry = Registry::<()>::default();
@@ -330,7 +374,12 @@ fn prompt_terminal() -> Terminal {
         "text.search-forward",
         "text.search-backward",
     ] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     for (scope, mode, key, command) in [
         ("global", "normal", ":", "command-prompt"),
@@ -357,7 +406,12 @@ fn prompt_terminal() -> Terminal {
         "set-language",
     ] {
         let id = format!("fixture.{command}");
-        registry.register_action(&id, command, CommandImplementation::External(()));
+        registry.register_action(
+            &id,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::External(()),
+        );
         registry.register_command_line(&id, command);
     }
     registry.register_command_alias("lang", "set-language");
@@ -415,7 +469,7 @@ fn clicking_a_scrolled_command_candidate_selects_it_until_enter() {
             .flat_map(|row| &row.spans)
             .any(|span| span.text.contains("help"))
     );
-    for _ in 0..8 {
+    for _ in 0..9 {
         terminal.key("Tab");
     }
     let frame = terminal.render();

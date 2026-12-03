@@ -2,7 +2,10 @@ mod identity;
 pub use identity::{BufferKindId, IdentityRegistry, KeyScopeId, ModeId};
 
 mod command;
-pub use command::{CommandCatalog, CommandImplementation, CommandInfo, CommandLineEntry};
+pub use command::{
+    CommandCatalog, CommandContext, CommandImplementation, CommandInfo, CommandLineEntry,
+    CommandScope, CommandSurface,
+};
 
 pub mod command_menu;
 
@@ -91,9 +94,19 @@ pub trait PluginRegistrar {
     fn buffer(&mut self, kind: &str, backend: BufferPluginHandle);
     fn view_defaults(&mut self, kind: &str, options: serde_json::Map<String, serde_json::Value>);
     fn scope(&mut self, id: &str, label: &str);
-    fn command(&mut self, name: &str, description: &str, request: HostRequest);
+    fn command(&mut self, name: &str, description: &str, scope: CommandScope, request: HostRequest);
     fn command_alias(&mut self, alias: &str, name: &str);
-    fn buffer_command(&mut self, name: &str, description: &str, kind: &str, event: &str);
+    fn scoped_buffer_command(
+        &mut self,
+        name: &str,
+        description: &str,
+        scope: CommandScope,
+        kind: &str,
+        event: &str,
+    );
+    fn buffer_command(&mut self, name: &str, description: &str, kind: &str, event: &str) {
+        self.scoped_buffer_command(name, description, CommandScope::buffer(kind), kind, event);
+    }
     fn binding(&mut self, scope: &str, mode: &str, keys: &[&str], command: &str);
     fn mode(&mut self, kind: &str, name: &str);
 }

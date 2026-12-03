@@ -421,7 +421,7 @@ register-buffer "deferred-yank"
         else
           buffer-result null pending null
             buffer-output #f #f '()
-register-command "deferred" "Open a deferred yank buffer"
+register-command "deferred" 'workspace "Open a deferred yank buffer"
   lambda : argument
     request-open-buffer "deferred-yank" : obj
 register-buffer-command "deferred.yank" "Yank later" "deferred-yank" "yank"
@@ -451,7 +451,7 @@ map-modal "deferred-yank" "y" "deferred.yank"
 fn script_commands_can_yank_through_the_shared_host_request() {
     let fixture = Fixture::new();
     let config = fixture.0.join("config.w");
-    fs::write(&config, "register-command \"custom-yank\" \"Yank values\"\n  lambda : argument\n    request-yank : list \"custom\" \"values\"\n").unwrap();
+    fs::write(&config, "register-command \"custom-yank\" 'workspace \"Yank values\"\n  lambda : argument\n    request-yank : list \"custom\" \"values\"\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert!(session.generation > 0, "{}", session.client_state.message);
     session.command("custom-yank").unwrap();

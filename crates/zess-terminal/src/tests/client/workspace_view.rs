@@ -60,7 +60,12 @@ fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is
         ..Default::default()
     };
     let mut registry = Registry::<()>::default();
-    registry.register_action("write", "Write file", CommandImplementation::Native);
+    registry.register_action(
+        "write",
+        "Write file",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     registry.binding("global", "normal", &["w"], "write");
     let mut stream = ScriptedStream::new(
         phase.clone(),
@@ -167,6 +172,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
     registry.register_command(
         "files",
         "Open Files",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::OpenBuffer {
             kind: "files".into(),
             argument: serde_json::json!({}),
@@ -175,6 +181,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
     registry.register_command(
         "files.edit-layer",
         "Edit in a layer",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::BufferEvent {
             kind: "files".into(),
             event: "edit-layer".into(),
@@ -445,13 +452,24 @@ fn complete_document_open(
     } else {
         ("new", CommandImplementation::Native)
     };
-    registry.register_action(name, "Open document", implementation);
+    registry.register_action(
+        name,
+        "Open document",
+        zess_plugin::CommandScope::Workspace,
+        implementation,
+    );
     registry.register_action(
         "focus-next",
         "Focus next pane",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
-    registry.register_action("quit", "Close pane", CommandImplementation::Native);
+    registry.register_action(
+        "quit",
+        "Close pane",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     registry.binding("global", "normal", &["o"], name);
     registry.binding("global", "normal", &["f"], "focus-next");
     registry.binding("global", "normal", &["q"], "quit");
@@ -673,8 +691,18 @@ fn quitting_the_new_scratch_exits_after_replacing_the_unused_default_scratch() {
         &["global", "text"],
     );
     let mut registry = Registry::<()>::default();
-    registry.register_action("new", "New scratch", CommandImplementation::Native);
-    registry.register_action("quit", "Quit", CommandImplementation::Native);
+    registry.register_action(
+        "new",
+        "New scratch",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.register_action(
+        "quit",
+        "Quit",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
     registry.binding("global", "normal", &["n"], "new");
     registry.binding("global", "normal", &["q"], "quit");
     let bindings = registry.binding_catalog();
@@ -805,7 +833,12 @@ fn reconnect_preserves_the_latest_cursor_position_after_a_save_confirmation_is_l
         ("Left", "text.move-left", "Move left"),
         ("Right", "text.move-right", "Move right"),
     ] {
-        registry.register_action(command, description, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            description,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry.binding("text", "normal", &[key], command);
     }
     let bindings = registry.binding_catalog();
@@ -914,6 +947,7 @@ fn reconnect_preserves_a_queued_pages_identity_and_allocates_in_the_new_epoch() 
         registry.register_action(
             kind,
             kind,
+            zess_plugin::CommandScope::Workspace,
             CommandImplementation::Request(zess_plugin::HostRequest::OpenBuffer {
                 kind: kind.into(),
                 argument: serde_json::Value::Null,

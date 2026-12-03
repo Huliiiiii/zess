@@ -85,7 +85,7 @@ fn script_commands_that_return_count_actions_preserve_the_count_for_the_next_mot
         fs::write(fixture.0.join(name), "").unwrap();
     }
     let config = fixture.0.join("init.w");
-    fs::write(&config, "register-command \"two\" \"Count two\"\n  lambda : argument\n    obj 'type \"action\" 'name \"data.count-2\"\nmap-modal \"files\" \"z\" \"two\"\n").unwrap();
+    fs::write(&config, "register-command \"two\" 'workspace \"Count two\"\n  lambda : argument\n    obj 'type \"action\" 'name \"data.count-2\"\nmap-modal \"files\" \"z\" \"two\"\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("files").unwrap();
     settle(&mut session);

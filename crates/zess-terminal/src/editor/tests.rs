@@ -12,11 +12,17 @@ fn commands() -> Registry<()> {
         "prompt.complete-next",
         "prompt.cancel",
     ] {
-        registry.register_action(id, id, CommandImplementation::Native);
+        registry.register_action(
+            id,
+            id,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
     }
     registry.register_action(
         "custom.align",
         "Align selected lines",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::External(()),
     );
     registry.register_command_line("custom.align", "arrange-lines");
@@ -69,12 +75,128 @@ fn frame_at_width(editor: &ClientEditor, width: u16) -> Frame {
         ],
         ..Frame::default()
     };
-    editor.render(&mut frame, &["global", "text"], "normal");
+    editor.render(
+        &mut frame,
+        KeyContext {
+            scopes: &["global", "text"],
+            mode: "normal",
+            command_buffer_kind: None,
+        },
+    );
     frame
 }
 
 fn frame(editor: &ClientEditor) -> Frame {
     frame_at_width(editor, 60)
+}
+
+#[test]
+fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
+    use zess_plugin::{CommandScope, PluginRegistrar};
+
+    let mut registry = commands();
+    registry.register_command(
+        "theme",
+        "Switch themes",
+        CommandScope::Workspace,
+        CommandImplementation::External(()),
+    );
+    registry.command(
+        "git.diff.focus-other-side",
+        "Focus the other side",
+        CommandScope::focused(&["git-diff-editor"]),
+        HostRequest::Action {
+            name: "git-diff.focus-other-side".into(),
+            argument: Value::Null,
+        },
+    );
+    registry.command_alias("git-diff.focus-other-side", "git.diff.focus-other-side");
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog());
+
+    send(&mut editor, ":");
+    editor.paste("the");
+    send(&mut editor, "Tab");
+    assert_eq!(editor.prompt_text(), "theme");
+    send(&mut editor, "Esc");
+
+    send(&mut editor, ":");
+    editor.paste("git-diff.focus-other-side");
+    let error = editor
+        .handle_key(
+            "Enter",
+            KeyContext {
+                scopes: &["global", "text"],
+                mode: "normal",
+                command_buffer_kind: None,
+            },
+            60,
+            10,
+        )
+        .err()
+        .expect("the diff alias should be unavailable from a plain text view");
+    assert_eq!(
+        error.to_string(),
+        "command git-diff.focus-other-side requires focus in git-diff-editor"
+    );
+}
+
+#[test]
+fn session_manager_excludes_workspace_commands_from_completion_and_submit() {
+    use zess_plugin::CommandScope;
+
+    let mut registry = commands();
+    for action in ["command-prompt", "prompt.submit", "prompt.complete-next"] {
+        registry.register_action(
+            action,
+            action,
+            CommandScope::focused(&["global"]),
+            CommandImplementation::Native,
+        );
+    }
+    registry.register_command(
+        "theme",
+        "Switch themes",
+        CommandScope::Workspace,
+        CommandImplementation::External(()),
+    );
+    registry.register_command(
+        "session.manager.attach",
+        "Attach session",
+        CommandScope::focused(&["session-manager"]),
+        CommandImplementation::External(()),
+    );
+    let mut editor = ClientEditor::session_manager();
+    editor.set_catalog(registry.binding_catalog());
+    let key = |editor: &mut ClientEditor, key| {
+        editor.handle_key(
+            key,
+            KeyContext {
+                scopes: &["global", "data", "session-manager"],
+                mode: "normal",
+                command_buffer_kind: None,
+            },
+            60,
+            10,
+        )
+    };
+
+    key(&mut editor, ":").unwrap();
+    assert!(editor.paste("the"));
+    key(&mut editor, "Tab").unwrap();
+    assert_eq!(editor.prompt_text(), "the");
+    editor.paste("me");
+    let error = key(&mut editor, "Enter")
+        .err()
+        .expect("theme requires an open workspace");
+    assert_eq!(error.to_string(), "command theme requires a workspace");
+
+    key(&mut editor, ":").unwrap();
+    assert!(editor.paste("session.manager.a"));
+    key(&mut editor, "Tab").unwrap();
+    assert!(
+        matches!(key(&mut editor, "Enter").unwrap(), ClientInput::Command { name, .. } if name == "session.manager.attach")
+    );
 }
 
 #[test]
@@ -138,7 +260,7 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
 }
 
 #[test]
-fn an_explicit_command_name_is_submitted_even_when_unavailable_in_the_buffer() {
+fn an_exact_alias_reports_its_required_buffer_when_unavailable() {
     use zess_plugin::PluginRegistrar;
 
     let mut registry = commands();
@@ -148,10 +270,20 @@ fn an_explicit_command_name_is_submitted_even_when_unavailable_in_the_buffer() {
     editor.set_catalog(registry.binding_catalog());
     assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
     assert!(editor.paste("al"));
-    assert!(matches!(
-        send(&mut editor, "Enter"),
-        ClientInput::Command { name, .. } if name == "files.open"
-    ));
+    let error = editor
+        .handle_key(
+            "Enter",
+            KeyContext {
+                scopes: &["global", "text"],
+                mode: "normal",
+                command_buffer_kind: None,
+            },
+            60,
+            10,
+        )
+        .err()
+        .expect("the exact alias should require the Files buffer");
+    assert_eq!(error.to_string(), "command requires a files buffer (al)");
 }
 
 fn editor_with_help() -> ClientEditor {
@@ -167,7 +299,12 @@ fn editor_with_help() -> ClientEditor {
         ("global", "prompt", "C-u", "prompt.clear"),
         ("global", "prompt", "A-r", "prompt.toggle-regex"),
     ] {
-        registry.register_action(command, command, CommandImplementation::Native);
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
         registry
             .keymap
             .map(scope, mode, vec![key.into()], Some(command.into()));
@@ -315,6 +452,8 @@ fn keyboard_and_mouse_argument_completions_preserve_the_command_alias() {
         ["left", "right"]
     );
     assert!(matches!(send(&mut editor, "Tab"), ClientInput::Consumed));
+    assert_eq!(frame(&editor).prompt, ":al  left");
+    assert!(matches!(send(&mut editor, "Tab"), ClientInput::Consumed));
     assert_eq!(frame(&editor).prompt, ":al  right");
     assert!(editor.mouse(
         &MouseEvent {
@@ -339,6 +478,7 @@ fn replacing_the_native_prompt_command_runs_the_registered_script() {
     registry.register_action(
         "command-prompt",
         "A custom prompt",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::External(()),
     );
     let mut editor = ClientEditor::default();
@@ -356,6 +496,7 @@ fn a_minibuffer_uses_its_own_bindings_for_query_edits_and_submission() {
     registry.register_action(
         "prompt.toggle-regex",
         "Toggle regex",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
     registry.keymap.map(

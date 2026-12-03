@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use anyhow::Result;
 use serde_json::Value;
-use zess_plugin::{HostRequest, HunkMotion, ProjectDiffFoldCommand};
+use zess_plugin::{CommandScope, HostRequest, HunkMotion, ProjectDiffFoldCommand};
 use zess_services::NativeServices;
 
 use zess_plugin::{BufferPluginHandle, PluginRegistrar};
@@ -41,10 +41,12 @@ fn register_renamed_action(
     command: &str,
     action: &str,
     description: &str,
+    scope: CommandScope,
 ) {
     registry.command(
         command,
         description,
+        scope,
         HostRequest::Action {
             name: action.into(),
             argument: Value::Null,
@@ -291,6 +293,7 @@ impl BuiltinPlugins {
         registry.command(
             "git.sidebar",
             "Toggle Git sidebar",
+            CommandScope::Workspace,
             HostRequest::Action {
                 name: "git.sidebar".into(),
                 argument: serde_json::Value::Null,
@@ -299,6 +302,7 @@ impl BuiltinPlugins {
         registry.command(
             "git.diff",
             "Show Git comparison",
+            CommandScope::Workspace,
             HostRequest::Action {
                 name: "git.diff".into(),
                 argument: serde_json::Value::Null,
@@ -335,18 +339,21 @@ impl BuiltinPlugins {
             "git.sidebar.history",
             "git-sidebar.history",
             "Browse Git history",
+            CommandScope::focused(&["git-sidebar"]),
         );
         register_renamed_action(
             registry,
             "git.sidebar.open",
             "git-sidebar.open",
             "Focus selected file in the Project Diff",
+            CommandScope::focused(&["git-sidebar"]),
         );
         register_renamed_action(
             registry,
             "git.sidebar.focus-editor",
             "git-sidebar.focus-editor",
             "Focus editor",
+            CommandScope::focused(&["git-sidebar"]),
         );
         browser::register_buffer_command(
             registry,
@@ -360,28 +367,37 @@ impl BuiltinPlugins {
             "show-unstaged",
             "Show unstaged changes",
         );
-        for (command, action, description) in [
+        for (command, action, description, scope) in [
             (
                 "git.project-diff.symbols",
                 "git-project-symbols",
                 "Find symbols in Project Diff",
+                CommandScope::focused(&["git-sidebar", "git-project-diff"]),
             ),
             (
                 "git.project-diff.symbols.open",
                 "git-project-symbols.open",
                 "Go to symbol",
+                CommandScope::focused(&["git-project-symbols"]),
             ),
             (
                 "git.project-diff.symbols.close",
                 "git-project-symbols.close",
                 "Close Project Diff symbols",
+                CommandScope::focused(&["git-project-symbols"]),
             ),
         ] {
-            register_renamed_action(registry, command, action, description);
+            register_renamed_action(registry, command, action, description, scope);
         }
         for fold in ProjectDiffFoldCommand::ALL {
             let command = fold.command_id();
-            register_renamed_action(registry, &command, &fold.action_id(), fold.description());
+            register_renamed_action(
+                registry,
+                &command,
+                &fold.action_id(),
+                fold.description(),
+                CommandScope::focused(&["git-project-diff"]),
+            );
             registry.binding("git-project-diff", "normal", &fold.keys(), &command);
         }
         for mode in ["normal", "select"] {
@@ -435,10 +451,12 @@ impl BuiltinPlugins {
             "git.sidebar.focus",
             "git.sidebar-focus",
             "Focus Git sidebar",
+            CommandScope::Workspace,
         );
         registry.command(
             "files",
             "Open file tree",
+            CommandScope::Workspace,
             HostRequest::OpenBuffer {
                 kind: "files".into(),
                 argument: serde_json::json!({}),
@@ -447,6 +465,7 @@ impl BuiltinPlugins {
         registry.command(
             "git",
             "Open Git changes",
+            CommandScope::Workspace,
             HostRequest::OpenBuffer {
                 kind: "git".into(),
                 argument: serde_json::json!({}),
@@ -500,6 +519,7 @@ impl BuiltinPlugins {
                 registry.command(
                     &command,
                     "Switch Git page",
+                    CommandScope::buffer(kind),
                     source.tab_request(source.other_tab()),
                 );
                 register_scoped_command_alias(registry, kind, &action, &command);
@@ -513,7 +533,12 @@ impl BuiltinPlugins {
             ] {
                 let action = page.tab_action();
                 let command = source.tab_command(page);
-                registry.command(&command, description, source.tab_request(page));
+                registry.command(
+                    &command,
+                    description,
+                    CommandScope::buffer(kind),
+                    source.tab_request(page),
+                );
                 register_scoped_command_alias(registry, kind, action, &command);
                 for mode in ["normal", "select"] {
                     registry.binding(kind, mode, &["C-w", key], &command);
@@ -541,9 +566,10 @@ impl BuiltinPlugins {
             "Return to commits",
         );
         registry.binding("git-commit-files", "normal", &["Esc"], &back);
-        registry.buffer_command(
+        registry.scoped_buffer_command(
             "git.files.toggle-layout",
             "Toggle tree / flat view",
+            CommandScope::Buffer(vec!["git".into(), "git-sidebar".into()]),
             "git",
             "toggle-view",
         );
@@ -591,6 +617,7 @@ impl BuiltinPlugins {
             "git.diff.toggle-layout",
             "git-diff.toggle-layout",
             "Switch Git comparison layout",
+            CommandScope::focused(&["git-diff-editor"]),
         );
         registry.command_alias("git.diff-layout", "git.diff.toggle-layout");
         register_renamed_action(
@@ -598,12 +625,14 @@ impl BuiltinPlugins {
             "git.diff.focus-other-side",
             "git-diff.focus-other-side",
             "Focus the other side of the Git comparison",
+            CommandScope::focused(&["git-diff-editor"]),
         );
         register_renamed_action(
             registry,
             "git.diff.unstage-hunk",
             "git-diff.unstage-hunk",
             "Unstage Git hunk",
+            CommandScope::focused(&["git-diff-editor"]),
         );
         for mode in ["normal", "select"] {
             registry.binding(

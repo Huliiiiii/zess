@@ -1,3 +1,4 @@
+use zess_plugin::CommandContext;
 use zess_plugin::command_menu::{fuzzy_command_name, help_rows};
 use zess_text::TextPromptKind;
 
@@ -48,6 +49,7 @@ pub(super) struct Help {
 #[derive(Clone)]
 pub(super) struct HelpContext {
     scopes: Vec<String>,
+    buffer_kind: Option<String>,
     mode: String,
 }
 
@@ -62,25 +64,47 @@ impl Session {
             .map(String::as_str)
             .collect::<Vec<_>>();
         scripts.with_keymap(|keymap| {
-            scripts.with_commands(|commands| help_rows(commands, keymap, &scopes, &context.mode))
+            scripts.with_commands(|commands| {
+                help_rows(
+                    commands,
+                    keymap,
+                    CommandContext {
+                        scopes: &scopes,
+                        buffer_kind: context.buffer_kind.as_deref(),
+                        ..Default::default()
+                    },
+                    &context.mode,
+                )
+            })
         })
     }
 
     #[cfg(test)]
     pub(super) fn command_candidates(&self, prefix: &str) -> Vec<CommandCandidate> {
-        let buffer_kind = self.command_buffer_kind(self.client_state.focus);
+        let origin = self.client_state.focus;
+        let (scopes, _) = self.underlying_view_key_context(origin);
+        let context = CommandContext {
+            scopes: &scopes,
+            buffer_kind: self.command_buffer_kind(origin),
+            ..Default::default()
+        };
         self.scripts
             .as_ref()
             .map(|scripts| {
-                scripts.with_commands(|catalog| command_candidates(catalog, buffer_kind, prefix))
+                scripts.with_commands(|catalog| command_candidates(catalog, context, prefix))
             })
             .unwrap_or_default()
     }
 
     pub(super) fn fuzzy_command_name(&self, view: u64, input: &str) -> Option<String> {
         let scripts = self.scripts.as_ref()?;
-        let buffer_kind = self.command_buffer_kind(view);
-        scripts.with_commands(|catalog| fuzzy_command_name(catalog, buffer_kind, input))
+        let (scopes, _) = self.underlying_view_key_context(view);
+        let context = CommandContext {
+            scopes: &scopes,
+            buffer_kind: self.command_buffer_kind(view),
+            ..Default::default()
+        };
+        scripts.with_commands(|catalog| fuzzy_command_name(catalog, context, input))
     }
 
     pub(super) fn show_help(&mut self) {
@@ -93,6 +117,7 @@ impl Session {
         let (scopes, mode) = self.key_context();
         let context = HelpContext {
             scopes: scopes.into_iter().map(str::to_owned).collect(),
+            buffer_kind: self.command_buffer_kind(source).map(str::to_owned),
             mode: mode.to_owned(),
         };
         let source_view = &self.client_state.views[&source];

@@ -11,6 +11,7 @@ fn install_files_commands(terminal: &mut Terminal) {
     commands.command(
         "tree.open",
         "Open Files",
+        zess_plugin::CommandScope::Workspace,
         HostRequest::OpenBuffer {
             kind: "files".into(),
             argument: json!({}),

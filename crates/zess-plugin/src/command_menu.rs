@@ -9,7 +9,9 @@ use unicode_width::UnicodeWidthStr;
 use zess_filter::Filter;
 use zess_ui::{DisplayRow, FrameRow, SELECTION_STYLE, Span, clip_spans, fit};
 
-use crate::{CommandCatalog, CommandInfo, CommandLineEntry, Keymap, ResolvedBinding};
+use crate::{
+    CommandCatalog, CommandContext, CommandInfo, CommandLineEntry, Keymap, ResolvedBinding,
+};
 
 static MATCHER: LazyLock<Mutex<Matcher>> =
     LazyLock::new(|| Mutex::new(Matcher::new(Config::DEFAULT)));
@@ -58,11 +60,11 @@ impl CommandCandidate {
 
 pub fn command_candidates(
     catalog: &CommandCatalog,
-    buffer_kind: Option<&str>,
+    context: CommandContext<'_>,
     prefix: &str,
 ) -> Vec<CommandCandidate> {
     if let Some(command) = catalog.resolve_command_line(prefix)
-        && !command.available_in(buffer_kind)
+        && !command.available_in(context)
     {
         return Vec::new();
     }
@@ -77,7 +79,7 @@ pub fn command_candidates(
     let mut buffer = Vec::new();
     let mut commands = catalog
         .command_line_entries()
-        .filter(|(command, _)| command.available_in(buffer_kind))
+        .filter(|(command, _)| command.available_in(context))
         .filter_map(|(command, entry)| {
             std::iter::once(entry.name.as_str())
                 .chain(entry.aliases.iter().map(String::as_str))
@@ -88,14 +90,8 @@ pub fn command_candidates(
                         &mut matcher,
                         &mut indices,
                     )?;
-                    let priority = if !prefix.is_empty() && name == prefix {
-                        0
-                    } else if !prefix.is_empty() && name != entry.name && name.starts_with(prefix) {
-                        1
-                    } else {
-                        2
-                    };
-                    Some(((priority, Reverse(score)), name, indices))
+                    let rank = (name != prefix, !name.starts_with(prefix), Reverse(score));
+                    Some((rank, name, indices))
                 })
                 .min_by_key(|(rank, _, _)| *rank)
                 .map(|(rank, name, mut indices)| {
@@ -127,18 +123,18 @@ pub fn command_candidates(
 
 fn completion_candidates(
     catalog: &CommandCatalog,
-    buffer_kind: Option<&str>,
+    context: CommandContext<'_>,
     prefix: &str,
 ) -> Vec<CommandCandidate> {
     if !prefix.contains(char::is_whitespace) {
-        return command_candidates(catalog, buffer_kind, prefix);
+        return command_candidates(catalog, context, prefix);
     }
     let Some((name, arguments)) = prefix.trim_start().split_once(char::is_whitespace) else {
         return Vec::new();
     };
     let Some(command) = catalog
         .resolve_command_line(name)
-        .filter(|command| command.available_in(buffer_kind))
+        .filter(|command| command.available_in(context))
     else {
         return Vec::new();
     };
@@ -191,7 +187,7 @@ fn completion_candidates(
 
 pub fn fuzzy_command_name(
     catalog: &CommandCatalog,
-    buffer_kind: Option<&str>,
+    context: CommandContext<'_>,
     input: &str,
 ) -> Option<String> {
     if input.is_empty()
@@ -200,7 +196,7 @@ pub fn fuzzy_command_name(
     {
         return None;
     }
-    command_candidates(catalog, buffer_kind, input)
+    command_candidates(catalog, context, input)
         .into_iter()
         .next()
         .map(|candidate| candidate.name)
@@ -225,7 +221,7 @@ pub enum CompletionDirection {
 
 pub fn complete_command(
     catalog: &CommandCatalog,
-    buffer_kind: Option<&str>,
+    context: CommandContext<'_>,
     text: &mut String,
     completion: &mut Option<Completion>,
     direction: CompletionDirection,
@@ -234,7 +230,7 @@ pub fn complete_command(
     let prefix = completion
         .as_ref()
         .map_or(text.as_str(), |selection| selection.prefix.as_str());
-    let candidates = completion_candidates(catalog, buffer_kind, prefix);
+    let candidates = completion_candidates(catalog, context, prefix);
     if candidates.is_empty() {
         return;
     }
@@ -244,18 +240,10 @@ pub fn complete_command(
         }
         CompletionDirection::Next | CompletionDirection::Previous => 1,
     };
-    let first = &candidates[0];
-    let argument = prefix[first.replace_from..].trim_end();
     let current = completion.as_ref().map_or(0, |selection| selection.index);
     let index = match direction {
-        CompletionDirection::Next
-            if completion.is_none()
-                && first.replace_from != 0
-                && !argument.is_empty()
-                && first.name.starts_with(argument) =>
-        {
-            0
-        }
+        CompletionDirection::Next if completion.is_none() => 0,
+        CompletionDirection::Previous if completion.is_none() => candidates.len() - 1,
         CompletionDirection::Previous | CompletionDirection::Up => {
             (current + candidates.len() - steps % candidates.len()) % candidates.len()
         }
@@ -327,14 +315,14 @@ pub struct CommandGrid {
 impl CommandGrid {
     pub fn new(
         catalog: &CommandCatalog,
-        buffer_kind: Option<&str>,
+        context: CommandContext<'_>,
         text: &str,
         completion: Option<&Completion>,
         width: usize,
         height: usize,
     ) -> Self {
         let prefix = completion.map_or(text, |completion| completion.prefix.as_str());
-        let entries = completion_candidates(catalog, buffer_kind, prefix);
+        let entries = completion_candidates(catalog, context, prefix);
         let selected =
             (!entries.is_empty()).then(|| completion.map_or(0, |completion| completion.index));
         let documentation = selected
@@ -343,7 +331,7 @@ impl CommandGrid {
             .or_else(|| {
                 let name = text.split_whitespace().next()?;
                 let command = catalog.resolve_command_line(name)?;
-                if !command.available_in(buffer_kind) {
+                if !command.available_in(context) {
                     return None;
                 }
                 Some(
@@ -481,6 +469,7 @@ impl CommandGrid {
 pub fn binding_entries(
     commands: &CommandCatalog,
     bindings: Vec<ResolvedBinding<'_>>,
+    context: CommandContext<'_>,
     prefix: &[String],
 ) -> Vec<(String, String)> {
     let mut entries = Vec::<(String, String)>::new();
@@ -490,6 +479,9 @@ pub fn binding_entries(
             continue;
         }
         let command = commands.resolve(binding.command);
+        if command.is_some_and(|command| !command.available_in(context)) {
+            continue;
+        }
         let identity = command.map_or(binding.command, |command| command.id.as_str());
         let key = binding.keys[prefix.len()..].join(" ");
         if let Some(index) = groups.get(&(binding.scope, identity)).copied() {
@@ -512,15 +504,21 @@ pub fn binding_entries(
 pub fn help_rows(
     commands: &CommandCatalog,
     keymap: &Keymap,
-    scopes: &[&str],
+    context: CommandContext<'_>,
     mode: &str,
 ) -> Vec<DisplayRow> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for binding in keymap.effective_bindings(scopes, mode) {
+    for binding in keymap.effective_bindings(context.scopes, mode) {
+        if commands
+            .resolve(binding.command)
+            .is_some_and(|command| !command.available_in(context))
+        {
+            continue;
+        }
         groups.entry(binding.scope).or_default().push(binding);
     }
     let mut rows = Vec::new();
-    for scope in scopes.iter().copied().rev() {
+    for scope in context.scopes.iter().copied().rev() {
         let Some(scope_id) = keymap.identities().scope(scope) else {
             continue;
         };
@@ -533,7 +531,7 @@ pub fn help_rows(
             ..DisplayRow::default()
         });
         rows.extend(
-            binding_entries(commands, bindings, &[])
+            binding_entries(commands, bindings, context, &[])
                 .into_iter()
                 .map(|(key, label)| DisplayRow {
                     id: key.clone(),

@@ -155,7 +155,7 @@ fn focus_requests_choose_an_interactive_pane_in_mixed_preview_groups() {
         r#"
 require "zess/buffer"
 require "zess/ui"
-register-command "mixed" "Show a surface and an interactive preview"
+register-command "mixed" 'workspace "Show a surface and an interactive preview"
   lambda : argument
     request-preview-group
       list

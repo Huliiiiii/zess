@@ -5,7 +5,7 @@ use unicode_width::UnicodeWidthStr;
 
 use zess_filter::{Case, CompileError, Filter, Query, QueryKind};
 use zess_plugin::{
-    BindingCatalog, ItemSelection, Keymap,
+    BindingCatalog, CommandContext, CommandSurface, ItemSelection, Keymap,
     command_menu::{filter_help_rows, help_rows},
 };
 use zess_ui::{
@@ -87,7 +87,9 @@ fn fit_matches(text: &str, style: &str, width: usize, matches: Vec<Range<usize>>
 
 pub(super) struct Help {
     title: String,
+    source_surface: CommandSurface,
     source_scopes: Vec<String>,
+    source_buffer_kind: Option<String>,
     source_mode: String,
     source_rows: Vec<DisplayRow>,
     rows: Vec<DisplayRow>,
@@ -104,13 +106,19 @@ impl Help {
     pub(super) fn new(
         catalog: &BindingCatalog,
         keymap: &Keymap,
-        scopes: &[&str],
+        context: CommandContext<'_>,
         mode: &str,
         title: &str,
     ) -> Self {
         let mut help = Self {
             title: format!("Help: {title}"),
-            source_scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+            source_surface: context.surface,
+            source_scopes: context
+                .scopes
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+            source_buffer_kind: context.buffer_kind.map(str::to_owned),
             source_mode: mode.to_owned(),
             source_rows: Vec::new(),
             rows: Vec::new(),
@@ -154,7 +162,16 @@ impl Help {
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        self.source_rows = help_rows(&catalog.commands, keymap, &scopes, &self.source_mode);
+        self.source_rows = help_rows(
+            &catalog.commands,
+            keymap,
+            CommandContext {
+                surface: self.source_surface,
+                scopes: &scopes,
+                buffer_kind: self.source_buffer_kind.as_deref(),
+            },
+            &self.source_mode,
+        );
 
         self.project_rows();
     }

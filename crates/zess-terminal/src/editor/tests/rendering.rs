@@ -6,6 +6,7 @@ fn key_hints_align_rows_and_keep_their_margins_when_unicode_is_clipped() {
     registry.register_action(
         "custom.open",
         "打开文件",
+        zess_plugin::CommandScope::Workspace,
         CommandImplementation::External(()),
     );
     registry.keymap.map(
