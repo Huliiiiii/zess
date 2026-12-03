@@ -418,6 +418,12 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Result<Option<PageMouseHit>> {
         let pressing = matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick);
+        if matches!(event.kind, MouseKind::Drag | MouseKind::Release)
+            && self.git_project_dragging()
+            && self.git_project_mouse(event, scroll_lines)?
+        {
+            return Ok(Some(PageMouseHit::Handled));
+        }
         let sidebar_area = self
             .git
             .as_ref()
@@ -637,6 +643,7 @@ impl Workbench {
             .as_mut()
             .is_some_and(|editor| editor.poll_comparison(&self.documents));
         let hunk_changed = self.poll_git_project_hunk_jump();
+        self.read_git_project(ProjectRead::Selection);
         project_changed || comparison_changed || hunk_changed
     }
 
@@ -837,12 +844,15 @@ impl Workbench {
         }
     }
 
-    fn git_project_command(&mut self, name: &str) -> Result<bool> {
+    fn git_project_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
         let Some(pane) = self.active_pane() else {
             return Ok(false);
         };
         if pane.view_id != self.git.as_ref().unwrap().project.as_ref().unwrap().view_id {
             return Ok(false);
+        }
+        if self.git_project_selection_command(name, effects)? {
+            return Ok(true);
         }
         let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
         match name {
@@ -911,6 +921,10 @@ impl Workbench {
         if let Some(motion) = zess_plugin::HunkMotion::parse(name)
             && (self.git_sidebar_focused() || self.active_git_project())
         {
+            ensure!(
+                self.git_project_selection_mode().is_none(),
+                "press Escape to clear the cross-file selection before jumping to a hunk"
+            );
             self.begin_git_project_hunk_jump(motion);
             return Ok(true);
         }
@@ -1091,7 +1105,7 @@ impl Workbench {
             return Ok(self.close_git_comparison(pane));
         }
         if self.git.as_ref().is_some_and(|git| git.project.is_some())
-            && self.git_project_command(name)?
+            && self.git_project_command(name, effects)?
         {
             return Ok(true);
         }

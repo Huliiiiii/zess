@@ -266,7 +266,10 @@ impl Workbench {
             if self.active_git_project() {
                 scopes.push("git-project-diff".into());
             }
-            return (scopes, text.view(BASELINE_VIEW).mode().into());
+            let mode = self
+                .git_project_selection_mode()
+                .unwrap_or_else(|| text.view(BASELINE_VIEW).mode());
+            return (scopes, mode.into());
         }
         if let Some(pane) = self.pages.live_document() {
             return (
@@ -331,8 +334,8 @@ impl Workbench {
             }
             return (
                 scopes,
-                self.documents
-                    .mode(pane.buffer_id, pane.view_id)
+                self.git_project_selection_mode()
+                    .or_else(|| self.documents.mode(pane.buffer_id, pane.view_id))
                     .unwrap_or("normal")
                     .into(),
             );
@@ -342,7 +345,10 @@ impl Workbench {
             if self.active_git_project() {
                 scopes.push("git-project-diff".into());
             }
-            return (scopes, "normal".into());
+            return (
+                scopes,
+                self.git_project_selection_mode().unwrap_or("normal").into(),
+            );
         }
         let scopes = host_view(state)
             .map(|view| view.key_scopes.clone())
@@ -2223,6 +2229,10 @@ impl Workbench {
             }
         } else if self.layer_paste(text, &mut effects)? {
             return Ok(effects);
+        } else if self.git_project_selection_mode().is_some() {
+            anyhow::bail!(
+                "paste is unavailable with a cross-file selection; press Escape to clear it"
+            );
         } else if let Some((baseline, pane)) = self.active_git_baseline_mut() {
             let effect = baseline.paste_text(BASELINE_VIEW, text)?;
             self.text_effect(TextTarget::GitBaseline(pane), effect, &mut effects);

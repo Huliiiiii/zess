@@ -854,12 +854,13 @@ impl Documents {
         width: usize,
         lines: Vec<Range<usize>>,
         focused: bool,
+        selection_override: Option<&[Range<usize>]>,
     ) -> Option<RenderResult> {
         let doc = self.copies.get_mut(&pane.buffer_id)?;
         doc.ensure_view(pane.view_id);
         Some(
             doc.text
-                .render_projected(pane.view_id, width, lines, focused),
+                .render_projected(pane.view_id, width, lines, focused, selection_override),
         )
     }
 

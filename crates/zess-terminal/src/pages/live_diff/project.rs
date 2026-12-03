@@ -1,5 +1,6 @@
 use super::*;
 use zess_plugin::ProjectDiffFoldCommand;
+use zess_ui::SELECTION_STYLE;
 
 #[derive(Clone, Copy)]
 struct SectionRow {
@@ -321,6 +322,50 @@ fn visible_source_runs(lines: impl Iterator<Item = usize>) -> Vec<Range<usize>> 
     runs
 }
 
+fn context_selection(
+    source: SectionSource,
+    selection: &Range<usize>,
+    baseline: &TextBuffer,
+    current: &TextBuffer,
+    rows: &[Result<SectionRow, usize>],
+) -> Vec<Range<usize>> {
+    let mut mapped = Vec::new();
+    for row in rows.iter().filter_map(|row| row.as_ref().ok()) {
+        let (Some(original_line), Some(current_line)) = (row.original, row.current) else {
+            continue;
+        };
+        if row.changed {
+            continue;
+        }
+        let (text, line, other, other_line) = match source {
+            SectionSource::Baseline => (baseline, original_line, current, current_line),
+            SectionSource::Current => (current, current_line, baseline, original_line),
+        };
+        if line >= text.line_count() || other_line >= other.line_count() {
+            continue;
+        }
+        let start = text.line_to_char(line);
+        let end = text.line_to_char(line + 1);
+        let selected_start = start.max(selection.start);
+        let selected_end = end.min(selection.end);
+        if selected_start >= selected_end {
+            continue;
+        }
+
+        let relative_start = selected_start - start;
+        let relative_end = selected_end - start;
+        let other_start = other.line_to_char(other_line);
+        mapped.push(other_start + relative_start..other_start + relative_end);
+    }
+    mapped
+}
+
+fn selects_fold(text: &TextBuffer, selection: &Range<usize>, lines: Range<usize>) -> bool {
+    let start = text.line_to_char(lines.start);
+    let end = text.line_to_char(lines.end);
+    start.max(selection.start) < end.min(selection.end)
+}
+
 fn section_cursor(
     rendered: &RenderResult,
     area: PreviewArea,
@@ -511,9 +556,13 @@ impl Editor {
     }
 
     pub(crate) fn at_section_edge(&self, documents: &Documents, down: bool) -> bool {
-        let (mode, row, lines) = if self.baseline_focused {
+        self.section_mode(documents) == "normal" && self.at_section_source_edge(documents, down)
+    }
+
+    pub(crate) fn at_section_source_edge(&self, documents: &Documents, down: bool) -> bool {
+        let (row, lines) = if self.baseline_focused {
             let view = self.index.view(BASELINE_VIEW);
-            (view.mode(), view.cursor().0, self.index.line_count())
+            (view.cursor().0, self.index.line_count())
         } else {
             let pane = self.pane;
             let Some((row, _)) = documents.position(pane.buffer_id, pane.view_id) else {
@@ -522,24 +571,17 @@ impl Editor {
             let Some(lines) = documents.line_count(pane.buffer_id) else {
                 return false;
             };
-            (
-                documents
-                    .mode(pane.buffer_id, pane.view_id)
-                    .unwrap_or("normal"),
-                row,
-                lines,
-            )
+            (row, lines)
         };
-        mode == "normal"
-            && if self.section_layout_ready(documents) {
-                self.section_folds
-                    .source_distance(self.baseline_focused, row, 1, lines, down)
-                    == 0
-            } else if down {
-                row + 1 >= lines
-            } else {
-                row == 0
-            }
+        if self.section_layout_ready(documents) {
+            self.section_folds
+                .source_distance(self.baseline_focused, row, 1, lines, down)
+                == 0
+        } else if down {
+            row + 1 >= lines
+        } else {
+            row == 0
+        }
     }
 
     pub(crate) fn move_across_folds(
@@ -729,6 +771,113 @@ impl Editor {
         self.goto_section_row(documents, layout, display, false);
     }
 
+    pub(crate) fn section_source<'a>(
+        &'a self,
+        documents: &'a Documents,
+        source: SectionSource,
+    ) -> Option<&'a TextBuffer> {
+        match source {
+            SectionSource::Baseline => Some(&self.index),
+            SectionSource::Current if self.is_worktree_deleted() => None,
+            SectionSource::Current => documents.text(self.pane.buffer_id),
+        }
+    }
+
+    pub(crate) fn section_hit(
+        &self,
+        event: &MouseEvent,
+        source: Option<SectionSource>,
+    ) -> Option<(SectionSource, usize)> {
+        let row = usize::from(event.row);
+        let column = usize::from(event.column);
+        let visible = if let Some(viewport) = &self.unified {
+            let area = self.worktree.area?;
+            if !area.contains(column, row) {
+                return None;
+            }
+            match viewport.rows.get(row - area.y)?.as_ref()? {
+                UnifiedRow::Removed(_) => SectionSource::Baseline,
+                UnifiedRow::Current { original, .. } if original.is_some() => {
+                    source.unwrap_or(if self.baseline_focused {
+                        SectionSource::Baseline
+                    } else {
+                        SectionSource::Current
+                    })
+                }
+                UnifiedRow::Current { .. } => SectionSource::Current,
+            }
+        } else if let Some(source) = source {
+            source
+        } else if self.baseline_hit.contains(event) {
+            SectionSource::Baseline
+        } else if self.worktree.contains(event) {
+            SectionSource::Current
+        } else {
+            return None;
+        };
+        if source.is_some_and(|source| source != visible)
+            || (visible == SectionSource::Current && self.is_worktree_deleted())
+        {
+            return None;
+        }
+        let hit = match visible {
+            SectionSource::Baseline => &self.baseline_hit,
+            SectionSource::Current => &self.worktree,
+        };
+        let area = hit.area?;
+        let offset = row.checked_sub(area.y + hit.header_rows)?;
+        let positions = hit.positions.get(offset)?.as_ref()?;
+        let text_start = area.x + hit.gutter;
+        let column = if source.is_some() {
+            column.saturating_sub(text_start)
+        } else {
+            column.checked_sub(text_start)?
+        };
+        let position = positions.get(column).or_else(|| positions.last())?;
+        Some((visible, *position))
+    }
+
+    pub(crate) fn section_point(&self, documents: &Documents) -> Option<(SectionSource, usize)> {
+        let (source, view) = if self.baseline_focused {
+            (SectionSource::Baseline, BASELINE_VIEW)
+        } else {
+            documents.position(self.pane.buffer_id, self.pane.view_id)?;
+            (SectionSource::Current, self.pane.view_id)
+        };
+        let text = self.section_source(documents, source)?;
+        let position = text
+            .view(view)
+            .selection()
+            .primary()
+            .cursor(text.rope().slice(..));
+        Some((source, position))
+    }
+
+    pub(crate) fn goto_section_point(
+        &mut self,
+        documents: &mut Documents,
+        source: SectionSource,
+        position: usize,
+    ) {
+        match source {
+            SectionSource::Baseline => {
+                self.index.select_at(BASELINE_VIEW, position, false);
+                self.baseline_focused = true;
+            }
+            SectionSource::Current => {
+                let pane = self.pane;
+                let _ = documents.edit(pane.buffer_id, pane.view_id, |text| {
+                    text.select_at(pane.view_id, position, false);
+                    Ok(TextEffect::default())
+                });
+                if self.baseline_focused {
+                    self.index.cancel_pending_command(BASELINE_VIEW);
+                    self.baseline_focused = false;
+                }
+            }
+        }
+    }
+
     pub(crate) fn fold_gutter_contains(&self, event: &MouseEvent) -> bool {
         self.baseline_hit.area.is_some_and(|area| {
             let gutter = PreviewArea {
@@ -752,6 +901,7 @@ impl Editor {
         layout: Layout,
         start: usize,
         focused: bool,
+        selection: Option<(SectionSource, Range<usize>)>,
     ) {
         let pane = self.pane;
         let Some(current_lines) = documents.line_count(pane.buffer_id) else {
@@ -806,11 +956,36 @@ impl Editor {
             visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.original));
         let modified =
             visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.current));
+        let projected_selection;
+        let (old_selection, current_selection) = if let Some((source, range)) = &selection {
+            let selected_baseline = *source == SectionSource::Baseline;
+            projected_selection = if !split
+                && selected_baseline != self.baseline_focused
+                && self.section_layout_ready(documents)
+            {
+                let text = documents
+                    .text(pane.buffer_id)
+                    .expect("the project section has a document");
+                context_selection(*source, range, &self.index, text, &rows)
+            } else {
+                Vec::new()
+            };
+            let range = std::slice::from_ref(range);
+            let projected = projected_selection.as_slice();
+            if selected_baseline {
+                (Some(range), Some(projected))
+            } else {
+                (Some(projected), Some(range))
+            }
+        } else {
+            (None, None)
+        };
         let old = self.index.render_projected(
             BASELINE_VIEW,
             old_area.width - old_gutter,
             original,
             focused && self.baseline_focused,
+            old_selection,
         );
         let current = documents
             .render_projected(
@@ -818,6 +993,7 @@ impl Editor {
                 current_area.width - current_gutter,
                 modified,
                 focused && !self.baseline_focused,
+                current_selection,
             )
             .expect("the project section has a document");
         if focused {
@@ -861,10 +1037,23 @@ impl Editor {
             let y = area.y + offset;
             let row = match row {
                 Ok(row) => row,
-                Err(_) => {
-                    let marker = FrameRow {
+                Err(index) => {
+                    let mut marker = FrameRow {
                         spans: vec![span("+", "linenr")],
                     };
+                    if let Some((source, selection)) = &selection {
+                        let fold = &self.section_folds.folds[index];
+                        let text = self
+                            .section_source(documents, *source)
+                            .expect("a project selection has source text");
+                        if selects_fold(
+                            text,
+                            selection,
+                            fold.source_lines(*source == SectionSource::Baseline),
+                        ) {
+                            marker.spans[0].style = SELECTION_STYLE.into();
+                        }
+                    }
                     put_row(frame, PreviewArea { y, ..area }, marker);
                     self.baseline_hit.positions.push(None);
                     self.worktree.positions.push(None);

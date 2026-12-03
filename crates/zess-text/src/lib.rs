@@ -431,8 +431,11 @@ impl TextView {
     pub fn text_mode(&self) -> TextMode {
         self.mode.clone()
     }
-    pub fn command_count(&self) -> CommandCount {
+    pub const fn command_count(&self) -> CommandCount {
         self.count
+    }
+    pub const fn selected_register(&self) -> Option<char> {
+        self.register
     }
     pub fn selection_count(&self) -> usize {
         self.selection.len()
@@ -1003,6 +1006,20 @@ impl TextBuffer {
     pub fn line_to_char(&self, line: usize) -> usize {
         self.rope.line_to_char(line)
     }
+
+    pub fn grapheme_end(&self, offset: usize) -> usize {
+        next_grapheme_boundary(self.rope.slice(..), offset)
+    }
+
+    pub fn selection_anchor(&self, id: u64) -> usize {
+        let range = self.view(id).selection().primary();
+        if range.head < range.anchor {
+            prev_grapheme_boundary(self.rope.slice(..), range.anchor)
+        } else {
+            range.anchor
+        }
+    }
+
     pub fn view(&self, id: u64) -> &TextView {
         &self.views[&id]
     }
@@ -2606,6 +2623,7 @@ impl TextBuffer {
                     ..PreviewViewport::default()
                 },
                 selection: None,
+                projected_selection: None,
                 focused: false,
                 jump_labels: &HashMap::new(),
             },
@@ -2878,6 +2896,7 @@ impl TextBuffer {
         height: usize,
         projected: Option<Vec<ops::Range<usize>>>,
         focused: bool,
+        selection_override: Option<&[ops::Range<usize>]>,
     ) -> RenderResult {
         let (row, cursor_column) = self.layout_text_view(id, width, height);
         let tab_width = self.tab_width();
@@ -2939,7 +2958,8 @@ impl TextBuffer {
                         height: lines.len(),
                         ..PreviewViewport::default()
                     },
-                    selection: Some(&view.selection),
+                    selection: selection_override.is_none().then_some(&view.selection),
+                    projected_selection: selection_override,
                     focused,
                     jump_labels: &jump_labels,
                 },
@@ -2979,17 +2999,20 @@ impl TextBuffer {
                 first_line.min(count)..(first_line + height).min(count),
             ))),
             focused,
+            None,
         )
     }
 
     /// Paints ordered, disjoint source line ranges. Rows, hits and cursor are
     /// indexed across the concatenated ranges.
+    /// A selection override supplies ordered, disjoint character ranges.
     pub fn render_projected(
         &mut self,
         id: u64,
         width: usize,
         mut lines: Vec<ops::Range<usize>>,
         focused: bool,
+        selection_override: Option<&[ops::Range<usize>]>,
     ) -> RenderResult {
         let count = self.rope.len_lines();
         for range in &mut lines {
@@ -2997,11 +3020,11 @@ impl TextBuffer {
             range.end = range.end.min(count);
         }
         let height = lines.iter().map(ops::Range::len).sum();
-        self.render_view(id, width, height, Some(lines), focused)
+        self.render_view(id, width, height, Some(lines), focused, selection_override)
     }
 
     pub fn render(&mut self, id: u64, width: usize, height: usize, focused: bool) -> RenderResult {
-        self.render_view(id, width, height, None, focused)
+        self.render_view(id, width, height, None, focused, None)
     }
 }
 
@@ -3053,6 +3076,7 @@ fn wrap_preview_graphemes(
 struct TextPaint<'a> {
     viewport: PreviewViewport,
     selection: Option<&'a Selection>,
+    projected_selection: Option<&'a [ops::Range<usize>]>,
     focused: bool,
     jump_labels: &'a HashMap<usize, char>,
 }
@@ -3065,6 +3089,7 @@ fn paint_text(
     TextPaint {
         viewport,
         selection,
+        projected_selection,
         focused,
         jump_labels,
     }: TextPaint<'_>,
@@ -3093,14 +3118,22 @@ fn paint_text(
     });
     let end_range = ranges.partition_point(|range| range.from() < end_char);
     let visible_ranges = &ranges[first_range..end_range];
+    let selection_ranges = if let Some(ranges) = projected_selection {
+        let start = ranges.partition_point(|range| range.end <= start_char);
+        let ranges = &ranges[start..];
+        let end = ranges.partition_point(|range| range.start < end_char);
+        ranges[..end].to_vec()
+    } else {
+        visible_ranges
+            .iter()
+            .filter(|range| (!readonly || focused) && range.from() < range.to())
+            .map(|range| range.from()..range.to())
+            .collect()
+    };
     let mut overlays = OverlayHighlighter::new([
         OverlayHighlights::Homogeneous {
             highlight: Highlight::new(0),
-            ranges: visible_ranges
-                .iter()
-                .filter(|range| (!readonly || focused) && range.from() < range.to())
-                .map(|range| range.from()..range.to())
-                .collect(),
+            ranges: selection_ranges,
         },
         OverlayHighlights::Homogeneous {
             highlight: Highlight::new(1),
@@ -3224,7 +3257,24 @@ fn paint_text(
             }
         }
 
-        hits.resize(width, start_char + text.chars().count());
+        let end_char = start_char + text.chars().count();
+        if hits.len() < width
+            && column >= viewport.horizontal_scroll
+            && end_char < start_char + line.len_chars()
+            && projected_selection.is_some_and(|ranges| {
+                let index = ranges.partition_point(|range| range.end <= end_char);
+                ranges
+                    .get(index)
+                    .is_some_and(|range| range.start < start_char + line.len_chars())
+            })
+        {
+            spans.push(Span {
+                text: " ".into(),
+                style: SELECTION_STYLE.into(),
+                base_style: None,
+            });
+        }
+        hits.resize(width, end_char);
         hit_positions.push(hits);
         rows.push(FrameRow { spans });
     }

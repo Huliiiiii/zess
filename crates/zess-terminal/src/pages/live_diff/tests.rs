@@ -58,13 +58,13 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
             rows: vec![FrameRow::default(); area.height],
             ..Frame::default()
         };
-        editor.render_section(&mut frame, area, &mut documents, layout, 2, true);
+        editor.render_section(&mut frame, area, &mut documents, layout, 2, true, None);
         editor
             .index
             .execute_command(BASELINE_VIEW, "text.goto-word")
             .unwrap();
         frame.rows.fill(FrameRow::default());
-        editor.render_section(&mut frame, area, &mut documents, layout, 2, true);
+        editor.render_section(&mut frame, area, &mut documents, layout, 2, true, None);
 
         assert!(
             frame.rows[0]
@@ -81,6 +81,104 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
             (start, start + "visible".len())
         );
     }
+}
+
+#[test]
+fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
+    let pane = DocumentPane {
+        buffer_id: 7,
+        view_id: 1,
+    };
+    let baseline = "old\r\n\t界x\r\n";
+    let current = "new-new\r\n\t界x\r\n";
+    let mut editor = Editor::comparison(
+        pane,
+        GitComparison::Staged {
+            target: DiffTarget {
+                path: "note.txt".into(),
+                original_path: None,
+            },
+            baseline: baseline.into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+    );
+    let mut documents = Documents::default();
+    documents.open(pane.buffer_id);
+    documents.receive(DocumentEvent::Snapshot(DocumentSnapshot {
+        buffer_id: pane.buffer_id,
+        version: 1,
+        modified: false,
+        readonly: true,
+        language: None,
+        path: None,
+        text: current.into(),
+        history: Default::default(),
+    }));
+    editor.compared_version = Some(documents.text(pane.buffer_id).unwrap().version());
+    editor.changes = AlignedChange::project(compare_lines(baseline, current)).into();
+    let area = PreviewArea {
+        x: 0,
+        y: 0,
+        width: 48,
+        height: 3,
+    };
+    let mut frame = Frame {
+        width: u16::try_from(area.width).expect("the fixture area fits the terminal width"),
+        height: u16::try_from(area.height).expect("the fixture area fits the terminal height"),
+        rows: vec![FrameRow::default(); area.height],
+        ..Frame::default()
+    };
+    let local = editor.index.view(BASELINE_VIEW).selection().primary();
+    editor.render_section(
+        &mut frame,
+        area,
+        &mut documents,
+        Layout::Unified,
+        0,
+        false,
+        Some((SectionSource::Baseline, 1..10)),
+    );
+
+    let selected_text = |row: usize| {
+        frame.rows[row]
+            .spans
+            .iter()
+            .filter(|span| matches!(span.style.as_str(), "selection" | "diff.deleted.selected"))
+            .map(|span| span.text.as_str())
+            .collect::<String>()
+    };
+    assert_eq!(selected_text(0), "ld ");
+    assert_eq!(selected_text(1), "");
+    assert_eq!(selected_text(2), "    界x ");
+    assert_eq!(frame.cursor, None);
+    assert_eq!(
+        editor.index.view(BASELINE_VIEW).selection().primary(),
+        local
+    );
+
+    for (column, baseline_offset, current_offset) in [(7, 5, 9), (9, 6, 10), (20, 8, 12)] {
+        let event = MouseEvent {
+            kind: MouseKind::Drag,
+            column,
+            row: 2,
+        };
+        assert_eq!(
+            editor.section_hit(&event, Some(SectionSource::Baseline)),
+            Some((SectionSource::Baseline, baseline_offset))
+        );
+        assert_eq!(
+            editor.section_hit(&event, None),
+            Some((SectionSource::Current, current_offset))
+        );
+    }
+
+    let gutter = MouseEvent {
+        kind: MouseKind::Press,
+        column: 2,
+        row: 2,
+    };
+    assert!(editor.section_hit(&gutter, None).is_none());
 }
 
 #[test]
