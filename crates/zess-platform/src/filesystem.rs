@@ -79,6 +79,7 @@ pub trait FileSystem: Send + Sync {
         bytes: &[u8],
     ) -> io::Result<PathBuf>;
     fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Reports an invalid path name as `InvalidInput`.
     fn metadata(&self, path: &Path) -> io::Result<Metadata>;
     /// Returns the filesystem device for discovery on platforms that expose it.
     fn device_id(&self, path: &Path) -> io::Result<Option<u64>> {
@@ -233,7 +234,19 @@ impl FileSystem for NativeFileSystem {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
-        fs::metadata(path)
+        let result = fs::metadata(path);
+        #[cfg(windows)]
+        let result = result.map_err(|error| {
+            use windows_sys::Win32::Foundation::{ERROR_BAD_PATHNAME, ERROR_INVALID_NAME};
+
+            match error.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_BAD_PATHNAME | ERROR_INVALID_NAME) => {
+                    io::Error::new(io::ErrorKind::InvalidInput, error)
+                }
+                _ => error,
+            }
+        });
+        result
     }
 
     fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {

@@ -50,6 +50,11 @@ pub(super) enum Effect {
         path: String,
         line: usize,
     },
+    OpenFileReferences {
+        source: DocumentPane,
+        source_path: Option<String>,
+        references: Vec<String>,
+    },
     ClipboardRead {
         id: u64,
         primary: bool,
@@ -1792,6 +1797,36 @@ impl Workbench {
             anyhow::bail!("{notice}");
         }
         match name {
+            "text.goto-file" => {
+                let source = self.active_pane().context("no active document pane")?;
+                let (source_path, references) = if let Some((text, _)) = self.active_git_baseline()
+                {
+                    (
+                        self.git_file_reference_path().map(str::to_owned),
+                        text.file_references(BASELINE_VIEW),
+                    )
+                } else if let Some(file_references) = self.pages.file_references() {
+                    file_references
+                } else {
+                    let pane = doc.context("file navigation requires a text buffer")?;
+                    let text = self
+                        .documents
+                        .text(pane.buffer_id)
+                        .context("document has not loaded")?;
+                    let path = self
+                        .git_file_reference_path()
+                        .map(str::to_owned)
+                        .or_else(|| text.path().map(|path| path.to_string_lossy().into_owned()));
+                    (path, text.file_references(pane.view_id))
+                };
+                self.cancel_active_command(state);
+                ensure!(!references.is_empty(), "No file path in the selection");
+                effects.push(Effect::OpenFileReferences {
+                    source,
+                    source_path,
+                    references,
+                });
+            }
             zess_protocol::GOTO_DEFINITION_COMMAND => {
                 let pane = doc.context("definitions require an editable file buffer")?;
                 ensure!(

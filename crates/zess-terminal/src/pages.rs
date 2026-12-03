@@ -1553,6 +1553,14 @@ impl Pages {
         }
     }
 
+    pub(crate) fn file_references(&self) -> Option<(Option<String>, Vec<String>)> {
+        self.stack
+            .last()
+            .filter(|page| page.subscription.is_some())?
+            .previews
+            .file_references()
+    }
+
     pub(crate) fn preview_text(&mut self) -> Option<(&mut zess_text::TextBuffer, u64)> {
         self.stack
             .last_mut()

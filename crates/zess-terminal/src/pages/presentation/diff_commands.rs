@@ -60,6 +60,34 @@ impl Previews {
         Ok(pane)
     }
 
+    pub(in crate::pages) fn file_references(&self) -> Option<(Option<String>, Vec<String>)> {
+        if !self.focused {
+            return None;
+        }
+        let pane = self.current().ok()?;
+        let (path, buffer) = match &pane.content {
+            Content::Text { buffer, .. } => (pane.path.as_str(), buffer),
+            Content::Diff(preview) => {
+                let text = preview.text.as_ref()?;
+                let path = text.cursor_raw_row().and_then(|row| {
+                    let target = &preview.diff.file_at(row)?.target;
+                    let metadata = &preview.diff.index.rows[row];
+                    if metadata.new_line.is_none() && metadata.old_line.is_some() {
+                        Some(target.original_path.as_deref().unwrap_or(&target.path))
+                    } else {
+                        Some(target.path.as_str())
+                    }
+                });
+                (path.unwrap_or(&pane.path), &text.buffer)
+            }
+            Content::Rows { .. } => return None,
+        };
+        Some((
+            (!path.is_empty()).then(|| path.to_owned()),
+            buffer.file_references(super::PREVIEW_VIEW),
+        ))
+    }
+
     pub(in crate::pages) fn selected_patch(
         &self,
         revision: u64,

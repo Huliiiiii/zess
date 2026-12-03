@@ -43,6 +43,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     UseWorkspace => ("document.use-workspace", "Resolve the conflict using the workspace document"),
     SetLanguage => ("set-language", "Set or show the current buffer language"),
     Theme => ("theme", "Set or list session themes"),
+    GotoFile => ("text.goto-file", "Open files referenced by the selection or cursor"),
     GotoDefinition => ("text.goto-definition", "Go to definition"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
     CommandPrompt => ("command-prompt", "Enter a command"),
@@ -588,6 +589,32 @@ impl Session {
                         format!("Unknown theme {argument:?}. Run :theme to list themes.")
                     })?;
                     self.client_state.message = format!("Theme: {}", self.theme.name());
+                }
+            }
+            EditorCommand::GotoFile => {
+                self.ensure_buffer_switch_allowed(origin)?;
+                let source = self.client_state.views[&origin].location.buffer;
+                let text = self
+                    .document(source)
+                    .context("file navigation requires a text buffer")?;
+                let references = text.file_references(origin);
+                let source_path = text.path().map(Path::to_owned);
+                self.buffers
+                    .get_mut(&source)
+                    .and_then(Buffer::text)
+                    .expect("the navigation source is a text buffer")
+                    .cancel_pending_command(origin);
+                let (buffer_id, position, _) =
+                    self.open_file_references(source_path.as_deref(), &references)?;
+                if buffer_id != source {
+                    self.switch_buffer_with(origin, buffer_id, Value::Null)?;
+                }
+                if let Some(position) = position {
+                    self.buffers
+                        .get_mut(&buffer_id)
+                        .and_then(Buffer::text)
+                        .expect("opening a workspace file provides a text buffer")
+                        .select_at(origin, position, false);
                 }
             }
             EditorCommand::GotoDefinition => self.goto_definition(origin)?,

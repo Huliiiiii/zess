@@ -417,6 +417,18 @@ impl Session {
                         version,
                     },
                 ),
+            CommandAction::OpenFileReferences {
+                source_path,
+                references,
+            } => self
+                .open_file_references(source_path.as_deref().map(Path::new), references)
+                .map(
+                    |(buffer_id, position, version)| CommandOutcome::DocumentLocationOpened {
+                        buffer_id,
+                        position,
+                        version,
+                    },
+                ),
             CommandAction::GotoDefinition {
                 buffer_id,
                 row,

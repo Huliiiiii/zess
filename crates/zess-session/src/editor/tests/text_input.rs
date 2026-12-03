@@ -2,6 +2,43 @@ use super::input::Input;
 use super::*;
 
 #[test]
+fn gf_opens_relative_file_references_at_the_requested_position() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("nested")).unwrap();
+    fixture.write("target.txt", "workspace root\n");
+    fixture.write("nested/target.txt", "first line\nabcdef\n");
+
+    for (reference, input_keys) in [
+        ("(target.txt:2:3)", &["1", "4", "l"][..]),
+        ("target.txt:2:3", &["v", "%"][..]),
+    ] {
+        let source = fixture.write("nested/source.txt", reference);
+        let mut session = fixture.session(&[source]);
+        let mut input = Input::new(&mut session);
+        input.keys(input_keys);
+        input.keys(&["g", "f"]);
+
+        let target = input.text_state();
+        assert_eq!(target.source, "first line\nabcdef\n", "{}", input.trace());
+        assert_eq!(target.cursors, [(1, 2, 1, 2)], "{}", input.trace());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gf_prefers_an_existing_literal_filename_over_a_line_and_column_suffix() {
+    let fixture = Fixture::new();
+    let source = fixture.write("source.txt", "target.txt:2:3");
+    fixture.write("target.txt:2:3", "literal filename\n");
+    fixture.write("target.txt", "first line\nabcdef\n");
+    let mut session = fixture.session(&[source]);
+    let mut input = Input::new(&mut session);
+    input.keys(&["g", "f"]);
+
+    assert_eq!(input.text_state().source, "literal filename\n");
+}
+
+#[test]
 fn line_insertion_preserves_crlf_when_saved() {
     for (commands, expected) in [
         (

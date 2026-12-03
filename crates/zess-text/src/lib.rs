@@ -1397,6 +1397,59 @@ impl TextBuffer {
         self.refresh_cursors();
     }
 
+    pub fn file_references(&self, id: u64) -> Vec<String> {
+        let Some(view) = self.views.get(&id) else {
+            return Vec::new();
+        };
+        let text = self.rope.slice(..);
+        let selection = view.selection();
+        if selection.len() == 1 && selection.primary().len() <= 1 {
+            let range = selection.primary();
+            let cursor = text.char_to_byte(range.cursor(text));
+            let line = text.byte_to_line(cursor);
+            let lookaround = 1000;
+            let start = text
+                .line_to_byte(line)
+                .max(text.floor_char_boundary(cursor.saturating_sub(lookaround)));
+            let end = text
+                .line_to_byte(line + 1)
+                .min(text.ceil_char_boundary((cursor + lookaround).min(text.len_bytes())));
+            let nearby = text.byte_slice(start..end);
+            let path = helix_stdx::path::find_paths(nearby, true)
+                .take_while(|path| start + path.start <= cursor + 1)
+                .find_map(|mut path| {
+                    let mut suffix = nearby.byte_slice(path.end..).bytes().peekable();
+                    // Include a position suffix so the cursor can also sit on its digits.
+                    for _ in 0..2 {
+                        if suffix.next() != Some(b':') {
+                            break;
+                        }
+                        let mut digits = 0;
+                        while suffix.peek().is_some_and(u8::is_ascii_digit) {
+                            suffix.next();
+                            digits += 1;
+                        }
+                        if digits == 0 {
+                            break;
+                        }
+                        path.end += digits + 1;
+                    }
+                    (cursor <= start + path.end).then(|| nearby.byte_slice(path).to_string())
+                });
+            if let Some(path) = path {
+                return vec![path];
+            }
+        }
+        selection
+            .iter()
+            .filter_map(|range| {
+                let fragment = range.fragment(text);
+                let path = fragment.trim();
+                (!path.is_empty()).then(|| path.to_owned())
+            })
+            .collect()
+    }
+
     pub fn selections(&self, id: u64) -> Vec<Cursor> {
         let Some(view) = self.views.get(&id) else {
             return Vec::new();
