@@ -1067,6 +1067,188 @@ fn remote_commands_wait_for_snapshot_synchronization() {
 }
 
 #[test]
+fn quit_and_exit_leave_the_terminal_while_workspace_synchronization_is_unavailable() {
+    let mut registry = session_menu_registry();
+    registry.register_command(
+        "exit",
+        "Stop the server",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    let bindings = registry.binding_catalog();
+    for (command, expected_error) in [
+        ("q", None),
+        (
+            "exit",
+            Some("Workspace unavailable; the client exited and the server stop was not requested"),
+        ),
+    ] {
+        let phase = Arc::new(Phase::default());
+        let state = view_state(
+            BufferKind::Text { path: None },
+            ViewContent::Text { lines: Vec::new() },
+            &["global", "text"],
+        );
+        let delta = zess_protocol::SessionDelta::between(&state, &state);
+        let stream = ScriptedStream::new(
+            phase.clone(),
+            vec![
+                (
+                    0,
+                    vec![
+                        attached(),
+                        snapshot_with_bindings(1, state, bindings.clone()),
+                    ],
+                ),
+                (
+                    1,
+                    vec![ServerMessage::Delta {
+                        session_id: SessionId("session".into()),
+                        server_instance: ServerInstanceId("server".into()),
+                        base_revision: 3,
+                        state_revision: 4,
+                        delta,
+                    }],
+                ),
+            ],
+            None,
+        );
+        let output = stream.output.clone();
+        let mut terminal = ScriptedTerminal {
+            phase,
+            events: VecDeque::from([
+                None,
+                key(KeyCode::Char(':')),
+                Some(Event::Paste(command.into())),
+                key(KeyCode::Enter),
+            ]),
+            wait_at: None,
+            output: Vec::new(),
+            mouse: false,
+        };
+        let result = run_connection_with_devices(
+            ScriptedFactory(VecDeque::from([stream])),
+            &[],
+            &mut terminal,
+            &mut UnusedClipboard,
+        );
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            expected_error
+        );
+        let messages = messages(&output);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, ClientMessage::Resync { .. }))
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|message| !matches!(message, ClientMessage::Command { .. }))
+        );
+    }
+}
+
+#[test]
+fn exit_preserves_pending_document_edits_while_the_workspace_is_unavailable() {
+    let mut registry = session_menu_registry();
+    registry.register_command(
+        "exit",
+        "Stop the server",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    for (mode, key, name) in [
+        ("normal", "i", "text.insert"),
+        ("insert", "Esc", "text.escape"),
+    ] {
+        registry.register_action(
+            name,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
+        registry.binding("text", mode, &[key], name);
+    }
+    let bindings = registry.binding_catalog();
+    let phase = Arc::new(Phase::default());
+    let state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    let delta = zess_protocol::SessionDelta::between(&state, &state);
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![
+                    attached(),
+                    snapshot_with_bindings(1, state.clone(), bindings.clone()),
+                    document_contents(),
+                ],
+            ),
+            (
+                1,
+                vec![ServerMessage::Delta {
+                    session_id: SessionId("session".into()),
+                    server_instance: ServerInstanceId("server".into()),
+                    base_revision: 3,
+                    state_revision: 4,
+                    delta,
+                }],
+            ),
+            (8, vec![snapshot_with_bindings(4, state, bindings)]),
+            (10, vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = stream.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([
+            None,
+            key(KeyCode::Char('i')),
+            Some(Event::Paste("pending edit".into())),
+            key(KeyCode::Esc),
+            key(KeyCode::Char(':')),
+            Some(Event::Paste("exit".into())),
+            key(KeyCode::Enter),
+            None,
+            None,
+            None,
+        ]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&terminal.output)
+            .contains("reconnect to synchronize pending changes")
+    );
+    let messages = messages(&output);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        ClientMessage::Document(DocumentRequest::Edit { buffer_id: 7, changes, .. })
+            if matches!(changes.as_slice(), [change] if change.insert == "pending edit")
+    )));
+    assert!(
+        messages
+            .iter()
+            .all(|message| !matches!(message, ClientMessage::Command { .. }))
+    );
+}
+
+#[test]
 fn reconnect_queries_a_pending_command_without_executing_it_again() {
     let phase = Arc::new(Phase::default());
 
