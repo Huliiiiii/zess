@@ -137,12 +137,14 @@ fn connect_remote(
     let factory = remote
         .clone()
         .connection_factory(selection, ipc.clone(), program.clone());
-    let launcher = session_manager::Target::Remote {
-        options: remote,
-        config,
-        ipc,
-        program,
-    };
+    let launcher = session_manager::Launcher::local(
+        server::SessionManager::native(),
+        NativePlatform
+            .current_dir()
+            .unwrap_or_else(|_| PathBuf::from(".")),
+        default_config(&NativeFileSystem, &NativePlatform),
+    )
+    .with_remote(remote, config, ipc, program);
     zess_terminal::run_with_session_menu(Box::new(factory), files, &launcher)
 }
 
@@ -466,10 +468,8 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         return Ok(());
     }
 
-    let launcher = session_manager::Target::Local {
-        manager: manager.clone(),
-        config: config.clone(),
-    };
+    let launcher =
+        session_manager::Launcher::local(manager.clone(), workspace.clone(), config.clone());
     let target = if let Some(id) = selected_session {
         LocalSessionTarget::Session {
             endpoint: socket,
@@ -617,7 +617,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
                 None => NativePlatform.current_dir()?,
             };
             let config = config.or_else(|| default_config(&NativeFileSystem, &NativePlatform));
-            session_manager::run(server::SessionManager::native(), workspace, config)
+            session_manager::run(server::SessionManager::native(), &workspace, config)
         }
         Command::Editor(args) => run_editor(args, startup),
     }

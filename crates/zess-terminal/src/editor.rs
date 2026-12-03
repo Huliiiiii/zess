@@ -396,6 +396,31 @@ impl ClientEditor {
         Some(&self.bindings.as_ref()?.catalog)
     }
 
+    pub(super) fn command_key(&self, context: &KeyContext<'_>, command: &str) -> Option<String> {
+        if self.prompt_active() || self.help_focused() || !self.prefix.is_empty() {
+            return None;
+        }
+        let Bindings { catalog, keymap, .. } = self.bindings.as_ref()?;
+        let context_for_command = CommandContext {
+            surface: self.surface,
+            scopes: context.scopes,
+            buffer_kind: context.command_buffer_kind,
+        };
+        keymap
+            .effective_bindings(context.scopes, context.mode)
+            .into_iter()
+            .filter(|binding| {
+                catalog
+                    .commands
+                    .resolve(binding.command)
+                    .is_some_and(|info| {
+                        info.id == command && info.available_in(context_for_command)
+                    })
+            })
+            .min_by_key(|binding| binding.keys.len())
+            .map(|binding| binding.keys.join(" "))
+    }
+
     pub(super) const fn prompt_active(&self) -> bool {
         self.prompt.is_some()
     }

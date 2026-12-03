@@ -73,6 +73,7 @@ anyhow.workspace = true
 crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 zess-build.workspace = true
 zess-platform.workspace = true
 zess-remote.workspace = true
@@ -86,7 +87,6 @@ zess-ui.workspace = true
 [dev-dependencies]
 fnv.workspace = true
 serde.workspace = true
-tempfile.workspace = true
 
 [profile.dev]
 debug = 1

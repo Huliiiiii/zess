@@ -118,6 +118,7 @@ pub struct RemoteConnectionFactory {
     ipc: Arc<dyn LocalIpc>,
     program: PathBuf,
     display: String,
+    menu_source: String,
 }
 
 struct ConnectionObserver(ConnectionContext);
@@ -186,6 +187,7 @@ struct RemoteStream {
     input: Option<ReadEvents>,
     session_id: SessionId,
     attach_notice: Option<String>,
+    history_options: RemoteOptions,
 }
 
 impl Read for RemoteStream {
@@ -210,6 +212,16 @@ impl Write for RemoteStream {
 impl ConnectionStream for RemoteStream {
     fn session_id(&self) -> Option<&SessionId> {
         Some(&self.session_id)
+    }
+
+    fn attached(&mut self) {
+        let options = self.history_options.clone();
+        let existing = self.transport.existing();
+        let _ = std::thread::Builder::new()
+            .name("zess-ssh-session-history".into())
+            .spawn(move || {
+                let _ = options.sessions_on(existing);
+            });
     }
 
     fn take_attach_notice(&mut self) -> Option<String> {
@@ -285,6 +297,10 @@ impl ConnectionFactory for RemoteConnectionFactory {
         true
     }
 
+    fn session_menu_source(&self) -> Option<&str> {
+        Some(&self.menu_source)
+    }
+
     fn connect(
         &mut self,
         context: &ConnectionContext,
@@ -294,7 +310,7 @@ impl ConnectionFactory for RemoteConnectionFactory {
             .check()
             .map_err(ConnectionError::non_retryable)?;
         let (options, _broker) = self.options.with_connection_context(
-            self.ipc.clone(),
+            self.ipc.as_ref(),
             self.program.clone(),
             context,
         )?;
@@ -436,6 +452,7 @@ impl ConnectionFactory for RemoteConnectionFactory {
             transport,
             input: None,
             session_id: id,
+            history_options: self.options.clone(),
             attach_notice: replaced_protocol.map(|previous| {
                 format!("Remote session restarted for protocol {PROTOCOL_VERSION} (previously {previous})")
             }),
@@ -446,7 +463,7 @@ impl ConnectionFactory for RemoteConnectionFactory {
 impl RemoteOptions {
     pub(crate) fn with_connection_context(
         &self,
-        ipc: Arc<dyn LocalIpc>,
+        ipc: &dyn LocalIpc,
         program: PathBuf,
         context: &ConnectionContext,
     ) -> Result<(Self, AskpassBroker), ConnectionError> {
@@ -480,12 +497,14 @@ impl RemoteOptions {
                 name, workspace, ..
             } => format!("{}:{workspace} (new session {name})", self.target.host),
         };
+        let menu_source = crate::session_manager::remote_source(&self.target);
         RemoteConnectionFactory {
             options: self,
             selection,
             ipc,
             program,
             display,
+            menu_source,
             selected_session: None,
             session_id: None,
         }
@@ -511,9 +530,11 @@ impl RemoteOptions {
         factory
     }
 
-    fn request(&self, operation: ProxyOperation) -> Result<ProxyResponse, ConnectionError> {
-        let program = std::env::current_exe().map_err(ConnectionError::non_retryable)?;
-        let mut connection = transport::open(self, Arc::new(NativeLocalIpc), &program)?.stream;
+    fn request_on(
+        &self,
+        mut connection: zess_ipc::Stream,
+        operation: ProxyOperation,
+    ) -> Result<ProxyResponse, ConnectionError> {
         handshake_proxy(
             &mut connection,
             &self.target,
@@ -527,11 +548,70 @@ impl RemoteOptions {
         }
     }
 
-    pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
-        match self.request(ProxyOperation::List)? {
-            ProxyResponse::Sessions { sessions } => Ok(sessions),
+    fn request(&self, operation: ProxyOperation) -> Result<ProxyResponse, ConnectionError> {
+        let program = std::env::current_exe().map_err(ConnectionError::non_retryable)?;
+        let connection = transport::open(self, Arc::new(NativeLocalIpc), &program)?.stream;
+        self.request_on(connection, operation)
+    }
+
+    fn remember_session_list(&self, response: ProxyResponse) -> Result<Vec<SessionInfo>> {
+        match response {
+            ProxyResponse::Sessions { sessions } => {
+                crate::session_manager::remember_remote(&self.target, sessions.clone());
+                Ok(sessions)
+            }
             _ => bail!("remote manager did not return a session list"),
         }
+    }
+
+    fn sessions_on(&self, existing: transport::ExistingTransport) -> Result<Vec<SessionInfo>> {
+        let mut options = self.clone();
+        options.target.request_deadline = Some(Instant::now() + Duration::from_secs(2));
+        let connection = existing.open(&options.target)?;
+        let response = options.request_on(connection, ProxyOperation::List)?;
+        options.remember_session_list(response)
+    }
+
+    pub(crate) fn existing_sessions(
+        &self,
+        ipc: Arc<dyn LocalIpc>,
+        program: &Path,
+    ) -> Result<Vec<SessionInfo>> {
+        self.sessions_on(transport::ExistingTransport::for_target(
+            &self.target,
+            ipc,
+            program,
+        )?)
+    }
+
+    pub(crate) fn stop_instance(&self, session: &SessionInfo) -> Result<()> {
+        match self.request(ProxyOperation::StopInstance {
+            endpoint: session.endpoint.clone(),
+            session_id: session.session_id.clone(),
+        })? {
+            ProxyResponse::Stopped => Ok(()),
+            _ => bail!("remote manager did not confirm the stopped session"),
+        }
+    }
+
+    pub(crate) fn restart_instance(
+        &self,
+        session: &SessionInfo,
+        config: Option<String>,
+    ) -> Result<SessionInfo> {
+        match self.request(ProxyOperation::RestartInstance {
+            endpoint: session.endpoint.clone(),
+            session_id: session.session_id.clone(),
+            config,
+        })? {
+            ProxyResponse::Session { session } => Ok(session),
+            _ => bail!("remote manager did not return the restarted session"),
+        }
+    }
+
+    pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        let response = self.request(ProxyOperation::List)?;
+        self.remember_session_list(response)
     }
 
     fn workspace_sessions(&self, workspace: String) -> Result<Vec<SessionInfo>, ConnectionError> {
@@ -930,6 +1010,28 @@ fn prepare_proxy(
             manager
                 .stop_target(&target, force)
                 .map(|()| ProxyResponse::Stopped)
+        }
+        ProxyOperation::StopInstance {
+            endpoint,
+            session_id,
+        } => {
+            let target = manager.session_at(Path::new(&endpoint), session_id)?;
+            manager
+                .stop_target(&target, false)
+                .map(|()| ProxyResponse::Stopped)
+        }
+        ProxyOperation::RestartInstance {
+            endpoint,
+            session_id,
+            config,
+        } => {
+            let target = manager.session_at(Path::new(&endpoint), session_id)?;
+            let config = config
+                .map(PathBuf::from)
+                .or_else(|| crate::default_config(filesystem, host));
+            manager
+                .restart_target(&target, None, config.as_deref(), false, None)
+                .map(|session| ProxyResponse::Session { session })
         }
         ProxyOperation::Restart {
             session_id,

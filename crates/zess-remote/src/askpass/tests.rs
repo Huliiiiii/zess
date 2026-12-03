@@ -29,7 +29,7 @@ impl SshPromptHandler for Answer {
 #[test]
 fn prompts_and_rejections_pass_through_local_ipc() {
     let broker = AskpassBroker::start(
-        Arc::new(NativeLocalIpc),
+        &NativeLocalIpc,
         PathBuf::from("zess"),
         CancellationToken::new(),
         Arc::new(Answer),
@@ -92,7 +92,7 @@ fn closing_the_broker_cancels_a_waiting_prompt_and_removes_its_endpoint() {
     let (stopped, finished) = mpsc::channel();
     let task = CancellationToken::new();
     let broker = AskpassBroker::start(
-        Arc::new(NativeLocalIpc),
+        &NativeLocalIpc,
         PathBuf::from("zess"),
         task.clone(),
         Arc::new(Waiting(started, stopped)),
@@ -142,7 +142,7 @@ fn disconnected_notification_does_not_block_authentication() {
     let (started, notification_started) = mpsc::sync_channel(1);
     let (stopped, notification_stopped) = mpsc::sync_channel(1);
     let broker = AskpassBroker::start(
-        Arc::new(NativeLocalIpc),
+        &NativeLocalIpc,
         PathBuf::from("zess"),
         CancellationToken::new(),
         Arc::new(Notification { started, stopped }),
@@ -179,7 +179,7 @@ fn cancelling_the_connection_cancels_a_waiting_prompt() {
     let (stopped, _finished) = mpsc::channel();
     let task = CancellationToken::new();
     let broker = AskpassBroker::start(
-        Arc::new(NativeLocalIpc),
+        &NativeLocalIpc,
         PathBuf::from("zess"),
         task.clone(),
         Arc::new(Waiting(started, stopped)),

@@ -67,7 +67,7 @@ pub struct AskpassBroker {
 
 impl AskpassBroker {
     pub fn start(
-        ipc: Arc<dyn LocalIpc>,
+        ipc: &dyn LocalIpc,
         program: PathBuf,
         cancellation: CancellationToken,
         handler: Arc<dyn SshPromptHandler>,
