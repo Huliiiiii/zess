@@ -26,7 +26,7 @@ fn the_published_command_catalog_completes_available_theme_names() {
         let mut completion = None;
         complete_command(
             &bindings.commands,
-            zess_plugin::CommandContext::default(),
+            CommandContext::default(),
             &mut text,
             &mut completion,
             CompletionDirection::Next,
@@ -158,8 +158,14 @@ configure-theme catppuccin-latte
         defaults["diff.deleted"].background
     );
 
+    let bindings = session.binding_catalog();
+    let latte = &bindings.themes["catppuccin-latte"];
+    let preview = terminal
+        .theme_style_context
+        .styles(latte.palette.clone(), Some(&latte.overrides));
     session.command("theme catppuccin-latte").unwrap();
     SessionDelta::between(&terminal, &session.snapshot()).apply(&mut terminal);
+    assert_eq!(terminal.styles, preview);
     assert_eq!(
         terminal.styles["diff.added"].background,
         Some(StyleColor::Rgb {

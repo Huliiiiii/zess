@@ -17,6 +17,8 @@ pub enum BindingCommand {
 pub struct BindingCatalog {
     pub commands: CommandCatalog,
     pub status: crate::StatusConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub themes: BTreeMap<String, zess_ui::ThemeStyleLayer>,
     pub(crate) implementations: BTreeMap<String, BindingCommand>,
     pub(crate) keymap: KeymapDefinition,
 }

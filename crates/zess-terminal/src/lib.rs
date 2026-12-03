@@ -640,8 +640,25 @@ impl ClientConnection {
     }
 }
 
+fn requested_theme(action: &CommandAction) -> Option<&str> {
+    let CommandAction::Request {
+        request: HostRequest::Action { name, argument },
+        ..
+    } = action
+    else {
+        return None;
+    };
+    if name != "theme" {
+        return None;
+    }
+    argument["argument"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+}
+
 enum OperationCompletion {
     None,
+    Theme,
     PageCommand,
     Definition,
     WorkspaceAction {
@@ -669,6 +686,7 @@ enum OperationCompletion {
 impl OperationCompletion {
     fn for_action(action: &CommandAction) -> Self {
         match action {
+            action if requested_theme(action).is_some() => Self::Theme,
             CommandAction::PagePrompt {
                 subscription_id,
                 purpose,
@@ -699,8 +717,11 @@ impl OperationCompletion {
         }
     }
 
-    fn not_submitted(&self, workbench: &mut workbench::Workbench, reason: &str) {
+    fn not_submitted(&self, workbench: &mut workbench::Workbench, interaction: u64, reason: &str) {
         match self {
+            Self::Theme => {
+                workbench.editor.finish_theme_preview(interaction);
+            }
             Self::PagePrompt {
                 subscription_id,
                 purpose,
@@ -1681,7 +1702,9 @@ fn run_client<C: Clipboard>(
             while let Some(command) = ui.ready_command(&workbench, &ledger) {
                 if ledger.server_instance.as_ref() != Some(&command.server_instance) {
                     let message = "Session changed; the queued command was not submitted";
-                    command.completion.not_submitted(&mut workbench, message);
+                    command
+                        .completion
+                        .not_submitted(&mut workbench, command.interaction, message);
                     ui.notice = Some(message.into());
                     ui.dirty = true;
                     continue;
@@ -1695,7 +1718,9 @@ fn run_client<C: Clipboard>(
                 };
                 if framing::encode(&message)?.len() > MAX_INPUT_BYTES {
                     let reason = "Command exceeds the input byte limit";
-                    command.completion.not_submitted(&mut workbench, reason);
+                    command
+                        .completion
+                        .not_submitted(&mut workbench, command.interaction, reason);
                     ui.notice = Some(reason.into());
                     ui.dirty = true;
                     continue;
@@ -2068,6 +2093,11 @@ fn run_client<C: Clipboard>(
                             zess_protocol::OperationResult::Completed { outcome, .. } => {
                                 if let Some(operation) = ledger.operations.remove(&request_id) {
                                     match operation.completion {
+                                        OperationCompletion::Theme => {
+                                            ui.dirty |= workbench
+                                                .editor
+                                                .finish_theme_preview(operation.interaction);
+                                        }
                                         OperationCompletion::DiscardScratch { buffer_id } => {
                                             workbench.scratch_discard_result(buffer_id);
                                         }
@@ -2237,6 +2267,11 @@ fn run_client<C: Clipboard>(
                                 if let Some(operation) = ledger.operations.remove(&request_id) {
                                     let reason = "The previous operation's outcome is unknown; check the remote state before retrying";
                                     match operation.completion {
+                                        OperationCompletion::Theme => {
+                                            workbench
+                                                .editor
+                                                .finish_theme_preview(operation.interaction);
+                                        }
                                         OperationCompletion::DiscardScratch { buffer_id } => {
                                             workbench.scratch_discard_result(buffer_id);
                                         }
@@ -2341,6 +2376,9 @@ fn run_client<C: Clipboard>(
             connection.attached() && remote_state.is_some() && resync_deadline.is_none();
         if pages_available != synchronized {
             workbench.set_pages_available(synchronized);
+            if !synchronized {
+                workbench.editor.clear_pending_theme_preview();
+            }
             pages_available = synchronized;
         }
         let editing = attached_session.is_some()
@@ -2361,6 +2399,9 @@ fn run_client<C: Clipboard>(
                 workbench::Effect::Command(action) => {
                     let completion = OperationCompletion::for_action(&action);
                     if synchronized {
+                        if let Some(name) = requested_theme(&action) {
+                            workbench.editor.hold_theme_preview(interaction, name);
+                        }
                         ui.commands.push_back(QueuedCommand {
                             interaction,
                             server_instance: ledger
@@ -2372,7 +2413,7 @@ fn run_client<C: Clipboard>(
                         });
                     } else {
                         let reason = "Workspace unavailable; command was not submitted";
-                        completion.not_submitted(&mut workbench, reason);
+                        completion.not_submitted(&mut workbench, interaction, reason);
                         ui.notice = Some(reason.into());
                     }
                 }
@@ -2744,8 +2785,11 @@ fn run_client<C: Clipboard>(
                 for effect in next {
                     if !synchronized && let workbench::Effect::Command(action) = &effect {
                         let reason = "Workspace unavailable; command was not submitted";
-                        OperationCompletion::for_action(action)
-                            .not_submitted(&mut workbench, reason);
+                        OperationCompletion::for_action(action).not_submitted(
+                            &mut workbench,
+                            interaction,
+                            reason,
+                        );
                         ui.notice = Some(reason.into());
                     } else {
                         effects.push_back(effect);

@@ -115,6 +115,8 @@ pub struct SessionSnapshot {
     pub editor_options: zess_plugin::EditorOptions,
     pub text_options: serde_json::Value,
     pub styles: HashMap<String, zess_ui::TextStyle>,
+    #[serde(default, skip_serializing_if = "zess_ui::ThemeStyleContext::is_empty")]
+    pub theme_style_context: zess_ui::ThemeStyleContext,
     pub views: Vec<ViewSnapshot>,
     pub surfaces: Vec<SurfaceSnapshot>,
     pub layout: Vec<ViewArea>,
@@ -413,6 +415,8 @@ pub struct SessionDelta {
     pub text_options: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub styles: Option<HashMap<String, zess_ui::TextStyle>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_style_context: Option<zess_ui::ThemeStyleContext>,
     pub changed_views: Vec<ViewSnapshot>,
     pub surfaces: Vec<SurfaceSnapshot>,
     pub removed_views: Vec<u64>,
@@ -435,6 +439,8 @@ impl SessionDelta {
             text_options: (previous.text_options != next.text_options)
                 .then(|| next.text_options.clone()),
             styles: (previous.styles != next.styles).then(|| next.styles.clone()),
+            theme_style_context: (previous.theme_style_context != next.theme_style_context)
+                .then(|| next.theme_style_context.clone()),
             changed_views: next
                 .views
                 .iter()
@@ -475,6 +481,9 @@ impl SessionDelta {
         }
         if let Some(styles) = self.styles {
             state.styles = styles;
+        }
+        if let Some(context) = self.theme_style_context {
+            state.theme_style_context = context;
         }
         state
             .views

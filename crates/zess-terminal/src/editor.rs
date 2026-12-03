@@ -363,6 +363,7 @@ pub(super) struct ClientEditor {
     surface: CommandSurface,
     bindings: Option<Bindings>,
     prompt: Option<Prompt>,
+    pending_theme: Option<(u64, String)>,
     help: Option<OpenHelp>,
     prefix: Vec<String>,
     matching: KeyState,
@@ -401,6 +402,48 @@ impl ClientEditor {
         self.prompt
             .as_ref()
             .is_some_and(|prompt| matches!(prompt.kind, PromptKind::Command))
+    }
+
+    pub(super) fn theme_preview(&self) -> Option<&zess_ui::ThemeStyleLayer> {
+        let catalog = self.catalog()?;
+        let name = if let Some(prompt) = &self.prompt {
+            if !matches!(prompt.kind, PromptKind::Command) {
+                return None;
+            }
+            let (command, argument) = prompt.text.trim().split_once(char::is_whitespace)?;
+            let command = prompt.resolve_command_line(catalog, command).ok()?;
+            let is_theme = command.id == "theme"
+                && matches!(
+                    catalog.implementation(&command.id),
+                    Some(BindingCommand::Native)
+                );
+            if !is_theme {
+                return None;
+            }
+            argument.trim()
+        } else {
+            &self.pending_theme.as_ref()?.1
+        };
+        catalog.themes.get(name)
+    }
+
+    pub(super) fn hold_theme_preview(&mut self, interaction: u64, name: &str) {
+        if self
+            .catalog()
+            .is_some_and(|catalog| catalog.themes.contains_key(name))
+        {
+            self.pending_theme = Some((interaction, name.into()));
+        }
+    }
+
+    pub(super) fn finish_theme_preview(&mut self, interaction: u64) -> bool {
+        self.pending_theme
+            .take_if(|(pending, _)| *pending == interaction)
+            .is_some()
+    }
+
+    pub(super) fn clear_pending_theme_preview(&mut self) {
+        self.pending_theme = None;
     }
 
     pub(super) fn help_focused(&self) -> bool {
@@ -462,6 +505,7 @@ impl ClientEditor {
 
     pub(super) fn reset_input(&mut self) {
         self.prompt = None;
+        self.clear_pending_theme_preview();
         self.prefix.clear();
         self.matching.reset();
     }
@@ -659,6 +703,7 @@ impl ClientEditor {
         }
         match native {
             Some("command-prompt") => {
+                self.clear_pending_theme_preview();
                 let command_buffer_kind = if self.help_focused() {
                     None
                 } else {

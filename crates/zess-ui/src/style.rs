@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashMap};
+
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -102,5 +104,42 @@ impl TextStyle {
             }
         }
         self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ThemeStyleLayer {
+    pub palette: HashMap<String, TextStyle>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, TextStyle>,
+}
+
+/// Style sources shared by the active theme and its local previews.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThemeStyleContext {
+    pub git: HashMap<String, TextStyle>,
+    pub external_diff: HashMap<String, TextStyle>,
+}
+
+impl ThemeStyleContext {
+    pub fn is_empty(&self) -> bool {
+        self.git.is_empty() && self.external_diff.is_empty()
+    }
+
+    pub fn styles(
+        &self,
+        palette: HashMap<String, TextStyle>,
+        overrides: Option<&BTreeMap<String, TextStyle>>,
+    ) -> HashMap<String, TextStyle> {
+        let mut styles = self.git.clone();
+        styles.extend(palette);
+        if let Some(overrides) = overrides {
+            for (role, override_style) in overrides {
+                let style = styles.entry(role.clone()).or_default();
+                *style = std::mem::take(style).patch(override_style);
+            }
+        }
+        styles.extend(self.external_diff.clone());
+        styles
     }
 }
