@@ -81,6 +81,11 @@ enum Interaction {
         reply: Sender<Option<SessionId>>,
         active: Arc<AtomicBool>,
     },
+    Confirmation {
+        message: String,
+        reply: Sender<bool>,
+        active: Arc<AtomicBool>,
+    },
     Authentication {
         message: String,
         kind: AuthenticationInputKind,
@@ -93,7 +98,9 @@ enum Interaction {
 impl Interaction {
     fn active(&self) -> bool {
         let active = match self {
-            Self::Sessions { active, .. } | Self::Authentication { active, .. } => active,
+            Self::Sessions { active, .. }
+            | Self::Confirmation { active, .. }
+            | Self::Authentication { active, .. } => active,
         };
         active.load(Ordering::Acquire)
     }
@@ -135,6 +142,23 @@ impl ConnectionContext {
         self.requests.send(Interaction::Sessions {
             sessions,
             selected: 0,
+            reply,
+            active,
+        })?;
+        self.wake.signal();
+        self.receive_reply(receive, &self.cancellation)
+    }
+
+    /// Asks the user to confirm with Y or decline with N.
+    pub fn confirm(&self, message: String) -> Result<bool> {
+        let (reply, receive) = mpsc::channel();
+        let active = Arc::new(AtomicBool::new(true));
+        let _request = ActiveRequest {
+            active: active.clone(),
+            wake: &self.wake,
+        };
+        self.requests.send(Interaction::Confirmation {
+            message,
             reply,
             active,
         })?;
@@ -394,6 +418,20 @@ impl ConnectionPage {
                 }
                 false
             }
+            Interaction::Confirmation { reply, .. } => {
+                if key.kind != KeyEventKind::Press
+                    || !(key.modifiers - KeyModifiers::SHIFT).is_empty()
+                {
+                    return true;
+                }
+                let confirmed = match key.code {
+                    KeyCode::Char('y' | 'Y') => true,
+                    KeyCode::Char('n' | 'N') => false,
+                    _ => return true,
+                };
+                let _ = reply.send(confirmed);
+                true
+            }
             Interaction::Authentication {
                 kind, input, reply, ..
             } => match key.code {
@@ -484,6 +522,10 @@ impl ConnectionPage {
                         ));
                     }
                     "Up/Down select · Enter connect · Esc/Ctrl-c cancel"
+                }
+                Interaction::Confirmation { message, .. } => {
+                    lines.push(message.clone());
+                    "Y/N · Esc/Ctrl-c cancel"
                 }
                 Interaction::Authentication {
                     message,

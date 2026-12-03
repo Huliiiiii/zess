@@ -266,23 +266,14 @@ fn confirm_remote_replacement(
         (true, true) => "The session has an attached terminal and unsaved changes.",
         (true, false) => "The session has an attached terminal.",
         (false, true) => "The session has unsaved changes.",
-        (false, false) => {
-            return Err(ConnectionError::non_retryable(anyhow!(
-                "Remote proxy requested force restart for an unprotected session"
-            )));
-        }
+        (false, false) => "The session did not shut down automatically.",
     };
-    let prompt = AuthenticationPrompt {
-        message: format!(
+    context
+        .confirm(format!(
             "Force restart remote session {label}?\nWorkspace {}\nThe session uses protocol {}. {state}\nRestarting disconnects attached terminals and discards unsaved changes.",
             session.workspace, session.protocol_version,
-        ),
-        kind: AuthenticationKind::Confirmation,
-    };
-    let answer = context
-        .authenticate(prompt)
-        .map_err(ConnectionError::non_retryable)?;
-    Ok(answer.as_deref() == Some("yes"))
+        ))
+        .map_err(ConnectionError::non_retryable)
 }
 
 impl ConnectionFactory for RemoteConnectionFactory {
@@ -708,8 +699,10 @@ fn serve_proxy_stream(
                     let protocol = info.version.protocol_version;
                     let reason = if info.modified {
                         "has unsaved changes. Save them with a matching client, detach, and retry"
-                    } else {
+                    } else if info.attached {
                         "has an attached terminal. Detach it and retry"
+                    } else {
+                        "did not shut down automatically. Stop it on the remote host or retry with restart confirmation"
                     };
                     return Err(ConnectionError::non_retryable(anyhow!(
                         "Session {label} uses protocol {protocol} and {reason}"

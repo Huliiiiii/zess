@@ -689,6 +689,13 @@ pub enum ClientMessage {
     Stop {
         force: bool,
     },
+    /// Management request accepted before Hello when Status advertises support.
+    /// Keep the wire format independent of the terminal protocol version.
+    StopForReplacement {
+        expected_session: SessionId,
+        expected_instance: ServerInstanceId,
+        force: bool,
+    },
     Attach {
         expected_session: Option<SessionId>,
         client_id: String,
@@ -773,6 +780,9 @@ pub enum ServerMessage {
         modified: bool,
         #[serde(default)]
         pending: bool,
+        /// Advertises the StopForReplacement request and its current response contract.
+        #[serde(default)]
+        stop_for_replacement: bool,
     },
     Attached {
         server_instance: ServerInstanceId,

@@ -18,6 +18,9 @@ use zess_protocol::{
 };
 use zess_session::SessionLifetime;
 
+#[path = "server/replacement.rs"]
+mod replacement;
+
 pub(crate) const STARTUP_NOTIFY_ARG: &str = "--startup-notify";
 
 pub(crate) type DaemonStartup = Result<ServerMessage, String>;
@@ -37,6 +40,8 @@ pub struct SessionInfo {
     pub modified: bool,
     #[serde(skip)]
     pending: bool,
+    #[serde(skip)]
+    stop_for_replacement: bool,
 }
 
 pub enum SessionTarget {
@@ -183,8 +188,18 @@ impl SessionManager {
     }
 
     fn request_on(&self, stream: &mut Stream, message: ClientMessage) -> Result<ServerMessage> {
+        self.send_request(stream, &message)?;
+        self.read_response(
+            stream,
+            &mut framing::Decoder::default(),
+            Instant::now() + Duration::from_secs(2),
+            1024 * 1024,
+        )
+    }
+
+    fn send_request(&self, stream: &mut Stream, message: &ClientMessage) -> Result<()> {
         self.check_cancellation()?;
-        let message = framing::encode(&message)?;
+        let message = framing::encode(message)?;
         let mut pending = message.as_slice();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !pending.is_empty() {
@@ -208,11 +223,26 @@ impl SessionManager {
                 Err(error) => return Err(error.into()),
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut response = framing::Decoder::default();
+        Ok(())
+    }
+
+    fn read_response<T: serde::de::DeserializeOwned>(
+        &self,
+        stream: &mut Stream,
+        response: &mut framing::Decoder,
+        deadline: Instant,
+        maximum: usize,
+    ) -> Result<T> {
         let mut buffer = [0; 4096];
         let mut received = false;
         loop {
+            self.check_cancellation()?;
+            if let Some(message) = response
+                .decode_next()
+                .context("decode server management response")?
+            {
+                return Ok(message);
+            }
             stream.set_read_timeout(Some(self.request_interval(deadline)?))?;
             match stream.read(&mut buffer) {
                 Ok(0) if !received => {
@@ -225,14 +255,7 @@ impl SessionManager {
                 Ok(0) => bail!("server returned an incomplete management response"),
                 Ok(read) => {
                     received = true;
-                    response.push(&buffer[..read], 1024 * 1024)?;
-                    if let Some(response) = response
-                        .decode_next()
-                        .context("decode server management response")?
-                    {
-                        self.check_cancellation()?;
-                        return Ok(response);
-                    }
+                    response.push(&buffer[..read], maximum)?;
                 }
                 Err(error)
                     if matches!(
@@ -267,6 +290,7 @@ impl SessionManager {
                 attached,
                 modified,
                 pending,
+                stop_for_replacement,
                 ..
             } => Ok(SessionInfo {
                 version,
@@ -283,6 +307,7 @@ impl SessionManager {
                 attached,
                 modified,
                 pending,
+                stop_for_replacement,
             }),
             ServerMessage::Rejected { reason } => bail!("{reason}"),
             _ => bail!("unexpected management response from {}", endpoint.display()),
@@ -870,135 +895,19 @@ impl SessionManager {
         }
     }
 
-    fn stop_legacy_idle_session(
-        &self,
-        endpoint: &SocketPath,
-        mut guard: Stream,
-        info: &SessionInfo,
-        process: &dyn ProcessStop,
-        version: &VersionInfo,
-    ) -> Result<()> {
-        let mut stop = self.reconnect_peer(endpoint, process, "replace")?;
-        self.handshake_as(&mut stop, version)?;
-        self.handshake_as(&mut guard, version)?;
-        // Legacy Stop checks for unsaved buffers but permits stopping an attached
-        // client. Hold its exclusive attachment until Stop has entered shutdown.
-        match self.request_on(
-            &mut guard,
-            ClientMessage::Attach {
-                expected_session: Some(info.session_id.clone()),
-                client_id: format!("zess-ssh-replacement-{}", self.host.process_id()),
-                width: 80,
-                height: 24,
-                files: Vec::new(),
-                initial_documents: false,
-            },
-        )? {
-            ServerMessage::Attached {
-                server_instance, ..
-            } if server_instance == info.server_instance => {}
-            ServerMessage::Rejected { reason } => bail!("{reason}"),
-            _ => bail!("unexpected attachment response from {}", endpoint.display()),
-        }
-        match self.request_on(&mut stop, ClientMessage::Stop { force: false })? {
-            ServerMessage::Exited => {}
-            ServerMessage::Rejected { .. } => {
-                bail!(
-                    "the session has unsaved changes. Save them with a protocol {} client, detach, and retry",
-                    version.protocol_version
-                )
-            }
-            _ => bail!("unexpected management response from {}", endpoint.display()),
-        }
-        drop(guard);
-        self.wait_for_stop(process)
-    }
-
-    fn force_stop_legacy_session(
-        &self,
-        endpoint: &SocketPath,
-        info: &SessionInfo,
-        process: &dyn ProcessStop,
-        version: &VersionInfo,
-    ) -> Result<()> {
-        let status = self.reconnect_peer(endpoint, process, "confirm replacement")?;
-        let current = self.status_on(endpoint, status)?;
-        ensure!(
-            current.session_id == info.session_id
-                && current.server_instance == info.server_instance,
-            "session {} changed while awaiting confirmation",
-            info.session_id.0
-        );
-        let mut stop = self.reconnect_peer(endpoint, process, "replace")?;
-        self.handshake_as(&mut stop, version)?;
-        match self.request_on(&mut stop, ClientMessage::Stop { force: true })? {
-            ServerMessage::Exited => self.wait_for_stop(process),
-            ServerMessage::Rejected { reason } => bail!("{reason}"),
-            _ => bail!("unexpected management response from {}", endpoint.display()),
-        }
-    }
-
-    pub(crate) fn connect_or_replace_selected(
-        &self,
-        target: &SessionTarget,
-        config: Option<&Path>,
-        confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
-    ) -> Result<(Stream, SessionInfo, Box<dyn ProcessStop>, Option<u32>), ConnectionError> {
-        let (stream, info, process) = self.connect_selected(target)?;
-        let local = VersionInfo::new(self.build_id().map_err(ConnectionError::retryable)?);
-        let Err(mismatch) = local.check_compatible(&info.version) else {
-            return Ok((stream, info, process, None));
-        };
-        let protocol = info.version.protocol_version;
-        let label = info.name.as_deref().unwrap_or(&info.id);
-        // Protocols 4 through 6 share the management messages and exclusive
-        // Attach used to guard a non-forced Stop.
-        if !matches!((local.protocol_version, protocol), (7, 4..=6)) {
-            return Err(ConnectionError::from(mismatch).context(format!(
-                "Cannot automatically replace session {label}. Use a matching client to attach or stop it on the remote host"
-            )));
-        }
-        let workspace = self
-            .filesystem
-            .canonicalize(Path::new(&info.workspace))
-            .context("open server workspace")
-            .map_err(ConnectionError::non_retryable)?;
-        let endpoint = target.endpoint();
-        let version = VersionInfo {
-            protocol_version: protocol,
-            build_id: local.build_id,
-        };
-        let stopped = if info.attached || info.modified {
-            drop(stream);
-            if !confirm(&info)? {
-                return Err(ConnectionError::non_retryable(anyhow!(
-                    "Restart of session {label} cancelled"
-                )));
-            }
-            self.force_stop_legacy_session(endpoint, &info, process.as_ref(), &version)
-        } else {
-            self.stop_legacy_idle_session(endpoint, stream, &info, process.as_ref(), &version)
-        };
-        stopped
-            .with_context(|| format!("Could not replace session {label} using protocol {protocol}"))
-            .map_err(ConnectionError::non_retryable)?;
-        let replacement = self
-            .start_named(&workspace, endpoint, config, &[], info.name.as_deref())
-            .with_context(|| format!("Session {label} stopped. Could not start its replacement"))
-            .map_err(ConnectionError::non_retryable)?;
-        let (stream, replacement, process) =
-            self.connect_selected(&SessionTarget::instance(replacement))?;
-        self.check_protocol(&replacement.version)?;
-        Ok((stream, replacement, process, Some(protocol)))
-    }
-
     fn stop_on(
         &self,
         endpoint: &SocketPath,
         mut stream: Stream,
         process: &dyn ProcessStop,
+        info: Option<&SessionInfo>,
         force: bool,
     ) -> Result<()> {
+        if force && let Some(info) = info.filter(|info| info.stop_for_replacement) {
+            self.stop_for_replacement(stream, info, true)?;
+            return self.wait_for_stop(process);
+        }
+
         self.check_cancellation()?;
         let response = self
             .handshake(&mut stream)
@@ -1021,15 +930,15 @@ impl SessionManager {
 
     pub fn stop(&self, endpoint: &SocketPath, force: bool) -> Result<()> {
         let (stream, process) = self.connect_with_peer(endpoint)?;
-        self.stop_on(endpoint, stream, process.as_ref(), force)
+        self.stop_on(endpoint, stream, process.as_ref(), None, force)
     }
 
     pub fn stop_target(&self, target: &SessionTarget, force: bool) -> Result<()> {
         let SessionTarget::Instance { endpoint, .. } = target else {
             return self.stop(target.endpoint(), force);
         };
-        let (stream, _, process) = self.connect_selected(target)?;
-        self.stop_on(endpoint, stream, process.as_ref(), force)
+        let (stream, info, process) = self.connect_selected(target)?;
+        self.stop_on(endpoint, stream, process.as_ref(), Some(&info), force)
     }
 
     pub fn restart(
@@ -1092,7 +1001,7 @@ impl SessionManager {
             );
         }
         let stream = self.reconnect_peer(endpoint, process.as_ref(), "restart")?;
-        self.stop_on(endpoint, stream, process.as_ref(), force)?;
+        self.stop_on(endpoint, stream, process.as_ref(), info.as_ref(), force)?;
         let name = info
             .as_ref()
             .and_then(|info| info.name.as_deref())
