@@ -67,6 +67,12 @@ pub(crate) enum Layout {
     Unified,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SectionSource {
+    Baseline,
+    Current,
+}
+
 struct AlignedChange {
     lines: LineChange,
     display: Range<usize>,

@@ -809,15 +809,16 @@ fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
     ));
 }
 
-fn project_frame_with_deletion(
+fn project_frame_with_deletion_at_height(
     workbench: &mut Workbench,
     state: &SessionSnapshot,
     original: &str,
+    height: u16,
 ) -> Frame {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         workbench.poll_git_comparison();
-        let frame = workbench.render(state, 100, 12).unwrap();
+        let frame = workbench.render(state, 100, height).unwrap();
         if frame.rows.iter().any(|row| {
             row.spans
                 .iter()
@@ -831,6 +832,14 @@ fn project_frame_with_deletion(
         );
         std::thread::yield_now();
     }
+}
+
+fn project_frame_with_deletion(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    original: &str,
+) -> Frame {
+    project_frame_with_deletion_at_height(workbench, state, original, 12)
 }
 
 fn publish_project_file(
@@ -1292,6 +1301,89 @@ fn open_project_diff_for(files: &[&str]) -> (Workbench, SessionSnapshot) {
         files,
     );
     (workbench, state)
+}
+
+#[test]
+fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
+    let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    state.styles = diff_styles();
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &alpha, 7, "before A", "alpha\tΩ");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &beta, 8, "before B", "beta live");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "Ω");
+    mouse(&mut workbench, &state, &frame, MouseKind::Release, "Ω");
+    command(&mut workbench, &state, "text.goto-line-start");
+
+    workbench.key("v", &state, 100).unwrap();
+    command(&mut workbench, &state, "text.select-register");
+    workbench.key("+", &state, 100).unwrap();
+    for key in ["j", "l"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(workbench.key_context(&state).1, "select");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    let (column, row) = hit(&frame, "Ω");
+    assert_eq!(span_at(&frame, column, row).style, "selection");
+
+    let mut effects = Vec::new();
+    let result = workbench.native("diff.apply-selection", Value::Null, &state, &mut effects);
+    assert!(result.is_err());
+    assert!(effects.is_empty());
+    assert!(workbench.documents.requests().is_empty());
+
+    let effects = workbench.key("y", &state, 100).unwrap();
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "alpha\tΩ\nbe"
+    )));
+    assert_eq!(workbench.key_context(&state).1, "normal");
+}
+
+#[test]
+fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_switch() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &alpha, 7, "before A", "alpha Ω");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &beta, 8, "before B", "beta live");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    let (_, row) = hit(&frame, "beta live");
+    let gutter = workbench.editor_area(frame.width, frame.height).x as u16;
+    workbench
+        .mouse(
+            &MouseEvent {
+                kind: MouseKind::Press,
+                column: gutter,
+                row,
+            },
+            &state,
+            frame.width,
+            frame.height,
+        )
+        .unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Drag, "Ω");
+    mouse(&mut workbench, &state, &frame, MouseKind::Release, "Ω");
+    assert_eq!(workbench.key_context(&state).1, "normal");
+
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "ta live");
+    for marker in ["live", "before A", "alpha Ω", "Ω"] {
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        mouse(&mut workbench, &state, &frame, MouseKind::Drag, marker);
+    }
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Release, "alpha Ω");
+    mouse(&mut workbench, &state, &frame, MouseKind::Drag, "beta live");
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert_eq!(workbench.key_context(&state).1, "select");
+
+    command(&mut workbench, &state, "git-diff.toggle-layout");
+    workbench.render(&state, 100, 12).unwrap();
+    let effects = command(&mut workbench, &state, "text.yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "Ω\nbet"
+    )));
 }
 
 fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {

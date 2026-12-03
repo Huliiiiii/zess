@@ -1485,9 +1485,9 @@ fn word_jump_labels_choose_nearby_words_in_both_directions() {
 fn word_jump_skips_hidden_source_lines_in_a_projected_view() {
     let mut buffer = TextBuffer::new("alpha\nhidden\nomega");
     buffer.goto_line(1, 1);
-    buffer.render_projected(1, 40, vec![0..1, 2..3], true);
+    buffer.render_projected(1, 40, vec![0..1, 2..3], true, None);
     buffer.execute_command(1, "text.goto-word").unwrap();
-    let rendered = buffer.render_projected(1, 40, vec![0..1, 2..3], true);
+    let rendered = buffer.render_projected(1, 40, vec![0..1, 2..3], true, None);
     assert_eq!(rendered_text(&rendered), "abpha\naaega");
 
     for key in ["a", "a"] {
