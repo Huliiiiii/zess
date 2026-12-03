@@ -252,7 +252,6 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
             .any(|row| row.contains("files.yank-absolute-path"))
     );
 
-    assert!(matches!(key(&mut editor, "Tab"), ClientInput::Consumed));
     assert!(matches!(
         key(&mut editor, "Enter"),
         ClientInput::Command { name, .. } if name == "git.yank-absolute-path"
@@ -413,6 +412,75 @@ fn key_hints_identify_the_script_that_receives_a_completed_chord() {
     };
     assert_eq!(name, "custom.align");
     assert_eq!(argument, json!({}));
+}
+
+#[test]
+fn enter_submits_the_highlighted_command_for_a_prefix_or_fuzzy_match() {
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(commands().binding_catalog());
+
+    for input in ["arrange-line", "arl"] {
+        send(&mut editor, ":");
+        assert!(editor.paste(input));
+        let highlighted = frame(&editor)
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .filter(|span| span.style.starts_with(zess_ui::SELECTION_STYLE))
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        assert_eq!(highlighted, "arrange-lines");
+        assert!(matches!(
+            send(&mut editor, "Enter"),
+            ClientInput::Command { name, argument }
+                if name == "custom.align" && argument == json!({ "argument": "" })
+        ));
+    }
+}
+
+#[test]
+fn enter_submits_the_command_selected_by_tab() {
+    let mut registry = commands();
+    registry.register_command(
+        "arrange-lines-reversed",
+        "Align lines in reverse",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::External(()),
+    );
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog());
+
+    send(&mut editor, ":");
+    assert!(editor.paste("arrange-lines"));
+    send(&mut editor, "Tab");
+    send(&mut editor, "Tab");
+    assert_eq!(frame(&editor).prompt, ":arrange-lines-reversed");
+    assert!(matches!(
+        send(&mut editor, "Enter"),
+        ClientInput::Command { name, .. } if name == "arrange-lines-reversed"
+    ));
+}
+
+#[test]
+fn enter_preserves_a_typed_argument_when_an_argument_completion_is_shown() {
+    let mut registry = commands();
+    registry.set_command_argument_completions("custom.align", vec!["left".into()]);
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog());
+
+    send(&mut editor, ":");
+    assert!(editor.paste("al le"));
+    assert!(
+        frame(&editor).rows[8]
+            .spans
+            .iter()
+            .any(|span| span.style == zess_ui::SELECTION_MATCH_STYLE && span.text == "le")
+    );
+    assert!(matches!(
+        send(&mut editor, "Enter"),
+        ClientInput::Command { name, argument }
+            if name == "custom.align" && argument == json!({ "argument": "le" })
+    ));
 }
 
 #[test]

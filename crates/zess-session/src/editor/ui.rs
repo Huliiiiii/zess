@@ -1,5 +1,5 @@
 use zess_plugin::CommandContext;
-use zess_plugin::command_menu::{fuzzy_command_name, help_rows};
+use zess_plugin::command_menu::help_rows;
 use zess_text::TextPromptKind;
 
 #[cfg(test)]
@@ -94,17 +94,6 @@ impl Session {
                 scripts.with_commands(|catalog| command_candidates(catalog, context, prefix))
             })
             .unwrap_or_default()
-    }
-
-    pub(super) fn fuzzy_command_name(&self, view: u64, input: &str) -> Option<String> {
-        let scripts = self.scripts.as_ref()?;
-        let (scopes, _) = self.underlying_view_key_context(view);
-        let context = CommandContext {
-            scopes: &scopes,
-            buffer_kind: self.command_buffer_kind(view),
-            ..Default::default()
-        };
-        scripts.with_commands(|catalog| fuzzy_command_name(catalog, context, input))
     }
 
     pub(super) fn show_help(&mut self) {

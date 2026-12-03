@@ -6,8 +6,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Query, QueryKind};
 use zess_plugin::command_menu::{
-    CommandGrid, Completion, CompletionDirection, binding_entries, complete_command,
-    fuzzy_command_name, render_key_hints,
+    CommandGrid, Completion, CompletionDirection, binding_entries, command_prompt_selection,
+    complete_command, render_key_hints,
 };
 use zess_protocol::bindings::{
     BindingCatalog, BindingCommand, CommandContext, CommandInfo, CommandSurface, HostRequest,
@@ -241,31 +241,33 @@ impl Prompt {
         Ok(command)
     }
 
-    fn submit(self, catalog: &BindingCatalog) -> Result<ClientInput> {
+    fn submit(self, catalog: &BindingCatalog, width: u16, height: u16) -> Result<ClientInput> {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return Ok(ClientInput::Consumed);
+        }
+        let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let scopes = self
             .command_scopes
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        let completed = if self.completion.is_none() {
-            fuzzy_command_name(
-                &catalog.commands,
-                CommandContext {
-                    surface: self.command_surface,
-                    scopes: &scopes,
-                    buffer_kind: self.command_buffer_kind.as_deref(),
-                },
-                &self.text,
-            )
-        } else {
-            None
+        let selected = command_prompt_selection(
+            &catalog.commands,
+            CommandContext {
+                surface: self.command_surface,
+                scopes: &scopes,
+                buffer_kind: self.command_buffer_kind.as_deref(),
+            },
+            &self.text,
+            self.completion.as_ref(),
+            width.into(),
+            height.saturating_sub(1).into(),
+        );
+        let command = match selected {
+            Some(command) => command,
+            None => self.resolve_command_line(catalog, name)?,
         };
-        let text = completed.as_deref().unwrap_or(&self.text).trim();
-        if text.is_empty() {
-            return Ok(ClientInput::Consumed);
-        }
-        let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-        let command = self.resolve_command_line(catalog, name)?;
         Ok(ClientInput::Command {
             name: command.id.clone(),
             argument: json!({ "argument": argument.trim() }),
@@ -736,7 +738,7 @@ impl ClientEditor {
             }
             Some("prompt.cancel") if self.prompt.is_some() => self.prompt = None,
             Some("prompt.submit") if self.prompt.is_some() => {
-                return match self.prompt.take().unwrap().submit(catalog)? {
+                return match self.prompt.take().unwrap().submit(catalog, width, height)? {
                     ClientInput::Command { name, argument } => {
                         self.dispatch(name, argument, context, width, height)
                     }
