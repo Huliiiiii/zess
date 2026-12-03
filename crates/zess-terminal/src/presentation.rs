@@ -30,6 +30,13 @@ pub(crate) enum ChangedLine {
 }
 
 impl ChangedLine {
+    fn body_style(self) -> &'static str {
+        match self {
+            Self::Added => "diff.added",
+            Self::Deleted => "diff.deleted",
+        }
+    }
+
     pub(crate) fn gutter(self) -> Span {
         let style = match self {
             Self::Added => "diff.added.gutter",
@@ -43,10 +50,7 @@ impl ChangedLine {
     }
 
     pub(crate) fn paint(self, spans: &mut Vec<Span>, width: usize) {
-        let style = match self {
-            Self::Added => "diff.added",
-            Self::Deleted => "diff.deleted",
-        };
+        let style = self.body_style();
         for text in &mut *spans {
             match text.style.as_str() {
                 "" => text.style = style.into(),
@@ -70,12 +74,21 @@ impl ChangedLine {
 
 pub(crate) const CHANGE_GUTTER_WIDTH: usize = 2;
 
-pub(crate) fn change_gutter(change: Option<ChangedLine>) -> [Span; CHANGE_GUTTER_WIDTH] {
-    let gap = Span {
-        text: " ".into(),
-        style: "linenr".into(),
-        base_style: None,
+pub(crate) fn diff_line_number(text: String, change: Option<ChangedLine>) -> Span {
+    let style = match change {
+        Some(ChangedLine::Added) => "added",
+        Some(ChangedLine::Deleted) => "deleted",
+        None => "linenr",
     };
+    Span {
+        text,
+        style: style.into(),
+        base_style: change.map(|change| change.body_style().into()),
+    }
+}
+
+pub(crate) fn change_gutter(change: Option<ChangedLine>) -> [Span; CHANGE_GUTTER_WIDTH] {
+    let gap = diff_line_number(" ".into(), change);
     [change.map_or_else(|| gap.clone(), ChangedLine::gutter), gap]
 }
 
@@ -136,14 +149,13 @@ impl DiffRowLayout {
             let number = number.map(|number| number.to_string()).unwrap_or_default();
             spans.insert(
                 0,
-                Span {
-                    text: fit(
+                diff_line_number(
+                    fit(
                         &format!("{number:>digits$} ", digits = self.number_width - 1),
                         self.number_width,
                     ),
-                    style: "linenr".into(),
-                    base_style: None,
-                },
+                    change,
+                ),
             );
         }
         if self.change_gutter {

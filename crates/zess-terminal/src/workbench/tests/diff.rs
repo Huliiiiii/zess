@@ -183,7 +183,7 @@ fn span_at(frame: &Frame, column: u16, row: u16) -> &Span {
 }
 
 fn diff_styles() -> HashMap<String, TextStyle> {
-    [
+    let mut styles: HashMap<_, _> = [
         ("diff.added", 22),
         ("diff.added.gutter", 29),
         ("diff.deleted", 52),
@@ -200,19 +200,40 @@ fn diff_styles() -> HashMap<String, TextStyle> {
             },
         )
     })
-    .collect()
+    .collect();
+    for (role, index) in [("added", 120), ("deleted", 217)] {
+        styles.insert(
+            role.into(),
+            TextStyle {
+                foreground: Some(StyleColor::Indexed(index)),
+                ..TextStyle::default()
+            },
+        );
+    }
+    styles
 }
 
 fn assert_diff_gutter<'a>(frame: &'a Frame, column: u16, row: u16, role: &str) -> &'a Span {
     let number = span_at(frame, column - 1, row);
-    assert_eq!(number.style, "linenr");
     assert!(number.text.ends_with(' '));
     assert!(number.text.trim().parse::<usize>().is_ok());
 
     let gap_column = column - number.text.width() as u16 - 1;
     let gap = span_at(frame, gap_column, row);
     assert_eq!(gap.text, " ");
-    assert_eq!(gap.style, "linenr");
+    let terminal_row = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
+    let number_style = role.strip_prefix("diff.").unwrap();
+    let foreground = crate::style::resolve_in(number_style, &frame.styles).foreground;
+    let background = crate::style::resolve_in(role, &frame.styles).background;
+    assert_eq!(terminal_row.style(number).foreground, foreground);
+    for x in gap_column..column {
+        assert_eq!(
+            terminal_row.style(span_at(frame, x, row)).background,
+            background,
+            "line-number gutter column {x}"
+        );
+    }
+
     let marker = span_at(frame, gap_column - 1, row);
     assert_eq!(marker.text, " ");
     assert_eq!(marker.style, format!("{role}.gutter"));
@@ -291,6 +312,9 @@ fn selected(frame: &Frame) -> Vec<String> {
                             !matches!(
                                 span.style.as_str(),
                                 "linenr" | "diff.added.gutter" | "diff.deleted.gutter"
+                            ) && !matches!(
+                                (span.style.as_str(), span.base_style.as_deref()),
+                                ("added", Some("diff.added")) | ("deleted", Some("diff.deleted"))
                             )
                         })
                         .map(|span| span.text.as_str())
