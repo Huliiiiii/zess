@@ -348,6 +348,11 @@ impl Workbench {
         Some((&comparison.lines, version))
     }
 
+    pub(super) fn git_gutter_has_hunk(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {
+        self.git_gutter_comparison(pane, state)
+            .is_some_and(|comparison| comparison.lines.has_worktree_hunk(pane, &self.documents))
+    }
+
     pub(super) fn git_gutter_command(
         &mut self,
         name: &str,
@@ -368,6 +373,20 @@ impl Workbench {
         match name {
             "diff.apply-selection" => {
                 stage_worktree_selection(pane, &comparison.baseline.index, &mut self.documents)?;
+            }
+            "git-diff.stage-hunk" => {
+                comparison.lines.stage_hunk(
+                    pane,
+                    &comparison.baseline.index,
+                    &mut self.documents,
+                )?;
+            }
+            "git-diff.restore-hunk" => {
+                comparison.lines.restore_hunk(
+                    pane,
+                    &comparison.baseline.text,
+                    &mut self.documents,
+                )?;
             }
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
                 comparison

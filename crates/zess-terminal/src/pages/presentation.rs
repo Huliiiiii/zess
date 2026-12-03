@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use zess_git::patch::LineKind;
+use zess_git::{DiffSide, patch::LineKind};
 use zess_plugin::{
     PreviewArea, PreviewContent, PreviewLayout, PreviewPane, StatusConfig, StatusContent,
     StatusContext,
@@ -1212,7 +1212,7 @@ impl Previews {
         let pane = self
             .panes
             .iter()
-            .find(|pane| pane.id == "unstaged" && !pane.loading)?;
+            .find(|pane| pane.id == DiffSide::Unstaged.as_str() && !pane.loading)?;
         let Content::Diff(preview) = &pane.content else {
             return None;
         };
@@ -1221,7 +1221,7 @@ impl Previews {
         };
         if preview.diff.source
             != Some(zess_git::DiffSource::Changes {
-                side: zess_git::DiffSide::Unstaged,
+                side: DiffSide::Unstaged,
             })
         {
             return None;
@@ -1241,7 +1241,10 @@ impl Previews {
     }
 
     pub(super) fn focus_live_diff(&mut self) {
-        if let Some(index) = self.panes.iter().position(|pane| pane.id == "unstaged")
+        if let Some(index) = self
+            .panes
+            .iter()
+            .position(|pane| pane.id == DiffSide::Unstaged.as_str())
             && (!self.focused || self.active != index)
         {
             self.leave();
@@ -1251,7 +1254,9 @@ impl Previews {
     }
 
     pub(super) fn has_live_diff_slot(&self) -> bool {
-        self.panes.iter().any(|pane| pane.id == "unstaged")
+        self.panes
+            .iter()
+            .any(|pane| pane.id == DiffSide::Unstaged.as_str())
     }
 
     pub(super) fn diff_search_kind(&self) -> Option<TextPromptKind> {
@@ -2083,7 +2088,7 @@ pub(super) fn render(
             }
             let (pane_index, pane) = pane.unwrap();
             if live_diff_visible
-                && pane.id == "unstaged"
+                && pane.id == DiffSide::Unstaged.as_str()
                 && let (Some(editor), Some(documents)) =
                     (live_diff.as_mut(), documents.as_deref_mut())
             {

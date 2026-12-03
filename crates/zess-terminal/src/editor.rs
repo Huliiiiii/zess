@@ -1,10 +1,11 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Query, QueryKind};
+use zess_plugin::KeyScopeId;
 use zess_plugin::command_menu::{
     CommandGrid, Completion, CompletionDirection, binding_entries, command_prompt_selection,
     complete_command, render_key_hints,
@@ -326,7 +327,18 @@ impl Prompt {
 struct Bindings {
     catalog: BindingCatalog,
     keymap: Keymap,
+    git_operation_scopes: Vec<KeyScopeId>,
+    git_operation_entry_keys: HashSet<String>,
 }
+
+const GIT_OPERATION_SCOPES: [&str; 6] = [
+    "git-sidebar-unstaged",
+    "git-sidebar-staged",
+    "git-hunk-unstaged",
+    "git-hunk-staged",
+    "git-hunk-deleted-file",
+    "git-hunk-overlap",
+];
 
 struct OpenHelp {
     page: Help,
@@ -368,6 +380,7 @@ pub(super) struct ClientEditor {
     pending_theme: Option<(u64, String)>,
     help: Option<OpenHelp>,
     prefix: Vec<String>,
+    git_operation_prefix: bool,
     matching: KeyState,
 }
 
@@ -384,7 +397,21 @@ impl ClientEditor {
         if let Some(help) = &mut self.help {
             help.page.refresh(&catalog, &keymap);
         }
-        self.bindings = Some(Bindings { catalog, keymap });
+        let git_operation_entry_keys = ["normal", "select"]
+            .into_iter()
+            .flat_map(|mode| keymap.effective_bindings(&GIT_OPERATION_SCOPES, mode))
+            .filter_map(|binding| binding.keys.first().cloned())
+            .collect();
+        let git_operation_scopes = GIT_OPERATION_SCOPES
+            .iter()
+            .filter_map(|scope| keymap.identities().scope(scope))
+            .collect();
+        self.bindings = Some(Bindings {
+            catalog,
+            keymap,
+            git_operation_scopes,
+            git_operation_entry_keys,
+        });
         self.prefix.clear();
         self.matching = KeyState::default();
         if let Some(prompt) = &mut self.prompt {
@@ -400,7 +427,9 @@ impl ClientEditor {
         if self.prompt_active() || self.help_focused() || !self.prefix.is_empty() {
             return None;
         }
-        let Bindings { catalog, keymap, .. } = self.bindings.as_ref()?;
+        let Bindings {
+            catalog, keymap, ..
+        } = self.bindings.as_ref()?;
         let context_for_command = CommandContext {
             surface: self.surface,
             scopes: context.scopes,
@@ -419,6 +448,20 @@ impl ClientEditor {
             })
             .min_by_key(|binding| binding.keys.len())
             .map(|binding| binding.keys.join(" "))
+    }
+
+    pub(super) fn git_operation_context_pending(&self) -> bool {
+        self.prefix
+            .first()
+            .is_some_and(|key| self.git_operations_key(key))
+    }
+
+    pub(super) fn git_operations_key(&self, key: &str) -> bool {
+        let key = self.prefix.first().map_or(key, String::as_str);
+        let key = if key == " " { "space" } else { key };
+        self.bindings
+            .as_ref()
+            .is_some_and(|bindings| bindings.git_operation_entry_keys.contains(key))
     }
 
     pub(super) const fn prompt_active(&self) -> bool {
@@ -612,7 +655,11 @@ impl ClientEditor {
             .keymap
             .synchronize(&mut self.matching, &key_scopes, key_mode)
         {
+            let cancelled = !self.prefix.is_empty() && self.git_operation_prefix;
             self.prefix.clear();
+            if cancelled {
+                return Ok(ClientInput::CancelledKeySequence);
+            }
         }
         let command = match bindings
             .keymap
@@ -620,6 +667,15 @@ impl ClientEditor {
         {
             KeyResolution::Prefix => {
                 self.prefix.push(key.to_owned());
+                self.git_operation_prefix = self.git_operation_context_pending()
+                    && bindings
+                        .keymap
+                        .effective_bindings(&key_scopes, key_mode)
+                        .iter()
+                        .any(|binding| {
+                            binding.keys.starts_with(&self.prefix)
+                                && bindings.git_operation_scopes.contains(&binding.scope)
+                        });
                 return Ok(ClientInput::Consumed);
             }
             KeyResolution::Unbound => {
@@ -685,7 +741,9 @@ impl ClientEditor {
         };
         if native == Some("help") {
             if self.help.is_none() {
-                let Bindings { catalog, keymap } = self.bindings.as_ref().unwrap();
+                let Bindings {
+                    catalog, keymap, ..
+                } = self.bindings.as_ref().unwrap();
                 let (scopes, mode) =
                     key_context(self.prompt.as_ref(), None, context.scopes, context.mode);
                 let title = keymap.scope_label(scopes.last().copied().unwrap_or("global"));
@@ -817,7 +875,13 @@ impl ClientEditor {
     }
 
     pub(super) fn render(&self, frame: &mut Frame, context: &KeyContext<'_>) {
-        let Some(Bindings { catalog, keymap }) = &self.bindings else {
+        let Some(Bindings {
+            catalog,
+            keymap,
+            git_operation_scopes,
+            ..
+        }) = &self.bindings
+        else {
             return;
         };
         if let Some(help) = &self.help {
@@ -837,6 +901,12 @@ impl ClientEditor {
                 context.mode,
             );
             let bindings = keymap.effective_bindings(&scopes, mode);
+            let mut prefix_bindings = bindings
+                .iter()
+                .filter(|binding| binding.keys.starts_with(&self.prefix))
+                .peekable();
+            let git_operations = prefix_bindings.peek().is_some()
+                && prefix_bindings.all(|binding| git_operation_scopes.contains(&binding.scope));
             let entries = binding_entries(
                 &catalog.commands,
                 bindings,
@@ -851,9 +921,16 @@ impl ClientEditor {
                 },
                 &self.prefix,
             );
-            let keys = self.prefix.join(" ");
-            render_key_hints(&mut frame.rows, frame.width.into(), &keys, &entries);
-            frame.cursor = None;
+            let title = if git_operations {
+                "Git operations".into()
+            } else {
+                self.prefix.join(" ")
+            };
+            if render_key_hints(&mut frame.rows, frame.width.into(), &title, &entries)
+                || !self.git_operation_prefix
+            {
+                frame.cursor = None;
+            }
         }
     }
 }

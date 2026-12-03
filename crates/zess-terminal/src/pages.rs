@@ -5,10 +5,9 @@ use std::{
     rc::Rc,
     time::Instant,
 };
-use unicode_width::UnicodeWidthStr;
 
 use serde_json::{Value, json};
-use zess_git::IndexSnapshot;
+use zess_git::{DiffSide, IndexSnapshot};
 use zess_plugin::{
     HostRequest, ItemNavigation, ItemSelection, Navigation, PageNavigationSource, StatusConfig,
 };
@@ -567,6 +566,12 @@ pub(crate) struct Pages {
     workspace: String,
 }
 
+pub(crate) struct GitSidebarItems {
+    pub(crate) targets: Vec<zess_git::DiffTarget>,
+    pub(crate) staged: Vec<zess_git::DiffTarget>,
+    pub(crate) unstaged: Vec<zess_git::DiffTarget>,
+}
+
 impl Pages {
     fn request_live_diff(&mut self, explicit: bool) -> bool {
         let Some(page) = self
@@ -580,7 +585,7 @@ impl Pages {
             && page
                 .previews
                 .focused_slot()
-                .is_some_and(|slot| slot != "unstaged")
+                .is_some_and(|slot| slot != DiffSide::Unstaged.as_str())
         {
             return false;
         }
@@ -664,7 +669,7 @@ impl Pages {
         let page = self.stack.last()?;
         (page.subscription.is_some()
             && page.live_diff_visible()
-            && page.previews.focused_slot() == Some("unstaged"))
+            && page.previews.focused_slot() == Some(DiffSide::Unstaged.as_str()))
         .then(|| page.live_diff.as_ref().unwrap().pane)
     }
 
@@ -704,6 +709,15 @@ impl Pages {
         }
     }
 
+    pub(crate) fn live_hunk_side(&self, documents: &Documents) -> Option<DiffSide> {
+        self.live_document()?;
+        self.stack
+            .last()?
+            .live_diff
+            .as_ref()?
+            .cursor_hunk_side(documents)
+    }
+
     pub(crate) fn live_diff_command(
         &mut self,
         name: &str,
@@ -716,6 +730,8 @@ impl Pages {
         let editor = page.live_diff.as_mut().unwrap();
         match name {
             "diff.apply-selection" => editor.stage(documents)?,
+            "git-diff.stage-hunk" => editor.stage_hunk(documents)?,
+            "git-diff.restore-hunk" => editor.restore_hunk(documents)?,
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
                 editor.move_hunk(motion, documents)?;
             }
@@ -805,14 +821,35 @@ impl Pages {
         self.stack.last()?.position.selection.primary.as_deref()
     }
 
-    pub(crate) fn git_sidebar_items(
-        &self,
-    ) -> Option<(zess_git::DiffSide, Vec<zess_git::DiffTarget>)> {
-        let page = self.stack.last()?;
-        let data = &page.display.status_data;
-        let side = serde_json::from_value(data["side"].clone()).ok()?;
-        let targets = serde_json::from_value(data["targets"].clone()).ok()?;
-        Some((side, targets))
+    pub(crate) fn git_sidebar_selection_has_changes(&self, side: DiffSide) -> bool {
+        let Some(page) = self.stack.last() else {
+            return false;
+        };
+        let selection = &page.position.selection;
+        let ids = if selection.selected.is_empty() {
+            selection.primary.as_slice()
+        } else {
+            selection.selected.as_slice()
+        };
+        let Some(targets) = page.display.status_data[side.as_str()].as_array() else {
+            return false;
+        };
+        ids.iter()
+            .filter_map(|id| id.strip_prefix("file:"))
+            .any(|path| {
+                targets
+                    .iter()
+                    .any(|target| target["path"].as_str() == Some(path))
+            })
+    }
+
+    pub(crate) fn git_sidebar_items(&self) -> Option<GitSidebarItems> {
+        let data = &self.stack.last()?.display.status_data;
+        Some(GitSidebarItems {
+            targets: serde_json::from_value(data["targets"].clone()).ok()?,
+            staged: serde_json::from_value(data[DiffSide::Staged.as_str()].clone()).ok()?,
+            unstaged: serde_json::from_value(data[DiffSide::Unstaged.as_str()].clone()).ok()?,
+        })
     }
 
     pub(crate) fn git_sidebar_directory_selected(&self) -> bool {
@@ -1733,7 +1770,7 @@ impl Pages {
         }
         if name == "diff.toggle-text"
             && self.stack.last().is_some_and(|page| {
-                page.previews.focused_slot() == Some("unstaged")
+                page.previews.focused_slot() == Some(DiffSide::Unstaged.as_str())
                     && page
                         .live_diff
                         .as_ref()
@@ -2336,20 +2373,6 @@ impl Pages {
         }
         let page = self.stack.last_mut().filter(|page| page.ready())?;
         let item_rows = page.item_rows(self.height);
-        if page.position.source.kind == "git-sidebar"
-            && item_rows.start > 0
-            && event.row == 0
-            && matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick)
-        {
-            let mut start = 0;
-            for tab in &page.display.tabs {
-                let end = start + crate::pages::presentation::tab_label(tab).width();
-                if (start..end).contains(&usize::from(event.column)) {
-                    return Some(PageMouseHit::Command(tab.command.clone()));
-                }
-                start = end + 2;
-            }
-        }
         let height = item_rows.len();
         let register_cleared = if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
             page.jump = None;
@@ -2563,11 +2586,8 @@ impl Pages {
                 !matches!(
                     message,
                     ClientMessage::Resource {
-                        request: ResourceRequest::ProjectSymbols {
-                            side: zess_git::DiffSide::Unstaged,
-                            ..
-                        },
-                    }
+                        request: ResourceRequest::ProjectSymbols { targets, .. },
+                    } if targets.iter().any(|(side, _)| *side == DiffSide::Unstaged)
                 )
             })
             .collect()

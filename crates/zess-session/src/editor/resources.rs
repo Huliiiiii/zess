@@ -1045,12 +1045,11 @@ impl Session {
         let (id, generation, result) = match request {
             ResourceRequest::ProjectSymbols {
                 subscription_id,
-                side,
                 targets,
             } => (
                 subscription_id,
                 0,
-                self.start_project_symbols(subscription_id, side, targets),
+                self.start_project_symbols(subscription_id, targets),
             ),
             ResourceRequest::CacheInterest { entries } => {
                 self.client_state.resources.cache.set_interest(entries);

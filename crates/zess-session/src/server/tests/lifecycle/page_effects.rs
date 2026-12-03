@@ -163,11 +163,11 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
         context_epoch: client.epoch,
         sequence: 1,
     };
-    client.subscribe(1, sidebar, "git-sidebar", "unstaged:changed.rs");
+    client.subscribe(1, sidebar, "git-sidebar", "file:changed.rs");
     client.send(ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
-            input: page_input(1, "unstaged:changed.rs"),
+            input: page_input(1, "file:changed.rs"),
             event: ResourceEvent::OpenGitComparison {
                 side: DiffSide::Unstaged,
                 target: DiffTarget {
@@ -410,7 +410,7 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
 }
 
 #[test]
-fn applying_the_sidebar_selection_changes_only_the_selected_files_on_their_comparison_side() {
+fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
     use cache::git;
 
     let server = Server::start("keep");
@@ -425,6 +425,8 @@ fn applying_the_sidebar_selection_changes_only_the_selected_files_on_their_compa
     fs::write(&path, "disk version\n").unwrap();
     fs::write(server.root.join("also.txt"), "also selected\n").unwrap();
     fs::write(server.root.join("skip.txt"), "leave this alone\n").unwrap();
+    fs::write(server.root.join("staged.txt"), "already staged\n").unwrap();
+    git(&server, &["add", "staged.txt"]);
     assert_eq!(
         git(&server, &["status", "--short", "--", "added.txt"]),
         "AM added.txt"
@@ -435,7 +437,7 @@ fn applying_the_sidebar_selection_changes_only_the_selected_files_on_their_compa
         context_epoch: client.epoch,
         sequence: 1,
     };
-    let mut input = client.subscribe(1, page_id, "git-sidebar", "unstaged:added.txt");
+    let mut input = client.subscribe(1, page_id, "git-sidebar", "file:staged.txt");
     let command = |client: &mut Client, id, name: &str, input: PageCommandInput| {
         client.command(
             id,
@@ -460,34 +462,35 @@ fn applying_the_sidebar_selection_changes_only_the_selected_files_on_their_compa
             "{name}: {result:?}",
         );
     };
-    input.selection.selected.push("unstaged:also.txt".into());
+    input.selection.selected = ["file:staged.txt", "file:added.txt", "file:also.txt"]
+        .map(str::to_owned)
+        .into();
     command(&mut client, 1, "git.sidebar.apply-files", input.clone());
     assert_eq!(
         git(&server, &["diff", "--cached", "--name-only"]),
-        "added.txt\nalso.txt"
+        "added.txt\nalso.txt\nstaged.txt"
     );
     assert_eq!(git(&server, &["show", ":added.txt"]), "disk version");
     assert_eq!(git(&server, &["show", ":also.txt"]), "also selected");
     assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
 
-    fs::write(&path, "changed after staging\n").unwrap();
+    command(&mut client, 2, "git.sidebar.apply-files", input);
+    assert_eq!(git(&server, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
     assert_eq!(
-        git(&server, &["status", "--short", "--", "added.txt"]),
-        "AM added.txt"
-    );
-    command(&mut client, 2, "git-sidebar.toggle-view", input.clone());
-    input.selection = ItemSelection {
-        primary: Some("staged:added.txt".into()),
-        ..ItemSelection::default()
-    };
-    command(&mut client, 3, "git.sidebar.apply-files", input);
-    assert_eq!(
-        git(&server, &["diff", "--cached", "--name-only"]),
-        "also.txt"
-    );
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "changed after staging\n"
+        git(
+            &server,
+            &[
+                "status",
+                "--short",
+                "--",
+                "added.txt",
+                "also.txt",
+                "skip.txt",
+                "staged.txt"
+            ],
+        ),
+        "?? added.txt\n?? also.txt\n?? skip.txt\n?? staged.txt"
     );
     client.detach();
 }
@@ -518,7 +521,7 @@ fn project_diff_stages_a_tracked_worktree_deletion_without_recreating_the_file()
         context_epoch: client.epoch,
         sequence: 1,
     };
-    let selected = "unstaged:deleted.txt";
+    let selected = "file:deleted.txt";
     client.subscribe(1, page_id, "git-sidebar", selected);
     let target = DiffTarget {
         path: "deleted.txt".into(),
@@ -637,7 +640,7 @@ fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged(
             context_epoch: client.epoch,
             sequence: 1,
         };
-        let selected = "unstaged:binary.dat";
+        let selected = "file:binary.dat";
         let mut input = client.subscribe(1, page_id, "git-sidebar", selected);
         input.generation += 1;
         assert_eq!(
@@ -683,13 +686,13 @@ fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged(
                 &mut client,
                 DiffSide::Staged,
                 2,
-                "staged:binary.dat",
+                "file:binary.dat",
                 "binary.dat"
             ),
             GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary)
         );
         assert!(matches!(
-            comparison(&mut client, DiffSide::Unstaged, 3, "unstaged:missing.dat", "missing.dat"),
+            comparison(&mut client, DiffSide::Unstaged, 3, "file:missing.dat", "missing.dat"),
             GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed { message })
                 if !message.is_empty()
         ));
@@ -721,14 +724,14 @@ fn comparison_snapshots_are_released_without_closing_another_terminals_compariso
             context_epoch: client.epoch,
             sequence: 1,
         };
-        client.subscribe(1, page, "git-sidebar", "unstaged:note.txt");
+        client.subscribe(1, page, "git-sidebar", "file:note.txt");
         client
     };
     let compare = |client: &mut Client, generation| {
         client.send(ClientMessage::Resource {
             request: ResourceRequest::Update {
                 subscription_id: 1,
-                input: page_input(generation, "staged:note.txt"),
+                input: page_input(generation, "file:note.txt"),
                 event: ResourceEvent::OpenGitComparison {
                     side: DiffSide::Staged,
                     target: DiffTarget {
@@ -825,7 +828,7 @@ fn comparison_snapshots_are_released_without_closing_another_terminals_compariso
         context_epoch: reattached.epoch,
         sequence: 2,
     };
-    reattached.subscribe(1, page, "git-sidebar", "unstaged:note.txt");
+    reattached.subscribe(1, page, "git-sidebar", "file:note.txt");
     let abandoned = compare(&mut reattached, 1);
     assert!(matches!(
         read(&mut reattached, abandoned),
@@ -880,7 +883,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
         context_epoch: client.epoch,
         sequence: 1,
     };
-    client.subscribe(1, page_id, "git-sidebar", "unstaged:note.txt");
+    client.subscribe(1, page_id, "git-sidebar", "file:note.txt");
     let target = DiffTarget {
         path: "note.txt".into(),
         original_path: None,
@@ -888,7 +891,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     client.send(ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
-            input: page_input(1, "staged:note.txt"),
+            input: page_input(1, "file:note.txt"),
             event: ResourceEvent::OpenGitComparison {
                 side: DiffSide::Staged,
                 target: target.clone(),
@@ -914,7 +917,13 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     };
     assert_eq!(baseline, head);
     assert_eq!(hunks.len(), 2);
-    assert_eq!(hunks[0].lines, 0..=0);
+    assert_eq!(
+        hunks[0].change,
+        zess_git::LineChange {
+            original: 0..1,
+            modified: 0..1,
+        }
+    );
     client.send(ClientMessage::Document(DocumentRequest::Read {
         buffer_id: document.buffer_id,
     }));
@@ -931,7 +940,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     client.send(ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
-            input: page_input(2, "staged:other.txt"),
+            input: page_input(2, "file:other.txt"),
             event: ResourceEvent::OpenGitComparison {
                 side: DiffSide::Staged,
                 target: other.clone(),
@@ -964,13 +973,36 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
             },
         },
     );
-    assert!(matches!(
-        client.result(1),
-        OperationResult::Completed {
-            outcome: CommandOutcome::Applied,
-            ..
+    let mut completed = false;
+    let mut refreshed = false;
+    while !completed || !refreshed {
+        match receive(&mut client.reader) {
+            ServerMessage::CommandResult {
+                request_id: RequestId(1),
+                result,
+                ..
+            } if !matches!(result, OperationResult::Pending) => {
+                assert!(matches!(
+                    result,
+                    OperationResult::Completed {
+                        outcome: CommandOutcome::Applied,
+                        ..
+                    },
+                ));
+                completed = true;
+            }
+            ServerMessage::Resource { update } if update.subscription_id == 1 => {
+                refreshed |= update.output.requests.iter().any(|request| {
+                    matches!(
+                        request,
+                        HostRequest::Action { name, argument }
+                        if name == "git.refresh-comparison" && argument == &json!(["note.txt"])
+                    )
+                });
+            }
+            _ => {}
         }
-    ));
+    }
     assert_eq!(
         git(&server, &["show", ":note.txt"]),
         format!("first\n{context}staged last")

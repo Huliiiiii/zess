@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -567,6 +567,11 @@ pub enum CommandAction {
         request: resource::PagePatch,
     },
     StageWorktreeDeletion {
+        subscription_id: u64,
+        path: String,
+        index: zess_git::IndexIdentity,
+    },
+    RestoreWorktreeDeletion {
         subscription_id: u64,
         path: String,
         index: zess_git::IndexIdentity,

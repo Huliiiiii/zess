@@ -108,6 +108,7 @@ impl Session {
         &mut self,
         buffer: BufferId,
         event: &str,
+        argument: Value,
     ) -> Result<()> {
         if let Some((&id, _)) = self
             .client_state
@@ -116,7 +117,7 @@ impl Session {
             .iter()
             .find(|(_, page)| page.buffer == buffer)
         {
-            self.dispatch_page(id, event, Value::Null)?;
+            self.dispatch_page(id, event, argument)?;
         }
         Ok(())
     }
@@ -159,11 +160,41 @@ impl Session {
             page.source.kind == "git-sidebar",
             "staging a deleted file requires a Git comparison"
         );
-        self.start_git_index_update(
+        self.start_git_patch_task(
             git_patch::PatchTarget::Subscription {
                 buffer: page.buffer,
             },
+            vec![path.into()],
+            "Git index updated",
             |services| services.start_worktree_deletion(path.into(), index),
+        )?;
+        self.render_patch_progress(id);
+        Ok(())
+    }
+
+    pub(in crate::editor) fn restore_worktree_deletion(
+        &mut self,
+        id: u64,
+        path: &str,
+        index: zess_git::IndexIdentity,
+    ) -> Result<()> {
+        let page = self
+            .client_state
+            .resources
+            .active
+            .get(&id)
+            .context("page subscription is closed")?;
+        anyhow::ensure!(
+            page.source.kind == "git-sidebar",
+            "restoring a deleted file requires a Git comparison"
+        );
+        self.start_git_patch_task(
+            git_patch::PatchTarget::Subscription {
+                buffer: page.buffer,
+            },
+            vec![path.into()],
+            "Restored deleted file from the index",
+            |services| services.start_restore_worktree_deletion(path.into(), index),
         )?;
         self.render_patch_progress(id);
         Ok(())

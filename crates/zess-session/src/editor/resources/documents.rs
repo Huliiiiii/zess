@@ -1,6 +1,6 @@
 use super::*;
 use zess_git::{
-    ComparisonContent, DiffSide, DiffTarget, IndexSnapshot, StagedDiff,
+    ComparisonContent, DiffSide, DiffTarget, IndexSnapshot, LineChange, StagedDiff,
     patch::{LineKind, RawPatch},
 };
 use zess_protocol::resource::{
@@ -27,36 +27,44 @@ enum WorktreeSourceOutcome {
     Binary,
 }
 
-fn staged_hunks(raw: &str, staged: &str) -> Result<Vec<StagedHunk>> {
+fn staged_hunks(raw: &str) -> Result<Vec<StagedHunk>> {
     let patch = RawPatch::parse(raw)?;
-    let last = staged.bytes().filter(|&byte| byte == b'\n').count();
-    Ok(patch
-        .hunks()
-        .filter_map(|hunk| {
-            let has_staged_lines = hunk
-                .lines
+    let mut changes = Vec::new();
+    for hunk in patch.hunks() {
+        let has_original_lines = hunk
+            .lines
+            .iter()
+            .any(|line| matches!(line.kind, LineKind::Deletion | LineKind::Context));
+        let has_staged_lines = hunk
+            .lines
+            .iter()
+            .any(|line| matches!(line.kind, LineKind::Addition | LineKind::Context));
+        let mut original_line = hunk.old_start - usize::from(has_original_lines);
+        let mut staged_line = hunk.new_start - usize::from(has_staged_lines);
+        for block in hunk.lines.split(|line| line.kind == LineKind::Context) {
+            let first = block
                 .iter()
-                .any(|line| matches!(line.kind, LineKind::Addition | LineKind::Context));
-            let mut staged_line = hunk.new_start - usize::from(has_staged_lines);
-            let mut changes = None;
-            for line in &hunk.lines {
-                if matches!(line.kind, LineKind::Addition | LineKind::Deletion) {
-                    let at = staged_line.min(last);
-                    let (first, end) = changes.get_or_insert((at, at));
-                    *first = (*first).min(at);
-                    *end = at;
+                .find(|line| matches!(line.kind, LineKind::Addition | LineKind::Deletion));
+            if let (Some(first), Some(end)) = (first, block.last()) {
+                let original_start = original_line;
+                let staged_start = staged_line;
+                for line in block {
+                    original_line += usize::from(line.kind == LineKind::Deletion);
+                    staged_line += usize::from(line.kind == LineKind::Addition);
                 }
-                if matches!(line.kind, LineKind::Addition | LineKind::Context) {
-                    staged_line += 1;
-                }
+                changes.push(StagedHunk {
+                    change: LineChange {
+                        original: original_start..original_line,
+                        modified: staged_start..staged_line,
+                    },
+                    rows: first.row..=end.row,
+                });
             }
-            let (first, end) = changes?;
-            Some(StagedHunk {
-                lines: first..=end,
-                rows: hunk.rows(),
-            })
-        })
-        .collect())
+            original_line += 1;
+            staged_line += 1;
+        }
+    }
+    Ok(changes)
 }
 
 impl Session {
@@ -182,7 +190,7 @@ impl Session {
         let mut hunks = Vec::new();
         let mut patch_revision = None;
         if let Some(raw) = snapshot.patch {
-            hunks = staged_hunks(&raw, &snapshot.staged)?;
+            hunks = staged_hunks(&raw)?;
             if !hunks.is_empty() {
                 let page = self
                     .client_state

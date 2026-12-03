@@ -55,6 +55,7 @@ fn filesystem_notifications_reuse_the_running_file_list_query() {
                 task: Task::start(&services, QueryRequest::Status {}).unwrap(),
                 generation: 0,
                 published_revision: 0,
+                comparison_paths: None,
             }),
             ..GitView::default()
         },

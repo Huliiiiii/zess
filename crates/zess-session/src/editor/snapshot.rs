@@ -358,6 +358,13 @@ impl Session {
             } => self
                 .stage_worktree_deletion(*subscription_id, path, index.clone())
                 .map(|()| CommandOutcome::Applied),
+            CommandAction::RestoreWorktreeDeletion {
+                subscription_id,
+                path,
+                index,
+            } => self
+                .restore_worktree_deletion(*subscription_id, path, index.clone())
+                .map(|()| CommandOutcome::Applied),
             CommandAction::PagePrompt {
                 subscription_id,
                 input,

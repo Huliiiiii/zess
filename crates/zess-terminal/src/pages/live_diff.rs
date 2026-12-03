@@ -23,6 +23,7 @@ use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, change_gutter, diff_
 use super::presentation::{put_row, put_rows};
 
 mod project;
+pub(crate) use project::{CombinedSection, ProjectHunk};
 #[cfg(test)]
 mod tests;
 
@@ -168,12 +169,12 @@ fn selected_worktree_lines(
     Ok(lines)
 }
 
-pub(crate) fn stage_worktree_selection(
+fn stage_worktree_lines(
     pane: DocumentPane,
     index: &IndexIdentity,
     documents: &mut Documents,
+    lines: Vec<RangeInclusive<usize>>,
 ) -> Result<()> {
-    let lines = selected_worktree_lines(pane, documents)?;
     documents.stage(
         pane.buffer_id,
         DocumentStage {
@@ -181,6 +182,49 @@ pub(crate) fn stage_worktree_selection(
             lines,
         },
     )
+}
+
+pub(crate) fn stage_worktree_selection(
+    pane: DocumentPane,
+    index: &IndexIdentity,
+    documents: &mut Documents,
+) -> Result<()> {
+    let lines = selected_worktree_lines(pane, documents)?;
+    stage_worktree_lines(pane, index, documents, lines)
+}
+
+fn stage_worktree_change(
+    pane: DocumentPane,
+    index: &IndexIdentity,
+    documents: &mut Documents,
+    change: &LineChange,
+) -> Result<()> {
+    let document = documents
+        .text(pane.buffer_id)
+        .context("document has not loaded")?;
+    let lines = change.modified_rows(document.line_count().saturating_sub(1));
+    stage_worktree_lines(
+        pane,
+        index,
+        documents,
+        std::iter::once(lines.start..=lines.end - 1).collect(),
+    )
+}
+
+fn restore_worktree_change(
+    pane: DocumentPane,
+    documents: &mut Documents,
+    lines: Range<usize>,
+    replacement: String,
+) -> Result<()> {
+    ensure!(
+        !documents.is_reloading(pane.buffer_id),
+        "wait for the document to reload"
+    );
+    documents.edit(pane.buffer_id, pane.view_id, |text| {
+        text.replace_line_range(pane.view_id, lines, replacement)
+    })?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -249,6 +293,66 @@ impl ComparisonLines {
         } else {
             Some(ChangedLine::Added)
         }
+    }
+
+    fn worktree_hunk(&self, pane: DocumentPane, documents: &Documents) -> Result<LineChange> {
+        let (line, _) = documents
+            .position(pane.buffer_id, pane.view_id)
+            .context("document view has not loaded")?;
+        self.worktree_hunk_at(pane, SectionSource::Current, line, documents)
+    }
+
+    fn worktree_hunk_at(
+        &self,
+        pane: DocumentPane,
+        source: SectionSource,
+        line: usize,
+        documents: &Documents,
+    ) -> Result<LineChange> {
+        let text = documents
+            .text(pane.buffer_id)
+            .context("document has not loaded")?;
+        let changes = self
+            .completed(text.version())
+            .context("wait for the Git comparison to finish")?;
+        let last = text.line_count().saturating_sub(1);
+        changes
+            .iter()
+            .find(|change| match source {
+                SectionSource::Baseline => change.lines.original.contains(&line),
+                SectionSource::Current => change.lines.modified_rows(last).contains(&line),
+            })
+            .map(|change| change.lines.clone())
+            .context("move the cursor onto a Git hunk")
+    }
+
+    pub(crate) fn has_worktree_hunk(&self, pane: DocumentPane, documents: &Documents) -> bool {
+        self.worktree_hunk(pane, documents).is_ok()
+    }
+
+    pub(crate) fn stage_hunk(
+        &self,
+        pane: DocumentPane,
+        index: &IndexIdentity,
+        documents: &mut Documents,
+    ) -> Result<()> {
+        let change = self.worktree_hunk(pane, documents)?;
+        stage_worktree_change(pane, index, documents, &change)
+    }
+
+    pub(crate) fn restore_hunk(
+        &self,
+        pane: DocumentPane,
+        index: &str,
+        documents: &mut Documents,
+    ) -> Result<()> {
+        let change = self.worktree_hunk(pane, documents)?;
+        let replacement = index
+            .split_inclusive('\n')
+            .skip(change.original.start)
+            .take(change.original.len())
+            .collect();
+        restore_worktree_change(pane, documents, change.modified, replacement)
     }
 
     pub(crate) fn move_worktree_hunk(
@@ -583,6 +687,10 @@ impl Editor {
                 && self.target() == Some((DiffSide::Staged, &target))
                 && self.index.text() == baseline =>
             {
+                if !matches!(&self.source, Source::Staged { hunks: previous, .. } if *previous == hunks)
+                {
+                    self.compared_version = None;
+                }
                 self.source = Source::Staged {
                     patch_revision,
                     hunks,
@@ -707,25 +815,38 @@ impl Editor {
             return syntax_changed;
         };
         let version = document.version();
-        let index = self.index.rope().clone();
-        self.comparison_lines
-            .poll(document, move || index.to_string());
-        if self.compared_version != Some(version)
-            && let Some(changes) = self
-                .comparison_lines
+        let changes = if let Source::Staged { hunks, .. } = &self.source
+            && !hunks.is_empty()
+        {
+            if self.compared_version == Some(version) {
+                return syntax_changed;
+            }
+            Some(
+                AlignedChange::project(hunks.iter().map(|hunk| hunk.change.clone()).collect())
+                    .into(),
+            )
+        } else {
+            let index = self.index.rope().clone();
+            self.comparison_lines
+                .poll(document, move || index.to_string());
+            if self.compared_version == Some(version) {
+                return syntax_changed;
+            }
+            self.comparison_lines
                 .completed(version)
                 .map(|changes| Rc::clone(&changes))
-        {
-            self.compared_version = Some(version);
-            self.changes = changes;
-            self.section_folds.rebuild(
-                &self.changes,
-                self.index.line_count(),
-                document.line_count(),
-            );
-            return true;
-        }
-        syntax_changed
+        };
+        let Some(changes) = changes else {
+            return syntax_changed;
+        };
+        self.compared_version = Some(version);
+        self.changes = changes;
+        self.section_folds.rebuild(
+            &self.changes,
+            self.index.line_count(),
+            document.line_count(),
+        );
+        true
     }
 
     fn selected_lines(&self, documents: &Documents) -> Result<Vec<RangeInclusive<usize>>> {
@@ -745,6 +866,80 @@ impl Editor {
             "select lines on the new side of the Git comparison"
         );
         stage_worktree_selection(self.pane, index, documents)
+    }
+
+    fn cursor_source_line(&self, documents: &Documents) -> Result<(SectionSource, usize)> {
+        if self.baseline_focused {
+            let line = self.index.view(BASELINE_VIEW).cursor().0;
+            return Ok((SectionSource::Baseline, line));
+        }
+        let (line, _) = documents
+            .position(self.pane.buffer_id, self.pane.view_id)
+            .context("wait for the Git comparison to finish")?;
+        Ok((SectionSource::Current, line))
+    }
+
+    pub(crate) fn stage_hunk_at(
+        &self,
+        source: SectionSource,
+        line: usize,
+        documents: &mut Documents,
+    ) -> Result<()> {
+        let Source::Worktree(index) = &self.source else {
+            anyhow::bail!("open an unstaged comparison to stage a hunk");
+        };
+        let change = self
+            .comparison_lines
+            .worktree_hunk_at(self.pane, source, line, documents)?;
+        stage_worktree_change(self.pane, index, documents, &change)
+    }
+
+    pub(crate) fn stage_hunk(&self, documents: &mut Documents) -> Result<()> {
+        let (source, line) = self.cursor_source_line(documents)?;
+        self.stage_hunk_at(source, line, documents)
+    }
+
+    pub(crate) fn restore_hunk_at(
+        &self,
+        source: SectionSource,
+        line: usize,
+        documents: &mut Documents,
+    ) -> Result<()> {
+        ensure!(
+            matches!(self.source, Source::Worktree(_)),
+            "open an unstaged comparison to restore a hunk"
+        );
+        let change = self
+            .comparison_lines
+            .worktree_hunk_at(self.pane, source, line, documents)?;
+        let start = self.index.line_to_char(change.original.start);
+        let end = self.index.line_to_char(change.original.end);
+        let replacement = self.index.rope().slice(start..end).to_string();
+        restore_worktree_change(self.pane, documents, change.modified, replacement)
+    }
+
+    pub(crate) fn restore_hunk(&mut self, documents: &mut Documents) -> Result<()> {
+        let (source, line) = self.cursor_source_line(documents)?;
+        self.restore_hunk_at(source, line, documents)?;
+        self.baseline_focused = false;
+        Ok(())
+    }
+
+    pub(crate) fn deleted_file_hunk(&self) -> Result<(&str, &IndexIdentity)> {
+        let Source::WorktreeDeletion(index) = &self.source else {
+            anyhow::bail!("open a deletion comparison to stage a deleted file");
+        };
+        ensure!(
+            self.index
+                .line_to_char(self.index.view(BASELINE_VIEW).cursor().0)
+                < self.index.rope().len_chars(),
+            "move the cursor onto the deleted file"
+        );
+        let target = self
+            .target
+            .as_ref()
+            .context("Git comparison has no source file")?;
+        Ok((&target.path, index))
     }
 
     pub(crate) fn stage_worktree_deletion(&self) -> Result<(&str, &IndexIdentity)> {
@@ -781,19 +976,22 @@ impl Editor {
         let revision = patch_revision.context("No staged text hunks to unstage")?;
         let lines = self.selected_lines(documents)?;
         let mode = documents.mode(self.pane.buffer_id, self.pane.view_id);
+        let last = documents
+            .line_count(self.pane.buffer_id)
+            .context("wait for the Git comparison to finish")?
+            .saturating_sub(1);
         let mut rows = Vec::new();
         for hunk in hunks {
+            let mut hunk_lines = hunk.change.modified_rows(last);
             let selected = lines
                 .iter()
-                .any(|line| line.start() <= hunk.lines.end() && hunk.lines.start() <= line.end());
+                .any(|line| *line.start() < hunk_lines.end && hunk_lines.start <= *line.end());
             if !selected {
                 continue;
             }
             if mode == Some("select") {
                 ensure!(
-                    hunk.lines
-                        .clone()
-                        .all(|line| lines.iter().any(|range| range.contains(&line))),
+                    hunk_lines.all(|line| lines.iter().any(|range| range.contains(&line))),
                     "select the entire staged hunk or move the cursor onto it in normal mode"
                 );
             }
@@ -806,6 +1004,65 @@ impl Editor {
             target: self.target.clone().unwrap(),
             rows,
         })
+    }
+
+    pub(crate) fn staged_hunk_patch_at(
+        &self,
+        source: SectionSource,
+        line: usize,
+        documents: &Documents,
+    ) -> Result<PagePatch> {
+        let Source::Staged {
+            patch_revision,
+            hunks,
+        } = &self.source
+        else {
+            anyhow::bail!("open a staged comparison to unstage a hunk");
+        };
+        let revision = patch_revision.context("No staged text hunks to unstage")?;
+        let last = documents
+            .line_count(self.pane.buffer_id)
+            .context("wait for the Git comparison to finish")?
+            .saturating_sub(1);
+        let hunk = hunks
+            .iter()
+            .find(|hunk| match source {
+                SectionSource::Baseline => hunk.change.original.contains(&line),
+                SectionSource::Current => hunk.change.modified_rows(last).contains(&line),
+            })
+            .context("move the cursor onto a staged hunk")?;
+        Ok(PagePatch {
+            revision,
+            side: DiffSide::Staged,
+            target: self
+                .target
+                .clone()
+                .context("Git comparison has no source file")?,
+            rows: vec![hunk.rows.clone()],
+        })
+    }
+
+    pub(crate) fn staged_hunk_patch(&self, documents: &Documents) -> Result<PagePatch> {
+        let (source, line) = self.cursor_source_line(documents)?;
+        self.staged_hunk_patch_at(source, line, documents)
+    }
+
+    pub(crate) fn cursor_hunk_side(&self, documents: &Documents) -> Option<DiffSide> {
+        let (source, line) = self.cursor_source_line(documents).ok()?;
+        match self.source {
+            Source::Worktree(_) => self
+                .comparison_lines
+                .worktree_hunk_at(self.pane, source, line, documents)
+                .ok()
+                .map(|_| DiffSide::Unstaged),
+            Source::WorktreeDeletion(_) => {
+                self.deleted_file_hunk().ok().map(|_| DiffSide::Unstaged)
+            }
+            Source::Staged { .. } => self
+                .staged_hunk_patch_at(source, line, documents)
+                .ok()
+                .map(|_| DiffSide::Staged),
+        }
     }
 
     pub(crate) fn take_hunk_count(&mut self, documents: &mut Documents) -> usize {

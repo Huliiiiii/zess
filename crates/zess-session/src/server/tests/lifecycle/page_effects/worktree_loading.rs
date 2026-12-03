@@ -140,14 +140,14 @@ fn a_pending_worktree_read_allows_edits_and_reuses_the_edited_document() {
         context_epoch: client.epoch,
         sequence: 1,
     };
-    client.subscribe(1, sidebar, "git-sidebar", "unstaged:changed.txt");
+    client.subscribe(1, sidebar, "git-sidebar", "file:changed.txt");
     let (started, reading) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     *filesystem.read.lock().unwrap() = Some((started, wait));
     client.send(ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
-            input: page_input(1, "unstaged:changed.txt"),
+            input: page_input(1, "file:changed.txt"),
             event: ResourceEvent::OpenGitComparison {
                 side: DiffSide::Unstaged,
                 target: DiffTarget {

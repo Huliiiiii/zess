@@ -84,6 +84,21 @@ impl crate::NativeServices {
         })
     }
 
+    pub fn start_restore_worktree_deletion(
+        &self,
+        relative: PathBuf,
+        index: IndexIdentity,
+    ) -> Result<PatchTask> {
+        self.start_patch_worker(move |workspace, execution| {
+            let path = workspace
+                .filesystem
+                .workspace_path(&workspace.root, &relative)?;
+            workspace
+                .repository()?
+                .restore_worktree_deletion(&path, index, execution)
+        })
+    }
+
     pub fn start_document_stage(
         &self,
         path: PathBuf,

@@ -205,8 +205,7 @@ pub enum ResourceRequest {
     },
     ProjectSymbols {
         subscription_id: u64,
-        side: zess_git::DiffSide,
-        targets: Vec<zess_git::DiffTarget>,
+        targets: Vec<(zess_git::DiffSide, zess_git::DiffTarget)>,
     },
     Update {
         subscription_id: u64,
@@ -223,6 +222,7 @@ pub enum ResourceRequest {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProjectSymbol {
+    pub side: zess_git::DiffSide,
     pub target: zess_git::DiffTarget,
     pub symbol: zess_plugin::OutlineSymbol,
     pub source: zess_plugin::SymbolSourceFingerprint,
@@ -244,7 +244,7 @@ pub struct DocumentStage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StagedHunk {
-    pub lines: std::ops::RangeInclusive<usize>,
+    pub change: zess_git::LineChange,
     pub rows: std::ops::RangeInclusive<zess_git::patch::PatchRow>,
 }
 

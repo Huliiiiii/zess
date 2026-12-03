@@ -74,6 +74,40 @@ fn staging_a_worktree_deletion_refuses_a_restored_file() {
 }
 
 #[test]
+fn restoring_a_worktree_deletion_recreates_only_the_missing_file_from_the_index() {
+    let repo = Repository::new();
+    repo.commit("committed\n");
+    let path = repo.0.join("file");
+    fs::write(&path, "indexed without a final newline").unwrap();
+    repo.git(&["add", "file"]);
+    let indexed = repo.git(&["ls-files", "--stage"]);
+    fs::remove_file(&path).unwrap();
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let ComparisonContent::Text(snapshot) = repository
+        .deleted_worktree_snapshot(&path, &Execute)
+        .unwrap()
+    else {
+        panic!("expected indexed text for the deleted file");
+    };
+
+    repository
+        .restore_worktree_deletion(&path, snapshot.index.clone(), &Execute)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), snapshot.text);
+    assert_eq!(repo.git(&["ls-files", "--stage"]), indexed);
+
+    fs::write(&path, "new worktree contents\n").unwrap();
+    let error = repository
+        .restore_worktree_deletion(&path, snapshot.index, &Execute)
+        .unwrap_err();
+    assert!(error.to_string().contains("no longer deleted"));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "new worktree contents\n"
+    );
+}
+
+#[test]
 fn live_document_stages_selected_text_into_the_index_only() {
     let repo = Repository::new();
     fs::write(repo.0.join(".gitattributes"), "file text eol=crlf\n").unwrap();

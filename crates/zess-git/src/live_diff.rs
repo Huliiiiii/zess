@@ -43,7 +43,7 @@ pub struct IndexSnapshot {
     pub text: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LineChange {
     pub original: Range<usize>,
     pub modified: Range<usize>,
@@ -395,6 +395,20 @@ impl Repository {
         Ok("100644".into())
     }
 
+    fn lock_index(&self, index: &Path) -> Result<IndexLock<'_>> {
+        let mut lock = index.as_os_str().to_owned();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        self.file_system
+            .create_new(&lock)
+            .context("cannot lock Git index")?;
+        Ok(IndexLock {
+            repository: self,
+            path: lock,
+            published: false,
+        })
+    }
+
     fn write_stage_zero(
         &self,
         root: &Path,
@@ -402,18 +416,7 @@ impl Repository {
         entry: Option<&IndexEntry>,
         execution: &impl Execution,
     ) -> Result<()> {
-        let mut lock = expected.index.as_os_str().to_owned();
-        lock.push(".lock");
-        let lock = PathBuf::from(lock);
-        self.file_system
-            .create_new(&lock)
-            .context("cannot lock Git index")?;
-        let mut lock = IndexLock {
-            repository: self,
-            path: lock,
-            published: false,
-        };
-
+        let mut lock = self.lock_index(&expected.index)?;
         let current = self.read_index_entry(root, &expected.index, &expected.path, execution)?;
         ensure!(
             current == expected.entry,
@@ -573,5 +576,32 @@ impl Repository {
             "Git comparison belongs to a different document"
         );
         self.write_stage_zero(&root, &expected, None, execution)
+    }
+
+    pub fn restore_worktree_deletion(
+        &self,
+        document: &Path,
+        expected: IndexIdentity,
+        execution: &impl Execution,
+    ) -> Result<()> {
+        self.ensure_worktree_file_deleted(document)?;
+        let (root, index, path) = self.index_location(document, execution)?;
+        ensure!(
+            index == expected.index && path == expected.path && expected.entry.is_some(),
+            "Git comparison belongs to a different document"
+        );
+        let _index_lock = self.lock_index(&index)?;
+        ensure!(
+            self.read_index_entry(&root, &index, &path, execution)? == expected.entry,
+            "Git index changed; refresh the comparison and select again"
+        );
+        let command = self.live_diff_command(&root, &index, &["checkout-index", "--", &path]);
+        let output = execution.output_mutation(&command, &[])?;
+        ensure!(
+            output.status.success(),
+            "git checkout-index: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
     }
 }

@@ -386,7 +386,294 @@ fn section_cursor(
     ))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectHunk {
+    Staged { baseline: bool, line: usize },
+    Unstaged { baseline: bool, line: usize },
+    Overlap,
+}
+
+impl ProjectHunk {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Staged { .. } => "S",
+            Self::Unstaged { .. } => "U",
+            Self::Overlap => "*",
+        }
+    }
+}
+
+fn project_hunk_at(
+    changes: &[AlignedChange],
+    hunks: &[ProjectHunk],
+    row: usize,
+    layout: Layout,
+) -> Option<ProjectHunk> {
+    let rows = |change: &AlignedChange| match layout {
+        Layout::Unified => change.display.start..change.display.end.max(change.display.start + 1),
+        Layout::Split => change.split.start..change.split.end.max(change.split.start + 1),
+    };
+    let index = changes.partition_point(|change| rows(change).end <= row);
+    rows(changes.get(index)?)
+        .contains(&row)
+        .then_some(hunks[index])
+}
+
+pub(crate) struct CombinedSection {
+    pub(crate) editor: Editor,
+    staged: Rc<[AlignedChange]>,
+    unstaged: Rc<[AlignedChange]>,
+    hunks: Vec<ProjectHunk>,
+}
+
+impl CombinedSection {
+    pub(crate) fn hunk(&self, documents: &Documents, layout: Layout) -> Option<ProjectHunk> {
+        if !self.editor.section_layout_ready(documents) {
+            return None;
+        }
+        if let Some(hunk) = project_hunk_at(
+            &self.editor.changes,
+            &self.hunks,
+            self.editor.section_cursor_raw(documents, layout),
+            layout,
+        ) {
+            return Some(hunk);
+        }
+        if self.editor.baseline_focused {
+            return None;
+        }
+        let line = self.editor.section_source_cursor(documents);
+        let last = documents
+            .line_count(self.editor.pane.buffer_id)?
+            .saturating_sub(1);
+        self.editor
+            .changes
+            .iter()
+            .zip(&self.hunks)
+            .find_map(|(change, hunk)| {
+                (change.lines.modified.is_empty()
+                    && change.lines.modified_rows(last).contains(&line))
+                .then_some(*hunk)
+            })
+    }
+
+    pub(crate) fn render(
+        &mut self,
+        frame: &mut Frame,
+        area: PreviewArea,
+        documents: &mut Documents,
+        layout: Layout,
+        start: usize,
+        focused: bool,
+        selection: Option<(SectionSource, Range<usize>)>,
+    ) {
+        self.editor.render_section(
+            frame,
+            area,
+            documents,
+            layout,
+            start,
+            focused,
+            selection,
+            Some(&self.hunks),
+        );
+    }
+
+    pub(crate) fn matches_sources(&self, staged: &Editor, unstaged: &Editor) -> bool {
+        Rc::ptr_eq(&self.staged, &staged.changes) && Rc::ptr_eq(&self.unstaged, &unstaged.changes)
+    }
+
+    pub(crate) fn update(
+        previous: Option<Self>,
+        staged: &Editor,
+        unstaged: &Editor,
+        documents: &Documents,
+        folds_open: bool,
+    ) -> Option<Self> {
+        let source = match &unstaged.source {
+            Source::Worktree(identity) => Source::Worktree(identity.clone()),
+            Source::WorktreeDeletion(identity) => Source::WorktreeDeletion(identity.clone()),
+            Source::Staged { .. } => return None,
+        };
+        if !staged.section_layout_ready(documents) || !unstaged.section_layout_ready(documents) {
+            return previous;
+        }
+        // Only compose snapshots that share the exact same Index text.
+        if documents.text(staged.pane.buffer_id)?.rope() != unstaged.index.rope() {
+            return None;
+        }
+        let (changes, hunks) = combine_project_changes(&staged.changes, &unstaged.changes);
+        let mut editor = if let Some(previous) = previous {
+            let mut editor = previous.editor;
+            editor.baseline_focused |= matches!(source, Source::WorktreeDeletion(_));
+            editor.source = source;
+            if editor.index.rope() != staged.index.rope() {
+                editor.index.replace_readonly(&staged.index.text()).ok()?;
+            }
+            editor
+        } else {
+            Editor::new_comparison(
+                unstaged.pane,
+                String::new(),
+                unstaged.target.clone(),
+                source,
+                &staged.index.text(),
+            )
+        };
+        editor.pane = unstaged.pane;
+        editor.compared_version = unstaged.compared_version;
+        editor.changes = AlignedChange::project(changes).into();
+        editor.sync_section_fold_default(folds_open);
+        editor.section_folds.rebuild(
+            &editor.changes,
+            editor.index.line_count(),
+            documents.line_count(editor.pane.buffer_id)?,
+        );
+        Some(Self {
+            editor,
+            staged: staged.changes.clone(),
+            unstaged: unstaged.changes.clone(),
+            hunks,
+        })
+    }
+}
+
+fn combine_project_changes(
+    staged: &[AlignedChange],
+    unstaged: &[AlignedChange],
+) -> (Vec<LineChange>, Vec<ProjectHunk>) {
+    let staged = staged.iter().map(|change| {
+        let change = &change.lines;
+        let baseline = !change.original.is_empty();
+        let line = if baseline {
+            change.original.start
+        } else {
+            change.modified.start
+        };
+        (
+            change.modified.clone(),
+            change.original.len(),
+            change.modified.len(),
+            ProjectHunk::Staged { baseline, line },
+        )
+    });
+    let unstaged = unstaged.iter().map(|change| {
+        let change = &change.lines;
+        let baseline = change.modified.is_empty();
+        let line = if baseline {
+            change.original.start
+        } else {
+            change.modified.start
+        };
+        (
+            change.original.clone(),
+            change.original.len(),
+            change.modified.len(),
+            ProjectHunk::Unstaged { baseline, line },
+        )
+    });
+    let mut staged = staged.peekable();
+    let mut unstaged = unstaged.peekable();
+    let mut changes = Vec::new();
+    let mut hunks = Vec::new();
+    let mut old_end = 0;
+    let mut index_end = 0;
+    let mut live_end = 0;
+
+    while let Some((mut index, before, after, mut stage)) = match (staged.peek(), unstaged.peek()) {
+        (Some(left), Some(right)) if left.0.start <= right.0.start => staged.next(),
+        (_, Some(_)) => unstaged.next(),
+        (Some(_), None) => staged.next(),
+        (None, None) => None,
+    } {
+        let mut old_delta = 0;
+        let mut live_delta = 0;
+        let mut accumulate = |before: usize, after: usize, stage: ProjectHunk| match stage {
+            ProjectHunk::Staged { .. } => {
+                old_delta += before
+                    .checked_signed_diff(after)
+                    .expect("the staged line count change fits an isize");
+            }
+            ProjectHunk::Unstaged { .. } => {
+                live_delta += after
+                    .checked_signed_diff(before)
+                    .expect("the unstaged line count change fits an isize");
+            }
+            ProjectHunk::Overlap => unreachable!("source comparisons carry one staging side"),
+        };
+        accumulate(before, after, stage);
+        loop {
+            let (take_staged, next_index) = match (staged.peek(), unstaged.peek()) {
+                (Some(left), Some(right)) if left.0.start <= right.0.start => (true, &left.0),
+                (_, Some(right)) => (false, &right.0),
+                (Some(left), None) => (true, &left.0),
+                (None, None) => break,
+            };
+            // A zero-width change at a shared boundary is ambiguous in the combined view.
+            if next_index.start > index.end
+                || (next_index.start == index.end && !next_index.is_empty() && !index.is_empty())
+            {
+                break;
+            }
+            let (next, before, after, next_stage) = if take_staged {
+                staged.next()
+            } else {
+                unstaged.next()
+            }
+            .expect("the next source change was inspected before advancing");
+            index.end = index.end.max(next.end);
+            accumulate(before, after, next_stage);
+            stage = ProjectHunk::Overlap;
+        }
+
+        let gap = index.start - index_end;
+        let original = old_end + gap;
+        let modified = live_end + gap;
+        old_end = (original + index.len())
+            .checked_add_signed(old_delta)
+            .expect("the Index interval contains the staged lines whose length is replaced");
+        live_end = (modified + index.len())
+            .checked_add_signed(live_delta)
+            .expect("the Index interval contains the unstaged lines whose length is replaced");
+        index_end = index.end;
+        changes.push(LineChange {
+            original: original..old_end,
+            modified: modified..live_end,
+        });
+        hunks.push(stage);
+    }
+    (changes, hunks)
+}
+
 impl Editor {
+    pub(crate) fn poll_section_syntax(&mut self) -> bool {
+        self.index.poll_syntax()
+    }
+
+    pub(crate) fn map_section_line(
+        &self,
+        source: SectionSource,
+        line: usize,
+        documents: &Documents,
+    ) -> usize {
+        let mut mapped = line;
+        for change in self.section_changes(documents) {
+            let (before, after) = match source {
+                SectionSource::Baseline => (&change.lines.original, &change.lines.modified),
+                SectionSource::Current => (&change.lines.modified, &change.lines.original),
+            };
+            if line < before.start {
+                break;
+            }
+            if before.contains(&line) {
+                return after.start;
+            }
+            let offset = line - before.end;
+            mapped = after.end + offset;
+        }
+        mapped
+    }
+
     pub(crate) fn section_layout_ready(&self, documents: &Documents) -> bool {
         documents
             .text(self.pane.buffer_id)
@@ -902,6 +1189,7 @@ impl Editor {
         start: usize,
         focused: bool,
         selection: Option<(SectionSource, Range<usize>)>,
+        project_hunks: Option<&[ProjectHunk]>,
     ) {
         let pane = self.pane;
         let Some(current_lines) = documents.line_count(pane.buffer_id) else {
@@ -913,7 +1201,11 @@ impl Editor {
         } else {
             (area, area)
         };
-        let changes = self.section_changes(documents);
+        let changes = if self.section_layout_ready(documents) {
+            self.changes.as_ref()
+        } else {
+            &[]
+        };
         let rows: Vec<_> = (start..start + area.height)
             .map(|row| {
                 self.section_raw_row(documents, layout, row)
@@ -1081,6 +1373,22 @@ impl Editor {
                     current_gutter,
                     row.changed.then_some(ChangedLine::Added),
                 );
+            }
+            let marker = if let Some(hunks) = project_hunks {
+                let raw = self.section_unfolded_row(documents, layout, start + offset);
+                project_hunk_at(changes, hunks, raw, layout).map(ProjectHunk::marker)
+            } else if row.changed && matches!(self.source, Source::Staged { .. }) {
+                Some("S")
+            } else {
+                None
+            };
+            if let Some(marker) = marker {
+                if row.original.is_some() && old_gutter != 0 {
+                    before.spans[0].text = marker.into();
+                }
+                if row.current.is_some() && current_gutter != 0 {
+                    after.spans[0].text = marker.into();
+                }
             }
             if !split
                 && !row.changed

@@ -7,8 +7,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct ProjectSymbols {
-    side: DiffSide,
-    targets: Vec<DiffTarget>,
+    targets: Vec<(DiffSide, DiffTarget)>,
     symbols: Vec<ProjectSymbol>,
     filter: Filter,
 }
@@ -17,7 +16,6 @@ impl ProjectSymbols {
     pub(super) fn request(&self, subscription_id: u64) -> ResourceRequest {
         ResourceRequest::ProjectSymbols {
             subscription_id,
-            side: self.side,
             targets: self.targets.clone(),
         }
     }
@@ -46,7 +44,7 @@ impl ProjectSymbols {
 }
 
 impl Pages {
-    pub(crate) fn open_project_symbols(&mut self, side: DiffSide, targets: Vec<DiffTarget>) {
+    pub(crate) fn open_project_symbols(&mut self, targets: Vec<(DiffSide, DiffTarget)>) {
         self.resume();
         self.release(false);
         let mut page = Page::new(
@@ -57,14 +55,9 @@ impl Pages {
             },
             None,
         );
-        page.display.title = match side {
-            DiffSide::Staged => "Staged symbols",
-            DiffSide::Unstaged => "Unstaged symbols",
-        }
-        .into();
+        page.display.title = "Project Diff symbols".into();
         page.options = json!({"double-click-command": "git.project-diff.symbols.open"});
         page.project_symbols = Some(ProjectSymbols {
-            side,
             targets,
             symbols: Vec::new(),
             filter: Filter::default(),
@@ -73,11 +66,11 @@ impl Pages {
         self.subscribe();
     }
 
-    pub(crate) fn selected_project_symbol(&self) -> Option<(DiffSide, &ProjectSymbol)> {
+    pub(crate) fn selected_project_symbol(&self) -> Option<&ProjectSymbol> {
         let page = self.stack.last()?;
         let symbols = page.project_symbols.as_ref()?;
         let index = self.primary_item()?.parse::<usize>().ok()?;
-        Some((symbols.side, symbols.symbols.get(index)?))
+        symbols.symbols.get(index)
     }
 
     pub(super) fn receive_project_symbols(&mut self, symbols: Vec<ProjectSymbol>) {
