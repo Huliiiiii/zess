@@ -50,6 +50,21 @@ pub struct LineChange {
 }
 
 impl LineChange {
+    /// Maps removed lines to the start of their change in the modified document.
+    pub fn map_old_line<'a>(changes: impl IntoIterator<Item = &'a Self>, line: usize) -> usize {
+        let mut mapped = line;
+        for change in changes {
+            if line < change.original.start {
+                break;
+            }
+            if change.original.contains(&line) {
+                return change.modified.start;
+            }
+            mapped = change.modified.end + (line - change.original.end);
+        }
+        mapped
+    }
+
     pub fn modified_rows(&self, last_row: usize) -> Range<usize> {
         if self.modified.is_empty() {
             let anchor = self.modified.start.min(last_row);

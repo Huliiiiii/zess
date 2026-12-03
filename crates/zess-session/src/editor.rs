@@ -1781,13 +1781,15 @@ impl Session {
             Buffer::Text(text) | Buffer::Snapshot { text, .. } => {
                 (smallvec!["global", "text"], text.view(id).mode())
             }
-            Buffer::PreviewText { text, .. } => {
-                (smallvec!["global", "text", "preview"], text.view(id).mode())
-            }
+            Buffer::PreviewText { text, .. } => (
+                smallvec!["global", "text", "preview-source", "preview"],
+                text.view(id).mode(),
+            ),
             Buffer::PreviewDiff { .. } => (smallvec!["global", "preview", "diff"], "normal"),
-            Buffer::PreviewRows { .. } => {
-                (smallvec!["global", "preview", "preview-rows"], "normal")
-            }
+            Buffer::PreviewRows { .. } => (
+                smallvec!["global", "preview-source", "preview", "preview-rows"],
+                "normal",
+            ),
             Buffer::Items { kind, .. } => (
                 smallvec!["global", "data", kind.as_str()],
                 view.location.mode.as_str(),

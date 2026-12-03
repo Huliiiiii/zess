@@ -97,6 +97,39 @@ impl Session {
         buffer
     }
 
+    pub(super) fn open_comparison_source(
+        &mut self,
+        source_buffer_id: BufferId,
+        path: &str,
+        line: usize,
+    ) -> Result<(BufferId, usize, u64)> {
+        let absolute = self.plugin_file_path(path)?;
+        anyhow::ensure!(
+            self.services.borrow().file_system().try_exists(&absolute)?,
+            "Git source file no longer exists"
+        );
+        let index = match self.buffers.get(&source_buffer_id) {
+            Some(Buffer::Snapshot { id, text }) if id.commit == "index" && id.path == path => {
+                Some(text.text())
+            }
+            Some(Buffer::Text(text)) if text.path() == Some(absolute.as_path()) => None,
+            _ => bail!("Git comparison source no longer exists"),
+        };
+
+        let buffer_id = self.open_workspace_document(Some(&absolute))?;
+        let target = self
+            .document(buffer_id)
+            .expect("opening a workspace file provides a text document");
+        let line = if let Some(index) = index {
+            let changes = zess_git::compare_lines(&index, &target.text());
+            zess_git::LineChange::map_old_line(&changes, line)
+        } else {
+            line
+        };
+        let position = target.line_to_char(line.min(target.line_count() - 1));
+        Ok((buffer_id, position, target.document_version()))
+    }
+
     /// Bind before reading, so changes during the initial read remain observable.
     pub(super) fn open_file_buffer(&mut self, path: &Path) -> Result<BufferId> {
         let watch = FileWatch::new(path, &mut self.services.borrow_mut())?;
