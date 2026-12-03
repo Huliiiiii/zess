@@ -595,12 +595,20 @@ impl ProjectDiff {
         None
     }
 
-    pub(super) fn update_baseline(&mut self, buffer: u64, baseline: &IndexSnapshot) {
+    pub(super) fn update_baseline(
+        &mut self,
+        buffer: u64,
+        baseline: &IndexSnapshot,
+        lines: Option<&ComparisonLines>,
+    ) {
         for cache in self.sections.values_mut() {
             if let Ok(editor) = &mut cache.content
                 && editor.pane.buffer_id == buffer
             {
                 editor.set_baseline(baseline.clone());
+                if let Some(lines) = lines {
+                    editor.share_comparison_lines(lines.clone());
+                }
             }
         }
     }
@@ -935,6 +943,7 @@ impl Workbench {
         selected: SymbolSelection,
         outcome: GitComparisonOutcome,
         effects: &mut Vec<Effect>,
+        workspace: &str,
     ) {
         if !self.still_selects_symbol(request.side, &request.target, selected) {
             return;
@@ -976,6 +985,7 @@ impl Workbench {
             revision,
             Instant::now() + LOADING_DELAY,
             GitComparisonOutcome::Document(document),
+            workspace,
         );
         self.git
             .as_mut()
@@ -1192,16 +1202,30 @@ impl Workbench {
         revision: u64,
         loading_deadline: Instant,
         outcome: GitComparisonOutcome,
+        workspace: &str,
     ) {
-        let git = self.git.as_mut().unwrap();
-        let Some(project) = git.project.as_mut().filter(|project| {
+        let git = self.git.as_ref().unwrap();
+        let Some(_) = git.project.as_ref().filter(|project| {
             project.revision == revision && request.view_id == Some(project.view_id)
         }) else {
             return;
         };
+        let comparison_lines = match &outcome {
+            GitComparisonOutcome::Document(document) => match &document.comparison {
+                GitComparison::Unstaged { target, baseline } => Some(self.publish_git_worktree(
+                    workspace,
+                    document.buffer_id,
+                    &target.path,
+                    baseline,
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
         let key = (request.side, request.target);
         let active = project.key(project.active).as_ref() == Some(&key);
-        let content = match outcome {
+        let mut content = match outcome {
             GitComparisonOutcome::Unavailable(reason) => Err(reason),
             GitComparisonOutcome::Document(document) => {
                 let pane = DocumentPane {
@@ -1231,6 +1255,11 @@ impl Workbench {
             }
             GitComparisonOutcome::Symbol { .. } => return,
         };
+        if let Ok(editor) = &mut content
+            && let Some(lines) = comparison_lines
+        {
+            editor.share_comparison_lines(lines);
+        }
         project.sections.insert(
             key,
             CachedSection {

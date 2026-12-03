@@ -1,6 +1,8 @@
 use std::{
+    cell::{Ref, RefCell},
     ops::{Range, RangeInclusive},
     path::Path,
+    rc::Rc,
     sync::mpsc,
     thread,
 };
@@ -91,6 +93,178 @@ impl AlignedChange {
                 }
             })
             .collect()
+    }
+}
+
+fn hunk_lines(
+    changes: &[AlignedChange],
+    baseline: bool,
+    motion: HunkMotion,
+    from_cursor: bool,
+    cursor: usize,
+    last: usize,
+) -> impl DoubleEndedIterator<Item = usize> + '_ {
+    changes.iter().filter_map(move |change| {
+        let rows = if baseline {
+            &change.lines.original
+        } else {
+            &change.lines.modified
+        };
+        let line = rows.start.min(last);
+        let eligible = !from_cursor
+            || if motion.forward() {
+                line > cursor
+            } else {
+                line < cursor && rows.end <= cursor
+            };
+        eligible.then_some(line)
+    })
+}
+
+fn destination_hunk(
+    lines: impl DoubleEndedIterator<Item = usize>,
+    motion: HunkMotion,
+    count: usize,
+) -> Option<usize> {
+    let remaining = if motion.is_edge() { 1 } else { count };
+    if motion.forward() {
+        lines.take(remaining).last()
+    } else {
+        lines.rev().take(remaining).last()
+    }
+}
+
+fn take_hunk_count(text: &mut TextBuffer, view: u64) -> usize {
+    let count = text.view(view).command_count().value().unwrap_or(1);
+    text.cancel_pending_command(view);
+    count
+}
+
+fn select_hunk_line(text: &mut TextBuffer, view: u64, line: usize) {
+    let extend = text.view(view).mode() == "select";
+    let position = text.line_to_char(line.min(text.line_count().saturating_sub(1)));
+    text.select_at(view, position, extend);
+}
+
+fn selected_worktree_lines(
+    pane: DocumentPane,
+    documents: &Documents,
+) -> Result<Vec<RangeInclusive<usize>>> {
+    let document = documents
+        .text(pane.buffer_id)
+        .context("document has not loaded")?;
+    let lines: Vec<_> = document
+        .selections(pane.view_id)
+        .into_iter()
+        .map(|cursor| cursor.row.min(cursor.anchor_row)..=cursor.row.max(cursor.anchor_row))
+        .collect();
+    ensure!(!lines.is_empty(), "select lines in the Git comparison");
+    Ok(lines)
+}
+
+pub(crate) fn stage_worktree_selection(
+    pane: DocumentPane,
+    index: &IndexIdentity,
+    documents: &mut Documents,
+) -> Result<()> {
+    let lines = selected_worktree_lines(pane, documents)?;
+    documents.stage(
+        pane.buffer_id,
+        DocumentStage {
+            index: index.clone(),
+            lines,
+        },
+    )
+}
+
+#[derive(Default)]
+struct ComparisonWork {
+    completed: Option<(u64, Rc<[AlignedChange]>)>,
+    running: Option<mpsc::Receiver<(u64, Vec<AlignedChange>)>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ComparisonLines(Rc<RefCell<ComparisonWork>>);
+
+impl ComparisonLines {
+    pub(crate) fn poll(
+        &self,
+        modified: &TextBuffer,
+        original: impl FnOnce() -> String + Send + 'static,
+    ) -> bool {
+        let mut work = self.0.borrow_mut();
+        let mut completed = false;
+        if let Some(receiver) = &work.running {
+            match receiver.try_recv() {
+                Ok((version, changes)) => {
+                    work.running = None;
+                    work.completed = Some((version, changes.into()));
+                    completed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => work.running = None,
+            }
+        }
+        let version = modified.version();
+        if work
+            .completed
+            .as_ref()
+            .is_none_or(|(done, _)| *done != version)
+        {
+            let modified = modified.rope().clone();
+            let (send, receive) = mpsc::channel();
+            work.running = Some(receive);
+            thread::spawn(move || {
+                let changes = compare_lines(&original(), &modified.to_string());
+                let _ = send.send((version, AlignedChange::project(changes)));
+            });
+        }
+        completed
+    }
+
+    fn completed(&self, version: u64) -> Option<Ref<'_, Rc<[AlignedChange]>>> {
+        Ref::filter_map(self.0.borrow(), |work| {
+            let (compared, changes) = work.completed.as_ref()?;
+            (*compared == version).then_some(changes)
+        })
+        .ok()
+    }
+
+    pub(crate) fn line_mark(&self, version: u64, lines: usize, line: usize) -> Option<ChangedLine> {
+        let changes = self.completed(version)?;
+        let last = lines.saturating_sub(1);
+        let i = changes.partition_point(|change| change.lines.modified_rows(last).end <= line);
+        let change = &changes.get(i)?.lines;
+        if !change.modified_rows(last).contains(&line) {
+            return None;
+        }
+        if change.modified.is_empty() {
+            Some(ChangedLine::Deleted)
+        } else {
+            Some(ChangedLine::Added)
+        }
+    }
+
+    pub(crate) fn move_worktree_hunk(
+        &self,
+        pane: DocumentPane,
+        motion: HunkMotion,
+        documents: &mut Documents,
+    ) -> Result<()> {
+        documents.edit(pane.buffer_id, pane.view_id, |text| {
+            let count = take_hunk_count(text, pane.view_id);
+            let changes = self
+                .completed(text.version())
+                .context("wait for the Git comparison to finish")?;
+            let cursor = text.view(pane.view_id).cursor().0;
+            let last = text.line_count().saturating_sub(1);
+            let rows = hunk_lines(&changes, false, motion, !motion.is_edge(), cursor, last);
+            if let Some(line) = destination_hunk(rows, motion, count) {
+                select_hunk_line(text, pane.view_id, line);
+            }
+            Ok(TextEffect::default())
+        })?;
+        Ok(())
     }
 }
 
@@ -196,10 +370,10 @@ pub(crate) struct Editor {
     worktree: TextHit,
     unified: Option<UnifiedViewport>,
     split_scroll: usize,
-    changes: Vec<AlignedChange>,
+    changes: Rc<[AlignedChange]>,
     section_folds: project::SectionFolds,
     compared_version: Option<u64>,
-    comparing: Option<mpsc::Receiver<(u64, Vec<LineChange>)>>,
+    comparison_lines: ComparisonLines,
 }
 
 fn span(text: impl Into<String>, style: &str) -> Span {
@@ -341,10 +515,10 @@ impl Editor {
             worktree: TextHit::default(),
             unified: None,
             split_scroll: 0,
-            changes: Vec::new(),
+            changes: Rc::default(),
             section_folds: project::SectionFolds::default(),
             compared_version: None,
-            comparing: None,
+            comparison_lines: ComparisonLines::default(),
         }
     }
 
@@ -499,51 +673,50 @@ impl Editor {
         if !matches!(self.source, Source::Worktree(_)) {
             return;
         }
-        if self.index.text() != baseline.text {
+        if self.index.rope() != baseline.text.as_str() {
             self.index.replace_readonly(&baseline.text).unwrap();
-            self.changes.clear();
+            self.changes = Rc::default();
             self.section_folds = project::SectionFolds::default();
             self.compared_version = None;
-            self.comparing = None;
+            self.comparison_lines = ComparisonLines::default();
         }
         self.source = Source::Worktree(baseline.index);
     }
 
+    pub(crate) fn share_comparison_lines(&mut self, lines: ComparisonLines) {
+        if matches!(self.source, Source::Worktree(_))
+            && !Rc::ptr_eq(&self.comparison_lines.0, &lines.0)
+        {
+            self.comparison_lines = lines;
+            self.compared_version = None;
+        }
+    }
+
     pub(crate) fn poll_comparison(&mut self, documents: &Documents) -> bool {
-        let mut changed = self.index.poll_syntax();
+        let syntax_changed = self.index.poll_syntax();
         let Some(document) = documents.text(self.pane.buffer_id) else {
-            return changed;
+            return syntax_changed;
         };
         let version = document.version();
-        if let Some(receiver) = &self.comparing {
-            match receiver.try_recv() {
-                Ok((compared_version, changes)) => {
-                    self.comparing = None;
-                    self.compared_version = Some(compared_version);
-                    self.changes = AlignedChange::project(changes);
-                    self.section_folds.rebuild(
-                        &self.changes,
-                        self.index.line_count(),
-                        document.line_count(),
-                    );
-                    changed = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => return changed,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.comparing = None;
-                }
-            }
+        let index = self.index.rope().clone();
+        self.comparison_lines
+            .poll(document, move || index.to_string());
+        if self.compared_version != Some(version)
+            && let Some(changes) = self
+                .comparison_lines
+                .completed(version)
+                .map(|changes| Rc::clone(&changes))
+        {
+            self.compared_version = Some(version);
+            self.changes = changes;
+            self.section_folds.rebuild(
+                &self.changes,
+                self.index.line_count(),
+                document.line_count(),
+            );
+            return true;
         }
-        if self.compared_version != Some(version) {
-            let original = self.index.text();
-            let modified = document.text();
-            let (send, receive) = mpsc::channel();
-            self.comparing = Some(receive);
-            thread::spawn(move || {
-                let _ = send.send((version, compare_lines(&original, &modified)));
-            });
-        }
-        changed
+        syntax_changed
     }
 
     fn selected_lines(&self, documents: &Documents) -> Result<Vec<RangeInclusive<usize>>> {
@@ -551,31 +724,18 @@ impl Editor {
             !self.baseline_focused,
             "select lines on the new side of the Git comparison"
         );
-        let DocumentPane { buffer_id, view_id } = self.pane;
-        let document = documents
-            .text(buffer_id)
-            .context("document has not loaded")?;
-        let lines: Vec<RangeInclusive<usize>> = document
-            .selections(view_id)
-            .into_iter()
-            .map(|cursor| cursor.row.min(cursor.anchor_row)..=cursor.row.max(cursor.anchor_row))
-            .collect();
-        ensure!(!lines.is_empty(), "select lines in the Git comparison");
-        Ok(lines)
+        selected_worktree_lines(self.pane, documents)
     }
 
     pub(crate) fn stage(&self, documents: &mut Documents) -> Result<()> {
         let Source::Worktree(index) = &self.source else {
             anyhow::bail!("use the unstage-hunk command in a staged comparison");
         };
-        let lines = self.selected_lines(documents)?;
-        documents.stage(
-            self.pane.buffer_id,
-            DocumentStage {
-                index: index.clone(),
-                lines,
-            },
-        )
+        ensure!(
+            !self.baseline_focused,
+            "select lines on the new side of the Git comparison"
+        );
+        stage_worktree_selection(self.pane, index, documents)
     }
 
     pub(crate) fn stage_worktree_deletion(&self) -> Result<(&str, &IndexIdentity)> {
@@ -640,18 +800,13 @@ impl Editor {
     }
 
     pub(crate) fn take_hunk_count(&mut self, documents: &mut Documents) -> usize {
-        let take = |text: &mut TextBuffer, view| {
-            let count = text.view(view).command_count().value().unwrap_or(1);
-            text.cancel_pending_command(view);
-            count
-        };
         if self.baseline_focused {
-            take(&mut self.index, BASELINE_VIEW)
+            take_hunk_count(&mut self.index, BASELINE_VIEW)
         } else {
             let pane = self.pane;
             documents
                 .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
-                    take(text, pane.view_id)
+                    take_hunk_count(text, pane.view_id)
                 })
                 .unwrap_or(1)
         }
@@ -681,21 +836,14 @@ impl Editor {
                 document.line_count().saturating_sub(1),
             )
         };
-        Some(self.changes.iter().filter_map(move |change| {
-            let rows = if baseline {
-                &change.lines.original
-            } else {
-                &change.lines.modified
-            };
-            let line = rows.start.min(last);
-            let eligible = !from_cursor
-                || if motion.forward() {
-                    line > cursor
-                } else {
-                    line < cursor && rows.end <= cursor
-                };
-            eligible.then_some(line)
-        }))
+        Some(hunk_lines(
+            &self.changes,
+            baseline,
+            motion,
+            from_cursor,
+            cursor,
+            last,
+        ))
     }
 
     pub(crate) fn goto_hunk_line(
@@ -705,18 +853,13 @@ impl Editor {
         line: usize,
     ) -> Result<()> {
         let baseline = baseline || self.is_worktree_deleted();
-        let go = |text: &mut TextBuffer, view| {
-            let extend = text.view(view).mode() == "select";
-            let position = text.line_to_char(line.min(text.line_count().saturating_sub(1)));
-            text.select_at(view, position, extend);
-        };
         self.baseline_focused = baseline;
         if baseline {
-            go(&mut self.index, BASELINE_VIEW);
+            select_hunk_line(&mut self.index, BASELINE_VIEW, line);
         } else {
             let DocumentPane { buffer_id, view_id } = self.pane;
             documents.edit(buffer_id, view_id, |text| {
-                go(text, view_id);
+                select_hunk_line(text, view_id, line);
                 Ok(TextEffect::default())
             })?;
         }
@@ -734,12 +877,7 @@ impl Editor {
             let lines = self
                 .hunk_lines(documents, motion, baseline, !motion.is_edge())
                 .context("wait for the Git comparison to finish")?;
-            let remaining = if motion.is_edge() { 1 } else { count };
-            if motion.forward() {
-                lines.take(remaining).last()
-            } else {
-                lines.rev().take(remaining).last()
-            }
+            destination_hunk(lines, motion, count)
         };
         if let Some(line) = line {
             self.goto_hunk_line(documents, baseline, line)?;
@@ -747,28 +885,8 @@ impl Editor {
         Ok(())
     }
 
-    pub(crate) fn line_mark(
-        &self,
-        version: Option<u64>,
-        lines: usize,
-        line: usize,
-    ) -> Option<ChangedLine> {
-        if version != self.compared_version {
-            return None;
-        }
-        let last = lines.saturating_sub(1);
-        let i = self
-            .changes
-            .partition_point(|change| change.lines.modified_rows(last).end <= line);
-        let change = &self.changes.get(i)?.lines;
-        if !change.modified_rows(last).contains(&line) {
-            return None;
-        }
-        if change.modified.is_empty() {
-            Some(ChangedLine::Deleted)
-        } else {
-            Some(ChangedLine::Added)
-        }
+    fn line_mark(&self, version: Option<u64>, lines: usize, line: usize) -> Option<ChangedLine> {
+        self.comparison_lines.line_mark(version?, lines, line)
     }
 
     fn render_unified(

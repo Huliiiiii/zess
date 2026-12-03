@@ -122,7 +122,7 @@ impl Workbench {
             .height
             .saturating_sub(usize::from(status) + header_rows);
         let lines = self.documents.line_count(buffer_id).unwrap_or(1);
-        let mark_width = usize::from(area.width >= 2 && self.git_gutter_is_ready(document));
+        let mark_width = usize::from(area.width >= 2 && self.git_gutter_reserved(document, state));
         let line_number_width = gutter_width(
             Some(options),
             lines.to_string().len(),
@@ -144,6 +144,7 @@ impl Workbench {
                 .documents
                 .position(buffer_id, view_id)
                 .unwrap_or_default();
+            let git_lines = self.git_gutter_lines(document, state);
             for (i, mut row) in render.rows.into_iter().enumerate().take(height) {
                 if line_number_width > 0 {
                     let line = render.scroll + i + 1;
@@ -163,8 +164,10 @@ impl Workbench {
                     );
                 }
                 if mark_width > 0 {
-                    let marker = self
-                        .git_gutter_mark(document, lines, render.scroll + i)
+                    let marker = git_lines
+                        .and_then(|(changes, version)| {
+                            changes.line_mark(version, lines, render.scroll + i)
+                        })
                         .map_or_else(|| span(" ", "linenr"), ChangedLine::gutter);
                     row.spans.insert(0, marker);
                 }

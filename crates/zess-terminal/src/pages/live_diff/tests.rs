@@ -40,7 +40,7 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
         history: Default::default(),
     }));
     editor.compared_version = Some(documents.text(pane.buffer_id).unwrap().version());
-    editor.changes = AlignedChange::project(compare_lines(baseline, current));
+    editor.changes = AlignedChange::project(compare_lines(baseline, current)).into();
     editor.baseline_focused = true;
     let area = PreviewArea {
         x: 0,
