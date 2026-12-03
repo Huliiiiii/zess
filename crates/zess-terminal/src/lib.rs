@@ -2599,7 +2599,12 @@ fn run_client<C: Clipboard>(
             let notice = ui
                 .notice
                 .as_ref()
-                .filter(|_| !editing || detach.requested() || !workbench.editor.prompt_active())
+                .filter(|_| {
+                    !editing
+                        || detach.requested()
+                        || (!workbench.editor.external_prompt()
+                            && (synchronized || !workbench.editor.prompt_active()))
+                })
                 .map(|message| {
                     if editing {
                         message.clone()
