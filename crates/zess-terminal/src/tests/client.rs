@@ -1120,6 +1120,9 @@ fn quit_and_exit_leave_the_terminal_while_workspace_synchronization_is_unavailab
                 None,
                 key(KeyCode::Char(':')),
                 Some(Event::Paste(command.into())),
+                key(KeyCode::Esc),
+                key(KeyCode::Char(':')),
+                Some(Event::Paste(command.into())),
                 key(KeyCode::Enter),
             ]),
             wait_at: None,
@@ -1136,6 +1139,15 @@ fn quit_and_exit_leave_the_terminal_while_workspace_synchronization_is_unavailab
             result.err().map(|error| error.to_string()).as_deref(),
             expected_error
         );
+        let rendered = String::from_utf8_lossy(&terminal.output);
+        let notice = "Synchronizing session state...";
+        let (_, after_notice) = rendered
+            .split_once(notice)
+            .expect("the client should show the synchronization notice before the prompt opens");
+        let (_, after_prompt) = after_notice.split_once(&format!(":{command}")).expect(
+            "the command prompt should remain visible while synchronization is unavailable",
+        );
+        assert!(after_prompt.contains(notice));
         let messages = messages(&output);
         assert!(
             messages
