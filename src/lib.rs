@@ -1,4 +1,8 @@
-use std::{fs::File, path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use zess_ipc::{LocalIpc, NativeLocalIpc, SocketPath, framing, platform::take_startup_pipe};
@@ -148,7 +152,276 @@ fn connect_remote(
     zess_terminal::run_with_session_menu(Box::new(factory), files, &launcher)
 }
 
-fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
+fn serve_editor(
+    workspace: PathBuf,
+    socket: &SocketPath,
+    files: &[PathBuf],
+    config: Option<PathBuf>,
+    session_name: Option<String>,
+    session_lifetime: zess_session::SessionLifetime,
+    startup: &mut Option<File>,
+) -> Result<()> {
+    NativeLocalIpc.prepare(socket)?;
+    let mut session = Session::new(workspace, files, config)?;
+    if let Some(name) = session_name {
+        session.set_name(name);
+    }
+    let notify_startup = startup.is_some();
+    let mut on_ready = |status| {
+        if let Some(mut pipe) = startup.take() {
+            framing::write(&mut pipe, &DaemonStartup::Ok(status))?;
+        }
+        Ok(())
+    };
+    zess_session::serve_with_platform_on_ready(
+        &NativeLocalIpc,
+        socket,
+        session,
+        &NativePlatform,
+        session_lifetime,
+        notify_startup.then_some(&mut on_ready),
+    )
+}
+
+fn select_session(sessions: &[server::SessionInfo]) -> Result<&server::SessionInfo> {
+    use std::io::Write;
+    eprintln!("Multiple sessions are available:");
+    for (index, session) in sessions.iter().enumerate() {
+        eprintln!(
+            "  {}: {} ({})",
+            index + 1,
+            session.name.as_deref().unwrap_or("unnamed"),
+            session.id
+        );
+    }
+    eprint!("Select a session: ");
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let index: usize = input.trim().parse().context("enter a session number")?;
+    sessions
+        .get(index.wrapping_sub(1))
+        .context("invalid session number")
+}
+
+fn local_editor_target(
+    manager: &server::SessionManager,
+    mode: &Mode,
+    workspace: &std::path::Path,
+    socket: SocketPath,
+    socket_given: bool,
+    selected_session: Option<zess_protocol::SessionId>,
+    config: Option<PathBuf>,
+) -> Result<LocalSessionTarget> {
+    let target = if let Some(id) = selected_session {
+        LocalSessionTarget::Session {
+            endpoint: socket,
+            id,
+        }
+    } else if *mode == Mode::Attach && socket_given {
+        let id = manager.inspect(&socket)?.session_id;
+        LocalSessionTarget::Session {
+            endpoint: socket,
+            id,
+        }
+    } else {
+        let sessions = manager.workspace_sessions(workspace)?;
+        if *mode == Mode::Edit && sessions.is_empty() {
+            LocalSessionTarget::Workspace {
+                workspace: workspace.to_owned(),
+                endpoint: socket,
+                config,
+                connected_endpoint: None,
+            }
+        } else {
+            let session = match sessions.as_slice() {
+                [] => bail!("no session exists for {}", workspace.display()),
+                [session] => session,
+                _ => select_session(&sessions)?,
+            };
+            manager.check_protocol(&session.version)?;
+            LocalSessionTarget::Session {
+                endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),
+                id: session.session_id.clone(),
+            }
+        }
+    };
+    Ok(target)
+}
+
+fn management_session_id<'a>(
+    mode: &Mode,
+    files: &'a [PathBuf],
+    session_id: Option<&'a str>,
+    workspace_selected: bool,
+    socket: Option<&SocketPath>,
+    config: Option<&Path>,
+) -> Result<Option<&'a str>> {
+    if !matches!(mode, Mode::Stop | Mode::Restart) {
+        return Ok(None);
+    }
+    if files.len() > 1 || (session_id.is_some() && !files.is_empty()) {
+        bail!("select a session once, by ID or --session");
+    }
+    let session_id = match files.first() {
+        Some(path) => Some(path.to_str().context("session ID must be UTF-8")?),
+        None => session_id,
+    };
+    if *mode == Mode::Stop {
+        let selectors = usize::from(workspace_selected)
+            + usize::from(socket.is_some())
+            + usize::from(session_id.is_some());
+        if selectors > 1 || config.is_some() {
+            bail!("usage: zess session stop [ID | --workspace DIR | --socket PATH] [--force]");
+        }
+    } else if session_id.is_some() && socket.is_some() {
+        bail!("select a session once, by ID or --socket");
+    }
+    Ok(session_id)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The remote entry point resolves SSH and session options once before routing each mode to its management operation or editor attachment."
+)]
+fn run_remote_editor(args: EditorArgs, ssh_host: String) -> Result<()> {
+    let EditorArgs {
+        mode,
+        workspace,
+        socket,
+        config,
+        files,
+        force,
+        json,
+        session_id,
+        ssh_options,
+        remote_workspace,
+        ..
+    } = args;
+    let remote_workspace_given = workspace.is_some() || remote_workspace.is_some();
+    let management_id = management_session_id(
+        &mode,
+        &files,
+        session_id.as_deref(),
+        remote_workspace_given,
+        socket.as_ref(),
+        config.as_deref(),
+    )?;
+    if socket.is_some() || matches!(mode, Mode::Grammar(_)) {
+        bail!("SSH sessions select their remote endpoint by workspace or --session");
+    }
+    let remote = remote_options(ssh_options.target(ssh_host))?;
+    if let Some(remote_workspace) = &remote_workspace
+        && workspace
+            .as_ref()
+            .is_some_and(|path| path.to_str() != Some(remote_workspace))
+    {
+        bail!("--workspace conflicts with --remote-workspace");
+    }
+    let workspace = remote_workspace
+        .or_else(|| workspace.map(|path| path.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| ".".to_owned());
+    let config = config.as_deref().map(remote::path_string).transpose()?;
+    let paths = files
+        .iter()
+        .map(|path| remote::path_string(path))
+        .collect::<Result<Vec<_>>>()?;
+    match mode {
+        Mode::List => {
+            let sessions = remote.sessions()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sessions)?);
+            } else {
+                print_sessions(&sessions);
+            }
+            Ok(())
+        }
+        Mode::Stop => {
+            let target = management_id.map_or(StopTarget::Workspace(workspace), |id| {
+                StopTarget::Session(id.to_owned())
+            });
+            remote.stop(target, force)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&remote::ProxyResponse::Stopped)?
+                );
+            } else {
+                println!("Stopped remote session.");
+            }
+            Ok(())
+        }
+        Mode::New | Mode::Server => {
+            if paths.len() > 1 {
+                bail!("usage: zess session new [NAME]");
+            }
+            let name = paths.into_iter().next();
+            let session = remote.create(workspace, config, Vec::new(), name)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&session)?);
+            } else {
+                print_sessions(&[session]);
+            }
+            Ok(())
+        }
+        Mode::Restart => {
+            let workspace = if management_id.is_some() && !remote_workspace_given {
+                None
+            } else {
+                Some(workspace)
+            };
+            let session =
+                remote.restart(management_id.map(str::to_owned), workspace, config, force)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&session)?);
+            } else {
+                print_sessions(&[session]);
+            }
+            Ok(())
+        }
+        Mode::Edit | Mode::Attach => {
+            let selection = session_id.map_or_else(
+                || remote::RemoteSelection::Workspace {
+                    workspace,
+                    config,
+                    attach_only: mode == Mode::Attach,
+                },
+                remote::RemoteSelection::Session,
+            );
+            connect_remote(remote, selection, &files)
+        }
+        Mode::Manager | Mode::Grammar(_) => unreachable!(),
+    }
+}
+
+fn run_grammar(action: &GrammarAction, files: &[PathBuf]) -> Result<()> {
+    let names = files
+        .iter()
+        .map(|name| {
+            name.to_str()
+                .context("grammar name must be UTF-8")
+                .map(str::to_owned)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let progress = |action: &str, name: &str| println!("{action}: {name}");
+    let grammars =
+        NativeGrammarToolchain::new(Arc::new(NativePlatform), Arc::new(NativeFileSystem));
+    let directory = match action {
+        GrammarAction::Fetch => grammars.fetch(None, &names, &progress)?,
+        GrammarAction::Build => grammars.build(None, &names, &progress)?,
+    };
+    println!("Syntax runtime: {}", directory.display());
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The local entry point shares workspace and target resolution across management modes, then uses the resolved session to prepare the editor connection."
+)]
+fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
+    if let Some(ssh_host) = args.ssh_host.take() {
+        return run_remote_editor(args, ssh_host);
+    }
     let EditorArgs {
         mode,
         workspace,
@@ -160,123 +433,20 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         session_id,
         session_name,
         session_lifetime,
-        ssh_host,
         ssh_options,
         remote_workspace,
+        ..
     } = args;
 
     let workspace_given = workspace.is_some();
-    let workspace_selected = || workspace_given || remote_workspace.is_some();
-    let management_id = if matches!(mode, Mode::Stop | Mode::Restart) {
-        if files.len() > 1 || (session_id.is_some() && !files.is_empty()) {
-            bail!("select a session once, by ID or --session");
-        }
-        let session_id = match files.first() {
-            Some(path) => Some(path.to_str().context("session ID must be UTF-8")?),
-            None => session_id.as_deref(),
-        };
-        if mode == Mode::Stop {
-            let selectors = usize::from(workspace_selected())
-                + usize::from(socket.is_some())
-                + usize::from(session_id.is_some());
-            if selectors > 1 || config.is_some() {
-                bail!("usage: zess session stop [ID | --workspace DIR | --socket PATH] [--force]");
-            }
-        } else if session_id.is_some() && socket.is_some() {
-            bail!("select a session once, by ID or --socket");
-        }
-        session_id
-    } else {
-        None
-    };
-    if let Some(ssh_host) = ssh_host {
-        if socket.is_some() || matches!(mode, Mode::Grammar(_)) {
-            bail!("SSH sessions select their remote endpoint by workspace or --session");
-        }
-        let remote = remote_options(ssh_options.target(ssh_host))?;
-        let remote_workspace_given = workspace_selected();
-        if let Some(remote_workspace) = &remote_workspace
-            && workspace
-                .as_ref()
-                .is_some_and(|path| path.to_str() != Some(remote_workspace))
-        {
-            bail!("--workspace conflicts with --remote-workspace");
-        }
-        let workspace = remote_workspace
-            .or_else(|| workspace.map(|path| path.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| ".".to_owned());
-        let config = config.as_deref().map(remote::path_string).transpose()?;
-        let paths = files
-            .iter()
-            .map(|path| remote::path_string(path))
-            .collect::<Result<Vec<_>>>()?;
-        return match mode {
-            Mode::List => {
-                let sessions = remote.sessions()?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&sessions)?);
-                } else {
-                    print_sessions(&sessions);
-                }
-                Ok(())
-            }
-            Mode::Stop => {
-                let target = management_id.map_or(StopTarget::Workspace(workspace), |id| {
-                    StopTarget::Session(id.to_owned())
-                });
-                remote.stop(target, force)?;
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&remote::ProxyResponse::Stopped)?
-                    );
-                } else {
-                    println!("Stopped remote session.");
-                }
-                Ok(())
-            }
-            Mode::New | Mode::Server => {
-                if paths.len() > 1 {
-                    bail!("usage: zess session new [NAME]");
-                }
-                let name = paths.into_iter().next();
-                let session = remote.create(workspace, config, Vec::new(), name)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&session)?);
-                } else {
-                    print_sessions(&[session]);
-                }
-                Ok(())
-            }
-            Mode::Restart => {
-                let workspace = if management_id.is_some() && !remote_workspace_given {
-                    None
-                } else {
-                    Some(workspace)
-                };
-                let session =
-                    remote.restart(management_id.map(str::to_owned), workspace, config, force)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&session)?);
-                } else {
-                    print_sessions(&[session]);
-                }
-                Ok(())
-            }
-            Mode::Edit | Mode::Attach => {
-                let selection = session_id.map_or_else(
-                    || remote::RemoteSelection::Workspace {
-                        workspace,
-                        config,
-                        attach_only: mode == Mode::Attach,
-                    },
-                    remote::RemoteSelection::Session,
-                );
-                connect_remote(remote, selection, &files)
-            }
-            Mode::Manager | Mode::Grammar(_) => unreachable!(),
-        };
-    }
+    let management_id = management_session_id(
+        &mode,
+        &files,
+        session_id.as_deref(),
+        workspace_given || remote_workspace.is_some(),
+        socket.as_ref(),
+        config.as_deref(),
+    )?;
     if !ssh_options.is_empty() || remote_workspace.is_some() {
         bail!("SSH connection options require --ssh HOST");
     }
@@ -284,23 +454,7 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         if workspace_given || socket.is_some() || config.is_some() {
             bail!("usage: zess --grammar fetch|build [GRAMMARS...]");
         }
-        let names = files
-            .iter()
-            .map(|name| {
-                name.to_str()
-                    .context("grammar name must be UTF-8")
-                    .map(str::to_owned)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let progress = |action: &str, name: &str| println!("{action}: {name}");
-        let grammars =
-            NativeGrammarToolchain::new(Arc::new(NativePlatform), Arc::new(NativeFileSystem));
-        let directory = match action {
-            GrammarAction::Fetch => grammars.fetch(None, &names, &progress)?,
-            GrammarAction::Build => grammars.build(None, &names, &progress)?,
-        };
-        println!("Syntax runtime: {}", directory.display());
-        return Ok(());
+        return run_grammar(&action, &files);
     }
     let manager = server::SessionManager::native();
     if mode == Mode::List {
@@ -430,25 +584,14 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
     };
     let config = config.or_else(|| default_config(&filesystem, &host));
     if mode == Mode::Server {
-        NativeLocalIpc.prepare(&socket)?;
-        let mut session = Session::new(workspace, &files, config)?;
-        if let Some(name) = session_name {
-            session.set_name(name);
-        }
-        let notify_startup = startup.is_some();
-        let mut on_ready = |status| {
-            if let Some(mut pipe) = startup.take() {
-                framing::write(&mut pipe, &DaemonStartup::Ok(status))?;
-            }
-            Ok(())
-        };
-        return zess_session::serve_with_platform_on_ready(
-            &NativeLocalIpc,
+        return serve_editor(
+            workspace,
             &socket,
-            session,
-            &host,
+            &files,
+            config,
+            session_name,
             session_lifetime,
-            notify_startup.then_some(&mut on_ready),
+            startup,
         );
     }
     if mode == Mode::New {
@@ -470,39 +613,15 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
 
     let launcher =
         session_manager::Launcher::local(manager.clone(), workspace.clone(), config.clone());
-    let target = if let Some(id) = selected_session {
-        LocalSessionTarget::Session {
-            endpoint: socket,
-            id,
-        }
-    } else if mode == Mode::Attach && socket_given {
-        let id = manager.inspect(&socket)?.session_id;
-        LocalSessionTarget::Session {
-            endpoint: socket,
-            id,
-        }
-    } else {
-        let sessions = manager.workspace_sessions(&workspace)?;
-        if mode == Mode::Edit && sessions.is_empty() {
-            LocalSessionTarget::Workspace {
-                workspace: workspace.clone(),
-                endpoint: socket,
-                config,
-                connected_endpoint: None,
-            }
-        } else {
-            let session = match sessions.as_slice() {
-                [] => bail!("no session exists for {}", workspace.display()),
-                [session] => session,
-                _ => select_session(&sessions)?,
-            };
-            manager.check_protocol(&session.version)?;
-            LocalSessionTarget::Session {
-                endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),
-                id: session.session_id.clone(),
-            }
-        }
-    };
+    let target = local_editor_target(
+        &manager,
+        &mode,
+        &workspace,
+        socket,
+        socket_given,
+        selected_session,
+        config,
+    )?;
     let files = files
         .into_iter()
         .map(|path| {
@@ -518,27 +637,6 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         &files,
         &launcher,
     )
-}
-
-fn select_session(sessions: &[server::SessionInfo]) -> Result<&server::SessionInfo> {
-    use std::io::Write;
-    eprintln!("Multiple sessions are available:");
-    for (index, session) in sessions.iter().enumerate() {
-        eprintln!(
-            "  {}: {} ({})",
-            index + 1,
-            session.name.as_deref().unwrap_or("unnamed"),
-            session.id
-        );
-    }
-    eprint!("Select a session: ");
-    std::io::stderr().flush()?;
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
-    let index: usize = input.trim().parse().context("enter a session number")?;
-    sessions
-        .get(index.wrapping_sub(1))
-        .context("invalid session number")
 }
 
 fn default_config(filesystem: &dyn FileSystem, host: &dyn Platform) -> Option<PathBuf> {
