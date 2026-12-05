@@ -1425,7 +1425,7 @@ pub(super) fn render(
                     buffer_id: identity.buffer_id,
                     width: main.width,
                     right_inset: inset,
-                    mode: Some(position.mode.clone()),
+                    mode: Some(page.identities.mode_name(position.mode).to_string()),
                     options: options.clone(),
                     plugin_status: display.status.clone(),
                     plugin_status_data: display.status_data.clone(),

@@ -6,7 +6,8 @@ use std::{
 
 use serde::Serialize;
 use zess_plugin::{
-    FileTree, FileTreeKey, FileTreeListing, HostRequest, PreviewContent, PreviewLayout, PreviewPane,
+    FileTree, FileTreeKey, FileTreeListing, HostRequest, PageCachePolicy, PreviewContent,
+    PreviewLayout, PreviewPane,
 };
 use zess_protocol::resource::{
     CachedDirectory, CachedPreview, CachedRows, PageCacheEntry, PageCacheKey, PageId,
@@ -210,7 +211,7 @@ impl CachePublications {
                     | HostRequest::PreviewPending
             )
         })?;
-        if page.source.kind == "git-history"
+        if page.source.kind.as_str() == "git-history"
             && let HostRequest::PreviewGroup { panes, focus, .. } = &mut requests[request_index]
             && panes.iter().any(PreviewPane::loading)
             && panes.iter().any(|pane| match pane {
@@ -277,7 +278,8 @@ impl CachePublications {
             ),
             _ => unreachable!(),
         };
-        let git_changes_directory = page.source.kind == "git" && primary.starts_with("directory:");
+        let git_changes_directory =
+            page.source.kind.as_str() == "git" && primary.starts_with("directory:");
         let watches = page
             .watches
             .iter()
@@ -316,6 +318,7 @@ impl CachePublications {
         }
         if update.generation < page.input.generation {
             update.output.display = None;
+            update.output.item_source_revision = None;
             update.output.file_tree = None;
             update.output.selection = None;
             update.output.requests.retain(|request| {
@@ -333,10 +336,15 @@ impl CachePublications {
         let Some(display) = &mut update.output.display else {
             return;
         };
-        if page.source.kind == "files" {
+        let file_tree_cache = update
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.cache_policy == PageCachePolicy::FileTree);
+        if file_tree_cache {
             self.update_visible_directories(page.page_id, update.output.file_tree.as_ref());
         }
-        if update.output.file_tree.as_ref().is_some_and(FileTree::is_loading)
+        if file_tree_cache
+            && update.output.file_tree.as_ref().is_some_and(FileTree::is_loading)
             && self.known.as_ref().unwrap().iter().any(|entry| entry.page_id == page.page_id
                 && matches!(&entry.key, PageCacheKey::FileTreeDirectory(key) if key.path.is_empty()))
         {
@@ -347,7 +355,7 @@ impl CachePublications {
             .output
             .file_tree
             .as_mut()
-            .filter(|tree| !tree.is_loading());
+            .filter(|tree| file_tree_cache && !tree.is_loading());
         if let Some(tree) = tree {
             let directories = tree.directory_rows(&display.rows);
             let rows = tree.rows("", |path| {

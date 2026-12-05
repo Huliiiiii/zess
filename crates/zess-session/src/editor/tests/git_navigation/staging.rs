@@ -1,10 +1,12 @@
 use super::*;
+use std::cell::Cell;
+use zess_plugin::ItemSourceRevision;
 use zess_protocol::{
     CommandAction, CommandOutcome, CommandTarget,
     resource::{PageCommandInput, PageId, PageInput, PageSource, ResourceEvent, ResourceRequest},
 };
 
-fn open_git_page(session: &mut Session, subscription_id: u64) -> PageInput {
+fn open_git_page(session: &mut Session, subscription_id: u64) -> (PageInput, ItemSourceRevision) {
     let input = PageInput {
         generation: 1,
         mode: "normal".into(),
@@ -30,14 +32,22 @@ fn open_git_page(session: &mut Session, subscription_id: u64) -> PageInput {
         },
         input: input.clone(),
     });
+    let revision = Cell::new(None);
     wait_until(session, |session| {
-        session.take_resource_updates().into_iter().any(|update| {
-            update.output.display.is_some_and(|display| {
-                !display.loading && display.rows.iter().any(|row| row.id == "file:note.txt")
-            })
-        })
+        let received = session
+            .take_resource_updates()
+            .into_iter()
+            .find_map(|update| {
+                let display = update.output.display?;
+                if display.loading || !display.rows.iter().any(|row| row.id == "file:note.txt") {
+                    return None;
+                }
+                update.output.item_source_revision
+            });
+        revision.set(received);
+        received.is_some()
     });
-    input
+    (input, revision.into_inner().unwrap())
 }
 
 #[test]
@@ -87,7 +97,7 @@ fn staging_the_selected_file_finishes_after_its_page_detaches() {
     fixture.write("another.txt", "untracked");
     let mut session = fixture.session(&[]);
     let subscription_id = 7;
-    let mut input = open_git_page(&mut session, subscription_id);
+    let (mut input, revision) = open_git_page(&mut session, subscription_id);
     input.selection = ItemSelection {
         primary: Some("file:note.txt".into()),
         anchor: Some("file:note.txt".into()),
@@ -96,6 +106,7 @@ fn staging_the_selected_file_finishes_after_its_page_detaches() {
     let command_input = PageCommandInput {
         generation: input.generation + 1,
         selection: input.selection.clone(),
+        item_source_revision: Some(revision),
         register: None,
     };
     input.generation += 1;
@@ -129,7 +140,7 @@ fn staging_the_selected_file_finishes_after_its_page_detaches() {
         "invoking Git stage should immediately publish the pending write"
     );
     session.detach_resources(None, |_| false);
-    let completion = std::cell::Cell::new(None);
+    let completion = Cell::new(None);
     wait_until(&mut session, |session| {
         let outcome = session
             .take_operation_completions()
@@ -148,32 +159,33 @@ fn staging_the_selected_file_finishes_after_its_page_detaches() {
 }
 
 #[test]
-fn staging_uses_the_invoked_paths_after_git_status_replaces_the_selection() {
+fn staging_requires_the_invoked_selection_to_match_the_current_git_status() {
     let (fixture, path) = repository();
     fixture.write("another.txt", "untracked");
     fixture.write("surviving.txt", "untracked");
     let mut session = fixture.session(&[]);
     let subscription_id = 7;
-    let mut input = open_git_page(&mut session, subscription_id);
+    let (mut input, revision) = open_git_page(&mut session, subscription_id);
     let selection = ItemSelection {
         primary: Some("file:note.txt".into()),
         anchor: Some("file:note.txt".into()),
         selected: vec!["file:note.txt".into(), "file:surviving.txt".into()],
     };
     let generation = input.generation + 1;
-    let stage = |selection| CommandAction::Invoke {
+    let stage = |selection, revision| CommandAction::Invoke {
         target: CommandTarget::Page {
             subscription_id,
             input: PageCommandInput {
                 generation,
                 selection,
+                item_source_revision: Some(revision),
                 register: None,
             },
         },
         name: "git.stage".into(),
         argument: json!({}),
     };
-    let stale = stage(selection.clone());
+    let stale = stage(selection.clone(), revision);
     input.selection = selection;
     input.generation = generation;
     session.handle_resource(ResourceRequest::Update {
@@ -185,21 +197,29 @@ fn staging_uses_the_invoked_paths_after_git_status_replaces_the_selection() {
     });
     fs::write(path, "historical\n").unwrap();
     session.services.borrow_mut().invalidate_fs();
+    let current_revision = Cell::new(None);
     wait_until(&mut session, |session| {
-        session.take_resource_updates().into_iter().any(|update| {
-            update
-                .output
-                .selection
-                .is_some_and(|selection| selection.primary.as_deref() == Some("file:another.txt"))
-                && update.output.display.is_some_and(|display| {
-                    !display.loading && display.rows.iter().all(|row| row.id != "file:note.txt")
-                })
-        })
+        let received = session
+            .take_resource_updates()
+            .into_iter()
+            .find_map(|update| {
+                let selection = update.output.selection?;
+                let display = update.output.display?;
+                if selection.primary.as_deref() != Some("file:another.txt")
+                    || display.loading
+                    || display.rows.iter().any(|row| row.id == "file:note.txt")
+                {
+                    return None;
+                }
+                update.output.item_source_revision
+            });
+        current_revision.set(received);
+        received.is_some()
     });
     let outcome = session.begin_operation("stage-stale", &stale);
     assert!(
         matches!(outcome, Some(CommandOutcome::Failed { ref message })
-            if message == "Selected path is unavailable: note.txt"),
+            if message == "Git status changed; select the files again"),
         "{outcome:?}"
     );
     assert_eq!(git(&fixture, &["diff", "--cached", "--name-only"]), "");
@@ -209,7 +229,10 @@ fn staging_uses_the_invoked_paths_after_git_status_replaces_the_selection() {
         anchor: Some("file:surviving.txt".into()),
         selected: vec!["file:surviving.txt".into()],
     };
-    let surviving = stage(input.selection.clone());
+    let surviving = stage(
+        input.selection.clone(),
+        current_revision.into_inner().unwrap(),
+    );
     input.generation += 1;
     input.register = Some('a');
     session.take_resource_updates();

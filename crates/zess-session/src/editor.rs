@@ -10,16 +10,16 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use smallvec::{SmallVec, smallvec};
-use zess_filter::{Query, QueryKind};
+use zess_filter::{Case, Filter, Query, QueryKind};
 use zess_plugin::CommandContext;
 use zess_plugin::command_menu::{
     Completion, CompletionDirection, command_prompt_selection, complete_command,
 };
 use zess_plugin::{
     BufferId, CommandCount, FileSnapshot, HostRequest, IdentityRegistry, ItemNavigation,
-    ItemSelection, KeyState, Navigation, PluginContext, PluginInput, PreviewArea as Rect,
-    PreviewContent, PreviewLayout, PreviewPane, QueryWatch, SelectionChange, SnapshotId,
-    SnapshotPresentation, TextContext, ViewId,
+    ItemSelection, ItemSelectionSource, KeyScopeId, KeyState, ModeId, Navigation, PluginContext,
+    PluginInput, PreviewArea as Rect, PreviewContent, PreviewLayout, PreviewPane, QueryWatch,
+    SelectionChange, SnapshotId, SnapshotPresentation, TextContext, ViewId,
 };
 use zess_plugins::builtin::BuiltinPlugins;
 use zess_protocol::workspace_view::{Axis, Direction as ViewDirection};
@@ -168,39 +168,11 @@ enum LayerPresentation {
     Fullscreen,
 }
 
-#[derive(Clone, PartialEq)]
-enum ViewMode {
-    Normal,
-    Select,
-    Filter,
-    Custom(String),
-}
-
-impl ViewMode {
-    fn from_name(name: &str) -> Self {
-        match name {
-            "normal" => Self::Normal,
-            "select" => Self::Select,
-            "filter" => Self::Filter,
-            _ => Self::Custom(name.into()),
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Normal => "normal",
-            Self::Select => "select",
-            Self::Filter => "filter",
-            Self::Custom(name) => name,
-        }
-    }
-}
-
 #[derive(Clone)]
 struct ViewLocation {
     buffer: BufferId,
     config_generation: Option<u64>,
-    mode: ViewMode,
+    mode: ModeId,
     memories: HashMap<String, Value>,
     filter: zess_filter::Filter,
     options: Value,
@@ -229,7 +201,7 @@ impl ViewLocation {
         Self {
             buffer,
             config_generation: None,
-            mode: ViewMode::Normal,
+            mode: ModeId::NORMAL,
             memories: HashMap::new(),
             filter: zess_filter::Filter::default(),
             options: json!({}),
@@ -267,9 +239,9 @@ impl KeySequence {
         *self = Self::Idle;
     }
 
-    fn synchronize(&mut self, runtime: &ScriptRuntime, scopes: &[&str], mode: &str) {
+    fn synchronize(&mut self, runtime: &ScriptRuntime, scopes: &[KeyScopeId], mode: ModeId) {
         if let Self::Prefix { matching, .. } = self
-            && runtime.with_keymap(|keymap| keymap.synchronize(matching, scopes, mode))
+            && runtime.with_keymap(|keymap| keymap.synchronize_ids(matching, scopes, mode))
         {
             self.clear();
         }
@@ -278,8 +250,8 @@ impl KeySequence {
     fn advance(
         &mut self,
         runtime: &ScriptRuntime,
-        scopes: &[&str],
-        mode: &str,
+        scopes: &[KeyScopeId],
+        mode: ModeId,
         key: &str,
     ) -> (KeyResolution, Self) {
         let previous = std::mem::take(self);
@@ -288,7 +260,13 @@ impl KeySequence {
             Self::Prefix { matching, .. } => matching.clone(),
         };
         let context = matching.clone();
-        let resolution = runtime.advance_key(&mut matching, scopes, mode, key);
+        let resolution = runtime.with_keymap(|keymap| {
+            match keymap.advance_ids(&mut matching, scopes, mode, key) {
+                KeyResolution::Command(command) => KeyResolution::Command(command.to_owned()),
+                KeyResolution::Prefix => KeyResolution::Prefix,
+                KeyResolution::Unbound => KeyResolution::Unbound,
+            }
+        });
         let previous = if matching.shares_context(&context) {
             previous
         } else {
@@ -368,16 +346,66 @@ enum MiniBufferInput {
     Query(QueryKind),
 }
 
+struct FilterCheckpoint {
+    filter: Filter,
+    selection: ItemSelection,
+    scroll: usize,
+    first_item: Option<(String, usize)>,
+    scroll_mode: ScrollMode,
+}
+
+impl FilterCheckpoint {
+    fn capture(location: &ViewLocation) -> Self {
+        let first_item = location
+            .display
+            .rows
+            .iter()
+            .skip(location.scroll)
+            .enumerate()
+            .find(|(_, row)| !row.id.is_empty())
+            .map(|(offset, row)| (row.id.clone(), offset));
+        Self {
+            filter: location.filter.clone(),
+            selection: location.selection.clone(),
+            scroll: location.scroll,
+            first_item,
+            scroll_mode: location.scroll_mode,
+        }
+    }
+
+    fn restore_position(&self, view: &mut View) {
+        view.location.selection.clone_from(&self.selection);
+        view.reconcile_selection();
+        view.location.scroll = self
+            .first_item
+            .as_ref()
+            .and_then(|(id, offset)| {
+                let row = view
+                    .location
+                    .display
+                    .rows
+                    .iter()
+                    .position(|row| &row.id == id)?;
+                Some(row.saturating_sub(*offset))
+            })
+            .unwrap_or(self.scroll);
+        view.location.scroll_mode = self.scroll_mode;
+    }
+}
+
 enum PromptKind {
     Command,
     WorkspaceSearch,
     Text(TextPromptKind),
     DiffSearch(diff::Search),
-    Filter(QueryKind),
+    Filter {
+        kind: QueryKind,
+        checkpoint: FilterCheckpoint,
+    },
     MiniBuffer {
         purpose: String,
         confirmation: Option<String>,
-        key_scope: Option<String>,
+        key_scope: Option<KeyScopeId>,
         input: MiniBufferInput,
     },
 }
@@ -421,7 +449,7 @@ impl Prompt {
 
     fn query(&self) -> Option<(zess_filter::QueryKind, &str)> {
         match &self.kind {
-            PromptKind::Filter(kind)
+            PromptKind::Filter { kind, .. }
             | PromptKind::MiniBuffer {
                 input: MiniBufferInput::Query(kind),
                 ..
@@ -1541,7 +1569,7 @@ impl Session {
             ),
             PromptKind::Command
             | PromptKind::WorkspaceSearch
-            | PromptKind::Filter(_)
+            | PromptKind::Filter { .. }
             | PromptKind::MiniBuffer { .. } => true,
         }
     }
@@ -1565,10 +1593,17 @@ impl Session {
     }
 
     fn cancel_prompt(&mut self) -> Result<()> {
+        self.cancel_prompt_with(Self::cancel_prompt_effects)
+    }
+
+    fn cancel_prompt_with(
+        &mut self,
+        cancel: impl FnOnce(&mut Self, &Prompt) -> Result<()>,
+    ) -> Result<()> {
         let Some(mut prompt) = self.client_state.prompt.take() else {
             return Ok(());
         };
-        let result = self.cancel_prompt_effects(&prompt);
+        let result = cancel(self, &prompt);
         if let Err(error) = &result
             && self.prompt_target_exists(&prompt)
         {
@@ -1592,12 +1627,9 @@ impl Session {
             return Ok(());
         }
         match &prompt.kind {
-            PromptKind::Filter(_) => {
-                let previous = self.client_state.views[&prompt.target.view]
-                    .location
-                    .mode
-                    .clone();
-                let result = self.set_mode(prompt.target.view, "normal");
+            PromptKind::Filter { .. } => {
+                let previous = self.client_state.views[&prompt.target.view].location.mode;
+                let result = self.set_mode(prompt.target.view, ModeId::NORMAL);
                 if result.is_err()
                     && let Some(view) = self.client_state.views.get_mut(&prompt.target.view)
                     && view.location.buffer == prompt.target.buffer
@@ -1620,6 +1652,47 @@ impl Session {
             | PromptKind::Text(_)
             | PromptKind::DiffSearch(_) => Ok(()),
         }
+    }
+
+    fn cancel_prompt_from_input(&mut self, prompt: &Prompt) -> Result<()> {
+        self.cancel_prompt_effects(prompt)?;
+        let PromptKind::Filter { checkpoint, .. } = &prompt.kind else {
+            return Ok(());
+        };
+        if !self.prompt_target_exists(prompt) {
+            return Ok(());
+        }
+        let id = prompt.target.view;
+        let view = self.client_state.views.get_mut(&id).unwrap();
+        if view.location.filter.query() != checkpoint.filter.query() {
+            let previous_filter =
+                std::mem::replace(&mut view.location.filter, checkpoint.filter.clone());
+            let previous_selection =
+                std::mem::replace(&mut view.location.selection, checkpoint.selection.clone());
+            if let Buffer::Items {
+                display,
+                help_context,
+                ..
+            } = &self.buffers[&prompt.target.buffer]
+            {
+                view.project_items(display, help_context.as_ref());
+            } else if let Err(error) = self.dispatch(id, "filter_changed", Value::Null) {
+                if let Some(view) = self.client_state.views.get_mut(&id)
+                    && view.location.buffer == prompt.target.buffer
+                {
+                    view.location.filter = previous_filter;
+                    view.location.selection = previous_selection;
+                    view.location.mode = ModeId::FILTER;
+                }
+                return Err(error);
+            }
+        }
+        if let Some(view) = self.client_state.views.get_mut(&id)
+            && view.location.buffer == prompt.target.buffer
+        {
+            checkpoint.restore_position(view);
+        }
+        Ok(())
     }
 
     fn cancel_suspended_prompt(&mut self) -> Result<()> {
@@ -1687,7 +1760,7 @@ impl Session {
             }
             PromptKind::Command
             | PromptKind::WorkspaceSearch
-            | PromptKind::Filter(_)
+            | PromptKind::Filter { .. }
             | PromptKind::MiniBuffer { .. } => {}
         }
     }
@@ -1711,77 +1784,103 @@ impl Session {
         self.buffers[&self.client_state.views[&target].location.buffer].plugin_kind()
     }
 
-    fn key_context(&self) -> (SmallVec<[&str; 4]>, &str) {
+    fn key_context(&self) -> (SmallVec<[KeyScopeId; 4]>, ModeId) {
         self.view_key_context(self.client_state.focus)
     }
 
-    fn view_key_context(&self, id: ViewId) -> (SmallVec<[&str; 4]>, &str) {
+    fn view_key_context(&self, id: ViewId) -> (SmallVec<[KeyScopeId; 4]>, ModeId) {
         if let Some(prompt) = self
             .client_state
             .prompt
             .as_ref()
             .filter(|prompt| prompt.target.view == id)
         {
-            return if let PromptKind::MiniBuffer { key_scope, .. } = &prompt.kind {
-                let mut scopes = smallvec!["global", "minibuffer"];
-                if let Some(scope) = key_scope {
-                    scopes.push(scope.as_str());
+            let mut scopes = smallvec![self.identities.intern_scope("global")];
+            match &prompt.kind {
+                PromptKind::MiniBuffer { key_scope, .. } => {
+                    scopes.push(self.identities.intern_scope("minibuffer"));
+                    scopes.extend(*key_scope);
                 }
-                (scopes, "prompt")
-            } else if matches!(prompt.kind, PromptKind::WorkspaceSearch) {
-                (smallvec!["global", "minibuffer"], "prompt")
-            } else {
-                (smallvec!["global"], "prompt")
-            };
+                PromptKind::WorkspaceSearch => {
+                    scopes.push(self.identities.intern_scope("minibuffer"));
+                }
+                _ => {}
+            }
+            return (scopes, ModeId::PROMPT);
         }
         self.underlying_view_key_context(id)
     }
 
-    fn underlying_view_key_context(&self, id: ViewId) -> (SmallVec<[&str; 4]>, &str) {
+    fn underlying_view_key_context(&self, id: ViewId) -> (SmallVec<[KeyScopeId; 4]>, ModeId) {
         let view = &self.client_state.views[&id];
+        let scope = |name: &str| self.identities.intern_scope(name);
+        let global = scope("global");
         let (mut scopes, mode) = match &self.buffers[&view.location.buffer] {
-            Buffer::Text(text) | Buffer::Snapshot { text, .. } => {
-                (smallvec!["global", "text"], text.view(id).mode())
-            }
-            Buffer::PreviewText { text, .. } => (
-                smallvec!["global", "text", "preview-source", "preview"],
-                text.view(id).mode(),
+            Buffer::Text(text) | Buffer::Snapshot { text, .. } => (
+                smallvec![global, scope("text")],
+                self.identities.intern_mode(text.view(id).mode()),
             ),
-            Buffer::PreviewDiff { .. } => (smallvec!["global", "preview", "diff"], "normal"),
+            Buffer::PreviewText { text, .. } => (
+                smallvec![
+                    global,
+                    scope("text"),
+                    scope("preview-source"),
+                    scope("preview")
+                ],
+                self.identities.intern_mode(text.view(id).mode()),
+            ),
+            Buffer::PreviewDiff { .. } => (
+                smallvec![global, scope("preview"), scope("diff")],
+                ModeId::NORMAL,
+            ),
             Buffer::PreviewRows { .. } => (
-                smallvec!["global", "preview-source", "preview", "preview-rows"],
-                "normal",
+                smallvec![
+                    global,
+                    scope("preview-source"),
+                    scope("preview"),
+                    scope("preview-rows")
+                ],
+                ModeId::NORMAL,
             ),
             Buffer::Items {
                 kind,
                 role: ItemsRole::Preview,
                 ..
             } => (
-                smallvec!["global", "data", "preview", kind.as_str()],
-                view.location.mode.as_str(),
+                smallvec![global, scope("data"), scope("preview"), scope(kind)],
+                view.location.mode,
             ),
             Buffer::Items { kind, .. } => (
-                smallvec!["global", "data", kind.as_str()],
-                view.location.mode.as_str(),
+                smallvec![global, KeyScopeId::FILTER_LIST, scope("data"), scope(kind)],
+                view.location.mode,
             ),
-            Buffer::Data { kind, .. } => (
-                smallvec!["global", "data", kind.as_str()],
-                view.location.mode.as_str(),
-            ),
+            Buffer::Data { kind, .. } => {
+                let mut scopes = smallvec![global];
+                if self
+                    .scripts
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.supports_item_filter(kind))
+                {
+                    scopes.push(KeyScopeId::FILTER_LIST);
+                }
+                scopes.push(scope("data"));
+                scopes.push(scope(kind));
+                (scopes, view.location.mode)
+            }
         };
         if self
             .language_servers
             .supports_definition(view.location.buffer)
         {
-            scopes.push(zess_protocol::DEFINITION_KEY_SCOPE);
+            scopes.push(scope(zess_protocol::DEFINITION_KEY_SCOPE));
         }
-        if let Some(scope) = view
+        if let Some(name) = view
             .location
             .options
             .get("key-scope")
             .and_then(Value::as_str)
         {
-            scopes.push(scope);
+            scopes.push(scope(name));
         }
         (scopes, mode)
     }
@@ -1877,7 +1976,11 @@ impl Session {
                 mode,
                 match_key,
             );
-            (matches!(mode, "normal" | "select"), resolution, previous)
+            (
+                matches!(mode, ModeId::NORMAL | ModeId::SELECT),
+                resolution,
+                previous,
+            )
         };
         self.client_state.key_sequence = sequence;
         if self.client_state.help.is_none()
@@ -2209,7 +2312,7 @@ impl Session {
             return Ok(());
         }
         if let Some(prompt) = &self.client_state.prompt
-            && let PromptKind::Filter(kind) = prompt.kind
+            && let PromptKind::Filter { kind, .. } = prompt.kind
         {
             let view = prompt.target.view;
             let query = Query {
@@ -2222,42 +2325,38 @@ impl Session {
                 return Ok(());
             }
             let buffer = self.client_state.views[&view].location.buffer;
-            let result = if let Buffer::Items {
+            let case = if matches!(self.buffers[&buffer], Buffer::Items { .. }) {
+                Case::Insensitive
+            } else {
+                Case::Sensitive
+            };
+            let filter = match Filter::compile(&query, case) {
+                Ok(filter) => filter,
+                Err(error) => {
+                    self.client_state.prompt.as_mut().unwrap().error = Some(error.to_string());
+                    return Ok(());
+                }
+            };
+            if let Buffer::Items {
                 display,
                 help_context,
                 ..
             } = &self.buffers[&buffer]
             {
-                match zess_filter::Filter::compile(&query, zess_filter::Case::Insensitive) {
-                    Ok(filter) => {
-                        let target = self.client_state.views.get_mut(&view).unwrap();
-                        target.location.filter = filter;
-                        target.location.selection = ItemSelection::default();
-                        target.location.scroll = 0;
-                        target.project_items(display, help_context.as_ref());
-                        Ok(())
-                    }
-                    Err(error) => Err(error.into()),
-                }
+                let view = self.client_state.views.get_mut(&view).unwrap();
+                view.location.filter = filter;
+                view.location.selection = ItemSelection::default();
+                view.location.scroll = 0;
+                view.project_items(display, help_context.as_ref());
+            } else if let Err(error) = self.dispatch(view, "filter_changed", Value::Null) {
+                self.client_state.prompt.as_mut().unwrap().error = Some(format!("{error:#}"));
             } else {
-                self.dispatch(view, "filter_changed", Value::Null)
-            };
-            match result {
-                Ok(()) => {
-                    if !matches!(self.buffers[&buffer], Buffer::Items { .. }) {
-                        self.client_state
-                            .views
-                            .get_mut(&view)
-                            .unwrap()
-                            .location
-                            .filter =
-                            zess_filter::Filter::compile(&query, zess_filter::Case::Sensitive)?;
-                    }
-                    self.client_state.prompt.as_mut().unwrap().error = None;
-                }
-                Err(error) => {
-                    self.client_state.prompt.as_mut().unwrap().error = Some(format!("{error:#}"));
-                }
+                self.client_state
+                    .views
+                    .get_mut(&view)
+                    .unwrap()
+                    .location
+                    .filter = filter;
             }
         }
         Ok(())
@@ -2314,7 +2413,7 @@ impl Session {
 
     fn prompt_command(&mut self, command: PromptCommand, argument: &Value) -> Result<()> {
         if matches!(command, PromptCommand::Cancel) {
-            return self.cancel_prompt();
+            return self.cancel_prompt_with(Self::cancel_prompt_from_input);
         }
         if matches!(command, PromptCommand::InsertText) {
             let text = argument
@@ -2449,7 +2548,22 @@ impl Session {
                             .registers
                             .set_search_pattern(prompt.text.clone());
                     }
-                    PromptKind::Filter(_) => self.set_mode(prompt.target.view, "normal")?,
+                    PromptKind::Filter { kind, .. } => {
+                        let applied = self.client_state.views[&prompt.target.view]
+                            .location
+                            .filter
+                            .query();
+                        if applied.kind != *kind || applied.text != prompt.text {
+                            self.client_state.prompt = Some(prompt);
+                        } else {
+                            self.cancel_prompt_effects(&prompt).inspect_err(|error| {
+                                if self.prompt_target_exists(&prompt) {
+                                    prompt.error = Some(format!("{error:#}"));
+                                    self.client_state.prompt = Some(prompt);
+                                }
+                            })?;
+                        }
+                    }
                     PromptKind::MiniBuffer { .. } => unreachable!(),
                 }
                 return Ok(());
@@ -2544,7 +2658,7 @@ impl Session {
                         next
                     };
                     match &mut prompt.kind {
-                        PromptKind::Filter(kind)
+                        PromptKind::Filter { kind, .. }
                         | PromptKind::MiniBuffer {
                             input: MiniBufferInput::Query(kind),
                             ..
@@ -2561,29 +2675,33 @@ impl Session {
         self.update_prompt()
     }
 
-    fn set_mode(&mut self, view: ViewId, mode: &str) -> Result<()> {
+    fn set_mode(&mut self, view: ViewId, mode: ModeId) -> Result<()> {
         self.client_state.key_sequence.clear();
         self.cancel_prompt_for_view(view)?;
         let buffer = self.client_state.views[&view].location.buffer;
         if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
-            text.set_mode(view, mode)?;
+            text.set_mode(view, &self.identities.mode_name(mode))?;
         }
         let target = self.client_state.views.get_mut(&view).unwrap();
         target.jump = None;
         target.count.clear();
         target.register = RegisterInput::None;
-        let was_filter = target.location.mode == ViewMode::Filter;
-        target.location.mode = ViewMode::from_name(mode);
+        let was_filter = target.location.mode == ModeId::FILTER;
+        target.location.mode = mode;
         target
             .location
             .memories
-            .entry(mode.into())
+            .entry(self.identities.mode_name(mode).to_string())
             .or_insert_with(|| json!({}));
-        if target.location.mode == ViewMode::Filter {
+        let is_filter = target.location.mode == ModeId::FILTER;
+        if is_filter {
             let query = target.location.filter.query();
             let text = query.text.clone();
             self.client_state.prompt = Some(Prompt {
-                kind: PromptKind::Filter(query.kind),
+                kind: PromptKind::Filter {
+                    kind: query.kind,
+                    checkpoint: FilterCheckpoint::capture(&target.location),
+                },
                 cursor: text.len(),
                 text,
                 target: PromptTarget { view, buffer },
@@ -2591,7 +2709,7 @@ impl Session {
                 error: None,
             });
         }
-        if was_filter || mode == "filter" {
+        if was_filter || is_filter {
             self.dispatch(view, "mode_changed", Value::Null)?;
         }
         Ok(())
@@ -2690,8 +2808,9 @@ impl Session {
                     (event == "filter_changed").then(|| view.location.filter.query().clone())
                 }),
             options: self.effective_view_options(id, &kind),
-            mode: view.location.mode.as_str().into(),
+            mode: view.location.mode,
             selection: view.location.selection.clone(),
+            item_selection_source: ItemSelectionSource::View,
             view_selection: None,
             register: match &view.register {
                 RegisterInput::Selected(register) => Some(*register),
@@ -2819,7 +2938,7 @@ impl Session {
                 .memories
                 .clear();
         }
-        self.client_state.views.get_mut(&id).unwrap().location.mode = ViewMode::Normal;
+        self.client_state.views.get_mut(&id).unwrap().location.mode = ModeId::NORMAL;
         self.dispatch(id, "init", argument)?;
         if filtered
             && self
@@ -2975,7 +3094,9 @@ impl Session {
                     });
                 self.yank(values, register)?;
             }
-            HostRequest::SetMode { mode } => self.set_mode(view, &mode)?,
+            HostRequest::SetMode { mode } => {
+                self.set_mode(view, self.identities.intern_mode(&mode))?;
+            }
             HostRequest::ConfigureView { options } => {
                 let kind =
                     self.buffers[&self.client_state.views[&view].location.buffer].plugin_kind();
@@ -3091,7 +3212,9 @@ impl Session {
                     kind: PromptKind::MiniBuffer {
                         purpose,
                         confirmation,
-                        key_scope,
+                        key_scope: key_scope
+                            .as_deref()
+                            .map(|scope| self.identities.intern_scope(scope)),
                         input,
                     },
                     cursor: text.len(),

@@ -1,18 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zess_filter::{Case, Filter};
-use zess_git::SelectedPath;
-use zess_git::ignore::{IgnoreDestination, IgnoreRequest};
-use zess_git::mutation::{FileMutation, FileMutationRequest};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use zess_git::{
-    Commit, CommitFile, CommitFileList, DiffSide, GitEntry, LineStats, PagerCommand, StagingStatus,
-    WorktreeEntryStatus,
-};
+use zess_git::{Commit, CommitFile, CommitFileList, GitEntry, LineStats, PagerCommand};
 use zess_plugin::{
-    BufferId, HostRequest, Navigation, OperationCompletion, OperationResult, PageNavigationSource,
-    PluginInput, PluginOutput, QueryWatch, SnapshotPresentation, ViewId,
+    BufferId, HostRequest, ItemSourceRevision, ModeId, Navigation, OperationCompletion,
+    OperationResult, PageNavigationSource, PluginInput, PluginOutput, QueryWatch,
+    SnapshotPresentation, ViewId,
 };
 use zess_services::{QueryRequest, QueryResult};
 use zess_ui::{ColumnAlignment, Display, DisplayRow};
@@ -21,16 +17,17 @@ use super::{
     Event, Services, ViewOptions,
     browser::{self, Browser, Task},
     file_actions::{Source, Target, TargetKind, Yanks},
-    schedule::QueryState,
 };
 use zess_plugin::BufferPlugin;
 
 mod history;
+mod mutation;
 mod preview;
 mod snapshot;
 mod tree;
 
 use history::HistoryPreview;
+use mutation::{MutationIntent, MutationState, RunningMutation, finish_mutation_update};
 use preview::PreviewUpdate;
 use snapshot::{PendingSnapshot, SnapshotUpdate, SourceEdit};
 
@@ -301,167 +298,10 @@ fn operation_failed(operation_id: Option<String>, message: String, output: &mut 
     output.requests.push(HostRequest::Message { text: message });
 }
 
-enum MutationOperation {
-    Files {
-        operation: FileMutation,
-        paths: Vec<String>,
-    },
-    Ignore(IgnoreDestination),
-}
-
-struct RunningMutation {
-    task: zess_services::FileMutationTask,
-    operation: MutationOperation,
-    operation_id: Option<String>,
-}
-
-impl RunningMutation {
-    fn poll(&mut self, services: &Services) -> Option<PluginOutput> {
-        let result = self.task.poll()?;
-        let operation_id = self.operation_id.take();
-        if matches!(
-            self.operation,
-            MutationOperation::Ignore(_)
-                | MutationOperation::Files {
-                    operation: FileMutation::Discard,
-                    ..
-                }
-        ) {
-            services.borrow_mut().invalidate_fs();
-        }
-        let mut output = PluginOutput {
-            changed: true,
-            ..PluginOutput::default()
-        };
-        match result {
-            Ok(()) => {
-                complete_operation(operation_id, OperationResult::Completed, &mut output);
-                if let MutationOperation::Ignore(destination) = &self.operation {
-                    let text = match destination {
-                        IgnoreDestination::Repository => "Ignore rules added to .gitignore",
-                        IgnoreDestination::Local => {
-                            "Ignore rules added to repository-local info/exclude"
-                        }
-                    };
-                    output
-                        .requests
-                        .push(HostRequest::Message { text: text.into() });
-                }
-            }
-            Err(message) => operation_failed(operation_id, message.clone(), &mut output),
-        }
-        Some(output)
-    }
-}
-
-enum MutationState {
-    Idle {
-        epoch: u64,
-    },
-    Writing {
-        epoch: u64,
-        mutation: RunningMutation,
-    },
-    RefreshingStatus {
-        epoch: u64,
-        paths: Option<Vec<String>>,
-    },
-}
-
-impl Default for MutationState {
-    fn default() -> Self {
-        Self::Idle { epoch: 0 }
-    }
-}
-
-impl MutationState {
-    fn epoch(&self) -> u64 {
-        match self {
-            Self::Idle { epoch }
-            | Self::Writing { epoch, .. }
-            | Self::RefreshingStatus { epoch, .. } => *epoch,
-        }
-    }
-
-    fn start(
-        &mut self,
-        task: Result<zess_services::FileMutationTask>,
-        operation: MutationOperation,
-        operation_id: Option<String>,
-        output: &mut PluginOutput,
-    ) {
-        let Self::Idle { epoch } = self else {
-            unreachable!("a mutation starts only from a settled status snapshot");
-        };
-        match task {
-            Ok(task) => {
-                *self = Self::Writing {
-                    epoch: *epoch,
-                    mutation: RunningMutation {
-                        task,
-                        operation,
-                        operation_id,
-                    },
-                }
-            }
-            Err(error) => operation_failed(operation_id, format!("{error:#}"), output),
-        }
-    }
-
-    fn start_files(
-        &mut self,
-        services: &Services,
-        request: FileMutationRequest,
-        operation_id: Option<String>,
-        output: &mut PluginOutput,
-    ) {
-        let operation = MutationOperation::Files {
-            operation: request.operation,
-            paths: request
-                .entries
-                .iter()
-                .flat_map(|entry| std::iter::once(&entry.path).chain(entry.original_path.as_ref()))
-                .cloned()
-                .collect(),
-        };
-        self.start(
-            services.borrow().start_file_mutation(request),
-            operation,
-            operation_id,
-            output,
-        );
-    }
-
-    fn poll(&mut self, services: &Services) -> Option<PluginOutput> {
-        let Self::Writing { epoch, mutation } = self else {
-            return None;
-        };
-        let output = mutation.poll(services)?;
-        let paths = match &mut mutation.operation {
-            MutationOperation::Files { paths, .. } => Some(std::mem::take(paths)),
-            MutationOperation::Ignore(_) => None,
-        };
-        *self = Self::RefreshingStatus {
-            epoch: *epoch + 1,
-            paths,
-        };
-        Some(output)
-    }
-
-    fn status_settled(&mut self) -> Option<Vec<String>> {
-        if let Self::RefreshingStatus { epoch, paths } = self {
-            let paths = paths.take();
-            *self = Self::Idle { epoch: *epoch };
-            paths
-        } else {
-            None
-        }
-    }
-}
-
 #[derive(Default)]
 struct Model {
     entries: Vec<GitEntry>,
+    item_source_revision: Option<ItemSourceRevision>,
     commits: Vec<Commit>,
     files: Vec<CommitFile>,
     commit: String,
@@ -472,6 +312,25 @@ struct Model {
     published_generation: u64,
     totals: ChangeTotals,
     mutation: MutationState,
+}
+
+impl Model {
+    fn publish_entries(&mut self, entries: Vec<GitEntry>) {
+        if self.item_source_revision.is_none()
+            || self.entries.len() != entries.len()
+            || self
+                .entries
+                .iter()
+                .zip(&entries)
+                .any(|(previous, current)| !previous.same_worktree_change(current))
+        {
+            static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+            self.item_source_revision = Some(ItemSourceRevision(
+                NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+            ));
+        }
+        self.entries = entries;
+    }
 }
 
 #[derive(Default)]
@@ -506,31 +365,6 @@ struct GitLoad {
     comparison_paths: Option<BTreeSet<String>>,
 }
 
-#[derive(Default)]
-enum MutationIntent {
-    #[default]
-    Idle,
-    WaitingForStatus {
-        pending: PendingMutation,
-        operation_id: Option<String>,
-    },
-    ConfirmingDiscard(DiscardConfirmation),
-}
-
-impl MutationIntent {
-    fn cancel(self) -> Option<OperationCompletion> {
-        let operation_id = match self {
-            Self::Idle => None,
-            Self::WaitingForStatus { operation_id, .. } => operation_id,
-            Self::ConfirmingDiscard(pending) => pending.operation_id,
-        }?;
-        Some(OperationCompletion {
-            operation_id,
-            result: OperationResult::Cancelled,
-        })
-    }
-}
-
 enum DiffRefresh {
     Current { epoch: u64 },
     WaitingForStatus { epoch: u64, focus: Option<String> },
@@ -551,65 +385,6 @@ impl DiffRefresh {
             | Self::LoadingDiffs { epoch, .. } => *epoch,
         }
     }
-}
-
-enum FileAction {
-    Explicit(FileMutation),
-    ToggleStage,
-}
-
-enum PendingMutation {
-    Files {
-        action: FileAction,
-        paths: Vec<SelectedPath>,
-    },
-    Ignore(IgnoreRequest),
-}
-
-fn selected_paths(
-    selection: &zess_plugin::ItemSelection,
-    files_only: bool,
-) -> Result<Vec<SelectedPath>> {
-    let ids = if selection.selected.is_empty() {
-        selection.primary.as_slice()
-    } else {
-        selection.selected.as_slice()
-    };
-    let mut paths = Vec::new();
-    for id in ids {
-        let (path, directory) = match ItemPath::parse(id) {
-            Some(ItemPath::File(path)) => (path, false),
-            Some(ItemPath::Directory(_)) if files_only => continue,
-            Some(ItemPath::Directory(path)) => (path, true),
-            None => bail!("Selected path is unavailable: {id}"),
-        };
-        paths.push(SelectedPath {
-            path: path.into(),
-            directory,
-        });
-    }
-    if files_only && paths.is_empty() {
-        bail!("Select a Git file");
-    }
-    Ok(paths)
-}
-
-fn entry_matches_path(entry: &GitEntry, path: &SelectedPath) -> bool {
-    if path.directory {
-        entry
-            .path
-            .strip_prefix(&path.path)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-    } else {
-        entry.path == path.path
-    }
-}
-
-struct DiscardConfirmation {
-    operation_id: Option<String>,
-    purpose: String,
-    epoch: u64,
-    request: FileMutationRequest,
 }
 
 fn cancelled_operation(operation_id: Option<String>) -> Option<OperationCompletion> {
@@ -706,35 +481,6 @@ impl BufferPlugin for Git {
     fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
         let event = Event::parse(&input.event);
         let sidebar = self.page == Page::Sidebar;
-        let selection = &input.selection;
-        let operation = match (self.page, event) {
-            (Page::Changes | Page::Sidebar, Event::Stage) => Some(FileMutation::Stage),
-            (Page::Changes | Page::Sidebar, Event::Unstage) => Some(FileMutation::Unstage),
-            (Page::Changes | Page::Sidebar, Event::Discard) => Some(FileMutation::Discard),
-            _ => None,
-        };
-        let pending_mutation = if let Some(operation) = operation {
-            Some(PendingMutation::Files {
-                action: FileAction::Explicit(operation),
-                paths: selected_paths(selection, sidebar)?,
-            })
-        } else if sidebar && event == Event::ApplyFiles {
-            Some(PendingMutation::Files {
-                action: FileAction::ToggleStage,
-                paths: selected_paths(selection, true)?,
-            })
-        } else if self.page == Page::Changes && matches!(event, Event::Ignore | Event::Exclude) {
-            Some(PendingMutation::Ignore(IgnoreRequest {
-                destination: if event == Event::Ignore {
-                    IgnoreDestination::Repository
-                } else {
-                    IgnoreDestination::Local
-                },
-                paths: selected_paths(selection, false)?,
-            }))
-        } else {
-            None
-        };
         let key = (input.buffer_id, input.view_id);
         if event == Event::ViewCloned
             && let Some(source) = input.argument["source_view"].as_u64()
@@ -767,46 +513,8 @@ impl BufferPlugin for Git {
         if view.diff_refresh.epoch() != epoch {
             view.diff_refresh = DiffRefresh::WaitingForStatus { epoch, focus: None };
         }
-        let confirmation = input.argument["confirmation"].as_str();
-        if event == Event::LayerResult
-            && matches!(self.page, Page::Changes | Page::Sidebar)
-            && (confirmation.is_some()
-                || matches!(view.mutation, MutationIntent::ConfirmingDiscard(_)))
-        {
-            anyhow::ensure!(
-                matches!(&view.mutation, MutationIntent::ConfirmingDiscard(pending)
-                    if input.argument["purpose"] == pending.purpose
-                        && pending.operation_id.as_deref() == confirmation),
-                "Git discard confirmation expired; run discard again"
-            );
-            let MutationIntent::ConfirmingDiscard(pending) = std::mem::take(&mut view.mutation)
-            else {
-                unreachable!();
-            };
-            if input.argument["cancelled"] != true
-                && input.argument["text"]
-                    .as_str()
-                    .is_some_and(|text| text.trim() == "yes")
-            {
-                if matches!(model.mutation, MutationState::Idle { .. }) && pending.epoch == epoch {
-                    model.mutation.start_files(
-                        &self.services,
-                        pending.request,
-                        pending.operation_id,
-                        &mut output,
-                    );
-                } else {
-                    operation_failed(
-                        pending.operation_id,
-                        "Git status changed; retry the file operation".into(),
-                        &mut output,
-                    );
-                }
-            } else {
-                self.operation_completions
-                    .extend(cancelled_operation(pending.operation_id));
-            }
-        }
+        // A later status publication can change which files a directory contains.
+        let mutation = view.mutation.capture(self.page, event, input, model);
         let toggle_tree = match self.page {
             Page::Changes | Page::CommitFiles => event == Event::ToggleView,
             Page::Sidebar => input.event == "toggle-layout",
@@ -937,7 +645,7 @@ impl BufferPlugin for Git {
                                     line_count_error,
                                 },
                             ) => {
-                                model.entries = entries;
+                                model.publish_entries(entries);
                                 model.path_warning = path_warning;
                                 match line_count_error {
                                     Some(error) => ChangeTotals::Failed(format!(
@@ -979,7 +687,7 @@ impl BufferPlugin for Git {
                         if matches!(self.page, Page::Changes | Page::Sidebar)
                             && let Some(progress) = load.task.status_progress()?
                         {
-                            model.entries = progress.entries;
+                            model.publish_entries(progress.entries);
                             model.path_warning = progress.path_warning;
                             model.published_generation = load.generation;
                             model.result = LoadResult::Partial;
@@ -1005,16 +713,19 @@ impl BufferPlugin for Git {
             model
                 .commits
                 .iter()
-                .map(|commit| DisplayRow {
-                    id: commit.oid.clone(),
-                    text: format!(
+                .filter_map(|commit| {
+                    let text = format!(
                         "{} {}",
                         &commit.oid[..8.min(commit.oid.len())],
                         commit.message.lines().next().unwrap_or("")
-                    ),
-                    ..DisplayRow::default()
+                    );
+                    view.filter.is_match(&text).then(|| DisplayRow {
+                        id: commit.oid.clone(),
+                        matches: view.filter.match_ranges(&text),
+                        text,
+                        ..DisplayRow::default()
+                    })
                 })
-                .filter(|row| view.filter.is_match(&row.text))
                 .collect()
         } else {
             let files = match self.page {
@@ -1062,7 +773,7 @@ impl BufferPlugin for Git {
             Page::Changes | Page::Sidebar | Page::History => String::new(),
             Page::CommitFiles => format!("Commit › {}", &model.commit[..8.min(model.commit.len())]),
         };
-        let mut header = if view.filter.is_empty() || input.mode == "filter" {
+        let mut header = if view.filter.is_empty() || input.mode == ModeId::FILTER {
             header
         } else {
             format!("{header}  /{}", view.filter.source())
@@ -1099,7 +810,7 @@ impl BufferPlugin for Git {
                     .collect()
             },
             status_data: if sidebar {
-                view.tree.projection.sidebar_status()
+                view.tree.sidebar_status(&model.entries)
             } else {
                 Value::Null
             },
@@ -1117,6 +828,7 @@ impl BufferPlugin for Git {
             loading,
             ..Display::default()
         });
+        output.item_source_revision = model.item_source_revision;
         output.watches = Some(if event == Event::ViewLeaving {
             Vec::new()
         } else {
@@ -1135,11 +847,10 @@ impl BufferPlugin for Git {
             input.view_selection()
         };
         let first_file = if self.page != Page::History
-            && (event == Event::FilterChanged
-                || selection
-                    .primary
-                    .as_ref()
-                    .is_none_or(|id| !rows.iter().any(|row| &row.id == id)))
+            && selection
+                .primary
+                .as_ref()
+                .is_none_or(|id| !rows.iter().any(|row| &row.id == id))
         {
             rows.iter()
                 .find(|row| matches!(ItemPath::parse(&row.id), Some(ItemPath::File(_))))
@@ -1147,179 +858,12 @@ impl BufferPlugin for Git {
         } else {
             None
         };
-        browser::reconcile(event, input, &mut output);
-        if let Some(id) = first_file {
+        if self.page == Page::History && event == Event::FilterChanged {
+            output.selection = Some(browser::single(rows.first().map(|row| row.id.clone())));
+        } else if let Some(id) = first_file {
             output.selection = Some(browser::single(Some(id)));
         }
-        if let Some(pending) = pending_mutation {
-            match (&model.mutation, &view.mutation) {
-                (MutationState::Writing { .. }, _)
-                | (
-                    _,
-                    MutationIntent::WaitingForStatus { .. } | MutationIntent::ConfirmingDiscard(_),
-                ) => {
-                    let text = match &pending {
-                        PendingMutation::Ignore(_) => {
-                            "Wait for the current Git file operation to finish"
-                        }
-                        PendingMutation::Files { .. } => "Git file operation is running",
-                    };
-                    operation_failed(input.context.operation_id.clone(), text.into(), &mut output);
-                }
-                _ => {
-                    if let Some(operation_id) = &input.context.operation_id {
-                        output.pending_operations.push(operation_id.clone());
-                    }
-                    view.mutation = MutationIntent::WaitingForStatus {
-                        pending,
-                        operation_id: input.context.operation_id.clone(),
-                    };
-                }
-            }
-        }
-        if view.load.is_none()
-            && matches!(model.mutation, MutationState::Idle { .. })
-            && matches!(view.mutation, MutationIntent::WaitingForStatus { .. })
-        {
-            let MutationIntent::WaitingForStatus {
-                pending,
-                operation_id,
-            } = std::mem::take(&mut view.mutation)
-            else {
-                unreachable!();
-            };
-            let paths = match &pending {
-                PendingMutation::Files { paths, .. }
-                | PendingMutation::Ignore(IgnoreRequest { paths, .. }) => paths,
-            };
-            let missing = paths
-                .iter()
-                .find(|path| {
-                    !model
-                        .entries
-                        .iter()
-                        .any(|entry| entry_matches_path(entry, path))
-                })
-                .map(|path| format!("Selected path is unavailable: {}", path.path));
-            match (&model.result, missing, pending) {
-                (LoadResult::Ready, Some(message), _) => {
-                    operation_failed(operation_id, message, &mut output)
-                }
-                (LoadResult::Ready, None, PendingMutation::Ignore(request)) => {
-                    let operation = MutationOperation::Ignore(request.destination);
-                    model.mutation.start(
-                        self.services.borrow().start_ignore(request),
-                        operation,
-                        operation_id,
-                        &mut output,
-                    );
-                }
-                (LoadResult::Ready, None, PendingMutation::Files { action, paths }) => {
-                    let entries = model
-                        .entries
-                        .iter()
-                        .filter(|entry| paths.iter().any(|path| entry_matches_path(entry, path)))
-                        .collect::<Vec<_>>();
-                    if entries
-                        .iter()
-                        .any(|entry| entry.staging_status() == StagingStatus::Conflict)
-                    {
-                        operation_failed(
-                            operation_id,
-                            "Cannot change a selection containing unresolved conflicts".into(),
-                            &mut output,
-                        );
-                    } else {
-                        let operation = match action {
-                            FileAction::Explicit(operation) => operation,
-                            FileAction::ToggleStage => {
-                                if entries
-                                    .iter()
-                                    .any(|entry| entry.has_changes(DiffSide::Unstaged))
-                                {
-                                    FileMutation::Stage
-                                } else {
-                                    FileMutation::Unstage
-                                }
-                            }
-                        };
-                        let entries = entries
-                            .into_iter()
-                            .filter(|entry| match operation {
-                                FileMutation::Stage | FileMutation::Discard => {
-                                    entry.has_changes(DiffSide::Unstaged)
-                                }
-                                FileMutation::Unstage => entry.has_changes(DiffSide::Staged),
-                            })
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        if entries.is_empty() {
-                            operation_failed(
-                                operation_id,
-                                "No changes on the selected side".into(),
-                                &mut output,
-                            );
-                        } else {
-                            let request = FileMutationRequest { operation, entries };
-                            if operation == FileMutation::Discard {
-                                let tracked = request
-                                    .entries
-                                    .iter()
-                                    .filter(|entry| entry.status != WorktreeEntryStatus::Untracked)
-                                    .map(|entry| format!("{:?}", entry.path))
-                                    .collect::<Vec<_>>();
-                                let untracked = request
-                                    .entries
-                                    .iter()
-                                    .filter(|entry| entry.status == WorktreeEntryStatus::Untracked)
-                                    .map(|entry| format!("{:?}", entry.path))
-                                    .collect::<Vec<_>>();
-                                let mut actions = Vec::new();
-                                if !tracked.is_empty() {
-                                    actions.push(format!(
-                                        "Restore working tree from index: {}",
-                                        tracked.join(", ")
-                                    ));
-                                }
-                                if !untracked.is_empty() {
-                                    actions.push(format!(
-                                        "Delete untracked files: {}",
-                                        untracked.join(", ")
-                                    ));
-                                }
-                                let purpose =
-                                    format!("{}. Type yes to confirm", actions.join("; "));
-                                output.requests.push(HostRequest::MiniBuffer {
-                                    purpose: purpose.clone(),
-                                    text: String::new(),
-                                    key_scope: None,
-                                    confirmation: operation_id.clone(),
-                                });
-                                view.mutation =
-                                    MutationIntent::ConfirmingDiscard(DiscardConfirmation {
-                                        operation_id,
-                                        purpose,
-                                        epoch,
-                                        request,
-                                    });
-                            } else {
-                                model.mutation.start_files(
-                                    &self.services,
-                                    request,
-                                    operation_id,
-                                    &mut output,
-                                );
-                            }
-                        }
-                    }
-                }
-                _ => operation_failed(
-                    operation_id,
-                    "Cannot change files while Git status is unavailable".into(),
-                    &mut output,
-                ),
-            }
-        }
+        browser::reconcile(input, &mut output);
         if sidebar {
             if let Some(argument) = sidebar_comparison_refresh {
                 output.requests.push(HostRequest::Action {
@@ -1327,6 +871,14 @@ impl BufferPlugin for Git {
                     argument,
                 });
             }
+            finish_mutation_update(
+                view,
+                model,
+                mutation,
+                &self.services,
+                &mut output,
+                &mut self.operation_completions,
+            )?;
             finish_output(model, view, &mut output);
             return Ok(output);
         }
@@ -1476,6 +1028,14 @@ impl BufferPlugin for Git {
             });
         }
         view.yanks.advance(&self.services, event, &mut output);
+        finish_mutation_update(
+            view,
+            model,
+            mutation,
+            &self.services,
+            &mut output,
+            &mut self.operation_completions,
+        )?;
         finish_output(model, view, &mut output);
         Ok(output)
     }

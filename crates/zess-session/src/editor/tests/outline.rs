@@ -73,7 +73,7 @@ fn non_text_views_cannot_use_another_buffers_outline() {
             session.scripts.as_ref().unwrap().with_keymap(|keymap| {
                 assert!(
                     keymap
-                        .effective_bindings(&scopes, mode)
+                        .effective_bindings_ids(&scopes, mode)
                         .iter()
                         .all(|binding| binding.command != "outline"),
                     "{kind}"

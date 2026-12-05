@@ -1,5 +1,5 @@
-use zess_plugin::CommandContext;
 use zess_plugin::command_menu::help_rows;
+use zess_plugin::{CommandContext, KeyScopeId, ModeId};
 use zess_text::TextPromptKind;
 
 #[cfg(test)]
@@ -11,7 +11,7 @@ use super::{Buffer, DisplayRow, Prompt, PromptKind, Session};
 impl Prompt {
     pub(super) fn label(&self) -> String {
         if let Some((kind, _)) = self.query() {
-            let purpose = if matches!(self.kind, PromptKind::Filter(_)) {
+            let purpose = if matches!(self.kind, PromptKind::Filter { .. }) {
                 "filter"
             } else {
                 "find"
@@ -34,7 +34,7 @@ impl Prompt {
                 };
                 kind.prompt_label().into()
             }
-            PromptKind::Filter(_) => unreachable!("filters have a query"),
+            PromptKind::Filter { .. } => unreachable!("filters have a query"),
             PromptKind::MiniBuffer { purpose, .. } => format!("{purpose}: "),
         }
     }
@@ -48,9 +48,9 @@ pub(super) struct Help {
 
 #[derive(Clone)]
 pub(super) struct HelpContext {
-    scopes: Vec<String>,
+    scopes: Vec<KeyScopeId>,
     buffer_kind: Option<String>,
-    mode: String,
+    mode: ModeId,
 }
 
 impl Session {
@@ -58,22 +58,17 @@ impl Session {
         let Some(scripts) = &self.scripts else {
             return Vec::new();
         };
-        let scopes = context
-            .scopes
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
         scripts.with_keymap(|keymap| {
             scripts.with_commands(|commands| {
                 help_rows(
                     commands,
                     keymap,
                     CommandContext {
-                        scopes: &scopes,
+                        scopes: &context.scopes,
                         buffer_kind: context.buffer_kind.as_deref(),
                         ..Default::default()
                     },
-                    &context.mode,
+                    context.mode,
                 )
             })
         })
@@ -102,9 +97,9 @@ impl Session {
         let source = self.client_state.focus;
         let (scopes, mode) = self.key_context();
         let context = HelpContext {
-            scopes: scopes.into_iter().map(str::to_owned).collect(),
+            scopes: scopes.into_vec(),
             buffer_kind: self.command_buffer_kind(source).map(str::to_owned),
-            mode: mode.to_owned(),
+            mode,
         };
         let source_view = &self.client_state.views[&source];
         let title = match &self.buffers[&source_view.location.buffer] {

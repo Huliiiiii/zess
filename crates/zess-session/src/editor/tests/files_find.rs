@@ -428,7 +428,9 @@ fn find_opens_the_selected_file_and_restores_the_editor() {
     type_text(&mut session, "closed/leaf/");
     settle(&mut session);
     assert_eq!(
-        session.client_state.views[&source].location.mode.as_str(),
+        &*session
+            .identities
+            .mode_name(session.client_state.views[&source].location.mode),
         "find"
     );
     assert_eq!(
@@ -514,7 +516,9 @@ fn empty_search_keeps_the_prompt_open() {
     session.input("Esc");
     assert!(session.client_state.prompt.is_none());
     assert_eq!(
-        session.client_state.views[&source].location.mode.as_str(),
+        &*session
+            .identities
+            .mode_name(session.client_state.views[&source].location.mode),
         "normal"
     );
 }
@@ -542,7 +546,9 @@ fn failed_open_keeps_search_available() {
     session.input("Esc");
     assert!(session.client_state.prompt.is_none());
     assert_eq!(
-        session.client_state.views[&source].location.mode.as_str(),
+        &*session
+            .identities
+            .mode_name(session.client_state.views[&source].location.mode),
         "normal"
     );
 }
@@ -780,21 +786,25 @@ fn filtering_shows_the_query_once_and_preserves_git_page_headers() {
         let filtered = view_snapshot(&mut session, source);
         assert_eq!(filtered.header.trim(), "/needle");
         assert_eq!(filtered.tabs, before.tabs);
+        let matching_id = if kind == "git" {
+            "file:needle.txt"
+        } else {
+            "needle.txt"
+        };
         assert_eq!(
             session.client_state.views[&source].item_ids(),
-            [if kind == "git" {
-                "file:needle.txt"
-            } else {
-                "needle.txt"
-            }]
+            [matching_id]
         );
         session.input("/");
         type_text(&mut session, "missing");
         session.input("Esc");
         let updated = view_snapshot(&mut session, source);
-        assert_eq!(updated.header.trim(), "/needlemissing");
+        assert_eq!(updated.header, filtered.header);
         assert_eq!(updated.tabs, before.tabs);
-        assert!(session.client_state.views[&source].item_ids().is_empty());
+        assert_eq!(
+            session.client_state.views[&source].item_ids(),
+            [matching_id]
+        );
     }
 }
 
@@ -817,7 +827,9 @@ fn closing_help_restores_find_input_and_its_original_cancellation_target() {
     session.execute_command("help.close", json!({})).unwrap();
     assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_prompt().unwrap().text, "first");
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Custom("find".into()));
+    assert!(
+        session.client_state.views[&source].location.mode == session.identities.intern_mode("find")
+    );
     assert_eq!(
         session.client_state.views[&source].item_ids(),
         ["deep/closed/leaf/first.txt"]
@@ -832,7 +844,10 @@ fn closing_help_restores_find_input_and_its_original_cancellation_target() {
     session.input("Esc");
     settle(&mut session);
     assert!(session.client_state.prompt.is_none());
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert_eq!(
+        session.client_state.views[&source].location.mode,
+        ModeId::NORMAL
+    );
     assert_eq!(session.client_state.views[&source].item_ids(), rows);
     assert_eq!(
         serde_json::to_value(&session.client_state.views[&source].location.selection).unwrap(),
@@ -855,7 +870,7 @@ fn pinning_help_cancels_find_before_leaving_the_source_in_another_split() {
     session.execute_command("help.pin", json!({})).unwrap();
     assert!(session.client_state.help.is_none());
     assert!(session.client_state.prompt.is_none());
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert!(session.client_state.views[&source].location.mode == ModeId::NORMAL);
     session.focus_view(source).unwrap();
     settle(&mut session);
     assert_eq!(session.client_state.views[&source].item_ids(), rows);
@@ -889,6 +904,9 @@ fn changing_the_source_mode_ends_find_while_help_owns_its_input() {
     settle(&mut session);
     assert_eq!(session.client_state.focus, source);
     assert!(session.client_state.prompt.is_none());
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert_eq!(
+        session.client_state.views[&source].location.mode,
+        ModeId::NORMAL
+    );
     assert_eq!(session.client_state.views[&source].item_ids(), rows);
 }

@@ -95,17 +95,19 @@ impl Client {
                 },
             },
         });
-        loop {
+        let item_source_revision = loop {
             if let ServerMessage::Resource { update } = receive(&mut self.reader)
                 && update.subscription_id == subscription_id
+                && (!matches!(kind, "git" | "git-sidebar")
+                    || update.output.item_source_revision.is_some())
                 && update
                     .output
                     .display
                     .is_some_and(|display| display.rows.iter().any(|row| row.id == path))
             {
-                break;
+                break update.output.item_source_revision;
             }
-        }
+        };
         PageCommandInput {
             generation: 0,
             selection: ItemSelection {
@@ -113,6 +115,7 @@ impl Client {
                 anchor: Some(path.into()),
                 selected: vec![path.into()],
             },
+            item_source_revision,
             register: None,
         }
     }
@@ -210,7 +213,10 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
         context_epoch: client.epoch,
         sequence: 2,
     };
-    let source = PageSource { kind, argument };
+    let source = PageSource {
+        kind: kind.into(),
+        argument,
+    };
     let input = PageInput {
         source_buffer: Some(buffer_id),
         selection: ItemSelection::default(),
@@ -438,7 +444,7 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
         sequence: 1,
     };
     let mut input = client.subscribe(1, page_id, "git-sidebar", "file:staged.txt");
-    let command = |client: &mut Client, id, name: &str, input: PageCommandInput| {
+    let apply_files = |client: &mut Client, id, input| {
         client.command(
             id,
             CommandAction::Invoke {
@@ -446,11 +452,12 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
                     subscription_id: 1,
                     input,
                 },
-                name: name.into(),
+                name: "git.sidebar.apply-files".into(),
                 argument: json!({}),
             },
         );
-        let result = client.result(id);
+    };
+    let assert_applied = |result| {
         assert!(
             matches!(
                 result,
@@ -459,13 +466,42 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
                     ..
                 }
             ),
-            "{name}: {result:?}",
+            "{result:?}",
         );
     };
-    input.selection.selected = ["file:staged.txt", "file:added.txt", "file:also.txt"]
-        .map(str::to_owned)
-        .into();
-    command(&mut client, 1, "git.sidebar.apply-files", input.clone());
+    let paths = ["staged.txt", "added.txt", "also.txt"];
+    input.selection.selected = paths.map(|path| format!("file:{path}")).into();
+    apply_files(&mut client, 1, input.clone());
+
+    let mut applied = false;
+    let mut staged_revision = None;
+    while !applied || staged_revision.is_none() {
+        match receive(&mut client.reader) {
+            ServerMessage::CommandResult {
+                request_id, result, ..
+            } if request_id == RequestId(1) && !matches!(result, OperationResult::Pending) => {
+                assert_applied(result);
+                applied = true;
+            }
+            ServerMessage::Resource { update } => {
+                if update.subscription_id == 1
+                    && let Some(revision) = update.output.item_source_revision
+                    && Some(revision) != input.item_source_revision
+                    && let Some(display) = update.output.display
+                    && !display.loading
+                    && let Ok(staged) = serde_json::from_value::<Vec<zess_git::DiffTarget>>(
+                        display.status_data["staged"].clone(),
+                    )
+                    && paths
+                        .iter()
+                        .all(|path| staged.iter().any(|target| target.path == *path))
+                {
+                    staged_revision = Some(revision);
+                }
+            }
+            _ => {}
+        }
+    }
     assert_eq!(
         git(&server, &["diff", "--cached", "--name-only"]),
         "added.txt\nalso.txt\nstaged.txt"
@@ -474,7 +510,28 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
     assert_eq!(git(&server, &["show", ":also.txt"]), "also selected");
     assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
 
-    command(&mut client, 2, "git.sidebar.apply-files", input);
+    apply_files(&mut client, 2, input.clone());
+    let stale = client.result(2);
+    assert!(
+        matches!(
+            stale,
+            OperationResult::Completed {
+                outcome: CommandOutcome::Failed { ref message },
+                ..
+            } if message == "Git status changed; select the files again"
+        ),
+        "{stale:?}",
+    );
+    assert_eq!(
+        git(&server, &["diff", "--cached", "--name-only"]),
+        "added.txt\nalso.txt\nstaged.txt"
+    );
+    assert_eq!(git(&server, &["show", ":added.txt"]), "disk version");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
+
+    input.item_source_revision = staged_revision;
+    apply_files(&mut client, 3, input);
+    assert_applied(client.result(3));
     assert_eq!(git(&server, &["diff", "--cached", "--name-only"]), "");
     assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
     assert_eq!(

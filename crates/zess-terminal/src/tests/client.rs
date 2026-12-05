@@ -10,11 +10,11 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use zess_plugin::{CommandImplementation, PluginRegistrar, Registry};
+use zess_plugin::{CommandImplementation, HostRequest, PluginRegistrar, Registry};
 use zess_protocol::{
-    BufferKind, BufferSummary, ClientWorkspace, CommandAction, CommandTarget, OperationResult,
-    ProtocolMismatch, SessionId, SessionSnapshot, ViewArea, ViewContent, ViewSelection,
-    ViewSnapshot,
+    BufferKind, BufferSummary, ClientWorkspace, CommandAction, CommandOutcome, CommandTarget,
+    OperationResult, ProtocolMismatch, RequestId, Retriable, SessionId, SessionSnapshot, ViewArea,
+    ViewContent, ViewSelection, ViewSnapshot,
     document::{DocumentChange, DocumentEvent, DocumentRequest, DocumentSnapshot},
 };
 
@@ -428,27 +428,21 @@ impl SessionMenu for ScriptedSessionMenu {
                     name: Some("project".into()),
                     workspace: "/workspace/alpha".into(),
                     host: "local".into(),
-                    current: true,
-                    dirty: false,
-                    attached: true,
-                    stale: false,
+                    state: SessionMenuEntryState::Current { dirty: false },
                 },
                 SessionMenuEntry {
                     id: "beta-id".into(),
                     name: Some("project".into()),
                     workspace: "/workspace/alpha".into(),
                     host: "remote-beta".into(),
-                    current: false,
-                    dirty: true,
-                    attached: true,
-                    stale: true,
+                    state: SessionMenuEntryState::Cached { current: false },
                 },
             ],
             preferred: None,
         })
     }
 
-    fn status(&self) -> &str {
+    fn status(&self) -> &'static str {
         ""
     }
 
@@ -480,7 +474,14 @@ fn session_menu_registry() -> Registry<()> {
         ("prompt.submit", "global", "prompt", "Enter"),
         ("prompt.cancel", "global", "prompt", "Esc"),
         ("data.escape", "data", "normal", "Esc"),
-        ("data.filter", "data", "normal", "/"),
+        (
+            "data.filter",
+            zess_protocol::FILTER_LIST_KEY_SCOPE,
+            "normal",
+            "/",
+        ),
+        ("data.goto-last", "data", "normal", "End"),
+        ("data.move-up", "data", "normal", "Up"),
         ("session.manager.attach", "session-manager", "normal", "a"),
         ("session.manager.create", "session-manager", "normal", "c"),
     ] {
@@ -676,6 +677,125 @@ fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
     }
     assert!(!output.contains("unsaved"));
     assert!(!output.contains("attached"));
+}
+
+#[test]
+fn canceling_the_session_filter_restores_the_query_and_position_on_refreshed_rows() {
+    struct RefreshingMenu {
+        update: Arc<Mutex<Option<SessionMenuEntries>>>,
+        attached: Arc<Mutex<Option<String>>>,
+    }
+
+    impl SessionMenu for RefreshingMenu {
+        fn update(&mut self) -> Option<SessionMenuEntries> {
+            self.update.lock().unwrap().take()
+        }
+
+        fn status(&self) -> &'static str {
+            ""
+        }
+
+        fn command(
+            &mut self,
+            command: SessionMenuCommand<'_>,
+            selected: Option<&str>,
+        ) -> Result<SessionMenuAction> {
+            if matches!(command, SessionMenuCommand::Attach) {
+                *self.attached.lock().unwrap() = selected.map(str::to_owned);
+            }
+            Ok(SessionMenuAction::Continue)
+        }
+    }
+
+    fn row(id: &str, workspace: String) -> SessionMenuEntry {
+        SessionMenuEntry {
+            id: id.into(),
+            name: None,
+            workspace,
+            host: "local".into(),
+            state: SessionMenuEntryState::Other {
+                dirty: false,
+                attached: false,
+            },
+        }
+    }
+
+    fn rows() -> Vec<SessionMenuEntry> {
+        (0..12)
+            .map(|index| {
+                let id = format!("item-{index:02}");
+                row(&id, format!("/fleet/{id}"))
+            })
+            .collect()
+    }
+
+    fn visible_workspaces(frame: &Frame) -> Vec<String> {
+        frame
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+                let (_, workspace) = text.split_once("/fleet/")?;
+                Some(workspace.trim().into())
+            })
+            .collect()
+    }
+
+    let update = Arc::new(Mutex::new(Some(SessionMenuEntries {
+        rows: rows(),
+        preferred: None,
+    })));
+    let attached = Arc::default();
+    let mut manager = session_menu::SessionManagerLayer::new(
+        Box::new(RefreshingMenu {
+            update: Arc::clone(&update),
+            attached: Arc::clone(&attached),
+        }),
+        session_menu_registry().binding_catalog(),
+    );
+    let width = 68;
+    let height = 8;
+    let mut clicks = ClickTracker::default();
+    let mut event = |manager: &mut session_menu::SessionManagerLayer, event| {
+        manager.event(event, &mut clicks, width, height, 3).unwrap();
+    };
+    let frame = |manager: &mut session_menu::SessionManagerLayer| {
+        manager.frame(width, height, std::collections::HashMap::default(), false)
+    };
+
+    frame(&mut manager);
+    event(&mut manager, key(KeyCode::Char('/')).unwrap());
+    event(&mut manager, Event::Paste("fleet".into()));
+    event(&mut manager, key(KeyCode::Enter).unwrap());
+    event(&mut manager, key(KeyCode::End).unwrap());
+    event(&mut manager, key(KeyCode::Up).unwrap());
+    let before = visible_workspaces(&frame(&mut manager));
+    assert_ne!(before.first().map(String::as_str), Some("item-00"));
+    assert!(before.iter().any(|id| id == "item-10"));
+
+    event(&mut manager, key(KeyCode::Char('/')).unwrap());
+    event(&mut manager, Event::Paste("/item-00".into()));
+    let mut refreshed = rows();
+    refreshed.insert(0, row("inserted", "/fleet/inserted".into()));
+    refreshed[11].host = "new-host".into();
+    refreshed.insert(12, row("excluded", "/outside/sessions".into()));
+    *update.lock().unwrap() = Some(SessionMenuEntries {
+        rows: refreshed,
+        preferred: None,
+    });
+    assert_eq!(visible_workspaces(&frame(&mut manager)), ["item-00"]);
+
+    event(&mut manager, key(KeyCode::Esc).unwrap());
+    let restored = frame(&mut manager);
+    assert_eq!(visible_workspaces(&restored), before);
+    assert!(restored.status.contains("Filter: fleet"));
+    let spans = || restored.rows.iter().flat_map(|row| row.spans.iter());
+    assert!(spans().any(|span| span.text.contains("new-host")));
+    assert!(spans().any(|span| span.style.ends_with("ui.match") && span.text == "fleet"));
+    assert!(!spans().any(|span| span.text.contains("/outside/sessions")));
+
+    event(&mut manager, key(KeyCode::Char('a')).unwrap());
+    assert_eq!(attached.lock().unwrap().as_deref(), Some("item-10"));
 }
 
 #[test]
@@ -1540,6 +1660,7 @@ fn the_display_updates_a_view_row_from_the_session_delta() {
                 line_number: None,
                 id: "entry".into(),
                 text: "cached-one".into(),
+                matches: Vec::new(),
                 prefix: Vec::new(),
                 cells: Vec::new(),
                 style: String::new(),

@@ -18,7 +18,7 @@ fn registered_hooks_report_the_key_and_resulting_preview_selection() {
         CommandImplementation::Native,
     );
     registry.binding("text", "normal", &["l"], "text.move-right");
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     workbench.pages.open("files", json!({}));
     let subscription_id = workbench.pages.subscription().unwrap();
     workbench.pages.apply(ResourceUpdate {

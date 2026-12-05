@@ -16,7 +16,7 @@ use zess_remote::SshTarget;
 use zess_terminal::{
     ConnectionContext, ConnectionFactory, ConnectionPage, ConnectionTask, CrosstermTerminal,
     SessionMenu, SessionMenuAction, SessionMenuCommand, SessionMenuEntries, SessionMenuEntry,
-    SessionMenuLauncher, TerminalIo, run_session_manager,
+    SessionMenuEntryState, SessionMenuLauncher, TerminalIo, run_session_manager,
 };
 
 use crate::{
@@ -592,10 +592,16 @@ impl SessionMenu for SessionList {
                 name: session.name.clone(),
                 workspace: session.workspace.clone(),
                 host,
-                current: self.is_current(key, &session.session_id),
-                dirty: session.modified,
-                attached: session.attached,
-                stale,
+                state: match (stale, self.is_current(key, &session.session_id)) {
+                    (true, current) => SessionMenuEntryState::Cached { current },
+                    (false, true) => SessionMenuEntryState::Current {
+                        dirty: session.modified,
+                    },
+                    (false, false) => SessionMenuEntryState::Other {
+                        dirty: session.modified,
+                        attached: session.attached,
+                    },
+                },
             })
             .collect();
         Some(SessionMenuEntries { rows, preferred })

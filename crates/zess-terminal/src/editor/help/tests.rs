@@ -63,11 +63,11 @@ fn pinned_help_keeps_source_content_visible_when_focus_moves() {
         &catalog,
         &registry.keymap,
         CommandContext {
-            scopes: &["global", "text"],
+            scopes: &["global", "text"].map(|name| registry.identities().intern_scope(name)),
             buffer_kind: None,
             ..Default::default()
         },
-        "normal",
+        ModeId::NORMAL,
         "Text",
     );
     let mut frame = source();
@@ -116,11 +116,11 @@ fn help_refreshes_groups_and_bindings_for_its_original_context() {
         &registry.binding_catalog(),
         &registry.keymap,
         CommandContext {
-            scopes: &["global", "text"],
+            scopes: &["global", "text"].map(|name| registry.identities().intern_scope(name)),
             buffer_kind: None,
             ..Default::default()
         },
-        "normal",
+        ModeId::NORMAL,
         "Text",
     );
     registry.keymap.register_scope("text", "Local text");
@@ -166,11 +166,11 @@ fn scrolling_past_a_group_heading_keeps_its_label_above_the_bindings() {
         &registry.binding_catalog(),
         &registry.keymap,
         CommandContext {
-            scopes: &["global"],
+            scopes: &["global"].map(|name| registry.identities().intern_scope(name)),
             buffer_kind: None,
             ..Default::default()
         },
-        "normal",
+        ModeId::NORMAL,
         "Text",
     );
     help.command("data.goto-last", 11);
@@ -185,50 +185,6 @@ fn scrolling_past_a_group_heading_keeps_its_label_above_the_bindings() {
             .iter()
             .flat_map(|row| &row.spans)
             .any(|span| span.style == "selection" && span.text.trim_end().ends_with('z'))
-    );
-}
-
-#[test]
-fn an_invalid_filter_keeps_the_last_matching_help_rows() {
-    let registry = registry();
-    let mut help = Help::new(
-        &registry.binding_catalog(),
-        &registry.keymap,
-        CommandContext {
-            scopes: &["global", "text"],
-            buffer_kind: None,
-            ..Default::default()
-        },
-        "normal",
-        "Text",
-    );
-    help.filter(Query {
-        kind: QueryKind::Plain,
-        text: "REVISION".into(),
-    })
-    .unwrap();
-    assert!(
-        help.filter(Query {
-            kind: QueryKind::Regex,
-            text: "[".into()
-        })
-        .is_err()
-    );
-    let mut frame = source();
-    help.render(&mut frame, None);
-    assert_eq!(help.query().text, "REVISION");
-    assert_eq!(
-        &lines(&frame)[..2],
-        &["Help: Text · Filter: REVISION", "Document"]
-    );
-    assert_eq!(
-        frame.rows[2]
-            .spans
-            .iter()
-            .map(|span| span.text.as_str())
-            .collect::<String>()
-            .trim_end(),
-        "s, w                 Save revision"
     );
 }
 
@@ -249,11 +205,11 @@ fn help_highlights_filter_matches_within_the_selected_binding() {
         &registry.binding_catalog(),
         &registry.keymap,
         CommandContext {
-            scopes: &["text"],
+            scopes: &["text"].map(|name| registry.identities().intern_scope(name)),
             buffer_kind: None,
             ..Default::default()
         },
-        "normal",
+        ModeId::NORMAL,
         "Text",
     );
     for (kind, query, expected) in [
@@ -266,11 +222,15 @@ fn help_highlights_filter_matches_within_the_selected_binding() {
             vec!["s                    İ Save Save"],
         ),
     ] {
-        help.filter(Query {
-            kind,
-            text: query.into(),
-        })
+        let filter = Filter::compile(
+            &Query {
+                kind,
+                text: query.into(),
+            },
+            help.filter_case(),
+        )
         .unwrap();
+        help.set_filter(filter);
         let mut frame = source();
         help.render(&mut frame, None);
         let heading = &frame.rows[1].spans[0];
@@ -304,11 +264,11 @@ fn an_item_jump_selects_the_help_binding_with_the_typed_label() {
         &registry.binding_catalog(),
         &registry.keymap,
         CommandContext {
-            scopes: &["global", "text"],
+            scopes: &["global", "text"].map(|name| registry.identities().intern_scope(name)),
             buffer_kind: None,
             ..Default::default()
         },
-        "normal",
+        ModeId::NORMAL,
         "Text",
     );
     help.command("data.goto-word", 11);
@@ -348,11 +308,12 @@ fn selecting_all_help_bindings_excludes_group_headings() {
         &registry.binding_catalog(),
         &registry.keymap,
         CommandContext {
-            scopes: &["global", "text", "project/custom"],
+            scopes: &["global", "text", "project/custom"]
+                .map(|name| registry.identities().intern_scope(name)),
             buffer_kind: None,
             ..Default::default()
         },
-        "normal",
+        ModeId::NORMAL,
         "Text",
     );
     help.command("data.select-all", 11);

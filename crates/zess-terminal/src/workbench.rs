@@ -4,14 +4,17 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use zess_filter::QueryKind;
 use zess_git::DiffSide;
-use zess_plugin::{CommandCount, HostRequest, Navigation, PreviewArea};
+use zess_plugin::{
+    BindingCatalog, CommandCount, HostRequest, KeyScopeId, ModeId, Navigation, PreviewArea,
+};
+#[cfg(test)]
+use zess_protocol::resource::PageFilter;
 use zess_protocol::{
     BufferKind, CommandAction, CommandTarget, SessionSnapshot, ViewSelection, ViewSnapshot,
     bindings::BindingCommand,
     document::DocumentEvent,
     resource::{
-        FilterKind, PageCacheEntry, PageDocument, PageFilter, PageId, ResourceCacheInvalidation,
-        ResourceUpdate,
+        FilterKind, PageCacheEntry, PageDocument, PageId, ResourceCacheInvalidation, ResourceUpdate,
     },
     workspace_view::{
         Axis, Direction, DocumentLayer, DocumentPane, DocumentPanes, DocumentViewState, PanePages,
@@ -23,7 +26,7 @@ use zess_ui::{MouseEvent, MouseKind};
 
 use crate::{
     documents::{DocumentUpdate, Documents},
-    editor::{ClientEditor, ClientInput, KeyContext, PromptEvent},
+    editor::{ClientEditor, ClientInput, KeyContext, PromptEvent, filter::FilterEdit},
     pages::{PageMouseHit, Pages, live_diff::BASELINE_VIEW},
 };
 
@@ -86,7 +89,10 @@ impl From<DocumentPane> for TextTarget {
 
 enum PromptTarget {
     Text(TextTarget, TextPromptKind),
-    Filter(Option<PageFilter>),
+    Filter {
+        page: (PageId, u64),
+        edit: FilterEdit,
+    },
     WorkspaceSearch,
     Page {
         purpose: String,
@@ -178,6 +184,11 @@ pub(super) fn page_count_digit(name: &str) -> Option<u8> {
 }
 
 impl Workbench {
+    pub(super) fn set_catalog(&mut self, catalog: BindingCatalog) {
+        self.editor
+            .set_catalog(catalog, self.pages.identities().clone());
+    }
+
     pub(super) const fn set_terminal_focused(&mut self, focused: bool) -> bool {
         let unfocused = !focused;
         std::mem::replace(&mut self.terminal_unfocused, unfocused) != unfocused
@@ -267,140 +278,204 @@ impl Workbench {
         }
     }
 
-    fn key_context(&self, state: &SessionSnapshot) -> (Vec<String>, String) {
-        if let Some(draft) = &self.draft {
-            return (vec!["global".into(), "text".into()], draft.mode().into());
+    fn focused_filter_list(&self) -> Option<(PageId, u64)> {
+        if self.draft.is_some() || self.editor.help_focused() {
+            return None;
         }
+        let pages = if self.git_sidebar_focused() {
+            &self.git.as_ref().unwrap().pages
+        } else {
+            &self.pages
+        };
+        pages.filter_target_id(self.editor.catalog())
+    }
+
+    fn focused_pages_mut(&mut self) -> &mut Pages {
         if self.git_sidebar_focused() {
-            let mode = self.git.as_ref().unwrap().pages.mode().unwrap_or("normal");
+            &mut self.git.as_mut().unwrap().pages
+        } else {
+            &mut self.pages
+        }
+    }
+
+    fn key_context(&self, state: &SessionSnapshot) -> (Vec<KeyScopeId>, ModeId) {
+        let identities = self.pages.identities();
+        let scope_id = |name: &str| identities.intern_scope(name);
+        let mode_id = |name: &str| identities.intern_mode(name);
+        if let Some(draft) = &self.draft {
             return (
-                vec!["global".into(), "data".into(), "git-sidebar".into()],
-                mode.into(),
+                vec![scope_id("global"), scope_id("text")],
+                mode_id(draft.mode()),
             );
         }
+        if self.git_sidebar_focused() {
+            let mode = self
+                .git
+                .as_ref()
+                .unwrap()
+                .pages
+                .mode()
+                .unwrap_or(ModeId::NORMAL);
+            let mut scopes = vec![scope_id("global")];
+            if self.focused_filter_list().is_some() {
+                scopes.push(KeyScopeId::FILTER_LIST);
+            }
+            scopes.extend([scope_id("data"), scope_id("git-sidebar")]);
+            return (scopes, mode);
+        }
         if let Some((text, _)) = self.active_git_baseline() {
-            let mut scopes = vec!["global".into(), "text".into(), "git-diff-editor".into()];
+            let mut scopes = vec![
+                scope_id("global"),
+                scope_id("text"),
+                scope_id("git-diff-editor"),
+            ];
             if self.active_git_project() {
-                scopes.push("git-project-diff".into());
+                scopes.push(scope_id("git-project-diff"));
             }
             let mode = self
                 .git_project_selection_mode()
                 .unwrap_or_else(|| text.view(BASELINE_VIEW).mode());
-            return (scopes, mode.into());
+            return (scopes, mode_id(mode));
         }
         if let Some(pane) = self.pages.live_document() {
             return (
-                vec!["global".into(), "text".into(), "git-diff-editor".into()],
+                vec![
+                    scope_id("global"),
+                    scope_id("text"),
+                    scope_id("git-diff-editor"),
+                ],
                 self.documents
                     .mode(pane.buffer_id, pane.view_id)
-                    .unwrap_or("normal")
-                    .into(),
+                    .map_or(ModeId::NORMAL, mode_id),
             );
         }
         if let Some(scope) = self.pages.scope() {
             let kind = self.pages.kind().unwrap_or(scope);
-            let mut scopes = vec!["global".into()];
+            let mut scopes = vec![scope_id("global")];
             if kind == "preview-items" {
-                scopes.extend(["data".into(), "preview-source".into(), "preview".into()]);
+                scopes.extend([
+                    scope_id("data"),
+                    scope_id("preview-source"),
+                    scope_id("preview"),
+                ]);
             } else if kind == "diff-text" {
-                scopes.extend(["text".into(), "preview".into()]);
+                scopes.extend([scope_id("text"), scope_id("preview")]);
                 if scope != kind {
-                    scopes.push(scope.to_owned());
+                    scopes.push(scope_id(scope));
                 }
-                scopes.push(kind.to_owned());
-                return (scopes, self.pages.mode().unwrap_or("normal").into());
+                scopes.push(scope_id(kind));
+                return (scopes, self.pages.mode().unwrap_or(ModeId::NORMAL));
             } else if matches!(kind, "diff" | "preview" | "preview-rows") {
                 if kind == "preview" {
-                    scopes.push("text".into());
+                    scopes.push(scope_id("text"));
                 }
                 if kind != "diff" {
-                    scopes.push("preview-source".into());
+                    scopes.push(scope_id("preview-source"));
                 }
-                scopes.push("preview".into());
+                scopes.push(scope_id("preview"));
             } else {
-                scopes.push("data".into());
+                if self.focused_filter_list().is_some() {
+                    scopes.push(KeyScopeId::FILTER_LIST);
+                }
+                scopes.push(scope_id("data"));
             }
-            if scopes.last().is_none_or(|last| last != kind) {
-                scopes.push(kind.to_owned());
+            if scopes.last().is_none_or(|last| *last != scope_id(kind)) {
+                scopes.push(scope_id(kind));
             }
             if scope != kind {
-                scopes.push(scope.to_owned());
+                scopes.push(scope_id(scope));
             }
-            return (scopes, self.pages.mode().unwrap_or("normal").into());
+            return (scopes, self.pages.mode().unwrap_or(ModeId::NORMAL));
         }
         if let Some(pane) = self.active_document(state) {
             let mut scopes = state
                 .views
                 .iter()
                 .find(|view| view.buffer_id == pane.buffer_id)
-                .map(|view| view.key_scopes.clone())
+                .map(|view| {
+                    view.key_scopes
+                        .iter()
+                        .map(|name| scope_id(name))
+                        .collect::<Vec<_>>()
+                })
                 .filter(|scopes| !scopes.is_empty())
-                .unwrap_or_else(|| vec!["global".into(), "text".into()]);
+                .unwrap_or_else(|| vec![scope_id("global"), scope_id("text")]);
             if supports_definition(state, pane.buffer_id)
-                && let Some(index) = scopes.iter().position(|scope| scope == "text")
+                && let Some(index) = scopes.iter().position(|scope| *scope == scope_id("text"))
             {
-                scopes.insert(index + 1, zess_protocol::DEFINITION_KEY_SCOPE.into());
+                scopes.insert(index + 1, scope_id(zess_protocol::DEFINITION_KEY_SCOPE));
             }
             if self.active_git_comparison() {
-                scopes.push("git-diff-editor".into());
+                scopes.push(scope_id("git-diff-editor"));
                 if self.active_git_project() {
-                    scopes.push("git-project-diff".into());
+                    scopes.push(scope_id("git-project-diff"));
                 }
             } else if self.git_gutter_is_ready(pane, state) {
-                scopes.push("git-gutter".into());
+                scopes.push(scope_id("git-gutter"));
             }
             return (
                 scopes,
                 self.git_project_selection_mode()
                     .or_else(|| self.documents.mode(pane.buffer_id, pane.view_id))
-                    .unwrap_or("normal")
-                    .into(),
+                    .map_or(ModeId::NORMAL, mode_id),
             );
         }
         if state.prompt.is_none() && self.active_git_comparison() {
-            let mut scopes = vec!["global".into(), "text".into(), "git-diff-editor".into()];
+            let mut scopes = vec![
+                scope_id("global"),
+                scope_id("text"),
+                scope_id("git-diff-editor"),
+            ];
             if self.active_git_project() {
-                scopes.push("git-project-diff".into());
+                scopes.push(scope_id("git-project-diff"));
             }
             return (
                 scopes,
-                self.git_project_selection_mode().unwrap_or("normal").into(),
+                self.git_project_selection_mode()
+                    .map_or(ModeId::NORMAL, mode_id),
             );
         }
-        let scopes = host_view(state)
-            .map(|view| view.key_scopes.clone())
-            .unwrap_or_else(|| vec!["global".into()]);
+        let scopes = host_view(state).map_or_else(
+            || vec![scope_id("global")],
+            |view| {
+                view.key_scopes
+                    .iter()
+                    .map(|name| scope_id(name))
+                    .collect::<Vec<_>>()
+            },
+        );
         let mode = if state.prompt.is_some() {
-            "prompt"
+            ModeId::PROMPT
         } else {
-            host_view(state).map_or("normal", |view| view.mode.as_str())
+            host_view(state).map_or(ModeId::NORMAL, |view| mode_id(&view.mode))
         };
-        (scopes, mode.into())
+        (scopes, mode)
     }
 
-    fn git_operation_key_scopes(&self, state: &SessionSnapshot, scopes: &mut Vec<String>) {
+    fn git_operation_key_scopes(&self, state: &SessionSnapshot, scopes: &mut Vec<KeyScopeId>) {
+        let scope_id = |name: &str| self.pages.identities().intern_scope(name);
         if let Some(git) = self.git.as_ref().filter(|_| self.git_sidebar_focused()) {
             for (side, scope) in [
                 (DiffSide::Unstaged, "git-sidebar-unstaged"),
                 (DiffSide::Staged, "git-sidebar-staged"),
             ] {
                 if git.pages.git_sidebar_selection_has_changes(side) {
-                    scopes.push(scope.into());
+                    scopes.push(scope_id(scope));
                 }
             }
         } else if scopes
             .iter()
-            .any(|scope| matches!(scope.as_str(), "git-diff-editor" | "git-gutter"))
+            .any(|scope| *scope == scope_id("git-diff-editor") || *scope == scope_id("git-gutter"))
             && let Some(hunk) = self.git_cursor_hunk(state)
         {
             use git::CursorHunk;
             scopes.push(match hunk {
                 CursorHunk::Exact(DiffSide::Unstaged) if self.git_hunk_is_file_deletion() => {
-                    "git-hunk-deleted-file".into()
+                    scope_id("git-hunk-deleted-file")
                 }
-                CursorHunk::Exact(DiffSide::Unstaged) => "git-hunk-unstaged".into(),
-                CursorHunk::Exact(DiffSide::Staged) => "git-hunk-staged".into(),
-                CursorHunk::Overlap => "git-hunk-overlap".into(),
+                CursorHunk::Exact(DiffSide::Unstaged) => scope_id("git-hunk-unstaged"),
+                CursorHunk::Exact(DiffSide::Staged) => scope_id("git-hunk-staged"),
+                CursorHunk::Overlap => scope_id("git-hunk-overlap"),
             });
         }
     }
@@ -491,7 +566,40 @@ impl Workbench {
         }
     }
 
+    fn close_filter_prompt(&mut self) {
+        let Some(PromptTarget::Filter {
+            page: (page_id, _), ..
+        }) = self.prompt
+        else {
+            return;
+        };
+        if self.pages.active_page_id() == Some(page_id) {
+            self.pages.abort_filter();
+        } else if let Some(git) = &mut self.git
+            && git.pages.active_page_id() == Some(page_id)
+        {
+            git.pages.abort_filter();
+        } else if let Some(pages) = self
+            .other_pages
+            .values_mut()
+            .find(|pages| pages.active_page_id() == Some(page_id))
+        {
+            pages.abort_filter();
+        }
+        self.prompt = None;
+        self.editor.close_external_prompt();
+    }
+
+    fn reconcile_filter_prompt(&mut self) {
+        if let Some(PromptTarget::Filter { page, .. }) = self.prompt
+            && self.focused_filter_list() != Some(page)
+        {
+            self.close_filter_prompt();
+        }
+    }
+
     fn reconcile_text_prompt(&mut self, state: &SessionSnapshot) {
+        self.reconcile_filter_prompt();
         let Some(PromptTarget::Text(target, kind)) = self.prompt else {
             return;
         };
@@ -561,10 +669,12 @@ impl Workbench {
             self.host_document = None;
         }
         if let Some(panes) = &mut self.panes {
-            let replacement = host_text.map(|view| view.buffer_id).or(state
-                .workspace
-                .current
-                .filter(|buffer| documents.contains(buffer)));
+            let replacement = host_text.map(|view| view.buffer_id).or_else(|| {
+                state
+                    .workspace
+                    .current
+                    .filter(|buffer| documents.contains(buffer))
+            });
             if let Some(replacement) = replacement {
                 for pane in panes.panes() {
                     if !documents.contains(&pane.buffer_id) {
@@ -946,6 +1056,7 @@ impl Workbench {
         self.cancel_document_jump();
         self.documents.reconnect();
         self.pages.clear_cache();
+        self.close_filter_prompt();
         if matches!(
             self.prompt,
             Some(PromptTarget::Page {
@@ -1143,6 +1254,7 @@ impl Workbench {
             self.clipboard = Some((target, read));
         }
         if let Some(kind) = effect.prompt {
+            self.close_filter_prompt();
             self.prompt = Some(PromptTarget::Text(target, kind));
             self.editor.open_prompt(
                 kind.prompt_label().into(),
@@ -1217,25 +1329,21 @@ impl Workbench {
                     }
                 }
             }
-            PromptTarget::Filter(ref previous) => match event {
-                PromptEvent::Cancel => self.pages.filter(previous.clone()),
-                PromptEvent::Changed | PromptEvent::Submit => {
-                    if let Err(error) = zess_filter::Filter::compile(
-                        &zess_filter::Query {
-                            kind: query,
-                            text: text.clone(),
-                        },
-                        zess_filter::Case::Sensitive,
-                    ) {
-                        self.editor.set_prompt_error(error.to_string());
-                        return Ok(());
-                    }
-                    self.pages.filter((!text.is_empty()).then_some(PageFilter {
-                        kind: query_kind,
-                        text,
-                    }));
+            PromptTarget::Filter { page, ref edit } => {
+                if self.focused_filter_list() != Some(page) {
+                    self.close_filter_prompt();
+                    return Ok(());
                 }
-            },
+                let pages = if self.git_sidebar_focused() {
+                    &mut self.git.as_mut().unwrap().pages
+                } else {
+                    &mut self.pages
+                };
+                if self.editor.filter_prompt_event(edit, pages, event) {
+                    self.prompt = None;
+                }
+                return Ok(());
+            }
             PromptTarget::WorkspaceSearch => {
                 if matches!(event, PromptEvent::Submit) && !text.is_empty() {
                     if let Err(error) = zess_filter::Filter::compile_smart_regex(&text) {
@@ -1268,11 +1376,6 @@ impl Workbench {
                 }
             },
         }
-        if matches!(self.prompt, Some(PromptTarget::Filter(_)))
-            && !matches!(event, PromptEvent::Changed)
-        {
-            self.pages.set_mode("normal");
-        }
         if !matches!(event, PromptEvent::Changed) && self.submitted_prompt.is_none() {
             self.editor.reset_input();
             self.prompt = None;
@@ -1287,6 +1390,7 @@ impl Workbench {
         key_scope: Option<String>,
         confirmation: Option<String>,
     ) {
+        self.close_filter_prompt();
         let mut scopes = vec!["global".into(), "minibuffer".into()];
         if let Some(scope) = key_scope {
             scopes.push(scope);
@@ -1471,6 +1575,7 @@ impl Workbench {
         if let Some(git) = &mut self.git {
             effects.extend(git.pages.take_actions().into_iter().map(Effect::Command));
         }
+        self.reconcile_filter_prompt();
         Ok(())
     }
 
@@ -1726,6 +1831,20 @@ impl Workbench {
         if self.layer_command(name, effects)? {
             return Ok(());
         }
+        if name == "data.filter"
+            && let Some(page) = self.focused_filter_list()
+        {
+            self.close_filter_prompt();
+            self.cancel_git_project_hunk_jump();
+            self.page_count.clear();
+            let edit = FilterEdit::begin(self.focused_pages_mut());
+            self.editor.open_filter_prompt(&edit);
+            self.prompt = Some(PromptTarget::Filter { page, edit });
+            return Ok(());
+        }
+        if name == "data.filter" && (self.pages.scope().is_some() || self.git_sidebar_focused()) {
+            anyhow::bail!("the focused view does not support filtering items");
+        }
         if self.git_native_command(name, state, effects)? {
             return Ok(());
         }
@@ -1734,6 +1853,7 @@ impl Workbench {
             return Ok(());
         }
         if matches!(name, "workspace.search.open" | "workspace-search") {
+            self.close_filter_prompt();
             self.prompt = Some(PromptTarget::WorkspaceSearch);
             self.editor.open_prompt(
                 "workspace search:".into(),
@@ -1818,27 +1938,6 @@ impl Workbench {
                     result?,
                     effects,
                 );
-                return Ok(());
-            }
-            if name == "data.filter" {
-                let previous = self.pages.current_filter().cloned();
-                let (kind, text) =
-                    previous
-                        .as_ref()
-                        .map_or((QueryKind::Plain, String::new()), |f| {
-                            (
-                                match f.kind {
-                                    FilterKind::Plain => QueryKind::Plain,
-                                    FilterKind::Glob => QueryKind::Glob,
-                                    FilterKind::Regex => QueryKind::Regex,
-                                },
-                                f.text.clone(),
-                            )
-                        });
-                self.pages.set_mode("filter");
-                self.prompt = Some(PromptTarget::Filter(previous));
-                self.editor
-                    .open_prompt("filter".into(), text, vec!["global".into()], Some(kind));
                 return Ok(());
             }
             if self.pages.command(name, count) {
@@ -1955,11 +2054,7 @@ impl Workbench {
                 } else {
                     Axis::Horizontal
                 };
-                if matches!(self.prompt, Some(PromptTarget::Filter(_))) {
-                    self.pages.set_mode("normal");
-                    self.editor.reset_input();
-                    self.prompt = None;
-                }
+                self.close_filter_prompt();
                 ensure!(self.prompt.is_none(), "close the prompt before splitting");
                 self.cancel_active_command(state);
                 self.split_pane(axis, state)?;
@@ -2108,6 +2203,7 @@ impl Workbench {
     }
 
     fn apply_key(&mut self, key: &str, state: &SessionSnapshot, width: u16) -> Result<Vec<Effect>> {
+        self.reconcile_filter_prompt();
         let mut effects = Vec::new();
         self.clipboard = None;
         if self.submitted_prompt.is_some() {
@@ -2149,19 +2245,22 @@ impl Workbench {
                 );
                 return Ok(effects);
             }
-            let pages = if self.git_sidebar_focused() {
-                &mut self.git.as_mut().unwrap().pages
-            } else {
-                &mut self.pages
-            };
+            let sidebar_focused = self.git_sidebar_focused();
+            let pages = self.focused_pages_mut();
+            let previous = sidebar_focused
+                .then(|| pages.primary_item().map(str::to_owned))
+                .flatten();
             if pages.feed_key(key) {
+                if sidebar_focused && previous.as_deref() != pages.primary_item() {
+                    self.jump_git_project(state);
+                }
                 self.page_effects(state, &mut effects)?;
                 return Ok(effects);
             }
         }
         let (mut scopes, mode) = self.key_context(state);
         if !editor_focused
-            && matches!(mode.as_str(), "normal" | "select")
+            && matches!(mode, ModeId::NORMAL | ModeId::SELECT)
             && self.editor.git_operations_key(key)
         {
             self.git_operation_key_scopes(state, &mut scopes);
@@ -2171,8 +2270,8 @@ impl Workbench {
         let input = self.editor.handle_key(
             key,
             KeyContext {
-                scopes: &scopes.iter().map(String::as_str).collect::<Vec<_>>(),
-                mode: &mode,
+                scopes: &scopes,
+                mode,
                 command_buffer_kind: command_buffer_kind.as_deref(),
             },
             width,
@@ -2224,20 +2323,20 @@ impl Workbench {
                     if self.documents.is_reloading(pane.buffer_id) {
                         return Ok(effects);
                     }
-                    if matches!(mode.as_str(), "normal" | "select")
+                    if matches!(mode, ModeId::NORMAL | ModeId::SELECT)
                         && let Some(digit) = key.parse::<u8>().ok().filter(|n| *n < 10)
                     {
                         self.documents.edit(pane.buffer_id, pane.view_id, |b| {
                             b.push_command_count(pane.view_id, digit);
                             Ok(TextEffect::default())
                         })?;
-                    } else if mode == "insert" {
+                    } else if mode == ModeId::INSERT {
                         let effect = self.documents.input(pane.buffer_id, pane.view_id, key)?;
                         self.text_effect(pane, effect, &mut effects);
                     } else {
                         self.cancel_active_command(state);
                     }
-                } else if mode == "insert"
+                } else if mode == ModeId::INSERT
                     && let Some(effect) = self.pages.text_input(key)
                 {
                     self.text_effect(
@@ -2261,10 +2360,12 @@ impl Workbench {
             }
         }
         if !editor_focused && (self.editor.prompt_active() || self.editor.help_focused()) {
-            if self.editor.help_focused() {
-                self.pages.take_register();
+            let help_focused = self.editor.help_focused();
+            let pages = self.focused_pages_mut();
+            if help_focused {
+                pages.take_register();
             }
-            self.pages.focus_changed();
+            pages.focus_changed();
         }
         self.page_effects(state, &mut effects)?;
         Ok(effects)
@@ -2317,7 +2418,6 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         let (scopes, _) = self.key_context(state);
-        let scopes = scopes.iter().map(String::as_str).collect::<Vec<_>>();
         let command = self
             .editor
             .catalog()

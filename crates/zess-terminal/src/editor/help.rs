@@ -1,18 +1,17 @@
-use std::{borrow::Cow, ops::Range};
+use std::borrow::Cow;
 
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
-
-use zess_filter::{Case, CompileError, Filter, Query, QueryKind};
+use zess_filter::{Case, Filter, Query, QueryKind};
 use zess_plugin::{
-    BindingCatalog, CommandContext, CommandSurface, ItemSelection, Keymap,
+    BindingCatalog, CommandContext, CommandSurface, ItemSelection, KeyScopeId, Keymap, ModeId,
     command_menu::{filter_help_rows, help_rows},
 };
 use zess_ui::{
-    DisplayRow, Frame, FrameRow, ItemJump, JUMP_LABEL_STYLE, JumpInput, MATCH_STYLE, MouseEvent,
-    MouseKind, SELECTION_STYLE, ScrollMode, Span, clip_spans, fit, scroll_limit_with_margin,
+    DisplayRow, Frame, FrameRow, ItemJump, JUMP_LABEL_STYLE, JumpInput, MouseEvent, MouseKind,
+    SELECTION_STYLE, ScrollMode, Span, clip_spans, fit_matches, scroll_limit_with_margin,
     scroll_with_margin, skip_columns,
 };
+
+use super::filter::{FilterEdit, FilterTarget};
 
 #[cfg(test)]
 mod tests;
@@ -29,71 +28,23 @@ enum Presentation {
     Pinned { focused: bool },
 }
 
-fn fit_matches(text: &str, style: &str, width: usize, matches: Vec<Range<usize>>) -> Vec<Span> {
-    if matches.is_empty() {
-        return vec![Span {
-            base_style: None,
-            text: fit(text, width),
-            style: style.into(),
-        }];
-    }
-
-    let mut spans: Vec<Span> = Vec::new();
-    let mut matches = matches.into_iter().peekable();
-    let mut remaining = width;
-    for (start, grapheme) in text.grapheme_indices(true) {
-        if grapheme.chars().any(char::is_control) {
-            continue;
-        }
-        let size = grapheme.width();
-        if size > remaining {
-            break;
-        }
-
-        while matches.peek().is_some_and(|matched| matched.end <= start) {
-            matches.next();
-        }
-        let matched = matches
-            .peek()
-            .is_some_and(|matched| matched.start < start + grapheme.len());
-        let (span_style, base_style) = if matched {
-            (MATCH_STYLE, Some(style))
-        } else {
-            (style, None)
-        };
-        if let Some(last) = spans
-            .last_mut()
-            .filter(|span| span.style == span_style && span.base_style.as_deref() == base_style)
-        {
-            last.text.push_str(grapheme);
-        } else {
-            spans.push(Span {
-                base_style: base_style.map(str::to_owned),
-                text: grapheme.into(),
-                style: span_style.into(),
-            });
-        }
-        remaining -= size;
-    }
-    if remaining > 0 {
-        spans.push(Span {
-            base_style: None,
-            text: " ".repeat(remaining),
-            style: style.into(),
-        });
-    }
-    spans
+struct FilterCheckpoint {
+    selection: ItemSelection,
+    first: usize,
+    first_item: Option<(String, usize)>,
+    scroll_mode: ScrollMode,
 }
 
 pub(super) struct Help {
     title: String,
     source_surface: CommandSurface,
-    source_scopes: Vec<String>,
+    source_scopes: Vec<KeyScopeId>,
     source_buffer_kind: Option<String>,
-    source_mode: String,
+    source_mode: ModeId,
     source_rows: Vec<DisplayRow>,
     rows: Vec<DisplayRow>,
     filter: Filter,
+    filter_checkpoint: Option<FilterCheckpoint>,
     jump: Option<ItemJump>,
     selection: ItemSelection,
     selecting: bool,
@@ -107,22 +58,19 @@ impl Help {
         catalog: &BindingCatalog,
         keymap: &Keymap,
         context: CommandContext<'_>,
-        mode: &str,
+        mode: ModeId,
         title: &str,
     ) -> Self {
         let mut help = Self {
             title: format!("Help: {title}"),
             source_surface: context.surface,
-            source_scopes: context
-                .scopes
-                .iter()
-                .map(|scope| (*scope).to_owned())
-                .collect(),
+            source_scopes: context.scopes.to_vec(),
             source_buffer_kind: context.buffer_kind.map(str::to_owned),
-            source_mode: mode.to_owned(),
+            source_mode: mode,
             source_rows: Vec::new(),
             rows: Vec::new(),
             filter: Filter::default(),
+            filter_checkpoint: None,
             jump: None,
             selection: ItemSelection::default(),
             selecting: false,
@@ -157,20 +105,15 @@ impl Help {
     }
 
     pub(super) fn refresh(&mut self, catalog: &BindingCatalog, keymap: &Keymap) {
-        let scopes = self
-            .source_scopes
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
         self.source_rows = help_rows(
             &catalog.commands,
             keymap,
             CommandContext {
                 surface: self.source_surface,
-                scopes: &scopes,
+                scopes: &self.source_scopes,
                 buffer_kind: self.source_buffer_kind.as_deref(),
             },
-            &self.source_mode,
+            self.source_mode,
         );
 
         self.project_rows();
@@ -180,15 +123,9 @@ impl Help {
         self.filter.query()
     }
 
-    pub(super) fn filter(&mut self, query: Query) -> Result<(), CompileError> {
-        if &query != self.filter.query() {
-            self.filter = Filter::compile(&query, Case::Insensitive)?;
-            self.selection = ItemSelection::default();
-            self.scroll = 0;
-            self.scroll_mode = ScrollMode::FollowSelection;
-            self.project_rows();
-        }
-        Ok(())
+    pub(super) fn start_filter(&mut self, height: u16) -> FilterEdit {
+        self.scroll = self.first_row(height);
+        FilterEdit::begin(self)
     }
 
     pub(super) fn focused(&self) -> bool {
@@ -198,8 +135,12 @@ impl Help {
         }
     }
 
-    pub(super) fn mode(&self) -> &str {
-        if self.selecting { "select" } else { "normal" }
+    pub(super) const fn mode(&self) -> ModeId {
+        if self.selecting {
+            ModeId::SELECT
+        } else {
+            ModeId::NORMAL
+        }
     }
 
     fn top(&self, height: u16) -> usize {
@@ -498,7 +439,7 @@ impl Help {
                         )
                     })
             };
-            let mut spans = fit_matches(text, style, width, matches);
+            let mut spans = fit_matches(text, style, width, &matches);
             if let Some(label) = label {
                 skip_columns(&mut spans, 2);
                 spans.insert(
@@ -519,6 +460,56 @@ impl Help {
                 .jump
                 .as_ref()
                 .map_or_else(String::new, ItemJump::prompt);
+        }
+    }
+}
+
+impl FilterTarget for Help {
+    fn filter_case(&self) -> Case {
+        Case::Insensitive
+    }
+
+    fn begin_filter(&mut self) -> Query {
+        let first_item = self
+            .rows
+            .iter()
+            .skip(self.scroll)
+            .position(|row| !row.id.is_empty())
+            .map(|offset| (self.rows[self.scroll + offset].id.clone(), offset));
+        self.filter_checkpoint = Some(FilterCheckpoint {
+            selection: self.selection.clone(),
+            first: self.scroll,
+            first_item,
+            scroll_mode: self.scroll_mode,
+        });
+        self.query().clone()
+    }
+
+    fn set_filter(&mut self, filter: Filter) {
+        if filter.query() == self.query() {
+            return;
+        }
+        self.filter = filter;
+        self.selection = ItemSelection::default();
+        self.scroll = 0;
+        self.scroll_mode = ScrollMode::FollowSelection;
+        self.project_rows();
+    }
+
+    fn finish_filter(&mut self, restore: Option<Filter>) {
+        let checkpoint = self.filter_checkpoint.take();
+        if let (Some(filter), Some(checkpoint)) = (restore, checkpoint) {
+            self.filter = filter;
+            self.selection = checkpoint.selection;
+            self.project_rows();
+            self.scroll_mode = checkpoint.scroll_mode;
+            self.scroll = checkpoint
+                .first_item
+                .and_then(|(id, offset)| {
+                    let row = self.rows.iter().position(|row| row.id == id)?;
+                    Some(row.saturating_sub(offset))
+                })
+                .unwrap_or(checkpoint.first);
         }
     }
 }

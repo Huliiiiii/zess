@@ -66,7 +66,7 @@ fn a_mode_change_does_not_consume_the_first_inserted_character_as_an_old_prefix(
     let mut session = fixture.session(&[]);
     session.input("g");
     session
-        .set_mode(session.client_state.focus, "insert")
+        .set_mode(session.client_state.focus, ModeId::INSERT)
         .unwrap();
     assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
     session.input("x");
@@ -81,12 +81,12 @@ fn a_count_in_another_mode_cannot_restore_a_previous_modes_prefix() {
     let mut session = fixture.session(&[path]);
     session.input("g");
     session
-        .set_mode(session.client_state.focus, "select")
+        .set_mode(session.client_state.focus, ModeId::SELECT)
         .unwrap();
     session.input("2");
     assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
     session
-        .set_mode(session.client_state.focus, "normal")
+        .set_mode(session.client_state.focus, ModeId::NORMAL)
         .unwrap();
     session.input("e");
     assert_eq!(

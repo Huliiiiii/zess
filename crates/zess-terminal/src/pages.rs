@@ -9,7 +9,8 @@ use std::{
 use serde_json::{Value, json};
 use zess_git::{DiffSide, IndexSnapshot};
 use zess_plugin::{
-    HostRequest, ItemNavigation, ItemSelection, Navigation, PageNavigationSource, StatusConfig,
+    HostRequest, IdentityRegistry, ItemNavigation, ItemSelection, ItemSourceRevision, ModeId,
+    Navigation, PageCachePolicy, PageNavigationSource, StatusConfig,
 };
 use zess_protocol::{
     ClientMessage, CommandAction, CommandTarget,
@@ -31,6 +32,7 @@ use crate::{documents::Documents, statusline::Statuslines};
 
 mod cache;
 mod files;
+mod filter;
 pub(crate) mod live_diff;
 mod presentation;
 mod project_symbols;
@@ -38,6 +40,8 @@ mod render_cache;
 #[cfg(test)]
 mod tests;
 use files::{DirectoryCache, FileRows, FileRowsUpdate};
+pub(crate) use filter::ItemAnchors;
+use filter::PageFilterEdit;
 pub(crate) use presentation::item_rows;
 use presentation::{PreviewSource, Previews};
 use project_symbols::ProjectSymbols;
@@ -57,6 +61,7 @@ struct PageSubscription {
     id: u64,
     // An active page gets a new transport ID after reconnect.
     first_id: u64,
+    item_source_revision: Option<ItemSourceRevision>,
     patch_revision: Option<u64>,
     source_navigation: Option<PendingSourceNavigation>,
 }
@@ -80,8 +85,10 @@ enum PreviewFocus {
 }
 
 struct Page {
-    position: PagePosition,
+    position: PagePosition<ModeId>,
+    identities: IdentityRegistry,
     display: Display,
+    cache_policy: PageCachePolicy,
     file_rows: FileRows,
     columns: RowColumns,
     item_count: usize,
@@ -95,6 +102,8 @@ struct Page {
     visible_rows: Option<PageCacheEntry>,
     subscription: Option<PageSubscription>,
     project_symbols: Option<ProjectSymbols>,
+    filter_edit: Option<PageFilterEdit>,
+    pending_filter_anchors: Option<ItemAnchors>,
     local: bool,
     generation: u64,
     preview_focus: PreviewFocus,
@@ -107,7 +116,12 @@ struct Page {
 }
 
 impl Page {
-    fn new(page_id: PageId, source: PageSource, source_buffer: Option<u64>) -> Self {
+    fn new(
+        page_id: PageId,
+        source: PageSource,
+        source_buffer: Option<u64>,
+        identities: IdentityRegistry,
+    ) -> Self {
         let display = Display {
             title: match source.kind.as_str() {
                 "files" => "Files".into(),
@@ -125,11 +139,13 @@ impl Page {
                 selection: ItemSelection::default(),
                 scroll: 0,
                 horizontal_scroll: 0,
-                mode: "normal".into(),
+                mode: ModeId::NORMAL,
                 filter: None,
                 preview: None,
             },
+            identities,
             display,
+            cache_policy: PageCachePolicy::default(),
             file_rows: FileRows::default(),
             columns: RowColumns::default(),
             item_count: 0,
@@ -143,6 +159,8 @@ impl Page {
             visible_rows: None,
             subscription: None,
             project_symbols: None,
+            filter_edit: None,
+            pending_filter_anchors: None,
             local: false,
             generation: 0,
             preview_focus: PreviewFocus::Automatic,
@@ -176,6 +194,10 @@ impl Page {
         PageCommandInput {
             generation: self.generation,
             selection: self.position.selection.clone(),
+            item_source_revision: self
+                .subscription
+                .as_ref()
+                .and_then(|subscription| subscription.item_source_revision),
             register,
         }
     }
@@ -269,7 +291,7 @@ impl Page {
             generation: self.generation,
             selection: self.verified_file_selection().clone(),
             register: self.register,
-            mode: self.position.mode.clone(),
+            mode: self.identities.mode_name(self.position.mode).to_string(),
             filter: self.position.filter.clone(),
             source_buffer: self.position.source_buffer,
             width: if self.previews.snapshot().is_some() {
@@ -295,7 +317,7 @@ impl Page {
             return false;
         };
         let selection = &mut self.position.selection;
-        if extend || self.position.mode == "select" {
+        if extend || self.position.mode == ModeId::SELECT {
             let anchor = self
                 .display
                 .rows
@@ -324,6 +346,7 @@ impl Page {
         focused: bool,
     ) -> Option<ClientMessage> {
         if let ResourceEvent::Select { navigation } = &event {
+            self.pending_filter_anchors = None;
             self.preview_selection_pending();
             if self.defer_file_selection(*navigation) {
                 if let Some(subscription) = &mut self.subscription {
@@ -359,7 +382,7 @@ impl Page {
                 });
             }
             _ if event.supersedes_source_navigation()
-                && self.position.source.kind != "git-sidebar" =>
+                && self.position.source.kind.as_str() != "git-sidebar" =>
             {
                 subscription.source_navigation = None;
             }
@@ -411,7 +434,7 @@ impl Page {
         } else {
             let sidebar_rows_changed = !rows_unchanged
                 && output.display.is_some()
-                && self.position.source.kind == "git-sidebar";
+                && self.position.source.kind.as_str() == "git-sidebar";
             let previous_sidebar_row = if sidebar_rows_changed
                 && let Some(id) = self.position.selection.primary.as_ref()
             {
@@ -437,6 +460,11 @@ impl Page {
                     display.rows = std::mem::take(&mut self.display.rows);
                 }
                 self.display = display;
+                let subscription = self
+                    .subscription
+                    .as_mut()
+                    .expect("page projections belong to an active subscription");
+                subscription.item_source_revision = output.item_source_revision;
                 if measure {
                     self.measure_display();
                 }
@@ -450,7 +478,7 @@ impl Page {
                     if self.is_git() {
                         self.preview_selection_pending();
                     }
-                    if self.position.source.kind != "git-sidebar" {
+                    if self.position.source.kind.as_str() != "git-sidebar" {
                         self.subscription.as_mut().unwrap().source_navigation = None;
                     }
                     if matches!(self.preview_focus, PreviewFocus::Requested(generation) if generation == update.generation)
@@ -480,16 +508,18 @@ impl Page {
     fn snapshot(&self) -> PagePosition {
         let mut position = self.position.clone();
         position.preview = self.previews.snapshot().or(position.preview);
-        position
+        self.save_filter_position(&mut position);
+        position.map_mode(|mode| self.identities.mode_name(mode).to_string())
     }
 
-    fn restore(position: PagePosition, workspace: &str) -> Self {
+    fn restore(position: PagePosition, workspace: &str, identities: &IdentityRegistry) -> Self {
         let mut page = Self::new(
             position.page_id,
             position.source.clone(),
             position.source_buffer,
+            identities.clone(),
         );
-        page.position = position;
+        page.position = position.map_mode(|name| identities.intern_mode(&name));
         page.previews.set_root(workspace);
         page
     }
@@ -497,6 +527,7 @@ impl Page {
 
 #[derive(Default)]
 struct PageTransport {
+    identities: IdentityRegistry,
     context_epoch: Cell<u64>,
     page_watermarks: RefCell<BTreeMap<u64, u64>>,
     subscription: Cell<u64>,
@@ -574,11 +605,9 @@ pub(crate) struct GitSidebarItems {
 
 impl Pages {
     fn request_live_diff(&mut self, explicit: bool) -> bool {
-        let Some(page) = self
-            .stack
-            .last_mut()
-            .filter(|page| page.position.source.kind == "git" && page.subscription.is_some())
-        else {
+        let Some(page) = self.stack.last_mut().filter(|page| {
+            page.position.source.kind.as_str() == "git" && page.subscription.is_some()
+        }) else {
             return false;
         };
         if explicit
@@ -809,6 +838,7 @@ impl Pages {
                 argument: Value::Null,
             },
             None,
+            pages.identities().clone(),
         );
         page.local = true;
         page.display.title = title.into();
@@ -933,6 +963,10 @@ impl Pages {
         page.measure_display();
     }
 
+    pub(crate) fn identities(&self) -> &IdentityRegistry {
+        &self.transport.identities
+    }
+
     pub(crate) fn sibling(&self) -> Self {
         Self {
             transport: self.transport.clone(),
@@ -1030,9 +1064,6 @@ impl Pages {
         kind: &str,
         event: &str,
     ) {
-        if kind != "files" {
-            return;
-        }
         let CommandTarget::Page {
             subscription_id,
             input,
@@ -1041,7 +1072,9 @@ impl Pages {
             return;
         };
         let Some(page) = self.stack.last_mut().filter(|page| {
-            page.subscription_id() == Some(*subscription_id) && page.previews.scope().is_none()
+            page.subscription_id() == Some(*subscription_id)
+                && page.position.source.kind.as_str() == kind
+                && page.previews.scope().is_none()
         }) else {
             return;
         };
@@ -1167,7 +1200,11 @@ impl Pages {
             .stack
             .last()
             .filter(|page| page.subscription.is_some())?;
-        Some(page.previews.scope().unwrap_or(&page.position.source.kind))
+        Some(
+            page.previews
+                .scope()
+                .unwrap_or(page.position.source.kind.as_str()),
+        )
     }
 
     pub(crate) fn kind(&self) -> Option<&str> {
@@ -1175,28 +1212,31 @@ impl Pages {
             .stack
             .last()
             .filter(|page| page.subscription.is_some())?;
-        Some(page.previews.kind().unwrap_or(&page.position.source.kind))
+        Some(
+            page.previews
+                .kind()
+                .unwrap_or(page.position.source.kind.as_str()),
+        )
     }
 
-    pub(crate) fn mode(&self) -> Option<&str> {
-        self.stack
-            .last()
-            .filter(|page| page.ready())
-            .map(|page| page.previews.mode().unwrap_or(page.position.mode.as_str()))
+    pub(crate) fn mode(&self) -> Option<ModeId> {
+        self.stack.last().filter(|page| page.ready()).map(|page| {
+            page.previews.mode().map_or(page.position.mode, |name| {
+                self.identities().intern_mode(name)
+            })
+        })
     }
 
     pub(crate) fn allow_preview_focus(&mut self, kind: &str, event: &str) {
-        if kind == "files"
+        if let Some(page) = self.stack.last_mut()
+            && page.position.source.kind.as_str() == kind
+            && page.cache_policy == PageCachePolicy::FileTree
             && matches!(event, "find" | "toggle_ignored")
-            && let Some(page) = self
-                .stack
-                .last_mut()
-                .filter(|page| page.position.source.kind == kind)
         {
             page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
         }
         if let Some(page) = self.stack.last_mut()
-            && page.position.source.kind == kind
+            && page.position.source.kind.as_str() == kind
             && (event == "preview"
                 || (event == "open" && matches!(kind, "git" | "git-commit-files")))
         {
@@ -1232,6 +1272,7 @@ impl Pages {
         page.subscription = Some(PageSubscription {
             id: subscription_id,
             first_id,
+            item_source_revision: None,
             patch_revision: None,
             source_navigation: None,
         });
@@ -1277,6 +1318,7 @@ impl Pages {
             display: source.display.clone(),
             columns: source.columns.clone(),
             item_count: source.item_count,
+            cache_policy: source.cache_policy,
             project_symbols: source.project_symbols.clone(),
             options: source.options.clone(),
             previews: source.previews.split()?,
@@ -1287,6 +1329,7 @@ impl Pages {
                 page_id,
                 source.position.source.clone(),
                 source.position.source_buffer,
+                self.identities().clone(),
             )
         });
         pages.subscribe();
@@ -1315,10 +1358,12 @@ impl Pages {
     }
 
     pub(crate) fn reconnect(&mut self) {
+        self.abort_filter();
         self.subscribe();
     }
 
     fn release(&mut self, discard: bool) {
+        self.abort_filter();
         if let Some(page) = self.stack.last_mut() {
             page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
             let subscription = page.subscription.take();
@@ -1432,7 +1477,12 @@ impl Pages {
         }) {
             self.cached.remove(index)
         } else {
-            Page::new(self.transport.allocate_page(), source, source_buffer)
+            Page::new(
+                self.transport.allocate_page(),
+                source,
+                source_buffer,
+                self.identities().clone(),
+            )
         };
         page.position.source_buffer = source_buffer;
         page.previews.set_root(&self.workspace);
@@ -1498,10 +1548,10 @@ impl Pages {
         source: Option<&PageNavigationSource>,
     ) {
         let Some(source) = source else {
-            if !self
+            if self
                 .stack
                 .last()
-                .is_some_and(|page| page.position.source.kind == kind)
+                .is_none_or(|page| page.position.source.kind.as_str() != kind)
             {
                 self.release(false);
                 self.cached.extend(self.stack.pop());
@@ -1509,10 +1559,10 @@ impl Pages {
             }
             return;
         };
-        if !self
+        if self
             .stack
             .last()
-            .is_some_and(|page| page.position.source.kind == source.kind)
+            .is_none_or(|page| page.position.source.kind.as_str() != source.kind)
         {
             self.effects.push(HostRequest::Message {
                 text: format!("command requires a {} buffer", source.kind),
@@ -1525,7 +1575,7 @@ impl Pages {
         let root = self
             .stack
             .iter()
-            .rposition(|page| page.position.source.kind == source.tab_kind)
+            .rposition(|page| page.position.source.kind.as_str() == source.tab_kind)
             .unwrap_or(self.stack.len() - 1);
         let parent = root
             .checked_sub(1)
@@ -1553,7 +1603,7 @@ impl Pages {
     fn update(&mut self, event: ResourceEvent) {
         if matches!(event, ResourceEvent::Refresh)
             && let Some(page) = self.stack.last_mut()
-            && page.position.source.kind == "files"
+            && page.cache_policy == PageCachePolicy::FileTree
         {
             self.transport.file_cache.borrow_mut().clear();
             page.revalidate_file_rows();
@@ -1664,23 +1714,12 @@ impl Pages {
         self.stack.last()?.position.filter.as_ref()
     }
 
-    pub(crate) fn set_mode(&mut self, mode: &str) {
+    pub(crate) fn set_mode(&mut self, mode: ModeId) {
         if let Some(page) = self.stack.last_mut()
             && page.position.mode != mode
         {
-            page.position.mode = mode.into();
+            page.position.mode = mode;
             self.update(ResourceEvent::ModeChanged);
-        }
-    }
-
-    pub(crate) fn filter(&mut self, filter: Option<PageFilter>) {
-        if let Some(page) = self.stack.last_mut() {
-            if page.project_symbols.is_some() {
-                self.filter_project_symbols(filter);
-                return;
-            }
-            page.position.filter = filter;
-            self.update(ResourceEvent::FilterChanged);
         }
     }
 
@@ -1894,13 +1933,15 @@ impl Pages {
                 if name == "preview.return" {
                     return true;
                 }
-                if page.position.mode == "normal" && page.position.selection.selected.len() <= 1 {
+                if page.position.mode == ModeId::NORMAL
+                    && page.position.selection.selected.len() <= 1
+                {
                     if page.local {
                         return true;
                     }
                     return self.close(false);
                 }
-                page.position.mode = "normal".into();
+                page.position.mode = ModeId::NORMAL;
                 let primary = page.position.selection.primary.clone();
                 page.position.selection = ItemSelection {
                     selected: primary.iter().cloned().collect(),
@@ -1911,12 +1952,11 @@ impl Pages {
                 return true;
             }
             "data.select-mode" => {
-                page.position.mode = if page.position.mode == "select" {
-                    "normal"
+                page.position.mode = if page.position.mode == ModeId::SELECT {
+                    ModeId::NORMAL
                 } else {
-                    "select"
-                }
-                .into();
+                    ModeId::SELECT
+                };
                 page.position
                     .selection
                     .anchor
@@ -1931,7 +1971,7 @@ impl Pages {
                     .selection
                     .anchor
                     .clone_from(&page.position.selection.primary);
-                page.position.mode = "normal".into();
+                page.position.mode = ModeId::NORMAL;
                 self.update(ResourceEvent::ModeChanged);
                 return true;
             }
@@ -2142,34 +2182,37 @@ impl Pages {
             };
         }
         let current_projection = page.generation == update.generation;
-        let show_preview = current_projection && !page.has_deferred_file_selection();
+        let mut show_preview = false;
         let mut retry_rows = false;
         let mut deferred_selection = None;
-        let mut settled_empty_files = false;
+        let mut settled_empty_file_rows = false;
         if current_projection {
             let mut rows_unchanged = false;
             let mut cache = self.transport.render_cache.borrow_mut();
-            if update
-                .metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata.options != page.options)
-            {
-                page.forget_cached_projections(&mut cache);
-            }
-            if page.position.source.kind == "files"
-                && update.metadata.as_ref().is_some_and(|metadata| {
-                    metadata.options["git-status"] != page.options["git-status"]
-                })
-            {
-                self.transport
-                    .file_cache
-                    .borrow_mut()
-                    .forget_page(page.position.page_id);
-                if update.output.display.is_none() {
-                    page.revalidate_file_rows();
-                    retry_rows = true;
+            if let Some(metadata) = &update.metadata {
+                let policy_changed = metadata.cache_policy != page.cache_policy;
+                let options_changed = metadata.options != page.options;
+                if policy_changed || options_changed {
+                    page.forget_cached_projections(&mut cache);
+                }
+                if policy_changed
+                    || (page.cache_policy == PageCachePolicy::FileTree && options_changed)
+                {
+                    self.transport
+                        .file_cache
+                        .borrow_mut()
+                        .forget_page(page.position.page_id);
+                    if policy_changed {
+                        page.cache_policy = metadata.cache_policy;
+                        page.file_rows = FileRows::Untracked;
+                    }
+                    if update.output.display.is_none() {
+                        page.revalidate_file_rows();
+                        retry_rows = true;
+                    }
                 }
             }
+            show_preview = !page.has_deferred_file_selection();
             if let Some(display) = &mut update.output.display {
                 if let Some(rows) = update.cache.rows.take() {
                     match cache.fill_rows(page, display, rows) {
@@ -2189,7 +2232,7 @@ impl Pages {
                 FileRowsUpdate::Missing => retry_rows = true,
                 FileRowsUpdate::Selection(navigation) => deferred_selection = Some(navigation),
             }
-            settled_empty_files = page.position.source.kind == "files"
+            settled_empty_file_rows = page.cache_policy == PageCachePolicy::FileTree
                 && !retry_rows
                 && update
                     .output
@@ -2201,7 +2244,20 @@ impl Pages {
                     .selection
                     .as_ref()
                     .is_some_and(|selection| selection.primary.is_none());
+            let restoring_filter = !retry_rows
+                && update
+                    .output
+                    .display
+                    .as_ref()
+                    .is_some_and(|display| !display.loading);
             page.apply_projection(&mut update, self.height, rows_unchanged);
+            if restoring_filter
+                && let Some(anchors) = page.pending_filter_anchors.take()
+                && page.restore_item_anchors(anchors, self.height)
+            {
+                deferred_selection = Some(ItemNavigation::Jump);
+                show_preview = false;
+            }
         }
         if !show_preview {
             // Preserve one-time effects even when the projection refers to an older selection.
@@ -2225,7 +2281,7 @@ impl Pages {
             )
         });
         let mut preview = show_preview.then(|| update.cache.preview.take()).flatten();
-        if settled_empty_files && last_preview.is_none() && preview.is_none() {
+        if settled_empty_file_rows && last_preview.is_none() && preview.is_none() {
             page.visible_preview = None;
             page.previews.clear_file_preview();
         }
@@ -2271,7 +2327,7 @@ impl Pages {
                     let focus = focus && page.can_focus_preview(update.generation);
                     let loading = panes.iter().any(|pane| pane.loading());
                     let has_selected_preview = page.has_selected_preview(self.width, self.height);
-                    if loading && page.position.source.kind == "git" {
+                    if loading && page.position.source.kind.as_str() == "git" {
                         if page.previews.retains_stale_content() {
                             page.previews.set_pending_layout(panes, layout);
                         } else if page.preview_primary != page.position.selection.primary {
@@ -2317,7 +2373,9 @@ impl Pages {
                 HostRequest::ConfigurePreview { header, key_scope } => {
                     page.previews.configure(header, key_scope)
                 }
-                HostRequest::SetMode { mode } => page.position.mode = mode,
+                HostRequest::SetMode { mode } => {
+                    page.position.mode = page.identities.intern_mode(&mode)
+                }
                 HostRequest::Schedule { .. } => {}
                 request => {
                     if !self.request(&request, 1) {
@@ -2538,12 +2596,12 @@ impl Pages {
         self.stack = workspace
             .stack
             .into_iter()
-            .map(|position| Page::restore(position, &self.workspace))
+            .map(|position| Page::restore(position, &self.workspace, &self.transport.identities))
             .collect();
         self.cached = workspace
             .cached
             .into_iter()
-            .map(|position| Page::restore(position, &self.workspace))
+            .map(|position| Page::restore(position, &self.workspace, &self.transport.identities))
             .collect();
         self.inactive_tabs = workspace
             .inactive_tabs
@@ -2554,7 +2612,9 @@ impl Pages {
                     (tab.parent, tab.group, tab.tab),
                     tab.stack
                         .into_iter()
-                        .map(|position| Page::restore(position, &self.workspace))
+                        .map(|position| {
+                            Page::restore(position, &self.workspace, &self.transport.identities)
+                        })
                         .collect(),
                 )
             })

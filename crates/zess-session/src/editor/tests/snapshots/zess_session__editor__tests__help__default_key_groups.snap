@@ -104,10 +104,6 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     ",                    Keep primary selection"
   ],
   [
-    "/",
-    "/                    Filter items"
-  ],
-  [
     "?",
     "?                    Show buffer keys"
   ],
@@ -154,6 +150,14 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   [
     "x",
     "x                    Extend selection down"
+  ],
+  [
+    "",
+    "List filtering"
+  ],
+  [
+    "/",
+    "/                    Filter items"
   ],
   [
     "",

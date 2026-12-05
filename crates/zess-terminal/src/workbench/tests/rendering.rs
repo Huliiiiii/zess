@@ -102,7 +102,7 @@ fn status_config() -> StatusConfig {
 fn set_status_config(workbench: &mut Workbench, status: StatusConfig) {
     let mut catalog = BindingCatalog::default();
     catalog.status = status;
-    workbench.editor.set_catalog(catalog);
+    workbench.set_catalog(catalog);
 }
 
 fn publish_page(
@@ -121,6 +121,7 @@ fn publish_page(
                 generation: 0,
                 document_scoped: false,
                 metadata: Some(PageMetadata {
+                    cache_policy: zess_plugin::PageCachePolicy::Rows,
                     view_id: 1000 + subscription_id,
                     buffer_id: 2000 + subscription_id,
                     options: Value::Null,
@@ -273,7 +274,7 @@ fn a_configured_document_statusline_fits_the_pane_and_can_be_hidden() {
 fn a_failed_status_formatter_keeps_the_last_line_with_the_current_pane_background() {
     let (mut workbench, mut state) = document();
     state.text_options = json!({"statusline": "custom"});
-    workbench.editor.set_catalog(BindingCatalog::default());
+    workbench.set_catalog(BindingCatalog::default());
     workbench.render(&state, 80, 10).unwrap();
     let requests = workbench.statuslines.requests();
     let [ClientMessage::FormatStatusline { id, name, context }] = requests.as_slice() else {
@@ -564,7 +565,7 @@ fn text_object_hints_follow_pending_input_in_documents_and_preview_text() {
             );
             registry.binding("text", "normal", &["m", key], command);
         }
-        workbench.editor.set_catalog(registry.binding_catalog());
+        workbench.set_catalog(registry.binding_catalog());
         if preview {
             workbench.pages.open("files", json!({}));
             publish_page(
@@ -664,7 +665,7 @@ fn a_git_yank_submitted_through_the_command_prompt_uses_the_selected_register_on
         );
         registry.binding(scope, mode, &[key], command);
     }
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
 
     for (keys, expected) in [
         (&["\"", "*"][..], Some('*')),

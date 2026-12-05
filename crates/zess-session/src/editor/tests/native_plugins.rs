@@ -234,6 +234,7 @@ fn files_save_reports_partial_failure_and_retries_pending_page_operations() {
         let input = PageCommandInput {
             generation: 1,
             selection: zess_plugin::ItemSelection::default(),
+            item_source_revision: None,
             register: None,
         };
         session.handle_resource(ResourceRequest::Subscribe {

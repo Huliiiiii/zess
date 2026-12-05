@@ -49,8 +49,8 @@ fn send(editor: &mut ClientEditor, key: &str) -> ClientInput {
         .handle_key(
             key,
             KeyContext {
-                scopes: &["global", "text"],
-                mode: "normal",
+                scopes: &["global", "text"].map(|name| editor.identities.intern_scope(name)),
+                mode: ModeId::NORMAL,
                 command_buffer_kind: None,
             },
             60,
@@ -78,8 +78,8 @@ fn frame_at_width(editor: &ClientEditor, width: u16) -> Frame {
     editor.render(
         &mut frame,
         &KeyContext {
-            scopes: &["global", "text"],
-            mode: "normal",
+            scopes: &["global", "text"].map(|name| editor.identities.intern_scope(name)),
+            mode: ModeId::NORMAL,
             command_buffer_kind: None,
         },
     );
@@ -112,7 +112,7 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
     );
     registry.command_alias("git-diff.focus-other-side", "git.diff.focus-other-side");
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
 
     send(&mut editor, ":");
     editor.paste("the");
@@ -126,8 +126,8 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
         .handle_key(
             "Enter",
             KeyContext {
-                scopes: &["global", "text"],
-                mode: "normal",
+                scopes: &["global", "text"].map(|name| editor.identities.intern_scope(name)),
+                mode: ModeId::NORMAL,
                 command_buffer_kind: None,
             },
             60,
@@ -167,13 +167,14 @@ fn session_manager_excludes_workspace_commands_from_completion_and_submit() {
         CommandImplementation::External(()),
     );
     let mut editor = ClientEditor::session_manager();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
     let key = |editor: &mut ClientEditor, key| {
         editor.handle_key(
             key,
             KeyContext {
-                scopes: &["global", "data", "session-manager"],
-                mode: "normal",
+                scopes: &["global", "data", "session-manager"]
+                    .map(|name| editor.identities.intern_scope(name)),
+                mode: ModeId::NORMAL,
                 command_buffer_kind: None,
             },
             60,
@@ -213,14 +214,15 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
         );
     }
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
     let key = |editor: &mut ClientEditor, key| {
         editor
             .handle_key(
                 key,
                 KeyContext {
-                    scopes: &["global", "data", "git"],
-                    mode: "normal",
+                    scopes: &["global", "data", "git"]
+                        .map(|name| editor.identities.intern_scope(name)),
+                    mode: ModeId::NORMAL,
                     command_buffer_kind: Some("git"),
                 },
                 60,
@@ -266,15 +268,15 @@ fn an_exact_alias_reports_its_required_buffer_when_unavailable() {
     registry.buffer_command("files.open", "Open source file", "files", "open");
     registry.register_command_alias("al", "files.open");
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
     assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
     assert!(editor.paste("al"));
     let error = editor
         .handle_key(
             "Enter",
             KeyContext {
-                scopes: &["global", "text"],
-                mode: "normal",
+                scopes: &["global", "text"].map(|name| editor.identities.intern_scope(name)),
+                mode: ModeId::NORMAL,
                 command_buffer_kind: None,
             },
             60,
@@ -285,7 +287,7 @@ fn an_exact_alias_reports_its_required_buffer_when_unavailable() {
     assert_eq!(error.to_string(), "command requires a files buffer (al)");
 }
 
-fn editor_with_help() -> ClientEditor {
+fn help_registry() -> Registry<()> {
     let mut registry = commands();
     registry.keymap.register_scope("global", "Everywhere");
     registry.keymap.register_scope("text", "Document");
@@ -293,7 +295,8 @@ fn editor_with_help() -> ClientEditor {
         ("global", "normal", "F1", "help"),
         ("global", "normal", "C-k", "focus-up"),
         ("text", "normal", "s", "save"),
-        ("data", "normal", "/", "data.filter"),
+        ("filter-list", "normal", "/", "data.filter"),
+        ("data", "normal", "G", "data.goto-last"),
         ("help", "normal", "p", "help.pin"),
         ("global", "prompt", "C-u", "prompt.clear"),
         ("global", "prompt", "A-r", "prompt.toggle-regex"),
@@ -308,8 +311,12 @@ fn editor_with_help() -> ClientEditor {
             .keymap
             .map(scope, mode, vec![key.into()], Some(command.into()));
     }
+    registry
+}
+
+fn editor_with_help() -> ClientEditor {
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(help_registry().binding_catalog(), editor.identities.clone());
     send(&mut editor, "F1");
     editor
 }
@@ -326,6 +333,113 @@ fn help_reports_no_matching_bindings_for_a_group_name_alone() {
     assert_eq!(
         input.rows[1].spans[0].text.trim_end(),
         "No matching bindings"
+    );
+}
+
+#[test]
+fn help_rejects_invalid_filter_submission_until_the_query_is_corrected() {
+    let mut editor = editor_with_help();
+    send(&mut editor, "/");
+    send(&mut editor, "A-r");
+    assert!(editor.paste("command-prompt"));
+    assert!(editor.paste("["));
+    send(&mut editor, "Enter");
+
+    let invalid = frame(&editor);
+    assert_eq!(invalid.prompt, "filter(re):command-prompt[");
+    assert!(
+        invalid.rows.last().unwrap().spans[0]
+            .text
+            .contains("Invalid regex")
+    );
+    assert!(
+        invalid.rows[2]
+            .spans
+            .iter()
+            .any(|span| span.style == "ui.match" && span.text == "command-prompt")
+    );
+
+    send(&mut editor, "C-u");
+    assert!(editor.paste("save"));
+    send(&mut editor, "Enter");
+    let corrected = frame(&editor);
+    assert!(corrected.prompt.is_empty());
+    assert_eq!(
+        corrected.rows[0].spans[0].text.trim_end(),
+        "Help: Document · Filter (re): save"
+    );
+}
+
+#[test]
+fn escaping_a_help_filter_restores_the_selection_and_viewport_after_bindings_refresh() {
+    fn entries(registry: &mut Registry<()>, keys: impl Iterator<Item = char>) {
+        for key in keys {
+            let key = key.to_string();
+            let command = format!("entry-{key}");
+            registry.register_action(
+                &command,
+                &format!("Entry {key}"),
+                zess_plugin::CommandScope::Workspace,
+                CommandImplementation::Native,
+            );
+            registry
+                .keymap
+                .map("text", "normal", vec![key], Some(command));
+        }
+    }
+
+    let mut registry = help_registry();
+    entries(&mut registry, 'b'..='p');
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
+    send(&mut editor, "F1");
+    send(&mut editor, "/");
+    assert!(editor.paste("Entry"));
+    send(&mut editor, "Enter");
+    send(&mut editor, "G");
+    assert!(editor.mouse(
+        &MouseEvent {
+            kind: MouseKind::ScrollDown,
+            column: 0,
+            row: 2
+        },
+        60,
+        10,
+    ));
+    let before = frame(&editor);
+    let first_binding = &before.rows[2].spans;
+    assert!(!first_binding[0].text.trim_start().starts_with('b'));
+    let selected = before
+        .rows
+        .iter()
+        .position(|row| {
+            row.spans
+                .iter()
+                .any(|span| span.style == "selection" && span.text.trim() == "p")
+        })
+        .unwrap();
+
+    send(&mut editor, "/");
+    send(&mut editor, "C-u");
+    assert!(editor.paste("absent"));
+    entries(&mut registry, ['a', 'q'].into_iter());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
+    send(&mut editor, "Esc");
+
+    let restored = frame(&editor);
+    assert_eq!(
+        restored.rows[0].spans[0].text.trim_end(),
+        "Help: Document · Filter: Entry"
+    );
+    assert_eq!(restored.rows[2].spans, *first_binding);
+    assert_eq!(restored.rows[selected].spans, before.rows[selected].spans);
+    send(&mut editor, "G");
+    assert!(
+        frame(&editor)
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| { span.style == "selection" && span.text.trim() == "q" })
     );
 }
 
@@ -389,7 +503,7 @@ fn help_shows_only_the_groups_with_matching_bindings() {
 #[test]
 fn key_hints_identify_the_script_that_receives_a_completed_chord() {
     let mut editor = ClientEditor::default();
-    editor.set_catalog(commands().binding_catalog());
+    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
     assert!(matches!(send(&mut editor, " "), ClientInput::Consumed));
     let frame = frame(&editor);
     assert!(frame.prompt.is_empty());
@@ -417,7 +531,7 @@ fn key_hints_identify_the_script_that_receives_a_completed_chord() {
 #[test]
 fn enter_submits_the_highlighted_command_for_a_prefix_or_fuzzy_match() {
     let mut editor = ClientEditor::default();
-    editor.set_catalog(commands().binding_catalog());
+    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
 
     for input in ["arrange-line", "arl"] {
         send(&mut editor, ":");
@@ -448,7 +562,7 @@ fn enter_submits_the_command_selected_by_tab() {
         CommandImplementation::External(()),
     );
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
 
     send(&mut editor, ":");
     assert!(editor.paste("arrange-lines"));
@@ -466,7 +580,7 @@ fn enter_preserves_a_typed_argument_when_an_argument_completion_is_shown() {
     let mut registry = commands();
     registry.set_command_argument_completions("custom.align", vec!["left".into()]);
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
 
     send(&mut editor, ":");
     assert!(editor.paste("al le"));
@@ -486,7 +600,7 @@ fn enter_preserves_a_typed_argument_when_an_argument_completion_is_shown() {
 #[test]
 fn command_completion_submits_the_registered_action_with_its_arguments() {
     let mut editor = ClientEditor::default();
-    editor.set_catalog(commands().binding_catalog());
+    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
     for key in [":", "a", "l", "Tab"] {
         assert!(matches!(send(&mut editor, key), ClientInput::Consumed));
     }
@@ -506,7 +620,7 @@ fn keyboard_and_mouse_argument_completions_preserve_the_command_alias() {
     let mut registry = commands();
     registry.set_command_argument_completions("custom.align", vec!["left".into(), "right".into()]);
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
 
     assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
     assert!(editor.paste("al  "));
@@ -550,7 +664,7 @@ fn replacing_the_native_prompt_command_runs_the_registered_script() {
         CommandImplementation::External(()),
     );
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
     let ClientInput::Command { name, .. } = send(&mut editor, ":") else {
         panic!("no command")
     };
@@ -574,7 +688,7 @@ fn a_minibuffer_uses_its_own_bindings_for_query_edits_and_submission() {
         Some("prompt.toggle-regex".into()),
     );
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
     editor.open_prompt(
         "find".into(),
         "中".into(),

@@ -315,7 +315,7 @@ fn definitions_use_the_current_document_and_the_servers_selection_range() {
             .scripts
             .as_ref()
             .unwrap()
-            .resolve_keys(&scopes, mode, &["g".into(), "d".into()])
+            .resolve_keys_ids(&scopes, mode, &["g".into(), "d".into()])
     };
 
     assert!(

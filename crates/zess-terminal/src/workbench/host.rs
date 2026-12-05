@@ -53,6 +53,7 @@ fn items(
         .map(|row| DisplayRow {
             id: row.id.clone(),
             text: row.text.clone(),
+            matches: row.matches.clone(),
             prefix: row.prefix.clone(),
             style: row.style.clone(),
             depth: row.depth,

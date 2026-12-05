@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::PluginOutput;
+use zess_plugin::{PageCachePolicy, PluginOutput};
 use zess_protocol::resource::{
     FilterKind, PageCacheEntry, PageCommandInput, PageDocument, PageId, PageInput, PageMetadata,
     PageSource, PageSplit, ResourceCacheInvalidation, ResourceEvent, ResourceRequest,
@@ -68,7 +68,7 @@ struct Subscription {
     text_source: Option<BufferId>,
     text_version: Option<u64>,
     initialized_generation: Option<u64>,
-    input: PageInput,
+    input: PageInput<ModeId>,
     options: serde_json::Map<String, Value>,
     watches: Vec<(QueryWatch, Observation)>,
     wake_at: Option<Instant>,
@@ -79,14 +79,15 @@ struct Subscription {
 
 impl Subscription {
     fn effective_options(&self, runtime: &ScriptRuntime) -> Value {
-        runtime.view_options_with_overrides(&self.source.kind, Some(&self.options))
+        runtime.view_options_with_overrides(self.source.kind.as_str(), Some(&self.options))
     }
 
-    fn metadata(&self, options: Value) -> PageMetadata {
+    fn metadata(&self, runtime: &ScriptRuntime, options: Value) -> PageMetadata {
         PageMetadata {
             view_id: self.view,
             buffer_id: self.buffer,
             options,
+            cache_policy: runtime.page_cache_policy(self.source.kind.as_str()),
         }
     }
 }
@@ -140,7 +141,7 @@ impl Subscriptions {
     pub(super) fn validate_view_options(&self, runtime: &ScriptRuntime) -> Result<()> {
         for page in self.active.values().chain(self.inactive.values()) {
             runtime.validate_view_options_value(
-                Some(&page.source.kind),
+                Some(page.source.kind.as_str()),
                 &page.effective_options(runtime),
             )?;
         }
@@ -494,8 +495,9 @@ impl Session {
                     .any(|page| page.page_id == page_id),
             "page subscription already exists"
         );
+        let input = input.map_mode(|name| self.identities.intern_mode(&name));
         let model_id = clone_from.map_or(page_id, |origin| origin.model);
-        let text_source = self.plugin_text_source(&source.kind, input.source_buffer)?;
+        let text_source = self.plugin_text_source(source.kind.as_str(), input.source_buffer)?;
         if let Some(page) = self.client_state.resources.inactive.get(&page_id) {
             anyhow::ensure!(
                 page.model_id == model_id
@@ -509,7 +511,7 @@ impl Session {
         let native = self
             .scripts
             .as_ref()
-            .is_some_and(|runtime| runtime.is_native_buffer(&source.kind));
+            .is_some_and(|runtime| runtime.is_native_buffer(source.kind.as_str()));
         let (page, event, restore_filter) =
             if let Some(mut page) = self.client_state.resources.inactive.remove(&page_id) {
                 let reinitialize = !native && page.initialized_generation != Some(self.generation);
@@ -641,7 +643,7 @@ impl Session {
             output.selection = None;
         }
         if page.input.selection.primary != input.view_selection().primary
-            && page.source.kind != "git-sidebar"
+            && page.source.kind.as_str() != "git-sidebar"
             && let Some(pending) = page.pending_source.take()
         {
             self.services.borrow_mut().cancel_query(pending.handle);
@@ -658,7 +660,8 @@ impl Session {
                         Some(Instant::now() + Duration::from_millis(after_ms.clamp(10, 60_000)));
                 }
                 HostRequest::ConfigureView { ref options } => {
-                    runtime.validate_view_options_value(Some(&page.source.kind), options)?;
+                    runtime
+                        .validate_view_options_value(Some(page.source.kind.as_str()), options)?;
                     let change = options.as_object().unwrap();
                     input
                         .options
@@ -670,7 +673,7 @@ impl Session {
                 _ => requests.push(request),
             }
         }
-        let metadata = Some(page.metadata(input.options));
+        let metadata = Some(page.metadata(runtime, input.options));
         let mut document = None;
         for request in requests {
             match self.page_document_request(request)? {
@@ -682,7 +685,7 @@ impl Session {
             }
         }
         let page = self.client_state.resources.active.get_mut(&id).unwrap();
-        let patch_revision = if page.source.kind == "git" {
+        let patch_revision = if page.source.kind.as_str() == "git" {
             page.patches.update(&output.requests)
         } else {
             None
@@ -734,11 +737,12 @@ impl Session {
             .get(&id)
             .context("page subscription is closed")?;
         let kind = page.source.kind.clone();
+        let kind = kind.as_str();
         let background_projection = matches!(dispatch, ResourceDispatch::BackgroundProjection)
             && page.text_source.is_none()
-            && runtime.rebuilds_page_projection(&kind);
-        let fields = runtime.context_fields(&kind, event);
-        let refresh_fields = runtime.context_fields(&kind, "refresh");
+            && runtime.rebuilds_page_projection(kind);
+        let fields = runtime.context_fields(kind, event);
+        let refresh_fields = runtime.context_fields(kind, "refresh");
         let refresh_context_current = refresh_fields
             .iter()
             .filter(|field| field.starts_with("text."))
@@ -777,10 +781,13 @@ impl Session {
                 })
                 .or_else(|| (event == "filter_changed").then(Query::default)),
             options,
-            mode: page.input.mode.clone(),
+            mode: page.input.mode,
             selection: command
                 .map_or(&page.input.selection, |command| &command.selection)
                 .clone(),
+            item_selection_source: command.map_or(ItemSelectionSource::View, |command| {
+                ItemSelectionSource::PageCommand(command.item_source_revision)
+            }),
             view_selection: command
                 .filter(|command| command.selection != page.input.selection)
                 .map(|_| page.input.selection.clone()),
@@ -788,7 +795,7 @@ impl Session {
             context: PluginContext::default(),
         };
         input.context = self.plugin_context(page.text_source, &fields);
-        let mut output = self.scripts.as_mut().unwrap().dispatch(&kind, &input)?;
+        let mut output = self.scripts.as_mut().unwrap().dispatch(kind, &input)?;
         if refresh_context_current {
             self.client_state
                 .resources
@@ -930,8 +937,15 @@ impl Session {
                 event,
                 argument,
             } => {
-                anyhow::ensure!(page.source.kind == kind, "command requires a {kind} buffer");
-                if kind == "files" && matches!(event.as_str(), "left" | "right" | "toggle") {
+                anyhow::ensure!(
+                    page.source.kind.as_str() == kind,
+                    "command requires a {kind} buffer"
+                );
+                if matches!(event.as_str(), "left" | "right" | "toggle")
+                    && self.scripts.as_ref().is_some_and(|runtime| {
+                        runtime.page_cache_policy(kind.as_str()) == PageCachePolicy::FileTree
+                    })
+                {
                     let page = self
                         .client_state
                         .resources
@@ -977,37 +991,39 @@ impl Session {
             request => {
                 let generation = page.input.generation;
                 let document_scoped = page.text_source.is_some();
-                let (requests, document, metadata) =
-                    if let HostRequest::ConfigureView { options } = request {
-                        let runtime = self
-                            .scripts
-                            .as_ref()
-                            .context("plugin runtime unavailable")?;
-                        runtime.validate_view_options_value(Some(&page.source.kind), &options)?;
-                        let page = self
-                            .client_state
-                            .resources
-                            .active
-                            .get_mut(&subscription_id)
-                            .unwrap();
-                        page.options.extend(options.as_object().unwrap().clone());
-                        let metadata = page.metadata(page.effective_options(runtime));
-                        (Vec::new(), None, Some(metadata))
-                    } else {
-                        match self.page_document_request(request)? {
-                            documents::PageEffect::Request(request) => (vec![request], None, None),
-                            documents::PageEffect::Document(document) => {
-                                (Vec::new(), Some(document), None)
-                            }
+                let (requests, document, metadata) = if let HostRequest::ConfigureView { options } =
+                    request
+                {
+                    let runtime = self
+                        .scripts
+                        .as_ref()
+                        .context("plugin runtime unavailable")?;
+                    runtime
+                        .validate_view_options_value(Some(page.source.kind.as_str()), &options)?;
+                    let page = self
+                        .client_state
+                        .resources
+                        .active
+                        .get_mut(&subscription_id)
+                        .unwrap();
+                    page.options.extend(options.as_object().unwrap().clone());
+                    let metadata = page.metadata(runtime, page.effective_options(runtime));
+                    (Vec::new(), None, Some(metadata))
+                } else {
+                    match self.page_document_request(request)? {
+                        documents::PageEffect::Request(request) => (vec![request], None, None),
+                        documents::PageEffect::Document(document) => {
+                            (Vec::new(), Some(document), None)
                         }
-                    };
+                    }
+                };
                 let page = self
                     .client_state
                     .resources
                     .active
                     .get_mut(&subscription_id)
                     .unwrap();
-                let patch_revision = if page.source.kind == "git" {
+                let patch_revision = if page.source.kind.as_str() == "git" {
                     page.patches.update(&requests)
                 } else {
                     None
@@ -1084,7 +1100,7 @@ impl Session {
                     _ => None,
                 };
                 let discarded_symbol = if event.supersedes_source_navigation()
-                    && (page.source.kind != "git-sidebar"
+                    && (page.source.kind.as_str() != "git-sidebar"
                         || matches!(
                             event,
                             ResourceEvent::OpenGitComparison { .. }
@@ -1103,7 +1119,7 @@ impl Session {
                     page.input.generation = generation;
                     page.input.register = input.register;
                 } else {
-                    page.input = input;
+                    page.input = input.map_mode(|name| self.identities.intern_mode(&name));
                 }
                 if let Some(buffer_id) = discarded_symbol {
                     let _ = self.close_page_document(buffer_id, false);
@@ -1272,7 +1288,7 @@ impl Session {
                 .scripts
                 .as_ref()
                 .unwrap()
-                .is_native_buffer(&page.source.kind)
+                .is_native_buffer(page.source.kind.as_str())
             {
                 self.dispatch_page(id, "render", Value::Null)
             } else {
@@ -1320,7 +1336,7 @@ impl Session {
             let refresh_fs = filesystem_changed
                 && self.scripts.as_ref().is_some_and(|runtime| {
                     runtime
-                        .context_fields(&page.source.kind, "fs_changed")
+                        .context_fields(page.source.kind.as_str(), "fs_changed")
                         .iter()
                         .any(|field| field == "fs.revision")
                 });
@@ -1343,7 +1359,7 @@ impl Session {
             if version != page.text_version
                 && let Some(runtime) = &self.scripts
             {
-                let fields = runtime.context_fields(&page.source.kind, "refresh");
+                let fields = runtime.context_fields(page.source.kind.as_str(), "refresh");
                 if fields.iter().any(|field| field.starts_with("text."))
                     && (!fields.iter().any(|field| field == "text.symbols")
                         || text.as_mut().is_none_or(|text| text.poll_outline_syntax()))
@@ -1381,9 +1397,9 @@ impl Session {
             .active
             .iter()
             .filter(|(_, page)| {
-                self.scripts
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.rebuilds_page_projection(&page.source.kind))
+                self.scripts.as_ref().is_some_and(|runtime| {
+                    runtime.rebuilds_page_projection(page.source.kind.as_str())
+                })
             })
             .map(|(&id, page)| (id, page.input.generation))
             .collect::<Vec<_>>();
@@ -1418,10 +1434,9 @@ impl Session {
                         .resources
                         .active
                         .get(&update.subscription_id)
-                    && self
-                        .scripts
-                        .as_ref()
-                        .is_some_and(|runtime| runtime.rebuilds_page_projection(&page.source.kind))
+                    && self.scripts.as_ref().is_some_and(|runtime| {
+                        runtime.rebuilds_page_projection(page.source.kind.as_str())
+                    })
                 {
                     self.client_state.resources.cache.prepare(page, update);
                 }

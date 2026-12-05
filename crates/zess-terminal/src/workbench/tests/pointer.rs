@@ -1,6 +1,6 @@
 mod pages;
 
-use zess_plugin::{CommandImplementation, Registry};
+use zess_plugin::{CommandImplementation, PluginRegistrar, Registry};
 use zess_protocol::{
     BufferSummary, ClientWorkspace, TextMetrics, TextRange, ViewContent, document::DocumentSnapshot,
 };
@@ -114,6 +114,7 @@ impl Terminal {
 
     fn bindings(&mut self, bindings: &[(&str, &str, &[&str], &str)]) {
         let mut registry = Registry::<()>::default();
+        registry.mode("files", "filter");
         for &(scope, mode, keys, command) in bindings {
             registry.register_action(
                 command,
@@ -128,9 +129,7 @@ impl Terminal {
                 Some(command.into()),
             );
         }
-        self.workbench
-            .editor
-            .set_catalog(registry.binding_catalog());
+        self.workbench.set_catalog(registry.binding_catalog());
     }
 
     fn active_view(&self) -> u64 {
@@ -337,10 +336,7 @@ fn double_click_rejects_a_command_outside_the_clicked_views_scope() {
         zess_plugin::CommandScope::focused(&["git-diff-editor"]),
         CommandImplementation::Native,
     );
-    terminal
-        .workbench
-        .editor
-        .set_catalog(registry.binding_catalog());
+    terminal.workbench.set_catalog(registry.binding_catalog());
     terminal.state.views[0].options = Some(json!({"double-click-command": "text.move-right"}));
 
     let frame = terminal.render();
@@ -419,10 +415,7 @@ fn prompt_terminal() -> Terminal {
     }
     registry.register_command_alias("lang", "set-language");
     registry.register_command_alias("语言", "set-language");
-    terminal
-        .workbench
-        .editor
-        .set_catalog(registry.binding_catalog());
+    terminal.workbench.set_catalog(registry.binding_catalog());
     terminal
 }
 

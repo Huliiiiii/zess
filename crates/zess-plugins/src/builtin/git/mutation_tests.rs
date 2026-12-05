@@ -1,13 +1,10 @@
 use super::scheduling_tests::input;
 use super::*;
-use std::{
-    cell::RefCell,
-    fs,
-    process::Command,
-    rc::Rc,
-    time::{Duration, Instant},
+use std::time::Instant;
+use std::{cell::RefCell, fs, process::Command, rc::Rc, time::Duration};
+use zess_git::{
+    DiffRenderOptions, DiffSide, DiffSource, DiffTarget, TrackedChange, WorktreeEntryStatus,
 };
-use zess_git::{DiffRenderOptions, DiffSource, DiffTarget};
 use zess_plugin::{PreviewContent, PreviewPane};
 use zess_services::NativeServices;
 
@@ -264,7 +261,7 @@ fn directory_operations_include_changes_hidden_by_the_filter() {
 }
 
 #[test]
-fn discard_requires_confirmation_and_preserves_the_staged_version() {
+fn discard_requires_its_own_confirmation_and_restores_the_original_selection_from_the_index() {
     let workspace = Workspace::new();
     fs::write(workspace.0.join("file"), "head\n").unwrap();
     workspace.git(&["add", "."]);
@@ -277,13 +274,18 @@ fn discard_requires_confirmation_and_preserves_the_staged_version() {
     input.selection = browser::single(Some("file:file".into()));
     input.event = "discard".into();
     let output = git.update(&input).unwrap();
-    let purpose = output
+    let (purpose, token) = output
         .requests
         .iter()
         .find_map(|request| match request {
-            HostRequest::MiniBuffer { purpose, text, .. } => {
+            HostRequest::MiniBuffer {
+                purpose,
+                text,
+                confirmation: Some(token),
+                ..
+            } => {
                 assert!(text.is_empty());
-                Some(purpose.clone())
+                Some((purpose.clone(), token.clone()))
             }
             _ => None,
         })
@@ -293,7 +295,8 @@ fn discard_requires_confirmation_and_preserves_the_staged_version() {
         "Restore working tree from index: \"file\". Type yes to confirm"
     );
     input.event = "layer_result".into();
-    input.argument = json!({"purpose":purpose,"text":"yes","cancelled":true});
+    input.argument =
+        json!({"purpose":purpose, "confirmation":token, "text":"yes", "cancelled":true});
     git.update(&input).unwrap();
     assert!(matches!(
         git.models[&1].mutation,
@@ -304,9 +307,29 @@ fn discard_requires_confirmation_and_preserves_the_staged_version() {
         "worktree\n"
     );
     input.event = "discard".into();
-    git.update(&input).unwrap();
+    let output = git.update(&input).unwrap();
+    let new_token = output
+        .requests
+        .iter()
+        .find_map(|request| match request {
+            HostRequest::MiniBuffer { confirmation, .. } => confirmation.clone(),
+            _ => None,
+        })
+        .unwrap();
     input.event = "layer_result".into();
-    input.argument = json!({"purpose":purpose,"text":"yes","cancelled":false});
+    input.argument = json!({"purpose":purpose, "confirmation":token, "text":"yes"});
+    let Err(error) = git.update(&input) else {
+        panic!("the cancelled confirmation must not apply to a new discard");
+    };
+    assert!(error.to_string().contains("confirmation expired"));
+    assert_eq!(
+        fs::read_to_string(workspace.0.join("file")).unwrap(),
+        "worktree\n"
+    );
+
+    fs::write(workspace.0.join("other"), "other\n").unwrap();
+    input.selection = browser::single(Some("file:other".into()));
+    input.argument = json!({"purpose":purpose, "confirmation":new_token, "text":"yes"});
     git.update(&input).unwrap();
     ready(&mut git, &mut input);
     assert_eq!(
@@ -314,7 +337,10 @@ fn discard_requires_confirmation_and_preserves_the_staged_version() {
         "index\n"
     );
     assert_eq!(workspace.git(&["show", ":file"]), "index\n");
-    assert_eq!(git.models[&1].entries[0].status.porcelain_codes().1, " ");
+    assert_eq!(
+        fs::read_to_string(workspace.0.join("other")).unwrap(),
+        "other\n"
+    );
 }
 
 #[test]
@@ -334,7 +360,11 @@ fn directory_selection_includes_collapsed_children_once_and_warns_before_deletin
     input.selection.selected = vec!["directory:dir".into(), "file:dir/nested/new".into()];
     input.event = "discard".into();
     let output = git.update(&input).unwrap();
-    let HostRequest::MiniBuffer { purpose, .. } = output
+    let HostRequest::MiniBuffer {
+        purpose,
+        confirmation,
+        ..
+    } = output
         .requests
         .iter()
         .find(|request| matches!(request, HostRequest::MiniBuffer { .. }))
@@ -346,13 +376,9 @@ fn directory_selection_includes_collapsed_children_once_and_warns_before_deletin
         purpose,
         "Delete untracked files: \"dir/nested/new\". Type yes to confirm"
     );
-    let MutationIntent::ConfirmingDiscard(confirmation) = &git.views[&(1, 1)].mutation else {
-        panic!("discard confirmation was not requested");
-    };
-    assert_eq!(confirmation.request.entries.len(), 1);
     assert!(workspace.0.join("dir/nested/new").exists());
     input.event = "layer_result".into();
-    input.argument = json!({"purpose":purpose,"text":"yes","cancelled":false});
+    input.argument = json!({"purpose":purpose, "confirmation":confirmation, "text":"yes"});
     git.update(&input).unwrap();
     let output = ready(&mut git, &mut input);
     assert!(!workspace.0.join("dir/nested/new").exists());
@@ -735,16 +761,20 @@ fn leaving_after_confirming_discard_preserves_the_started_write() {
     input.selection = browser::single(Some("file:file".into()));
     input.event = "discard".into();
     let output = git.update(&input).unwrap();
-    let purpose = output
+    let (purpose, token) = output
         .requests
         .iter()
         .find_map(|request| match request {
-            HostRequest::MiniBuffer { purpose, .. } => Some(purpose.clone()),
+            HostRequest::MiniBuffer {
+                purpose,
+                confirmation: Some(token),
+                ..
+            } => Some((purpose.clone(), token.clone())),
             _ => None,
         })
         .unwrap();
     input.event = "layer_result".into();
-    input.argument = json!({"purpose": purpose, "text": "yes"});
+    input.argument = json!({"purpose": purpose, "confirmation": token, "text": "yes"});
     git.update(&input).unwrap();
     input.event = "view_leaving".into();
     git.update(&input).unwrap();
@@ -963,6 +993,133 @@ impl Drop for QueryWorkerGate {
 }
 
 #[test]
+fn staging_a_directory_waiting_for_status_stages_only_the_files_in_the_original_selection() {
+    let workspace = Workspace::new();
+    fs::create_dir(workspace.0.join("dir")).unwrap();
+    for path in ["a", "dir/selected", "other"] {
+        fs::write(workspace.0.join(path), path).unwrap();
+    }
+    let mut git = workspace.plugin();
+    let mut input = initialize(&mut git);
+    let gate = QueryWorkerGate::occupy(&git.services);
+    input.event = "refresh".into();
+    git.update(&input).unwrap();
+
+    input.event = "stage".into();
+    input.selection = browser::single(Some("directory:dir".into()));
+    input.context.operation_id = Some("stage-directory".into());
+    let queued = git.update(&input).unwrap();
+    assert_eq!(queued.pending_operations, ["stage-directory"]);
+    assert!(queued.completed_operations.is_empty());
+
+    fs::write(workspace.0.join("dir/added-later"), "new member").unwrap();
+    input.selection = browser::single(Some("file:other".into()));
+    input.context.operation_id = None;
+    drop(gate);
+    let output = ready(&mut git, &mut input);
+    assert_eq!(
+        output.selection.unwrap().primary.as_deref(),
+        Some("file:other")
+    );
+    assert_eq!(
+        workspace.git(&["diff", "--cached", "--name-only"]),
+        "dir/selected\n"
+    );
+    let completions = git
+        .poll_operations()
+        .into_iter()
+        .flat_map(|output| output.completed_operations)
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        completions.as_slice(),
+        [OperationCompletion { operation_id, result: OperationResult::Completed }]
+            if operation_id == "stage-directory"
+    ));
+}
+
+#[test]
+fn staging_a_directory_from_an_outdated_page_does_not_stage_its_new_members() {
+    let workspace = Workspace::new();
+    fs::create_dir(workspace.0.join("dir")).unwrap();
+    fs::write(workspace.0.join("dir/selected"), "file").unwrap();
+    let mut git = workspace.plugin();
+    let mut input = initialize(&mut git);
+    let revision = git.update(&input).unwrap().item_source_revision.unwrap();
+
+    input.event = "refresh".into();
+    git.update(&input).unwrap();
+    assert_eq!(
+        ready(&mut git, &mut input).item_source_revision,
+        Some(revision)
+    );
+    fs::write(workspace.0.join("dir/new"), "new member").unwrap();
+    input.event = "refresh".into();
+    git.update(&input).unwrap();
+    assert_ne!(
+        ready(&mut git, &mut input).item_source_revision,
+        Some(revision)
+    );
+
+    input.event = "stage".into();
+    input.selection = browser::single(Some("directory:dir".into()));
+    input.item_selection_source = zess_plugin::ItemSelectionSource::PageCommand(Some(revision));
+    input.context.operation_id = Some("old-directory".into());
+    let output = git.update(&input).unwrap();
+    assert!(output.pending_operations.is_empty());
+    assert!(matches!(
+        output.completed_operations.as_slice(),
+        [OperationCompletion { operation_id, result: OperationResult::Failed { .. } }]
+            if operation_id == "old-directory"
+    ));
+    assert_eq!(workspace.git(&["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn unstaging_a_rename_waiting_for_status_leaves_a_replacement_rename_staged() {
+    let workspace = Workspace::new();
+    for path in ["source-one", "source-two"] {
+        fs::write(workspace.0.join(path), path).unwrap();
+    }
+    workspace.git(&["add", "."]);
+    workspace.git(&["commit", "--quiet", "-m", "baseline"]);
+    workspace.git(&["mv", "source-one", "destination"]);
+    fs::write(workspace.0.join("a"), "pager fixture").unwrap();
+    let mut git = workspace.plugin();
+    let mut input = initialize(&mut git);
+    let gate = QueryWorkerGate::occupy(&git.services);
+    input.event = "refresh".into();
+    git.update(&input).unwrap();
+
+    input.event = "unstage".into();
+    input.selection = browser::single(Some("file:destination".into()));
+    input.context.operation_id = Some("unstage-original-rename".into());
+    let queued = git.update(&input).unwrap();
+    assert_eq!(queued.pending_operations, ["unstage-original-rename"]);
+    assert!(queued.completed_operations.is_empty());
+
+    workspace.git(&["mv", "destination", "source-one"]);
+    workspace.git(&["mv", "source-two", "destination"]);
+    input.context.operation_id = None;
+    drop(gate);
+    ready(&mut git, &mut input);
+
+    assert_eq!(
+        workspace.git(&["diff", "--cached", "--name-status", "--find-renames"]),
+        "R100\tsource-two\tdestination\n"
+    );
+    let completions = git
+        .poll_operations()
+        .into_iter()
+        .flat_map(|output| output.completed_operations)
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        completions.as_slice(),
+        [OperationCompletion { operation_id, result: OperationResult::Failed { .. } }]
+            if operation_id == "unstage-original-rename"
+    ));
+}
+
+#[test]
 fn a_waiting_view_preserves_another_views_write_and_its_failure() {
     let workspace = Workspace::new();
     fs::write(workspace.0.join("a"), "head a\n").unwrap();
@@ -1012,7 +1169,7 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
     }
     assert!(matches!(
         git.views[&(1, 1)].mutation,
-        MutationIntent::WaitingForStatus { .. }
+        MutationIntent::WaitingForStatus(_)
     ));
     gate.release();
 
@@ -1079,8 +1236,13 @@ fn another_view_waits_for_status_after_a_write_before_unstaging() {
         if let Some(progress) = load.task.status_progress().unwrap() {
             let entries = progress.entries;
             assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].status.porcelain_codes().0, " ");
-            assert_eq!(entries[0].status.porcelain_codes().1, "M");
+            assert_eq!(
+                entries[0].status,
+                WorktreeEntryStatus::Tracked {
+                    index: TrackedChange::Unmodified,
+                    worktree: TrackedChange::Modified,
+                }
+            );
             break;
         }
         // Advance registration and start the worker, then pause after its status

@@ -18,7 +18,7 @@ pub(super) mod status;
 
 use json::Json;
 
-pub(super) struct Input(pub PluginInput);
+pub(super) struct Input(PluginInput, String);
 impl Custom for Input {}
 #[derive(Clone)]
 pub(super) struct Row(pub DisplayRow);
@@ -144,7 +144,7 @@ pub(super) fn register(engine: &mut Engine) {
     module.register_fn("%input-context", |input: &Input| {
         Context(input.0.context.clone())
     });
-    module.register_fn("%input-mode", |input: &Input| input.0.mode.clone());
+    module.register_fn("%input-mode", |input: &Input| input.1.clone());
     module.register_fn("%input-buffer-id", |input: &Input| input.0.buffer_id);
     module.register_fn("%input-view-id", |input: &Input| input.0.view_id);
     module.register_fn("%input-generation", |input: &Input| input.0.generation);
@@ -464,6 +464,6 @@ pub(super) fn register(engine: &mut Engine) {
 pub(super) fn output(value: &SteelVal) -> steel::rvals::Result<PluginOutput> {
     Ok(Output::from_steelval(value)?.0)
 }
-pub(super) fn input(input: &PluginInput) -> steel::rvals::Result<SteelVal> {
-    Input(input.clone()).into_steelval()
+pub(super) fn input(input: &PluginInput, mode: String) -> steel::rvals::Result<SteelVal> {
+    Input(input.clone(), mode).into_steelval()
 }

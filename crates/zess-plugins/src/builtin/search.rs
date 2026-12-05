@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use zess_filter::{Case, Filter};
 use zess_plugin::{
-    BufferId, BufferPlugin, BufferPluginHandle, HostRequest, PluginInput, PluginOutput,
+    BufferId, BufferPlugin, BufferPluginHandle, HostRequest, ModeId, PluginInput, PluginOutput,
     PluginRegistrar, ViewId,
 };
 use zess_services::{QueryRequest, QueryResult, SearchCursor, SearchMatch};
@@ -252,8 +252,13 @@ impl BufferPlugin for Search {
                 });
             }
         }
+        if event == Event::FilterChanged {
+            output.selection = Some(browser::single(
+                display.rows.first().map(|row| row.id.clone()),
+            ));
+        }
         output.display = Some(display);
-        browser::reconcile(event, input, &mut output);
+        browser::reconcile(input, &mut output);
         Ok(output)
     }
 
@@ -273,7 +278,7 @@ impl BufferPlugin for Search {
 pub(super) fn register(registry: &mut dyn PluginRegistrar, backend: &BufferPluginHandle) {
     registry.scope(KIND, "Workspace search");
     registry.buffer(KIND, backend.clone());
-    registry.mode(KIND, "filter");
+    registry.mode_id(KIND, ModeId::FILTER);
     browser::bind_event(registry, KIND, "open", "Open selected match", &["Enter"]);
     browser::bind_event(
         registry,

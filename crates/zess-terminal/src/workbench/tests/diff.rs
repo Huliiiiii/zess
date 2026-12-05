@@ -489,7 +489,7 @@ fn text_bindings(workbench: &mut Workbench) {
             registry.binding(scope, mode, keys, command);
         }
     }
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
 }
 
 fn modal_diff_bindings(workbench: &mut Workbench) {
@@ -521,7 +521,7 @@ fn modal_diff_bindings(workbench: &mut Workbench) {
     );
     registry.register_command_line("quit", "quit");
     registry.register_command_alias("q", "quit");
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
             );
         }
         let mut workbench = Workbench::default();
-        workbench.editor.set_catalog(registry.binding_catalog());
+        workbench.set_catalog(registry.binding_catalog());
         let state = SessionSnapshot::default();
         for key in ["space", "g"] {
             workbench.key(key, &state, 100).unwrap();
@@ -561,7 +561,7 @@ fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
                 .any(|message| matches!(
                     message,
                     ClientMessage::Resource { request: ResourceRequest::Subscribe { source, .. } }
-                        if source.kind == kind
+                        if source.kind.as_str() == kind
                 ))
         );
         if supported {
@@ -867,7 +867,7 @@ fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
     }
     let state = SessionSnapshot::default();
     let mut workbench = Workbench::default();
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     command(&mut workbench, &state, "git.sidebar");
     let subscription = workbench
         .git
@@ -1422,7 +1422,7 @@ fn remapped_git_operations_follow_the_effective_prefix() {
         CommandImplementation::External(()),
     );
     registry.binding("global", "normal", &["C-g", "x"], "custom.action");
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
 
     let has_label = |workbench: &mut Workbench, text: &str| {
         workbench
@@ -1474,7 +1474,7 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
         workbench.key(key, &state, 100).unwrap();
     }
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
-    assert_eq!(workbench.key_context(&state).1, "select");
+    assert_eq!(workbench.key_context(&state).1, ModeId::SELECT);
     let frame = workbench.render(&state, 100, 12).unwrap();
     let (column, row) = hit(&frame, "Ω");
     assert_eq!(span_at(&frame, column, row).style, "selection");
@@ -1489,7 +1489,7 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { primary: false, text } if text == "alpha\tΩ\nbe"
     )));
-    assert_eq!(workbench.key_context(&state).1, "normal");
+    assert_eq!(workbench.key_context(&state).1, ModeId::NORMAL);
 }
 
 #[test]
@@ -1517,7 +1517,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
         .unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Drag, "Ω");
     mouse(&mut workbench, &state, &frame, MouseKind::Release, "Ω");
-    assert_eq!(workbench.key_context(&state).1, "normal");
+    assert_eq!(workbench.key_context(&state).1, ModeId::NORMAL);
 
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "ta live");
     for marker in ["live", "before A", "alpha Ω", "Ω"] {
@@ -1525,10 +1525,16 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
         mouse(&mut workbench, &state, &frame, MouseKind::Drag, marker);
     }
     let frame = workbench.render(&state, 100, 12).unwrap();
-    mouse(&mut workbench, &state, &frame, MouseKind::Release, "alpha Ω");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Release,
+        "alpha Ω",
+    );
     mouse(&mut workbench, &state, &frame, MouseKind::Drag, "beta live");
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
-    assert_eq!(workbench.key_context(&state).1, "select");
+    assert_eq!(workbench.key_context(&state).1, ModeId::SELECT);
 
     command(&mut workbench, &state, "git-diff.toggle-layout");
     workbench.render(&state, 100, 12).unwrap();
@@ -1837,6 +1843,129 @@ fn project_diff_fold_all_keys_apply_to_files_loaded_after_the_command() {
 }
 
 #[test]
+fn filtering_the_git_sidebar_keeps_the_active_project_diff_file() {
+    let mut registry = Registry::<()>::default();
+    registry.mode("git-sidebar", "filter");
+    registry.register_action(
+        "data.filter",
+        "Filter items",
+        zess_plugin::CommandScope::focused(&["filter-list"]),
+        CommandImplementation::Native,
+    );
+    registry.binding("filter-list", "normal", &["/"], "data.filter");
+    registry.register_action(
+        "prompt.cancel",
+        "Cancel prompt",
+        zess_plugin::CommandScope::focused(&["global"]),
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "prompt", &["Esc"], "prompt.cancel");
+    let (mut workbench, state) = browser();
+    let wire = serde_json::to_value(registry.binding_catalog()).unwrap();
+    workbench.set_catalog(serde_json::from_value(wire).unwrap());
+    let browser = workbench.pages.subscription().unwrap();
+    command(&mut workbench, &state, "git.sidebar");
+    let sidebar = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let files = ["alpha.txt", "beta.txt"];
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        sidebar,
+        generation,
+        DiffSide::Unstaged,
+        &files,
+    );
+    let [initial] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(initial.3.path, "alpha.txt");
+
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste("beta", &state).unwrap();
+    let filter_request = workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::Update {
+                        subscription_id,
+                        input,
+                        event: ResourceEvent::FilterChanged,
+                    },
+            } => Some((subscription_id, input)),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(filter_request.0, browser);
+    assert_eq!(filter_request.0, sidebar);
+    assert_eq!(filter_request.1.mode, "filter");
+    assert_eq!(filter_request.1.filter.unwrap().text, "beta");
+    let targets = files.map(|path| json!({"path": path, "original_path": null}));
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                generation: filter_request.1.generation,
+                subscription_id: sidebar,
+                kind: ResourceUpdateKind::Page,
+                document_scoped: false,
+                cache: Default::default(),
+                metadata: None,
+                patch_revision: None,
+                document: None,
+                output: PluginOutput {
+                    display: Some(Display {
+                        status_data: json!({"targets": targets, "staged": [], "unstaged": targets}),
+                        rows: vec![DisplayRow {
+                            id: "file:beta.txt".into(),
+                            text: "beta.txt".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    selection: Some(ItemSelection {
+                        primary: Some("file:beta.txt".into()),
+                        selected: vec!["file:beta.txt".into()],
+                        anchor: Some("file:beta.txt".into()),
+                    }),
+                    ..Default::default()
+                },
+            },
+            &state,
+        )
+        .unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:beta.txt")
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+    workbench.key("Esc", &state, 100).unwrap();
+    assert!(!workbench.editor.prompt_active());
+    let saved = workbench.git.as_ref().unwrap().pages.snapshot();
+    assert_eq!(saved.stack.last().unwrap().mode, "normal");
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        sidebar,
+        generation,
+        DiffSide::Unstaged,
+        &files,
+    );
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:alpha.txt")
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+}
+
+#[test]
 fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let state = SessionSnapshot {
         buffers: vec![zess_protocol::BufferSummary {
@@ -2011,7 +2140,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
                 message,
                 ClientMessage::Resource {
                     request: ResourceRequest::Subscribe { source, input, .. },
-                } if source.kind == "outline" && input.source_buffer == Some(8)
+                } if source.kind.as_str() == "outline" && input.source_buffer == Some(8)
             ))
     );
     let (page_id, origin) = workbench.pages.command_origin().unwrap();
@@ -2382,7 +2511,7 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
     let frame = workbench.render(&state, 100, 12).unwrap();
     hit(&frame, "a.rs:1  function_item duplicate");
     hit(&frame, "z.rs:12  function_item duplicate");
-    workbench.pages.filter(Some(PageFilter {
+    workbench.pages.filter(Some(&PageFilter {
         kind: FilterKind::Plain,
         text: "z.rs".into(),
     }));
@@ -3126,7 +3255,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     workbench.documents.open(pane.buffer_id);
     workbench.documents.requests();
     workbench
@@ -3330,7 +3459,7 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     command(&mut workbench, &state, "git.sidebar");
     let subscription = workbench
         .git
@@ -3422,7 +3551,7 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
                         source,
                         ..
                     },
-            } if source.kind == "git-sidebar" => Some((subscription_id, input.generation)),
+            } if source.kind.as_str() == "git-sidebar" => Some((subscription_id, input.generation)),
             _ => None,
         })
         .unwrap();
@@ -3536,7 +3665,7 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
         );
         registry.binding(scope, mode, keys, name);
     }
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     let raw = concat!(
         "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n",
         "@@ -1 +1 @@\n-baseline\n+working\n",
@@ -4691,7 +4820,7 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
             .keymap
             .map(scope, mode, vec![key.into()], Some(command.into()));
     }
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     publish(
         &mut workbench,
         &state,
@@ -4762,7 +4891,7 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
 #[test]
 fn changing_a_mapped_diff_cancels_search_and_retains_the_presearch_selection() {
     let (mut workbench, state) = browser();
-    workbench.editor.set_catalog(Default::default());
+    workbench.set_catalog(zess_plugin::BindingCatalog::default());
     let compact = concat!(
         "\x1b]1717;1;d;2;2;note.txt\x07\x1b]1717;1;a;2;;note.txt\x07replacement\n",
         "\x1b]1717;1;a;3;;note.txt\x07second addition\n",

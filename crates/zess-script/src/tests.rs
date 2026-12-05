@@ -23,8 +23,9 @@ fn input(view_id: ViewId, event: &str) -> PluginInput {
         argument: Value::Null,
         query: None,
         options: Value::Null,
-        mode: "normal".into(),
+        mode: zess_plugin::ModeId::NORMAL,
         selection: ItemSelection::default(),
+        item_selection_source: zess_plugin::ItemSelectionSource::View,
         view_selection: None,
         register: None,
         context: zess_plugin::PluginContext::default(),
@@ -1187,8 +1188,8 @@ map-key "review" "accept" "z" "say"
         .unwrap();
     runtime.validate_bindings().unwrap();
     let bytes = serde_json::to_vec(&runtime.binding_catalog()).unwrap();
-    let catalog: BindingCatalog = serde_json::from_slice(&bytes).unwrap();
-    let keys = catalog.keymap();
+    let mut catalog: BindingCatalog = serde_json::from_slice(&bytes).unwrap();
+    let keys = catalog.bind_keymap(&runtime.identities());
     assert_eq!(keys.scope_label("review"), "Review changes");
     assert!(matches!(
         keys.resolve(&["global"], "normal", &["z".into()]),
@@ -1225,6 +1226,42 @@ map-key "review" "accept" "z" "say"
 }
 
 #[test]
+fn transmitted_bindings_advertise_filtering_for_the_registered_buffer_kind() {
+    use zess_plugin::BindingCatalog;
+
+    let directory = SourceDirectory::new();
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    let revision = runtime.binding_revision();
+    runtime
+        .load(&directory.write(
+            "modes.w",
+            r#"
+require "zess/keys"
+define-mode "custom-list" "filter"
+define-mode "other-list" "select"
+"#,
+        ))
+        .unwrap();
+
+    assert!(runtime.binding_revision() > revision);
+    assert!(runtime.supports_item_filter("custom-list"));
+    assert!(!runtime.supports_item_filter("other-list"));
+    let mut payload = serde_json::to_value(runtime.binding_catalog()).unwrap();
+    assert_eq!(
+        payload["filterable_kinds"],
+        serde_json::json!(["custom-list"])
+    );
+    let catalog: BindingCatalog = serde_json::from_value(payload.clone()).unwrap();
+    let custom_list = "custom-list".into();
+    assert!(catalog.supports_item_filter(&custom_list));
+    assert!(!catalog.supports_item_filter(&"other-list".into()));
+
+    payload.as_object_mut().unwrap().remove("filterable_kinds");
+    let catalog: BindingCatalog = serde_json::from_value(payload).unwrap();
+    assert!(!catalog.supports_item_filter(&custom_list));
+}
+
+#[test]
 fn interpreter_replacement_preserves_key_context_identities() {
     let directory = SourceDirectory::new();
     let mut previous = ScriptRuntime::new(|_, _| Value::Null).unwrap();
@@ -1255,7 +1292,7 @@ fn interpreter_replacement_preserves_key_context_identities() {
         ))
         .unwrap();
     assert!(reloaded.modes()[1].kind == kind);
-    assert!(reloaded.modes()[1].name == mode);
+    assert_eq!(reloaded.modes()[1].name, mode);
     assert!(
         matches!(reloaded.resolve_keys_ids(&[scope], mode, &["j".into()]), KeyResolution::Command(command) if command == "new")
     );

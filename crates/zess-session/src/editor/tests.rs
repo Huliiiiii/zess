@@ -271,7 +271,7 @@ fn system_copy_uses_the_same_command_for_default_and_custom_bindings() {
             let (scopes, mode) = session.key_context();
             session.scripts.as_ref().unwrap().with_keymap(|keymap| {
                 let binding = keymap
-                    .effective_bindings(&scopes, &mode)
+                    .effective_bindings_ids(&scopes, mode)
                     .into_iter()
                     .find(|binding| binding.keys == ["space", "y"])
                     .unwrap();
@@ -779,7 +779,7 @@ fn starting_with_a_directory_requests_its_file_tree() {
             .iter()
             .any(|action| matches!(
                 &action.kind, zess_protocol::ClientActionKind::OpenPage { source }
-                    if source.kind == "files" && source.argument == json!({"path": ""})
+                    if source.kind.as_str() == "files" && source.argument == json!({"path": ""})
             ))
     );
 }
@@ -801,7 +801,7 @@ fn attaching_with_a_directory_requests_its_tree_and_keeps_the_open_document() {
             .iter()
             .any(|action| matches!(
                 &action.kind, zess_protocol::ClientActionKind::OpenPage { source }
-                    if source.kind == "files" && source.argument == json!({"path": "folder"})
+                    if source.kind.as_str() == "files" && source.argument == json!({"path": "folder"})
             ))
     );
     let buffer = session.client_state.views[&session.client_state.focus]
@@ -1051,7 +1051,7 @@ fn directory_previews_show_contents_without_browser_selection_or_status() {
     assert_eq!(rows[surface.scroll].text, "01.txt");
     assert_eq!(rows.len(), 30);
     let (scopes, _) = session.key_context();
-    assert!(scopes.contains(&"files"));
+    assert!(scopes.contains(&session.identities.intern_scope("files")));
 }
 
 #[test]

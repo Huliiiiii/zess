@@ -45,6 +45,113 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
 }
 
 #[test]
+fn a_split_keeps_revalidating_filtered_rows_until_the_provider_withdraws_its_file_tree_policy() {
+    use zess_protocol::resource::PageMetadata;
+
+    let mut pages = Pages::default();
+    pages.open("alternate-directory", Value::Null);
+    pages.filter(Some(&PageFilter {
+        kind: FilterKind::Plain,
+        text: "note".into(),
+    }));
+    let Some(CommandTarget::Page {
+        subscription_id,
+        input,
+    }) = pages.command_target(None)
+    else {
+        panic!("the filtered page should be subscribed");
+    };
+    let mut filtered = rows(subscription_id, input.generation, &["note.txt"]);
+    filtered.metadata = Some(PageMetadata {
+        view_id: 2,
+        buffer_id: 3,
+        options: json!({}),
+        cache_policy: PageCachePolicy::FileTree,
+    });
+    pages.apply(filtered);
+
+    let mut split = pages.split().unwrap();
+    assert!(split.verifying_file_rows());
+    split.reconnect();
+    assert!(split.verifying_file_rows());
+
+    let mut replacement = rows(split.subscription().unwrap(), 0, &["ordinary item"]);
+    replacement.metadata = Some(PageMetadata {
+        view_id: 4,
+        buffer_id: 3,
+        options: json!({}),
+        cache_policy: PageCachePolicy::Rows,
+    });
+    split.apply(replacement);
+    split.update(ResourceEvent::Refresh);
+    assert!(!split.verifying_file_rows());
+    let Some(CommandTarget::Page { input, .. }) = split.command_target(None) else {
+        panic!("the split should still be subscribed");
+    };
+    assert_eq!(input.selection.primary.as_deref(), Some("ordinary item"));
+}
+
+#[test]
+fn commands_carry_the_git_status_revision_of_the_displayed_rows() {
+    use zess_protocol::resource::CachedRows;
+
+    let mut pages = Pages::default();
+    pages.open("git", Value::Null);
+    let subscription = pages.subscription().unwrap();
+    let row = "directory:src";
+    let cached_entry = PageCacheEntry {
+        page_id: pages.active_page_id().unwrap(),
+        key: PageCacheKey::Rows,
+        revision: 1,
+    };
+    let current_revision = ItemSourceRevision(20);
+    let refreshed_revision = ItemSourceRevision(21);
+    let command = |pages: &Pages| {
+        let Some(CommandTarget::Page { input, .. }) = pages.command_target(None) else {
+            panic!("the Git page should be subscribed");
+        };
+        assert_eq!(input.selection.primary.as_deref(), Some(row));
+        input.item_source_revision
+    };
+
+    let mut initial = rows(subscription, 0, &[row]);
+    initial.output.item_source_revision = Some(current_revision);
+    initial.cache.rows = Some(CachedRows {
+        entry: cached_entry.clone(),
+        data: Some(std::mem::take(
+            &mut initial.output.display.as_mut().unwrap().rows,
+        )),
+    });
+    pages.apply(initial);
+    assert_eq!(command(&pages), Some(current_revision));
+
+    pages.update(ResourceEvent::Register);
+    let mut obsolete = rows(subscription, 0, &[row]);
+    obsolete.output.item_source_revision = Some(refreshed_revision);
+    pages.apply(obsolete);
+    assert_eq!(command(&pages), Some(current_revision));
+
+    let mut loading = rows(subscription, 1, &[]);
+    loading.output.display.as_mut().unwrap().loading = true;
+    pages.apply(loading);
+    assert_eq!(command(&pages), Some(current_revision));
+
+    // A hidden file changed, so the same directory row has a different source revision.
+    let mut verified = rows(subscription, 1, &[row]);
+    verified.output.display.as_mut().unwrap().rows.clear();
+    verified.output.item_source_revision = Some(refreshed_revision);
+    verified.cache.rows = Some(CachedRows {
+        entry: cached_entry,
+        data: None,
+    });
+    pages.apply(verified);
+    assert_eq!(command(&pages), Some(refreshed_revision));
+
+    pages.reconnect();
+    assert_eq!(command(&pages), None);
+}
+
+#[test]
 fn a_worktree_symbol_scan_waits_for_edits_and_closing_cancels_it() {
     let targets = vec![
         (
@@ -160,6 +267,7 @@ fn git_status_delays_queries_and_shows_writes_immediately() {
 
     let mut update = rows(id, 0, &["note.txt"]);
     update.metadata = Some(PageMetadata {
+        cache_policy: zess_plugin::PageCachePolicy::Rows,
         view_id: 12,
         buffer_id: 7,
         options: json!({"status-formats": {"loading": "GENERIC", "git-refreshing": "WAIT "}}),
@@ -244,6 +352,7 @@ fn page_statusline_reflects_local_selection_before_the_server_replies() {
     pages.command("files", 1);
     let mut update = rows(pages.subscription().unwrap(), 0, &["first", "second"]);
     update.metadata = Some(PageMetadata {
+        cache_policy: zess_plugin::PageCachePolicy::FileTree,
         view_id: 12,
         buffer_id: 7,
         options: json!({"status-formats": {"items": "{selected} of {items}"}}),
@@ -287,6 +396,7 @@ fn browser_rows_and_status_share_the_right_inset_beside_a_preview() {
     pages.command("git", 1);
     let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
     update.metadata = Some(PageMetadata {
+        cache_policy: zess_plugin::PageCachePolicy::Rows,
         view_id: 12,
         buffer_id: 7,
         options: Value::Null,
@@ -498,6 +608,79 @@ fn render_preview(pages: &mut Pages) -> Frame {
 }
 
 #[test]
+fn a_superseded_filter_response_cannot_replace_the_current_rows_or_selection() {
+    for kind in ["files", "git", "git-sidebar"] {
+        let mut pages = Pages::default();
+        pages.resize(80, 24);
+        pages.open(kind, Value::Null);
+        let id = pages.subscription().unwrap();
+        pages.apply(rows(id, 0, &["original.txt", "older.txt", "current.txt"]));
+        pages.take_requests();
+
+        let request_filter = |pages: &mut Pages, text: Option<&str>| {
+            let filter = text.map(|text| PageFilter {
+                kind: FilterKind::Plain,
+                text: text.into(),
+            });
+            pages.filter(filter.as_ref());
+            let requests = pages.take_requests();
+            let [
+                ClientMessage::Resource {
+                    request:
+                        ResourceRequest::Update {
+                            subscription_id,
+                            event: ResourceEvent::FilterChanged,
+                            input,
+                        },
+                },
+            ] = requests.as_slice()
+            else {
+                panic!("{kind} should send a filter update on its subscription");
+            };
+            assert_eq!(*subscription_id, id);
+            assert_eq!(input.filter, filter);
+            input.generation
+        };
+        let assert_projection =
+            |pages: &mut Pages, primary: &str, visible: &[&str], hidden: &str| {
+                let snapshot = pages.snapshot();
+                assert_eq!(
+                    snapshot.stack[0].selection.primary.as_deref(),
+                    Some(primary),
+                    "{kind} selection"
+                );
+                let rendered = render_preview(pages)
+                    .rows
+                    .into_iter()
+                    .flat_map(|row| row.spans)
+                    .map(|span| span.text)
+                    .collect::<String>();
+                for &name in visible {
+                    assert!(rendered.contains(name), "{kind} should show {name}");
+                }
+                assert!(!rendered.contains(hidden), "{kind} should hide {hidden}");
+            };
+
+        let older = request_filter(&mut pages, Some("older"));
+        let current = request_filter(&mut pages, Some("current"));
+        pages.apply(rows(id, current, &["current.txt"]));
+        pages.apply(rows(id, older, &["older.txt"]));
+        assert_projection(&mut pages, "current.txt", &["current.txt"], "older.txt");
+
+        let draft = request_filter(&mut pages, Some("draft"));
+        let restored = request_filter(&mut pages, None);
+        pages.apply(rows(id, restored, &["original.txt", "new.txt"]));
+        pages.apply(rows(id, draft, &["draft.txt"]));
+        assert_projection(
+            &mut pages,
+            "original.txt",
+            &["original.txt", "new.txt"],
+            "draft.txt",
+        );
+    }
+}
+
+#[test]
 fn settled_empty_find_rows_clear_the_preview_after_a_superseded_clear() {
     let mut pages = Pages::default();
     pages.resize(60, 8);
@@ -659,6 +842,7 @@ fn passive_file_previews_wrap_at_the_pane_edge_without_a_gutter() {
         pages.command("files", 1);
         let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
         update.metadata = Some(PageMetadata {
+            cache_policy: zess_plugin::PageCachePolicy::FileTree,
             view_id: 12,
             buffer_id: 7,
             options,

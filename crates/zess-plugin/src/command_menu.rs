@@ -10,7 +10,7 @@ use zess_filter::Filter;
 use zess_ui::{DisplayRow, FrameRow, SELECTION_STYLE, Span, clip_spans, fit};
 
 use crate::{
-    CommandCatalog, CommandContext, CommandInfo, CommandLineEntry, Keymap, ResolvedBinding,
+    CommandCatalog, CommandContext, CommandInfo, CommandLineEntry, Keymap, ModeId, ResolvedBinding,
 };
 
 static MATCHER: LazyLock<Mutex<Matcher>> =
@@ -526,10 +526,10 @@ pub fn help_rows(
     commands: &CommandCatalog,
     keymap: &Keymap,
     context: CommandContext<'_>,
-    mode: &str,
+    mode: ModeId,
 ) -> Vec<DisplayRow> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for binding in keymap.effective_bindings(context.scopes, mode) {
+    for binding in keymap.effective_bindings_ids(context.scopes, mode) {
         if commands
             .resolve(binding.command)
             .is_some_and(|command| !command.available_in(context))
@@ -540,14 +540,14 @@ pub fn help_rows(
     }
     let mut rows = Vec::new();
     for scope in context.scopes.iter().copied().rev() {
-        let Some(scope_id) = keymap.identities().scope(scope) else {
-            continue;
-        };
-        let Some(bindings) = groups.remove(&scope_id) else {
+        let Some(bindings) = groups.remove(&scope) else {
             continue;
         };
         rows.push(DisplayRow {
-            text: keymap.scope_label(scope).to_owned(),
+            text: keymap.scope_label_id(scope).map_or_else(
+                || keymap.identities().scope_name(scope).to_string(),
+                str::to_owned,
+            ),
             style: "status".into(),
             ..DisplayRow::default()
         });

@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn page_source_encodes_and_decodes_the_plugin_kind_as_a_string() {
+    let payload = serde_json::json!({
+        "kind": "plugin/候補",
+        "argument": {"root": "work"}
+    });
+    let source: resource::PageSource = serde_json::from_value(payload.clone()).unwrap();
+    assert_eq!(source.kind.as_str(), "plugin/候補");
+    assert_eq!(serde_json::to_value(source).unwrap(), payload);
+}
+
+#[test]
 fn attachment_messages_without_initial_documents_still_decode() {
     let attach = r#"{"type":"attach","expected_session":null,"client_id":"client",
         "width":80,"height":24,"files":[]}"#;
@@ -26,13 +37,15 @@ fn protocol_compatibility_depends_only_on_the_protocol_version() {
         .check_compatible(&VersionInfo::new("different-build"))
         .unwrap();
 
-    let incompatible = VersionInfo {
-        protocol_version: local.protocol_version + 1,
-        build_id: local.build_id.clone(),
-    };
-    let error = local.check_compatible(&incompatible).unwrap_err();
-    assert_eq!(error.expected, local);
-    assert_eq!(error.actual, incompatible);
+    for protocol_version in [local.protocol_version - 1, local.protocol_version + 1] {
+        let incompatible = VersionInfo {
+            protocol_version,
+            build_id: local.build_id.clone(),
+        };
+        let error = local.check_compatible(&incompatible).unwrap_err();
+        assert_eq!(error.expected, local);
+        assert_eq!(error.actual, incompatible);
+    }
 }
 
 #[test]

@@ -442,6 +442,7 @@ fn an_unjournaled_historical_open_keeps_its_document_when_the_page_detaches() {
                 input: PageCommandInput {
                     generation: 0,
                     selection,
+                    item_source_revision: None,
                     register: None,
                 },
             },

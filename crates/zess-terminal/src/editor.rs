@@ -5,21 +5,23 @@ use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Query, QueryKind};
-use zess_plugin::KeyScopeId;
 use zess_plugin::command_menu::{
     CommandGrid, Completion, CompletionDirection, binding_entries, command_prompt_selection,
     complete_command, render_key_hints,
 };
+use zess_plugin::{IdentityRegistry, KeyScopeId, ModeId};
 use zess_protocol::bindings::{
     BindingCatalog, BindingCommand, CommandContext, CommandInfo, CommandSurface, HostRequest,
     KeyResolution, KeyState, Keymap,
 };
 use zess_ui::{CursorShape, Frame, MouseEvent, MouseKind};
 
+pub(crate) mod filter;
 mod help;
 #[cfg(test)]
 mod tests;
 
+use filter::{FilterEdit, FilterTarget};
 use help::{Help, HelpAction};
 
 pub(super) enum PromptEvent {
@@ -40,10 +42,13 @@ pub(super) enum ClientInput {
 enum PromptKind {
     #[default]
     Command,
-    HelpFilter(QueryKind),
+    HelpFilter {
+        kind: QueryKind,
+        edit: FilterEdit,
+    },
     External {
         label: String,
-        scopes: Vec<String>,
+        scopes: Vec<KeyScopeId>,
         query: Option<QueryKind>,
     },
 }
@@ -56,7 +61,7 @@ struct Prompt {
     cursor: usize,
     completion: Option<Completion>,
     command_surface: CommandSurface,
-    command_scopes: Vec<String>,
+    command_scopes: Vec<KeyScopeId>,
     command_buffer_kind: Option<String>,
 }
 
@@ -133,7 +138,7 @@ impl Prompt {
         self.error = None;
         let command = if matches!(
             self.kind,
-            PromptKind::HelpFilter(_) | PromptKind::External { query: Some(_), .. }
+            PromptKind::HelpFilter { .. } | PromptKind::External { query: Some(_), .. }
         ) {
             match command {
                 "prompt.complete-left" => "prompt.move-left",
@@ -164,7 +169,7 @@ impl Prompt {
                 self.completion = None;
             }
             "prompt.toggle-regex" | "prompt.toggle-glob" => {
-                if let PromptKind::HelpFilter(query)
+                if let PromptKind::HelpFilter { kind: query, .. }
                 | PromptKind::External {
                     query: Some(query), ..
                 } = &mut self.kind
@@ -194,16 +199,11 @@ impl Prompt {
                 if !matches!(self.kind, PromptKind::Command) {
                     return true;
                 }
-                let scopes = self
-                    .command_scopes
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>();
                 complete_command(
                     &catalog.commands,
                     CommandContext {
                         surface: self.command_surface,
-                        scopes: &scopes,
+                        scopes: &self.command_scopes,
                         buffer_kind: self.command_buffer_kind.as_deref(),
                     },
                     &mut self.text,
@@ -217,6 +217,26 @@ impl Prompt {
         true
     }
 
+    fn apply_filter_event(
+        text: &str,
+        kind: QueryKind,
+        error: &mut Option<String>,
+        edit: &FilterEdit,
+        target: &mut dyn FilterTarget,
+        event: PromptEvent,
+    ) -> bool {
+        let closing = matches!(event, PromptEvent::Submit | PromptEvent::Cancel);
+        let query = Query {
+            kind,
+            text: text.to_owned(),
+        };
+        *error = edit
+            .handle(target, event, query)
+            .err()
+            .map(|error| error.to_string());
+        closing && error.is_none()
+    }
+
     fn resolve_command_line<'a>(
         &self,
         catalog: &'a BindingCatalog,
@@ -226,15 +246,10 @@ impl Prompt {
             .commands
             .resolve_command_line(name)
             .with_context(|| format!("unknown command: {name}"))?;
-        let scopes = self
-            .command_scopes
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
         command.require_available(
             CommandContext {
                 surface: self.command_surface,
-                scopes: &scopes,
+                scopes: &self.command_scopes,
                 buffer_kind: self.command_buffer_kind.as_deref(),
             },
             name,
@@ -248,16 +263,11 @@ impl Prompt {
             return Ok(ClientInput::Consumed);
         }
         let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-        let scopes = self
-            .command_scopes
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
         let selected = command_prompt_selection(
             &catalog.commands,
             CommandContext {
                 surface: self.command_surface,
-                scopes: &scopes,
+                scopes: &self.command_scopes,
                 buffer_kind: self.command_buffer_kind.as_deref(),
             },
             &self.text,
@@ -285,7 +295,7 @@ impl Prompt {
                     .render(&mut frame.rows, frame.width.into());
                 (":", None)
             }
-            PromptKind::HelpFilter(query) => ("filter", Some(query)),
+            PromptKind::HelpFilter { kind: query, .. } => ("filter", Some(query)),
             PromptKind::External { label, query, .. } => (label.as_str(), query.as_ref()),
         };
         let label = match query {
@@ -304,16 +314,11 @@ impl Prompt {
     }
 
     fn grid(&self, catalog: &BindingCatalog, width: u16, height: u16) -> CommandGrid {
-        let scopes = self
-            .command_scopes
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
         CommandGrid::new(
             &catalog.commands,
             CommandContext {
                 surface: self.command_surface,
-                scopes: &scopes,
+                scopes: &self.command_scopes,
                 buffer_kind: self.command_buffer_kind.as_deref(),
             },
             &self.text,
@@ -346,34 +351,44 @@ struct OpenHelp {
 }
 
 fn key_context<'a>(
+    identities: &IdentityRegistry,
     prompt: Option<&'a Prompt>,
     help: Option<&'a OpenHelp>,
-    scopes: &'a [&'a str],
-    mode: &'a str,
-) -> (Cow<'a, [&'a str]>, &'a str) {
+    scopes: &'a [KeyScopeId],
+    mode: ModeId,
+) -> (Cow<'a, [KeyScopeId]>, ModeId) {
     match prompt.map(|prompt| &prompt.kind) {
-        Some(PromptKind::Command | PromptKind::HelpFilter(_)) => {
-            (Cow::Borrowed(&["global"]), "prompt")
-        }
-        Some(PromptKind::External { scopes, .. }) => (
-            Cow::Owned(scopes.iter().map(String::as_str).collect()),
-            "prompt",
+        Some(PromptKind::Command | PromptKind::HelpFilter { .. }) => (
+            Cow::Owned(vec![identities.intern_scope("global")]),
+            ModeId::PROMPT,
         ),
-        None => match help.filter(|help| help.page.focused()) {
-            Some(help) => (Cow::Borrowed(&["global", "data", "help"]), help.page.mode()),
-            None => (Cow::Borrowed(scopes), mode),
-        },
+        Some(PromptKind::External { scopes, .. }) => (Cow::Borrowed(scopes), ModeId::PROMPT),
+        None => {
+            help.filter(|help| help.page.focused())
+                .map_or((Cow::Borrowed(scopes), mode), |help| {
+                    (
+                        Cow::Owned(vec![
+                            identities.intern_scope("global"),
+                            KeyScopeId::FILTER_LIST,
+                            identities.intern_scope("data"),
+                            identities.intern_scope("help"),
+                        ]),
+                        help.page.mode(),
+                    )
+                })
+        }
     }
 }
 
 pub(super) struct KeyContext<'a> {
-    pub scopes: &'a [&'a str],
-    pub mode: &'a str,
+    pub scopes: &'a [KeyScopeId],
+    pub mode: ModeId,
     pub command_buffer_kind: Option<&'a str>,
 }
 
 #[derive(Default)]
 pub(super) struct ClientEditor {
+    identities: IdentityRegistry,
     surface: CommandSurface,
     bindings: Option<Bindings>,
     prompt: Option<Prompt>,
@@ -392,8 +407,13 @@ impl ClientEditor {
         }
     }
 
-    pub(super) fn set_catalog(&mut self, catalog: BindingCatalog) {
-        let keymap = catalog.keymap();
+    pub(super) fn set_catalog(
+        &mut self,
+        mut catalog: BindingCatalog,
+        identities: IdentityRegistry,
+    ) {
+        let keymap = catalog.bind_keymap(&identities);
+        self.identities = identities;
         if let Some(help) = &mut self.help {
             help.page.refresh(&catalog, &keymap);
         }
@@ -436,7 +456,7 @@ impl ClientEditor {
             buffer_kind: context.command_buffer_kind,
         };
         keymap
-            .effective_bindings(context.scopes, context.mode)
+            .effective_bindings_ids(context.scopes, context.mode)
             .into_iter()
             .filter(|binding| {
                 catalog
@@ -534,6 +554,10 @@ impl ClientEditor {
         query: Option<QueryKind>,
     ) {
         self.reset_input();
+        let scopes = scopes
+            .iter()
+            .map(|name| self.identities.intern_scope(name))
+            .collect();
         self.prompt = Some(Prompt {
             cursor: text.len(),
             text,
@@ -544,6 +568,39 @@ impl ClientEditor {
             },
             ..Prompt::default()
         });
+    }
+
+    pub(super) fn open_filter_prompt(&mut self, edit: &FilterEdit) {
+        let query = edit.query();
+        self.open_prompt(
+            "filter".into(),
+            query.text.clone(),
+            vec!["global".into()],
+            Some(query.kind),
+        );
+    }
+
+    pub(super) fn filter_prompt_event(
+        &mut self,
+        edit: &FilterEdit,
+        target: &mut dyn FilterTarget,
+        event: PromptEvent,
+    ) -> bool {
+        let Some(prompt) = &mut self.prompt else {
+            return false;
+        };
+        let PromptKind::External {
+            query: Some(kind), ..
+        } = prompt.kind
+        else {
+            return false;
+        };
+        let closed =
+            Prompt::apply_filter_event(&prompt.text, kind, &mut prompt.error, edit, target, event);
+        if closed {
+            self.reset_input();
+        }
+        closed
     }
 
     pub(super) fn external_prompt(&self) -> bool {
@@ -562,7 +619,7 @@ impl ClientEditor {
     pub(super) fn query_kind(&self) -> Option<QueryKind> {
         match &self.prompt.as_ref()?.kind {
             PromptKind::External { query, .. } => *query,
-            PromptKind::HelpFilter(kind) => Some(*kind),
+            PromptKind::HelpFilter { kind, .. } => Some(*kind),
             PromptKind::Command => None,
         }
     }
@@ -597,17 +654,21 @@ impl ClientEditor {
         match prompt.kind {
             PromptKind::Command => ClientInput::Consumed,
             PromptKind::External { .. } => ClientInput::Prompt(event),
-            PromptKind::HelpFilter(kind) => {
-                match event {
-                    PromptEvent::Changed => {
-                        let help = &mut self.help.as_mut().unwrap().page;
-                        let query = Query {
-                            kind,
-                            text: prompt.text.clone(),
-                        };
-                        prompt.error = help.filter(query).err().map(|error| error.to_string());
-                    }
-                    PromptEvent::Submit | PromptEvent::Cancel => self.reset_input(),
+            PromptKind::HelpFilter { kind, ref edit } => {
+                let help = &mut self
+                    .help
+                    .as_mut()
+                    .expect("a Help filter prompt requires its Help page")
+                    .page;
+                if Prompt::apply_filter_event(
+                    &prompt.text,
+                    kind,
+                    &mut prompt.error,
+                    edit,
+                    help,
+                    event,
+                ) {
+                    self.reset_input();
                 }
                 ClientInput::Consumed
             }
@@ -645,6 +706,7 @@ impl ClientEditor {
             return Ok(ClientInput::Unbound);
         };
         let (key_scopes, key_mode) = key_context(
+            &self.identities,
             self.prompt.as_ref(),
             self.help.as_ref(),
             context.scopes,
@@ -653,7 +715,7 @@ impl ClientEditor {
         let key = if key == " " { "space" } else { key };
         if bindings
             .keymap
-            .synchronize(&mut self.matching, &key_scopes, key_mode)
+            .synchronize_ids(&mut self.matching, &key_scopes, key_mode)
         {
             let cancelled = !self.prefix.is_empty() && self.git_operation_prefix;
             self.prefix.clear();
@@ -661,48 +723,49 @@ impl ClientEditor {
                 return Ok(ClientInput::CancelledKeySequence);
             }
         }
-        let command = match bindings
-            .keymap
-            .advance(&mut self.matching, &key_scopes, key_mode, key)
-        {
-            KeyResolution::Prefix => {
-                self.prefix.push(key.to_owned());
-                self.git_operation_prefix = self.git_operation_context_pending()
-                    && bindings
-                        .keymap
-                        .effective_bindings(&key_scopes, key_mode)
-                        .iter()
-                        .any(|binding| {
-                            binding.keys.starts_with(&self.prefix)
-                                && bindings.git_operation_scopes.contains(&binding.scope)
-                        });
-                return Ok(ClientInput::Consumed);
-            }
-            KeyResolution::Unbound => {
-                if !self.prefix.is_empty() {
-                    self.prefix.clear();
-                    return Ok(ClientInput::CancelledKeySequence);
-                }
-                if let Some(prompt) = &mut self.prompt {
-                    let text = if key == "space" { " " } else { key };
-                    if text.chars().count() == 1 && !text.contains(['\n', '\r']) {
-                        prompt.insert(text);
-                        if !matches!(prompt.kind, PromptKind::Command) {
-                            return Ok(self.prompt_event(PromptEvent::Changed));
-                        }
-                    } else {
-                        prompt.completion = None;
-                    }
+        let command =
+            match bindings
+                .keymap
+                .advance_ids(&mut self.matching, &key_scopes, key_mode, key)
+            {
+                KeyResolution::Prefix => {
+                    self.prefix.push(key.to_owned());
+                    self.git_operation_prefix = self.git_operation_context_pending()
+                        && bindings
+                            .keymap
+                            .effective_bindings_ids(&key_scopes, key_mode)
+                            .iter()
+                            .any(|binding| {
+                                binding.keys.starts_with(&self.prefix)
+                                    && bindings.git_operation_scopes.contains(&binding.scope)
+                            });
                     return Ok(ClientInput::Consumed);
                 }
-                return Ok(if self.help_focused() {
-                    ClientInput::Consumed
-                } else {
-                    ClientInput::Unbound
-                });
-            }
-            KeyResolution::Command(command) => command,
-        };
+                KeyResolution::Unbound => {
+                    if !self.prefix.is_empty() {
+                        self.prefix.clear();
+                        return Ok(ClientInput::CancelledKeySequence);
+                    }
+                    if let Some(prompt) = &mut self.prompt {
+                        let text = if key == "space" { " " } else { key };
+                        if text.chars().count() == 1 && !text.contains(['\n', '\r']) {
+                            prompt.insert(text);
+                            if !matches!(prompt.kind, PromptKind::Command) {
+                                return Ok(self.prompt_event(PromptEvent::Changed));
+                            }
+                        } else {
+                            prompt.completion = None;
+                        }
+                        return Ok(ClientInput::Consumed);
+                    }
+                    return Ok(if self.help_focused() {
+                        ClientInput::Consumed
+                    } else {
+                        ClientInput::Unbound
+                    });
+                }
+                KeyResolution::Command(command) => command,
+            };
         self.prefix.clear();
         let action = bindings
             .catalog
@@ -744,9 +807,21 @@ impl ClientEditor {
                 let Bindings {
                     catalog, keymap, ..
                 } = self.bindings.as_ref().unwrap();
-                let (scopes, mode) =
-                    key_context(self.prompt.as_ref(), None, context.scopes, context.mode);
-                let title = keymap.scope_label(scopes.last().copied().unwrap_or("global"));
+                let (scopes, mode) = key_context(
+                    &self.identities,
+                    self.prompt.as_ref(),
+                    None,
+                    context.scopes,
+                    context.mode,
+                );
+                let title_scope = scopes
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| self.identities.intern_scope("global"));
+                let title = keymap.scope_label_id(title_scope).map_or_else(
+                    || self.identities.scope_name(title_scope).to_string(),
+                    str::to_owned,
+                );
                 self.help = Some(OpenHelp {
                     page: Help::new(
                         catalog,
@@ -757,7 +832,7 @@ impl ClientEditor {
                             buffer_kind: context.command_buffer_kind,
                         },
                         mode,
-                        title,
+                        &title,
                     ),
                     suspended: self.prompt.take(),
                 });
@@ -768,11 +843,15 @@ impl ClientEditor {
             && let (Some(help), Some(command)) = (&mut self.help, native)
         {
             if help.page.focused() && command == "data.filter" {
-                let query = help.page.query();
+                let edit = help.page.start_filter(height);
+                let query = edit.query();
                 self.prompt = Some(Prompt {
                     text: query.text.clone(),
                     cursor: query.text.len(),
-                    kind: PromptKind::HelpFilter(query.kind),
+                    kind: PromptKind::HelpFilter {
+                        kind: query.kind,
+                        edit,
+                    },
                     ..Prompt::default()
                 });
                 return Ok(ClientInput::Consumed);
@@ -794,11 +873,16 @@ impl ClientEditor {
                 } else {
                     context.command_buffer_kind.map(str::to_owned)
                 };
-                let (scopes, _) =
-                    key_context(None, self.help.as_ref(), context.scopes, context.mode);
+                let (scopes, _) = key_context(
+                    &self.identities,
+                    None,
+                    self.help.as_ref(),
+                    context.scopes,
+                    context.mode,
+                );
                 self.prompt = Some(Prompt {
                     command_surface: self.surface,
-                    command_scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+                    command_scopes: scopes.into_owned(),
                     command_buffer_kind,
                     ..Prompt::default()
                 });
@@ -886,7 +970,7 @@ impl ClientEditor {
         };
         if let Some(help) = &self.help {
             let editing = self.prompt.as_ref().and_then(|prompt| match prompt.kind {
-                PromptKind::HelpFilter(kind) => Some((kind, prompt.text.as_str())),
+                PromptKind::HelpFilter { kind, .. } => Some((kind, prompt.text.as_str())),
                 _ => None,
             });
             help.page.render(frame, editing);
@@ -895,12 +979,13 @@ impl ClientEditor {
             prompt.render(catalog, frame);
         } else if !self.prefix.is_empty() {
             let (scopes, mode) = key_context(
+                &self.identities,
                 self.prompt.as_ref(),
                 self.help.as_ref(),
                 context.scopes,
                 context.mode,
             );
-            let bindings = keymap.effective_bindings(&scopes, mode);
+            let bindings = keymap.effective_bindings_ids(&scopes, mode);
             let mut prefix_bindings = bindings
                 .iter()
                 .filter(|binding| binding.keys.starts_with(&self.prefix))

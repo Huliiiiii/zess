@@ -12,7 +12,7 @@ pub struct PreviewPosition {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PagePosition {
+pub struct PagePosition<M = String> {
     pub page_id: PageId,
     pub clone_from: Option<PageSplit>,
     pub source: PageSource,
@@ -20,9 +20,26 @@ pub struct PagePosition {
     pub selection: ItemSelection,
     pub scroll: usize,
     pub horizontal_scroll: usize,
-    pub mode: String,
+    pub mode: M,
     pub filter: Option<PageFilter>,
     pub preview: Option<PreviewPosition>,
+}
+
+impl<M> PagePosition<M> {
+    pub fn map_mode<N>(self, map: impl FnOnce(M) -> N) -> PagePosition<N> {
+        PagePosition {
+            page_id: self.page_id,
+            clone_from: self.clone_from,
+            source: self.source,
+            source_buffer: self.source_buffer,
+            selection: self.selection,
+            scroll: self.scroll,
+            horizontal_scroll: self.horizontal_scroll,
+            mode: map(self.mode),
+            filter: self.filter,
+            preview: self.preview,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

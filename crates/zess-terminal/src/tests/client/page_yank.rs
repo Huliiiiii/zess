@@ -27,7 +27,7 @@ fn page_yank_uses_the_register_only_for_the_next_command() {
         registry.binding("files", "normal", &[key], command);
     }
     let mut workbench = workbench::Workbench::default();
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     workbench
         .apply_request(
             HostRequest::OpenBuffer {
@@ -223,6 +223,7 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
                 document: None,
                 patch_revision: None,
                 metadata: Some(PageMetadata {
+                    cache_policy: zess_plugin::PageCachePolicy::FileTree,
                     view_id: 20,
                     buffer_id: 21,
                     options: serde_json::json!({}),

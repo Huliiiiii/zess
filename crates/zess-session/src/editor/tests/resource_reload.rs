@@ -59,6 +59,80 @@ fn page_input() -> PageInput {
     }
 }
 
+#[test]
+fn native_plugins_publish_directory_cache_entries_by_policy() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use zess_plugin::{
+        BufferPlugin, FileTree, FileTreeListing, PageCachePolicy, PluginOutput, PluginRegistrar,
+    };
+
+    struct DirectoryPlugin(PageCachePolicy);
+
+    impl BufferPlugin for DirectoryPlugin {
+        fn page_cache_policy(&self) -> PageCachePolicy {
+            self.0
+        }
+
+        fn rebuilds_page_projection(&self) -> bool {
+            true
+        }
+
+        fn update(&mut self, _: &PluginInput) -> anyhow::Result<PluginOutput> {
+            Ok(PluginOutput {
+                display: Some(zess_ui::Display {
+                    rows: vec![zess_ui::DisplayRow {
+                        id: "note.txt".into(),
+                        text: "note.txt".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                file_tree: Some(FileTree {
+                    directories: [(String::new(), FileTreeListing::Ready)].into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        }
+    }
+
+    let root = Fixture::new();
+    let mut session = Session::new(root.0.clone(), &[], None).unwrap();
+    session.handle_resource(ResourceRequest::CacheInterest { entries: vec![] });
+    for (sequence, kind, policy) in [
+        (1, "alternate-directory", PageCachePolicy::FileTree),
+        (2, "files", PageCachePolicy::Rows),
+    ] {
+        session
+            .scripts
+            .as_mut()
+            .unwrap()
+            .buffer(kind, Rc::new(RefCell::new(DirectoryPlugin(policy))));
+        let update = subscribe(&mut session, sequence, sequence, kind, page_input())
+            .pop()
+            .unwrap();
+        assert_eq!(update.metadata.unwrap().cache_policy, policy);
+        match policy {
+            PageCachePolicy::FileTree => {
+                let [directory] = update.cache.directories.as_slice() else {
+                    panic!("a file-tree projection should publish a root directory");
+                };
+                let [row] = directory.data.as_ref().unwrap().rows.as_slice() else {
+                    panic!("the root directory should contain the projected file");
+                };
+                assert_eq!(row.row.id, "note.txt");
+                assert!(update.cache.rows.is_none());
+            }
+            PageCachePolicy::Rows => {
+                assert!(update.cache.directories.is_empty());
+                let rows = update.cache.rows.unwrap().data.unwrap();
+                assert_eq!(rows[0].id, "note.txt");
+            }
+        }
+    }
+}
+
 fn invoke(
     session: &mut Session,
     subscription_id: u64,
@@ -73,6 +147,7 @@ fn invoke(
                 input: PageCommandInput {
                     generation: input.generation,
                     selection: input.selection.clone(),
+                    item_source_revision: None,
                     register: input.register,
                 },
             },

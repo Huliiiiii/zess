@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -225,6 +225,7 @@ pub struct BufferSummary {
 }
 
 pub const DEFINITION_KEY_SCOPE: &str = "lsp-definition";
+pub use zess_plugin::FILTER_LIST_KEY_SCOPE;
 pub const GOTO_DEFINITION_COMMAND: &str = "text.goto-definition";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -356,6 +357,9 @@ pub struct SemanticRow {
     pub line_number: Option<usize>,
     pub id: String,
     pub text: String,
+    /// Byte ranges of matches in `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<std::ops::Range<usize>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefix: Vec<Span>,
     pub cells: Vec<Vec<Span>>,

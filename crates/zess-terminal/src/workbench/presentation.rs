@@ -480,8 +480,8 @@ impl Workbench {
         self.editor.render(
             &mut frame,
             &KeyContext {
-                scopes: &scopes.iter().map(String::as_str).collect::<Vec<_>>(),
-                mode: &mode,
+                scopes: &scopes,
+                mode,
                 command_buffer_kind: self.command_buffer_kind(state),
             },
         );

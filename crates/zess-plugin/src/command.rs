@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::HostRequest;
+use crate::{HostRequest, IdentityRegistry, KeyScopeId};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CommandSurface {
@@ -37,7 +37,7 @@ impl CommandScope {
 #[derive(Clone, Copy, Default)]
 pub struct CommandContext<'a> {
     pub surface: CommandSurface,
-    pub scopes: &'a [&'a str],
+    pub scopes: &'a [KeyScopeId],
     pub buffer_kind: Option<&'a str>,
 }
 
@@ -47,19 +47,31 @@ pub struct CommandInfo {
     pub description: String,
     pub command_line: Option<CommandLineEntry>,
     pub scope: CommandScope,
+    #[serde(skip)]
+    focused_scopes: Vec<KeyScopeId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) argument_completions: Vec<String>,
 }
 
 impl CommandInfo {
+    fn bind_scopes(&mut self, identities: &IdentityRegistry) {
+        if let CommandScope::Focused { scopes, .. } = &self.scope {
+            self.focused_scopes = scopes
+                .iter()
+                .map(|scope| identities.intern_scope(scope))
+                .collect();
+        }
+    }
+
     pub fn available_in(&self, context: CommandContext<'_>) -> bool {
         match &self.scope {
             CommandScope::Workspace => context.surface == CommandSurface::Workspace,
-            CommandScope::Focused { scopes, surface } => {
+            CommandScope::Focused { surface, .. } => {
                 surface.is_none_or(|surface| context.surface == surface)
-                    && scopes
+                    && self
+                        .focused_scopes
                         .iter()
-                        .any(|scope| context.scopes.contains(&scope.as_str()))
+                        .any(|scope| context.scopes.contains(scope))
             }
             CommandScope::Buffer(kinds) => {
                 kinds.iter().any(|kind| context.buffer_kind == Some(kind))
@@ -123,6 +135,12 @@ pub struct CommandCatalog {
 }
 
 impl CommandCatalog {
+    pub(super) fn bind_scopes(&mut self, identities: &IdentityRegistry) {
+        for command in self.commands.values_mut() {
+            command.bind_scopes(identities);
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &CommandInfo> {
         self.commands.values()
     }
@@ -157,17 +175,23 @@ impl CommandCatalog {
             .map(|(command, _)| command)
     }
 
-    pub(super) fn register_action(&mut self, id: &str, description: &str, scope: CommandScope) {
-        self.commands.insert(
-            id.to_owned(),
-            CommandInfo {
-                id: id.to_owned(),
-                description: description.to_owned(),
-                command_line: None,
-                scope,
-                argument_completions: Vec::new(),
-            },
-        );
+    pub(super) fn register_action(
+        &mut self,
+        id: &str,
+        description: &str,
+        scope: CommandScope,
+        identities: &IdentityRegistry,
+    ) {
+        let mut command = CommandInfo {
+            id: id.to_owned(),
+            description: description.to_owned(),
+            command_line: None,
+            scope,
+            focused_scopes: Vec::new(),
+            argument_completions: Vec::new(),
+        };
+        command.bind_scopes(identities);
+        self.commands.insert(id.to_owned(), command);
     }
 
     pub(super) fn set_argument_completions(&mut self, id: &str, values: Vec<String>) {

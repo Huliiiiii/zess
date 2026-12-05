@@ -34,6 +34,7 @@ pub struct Filter {
 
 #[derive(Clone)]
 enum Matcher {
+    All,
     Substring { text: String, case: Case },
     Glob { matcher: GlobMatcher, case: Case },
     Regex(Regex),
@@ -57,6 +58,13 @@ impl Filter {
 
     pub fn compile(query: &Query, case: Case) -> Result<Self, CompileError> {
         let pattern = query.text.as_str();
+        if pattern.is_empty() {
+            return Ok(Self {
+                query: query.clone(),
+                matcher: Matcher::All,
+            });
+        }
+
         let matcher = match query.kind {
             QueryKind::Glob => {
                 let pattern = match case {
@@ -113,6 +121,7 @@ impl Filter {
 
     pub fn is_match(&self, candidate: &str) -> bool {
         match &self.matcher {
+            Matcher::All => true,
             Matcher::Substring {
                 text,
                 case: Case::Sensitive,
@@ -134,13 +143,14 @@ impl Filter {
     }
 
     /// Returns the nonempty match ranges as byte offsets into the original candidate.
-    /// A glob, when it matches, covers the entire candidate.
+    /// A nonempty glob, when it matches, covers the entire candidate.
     pub fn match_ranges(&self, candidate: &str) -> Vec<Range<usize>> {
-        if self.is_empty() || candidate.is_empty() {
+        if candidate.is_empty() {
             return Vec::new();
         }
 
         match &self.matcher {
+            Matcher::All => Vec::new(),
             Matcher::Substring {
                 text,
                 case: Case::Sensitive,
@@ -189,10 +199,7 @@ impl Default for Filter {
     fn default() -> Self {
         Self {
             query: Query::default(),
-            matcher: Matcher::Substring {
-                text: String::new(),
-                case: Case::Sensitive,
-            },
+            matcher: Matcher::All,
         }
     }
 }
