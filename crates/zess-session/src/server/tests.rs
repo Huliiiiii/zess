@@ -5,12 +5,59 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use zess_ipc::Listener;
 
 use super::*;
+
+fn stop_test_server(socket: &Path) -> Result<()> {
+    let stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream);
+    let version = VersionInfo::new(zess_build::version());
+    framing::write(
+        reader.get_mut(),
+        &ClientMessage::Hello {
+            version: version.clone(),
+        },
+    )?;
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    anyhow::ensure!(
+        matches!(serde_json::from_str(&line)?, ServerMessage::Hello { version: server } if server == version),
+        "test server did not confirm the stop connection's handshake"
+    );
+
+    framing::write(reader.get_mut(), &ClientMessage::Stop { force: true })?;
+    line.clear();
+    reader.read_line(&mut line)?;
+    anyhow::ensure!(
+        matches!(serde_json::from_str(&line)?, ServerMessage::Exited),
+        "test server did not confirm the stop request"
+    );
+    Ok(())
+}
+
+fn finish_test_server(root: &Path, socket: &Path, server: Option<thread::JoinHandle<Result<()>>>) {
+    let stopped = server.map(|server| {
+        if !server.is_finished() {
+            stop_test_server(socket)?;
+        }
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("test server thread panicked"))?
+    });
+    let removed = fs::remove_dir_all(root);
+    if !thread::panicking() {
+        if let Some(stopped) = stopped {
+            stopped.unwrap();
+        }
+        removed.unwrap();
+    }
+}
 
 fn stream_pair() -> (Stream, Stream) {
     static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
@@ -422,19 +469,7 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
     }
     impl Drop for RunningServer {
         fn drop(&mut self) {
-            if let Ok(mut stream) = UnixStream::connect(&self.socket) {
-                let _ = framing::write(
-                    &mut stream,
-                    &ClientMessage::Hello {
-                        version: VersionInfo::new(zess_build::version()),
-                    },
-                );
-                let _ = framing::write(&mut stream, &ClientMessage::Stop { force: true });
-            }
-            if let Some(thread) = self.thread.take() {
-                thread.join().unwrap().unwrap();
-            }
-            fs::remove_dir_all(&self.root).unwrap();
+            finish_test_server(&self.root, &self.socket, self.thread.take());
         }
     }
     fn send(stream: &mut UnixStream, message: &ClientMessage) {

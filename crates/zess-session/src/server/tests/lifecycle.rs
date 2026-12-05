@@ -82,22 +82,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if let Ok(mut stream) = UnixStream::connect(&self.socket) {
-            let _ = framing::write(
-                &mut stream,
-                &ClientMessage::Hello {
-                    version: VersionInfo::new(zess_build::version()),
-                },
-            );
-            let _ = framing::write(&mut stream, &ClientMessage::Stop { force: true });
-        }
-        if let Some(thread) = self.thread.take() {
-            let result = thread.join();
-            if !thread::panicking() {
-                result.unwrap().unwrap();
-            }
-        }
-        fs::remove_dir_all(&self.root).unwrap();
+        finish_test_server(&self.root, &self.socket, self.thread.take());
     }
 }
 
