@@ -176,6 +176,46 @@ fn files_save_error(fixture: &Fixture) -> String {
     error.to_string()
 }
 
+#[test]
+fn files_report_malformed_prompt_results_without_changing_the_plan() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[]);
+    session.command("files").unwrap();
+    settle(&mut session);
+    let view = session.client_state.focus;
+
+    for (result, expected_error) in [
+        (
+            json!({"purpose": "other", "text": "new.txt", "cancelled": false}),
+            None,
+        ),
+        (
+            json!({"text": "new.txt", "cancelled": false}),
+            Some("Files prompt result requires a string purpose"),
+        ),
+        (
+            json!({"purpose": "create", "cancelled": false}),
+            Some("Files prompt result requires a string text value"),
+        ),
+        (
+            json!({"purpose": "create", "text": "new.txt", "cancelled": "false"}),
+            Some("Files prompt result requires a boolean cancelled value"),
+        ),
+        (
+            json!({"purpose": "create", "text": "new.txt", "cancelled": true}),
+            None,
+        ),
+    ] {
+        let outcome = session.dispatch(view, "layer_result", result.clone());
+        if let Some(message) = expected_error {
+            assert_eq!(outcome.unwrap_err().root_cause().to_string(), message);
+        } else {
+            outcome.unwrap();
+        }
+        assert!(!session.modified(), "{result}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn files_save_reports_partial_failure_and_retries_pending_page_operations() {
