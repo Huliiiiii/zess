@@ -8,7 +8,8 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use zess_filter::Filter;
 use zess_git::{
-    CommitFile, DiffSide, DiffTarget, FileStatus, GitEntry, GitPath, LineStats, StagingStatus,
+    CommitFile, CommitFileStatus, DiffSide, DiffTarget, FileStatus, GitEntry, GitPath, LineStats,
+    StagingStatus, TrackedChange, WorktreeEntryStatus,
 };
 use zess_plugin::{ItemSelection, compare_file_paths};
 use zess_ui::DisplayRow;
@@ -101,19 +102,35 @@ impl TreeFile<'_> {
     }
 
     pub(super) fn status_prefix(&self, sidebar: bool) -> Vec<zess_ui::Span> {
+        use TrackedChange::{Modified, Unmodified};
+
         let mut spans = match self {
-            Self::Changed(entry) if entry.untracked && !sidebar => vec![zess_ui::Span {
-                base_style: None,
-                text: "  ".into(),
-                style: String::new(),
-            }],
+            Self::Changed(entry) if entry.status == WorktreeEntryStatus::Untracked && !sidebar => {
+                vec![zess_ui::Span {
+                    base_style: None,
+                    text: "  ".into(),
+                    style: String::new(),
+                }]
+            }
             Self::Changed(entry) => {
-                let conflict = entry.staging_status() == StagingStatus::Conflict;
-                let (index, worktree) = match (entry.index.as_str(), entry.worktree.as_str()) {
-                    (_, "?") if sidebar && entry.untracked => (" ", "?"),
-                    ("M", " ") if !sidebar => ("✓", " "),
-                    (" ", "M") if !sidebar => (" ", " "),
-                    markers => markers,
+                let conflict = matches!(entry.status, WorktreeEntryStatus::Unmerged(_));
+                let (index, worktree) = match (sidebar, entry.status) {
+                    (true, WorktreeEntryStatus::Untracked) => (" ", "?"),
+                    (
+                        false,
+                        WorktreeEntryStatus::Tracked {
+                            index: Modified,
+                            worktree: Unmodified,
+                        },
+                    ) => ("✓", " "),
+                    (
+                        false,
+                        WorktreeEntryStatus::Tracked {
+                            index: Unmodified,
+                            worktree: Modified,
+                        },
+                    ) => (" ", " "),
+                    (_, status) => status.porcelain_codes(),
                 };
                 [(index, "git.added"), (worktree, "git.deleted")]
                     .into_iter()
@@ -126,7 +143,7 @@ impl TreeFile<'_> {
             }
             Self::Committed(file) => vec![zess_ui::Span {
                 base_style: None,
-                text: file.status.clone(),
+                text: file.status.to_string(),
                 style: self.style().into(),
             }],
         };
@@ -141,14 +158,14 @@ impl TreeFile<'_> {
     pub(super) fn style(&self) -> &str {
         match self {
             Self::Changed(entry) if entry.staging_status() == StagingStatus::Conflict => "error",
-            Self::Changed(entry) => match entry.status() {
+            Self::Changed(entry) => match entry.file_status() {
                 FileStatus::Added => "git.added",
                 FileStatus::Modified => "modified",
                 FileStatus::Deleted => "git.deleted",
             },
-            Self::Committed(file) => match file.status.chars().next() {
-                Some('A') => "git.added",
-                Some('D') => "git.deleted",
+            Self::Committed(file) => match file.status {
+                CommitFileStatus::Added => "git.added",
+                CommitFileStatus::Deleted => "git.deleted",
                 _ => "modified",
             },
         }
@@ -409,7 +426,8 @@ impl TreeRows {
             let matches = filter.is_match(path)
                 || match &file {
                     TreeFile::Changed(entry) => {
-                        filter.is_match(&format!("{}{} {full_path}", entry.index, entry.worktree))
+                        let (index, worktree) = entry.status.porcelain_codes();
+                        filter.is_match(&format!("{index}{worktree} {full_path}"))
                     }
                     TreeFile::Committed(file) => {
                         filter.is_match(&format!("{} {full_path}", file.status))

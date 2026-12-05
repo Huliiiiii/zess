@@ -457,7 +457,10 @@ fn every_unmerged_index_state_is_a_conflict() {
     let entries = repository.status(&Execute).unwrap();
     assert_eq!(entries.len(), 7);
     for entry in entries {
-        assert_eq!(format!("{}{}", entry.index, entry.worktree), entry.path);
+        let (index, worktree) = entry.status.porcelain_codes();
+        assert_eq!(format!("{index}{worktree}"), entry.path);
+        assert!(entry.has_changes(DiffSide::Staged));
+        assert!(entry.has_changes(DiffSide::Unstaged));
         assert_eq!(entry.staging_status(), crate::StagingStatus::Conflict);
     }
     let (decorations, _) = repository.decorations(&Execute).unwrap();

@@ -1534,7 +1534,13 @@ fn status_lists_changed_files_before_counting_their_lines() {
     );
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "note.txt");
-    assert_eq!(entries[0].worktree, "M");
+    assert_eq!(
+        entries[0].status,
+        zess_git::WorktreeEntryStatus::Tracked {
+            index: zess_git::TrackedChange::Unmodified,
+            worktree: zess_git::TrackedChange::Modified,
+        }
+    );
     assert!(entries[0].line_stats.is_none());
     assert!(services.status_progress(handle).unwrap().is_none());
     assert!(matches!(
@@ -1546,7 +1552,7 @@ fn status_lists_changed_files_before_counting_their_lines() {
     assert_eq!(result["path_warning"], json!(progress.path_warning));
     assert_eq!(result["entries"].as_array().unwrap().len(), 1);
     assert_eq!(result["entries"][0]["path"], entries[0].path);
-    assert_eq!(result["entries"][0]["worktree"], entries[0].worktree);
+    assert_eq!(result["entries"][0]["worktree"], "M");
     assert_eq!(
         result["entries"][0]["line_stats"],
         json!({"additions":2,"deletions":1})
@@ -3155,11 +3161,18 @@ fn renamed_commit_files_preserve_paths_and_line_counts() {
     assert_eq!(files["files"].as_array().unwrap().len(), 1);
     assert_eq!(files["files"][0]["path"], path);
     assert_eq!(files["files"][0]["original_path"], original);
-    assert!(
-        files["files"][0]["status"]
-            .as_str()
-            .unwrap()
-            .starts_with('R')
+    let name_status = Command::new("git")
+        .args(["diff", "--name-status", "-M", "-z", "HEAD^", "HEAD"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(name_status.status.success());
+    let code = name_status.stdout.split(|&byte| byte == 0).next().unwrap();
+    assert_eq!(code.len(), 4);
+    assert_eq!(code[0], b'R');
+    assert_eq!(
+        files["files"][0]["status"],
+        std::str::from_utf8(code).unwrap()
     );
     assert_eq!(files["files"][0]["additions"], 1);
     assert_eq!(files["files"][0]["deletions"], 1);

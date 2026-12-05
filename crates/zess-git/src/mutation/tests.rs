@@ -238,7 +238,13 @@ fn unstaging_a_copy_keeps_the_sources_staged_edit() {
         .into_iter()
         .find(|entry| entry.path == "copy")
         .unwrap();
-    assert_eq!(copy.index, "C");
+    assert_eq!(
+        copy.status,
+        WorktreeEntryStatus::Tracked {
+            index: crate::TrackedChange::Copied,
+            worktree: crate::TrackedChange::Unmodified,
+        }
+    );
     assert_eq!(copy.original_path.as_deref(), Some("file"));
 
     repository
@@ -437,7 +443,7 @@ fn staging_a_recreated_untracked_file_replaces_its_staged_deletion() {
     );
     let entries = entries
         .into_iter()
-        .filter(|entry| entry.untracked)
+        .filter(|entry| entry.status == WorktreeEntryStatus::Untracked)
         .collect();
     repository
         .mutate_files(
@@ -465,7 +471,7 @@ fn deleting_a_recreated_untracked_file_keeps_its_staged_deletion() {
         .status(&Execute)
         .unwrap()
         .into_iter()
-        .filter(|entry| entry.untracked)
+        .filter(|entry| entry.status == WorktreeEntryStatus::Untracked)
         .collect();
     repository
         .mutate_files(
