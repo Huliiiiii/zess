@@ -7,9 +7,9 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use crate::{
-    BindingCatalog, BindingCommand, BufferKindId, BufferPluginHandle, CommandCatalog,
-    CommandImplementation, EditorOptions, HostRequest, IdentityRegistry, Keymap, ModeId,
-    PluginRegistrar,
+    BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle,
+    CommandCatalog, CommandImplementation, EditorOptions, HostRequest, IdentityRegistry, Keymap,
+    ModeId, PluginRegistrar,
 };
 
 #[derive(Clone)]
@@ -34,7 +34,7 @@ pub struct Registry<H> {
     buffers: BTreeMap<BufferKindId, BufferBackend<H>>,
     catalog: CommandCatalog,
     commands: BTreeMap<String, CommandImplementation<H>>,
-    command_revision: u64,
+    catalog_revision: u64,
     pub apis: BTreeMap<String, H>,
     pub events: BTreeMap<String, H>,
     contexts: BTreeMap<BufferKindId, Vec<ContextRegistration>>,
@@ -57,11 +57,11 @@ impl<H> Registry<H> {
     pub fn with_identities(identities: IdentityRegistry) -> Self {
         Self {
             keymap: Keymap::with_identities(identities.clone()),
+            catalog: CommandCatalog::default(),
             identities,
             buffers: BTreeMap::new(),
-            catalog: CommandCatalog::default(),
             commands: BTreeMap::new(),
-            command_revision: 0,
+            catalog_revision: 0,
             apis: BTreeMap::new(),
             events: BTreeMap::new(),
             contexts: BTreeMap::new(),
@@ -111,7 +111,19 @@ impl<H> Registry<H> {
     }
 
     pub fn binding_revision(&self) -> u64 {
-        self.command_revision + self.keymap.revision()
+        self.catalog_revision + self.keymap.revision()
+    }
+
+    fn filterable_buffer_kinds(&self) -> impl Iterator<Item = BufferKindId> + '_ {
+        self.modes
+            .iter()
+            .filter(|registration| registration.name == ModeId::FILTER)
+            .map(|registration| registration.kind)
+    }
+
+    pub fn supports_item_filter(&self, kind: BufferKindId) -> bool {
+        self.filterable_buffer_kinds()
+            .any(|candidate| candidate == kind)
     }
 
     pub fn binding_catalog(&self) -> BindingCatalog {
@@ -141,6 +153,10 @@ impl<H> Registry<H> {
             themes: BTreeMap::new(),
             implementations,
             keymap: self.keymap.definition(),
+            filterable_kinds: self
+                .filterable_buffer_kinds()
+                .map(|kind| BufferKindName::from(&*self.identities.buffer_kind_name(kind)))
+                .collect(),
         }
     }
 
@@ -162,23 +178,24 @@ impl<H> Registry<H> {
         scope: crate::CommandScope,
         implementation: CommandImplementation<H>,
     ) {
-        self.command_revision += 1;
-        self.catalog.register_action(id, description, scope);
+        self.catalog_revision += 1;
+        self.catalog
+            .register_action(id, description, scope, &self.identities);
         self.commands.insert(id.to_owned(), implementation);
     }
 
     pub fn register_command_line(&mut self, id: &str, name: &str) {
-        self.command_revision += 1;
+        self.catalog_revision += 1;
         self.catalog.register_command_line(id, name);
     }
 
     pub fn set_command_argument_completions(&mut self, id: &str, values: Vec<String>) {
-        self.command_revision += 1;
+        self.catalog_revision += 1;
         self.catalog.set_argument_completions(id, values);
     }
 
     pub fn register_command_alias(&mut self, alias: &str, name: &str) {
-        self.command_revision += 1;
+        self.catalog_revision += 1;
         self.catalog.register_alias(alias, name);
     }
 
@@ -417,9 +434,14 @@ impl<H> PluginRegistrar for Registry<H> {
     }
 
     fn mode(&mut self, kind: &str, name: &str) {
+        self.mode_id(kind, self.identities.intern_mode(name));
+    }
+
+    fn mode_id(&mut self, kind: &str, mode: ModeId) {
+        self.catalog_revision += 1;
         self.modes.push(ModeRegistration {
             kind: self.identities.intern_buffer_kind(kind),
-            name: self.identities.intern_mode(name),
+            name: mode,
         });
     }
 }

@@ -99,7 +99,7 @@ fn file_actions_follow_the_selected_worktree_or_commit() {
                 runtime.with_commands(|catalog| {
                     zess_plugin::command_menu::binding_entries(
                         catalog,
-                        keymap.effective_bindings(&scopes, &mode),
+                        keymap.effective_bindings_ids(&scopes, mode),
                         CommandContext {
                             scopes: &scopes,
                             buffer_kind: session.command_buffer_kind(session.client_state.focus),

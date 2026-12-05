@@ -117,6 +117,7 @@ impl Terminal {
                     document: None,
                     patch_revision: None,
                     metadata: Some(PageMetadata {
+                        cache_policy: zess_plugin::PageCachePolicy::FileTree,
                         view_id: 2,
                         buffer_id: 8,
                         options,
@@ -202,10 +203,7 @@ fn double_clicking_file_rows_sends_the_toggle_command_for_the_clicked_item() {
     let mut terminal = Terminal::document("source\n");
     let mut registry = Registry::<()>::default();
     registry.buffer_command("files.toggle", "Toggle folder", "files", "toggle");
-    terminal
-        .workbench
-        .editor
-        .set_catalog(registry.binding_catalog());
+    terminal.workbench.set_catalog(registry.binding_catalog());
     let subscription = terminal.open_files(
         ["other.txt", "folder", "note.txt"]
             .into_iter()
@@ -498,6 +496,67 @@ fn filtering_after_a_wheel_tick_keeps_the_matching_file_visible() {
             .iter()
             .any(|span| span.text.trim() == "file-39.txt" && span.style.starts_with("selection"))
     );
+}
+
+#[test]
+fn cancelling_a_file_filter_restores_selection_and_scroll_in_refreshed_rows() {
+    let mut terminal = file_list();
+    terminal.bindings(&[
+        ("filter-list", "normal", &["/"], "data.filter"),
+        ("global", "prompt", &["Esc"], "prompt.cancel"),
+    ]);
+    let subscription = terminal.workbench.pages.subscription().unwrap();
+    let frame = terminal.render();
+    let selected = cell(&frame, "file-01.txt");
+    terminal.mouse(MouseKind::Press, selected);
+    terminal.mouse(MouseKind::ScrollDown, cell(&frame, "file-03.txt"));
+    let (before, start) = (terminal.active_page(), terminal.render());
+    let top = cell(&start, "file-03.txt");
+
+    terminal.key("/");
+    terminal.workbench.paste("39", &terminal.state).unwrap();
+    let (event, input) = terminal.last_update(subscription);
+    assert!(matches!(event, ResourceEvent::FilterChanged));
+    terminal.publish(
+        subscription,
+        input.generation,
+        PluginOutput {
+            display: Some(Display {
+                rows: vec![item("file-39.txt")],
+                ..Default::default()
+            }),
+            selection: Some(single_selection("file-39.txt")),
+            ..Default::default()
+        },
+    );
+    assert_eq!(terminal.workbench.pages.primary_item(), Some("file-39.txt"));
+    let saved = terminal.active_page();
+    assert_eq!(saved.filter, before.filter);
+    assert_eq!(saved.mode, before.mode);
+    assert_eq!(saved.selection, before.selection);
+
+    terminal.key("Esc");
+    let (event, input) = terminal.last_update(subscription);
+    assert!(matches!(event, ResourceEvent::FilterChanged));
+    assert!(input.filter.is_none());
+    let mut rows = file_rows();
+    rows.insert(0, item("added.txt"));
+    terminal.publish(
+        subscription,
+        input.generation,
+        PluginOutput {
+            display: Some(Display {
+                rows,
+                ..Default::default()
+            }),
+            selection: Some(single_selection("file-39.txt")),
+            ..Default::default()
+        },
+    );
+    let restored = terminal.active_page();
+    assert_eq!(restored.selection, before.selection);
+    assert_eq!(restored.scroll, before.scroll + 1);
+    assert_eq!(cell(&terminal.render(), "file-03.txt"), top);
 }
 
 #[test]

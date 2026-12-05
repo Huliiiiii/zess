@@ -1,5 +1,5 @@
 mod identity;
-pub use identity::{BufferKindId, IdentityRegistry, KeyScopeId, ModeId};
+pub use identity::{BufferKindId, BufferKindName, IdentityRegistry, KeyScopeId, ModeId};
 
 mod command;
 pub use command::{
@@ -13,16 +13,16 @@ mod keymap;
 pub use keymap::{KeyResolution, KeyState, Keymap, ResolvedBinding};
 
 mod bindings;
-pub use bindings::{BindingCatalog, BindingCommand};
+pub use bindings::{BindingCatalog, BindingCommand, FILTER_LIST_KEY_SCOPE, ITEM_FILTER_MODE};
 
 mod registry;
 pub use registry::{BufferBackend, ModeRegistration, Registry};
 
 mod buffer;
 pub use buffer::{
-    ItemNavigation, ItemSelection, OperationCompletion, OperationResult, OutlineSymbol,
-    PluginContext, PluginInput, PluginOutput, QueryWatch, SelectionChange, SymbolSourceFingerprint,
-    TextContext,
+    ItemNavigation, ItemSelection, ItemSelectionSource, ItemSourceRevision, OperationCompletion,
+    OperationResult, OutlineSymbol, PageCachePolicy, PluginContext, PluginInput, PluginOutput,
+    QueryWatch, SelectionChange, SymbolSourceFingerprint, TextContext,
 };
 
 mod file_tree;
@@ -69,9 +69,14 @@ use anyhow::Result;
 /// A buffer backend owns its model and view-local plugin state. The host owns
 /// selection, layout and rendering, for both native and scripted backends.
 pub trait BufferPlugin {
+    /// Declares how the host can cache this buffer's rows across projections.
+    fn page_cache_policy(&self) -> PageCachePolicy {
+        PageCachePolicy::Rows
+    }
+
     /// A refresh rebuilds the page's cacheable rows and preview for the current input.
     fn rebuilds_page_projection(&self) -> bool {
-        false
+        self.page_cache_policy() == PageCachePolicy::FileTree
     }
 
     fn validate_view_options(&self, _options: &serde_json::Value) -> Result<()> {
@@ -112,4 +117,5 @@ pub trait PluginRegistrar {
     }
     fn binding(&mut self, scope: &str, mode: &str, keys: &[&str], command: &str);
     fn mode(&mut self, kind: &str, name: &str);
+    fn mode_id(&mut self, kind: &str, mode: ModeId);
 }

@@ -37,8 +37,9 @@ impl Fixture {
             argument: serde_json::Value::Null,
             query: None,
             options: serde_json::Value::Null,
-            mode: "normal".into(),
+            mode: zess_plugin::ModeId::NORMAL,
             selection: ItemSelection::default(),
+            item_selection_source: zess_plugin::ItemSelectionSource::View,
             view_selection: None,
             register: None,
             context: PluginContext::default(),
@@ -364,13 +365,13 @@ fn a_failed_batch_rename_preserves_all_sources_and_can_be_retried() {
     input.event = "rename".into();
     plugin.update(&input).unwrap();
     input.event = "layer_result".into();
-    input.argument = json!({"purpose": "rename", "text": "renamed-a.txt"});
+    input.argument = json!({"purpose": "rename", "text": "renamed-a.txt", "cancelled": false});
     let first = plugin.update(&input).unwrap();
     assert_eq!(first.modified, Some(false));
     assert!(first.requests.iter().any(|request| matches!(request,
         HostRequest::MiniBuffer { purpose, text, .. } if purpose == "rename" && text == "b.txt"
     )));
-    input.argument = json!({"purpose": "rename", "text": "occupied.txt"});
+    input.argument = json!({"purpose": "rename", "text": "occupied.txt", "cancelled": false});
     let Err(error) = plugin.update(&input) else {
         panic!("the conflicting destination was accepted");
     };
@@ -391,7 +392,7 @@ fn a_failed_batch_rename_preserves_all_sources_and_can_be_retried() {
     );
     assert!(!fixture.0.join("renamed-a.txt").exists());
     input.event = "layer_result".into();
-    input.argument = json!({"purpose": "rename", "text": "renamed-b.txt"});
+    input.argument = json!({"purpose": "rename", "text": "renamed-b.txt", "cancelled": false});
     assert_eq!(plugin.update(&input).unwrap().modified, Some(true));
     input.event = "save".into();
     assert_eq!(plugin.update(&input).unwrap().modified, Some(false));
@@ -421,9 +422,9 @@ fn cancelling_a_batch_rename_keeps_earlier_destinations_unapplied() {
     input.event = "rename".into();
     plugin.update(&input).unwrap();
     input.event = "layer_result".into();
-    input.argument = json!({"purpose": "rename", "text": "renamed-a.txt"});
+    input.argument = json!({"purpose": "rename", "text": "renamed-a.txt", "cancelled": false});
     plugin.update(&input).unwrap();
-    input.argument = json!({"purpose": "rename", "cancelled": true});
+    input.argument = json!({"purpose": "rename", "text": "b.txt", "cancelled": true});
     assert_eq!(plugin.update(&input).unwrap().modified, Some(false));
     input.event = "save".into();
     plugin.update(&input).unwrap();

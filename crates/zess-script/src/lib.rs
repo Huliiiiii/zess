@@ -20,7 +20,9 @@ use zess_plugin::{
     BufferBackend, BufferPluginHandle, CommandCatalog, CommandImplementation, Keymap,
     PluginRegistrar, Registry,
 };
-use zess_plugin::{BufferId, EditorOptions, HostRequest, PluginInput, PluginOutput, ViewId};
+use zess_plugin::{
+    BufferId, EditorOptions, HostRequest, PageCachePolicy, PluginInput, PluginOutput, ViewId,
+};
 pub use zess_plugin::{
     BufferKindId, IdentityRegistry, KeyResolution, KeyScopeId, KeyState, ModeId, ModeRegistration,
 };
@@ -87,7 +89,7 @@ pub enum CommandOutput {
 
 struct ScriptView {
     value: steel::RootedSteelVal,
-    memories: BTreeMap<String, steel::RootedSteelVal>,
+    memories: BTreeMap<ModeId, steel::RootedSteelVal>,
 }
 
 struct ScriptState {
@@ -366,6 +368,7 @@ impl ScriptRuntime {
             BufferBackend::External(handler) => handler,
             BufferBackend::Native(backend) => return backend.borrow_mut().update(input),
         };
+        let mode = self.identities().mode_name(input.mode).to_string();
         let state = self
             .states
             .entry(input.buffer_id)
@@ -384,7 +387,7 @@ impl ScriptRuntime {
                     memories: source
                         .memories
                         .iter()
-                        .map(|(mode, value)| (mode.clone(), value.value().as_rooted()))
+                        .map(|(mode, value)| (*mode, value.value().as_rooted()))
                         .collect(),
                 },
             );
@@ -397,7 +400,7 @@ impl ScriptRuntime {
                 memories: BTreeMap::new(),
             });
         let arguments = vec![
-            bridge::input(input).map_err(script_error)?,
+            bridge::input(input, mode).map_err(script_error)?,
             state.value.value().clone(),
             view.value.value().clone(),
             view.memories
@@ -425,8 +428,7 @@ impl ScriptRuntime {
         state.value = values[0].as_rooted();
         let view = state.views.get_mut(&input.view_id).unwrap();
         view.value = values[1].as_rooted();
-        view.memories
-            .insert(input.mode.clone(), values[2].as_rooted());
+        view.memories.insert(input.mode, values[2].as_rooted());
         Ok(output)
     }
 
@@ -442,6 +444,13 @@ impl ScriptRuntime {
             self.registry.borrow().plugins.buffer_backend(kind),
             Some(BufferBackend::Native(_))
         )
+    }
+
+    pub fn page_cache_policy(&self, kind: &str) -> PageCachePolicy {
+        match self.registry.borrow().plugins.buffer_backend(kind) {
+            Some(BufferBackend::Native(backend)) => backend.borrow().page_cache_policy(),
+            _ => PageCachePolicy::default(),
+        }
     }
 
     pub fn rebuilds_page_projection(&self, kind: &str) -> bool {
@@ -900,6 +909,15 @@ impl ScriptRuntime {
     pub fn modes(&self) -> Vec<ModeRegistration> {
         self.registry.borrow().plugins.modes().to_owned()
     }
+
+    pub fn supports_item_filter(&self, kind: &str) -> bool {
+        let registry = self.registry.borrow();
+        registry
+            .plugins
+            .identities()
+            .buffer_kind(kind)
+            .is_some_and(|kind| registry.plugins.supports_item_filter(kind))
+    }
 }
 
 impl Drop for ScriptRuntime {
@@ -1003,5 +1021,9 @@ impl PluginRegistrar for ScriptRuntime {
 
     fn mode(&mut self, kind: &str, name: &str) {
         self.registry.borrow_mut().plugins.mode(kind, name);
+    }
+
+    fn mode_id(&mut self, kind: &str, mode: ModeId) {
+        self.registry.borrow_mut().plugins.mode_id(kind, mode);
     }
 }

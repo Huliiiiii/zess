@@ -62,7 +62,7 @@ fn a_scratch_is_kept_when_a_pane_split_during_the_open_still_displays_it() {
         CommandImplementation::Native,
     );
     registry.binding("global", "normal", &["n"], "new");
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     let effects = workbench.apply_key("n", &state, 80).unwrap();
     let [
         Effect::OpenDocument {
@@ -249,7 +249,7 @@ fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current
             .keymap
             .map("global", mode, vec![key.into()], Some(command.into()));
     }
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     workbench.pages.open("git", json!({}));
     let subscription_id = workbench.pages.subscription().unwrap();
     let preview = |focus, item| {
@@ -319,7 +319,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
         vec!["Enter".into()],
         Some("prompt.submit".into()),
     );
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     workbench.resize_pages(80, 24);
     workbench.pages.open("git", json!({}));
     let origin = workbench.pages.subscription().unwrap();
@@ -368,6 +368,8 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
 fn cancelling_a_page_minibuffer_preserves_the_filter() {
     let state = state();
     let mut registry = Registry::<()>::default();
+    registry.mode("git", "filter");
+    registry.mode("files", "filter");
     for (command, key) in [("prompt.cancel", "Esc"), ("prompt.toggle-regex", "C-r")] {
         registry.register_action(
             command,
@@ -386,7 +388,7 @@ fn cancelling_a_page_minibuffer_preserves_the_filter() {
         ("files", "find", "^new-name$", FilterKind::Regex),
     ] {
         let mut workbench = Workbench::default();
-        workbench.editor.set_catalog(registry.binding_catalog());
+        workbench.set_catalog(registry.binding_catalog());
         workbench.pages.open(kind, json!({}));
         let origin = workbench.pages.subscription().unwrap();
         let filter = PageFilter {
@@ -461,7 +463,7 @@ fn a_late_confirmation_preserves_an_open_command_prompt() {
         vec![":".into()],
         Some("command-prompt".into()),
     );
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     workbench.resize_pages(80, 24);
     workbench.pages.open("git", json!({}));
     let origin = workbench.pages.subscription().unwrap();
@@ -867,7 +869,7 @@ fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
         );
     }
     let mut workbench = open_document(&state);
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     let mut effects = Vec::new();
     workbench
         .command("text.insert".into(), Value::Null, &state, &mut effects)
@@ -922,7 +924,7 @@ fn interrupting_a_counted_command_clears_its_count_and_register() {
         &["C-w", "v", "C-w", "w"],
     ] {
         let mut workbench = open_document(&state);
-        workbench.editor.set_catalog(registry.binding_catalog());
+        workbench.set_catalog(registry.binding_catalog());
         let mut effects = Vec::new();
         workbench
             .native("text.select-mode", Value::Null, &state, &mut effects)
@@ -1020,7 +1022,7 @@ fn write_quit_keeps_its_pane_open_with_later_local_edits() {
 
     for replay in [false, true] {
         let mut workbench = open_document(&state);
-        workbench.editor.set_catalog(registry.binding_catalog());
+        workbench.set_catalog(registry.binding_catalog());
         let mut effects = Vec::new();
         for command in ["vsplit", "buffer-next", "focus-next"] {
             workbench
@@ -1128,7 +1130,7 @@ fn write_quit_closes_its_pane_after_earlier_saves_fail(tc: TestCase) {
             CommandImplementation::Native,
         );
     }
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
     assert_eq!(
         workbench.documents.requests(),
         [DocumentRequest::Read { buffer_id: 7 }]
@@ -1186,7 +1188,7 @@ fn write_quit_closes_its_pane_after_earlier_saves_fail(tc: TestCase) {
             DocumentEvent::Failed {
                 buffer_id: 7,
                 sequence: *sequence,
-                message: String::from("permission denied"),
+                message: "permission denied".into(),
             }
         };
         let effects = workbench.apply_document(event, &state).unwrap();
@@ -1261,7 +1263,7 @@ fn closing_the_document_dismisses_its_search_prompt() {
     for suspended in [false, true] {
         let mut state = state();
         let mut workbench = open_document(&state);
-        workbench.editor.set_catalog(registry.binding_catalog());
+        workbench.set_catalog(registry.binding_catalog());
         workbench
             .native("text.search-forward", Value::Null, &state, &mut Vec::new())
             .unwrap();
@@ -1414,7 +1416,7 @@ fn gd_opens_the_definition_buffer_at_the_target_character_when_supported() {
         CommandImplementation::Native,
     );
     registry.binding(scope, "normal", &["g", "d"], definition);
-    workbench.editor.set_catalog(registry.binding_catalog());
+    workbench.set_catalog(registry.binding_catalog());
 
     assert!(workbench.apply_key("g", &state, 80).unwrap().is_empty());
     assert!(workbench.apply_key("d", &state, 80).unwrap().is_empty());

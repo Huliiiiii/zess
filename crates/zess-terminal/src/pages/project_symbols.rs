@@ -1,4 +1,4 @@
-use zess_filter::{Case, Filter, Query, QueryKind};
+use zess_filter::Filter;
 use zess_git::{DiffSide, DiffTarget};
 use zess_protocol::resource::ProjectSymbol;
 use zess_ui::DisplayRow;
@@ -8,8 +8,14 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct ProjectSymbols {
     targets: Vec<(DiffSide, DiffTarget)>,
-    symbols: Vec<ProjectSymbol>,
+    symbols: Vec<(String, ProjectSymbol)>,
     filter: Filter,
+}
+
+fn symbol_id(entry: &ProjectSymbol) -> String {
+    let side = entry.side.as_str();
+    let path = &entry.target.path;
+    format!("{side}:{}:{path}:{}", path.len(), entry.symbol.id)
 }
 
 impl ProjectSymbols {
@@ -20,11 +26,14 @@ impl ProjectSymbols {
         }
     }
 
+    pub(super) fn set_filter(&mut self, filter: Filter) {
+        self.filter = filter;
+    }
+
     fn rows(&self) -> Vec<DisplayRow> {
         self.symbols
             .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
+            .filter_map(|(id, entry)| {
                 let text = format!(
                     "{}:{}  {} {}",
                     entry.target.path.escape_debug(),
@@ -33,7 +42,8 @@ impl ProjectSymbols {
                     entry.symbol.name,
                 );
                 self.filter.is_match(&text).then(|| DisplayRow {
-                    id: index.to_string(),
+                    id: id.clone(),
+                    matches: self.filter.match_ranges(&text),
                     text,
                     depth: entry.symbol.depth,
                     ..DisplayRow::default()
@@ -54,6 +64,7 @@ impl Pages {
                 argument: Value::Null,
             },
             None,
+            self.identities().clone(),
         );
         page.display.title = "Project Diff symbols".into();
         page.options = json!({"double-click-command": "git.project-diff.symbols.open"});
@@ -69,8 +80,11 @@ impl Pages {
     pub(crate) fn selected_project_symbol(&self) -> Option<&ProjectSymbol> {
         let page = self.stack.last()?;
         let symbols = page.project_symbols.as_ref()?;
-        let index = self.primary_item()?.parse::<usize>().ok()?;
-        symbols.symbols.get(index)
+        let primary = self.primary_item()?;
+        symbols
+            .symbols
+            .iter()
+            .find_map(|(id, entry)| (id == primary).then_some(entry))
     }
 
     pub(super) fn receive_project_symbols(&mut self, symbols: Vec<ProjectSymbol>) {
@@ -79,39 +93,19 @@ impl Pages {
             return;
         };
         page.display.loading = false;
-        project.symbols = symbols;
-        let rows = project.rows();
-        self.publish_local_items(rows, None);
+        project.symbols = symbols
+            .into_iter()
+            .map(|entry| (symbol_id(&entry), entry))
+            .collect();
+        self.publish_project_symbol_rows();
     }
 
-    pub(super) fn filter_project_symbols(&mut self, filter: Option<PageFilter>) {
-        let compiled = filter.as_ref().map(|filter| {
-            let kind = match filter.kind {
-                FilterKind::Plain => QueryKind::Plain,
-                FilterKind::Glob => QueryKind::Glob,
-                FilterKind::Regex => QueryKind::Regex,
-            };
-            Filter::compile(
-                &Query {
-                    kind,
-                    text: filter.text.clone(),
-                },
-                Case::Insensitive,
-            )
-        });
-        let compiled = match compiled.transpose() {
-            Ok(compiled) => compiled.unwrap_or_default(),
-            Err(error) => {
-                self.effects.push(HostRequest::Message {
-                    text: error.to_string(),
-                });
-                return;
-            }
-        };
-        let page = self.stack.last_mut().unwrap();
-        page.position.filter = filter;
-        let project = page.project_symbols.as_mut().unwrap();
-        project.filter = compiled;
+    pub(super) fn publish_project_symbol_rows(&mut self) {
+        let project = self
+            .stack
+            .last()
+            .and_then(|page| page.project_symbols.as_ref())
+            .expect("publishing Project Diff symbols requires its list");
         let rows = project.rows();
         self.publish_local_items(rows, None);
     }

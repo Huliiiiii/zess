@@ -2,7 +2,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CommandCatalog, HostRequest, Keymap, keymap::KeymapDefinition};
+use crate::{
+    BufferKindName, CommandCatalog, HostRequest, IdentityRegistry, Keymap, keymap::KeymapDefinition,
+};
+
+pub const FILTER_LIST_KEY_SCOPE: &str = "filter-list";
+pub const ITEM_FILTER_MODE: &str = "filter";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -21,11 +26,19 @@ pub struct BindingCatalog {
     pub themes: BTreeMap<String, zess_ui::ThemeStyleLayer>,
     pub(crate) implementations: BTreeMap<String, BindingCommand>,
     pub(crate) keymap: KeymapDefinition,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) filterable_kinds: Vec<BufferKindName>,
 }
 
 impl BindingCatalog {
-    pub fn keymap(&self) -> Keymap {
-        Keymap::from_definition(&self.keymap)
+    pub fn supports_item_filter(&self, kind: &BufferKindName) -> bool {
+        self.filterable_kinds.contains(kind)
+    }
+
+    /// Resolves command scopes and mappings in the consumer's identity registry.
+    pub fn bind_keymap(&mut self, identities: &IdentityRegistry) -> Keymap {
+        self.commands.bind_scopes(identities);
+        Keymap::from_definition(&self.keymap, identities.clone())
     }
 
     pub fn implementation(&self, name: &str) -> Option<&BindingCommand> {

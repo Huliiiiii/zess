@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn empty_queries_match_all_candidates_without_highlighting() {
+    for kind in [QueryKind::Plain, QueryKind::Glob, QueryKind::Regex] {
+        let query = Query {
+            kind,
+            text: String::new(),
+        };
+        let filter = Filter::compile(&query, Case::Sensitive).unwrap();
+        assert!(filter.query() == &query);
+        for candidate in ["", "src/école.rs"] {
+            assert!(filter.is_match(candidate));
+            assert!(filter.match_ranges(candidate).is_empty());
+        }
+    }
+}
+
+#[test]
 fn plain_queries_remain_literal_substrings_with_the_requested_case() {
     for (source, candidate, sensitive, insensitive) in [
         ("File", "src/File.rs", true, true),
@@ -11,7 +27,6 @@ fn plain_queries_remain_literal_substrings_with_the_requested_case() {
         ("re:foo", "foo", false, false),
         ("glob:*.rs", "glob:*.rs", true, true),
         ("glob:*.rs", "main.rs", false, false),
-        ("", "anything", true, true),
         ("fb", "foo/bar", false, false),
     ] {
         for (case, expected) in [

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zess_plugin::{
-    FileTreeDirectory, FileTreeKey, ItemNavigation, ItemSelection, PluginOutput, PreviewLayout,
-    PreviewPane,
+    BufferKindName, FileTreeDirectory, FileTreeKey, ItemNavigation, ItemSelection,
+    ItemSourceRevision, PageCachePolicy, PluginOutput, PreviewLayout, PreviewPane,
 };
 use zess_ui::DisplayRow;
 
@@ -92,7 +92,7 @@ pub struct PageSplit {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PageSource {
-    pub kind: String,
+    pub kind: BufferKindName,
     pub argument: Value,
 }
 
@@ -111,11 +111,11 @@ pub struct PageFilter {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct PageInput {
+pub struct PageInput<M = String> {
     pub generation: u64,
     pub selection: ItemSelection,
     pub register: Option<char>,
-    pub mode: String,
+    pub mode: M,
     pub filter: Option<PageFilter>,
     pub source_buffer: Option<u64>,
     pub width: usize,
@@ -124,10 +124,29 @@ pub struct PageInput {
     pub preview_height: usize,
 }
 
+impl<M> PageInput<M> {
+    pub fn map_mode<N>(self, map: impl FnOnce(M) -> N) -> PageInput<N> {
+        PageInput {
+            generation: self.generation,
+            selection: self.selection,
+            register: self.register,
+            mode: map(self.mode),
+            filter: self.filter,
+            source_buffer: self.source_buffer,
+            width: self.width,
+            active: self.active,
+            preview_width: self.preview_width,
+            preview_height: self.preview_height,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PageCommandInput {
     pub generation: u64,
     pub selection: ItemSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_source_revision: Option<ItemSourceRevision>,
     pub register: Option<char>,
 }
 
@@ -293,6 +312,8 @@ pub struct PageMetadata {
     pub view_id: u64,
     pub buffer_id: u64,
     pub options: serde_json::Value,
+    #[serde(default)]
+    pub cache_policy: PageCachePolicy,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

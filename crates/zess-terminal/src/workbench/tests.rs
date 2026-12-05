@@ -35,7 +35,7 @@ fn workspace_search_from_git_sends_the_submitted_pattern_to_the_server() {
     }
     let state = SessionSnapshot::default();
     let mut workbench = Workbench::default();
-    workbench.editor.set_catalog(bindings.binding_catalog());
+    workbench.set_catalog(bindings.binding_catalog());
     workbench.pages.open("git", json!({}));
     workbench.pages.take_requests();
 
@@ -46,7 +46,7 @@ fn workspace_search_from_git_sends_the_submitted_pattern_to_the_server() {
     assert!(workbench.pages.take_requests().into_iter().any(|message| {
         matches!(message, ClientMessage::Resource {
             request: ResourceRequest::Subscribe { source, .. },
-        } if source.kind == "workspace-search" && source.argument == json!({"pattern":"^x$"}))
+        } if source.kind.as_str() == "workspace-search" && source.argument == json!({"pattern":"^x$"}))
     }));
 }
 

@@ -39,6 +39,11 @@ impl View {
                     .rows
                     .retain(|row| visible.contains(row.id.as_str()));
             }
+            for row in &mut self.location.display.rows {
+                if !row.id.is_empty() {
+                    row.matches = self.location.filter.match_ranges(&row.text);
+                }
+            }
         }
         self.location.columns = zess_ui::RowColumns::measure(
             &self.location.display.rows,
@@ -84,7 +89,7 @@ impl Session {
                 id == self.client_state.focus,
                 "item filter requires the focused view"
             );
-            self.set_mode(id, "filter")?;
+            self.set_mode(id, ModeId::FILTER)?;
             return Ok(());
         }
         if command == DataCommand::Refresh {
@@ -131,15 +136,15 @@ impl Session {
         };
         match command {
             DataCommand::SelectMode => {
-                if view.location.mode == ViewMode::Select {
-                    view.location.mode = ViewMode::Normal;
+                if view.location.mode == ModeId::SELECT {
+                    view.location.mode = ModeId::NORMAL;
                 } else {
-                    view.location.mode = ViewMode::Select;
+                    view.location.mode = ModeId::SELECT;
                     view.location.selection.anchor = view.location.selection.primary.clone();
                 }
             }
             DataCommand::Escape | DataCommand::KeepPrimary => {
-                view.location.mode = ViewMode::Normal;
+                view.location.mode = ModeId::NORMAL;
                 view.select_primary();
             }
             DataCommand::CopySelectionDown => {
@@ -185,7 +190,7 @@ impl Session {
                     view.location.scroll = page_scroll.viewport_start(view.location.scroll, row, 5);
                 }
                 view.location.selection.primary = Some(ids[target].clone());
-                if view.location.mode == ViewMode::Select || command == DataCommand::ExtendLines {
+                if view.location.mode == ModeId::SELECT || command == DataCommand::ExtendLines {
                     let anchor = view
                         .location
                         .selection
@@ -267,7 +272,7 @@ impl Session {
         let Some(target_index) = ids.iter().position(|id| id == &target) else {
             return Ok(());
         };
-        if view.location.mode == ViewMode::Select {
+        if view.location.mode == ModeId::SELECT {
             let anchor = view
                 .location
                 .selection

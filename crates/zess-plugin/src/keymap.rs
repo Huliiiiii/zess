@@ -150,8 +150,11 @@ impl Keymap {
         });
     }
 
-    pub(crate) fn from_definition(definition: &KeymapDefinition) -> Self {
-        let mut keymap = Self::default();
+    pub(crate) fn from_definition(
+        definition: &KeymapDefinition,
+        identities: IdentityRegistry,
+    ) -> Self {
+        let mut keymap = Self::with_identities(identities);
         for (scope, label) in &definition.scopes {
             keymap.register_scope(scope, label);
         }
@@ -271,7 +274,12 @@ impl Keymap {
         self.synchronize_ids(state, &scopes, mode)
     }
 
-    fn synchronize_ids(&self, state: &mut KeyState, scopes: &[KeyScopeId], mode: ModeId) -> bool {
+    pub fn synchronize_ids(
+        &self,
+        state: &mut KeyState,
+        scopes: &[KeyScopeId],
+        mode: ModeId,
+    ) -> bool {
         let current = state.context.as_ref().is_some_and(|context| {
             Rc::ptr_eq(&context.revision, &self.revision)
                 && context.built_at == self.revision.get()

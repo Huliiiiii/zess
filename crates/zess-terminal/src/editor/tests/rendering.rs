@@ -22,7 +22,7 @@ fn key_hints_align_rows_and_keep_their_margins_when_unicode_is_clipped() {
         Some("custom.align".into()),
     );
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
     assert!(matches!(send(&mut editor, " "), ClientInput::Consumed));
 
     let wide = frame(&editor);
@@ -64,7 +64,7 @@ fn an_alias_shows_command_documentation_with_and_without_arguments() {
     let mut registry = commands();
     registry.register_command_alias("排列", "arrange-lines");
     let mut editor = ClientEditor::default();
-    editor.set_catalog(registry.binding_catalog());
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
     assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
     assert!(editor.paste("排"));
 
@@ -109,7 +109,7 @@ fn an_alias_shows_command_documentation_with_and_without_arguments() {
 #[test]
 fn a_fuzzy_candidate_keeps_its_match_highlight_after_completion() {
     let mut editor = ClientEditor::default();
-    editor.set_catalog(commands().binding_catalog());
+    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
     assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
     assert!(editor.paste("rrng-lns"));
 

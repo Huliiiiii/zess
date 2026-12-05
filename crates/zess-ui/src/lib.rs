@@ -15,7 +15,8 @@ pub use item_jump::{ItemJump, JumpInput};
 
 mod rows;
 pub use rows::{
-    RowStyle, align_row, clip_spans, fit, fitting_prefix, item_label, skip_columns, spans_width,
+    RowStyle, align_row, clip_spans, fit, fit_matches, fitting_prefix, item_label, skip_columns,
+    spans_width,
 };
 
 mod columns;
@@ -35,6 +36,9 @@ pub fn tree_disclosure(expanded: bool) -> &'static str {
 pub struct DisplayRow {
     pub id: String,
     pub text: String,
+    /// Byte ranges of matches in `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<std::ops::Range<usize>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefix: Vec<Span>,
     #[serde(default)]

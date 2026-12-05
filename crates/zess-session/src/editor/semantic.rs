@@ -45,6 +45,7 @@ fn item_content(display: &Display) -> ViewContent {
                 line_number: None,
                 id: row.id.clone(),
                 text: row.text.clone(),
+                matches: row.matches.clone(),
                 prefix: row.prefix.clone(),
                 cells: row.cells.iter().map(|cell| cell.spans.clone()).collect(),
                 style: row.style.clone(),
@@ -67,6 +68,7 @@ fn diff_content(diff: &diff::Diff, presentation: diff::Presentation) -> ViewCont
                     line_number: None,
                     id: index.to_string(),
                     text: String::new(),
+                    matches: Vec::new(),
                     prefix: Vec::new(),
                     cells: vec![row.spans.clone()],
                     style: String::new(),
@@ -84,6 +86,7 @@ fn diff_content(diff: &diff::Diff, presentation: diff::Presentation) -> ViewCont
             .map(|(index, row)| SemanticRow {
                 id: index.to_string(),
                 text: diff.display_line(index),
+                matches: Vec::new(),
                 line_number: row.new_line.or(row.old_line),
                 prefix: Vec::new(),
                 cells: vec![],
@@ -350,8 +353,10 @@ impl Session {
             .view_key_context(id)
             .0
             .into_iter()
-            .filter(|scope| *scope != zess_protocol::DEFINITION_KEY_SCOPE)
-            .map(str::to_owned)
+            .filter(|scope| {
+                Some(*scope) != self.identities.scope(zess_protocol::DEFINITION_KEY_SCOPE)
+            })
+            .map(|scope| self.identities.scope_name(scope).to_string())
             .collect();
         let command_buffer_kind = self.command_buffer_kind(id).map(str::to_owned);
         let view = self.client_state.views.get_mut(&id).unwrap();
@@ -394,7 +399,7 @@ impl Session {
             patch.publish_command(&mut context.plugin_status);
         }
         let mut metrics = None;
-        let mut mode = view.location.mode.as_str().to_owned();
+        let mut mode = self.identities.mode_name(view.location.mode).to_string();
         let mut version = display.rows_revision;
         let mut scroll = view.location.scroll;
         let mut horizontal_scroll = view.location.horizontal_scroll;
@@ -690,7 +695,7 @@ impl Session {
                 PromptKind::WorkspaceSearch => "workspace_search".into(),
                 PromptKind::Text(kind) => kind.label().into(),
                 PromptKind::DiffSearch(_) => "diff_search".into(),
-                PromptKind::Filter(_) => "filter".into(),
+                PromptKind::Filter { .. } => "filter".into(),
                 PromptKind::MiniBuffer { purpose, .. } => purpose.clone(),
             },
             label: prompt.label(),

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use std::time::Instant;
+use std::{ops::Range, time::Instant};
 use zess_plugin::{
     HostRequest, ItemSelection, PluginInput, PluginOutput, PreviewContent, PreviewLayout,
     PreviewPane, QueryWatch,
@@ -102,16 +102,33 @@ pub(super) fn single(id: Option<String>) -> ItemSelection {
     }
 }
 
-pub(super) fn reconcile(event: Event, input: &PluginInput, output: &mut PluginOutput) {
+pub(super) fn project_match_ranges(
+    matches: &[Range<usize>],
+    source: Range<usize>,
+    destination_start: usize,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    matches.iter().filter_map(move |matched| {
+        let start = matched.start.max(source.start);
+        let end = matched.end.min(source.end);
+        if start >= end {
+            return None;
+        }
+
+        let relative_start = start - source.start;
+        let relative_end = end - source.start;
+        Some(destination_start + relative_start..destination_start + relative_end)
+    })
+}
+
+pub(super) fn reconcile(input: &PluginInput, output: &mut PluginOutput) {
     let rows = &output.display.as_ref().unwrap().rows;
     let mut selection = output
         .selection
         .take()
         .unwrap_or_else(|| input.view_selection().clone());
-    if event == Event::FilterChanged
-        || !rows
-            .iter()
-            .any(|row| Some(&row.id) == selection.primary.as_ref())
+    if !rows
+        .iter()
+        .any(|row| Some(&row.id) == selection.primary.as_ref())
     {
         selection = single(rows.first().map(|row| row.id.clone()));
     } else {

@@ -212,7 +212,7 @@ fn cancelling_register_selection_discards_the_count_and_keeps_select_mode() {
     assert!(session.command_count().is_empty());
     let view = &session.client_state.views[&session.client_state.focus];
     assert!(matches!(view.register, RegisterInput::None));
-    assert!(view.location.mode == ViewMode::Select);
+    assert!(view.location.mode == ModeId::SELECT);
 }
 
 #[test]

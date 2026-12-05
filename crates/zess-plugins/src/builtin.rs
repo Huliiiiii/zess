@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use anyhow::Result;
 use serde_json::Value;
-use zess_plugin::{CommandScope, HostRequest, HunkMotion, ProjectDiffFoldCommand};
+use zess_plugin::{CommandScope, HostRequest, HunkMotion, ModeId, ProjectDiffFoldCommand};
 use zess_services::NativeServices;
 
 use zess_plugin::{BufferPluginHandle, PluginRegistrar};
@@ -273,7 +273,7 @@ impl BuiltinPlugins {
             ("git-commit-files", &self.commit_files),
         ] {
             registry.buffer(kind, backend.clone());
-            registry.mode(kind, "filter");
+            registry.mode_id(kind, ModeId::FILTER);
             browser::register(registry, kind);
         }
         for kind in ["files", "git"] {
@@ -690,7 +690,10 @@ impl BuiltinPlugins {
             (
                 "git-hunk-overlap",
                 "Overlapping staged and working changes",
-                &[("s", "git.diff.show-staged"), ("w", "git.diff.show-unstaged")],
+                &[
+                    ("s", "git.diff.show-staged"),
+                    ("w", "git.diff.show-unstaged"),
+                ],
             ),
         ] {
             registry.scope(scope, label);

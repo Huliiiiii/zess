@@ -1381,12 +1381,12 @@ fn cached_queries_leave_pending_registrations_and_other_consumers_intact() {
     services.cancel_query(cancelled);
     let query = services.acquire_query(&request).unwrap();
     let registration = query.registration();
-    assert_eq!(registration.ready(), Ok(false));
+    assert!(matches!(registration.ready(), Ok(false)));
     let before = services.call("service.stats", json!({}));
 
     assert!(services.cached_query(&request).unwrap().is_none());
     assert!(Arc::ptr_eq(&registration, &query.registration()));
-    assert_eq!(registration.ready(), Ok(false));
+    assert!(matches!(registration.ready(), Ok(false)));
     let after = services.call("service.stats", json!({}));
     for key in ["jobs", "observed_queries", "watched_paths", "cached_paths"] {
         assert_eq!(after[key], before[key]);

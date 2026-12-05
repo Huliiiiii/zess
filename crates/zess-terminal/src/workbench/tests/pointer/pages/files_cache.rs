@@ -24,10 +24,7 @@ fn install_files_commands(terminal: &mut Terminal) {
     ] {
         commands.buffer_command(name, name, "files", event);
     }
-    terminal
-        .workbench
-        .editor
-        .set_catalog(commands.binding_catalog());
+    terminal.workbench.set_catalog(commands.binding_catalog());
 }
 
 fn publish_tree(
@@ -92,6 +89,7 @@ fn publish_tree(
                 document: None,
                 patch_revision: None,
                 metadata: Some(PageMetadata {
+                    cache_policy: zess_plugin::PageCachePolicy::FileTree,
                     view_id: 2,
                     buffer_id: 8,
                     options: json!({}),

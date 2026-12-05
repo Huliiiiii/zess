@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use zess_filter::Filter;
+use zess_filter::{Filter, Query};
 use zess_git::{
     CommitFile, CommitFileStatus, DiffSide, DiffTarget, FileStatus, GitEntry, GitPath, LineStats,
     StagingStatus, TrackedChange, WorktreeEntryStatus,
@@ -249,16 +249,17 @@ struct File {
 }
 
 impl File {
-    fn target(&self, side: Option<DiffSide>) -> Option<DiffTargetRef<'_>> {
-        let has_changes = match side {
+    fn append_target(&self, side: Option<DiffSide>, targets: &mut Vec<DiffTarget>) {
+        if match side {
             Some(DiffSide::Staged) => self.staged,
             Some(DiffSide::Unstaged) => self.unstaged,
             None => true,
-        };
-        has_changes.then_some(DiffTargetRef {
-            path: &self.path,
-            original_path: self.original_path.as_deref(),
-        })
+        } {
+            targets.push(DiffTarget {
+                path: self.path.clone(),
+                original_path: self.original_path.clone(),
+            });
+        }
     }
 }
 
@@ -268,9 +269,27 @@ pub(super) enum TreeFiles<'a> {
     Commit(&'a [CommitFile]),
 }
 
-struct DiffTargetRef<'a> {
-    path: &'a str,
-    original_path: Option<&'a str>,
+struct SidebarTargets<'a> {
+    entries: &'a [GitEntry],
+    order: &'a [usize],
+}
+
+impl SidebarTargets<'_> {
+    fn status(&self) -> Value {
+        let targets = |side: Option<DiffSide>| {
+            self.order
+                .iter()
+                .map(|&index| &self.entries[index])
+                .filter(|entry| side.is_none_or(|side| entry.has_changes(side)))
+                .map(|entry| DiffTarget::borrowed(&entry.path, entry.original_path.as_deref()))
+                .collect::<Vec<_>>()
+        };
+        json!({
+            "targets": targets(None),
+            (DiffSide::Staged.as_str()): targets(Some(DiffSide::Staged)),
+            (DiffSide::Unstaged.as_str()): targets(Some(DiffSide::Unstaged)),
+        })
+    }
 }
 
 #[derive(PartialEq)]
@@ -282,7 +301,8 @@ struct TreeSource {
 #[derive(Default)]
 pub(super) struct GitTree {
     source: Option<TreeSource>,
-    filter: String,
+    query: Query,
+    sidebar_order: Vec<usize>,
     pub(super) projection: TreeRows,
 }
 
@@ -307,15 +327,27 @@ impl GitTree {
     ) {
         let source = TreeSource { revision, mode };
         let source_changed = self.source.as_ref() != Some(&source);
-        if !source_changed && self.filter == filter.source() {
+        if !source_changed && &self.query == filter.query() {
             return;
         }
         self.source = Some(source);
-        self.filter = filter.source().into();
+        self.query.clone_from(filter.query());
         match files {
             TreeFiles::Sidebar(entries) => {
+                if source_changed {
+                    self.sidebar_order = (0..entries.len()).collect();
+                    self.sidebar_order.sort_by(|&left, &right| {
+                        compare_git_paths(
+                            GitPath::new(&entries[left].path),
+                            GitPath::new(&entries[right].path),
+                            mode,
+                        )
+                    });
+                }
                 self.projection.rebuild(
-                    entries.iter().map(TreeFile::Changed),
+                    self.sidebar_order
+                        .iter()
+                        .map(|&index| TreeFile::Changed(&entries[index])),
                     mode,
                     true,
                     filter,
@@ -341,6 +373,14 @@ impl GitTree {
                 );
             }
         }
+    }
+
+    pub(super) fn sidebar_status(&self, entries: &[GitEntry]) -> Value {
+        SidebarTargets {
+            entries,
+            order: &self.sidebar_order,
+        }
+        .status()
     }
 }
 
@@ -401,13 +441,13 @@ impl TreeRows {
         counts: LineCountState,
     ) {
         self.revision += 1;
-        self.filtered = !filter.source().is_empty();
+        self.filtered = !filter.query().text.is_empty();
         self.directories.clear();
         self.files.clear();
         self.roots.clear();
 
         let mut files = files.collect::<Vec<_>>();
-        if sidebar || mode == ViewMode::Tree {
+        if !sidebar && mode == ViewMode::Tree {
             files.sort_by(|left, right| {
                 compare_git_paths(GitPath::new(left.path()), GitPath::new(right.path()), mode)
             });
@@ -418,29 +458,58 @@ impl TreeRows {
                 ViewMode::Tree => GitPath::new(path).parent_and_name(),
                 ViewMode::Flat => (None, path),
             };
-            let full_path = if let Some(original) = file.original_path() {
-                format!("{original} → {path}")
+            let basename_start = path.len() - name.len();
+            let original = file.original_path();
+            let rename = original.map_or_else(String::new, |path| format!("{path} → "));
+            let mut prefix;
+            let matches = if filter.is_match(path) {
+                prefix = file.status_prefix(sidebar);
+                browser::project_match_ranges(
+                    &filter.match_ranges(path),
+                    basename_start..path.len(),
+                    rename.len(),
+                )
+                .collect()
             } else {
-                path.to_owned()
-            };
-            let matches = filter.is_match(path)
-                || match &file {
+                let status = match &file {
                     TreeFile::Changed(entry) => {
                         let (index, worktree) = entry.status.porcelain_codes();
-                        filter.is_match(&format!("{index}{worktree} {full_path}"))
+                        format!("{index}{worktree} ")
                     }
-                    TreeFile::Committed(file) => {
-                        filter.is_match(&format!("{} {full_path}", file.status))
-                    }
+                    TreeFile::Committed(file) => format!("{} ", file.status),
                 };
-            if !matches {
-                continue;
-            }
-            let parent = parent.map(|path| self.directory(path));
-            let label = match file.original_path() {
-                Some(original) => format!("{original} → {name}"),
-                None => name.to_owned(),
+                let candidate = format!("{status}{rename}{path}");
+                if !filter.is_match(&candidate) {
+                    continue;
+                }
+                prefix = file.status_prefix(sidebar);
+                let matches = filter.match_ranges(&candidate);
+                let mut start = 0;
+                for span in &mut prefix {
+                    let end = start + span.text.chars().count();
+                    if !span.text.trim().is_empty()
+                        && matches
+                            .iter()
+                            .any(|matched| matched.start < end && start < matched.end)
+                    {
+                        span.base_style = Some(std::mem::replace(
+                            &mut span.style,
+                            zess_ui::MATCH_STYLE.into(),
+                        ));
+                    }
+                    start = end;
+                }
+                let current = status.len() + rename.len();
+                browser::project_match_ranges(&matches, status.len()..current, 0)
+                    .chain(browser::project_match_ranges(
+                        &matches,
+                        current + basename_start..candidate.len(),
+                        rename.len(),
+                    ))
+                    .collect()
             };
+            let parent = parent.map(|path| self.directory(path));
+            let label = format!("{rename}{name}");
             let cells = if sidebar {
                 Vec::new()
             } else {
@@ -475,7 +544,7 @@ impl TreeRows {
             let row = DisplayRow {
                 id: format!("{FILE_ID_PREFIX}{path}"),
                 text: label,
-                prefix: file.status_prefix(sidebar),
+                prefix,
                 cells,
                 style: file.style().into(),
                 depth: if mode == ViewMode::Tree {
@@ -483,6 +552,7 @@ impl TreeRows {
                 } else {
                     0
                 },
+                matches,
             };
             self.append(parent.as_ref(), NodeId::File(row.id.clone()));
             let (staged, unstaged) = match file {
@@ -520,18 +590,16 @@ impl TreeRows {
         self.files.get(id)?.original_path.as_deref()
     }
 
-    fn collect_targets<'a>(
-        &'a self,
-        children: &[NodeId],
+    fn collect_targets(
+        &self,
+        directory: &Directory,
         side: Option<DiffSide>,
-        targets: &mut Vec<DiffTargetRef<'a>>,
+        targets: &mut Vec<DiffTarget>,
     ) {
-        for child in children {
+        for child in &directory.children {
             match child {
-                NodeId::Directory(id) => {
-                    self.collect_targets(&self.directories[id].children, side, targets)
-                }
-                NodeId::File(id) => targets.extend(self.files[id].target(side)),
+                NodeId::Directory(id) => self.collect_targets(&self.directories[id], side, targets),
+                NodeId::File(id) => self.files[id].append_target(side, targets),
             }
         }
     }
@@ -540,34 +608,12 @@ impl TreeRows {
         let mut targets = Vec::new();
         match ItemPath::parse(id) {
             Some(ItemPath::Directory(path)) => {
-                self.collect_targets(&self.directories[path].children, side, &mut targets);
+                self.collect_targets(&self.directories[path], side, &mut targets)
             }
-            Some(ItemPath::File(_)) => targets.extend(self.files[id].target(side)),
+            Some(ItemPath::File(_)) => self.files[id].append_target(side, &mut targets),
             None => {}
         }
         targets
-            .into_iter()
-            .map(|target| DiffTarget {
-                path: target.path.into(),
-                original_path: target.original_path.map(str::to_owned),
-            })
-            .collect()
-    }
-
-    pub(super) fn sidebar_status(&self) -> Value {
-        let targets = |side: Option<DiffSide>| {
-            let mut targets = Vec::new();
-            self.collect_targets(&self.roots, side, &mut targets);
-            targets
-                .into_iter()
-                .map(|target| DiffTarget::borrowed(target.path, target.original_path))
-                .collect::<Vec<_>>()
-        };
-        json!({
-            "targets": targets(None),
-            (DiffSide::Staged.as_str()): targets(Some(DiffSide::Staged)),
-            (DiffSide::Unstaged.as_str()): targets(Some(DiffSide::Unstaged)),
-        })
     }
 
     fn append_rows(&self, ids: &[NodeId], rows: &mut Vec<DisplayRow>) {

@@ -26,9 +26,10 @@ fn input() -> PluginInput {
         argument: serde_json::Value::Null,
         query: None,
         options: serde_json::Value::Null,
-        mode: "normal".into(),
+        mode: zess_plugin::ModeId::NORMAL,
         selection: ItemSelection::default(),
         view_selection: None,
+        item_selection_source: zess_plugin::ItemSelectionSource::View,
         register: None,
         context: PluginContext::default(),
     }

@@ -24,6 +24,7 @@ fn review() -> SessionSnapshot {
                 line_number: None,
                 id: "doc".into(),
                 text: "Chapter".into(),
+                matches: Vec::new(),
                 prefix: Vec::new(),
                 cells: vec![vec![span("draft".into(), "comment")]],
                 style: "item".into(),
@@ -90,6 +91,29 @@ fn a_plugin_view_projects_the_selected_item_and_its_columns_at_the_terminal_widt
         .map(|s| s.text.as_str())
         .collect::<String>();
     assert_eq!(visible, "  Chapte");
+}
+
+#[test]
+fn a_selected_plugin_item_keeps_its_match_highlight() {
+    let mut state = review();
+    let ViewContent::Items { rows } = &mut state.views[0].content else {
+        unreachable!()
+    };
+    rows[0].matches = std::iter::once(1..4).collect();
+    let frame = render(
+        &state,
+        28,
+        5,
+        None,
+        &mut Statuslines::default(),
+        state.styles.clone(),
+    )
+    .unwrap();
+    assert!(frame.rows[1].spans.iter().any(|span| {
+        span.text == "hap"
+            && span.style == "ui.match"
+            && span.base_style.as_deref() == Some("selection.item")
+    }));
 }
 
 #[test]

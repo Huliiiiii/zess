@@ -156,6 +156,12 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
                     | "workspace.search.close"
             )
         })
+        .chain(
+            DATA_COMMANDS
+                .iter()
+                .copied()
+                .filter(|(id, _)| *id == "data.filter"),
+        )
         .chain(HunkMotion::ALL.map(|motion| (motion.id(), motion.description())))
         .chain(
             DiagnosticDirection::ALL
@@ -272,6 +278,7 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
         | NativeAction::Prompt(_) => &["global"],
         NativeAction::Editor(_) => return CommandScope::Workspace,
         NativeAction::Help(_) => &["help"],
+        NativeAction::Data(DataCommand::Filter) => &[zess_protocol::FILTER_LIST_KEY_SCOPE],
         NativeAction::Data(DataCommand::MoveDown | DataCommand::MoveUp) => &["data", "files.find"],
         NativeAction::Data(_) | NativeAction::Count(_) => &["data"],
         NativeAction::Preview(PreviewCommand::Focus) => &["text", "data"],

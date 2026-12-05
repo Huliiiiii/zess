@@ -78,6 +78,7 @@ fn file_directory_command(name: &str, generation: u64, path: &str) -> CommandAct
             input: PageCommandInput {
                 selection: selection(path),
                 generation,
+                item_source_revision: None,
                 register: None,
             },
         },
@@ -361,6 +362,7 @@ fn commit_projections_reuse_the_previously_selected_preview() {
                             input: PageCommandInput {
                                 generation: 1,
                                 selection: selection(other),
+                                item_source_revision: None,
                                 register: None,
                             },
                         },

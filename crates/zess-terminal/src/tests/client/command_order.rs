@@ -184,6 +184,7 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
                 ..Default::default()
             },
             Some(PageMetadata {
+                cache_policy: zess_plugin::PageCachePolicy::Rows,
                 view_id: 20,
                 buffer_id: 21,
                 options: serde_json::json!({}),
@@ -418,7 +419,7 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
                     source,
                     ..
                 },
-        } if source.kind == "git" => Some(ServerMessage::Resource {
+        } if source.kind.as_str() == "git" => Some(ServerMessage::Resource {
             update: ResourceUpdate {
                 cache: Default::default(),
                 kind: Default::default(),
@@ -444,6 +445,7 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
                 document: None,
                 patch_revision: None,
                 metadata: Some(PageMetadata {
+                    cache_policy: zess_plugin::PageCachePolicy::Rows,
                     view_id: 20,
                     buffer_id: 21,
                     options: serde_json::json!({}),

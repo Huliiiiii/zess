@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zess_ui::Display;
 
-use crate::{BufferId, FileTree, HostRequest, ViewId};
+use crate::{BufferId, FileTree, HostRequest, ModeId, ViewId};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ItemSelection {
@@ -63,6 +63,17 @@ pub struct SelectionChange {
     pub navigation: Option<ItemNavigation>,
 }
 
+/// Identifies the item source used to resolve a page's selection to operation targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSourceRevision(pub u64);
+
+#[derive(Clone, Copy)]
+pub enum ItemSelectionSource {
+    View,
+    /// Selection captured on the client, which may still be waiting for its first rows.
+    PageCommand(Option<ItemSourceRevision>),
+}
+
 #[derive(Clone)]
 pub struct PluginInput {
     pub buffer_id: BufferId,
@@ -74,8 +85,9 @@ pub struct PluginInput {
     pub argument: Value,
     pub query: Option<zess_filter::Query>,
     pub options: Value,
-    pub mode: String,
+    pub mode: ModeId,
     pub selection: ItemSelection,
+    pub item_selection_source: ItemSelectionSource,
     pub view_selection: Option<ItemSelection>,
     pub register: Option<char>,
     pub context: PluginContext,
@@ -118,6 +130,15 @@ pub struct OutlineSymbol {
     pub depth: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageCachePolicy {
+    #[default]
+    Rows,
+    /// The page can publish directory listings and can also publish plain rows, such as filter matches.
+    FileTree,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct PluginOutput {
     #[serde(default)]
@@ -130,6 +151,9 @@ pub struct PluginOutput {
     pub modified: Option<bool>,
     #[serde(default)]
     pub display: Option<Display>,
+    /// Source revision of the item rows published with this display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_source_revision: Option<ItemSourceRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_tree: Option<FileTree>,
     #[serde(default)]

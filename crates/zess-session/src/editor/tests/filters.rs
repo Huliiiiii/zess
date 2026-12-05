@@ -83,7 +83,7 @@ fn file_filters_support_globs_and_regexes_without_changing_literal_case() {
 }
 
 #[test]
-fn invalid_filters_preserve_the_last_results_and_view_position_until_corrected_or_closed() {
+fn invalid_filter_submission_keeps_the_last_results_and_view_position_until_corrected() {
     let fixture = Fixture::new();
     for index in 0..30 {
         fs::write(fixture.0.join(format!("file-{index:02}.txt")), "text").unwrap();
@@ -178,39 +178,87 @@ fn invalid_filters_preserve_the_last_results_and_view_position_until_corrected_o
             assert!(!error.contains('\n'));
             assert!(error.contains("unclosed"), "{kind}: {error}");
         }
-        query(&mut session, Regex, ".*");
+        session.input("Enter");
         assert!(
             session
-                .client_state
-                .prompt
-                .as_ref()
-                .unwrap()
-                .error
-                .is_none()
+                .active_prompt()
+                .and_then(|prompt| prompt.error.as_ref())
+                .is_some()
         );
-        for close in ["Esc", "Enter"] {
-            query(&mut session, Regex, "[");
-            session.input(close);
-            assert!(session.client_state.prompt.is_none());
-            assert!(
-                session.client_state.views[&session.client_state.focus]
-                    .location
-                    .mode
-                    == ViewMode::Normal
-            );
-            let query = session.client_state.views[&session.client_state.focus]
-                .location
-                .filter
-                .query();
-            assert!(query.kind == Regex);
-            assert_eq!(query.text, ".*");
-            session.input("/");
-            assert!(matches!(
-                session.client_state.prompt.as_ref().unwrap().query(),
-                Some((Regex, ".*"))
-            ));
-        }
+        let location = &session.client_state.views[&session.client_state.focus].location;
+        assert_eq!(
+            serde_json::to_value(&location.display.rows).unwrap(),
+            rows,
+            "{kind}"
+        );
+        assert_eq!(location.scroll, 3, "{kind}");
+
+        query(&mut session, Regex, ".*");
+        session.input("Enter");
+        assert!(session.active_prompt().is_none());
+        let location = &session.client_state.views[&session.client_state.focus].location;
+        assert!(location.mode == ModeId::NORMAL);
+        assert!(location.filter.query().kind == Regex);
+        assert_eq!(location.filter.query().text, ".*");
     }
+}
+
+#[test]
+fn escaping_a_file_filter_restores_the_applied_query_and_position_after_refresh() {
+    let fixture = Fixture::new();
+    for index in 0..25 {
+        fs::write(fixture.0.join(format!("file-{index:02}.txt")), "").unwrap();
+    }
+    fs::write(fixture.0.join("other.log"), "").unwrap();
+    let mut session = fixture.session(&[]);
+    session.resize(80, 12);
+    session.command("files").unwrap();
+    settle(&mut session);
+    session.input("/");
+    query(&mut session, Glob, "*.txt");
+    session.input("Enter");
+    let view = session.client_state.focus;
+    view_snapshot(&mut session, view);
+    session
+        .execute_command("data.goto-last", json!({}))
+        .unwrap();
+    let before = view_snapshot(&mut session, view);
+    assert!(before.scroll > 0);
+    let selection = before.selection;
+    let first_visible = item_rows(&before.content)[before.scroll].id.clone();
+
+    session.input("/");
+    query(&mut session, Plain, "file-00");
+    fs::write(fixture.0.join("file-00-added.txt"), "").unwrap();
+    wait_until(&mut session, |session| {
+        let ids = session.client_state.views[&view].item_ids();
+        ids.len() == 2 && ids.iter().any(|id| id == "file-00-added.txt")
+    });
+    session.input("Esc");
+    settle(&mut session);
+
+    let after = view_snapshot(&mut session, view);
+    assert!(session.active_prompt().is_none());
+    assert_eq!(after.mode, "normal");
+    assert_eq!(after.selection, selection);
+    assert_eq!(item_rows(&after.content)[after.scroll].id, first_visible);
+    let restored = item_rows(&after.content)
+        .iter()
+        .find(|row| row.id == "file-00-added.txt")
+        .unwrap();
+    assert_eq!(restored.matches.len(), 1);
+    assert_eq!(
+        &restored.text[restored.matches[0].clone()],
+        "file-00-added.txt"
+    );
+    let ids = session.client_state.views[&view].item_ids();
+    assert!(ids.iter().any(|id| id == "file-00-added.txt"));
+    assert!(!ids.iter().any(|id| id == "other.log"));
+    session.input("/");
+    assert!(matches!(
+        session.active_prompt().unwrap().query(),
+        Some((Glob, "*.txt"))
+    ));
 }
 
 #[test]
@@ -339,6 +387,14 @@ fn outline_filters_match_symbol_names_and_preserve_valid_state_after_invalid_inp
         .unwrap(),
         selection
     );
+    session.input("Enter");
+    assert!(
+        session
+            .active_prompt()
+            .and_then(|prompt| prompt.error.as_ref())
+            .is_some()
+    );
+    query(&mut session, Regex, "^é");
     session.input("Enter");
     assert_eq!(
         session.client_state.views[&session.client_state.focus]
@@ -533,7 +589,7 @@ fn closing_help_restores_the_filter_draft_and_allows_input_to_continue() {
     let prompt = session.active_prompt().unwrap();
     assert!(matches!(prompt.query(), Some((Regex, "["))));
     assert!(prompt.error.is_some());
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Filter);
+    assert!(session.client_state.views[&source].location.mode == ModeId::FILTER);
     assert_eq!(session.client_state.views[&source].item_ids(), ["Alpha.rs"]);
     session.input("C-u");
     for key in ["b", "e", "t", "a"] {
@@ -542,7 +598,7 @@ fn closing_help_restores_the_filter_draft_and_allows_input_to_continue() {
     assert_eq!(session.client_state.views[&source].item_ids(), ["beta.rs"]);
     session.input("Enter");
     assert!(session.client_state.prompt.is_none());
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert!(session.client_state.views[&source].location.mode == ModeId::NORMAL);
 }
 
 #[test]
@@ -559,7 +615,7 @@ fn splitting_after_filter_input_clones_normal_mode_and_the_last_valid_filter() {
     assert!(session.client_state.prompt.is_none());
     assert_eq!(session.client_state.views.values().count(), 2);
     for view in session.client_state.views.values() {
-        assert!(view.location.mode == ViewMode::Normal);
+        assert!(view.location.mode == ModeId::NORMAL);
         assert_eq!(view.item_ids(), ["Alpha.rs"]);
     }
 }

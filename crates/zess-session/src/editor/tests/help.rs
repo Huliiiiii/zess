@@ -4,15 +4,16 @@ use super::*;
 fn file_yank_bindings_are_exported_in_both_modes() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
-    let catalog = session.binding_catalog();
-    let keymap = catalog.keymap();
+    let mut catalog = session.binding_catalog();
+    let keymap = catalog.bind_keymap(&session.identities);
     let context = CommandContext {
-        scopes: &["global", "data", "files"],
+        scopes: &["global", "data", "files"].map(|name| keymap.identities().intern_scope(name)),
         buffer_kind: Some("files"),
         ..Default::default()
     };
     for mode in ["normal", "select"] {
-        let bindings = keymap.effective_bindings(context.scopes, mode);
+        let bindings =
+            keymap.effective_bindings_ids(context.scopes, keymap.identities().intern_mode(mode));
         let entries = zess_plugin::command_menu::binding_entries(
             &catalog.commands,
             bindings,
@@ -71,7 +72,7 @@ map-key "git" "normal" "F6" "git.files.toggle-layout"
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert!(session.generation > 0, "{}", session.client_state.message);
 
-    let catalog = session.binding_catalog();
+    let mut catalog = session.binding_catalog();
     assert_eq!(
         catalog
             .commands
@@ -79,10 +80,10 @@ map-key "git" "normal" "F6" "git.files.toggle-layout"
             .map(|command| command.id.as_str()),
         Some("git.files.toggle-layout"),
     );
-    let keymap = catalog.keymap();
+    let keymap = catalog.bind_keymap(&session.identities);
     let scopes = ["global", "data", "git"];
     let context = CommandContext {
-        scopes: &scopes,
+        scopes: &scopes.map(|name| keymap.identities().intern_scope(name)),
         buffer_kind: Some("git"),
         ..Default::default()
     };
@@ -134,8 +135,12 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
             true,
         ),
     ] {
+        let scope_ids = scopes
+            .iter()
+            .map(|name| session.identities.intern_scope(name))
+            .collect::<Vec<_>>();
         let context = CommandContext {
-            scopes,
+            scopes: &scope_ids,
             buffer_kind,
             ..Default::default()
         };
@@ -171,7 +176,7 @@ unmap-key "git" "select" (list "space" "/")
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert!(session.generation > 0, "{}", session.client_state.message);
-    let keymap = session.binding_catalog().keymap();
+    let keymap = session.binding_catalog().bind_keymap(&session.identities);
     let scopes = &["global", "data", "git"];
     let keys = vec!["space".into(), "/".into()];
     assert!(matches!(
@@ -196,7 +201,7 @@ unmap-key "git" "select" (list "space" "/")
 fn outline_and_staging_keys_follow_the_focused_buffer() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
-    let keymap = session.binding_catalog().keymap();
+    let keymap = session.binding_catalog().bind_keymap(&session.identities);
     let outline = ["space".into(), "s".into()];
     let outline_alias = ["space".into(), "o".into()];
     let apply = ["space".into(), "a".into()];
@@ -331,8 +336,8 @@ fn outline_and_staging_keys_follow_the_focused_buffer() {
 fn bracket_prefix_hints_cover_the_effective_text_and_git_commands() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
-    let catalog = session.binding_catalog();
-    let keymap = catalog.keymap();
+    let mut catalog = session.binding_catalog();
+    let keymap = catalog.bind_keymap(&session.identities);
     let scopes = ["global", "text", "git-gutter"];
     for mode in ["normal", "select"] {
         for (prefix, diagnostic, edge_diagnostic, newline, motion, edge_hunk, direction) in [
@@ -360,7 +365,7 @@ fn bracket_prefix_hints_cover_the_effective_text_and_git_commands() {
                 &catalog.commands,
                 bindings,
                 CommandContext {
-                    scopes: &scopes,
+                    scopes: &scopes.map(|name| keymap.identities().intern_scope(name)),
                     buffer_kind: None,
                     ..Default::default()
                 },
@@ -411,7 +416,7 @@ fn bracket_prefix_hints_cover_the_effective_text_and_git_commands() {
 fn git_diff_escape_uses_the_focused_editing_mode() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
-    let keymap = session.binding_catalog().keymap();
+    let keymap = session.binding_catalog().bind_keymap(&session.identities);
     let escape = ["Esc".into()];
     for scopes in [
         ["global", "text", "git-diff-editor"],
@@ -454,6 +459,7 @@ fn plugin_keys_are_grouped_before_shared_and_global_keys() {
         [
             ("Files", "status"),
             ("Items", "status"),
+            ("List filtering", "status"),
             ("Global", "status")
         ]
     );
@@ -579,7 +585,13 @@ map-modal "project/custom" "z" "files.rename"
             .filter(|row| row.id.is_empty())
             .map(|row| row.text.as_str())
             .collect::<Vec<_>>(),
-        ["project/custom", "Files", "Items", "Global"]
+        [
+            "project/custom",
+            "Files",
+            "Items",
+            "List filtering",
+            "Global"
+        ]
     );
     assert_eq!(rows[1].id, "z");
     assert_eq!(rows[1].text, "z                    Rename selection");

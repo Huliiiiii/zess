@@ -1,9 +1,9 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{DisplayCell, JUMP_LABEL_STYLE, RowLayout, SelectionStyle, Span};
+use crate::{DisplayCell, JUMP_LABEL_STYLE, MATCH_STYLE, RowLayout, SelectionStyle, Span};
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +24,79 @@ pub fn fit(text: &str, width: usize) -> String {
     }
     output.push_str(&" ".repeat(width - used));
     output
+}
+
+fn styled_matches(
+    text: &str,
+    style: &str,
+    matches: &[Range<usize>],
+    width: usize,
+) -> (Vec<Span>, usize) {
+    let mut spans: Vec<Span> = Vec::new();
+    let mut matches = matches.iter().peekable();
+    let mut remaining = width;
+    let match_base_style = if style.is_empty() { None } else { Some(style) };
+    for (start, grapheme) in text.grapheme_indices(true) {
+        if grapheme.chars().any(char::is_control) {
+            continue;
+        }
+        let size = grapheme.width();
+        if size > remaining {
+            break;
+        }
+
+        while matches.peek().is_some_and(|matched| matched.end <= start) {
+            matches.next();
+        }
+        let matched = matches
+            .peek()
+            .is_some_and(|matched| matched.start < start + grapheme.len());
+        let (span_style, base_style) = if matched {
+            (MATCH_STYLE, match_base_style)
+        } else {
+            (style, None)
+        };
+        if let Some(last) = spans
+            .last_mut()
+            .filter(|span| span.style == span_style && span.base_style.as_deref() == base_style)
+        {
+            last.text.push_str(grapheme);
+        } else {
+            spans.push(Span {
+                base_style: base_style.map(str::to_owned),
+                text: grapheme.into(),
+                style: span_style.into(),
+            });
+        }
+        remaining -= size;
+    }
+    (spans, remaining)
+}
+
+/// Styles matches given as ordered byte ranges into the original text.
+fn match_spans(text: &str, style: &str, matches: &[Range<usize>]) -> Vec<Span> {
+    styled_matches(text, style, matches, usize::MAX).0
+}
+
+/// Styles matches and fits the result to the requested display width.
+pub fn fit_matches(text: &str, style: &str, width: usize, matches: &[Range<usize>]) -> Vec<Span> {
+    if matches.is_empty() {
+        return vec![Span {
+            base_style: None,
+            text: fit(text, width),
+            style: style.into(),
+        }];
+    }
+
+    let (mut spans, remaining) = styled_matches(text, style, matches, width);
+    if remaining > 0 {
+        spans.push(Span {
+            base_style: None,
+            text: " ".repeat(remaining),
+            style: style.into(),
+        });
+    }
+    spans
 }
 
 fn joined_text<'a>(mut parts: impl Iterator<Item = &'a str>) -> Cow<'a, str> {
@@ -135,6 +208,18 @@ impl<'a> RowStyle<'a> {
     }
 
     fn apply(&self, span: &Span) -> Span {
+        if let Self::Selected(role) = self
+            && span.style == MATCH_STYLE
+        {
+            return Span {
+                base_style: Some(match &span.base_style {
+                    Some(base) => SelectionStyle::scoped_role(base),
+                    None => role.to_string(),
+                }),
+                text: span.text.clone(),
+                style: span.style.clone(),
+            };
+        }
         Span {
             base_style: span.base_style.clone(),
             text: span.text.clone(),
@@ -234,7 +319,25 @@ pub fn item_label(
         }
         spans.extend(row.prefix.iter().map(|span| style.apply(span)));
     }
-    if let Some(label) = label {
+    if !row.matches.is_empty() {
+        if !indent.is_empty() || label.is_some() {
+            spans.push(Span {
+                base_style: None,
+                text: indent,
+                style: style.name().into(),
+            });
+        }
+        let mut text = match_spans(&row.text, style.name(), &row.matches);
+        if let Some(label) = label {
+            spans.push(Span {
+                base_style: None,
+                text: label,
+                style: JUMP_LABEL_STYLE.into(),
+            });
+            skip_columns(&mut text, 2);
+        }
+        spans.extend(text);
+    } else if let Some(label) = label {
         spans.push(Span {
             base_style: None,
             text: indent,

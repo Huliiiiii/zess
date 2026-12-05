@@ -500,6 +500,7 @@ fn files_and_git_yanks_deliver_the_copied_values_to_the_requesting_client() {
                 anchor: Some(path.into()),
                 selected: vec![path.into()],
             },
+            item_source_revision: None,
             register: Some(register),
         };
         let other = if kind == "files" {

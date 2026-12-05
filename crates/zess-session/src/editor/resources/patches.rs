@@ -157,7 +157,7 @@ impl Session {
             .get(&id)
             .context("page subscription is closed")?;
         anyhow::ensure!(
-            page.source.kind == "git-sidebar",
+            page.source.kind.as_str() == "git-sidebar",
             "staging a deleted file requires a Git comparison"
         );
         self.start_git_patch_task(
@@ -185,7 +185,7 @@ impl Session {
             .get(&id)
             .context("page subscription is closed")?;
         anyhow::ensure!(
-            page.source.kind == "git-sidebar",
+            page.source.kind.as_str() == "git-sidebar",
             "restoring a deleted file requires a Git comparison"
         );
         self.start_git_patch_task(

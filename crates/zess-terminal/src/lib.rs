@@ -1678,7 +1678,9 @@ fn run_client<C: Clipboard>(
                 }
                 if !submitted_actions.contains(&pending.id) {
                     if let zess_protocol::ClientActionKind::OpenPage { source } = &pending.kind {
-                        workbench.pages.open(&source.kind, source.argument.clone());
+                        workbench
+                            .pages
+                            .open(source.kind.as_str(), source.argument.clone());
                         ui.dirty = true;
                     }
                     let action = match &pending.kind {
@@ -1909,7 +1911,7 @@ fn run_client<C: Clipboard>(
                                 continue;
                             }
                             workbench.statuslines.invalidate();
-                            workbench.editor.set_catalog(bindings);
+                            workbench.set_catalog(bindings);
                             let metadata = if let Some(attachment) = connection.attachment_mut() {
                                 let Attachment::AwaitingSnapshot(_, metadata) = std::mem::replace(
                                     attachment,
@@ -2078,7 +2080,7 @@ fn run_client<C: Clipboard>(
                 }
                 ServerMessage::Bindings(catalog) => {
                     workbench.statuslines.invalidate();
-                    workbench.editor.set_catalog(catalog);
+                    workbench.set_catalog(catalog);
                     ui.dirty = true;
                 }
                 ServerMessage::Document(event) => {

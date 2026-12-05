@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use zess_plugin::{
     FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, ItemNavigation, ItemSelection,
-    set_file_tree_expanded,
+    ModeId, PageCachePolicy, set_file_tree_expanded,
 };
 use zess_protocol::resource::{
     CachedDirectory, PageCacheEntry, PageCacheKey, PageId, ResourceUpdate,
@@ -143,8 +143,8 @@ impl Page {
     }
 
     pub(super) fn revalidate_file_rows(&mut self) {
-        if !matches!(self.file_rows, FileRows::Untracked)
-            || (self.position.source.kind == "files" && !self.display.rows.is_empty())
+        if self.cache_policy == PageCachePolicy::FileTree
+            && (!matches!(self.file_rows, FileRows::Untracked) || !self.display.rows.is_empty())
         {
             self.begin_file_validation().navigation = None;
         }
@@ -186,6 +186,9 @@ impl Page {
         update: &mut ResourceUpdate,
         cache: &mut DirectoryCache,
     ) -> FileRowsUpdate {
+        if self.cache_policy != PageCachePolicy::FileTree {
+            return FileRowsUpdate::None;
+        }
         let Some(display) = update.output.display.as_mut() else {
             return FileRowsUpdate::None;
         };
@@ -262,7 +265,7 @@ impl Page {
         let FileRows::Confirmed { tree, .. } = &self.file_rows else {
             return false;
         };
-        if self.position.mode != "normal" || self.position.filter.is_some() {
+        if self.position.mode != ModeId::NORMAL || self.position.filter.is_some() {
             return false;
         }
         let Some(path) = self.position.selection.primary.as_deref() else {

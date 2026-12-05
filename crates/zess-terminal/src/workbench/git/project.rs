@@ -1864,7 +1864,7 @@ impl Workbench {
         Ok(true)
     }
 
-    pub(super) fn cancel_git_project_hunk_jump(&mut self) {
+    pub(in crate::workbench) fn cancel_git_project_hunk_jump(&mut self) {
         if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) {
             project.hunk_jump = None;
         }
@@ -2125,7 +2125,11 @@ impl Workbench {
             );
             ProjectDiff::new(previous, view)
         });
-        let primary = git.pages.primary_item();
+        let primary = if project.files.is_empty() {
+            git.pages.primary_item()
+        } else {
+            None
+        };
         project.update_files(items, primary, &self.documents);
         self.activate_git_project();
         self.read_git_project(ProjectRead::Active);
@@ -2170,7 +2174,7 @@ impl Workbench {
         project.combined_hunk_command(name, &mut self.documents, git.pages.subscription(), effects)
     }
 
-    pub(super) fn jump_git_project(&mut self, state: &SessionSnapshot) {
+    pub(in crate::workbench) fn jump_git_project(&mut self, state: &SessionSnapshot) {
         let git = self.git.as_mut().unwrap();
         let Some(project) = &mut git.project else {
             git.project_requested = true;

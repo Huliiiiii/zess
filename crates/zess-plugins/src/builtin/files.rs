@@ -7,8 +7,8 @@ use zess_filter::{Case, Filter};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use zess_plugin::{
-    BufferId, FileTree, FileTreeListing, HostRequest, ItemSelection, OperationCompletion,
-    PluginInput, PluginOutput, QueryWatch, ViewId, file_tree_parent,
+    BufferId, FileTree, FileTreeListing, HostRequest, ItemSelection, ModeId, OperationCompletion,
+    PageCachePolicy, PluginInput, PluginOutput, QueryWatch, ViewId, file_tree_parent,
 };
 use zess_ui::{Display, DisplayRow, tree_disclosure};
 
@@ -349,8 +349,8 @@ impl Files {
 }
 
 impl BufferPlugin for Files {
-    fn rebuilds_page_projection(&self) -> bool {
-        true
+    fn page_cache_policy(&self) -> PageCachePolicy {
+        PageCachePolicy::FileTree
     }
 
     fn validate_view_options(&self, options: &Value) -> Result<()> {
@@ -699,7 +699,8 @@ impl BufferPlugin for Files {
             tabs: Vec::new(),
             title: "Files".into(),
             loading,
-            header: if view.filter.is_empty() || input.mode == "filter" || view.find.is_some() {
+            header: if view.filter.is_empty() || input.mode == ModeId::FILTER || view.find.is_some()
+            {
                 String::new()
             } else {
                 format!("/{}", view.filter.source())
@@ -728,7 +729,7 @@ impl BufferPlugin for Files {
             operation: "fs.list".into(),
             argument: json!({"path":path}),
         }));
-        browser::reconcile(event, input, &mut output);
+        browser::reconcile(input, &mut output);
         let view_primary = output
             .selection
             .as_ref()
@@ -805,6 +806,9 @@ impl BufferPlugin for Files {
 }
 
 fn row(entry: Cow<'_, Entry>, depth: usize, model: &Model, view: &FileView) -> DisplayRow {
+    const DELETE_PREFIX: &str = "− ";
+    const CREATE_PREFIX: &str = "+ ";
+
     let directory = entry.kind == DirectoryEntryKind::Directory;
     let operation = model.pending.iter().find(|op| op.path() == entry.path);
     let prefix = if directory {
@@ -812,17 +816,38 @@ fn row(entry: Cow<'_, Entry>, depth: usize, model: &Model, view: &FileView) -> D
     } else {
         "  "
     };
-    let (text, style) = match operation {
-        Some(Operation::Delete { .. }) => (format!("{prefix}− {} [delete]", entry.path), "error"),
-        Some(Operation::Rename { to, .. }) => (format!("{prefix}{} → {to}", entry.path), "warning"),
-        Some(Operation::Create { .. }) => (
-            format!("{prefix}+ {} [new, unsaved]", entry.path),
-            "warning",
-        ),
-        None => (
-            format!("{prefix}{}", entry.name),
-            if directory { "directory" } else { "" },
-        ),
+    let mut text = String::from(prefix);
+    let matches;
+    let path_matches = view.filter.match_ranges(&entry.path);
+    let mut append_path = |marker: &str, path_suffix: &str| {
+        text.push_str(marker);
+        let path_offset = text.len();
+        text.push_str(path_suffix);
+        let source_start = entry.path.len() - path_suffix.len();
+        browser::project_match_ranges(&path_matches, source_start..entry.path.len(), path_offset)
+            .collect()
+    };
+    let style = match operation {
+        Some(Operation::Delete { .. }) => {
+            matches = append_path(DELETE_PREFIX, &entry.path);
+            text.push_str(" [delete]");
+            "error"
+        }
+        Some(Operation::Rename { to, .. }) => {
+            matches = append_path("", &entry.path);
+            text.push_str(" → ");
+            text.push_str(to);
+            "warning"
+        }
+        Some(Operation::Create { .. }) => {
+            matches = append_path(CREATE_PREFIX, &entry.path);
+            text.push_str(" [new, unsaved]");
+            "warning"
+        }
+        None => {
+            matches = append_path("", &entry.name);
+            if directory { "directory" } else { "" }
+        }
     };
     let id = match entry {
         Cow::Borrowed(entry) => entry.path.clone(),
@@ -831,6 +856,7 @@ fn row(entry: Cow<'_, Entry>, depth: usize, model: &Model, view: &FileView) -> D
     let mut row = DisplayRow {
         id,
         text,
+        matches,
         style: style.into(),
         depth,
         ..DisplayRow::default()

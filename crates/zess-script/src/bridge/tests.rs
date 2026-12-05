@@ -84,13 +84,14 @@ fn script_queries_keep_the_kind_separate_from_literal_text() {
             argument: serde_json::Value::Null,
             query: Some(query),
             options: serde_json::Value::Null,
-            mode: "filter".into(),
+            mode: zess_plugin::ModeId::FILTER,
             selection: ItemSelection::default(),
+            item_selection_source: zess_plugin::ItemSelectionSource::View,
             view_selection: None,
             register: None,
             context: zess_plugin::PluginContext::default(),
         };
-        engine.register_value("input", super::input(&input).unwrap());
+        engine.register_value("input", super::input(&input, "filter".into()).unwrap());
         engine.register_value("expected-kind", kind.into_steelval().unwrap());
         engine.register_value("expected-text", text.into_steelval().unwrap());
         engine.register_value("candidate", candidate.into_steelval().unwrap());

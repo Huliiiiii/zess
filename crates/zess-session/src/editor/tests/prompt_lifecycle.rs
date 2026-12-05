@@ -27,9 +27,10 @@ register-buffer "cancellable"
         error "cancellation rejected"
     buffer-result null null null
       buffer-output
-        buffer-display (if (cancelling? input) "cancelled" "ready") "" '() #f ""
+        buffer-display (if (> cancel-attempts 1) "cancelled" "ready") "" '() #f ""
         . #f
         if (cancelling? input) (list (request-mode "normal")) '()
+define-mode "cancellable" "filter"
 register-command "cancellable" 'workspace "Open a cancellable input"
   lambda : argument
     request-open-buffer "cancellable" argument
@@ -69,7 +70,7 @@ fn failed_minibuffer_cancellation_keeps_the_input_and_focus_for_retry() {
     session.input("Esc");
     assert!(session.client_state.prompt.is_none());
     assert_eq!(session.client_state.focus, source);
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert!(session.client_state.views[&source].location.mode == ModeId::NORMAL);
     assert_eq!(
         session.client_state.views[&source].location.display.title,
         "cancelled"
@@ -91,13 +92,13 @@ fn failed_filter_cancellation_keeps_filter_mode_and_allows_retry() {
     assert!(session.focus_view(other).is_err());
     assert_eq!(session.client_state.focus, source);
     assert!(session.client_state.help.is_none());
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Filter);
+    assert!(session.client_state.views[&source].location.mode == ModeId::FILTER);
     let prompt = session.active_prompt().unwrap();
     assert_eq!(prompt.text, "needle");
     assert!(prompt.error.is_some());
     session.input("Esc");
     assert!(session.client_state.prompt.is_none());
-    assert!(session.client_state.views[&source].location.mode == ViewMode::Normal);
+    assert!(session.client_state.views[&source].location.mode == ModeId::NORMAL);
     assert_eq!(
         session.client_state.views[&source].location.display.title,
         "cancelled"
@@ -283,6 +284,7 @@ register-buffer "query-aware"
       buffer-output
         buffer-display (if (input-query input) "query present" "query missing") "" '() #f ""
         . #f '()
+define-mode "query-aware" "filter"
 register-command "query-aware" 'workspace "Open a query-aware buffer"
   lambda : argument
     request-open-buffer "query-aware" argument
@@ -340,7 +342,7 @@ fn failed_input_cancellation_does_not_create_a_split() {
                 .client_state
                 .views
                 .values()
-                .all(|view| view.location.mode == ViewMode::Normal)
+                .all(|view| view.location.mode == ModeId::NORMAL)
         );
     }
 }
