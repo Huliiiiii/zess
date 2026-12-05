@@ -1,4 +1,5 @@
 use std::{
+    error::Error,
     ffi::OsString,
     fmt,
     io::{self, Read, Write},
@@ -11,6 +12,7 @@ use std::{
 use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use zess_error::ErrorReport;
 use zess_platform::{
     Cancellation, CancellationToken, ConsoleMode, ProcessError, ProcessRunner, ProcessSpec,
 };
@@ -288,17 +290,21 @@ pub trait Connector {
 
 #[derive(Debug)]
 struct ProxyRejected {
-    message: String,
+    error: ErrorReport,
     retry: ProxyFailureRetry,
 }
 
 impl fmt::Display for ProxyRejected {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "remote proxy: {}", self.message)
+        write!(formatter, "remote proxy: {}", self.error)
     }
 }
 
-impl std::error::Error for ProxyRejected {}
+impl Error for ProxyRejected {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.error.source()
+    }
+}
 
 impl Retriable for ProxyRejected {
     fn is_retriable(&self) -> bool {
@@ -578,23 +584,19 @@ fn complete_proxy_handshake(
         ProxyHandshake::Ready {
             session_id,
             replaced_protocol,
-        } => {
-            return Ok((
-                ProxyReady {
-                    session_id,
-                    replaced_protocol,
-                },
-                peer,
-            ));
+        } => Ok((
+            ProxyReady {
+                session_id,
+                replaced_protocol,
+            },
+            peer,
+        )),
+        ProxyHandshake::Failed { error, retry } => {
+            Err(ConnectionError::new(ProxyRejected { error, retry }))
         }
-        ProxyHandshake::Failed { message, retry } => {
-            return Err(ConnectionError::new(ProxyRejected { message, retry }));
-        }
-        ProxyHandshake::ConfirmReplacement { .. } => {
-            return Err(ConnectionError::non_retryable(anyhow!(
-                "remote proxy repeated the session replacement confirmation"
-            )));
-        }
+        ProxyHandshake::ConfirmReplacement { .. } => Err(ConnectionError::non_retryable(anyhow!(
+            "remote proxy repeated the session replacement confirmation"
+        ))),
     }
 }
 

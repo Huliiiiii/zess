@@ -336,10 +336,17 @@ fn workspace_open_reports_the_initial_file_error_from_the_daemon() {
         )
         .err()
         .expect("a daemon with an unreadable initial file reported readiness");
-    let error = error.to_string();
-    assert!(error.contains("server startup failed: "), "{error}");
-    assert!(error.contains("invalid.txt"), "{error}");
-    assert!(error.contains("invalid utf-8"), "{error}");
+    let error = error.into_cause();
+    let mut causes = error.chain();
+    let startup = causes.next().unwrap();
+    let open_file = causes.next().unwrap();
+    let decoding = causes.last().unwrap();
+    assert!(
+        startup.to_string().contains("server startup failed"),
+        "{error:#}"
+    );
+    assert!(open_file.to_string().contains("invalid.txt"), "{error:#}");
+    assert!(decoding.to_string().contains("invalid utf-8"), "{error:#}");
     assert!(!server.endpoint.is_present().unwrap());
 }
 
@@ -1326,4 +1333,30 @@ fn discovery_reports_an_incomplete_status_response() {
     drop(stream);
     let error = worker.join().unwrap().unwrap_err();
     assert!(error.to_string().contains("incomplete management response"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn discovery_reports_a_connection_reset_after_a_partial_status_response() -> Result<()> {
+    use std::io::Read;
+
+    let server = Server::new();
+    let listener = NativeLocalIpc.bind(&server.endpoint)?;
+    let manager = server.manager.clone();
+    let worker = thread::spawn(move || manager.entries());
+    let mut stream = listener.accept_timeout(Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    // Closing a Unix stream with unread request bytes resets the Linux peer.
+    stream.read_exact(&mut [0])?;
+    stream.write_all(b"{\"type\":")?;
+    drop(listener);
+    drop(stream);
+
+    let error = worker.join().unwrap().unwrap_err();
+    assert!(error.to_string().contains("incomplete management response"));
+    assert_eq!(
+        error.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::ConnectionReset)
+    );
+    Ok(())
 }

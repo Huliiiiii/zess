@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, mpsc},
@@ -8,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
+use zess_error::ErrorReport;
 use zess_ipc::platform::{
     DaemonControl, DaemonHandle, DaemonSpec, NativeDaemonControl, ProcessStop, ProcessWait,
 };
@@ -23,7 +25,16 @@ mod replacement;
 
 pub(crate) const STARTUP_NOTIFY_ARG: &str = "--startup-notify";
 
-pub(crate) type DaemonStartup = Result<ServerMessage, String>;
+pub(crate) type DaemonStartup = Result<ServerMessage, ErrorReport>;
+
+#[derive(Debug)]
+struct IncompleteManagementResponse;
+
+impl fmt::Display for IncompleteManagementResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("server returned an incomplete management response")
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct SessionManagement {
@@ -257,7 +268,7 @@ impl SessionManager {
                     )
                     .into());
                 }
-                Ok(0) => bail!("server returned an incomplete management response"),
+                Ok(0) => return Err(anyhow!(IncompleteManagementResponse)),
                 Ok(read) => {
                     received = true;
                     response.push(&buffer[..read], maximum)?;
@@ -276,7 +287,7 @@ impl SessionManager {
                             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
                         ) =>
                 {
-                    bail!("server returned an incomplete management response: {error}");
+                    return Err(error).context(IncompleteManagementResponse);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -363,6 +374,7 @@ impl SessionManager {
     fn inspect_existing(&self, endpoint: &SocketPath) -> Result<Option<SessionInfo>> {
         match self.status(endpoint) {
             Ok(info) => Ok(Some(info)),
+            Err(error) if error.is::<IncompleteManagementResponse>() => Err(error),
             Err(error) => {
                 let kind = error.downcast_ref::<io::Error>().map(io::Error::kind);
                 if matches!(
@@ -642,7 +654,8 @@ impl SessionManager {
                     return Ok(info);
                 }
                 Err(reason) => {
-                    bail!("server startup failed: {reason}; see {}", log.display());
+                    return Err(anyhow::Error::new(reason)
+                        .context(format!("server startup failed (see {})", log.display())));
                 }
             }
         }

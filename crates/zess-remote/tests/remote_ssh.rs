@@ -216,16 +216,19 @@ fn ssh_rejects_a_proxy_without_an_advertised_protocol_version() -> Result<()> {
 }
 
 #[test]
-fn named_session_creation_requires_support_from_the_ssh_proxy() -> Result<()> {
+fn named_session_creation_rejects_a_proxy_advertising_an_older_protocol() -> Result<()> {
     let fixture = SshFixture::new()?;
+    // Protocol 5 predates named session creation (introduced in f653cffb).
+    let legacy_version = VersionInfo {
+        protocol_version: 5,
+        build_id: "fixture-proxy".to_owned(),
+    };
     let hello = serde_json::to_string(&ServerMessage::Hello {
-        version: VersionInfo::new("fixture-proxy"),
+        version: legacy_version.clone(),
     })?;
     std::fs::write(
         fixture.directory.path().join("zess"),
-        format!(
-            "#!/bin/sh\nset -eu\nIFS= read -r hello\nprintf '%s\\n' '{hello}'\nIFS= read -r request\nprintf '%s\\n' '{{\"status\":\"ready\",\"session_id\":\"fixture\"}}'\n"
-        ),
+        format!("#!/bin/sh\nset -eu\nIFS= read -r hello\nprintf '%s\\n' '{hello}'\n"),
     )?;
     let mut connector = SshConnector {
         bootstrap: std::sync::Arc::new(InstalledSshBootstrap),
@@ -242,11 +245,12 @@ fn named_session_creation_requires_support_from_the_ssh_proxy() -> Result<()> {
         .err()
         .context("legacy proxy connected")?;
     assert!(!error.is_retriable());
-    assert!(error.to_string().contains("Update Zess on the SSH host"));
-
-    connector.request = ProxyRequest::new(ProxyOperation::Status);
-    let connection = connector.connect()?;
-    assert_eq!(connection.session_id(), Some("fixture"));
+    let cause = error.into_cause();
+    let mismatch = cause
+        .downcast_ref::<ProtocolMismatch>()
+        .context("expected the SSH handshake to reject the old protocol")?;
+    assert_eq!(mismatch.expected.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(mismatch.actual, legacy_version);
     Ok(())
 }
 
@@ -840,53 +844,62 @@ fn ssh_diagnostics_are_reported_to_the_observer() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct UploadCancelled;
+
+impl std::fmt::Display for UploadCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the test cancelled the SSH upload after staging began")
+    }
+}
+
+struct InterruptedUpload {
+    base: PathBuf,
+    cancellation: zess_platform::CancellationToken,
+}
+impl ProcessRunner for InterruptedUpload {
+    fn output(
+        &self,
+        spec: &ProcessSpec,
+        input: Option<&[u8]>,
+        cancellation: &dyn Cancellation,
+    ) -> Result<std::process::Output, ProcessError> {
+        SystemProcessRunner.output(spec, input, cancellation)
+    }
+    fn output_with_progress(
+        &self,
+        spec: &ProcessSpec,
+        input: Option<&[u8]>,
+        _: &dyn Cancellation,
+        _: &dyn zess_platform::InputProgress,
+    ) -> Result<std::process::Output, ProcessError> {
+        let bytes = input.context("missing upload")?;
+        let mut process = SystemProcessRunner.spawn(spec)?;
+        let mut stdin = process.take_stdin().context("missing SSH stdin")?;
+        stdin.write_all(&bytes[..bytes.len() / 2])?;
+        stdin.flush()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_dir(&self.base)?.count() < 2 {
+            if Instant::now() >= deadline {
+                return Err(anyhow::anyhow!("remote upload did not start").into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.cancellation.cancel();
+        drop(process);
+        drop(stdin);
+        self.cancellation.check().context(UploadCancelled)?;
+        unreachable!()
+    }
+    fn spawn(&self, spec: &ProcessSpec) -> Result<OwnedProcess, ProcessError> {
+        SystemProcessRunner.spawn(spec)
+    }
+}
+
 #[test]
 fn cancelling_an_ssh_upload_removes_only_the_new_staging_directory() -> Result<()> {
     use sha2::{Digest, Sha256};
     use zess_remote::ServerBootstrap;
-
-    struct InterruptedUpload {
-        base: PathBuf,
-        cancellation: zess_platform::CancellationToken,
-    }
-    impl ProcessRunner for InterruptedUpload {
-        fn output(
-            &self,
-            spec: &ProcessSpec,
-            input: Option<&[u8]>,
-            cancellation: &dyn Cancellation,
-        ) -> Result<std::process::Output, ProcessError> {
-            SystemProcessRunner.output(spec, input, cancellation)
-        }
-        fn output_with_progress(
-            &self,
-            spec: &ProcessSpec,
-            input: Option<&[u8]>,
-            _: &dyn Cancellation,
-            _: &dyn zess_platform::InputProgress,
-        ) -> Result<std::process::Output, ProcessError> {
-            let bytes = input.context("missing upload")?;
-            let mut process = SystemProcessRunner.spawn(spec)?;
-            let mut stdin = process.take_stdin().context("missing SSH stdin")?;
-            stdin.write_all(&bytes[..bytes.len() / 2])?;
-            stdin.flush()?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while std::fs::read_dir(&self.base)?.count() < 2 {
-                if Instant::now() >= deadline {
-                    return Err(anyhow::anyhow!("remote upload did not start").into());
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            self.cancellation.cancel();
-            drop(process);
-            drop(stdin);
-            self.cancellation.check()?;
-            unreachable!()
-        }
-        fn spawn(&self, spec: &ProcessSpec) -> Result<OwnedProcess, ProcessError> {
-            SystemProcessRunner.spawn(spec)
-        }
-    }
 
     let fixture = SshFixture::new()?;
     let package = fixture.directory.path().join("package");
@@ -942,7 +955,7 @@ fn cancelling_an_ssh_upload_removes_only_the_new_staging_directory() -> Result<(
             },
         )
         .unwrap_err();
-    assert!(format!("{error:#}").contains("cancelled"));
+    assert!(error.into_cause().is::<UploadCancelled>());
     let deadline = Instant::now() + Duration::from_secs(5);
     while std::fs::read_dir(&base)?.count() != 1 {
         anyhow::ensure!(

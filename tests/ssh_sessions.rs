@@ -283,9 +283,9 @@ fn check_first_attachment_cleanup(name: Option<&str>) -> Result<()> {
         assert!(matches!(
             handshake,
             zess_remote::ProxyHandshake::Failed {
-                message,
+                error,
                 retry: zess_remote::ProxyFailureRetry::RequiresIntervention,
-            } if message == format!("a session named {name} already exists")
+            } if error.message == format!("a session named {name} already exists")
         ));
     }
     // SSH closes the proxy input when the client disconnects before editor Hello/Attach.
@@ -982,13 +982,10 @@ fn git_clients_can_edit_over_ssh_with_a_different_installed_build() -> Result<()
     Ok(())
 }
 
-/// The SSH server must share this machine's temporary filesystem, isolate its runtime,
-/// have the same build of zess on PATH for direct connector checks, and make the
-/// matching server artifact available to the CLI deployment flow.
 #[test]
-#[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG and tmux"]
-fn remote_sessions_keep_edits_and_undo_across_terminal_detachment() -> Result<()> {
-    let mut fixture = RemoteSession::new_release()?;
+#[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG"]
+fn ssh_rejects_a_missing_workspace_promptly_without_creating_a_session() -> Result<()> {
+    let fixture = RemoteSession::new_release()?;
     let missing = fixture.directory.path().join("workspace-does-not-exist");
     let started = Instant::now();
     let failed = fixture.connect_operation(ProxyOperation::Attach {
@@ -996,16 +993,39 @@ fn remote_sessions_keep_edits_and_undo_across_terminal_detachment() -> Result<()
         files: Vec::new(),
         config: None,
     });
-    let error = match failed {
-        Ok(_) => anyhow::bail!("nonexistent workspace unexpectedly attached"),
-        Err(error) => format!("{error:#}"),
+    let Err(error) = failed else {
+        anyhow::bail!("nonexistent workspace unexpectedly attached");
     };
-    assert!(error.contains("workspace-does-not-exist"), "{error}");
-    assert!(error.contains("remote proxy:"), "{error}");
+    assert!(
+        error
+            .chain()
+            .any(<dyn std::error::Error>::is::<zess_error::ErrorReport>),
+        "{error:#}"
+    );
+    assert!(
+        !fixture
+            .entries()?
+            .iter()
+            .any(|entry| entry["workspace"] == missing.to_str().unwrap())
+    );
     ensure!(
         started.elapsed() < Duration::from_secs(30),
         "failed workspace handshake did not return promptly"
     );
+    Ok(())
+}
+
+/// The SSH server must share this machine's temporary filesystem, isolate its runtime,
+/// have the same build of zess on PATH for direct connector checks, and make the
+/// matching server artifact available to the CLI deployment flow.
+#[test]
+#[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG and tmux"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The SSH scenario follows the same remote workspace and session through detach, protected stop, undo on reconnect, and replacement."
+)]
+fn remote_sessions_keep_edits_and_undo_across_terminal_detachment() -> Result<()> {
+    let mut fixture = RemoteSession::new_release()?;
     let workspace = fixture.directory.path().join("项目 空格");
     std::fs::create_dir(&workspace)?;
     let file = workspace.join("笔记 空格.txt");

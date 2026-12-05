@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
+use zess_error::{ErrorReport, SharedError};
 use zess_ipc::{
     LocalIpc, NativeLocalIpc, SocketPath, Stream, framing,
     platform::{DaemonControl, DaemonHandle, DaemonSpec, NativeDaemonControl, ProcessWait},
@@ -53,9 +54,15 @@ enum Request {
 enum OpenReply {
     Reserved,
     Progress(RemoteProgress),
-    Opened { instance: u32 },
+    Opened {
+        instance: u32,
+    },
     Draining,
-    Failed { message: String, retryable: bool },
+    Failed {
+        #[serde(flatten)]
+        error: ErrorReport,
+        retryable: bool,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -70,7 +77,7 @@ pub(super) struct TransportProcess {
     endpoint: SocketPath,
     profile: String,
     instance: u32,
-    peer: Result<Box<dyn ProcessWait>>,
+    peer: Result<Box<dyn ProcessWait>, SharedError>,
 }
 
 impl TransportProcess {
@@ -83,7 +90,7 @@ impl TransportProcess {
     }
 
     pub(super) fn close_if_idle(&self, deadline: Instant) -> Result<()> {
-        let peer = self.peer.as_ref().map_err(|error| anyhow!("{error:#}"))?;
+        let peer = self.peer.as_ref().map_err(Clone::clone)?;
         if peer.wait(Duration::ZERO)? {
             return Ok(());
         }
@@ -282,7 +289,7 @@ fn connect_local(
 
 fn read_control<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> Result<Option<T>> {
     framing::read(reader, CONTROL_LIMIT)?
-        .map(|bytes| Ok(framing::decode(&bytes)?))
+        .map(|bytes| framing::decode(&bytes).context("decode local SSH transport message"))
         .transpose()
 }
 
@@ -438,7 +445,7 @@ impl SshPromptHandler for ConsolePrompt {
 struct Opened {
     stream: Stream,
     instance: u32,
-    peer: Result<Box<dyn ProcessWait>>,
+    peer: Result<Box<dyn ProcessWait>, SharedError>,
 }
 
 fn open_channel(
@@ -448,7 +455,7 @@ fn open_channel(
     deadline: Instant,
 ) -> Result<Option<Opened>, ConnectionError> {
     // A reply to Open also proves that this socket's peer was alive when watched.
-    let peer = NativeDaemonControl.watch(&local);
+    let peer = NativeDaemonControl.watch(&local).map_err(SharedError::from);
     local
         .set_read_timeout(Some(CONNECT_INTERVAL))
         .map_err(ConnectionError::retryable)?;
@@ -507,11 +514,11 @@ fn open_channel(
                 }));
             }
             OpenReply::Draining => return Ok(None),
-            OpenReply::Failed { message, retryable } => {
+            OpenReply::Failed { error, retryable } => {
                 return Err(if retryable {
-                    ConnectionError::retryable(anyhow!(message))
+                    ConnectionError::retryable(error)
                 } else {
-                    ConnectionError::non_retryable(anyhow!(message))
+                    ConnectionError::non_retryable(error)
                 });
             }
         }
@@ -590,7 +597,9 @@ pub(super) fn read_response<T: serde::de::DeserializeOwned>(
     });
     let response = zess_remote::read_request(&mut reader);
     target.check_cancelled()?;
-    response.map_err(ConnectionError::retryable)
+    response
+        .context("read remote management response")
+        .map_err(ConnectionError::retryable)
 }
 
 struct StartupProgress(Mutex<Option<Stream>>);
@@ -814,7 +823,7 @@ fn serve_stream(
             framing::write(
                 &mut local,
                 &OpenReply::Failed {
-                    message: format!("{error:#}"),
+                    error: ErrorReport::from_error(&error),
                     retryable: error.is_retriable(),
                 },
             )?;

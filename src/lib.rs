@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use zess_error::ErrorReport;
 use zess_ipc::{LocalIpc, NativeLocalIpc, SocketPath, framing, platform::take_startup_pipe};
 use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
 use zess_protocol::ConnectionError;
@@ -762,7 +763,10 @@ pub fn run() -> Result<()> {
     if let Err(error) = &result
         && let Some(mut startup) = startup
     {
-        let _ = framing::write(&mut startup, &DaemonStartup::Err(format!("{error:#}")));
+        let _ = framing::write(
+            &mut startup,
+            &DaemonStartup::Err(ErrorReport::capture(error)),
+        );
     }
     result
 }
