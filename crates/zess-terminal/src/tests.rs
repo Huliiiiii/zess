@@ -1,9 +1,13 @@
 mod client;
 
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use zess_ipc::Listener;
+use zess_ui::{FrameRow, Span, TextStyle};
 
 use super::*;
 
@@ -142,7 +146,8 @@ fn preview_updates_leave_unchanged_left_cells_untouched() {
 
 #[test]
 fn status_changes_repaint_the_footer_only_when_visible() {
-    for (notice, cursor) in [(Some("Connecting"), None), (None, Some((5, 2)))] {
+    let notice = SessionStatus::from("Connecting");
+    for (notice, cursor) in [(Some(&notice), None), (None, Some((5, 2)))] {
         let mut frame = Frame {
             width: 20,
             height: 3,
@@ -165,6 +170,63 @@ fn status_changes_repaint_the_footer_only_when_visible() {
         render(&mut output, &frame, 20, 3, None, &mut presented).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("updated"), "{output:?}");
+    }
+}
+
+#[test]
+fn error_causes_remain_visible_above_the_command_prompt() {
+    let error = anyhow::anyhow!("permission denied\x1b")
+        .context("write `notes.txt`")
+        .context("save buffer");
+    let notice = SessionStatus::from_error(&error);
+    for (width, height, rows) in [
+        (
+            30,
+            4,
+            vec!["save buffer", "write `notes.txt`", "permission denied\\x1b"],
+        ),
+        (20, 3, vec!["save buffer", "permission denied"]),
+    ] {
+        let frame = Frame {
+            width,
+            height,
+            rows: vec![FrameRow {
+                spans: vec![Span {
+                    text: "editor contents".into(),
+                    style: String::new(),
+                    base_style: None,
+                }],
+            }],
+            prompt: ":edit".into(),
+            cursor: Some((5, height - 1)),
+            ..Default::default()
+        };
+        let mut presented = None;
+        let mut output = Vec::new();
+        render(
+            &mut output,
+            &frame,
+            width,
+            height,
+            Some(&notice),
+            &mut presented,
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let mut remaining = output.as_str();
+        for row in rows {
+            let (_, rest) = remaining
+                .split_once(row)
+                .expect("error text should appear in order");
+            remaining = rest;
+        }
+        assert!(remaining.contains(":edit"), "{output:?}");
+        assert!(remaining.contains("\x1b[?25h"), "{output:?}");
+
+        let mut output = Vec::new();
+        render(&mut output, &frame, width, height, None, &mut presented).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("editor contents"), "{output:?}");
     }
 }
 
@@ -583,13 +645,9 @@ fn a_clipboard_response_completed_while_disconnected_is_reused_after_reconnect()
         id: 7,
         job,
     };
-    let mut disconnected = ClientConnection::Disconnected {
-        retry_at: Instant::now(),
-        attempts: 0,
-    };
     let deadline = Instant::now() + Duration::from_secs(3);
     while !matches!(clipboard, ClipboardRead::Ready { .. }) {
-        clipboard.poll(&mut disconnected).unwrap();
+        clipboard.poll(None).unwrap();
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }

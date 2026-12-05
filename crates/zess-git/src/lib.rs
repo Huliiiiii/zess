@@ -306,13 +306,16 @@ impl CommitFile {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct CommitFileList {
     pub files: Vec<CommitFile>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_warning: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line_count_error: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "zess_error::serialize_optional_error_message"
+    )]
+    pub line_count_error: Option<anyhow::Error>,
 }
 
 struct SkippedGitEntry {
@@ -562,7 +565,7 @@ impl Repository {
                 }
                 None
             }
-            Err(error) => Some(format!("count changed lines in commit: {error:#}")),
+            Err(error) => Some(error.context(format!("count changed lines in commit {commit}"))),
         };
         Ok(CommitFileList {
             files,
@@ -581,10 +584,10 @@ impl Repository {
             line_count_error,
             ..
         } = self.commit_file_list(commit, cancellation)?;
-        if let Some(error) = line_count_error {
-            bail!("{error}");
+        match line_count_error {
+            Some(error) => Err(error),
+            None => Ok(files),
         }
-        Ok(files)
     }
 
     pub fn commit_diff(

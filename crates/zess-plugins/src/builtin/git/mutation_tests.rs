@@ -401,7 +401,7 @@ fn stage_without_delivering_completion(git: &mut Git, input: &mut PluginInput) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(result) = mutation.task.poll() {
-            assert_eq!(result, &Ok(()));
+            assert!(result.is_ok(), "{result:?}");
             return;
         }
         assert!(Instant::now() < deadline, "Git mutation did not finish");
@@ -1181,7 +1181,7 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
                     .requests
                     .into_iter()
                     .filter_map(|request| match request {
-                        HostRequest::Message { text } => Some(text),
+                        HostRequest::Error { error } => Some(error),
                         _ => None,
                     }),
             );
@@ -1209,7 +1209,10 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
                 && matches!(completion.result, OperationResult::Failed { .. }))
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].starts_with("git add -A:"), "{errors:?}");
+    assert!(
+        format!("{:#}", errors[0]).starts_with("git add -A:"),
+        "{errors:?}"
+    );
     assert_eq!(workspace.git(&["show", ":a"]), "worktree a\n");
     assert_eq!(workspace.git(&["show", ":b"]), "head b\n");
     assert!(!workspace.0.join(".git/concurrent-write").exists());
@@ -1275,7 +1278,7 @@ fn another_view_waits_for_status_after_a_write_before_unstaging() {
             !output
                 .requests
                 .iter()
-                .any(|request| matches!(request, HostRequest::Message { .. }))
+                .any(|request| matches!(request, HostRequest::Error { .. }))
         );
         if matches!(git.models[&1].mutation, MutationState::Idle { .. })
             && matches!(git.views[&(1, 2)].mutation, MutationIntent::Idle)
@@ -1369,7 +1372,7 @@ fn a_started_write_reports_its_actual_failure_after_its_buffer_is_removed() {
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0].operation_id, "blocked-stage");
     assert!(
-        matches!(&completions[0].result, OperationResult::Failed { message } if message.starts_with("git add -A:"))
+        matches!(&completions[0].result, OperationResult::Failed { error } if format!("{error:#}").starts_with("git add -A:"))
     );
     assert_eq!(workspace.git(&["show", ":b"]), "head b\n");
     assert!(git.poll_operations().is_empty());

@@ -10,4 +10,5 @@ gix.workspace = true
 imara-diff = "0.2.0"
 serde.workspace = true
 tempfile.workspace = true
+zess-error.workspace = true
 zess-platform.workspace = true

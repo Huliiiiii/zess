@@ -60,7 +60,7 @@ impl Fixture {
 
     fn session(&self, files: &[PathBuf]) -> Session {
         let session = Session::new(self.0.clone(), files, None).unwrap();
-        assert!(session.generation > 0, "{}", session.client_state.message);
+        assert!(session.generation > 0, "{}", session.client_state.status);
         session
     }
 }
@@ -89,11 +89,7 @@ fn settle(session: &mut Session) {
         {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "{}",
-            session.client_state.message
-        );
+        assert!(Instant::now() < deadline, "{}", session.client_state.status);
         thread::yield_now();
     }
 }
@@ -108,7 +104,7 @@ fn wait_until(session: &mut Session, condition: impl Fn(&mut Session) -> bool) {
         if Instant::now() >= deadline {
             panic!(
                 "timed out waiting for an update: {}",
-                session.client_state.message
+                session.client_state.status
             );
         }
         thread::sleep(Duration::from_millis(5));
@@ -260,7 +256,7 @@ fn system_copy_uses_the_same_command_for_default_and_custom_bindings() {
             if custom { Some(config.clone()) } else { None },
         )
         .unwrap();
-        assert!(session.generation > 0, "{}", session.client_state.message);
+        assert!(session.generation > 0, "{}", session.client_state.status);
         session.input("%");
         if !custom {
             session.input("y");
@@ -424,12 +420,12 @@ fn a_failed_scratch_save_does_not_leave_an_error_on_later_close_commands() {
         input_command(&mut session, "new");
         input_command(&mut session, "w");
         assert_eq!(
-            session.client_state.message,
-            "error: buffer has no file name"
+            session.client_state.status.to_string(),
+            "buffer has no file name"
         );
         input_command(&mut session, command);
         assert!(!session.exiting());
-        assert!(session.client_state.message.is_empty());
+        assert!(session.client_state.status.is_empty());
         assert!(session.active_prompt().is_none());
     }
 }
@@ -478,7 +474,7 @@ fn quitting_is_rejected_when_a_hidden_document_has_unsaved_changes() {
                 buffer_id: scratch,
             },
         ),
-        Some(zess_protocol::CommandOutcome::Failed { message })
+        Some(zess_protocol::CommandOutcome::Failed { error: zess_error::ErrorReport { message, .. } })
             if message.contains("unsaved buffers")
     ));
     assert_eq!(
@@ -808,9 +804,57 @@ fn attaching_with_a_directory_requests_its_tree_and_keeps_the_open_document() {
         .location
         .buffer;
     let Buffer::Text(text) = &session.buffers[&buffer] else {
-        panic!("{}", session.client_state.message)
+        panic!("{}", session.client_state.status)
     };
     assert_eq!(text.path(), Some(path.as_path()));
+}
+
+#[test]
+fn opening_an_unreadable_file_reports_its_path_and_cause_alongside_startup_errors() {
+    let fixture = Fixture::new();
+    let config = fixture.write("init.w", "error \"invalid startup configuration\"\n");
+    let file = fixture.0.join("binary.txt");
+    let bytes = vec![0xff];
+    fs::write(&file, &bytes).unwrap();
+    let file = fs::canonicalize(file).unwrap();
+    let cause = String::from_utf8(bytes).unwrap_err();
+
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    let before = session.snapshot();
+    assert!(
+        before
+            .status
+            .errors
+            .iter()
+            .any(|error| error.message == "reload failed"),
+        "{}",
+        before.status
+    );
+    session.open_paths(&[file.to_string_lossy().into_owned()]);
+
+    let after = session.snapshot();
+    let Some([error]) = after
+        .status
+        .errors
+        .strip_prefix(before.status.errors.as_slice())
+    else {
+        panic!(
+            "expected a new file error alongside the startup errors: {}",
+            after.status
+        );
+    };
+    assert_eq!(error.message, format!("read {}", file.display()));
+    assert_eq!(
+        error.source.as_deref(),
+        Some(&zess_error::ErrorReport::from_error(&cause))
+    );
+
+    let delta = zess_protocol::SessionDelta::between(&before, &after);
+    let delta = serde_json::to_vec(&delta).unwrap();
+    let delta: zess_protocol::SessionDelta = serde_json::from_slice(&delta).unwrap();
+    let mut received = before;
+    delta.apply(&mut received);
+    assert_eq!(received.status, after.status);
 }
 
 #[test]
@@ -832,8 +876,8 @@ fn rejecting_an_outside_directory_keeps_the_open_file_layer() {
     session.open_paths(&[outside.0.to_string_lossy().into_owned()]);
 
     assert_eq!(
-        session.client_state.message,
-        "error: directory must remain within the session workspace: prefix not found"
+        session.client_state.status.to_string(),
+        "directory must remain within the session workspace: prefix not found"
     );
     assert_eq!(session.client_state.focus, focus);
     assert_eq!(session.client_state.views[&focus].location.buffer, buffer);
@@ -871,12 +915,12 @@ fn opening_files_uses_the_same_action_for_default_and_custom_bindings() {
             session.client_state.views.values().count(),
             1,
             "{}",
-            session.client_state.message
+            session.client_state.status
         );
         assert!(preview_groups(&session).next().is_none());
         let buffer = session.client_state.views[&source].location.buffer;
         let Buffer::Text(text) = &session.buffers[&buffer] else {
-            panic!("{}", session.client_state.message)
+            panic!("{}", session.client_state.status)
         };
         assert_eq!(text.path(), Some(path.as_path()));
         assert_eq!(
@@ -1257,7 +1301,7 @@ fn saving_a_fullscreen_file_layer_keeps_it_open_until_explicitly_closed() {
     session.input("3");
     session.input("e");
     let layer = session.client_state.focus;
-    assert_ne!(layer, source, "{}", session.client_state.message);
+    assert_ne!(layer, source, "{}", session.client_state.status);
     assert_eq!(session.client_state.views.parent(layer), Some(source));
     assert_eq!(panes(&session), layout);
     let buffer = session.client_state.views[&layer].location.buffer;
@@ -1445,7 +1489,7 @@ fn git_uses_the_shared_file_layer_action_and_closes_its_diff_with_the_browser() 
     assert_ne!(
         session.client_state.focus, source,
         "{}",
-        session.client_state.message
+        session.client_state.status
     );
     let buffer = session.client_state.views[&session.client_state.focus]
         .location
@@ -1515,7 +1559,7 @@ fn opening_git_source_finishes_browsing_even_when_the_file_already_has_a_view() 
         assert_eq!(
             session.client_state.focus, browser,
             "{}",
-            session.client_state.message
+            session.client_state.status
         );
         assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
         assert_eq!(session.client_state.views[&browser].location.buffer, buffer);

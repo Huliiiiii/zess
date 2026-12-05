@@ -88,7 +88,7 @@ impl Session {
             .and_then(Buffer::text)
             .context("command requires a text buffer")?;
         if argument.is_empty() {
-            self.client_state.message = text.language_id().unwrap_or("text").to_owned();
+            self.client_state.status = text.language_id().unwrap_or("text").into();
         } else {
             text.set_language((argument != "text").then_some(argument))?;
         }
@@ -105,7 +105,7 @@ impl Session {
         text.reload_contents(target, &contents);
         self.rebind_file_watch(buffer)?;
         self.services.borrow_mut().invalidate_fs();
-        self.client_state.message = "File reloaded".into();
+        self.client_state.status = "File reloaded".into();
         self.refresh_context_plugins()
     }
 
@@ -150,7 +150,13 @@ impl Session {
         self.language_server_saved(buffer);
         self.services.borrow_mut().invalidate_fs();
         if let Err(error) = self.rebind_file_watch(buffer) {
-            self.client_state.message = format!("buffer saved; file watch: {error:#}");
+            self.client_state.status = "buffer saved".into();
+            self.client_state
+                .status
+                .errors
+                .push(zess_error::ErrorReport::capture(
+                    &error.context("file watch"),
+                ));
         }
         Ok(saved)
     }

@@ -69,8 +69,10 @@ impl FileWatch {
                         self.reload = Reload::Idle;
                         match result {
                             Ok(QueryResult::FileRead { file }) => match file {
-                                FileRead::Missing { message } => {
-                                    anyhow::ensure!(!text.has_saved_file_snapshot(), "{message}");
+                                FileRead::Missing { error } => {
+                                    if text.has_saved_file_snapshot() {
+                                        return Err(error);
+                                    }
                                     Ok(false)
                                 }
                                 FileRead::Present {
@@ -83,7 +85,7 @@ impl FileWatch {
                                 }
                             },
                             Ok(_) => bail!("file read returned an unexpected result"),
-                            Err(error) => bail!(error),
+                            Err(error) => Err(error),
                         }
                     }
                 }
@@ -182,7 +184,7 @@ impl Session {
         match (opened, problem) {
             (Some(outcome), problem) => {
                 if let Some(error) = problem {
-                    self.client_state.message = format!("{error:#}");
+                    self.client_state.status = zess_protocol::SessionStatus::from_error(&error);
                 }
                 Ok(outcome)
             }
@@ -273,7 +275,8 @@ impl Session {
             match watch.poll(text, &mut services) {
                 Ok(updated) => changed |= updated,
                 Err(error) => {
-                    self.client_state.message = format!("file reload: {error:#}");
+                    self.client_state.status =
+                        zess_protocol::SessionStatus::from_error(&error.context("file reload"));
                     changed = true;
                 }
             }

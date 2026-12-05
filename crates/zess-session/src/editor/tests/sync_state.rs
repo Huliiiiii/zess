@@ -352,13 +352,20 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
         None
     );
     let (id, _) = session.clipboard_request().unwrap();
-    session.complete_clipboard_read(id, None, Some("unavailable".into()));
+    let read_error = zess_error::ErrorReport {
+        message: "read clipboard device".into(),
+        source: Some(Box::new(zess_error::ErrorReport::message("unavailable"))),
+    };
+    session.complete_clipboard_read(id, None, Some(read_error.clone()));
     assert_eq!(
         session.take_operation_completions(),
         vec![(
             "failed-paste".into(),
             CommandOutcome::Failed {
-                message: "unavailable".into()
+                error: zess_error::ErrorReport {
+                    message: "paste from clipboard".into(),
+                    source: Some(Box::new(read_error)),
+                }
             }
         )]
     );
@@ -422,7 +429,7 @@ fn cancelled_clipboard_reads_cannot_change_text_after_late_replies() {
         vec![(
             "paste".into(),
             CommandOutcome::Failed {
-                message: "attached client changed".into()
+                error: zess_error::ErrorReport::message("attached client changed")
             }
         ),]
     );
@@ -599,7 +606,7 @@ fn saving_as_rejects_a_path_owned_by_another_workspace_buffer() {
                 },
             },
         ),
-        Some(CommandOutcome::Failed { message }) if message.contains("already open")
+        Some(CommandOutcome::Failed { error: zess_error::ErrorReport { message, .. } }) if message.contains("already open")
     ));
 
     assert_eq!(session.document_snapshot(buffer_id).unwrap(), source_before);

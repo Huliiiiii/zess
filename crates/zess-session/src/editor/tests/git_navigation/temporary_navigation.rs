@@ -156,7 +156,7 @@ fn closing_a_browser_returns_to_the_unsaved_temporary_file() {
         assert_eq!(
             session.client_state.focus, layer,
             "{}",
-            session.client_state.message
+            session.client_state.status
         );
         assert_eq!(session.client_state.views.parent(layer), Some(root));
         assert_eq!(session.client_state.views.child(root), Some(layer));
@@ -185,12 +185,13 @@ fn closing_a_browser_returns_to_the_unsaved_temporary_file() {
                 .as_ref()
                 .is_some(),
             "{}",
-            session.client_state.message
+            session.client_state.status
         );
         let browser = session.client_state.views[&layer].location.buffer;
         session.command("buffers").unwrap();
         let candidates = session
             .client_state
+            .status
             .message
             .split_whitespace()
             .map(|id| id.parse::<u64>().unwrap())
@@ -314,7 +315,7 @@ fn reopening_a_browser_from_its_preview_keeps_the_temporary_file_return_point() 
     settle(&mut session);
     session.focus_preview(session.client_state.focus).unwrap();
     let preview = session.client_state.focus;
-    assert_ne!(preview, layer, "{}", session.client_state.message);
+    assert_ne!(preview, layer, "{}", session.client_state.status);
     assert!(
         session
             .visible_rectangles()

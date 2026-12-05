@@ -103,16 +103,16 @@ enum TaskKind {
     ProjectSymbols(Box<dyn FnOnce(&Workspace, &Cancellation) + Send>),
     Watches {
         request: crate::watcher::WatchRequest,
-        result: mpsc::Sender<Result<Vec<crate::watcher::WatchLease>, String>>,
+        result: mpsc::Sender<Result<Vec<crate::watcher::WatchLease>>>,
     },
     Background {
         request: QueryRequest,
-        result: mpsc::Sender<Result<QueryResult, String>>,
+        result: mpsc::Sender<Result<QueryResult>>,
         status_progress: Option<mpsc::Sender<StatusProgress>>,
     },
     Filesystem {
         path: String,
-        result: mpsc::Sender<Result<Arc<Snapshot>, String>>,
+        result: mpsc::Sender<Result<Arc<Snapshot>>>,
     },
 }
 
@@ -152,9 +152,7 @@ impl JobScheduler {
                         match task.kind {
                             TaskKind::ProjectSymbols(scan) => scan(&workspace, &task.cancellation),
                             TaskKind::Watches { request, result } => {
-                                let value = request
-                                    .execute(&workspace, &task.cancellation)
-                                    .map_err(|error| format!("{error:#}"));
+                                let value = request.execute(&workspace, &task.cancellation);
                                 let _ = result.send(value);
                             }
                             TaskKind::Background {
@@ -162,20 +160,16 @@ impl JobScheduler {
                                 result,
                                 status_progress,
                             } => {
-                                let value = workspace
-                                    .query_with_progress(
-                                        &request,
-                                        &task.cancellation,
-                                        status_progress.as_ref(),
-                                    )
-                                    .map_err(|error| format!("{error:#}"));
+                                let value = workspace.query_with_progress(
+                                    &request,
+                                    &task.cancellation,
+                                    status_progress.as_ref(),
+                                );
                                 let _ = result.send(value);
                             }
                             TaskKind::Filesystem { path, result } => {
-                                let value = workspace
-                                    .read_fs(&path, &task.cancellation)
-                                    .map(Arc::new)
-                                    .map_err(|error| format!("{error:#}"));
+                                let value =
+                                    workspace.read_fs(&path, &task.cancellation).map(Arc::new);
                                 let _ = result.send(value);
                             }
                         }
@@ -207,7 +201,7 @@ impl JobScheduler {
     pub(crate) fn start_watch(
         &self,
         request: crate::watcher::WatchRequest,
-    ) -> Result<Option<Job<Result<Vec<crate::watcher::WatchLease>, String>>>> {
+    ) -> Result<Option<Job<Result<Vec<crate::watcher::WatchLease>>>>> {
         self.enqueue(|result| TaskKind::Watches { request, result })
     }
 
@@ -215,7 +209,7 @@ impl JobScheduler {
         &self,
         request: QueryRequest,
         status_progress: Option<mpsc::Sender<StatusProgress>>,
-    ) -> Result<Option<Job<Result<QueryResult, String>>>> {
+    ) -> Result<Option<Job<Result<QueryResult>>>> {
         self.enqueue(|result| TaskKind::Background {
             request,
             result,
@@ -223,10 +217,7 @@ impl JobScheduler {
         })
     }
 
-    pub(crate) fn start_fs(
-        &self,
-        path: String,
-    ) -> Result<Option<Job<Result<Arc<Snapshot>, String>>>> {
+    pub(crate) fn start_fs(&self, path: String) -> Result<Option<Job<Result<Arc<Snapshot>>>>> {
         self.enqueue(|result| TaskKind::Filesystem { path, result })
     }
 

@@ -68,6 +68,7 @@ pub(super) enum Effect {
         text: String,
     },
     Notice(String),
+    Error(zess_error::ErrorReport),
     OpenSessionManager,
 }
 
@@ -1097,11 +1098,13 @@ impl Workbench {
     ) -> Result<Vec<Effect>> {
         let DocumentUpdate {
             notice,
+            error,
             close,
             staged,
             stage_failed,
         } = self.documents.receive(event);
         let mut effects = notice.map(Effect::Notice).into_iter().collect::<Vec<_>>();
+        effects.extend(error.map(Effect::Error));
         if let Some((buffer, baseline)) = staged {
             self.update_git_comparison(buffer, baseline, state);
         }
@@ -1280,7 +1283,9 @@ impl Workbench {
         {
             match outcome {
                 Ok(effect) => self.text_effect(target, effect, &mut effects),
-                Err(error) => effects.push(Effect::Notice(format!("Clipboard: {error}"))),
+                Err(error) => effects.push(Effect::Error(zess_error::ErrorReport::capture(
+                    &error.context("paste from clipboard"),
+                ))),
             }
         }
         Ok(effects)
@@ -1449,6 +1454,7 @@ impl Workbench {
                 inline,
             } if self.pages.subscription().is_some() => self.open_layer(purpose, text, inline)?,
             HostRequest::Message { text } => effects.push(Effect::Notice(text)),
+            HostRequest::Error { error } => effects.push(Effect::Error(error)),
             HostRequest::Yank { values, register } => {
                 effects.extend(self.yank(register.unwrap_or('"'), values)?);
             }
@@ -1509,7 +1515,7 @@ impl Workbench {
     ) -> Result<()> {
         let foreground = self.pages.subscription() == Some(subscription_id);
         match &request {
-            HostRequest::Message { .. } | HostRequest::Yank { .. } => {
+            HostRequest::Message { .. } | HostRequest::Error { .. } | HostRequest::Yank { .. } => {
                 self.host_request(request, state, None, effects)?;
             }
             HostRequest::MiniBuffer { purpose, .. } | HostRequest::Layer { purpose, .. }
@@ -1564,8 +1570,10 @@ impl Workbench {
         effects.extend(self.pages.take_actions().into_iter().map(Effect::Command));
         for pages in self.other_pages.values_mut() {
             for request in pages.take_effects() {
-                if let HostRequest::Message { text } = request {
-                    effects.push(Effect::Notice(text));
+                match request {
+                    HostRequest::Message { text } => effects.push(Effect::Notice(text)),
+                    HostRequest::Error { error } => effects.push(Effect::Error(error)),
+                    _ => {}
                 }
             }
             effects.extend(pages.take_actions().into_iter().map(Effect::Command));
@@ -1764,6 +1772,7 @@ impl Workbench {
                             self.invalidate_git_sidebar_comparison(paths.as_deref());
                         }
                         HostRequest::Message { text } => effects.push(Effect::Notice(text)),
+                        HostRequest::Error { error } => effects.push(Effect::Error(error)),
                         _ => {}
                     }
                 }

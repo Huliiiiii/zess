@@ -25,11 +25,9 @@ impl Session {
                 zess_plugin::OperationResult::Yanked { values, register } => {
                     CommandOutcome::Yanked { values, register }
                 }
-                zess_plugin::OperationResult::Failed { message } => {
-                    CommandOutcome::Failed { message }
-                }
+                zess_plugin::OperationResult::Failed { error } => CommandOutcome::Failed { error },
                 zess_plugin::OperationResult::Cancelled => CommandOutcome::Failed {
-                    message: "operation cancelled".into(),
+                    error: zess_error::ErrorReport::message("operation cancelled"),
                 },
             };
             self.finish_operation(completion.operation_id, outcome);
@@ -176,15 +174,11 @@ impl Session {
                 | commands::EditorCommand::Theme,
             ) = NativeAction::resolve(name)?
         {
-            let previous = std::mem::take(&mut self.client_state.message);
+            let previous = std::mem::take(&mut self.client_state.status);
             let result = self.native_command(self.first_layout_view(), action, argument.clone());
-            let message = std::mem::replace(&mut self.client_state.message, previous);
+            let status = std::mem::replace(&mut self.client_state.status, previous);
             result?;
-            return Ok(if message.is_empty() {
-                CommandOutcome::Applied
-            } else {
-                CommandOutcome::Message { message }
-            });
+            return Ok(CommandOutcome::from_status(status));
         }
         match target {
             CommandTarget::View { view_id, .. } => {
@@ -197,16 +191,12 @@ impl Session {
                 {
                     self.cancel_clipboard_read("clipboard read cancelled by a later command");
                 }
-                let previous = std::mem::take(&mut self.client_state.message);
+                let previous = std::mem::take(&mut self.client_state.status);
                 let result =
                     self.execute_view_command(view_id, Ok(CommandOutput::Request(request)));
-                let message = std::mem::replace(&mut self.client_state.message, previous);
+                let status = std::mem::replace(&mut self.client_state.status, previous);
                 result?;
-                Ok(if message.is_empty() {
-                    CommandOutcome::Applied
-                } else {
-                    CommandOutcome::Message { message }
-                })
+                Ok(CommandOutcome::from_status(status))
             }
             CommandTarget::Page {
                 subscription_id,
@@ -483,7 +473,7 @@ impl Session {
         match result {
             Ok(outcome) => outcome,
             Err(error) => CommandOutcome::Failed {
-                message: format!("{error:#}"),
+                error: zess_error::ErrorReport::capture(&error),
             },
         }
     }

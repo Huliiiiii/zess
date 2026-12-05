@@ -99,7 +99,7 @@ enum Receipt {
         snapshot: zess_git::IndexSnapshot,
     },
     Conflict,
-    Failed(String),
+    Failed(anyhow::Error),
 }
 
 impl Receipt {
@@ -133,13 +133,15 @@ impl Receipt {
                 None => DocumentEvent::Failed {
                     buffer_id,
                     sequence,
-                    message: format!("document {buffer_id} is no longer open"),
+                    error: zess_error::ErrorReport::message(format!(
+                        "document {buffer_id} is no longer open"
+                    )),
                 },
             },
-            Self::Failed(message) => DocumentEvent::Failed {
+            Self::Failed(error) => DocumentEvent::Failed {
                 buffer_id,
                 sequence,
-                message: message.clone(),
+                error: zess_error::ErrorReport::capture(error),
             },
         }
     }
@@ -186,7 +188,7 @@ impl DocumentOperations {
                         version: *version,
                         snapshot,
                     },
-                    Err(message) => Receipt::Failed(message),
+                    Err(error) => Receipt::Failed(error),
                 };
                 if let Some(connection) = connections.iter_mut().find(|connection| {
                     matches!(connection.role, super::ConnectionRole::Attached { .. })
@@ -266,7 +268,9 @@ impl DocumentOperations {
                         DocumentEvent::Failed {
                             buffer_id: *buffer_id,
                             sequence: 0,
-                            message: format!("document {buffer_id} is no longer open"),
+                            error: zess_error::ErrorReport::message(format!(
+                                "document {buffer_id} is no longer open"
+                            )),
                         }
                     };
                 return connection.send_document(event);
@@ -303,7 +307,9 @@ impl DocumentOperations {
             return connection.send_document(DocumentEvent::Failed {
                 buffer_id,
                 sequence,
-                message: format!("document {buffer_id} is no longer open"),
+                error: zess_error::ErrorReport::message(format!(
+                    "document {buffer_id} is no longer open"
+                )),
             });
         }
         let client = connection.role.client().unwrap();
@@ -323,7 +329,9 @@ impl DocumentOperations {
                 DocumentEvent::Failed {
                     buffer_id,
                     sequence,
-                    message: "document sequence already identifies a different operation".into(),
+                    error: zess_error::ErrorReport::message(
+                        "document sequence already identifies a different operation",
+                    ),
                 }
             };
             return connection.send_document(event);
@@ -335,7 +343,7 @@ impl DocumentOperations {
             return connection.send_document(DocumentEvent::Failed {
                 buffer_id,
                 sequence,
-                message: "document staging is still in progress".into(),
+                error: zess_error::ErrorReport::message("document staging is still in progress"),
             });
         }
         if sequence == 0
@@ -346,11 +354,13 @@ impl DocumentOperations {
             return connection.send_document(DocumentEvent::Failed {
                 buffer_id,
                 sequence,
-                message: "document operation has already been superseded".into(),
+                error: zess_error::ErrorReport::message(
+                    "document operation has already been superseded",
+                ),
             });
         }
         let result = match session.document(buffer_id) {
-            None => Receipt::Failed(format!("document {buffer_id} is no longer open")),
+            None => Receipt::Failed(anyhow::anyhow!("document {buffer_id} is no longer open")),
             Some(buffer) if buffer.document_version() != version => Receipt::Conflict,
             Some(_) => {
                 let outcome = match request {
@@ -370,7 +380,7 @@ impl DocumentOperations {
                         .map(|task| Receipt::Staging { version, task }),
                     _ => unreachable!(),
                 };
-                outcome.unwrap_or_else(|error| Receipt::Failed(format!("{error:#}")))
+                outcome.unwrap_or_else(Receipt::Failed)
             }
         };
         if let Receipt::Saved { version } = &result

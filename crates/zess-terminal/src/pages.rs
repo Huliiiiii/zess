@@ -1727,8 +1727,8 @@ impl Pages {
         if let Some(page) = self.stack.last_mut() {
             if purpose == "diff-search" {
                 if let Err(error) = page.previews.search(&text) {
-                    self.effects.push(HostRequest::Message {
-                        text: error.to_string(),
+                    self.effects.push(HostRequest::Error {
+                        error: zess_error::ErrorReport::capture(&error),
                     });
                 }
                 return;
@@ -1844,8 +1844,8 @@ impl Pages {
                         subscription_id: subscription.id,
                         request,
                     }),
-                    Err(error) => self.effects.push(HostRequest::Message {
-                        text: error.to_string(),
+                    Err(error) => self.effects.push(HostRequest::Error {
+                        error: zess_error::ErrorReport::capture(&error),
                     }),
                 }
                 return true;
@@ -1866,8 +1866,8 @@ impl Pages {
                     .previews
                     .repeat_search(&self.last_search, name == "diff.search-next")
                 {
-                    self.effects.push(HostRequest::Message {
-                        text: error.to_string(),
+                    self.effects.push(HostRequest::Error {
+                        error: zess_error::ErrorReport::capture(&error),
                     });
                 }
                 return true;
@@ -1899,8 +1899,8 @@ impl Pages {
                         return true;
                     }
                     Err(error) => {
-                        self.effects.push(HostRequest::Message {
-                            text: error.to_string(),
+                        self.effects.push(HostRequest::Error {
+                            error: zess_error::ErrorReport::capture(&error),
                         });
                         return true;
                     }

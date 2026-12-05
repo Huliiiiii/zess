@@ -82,32 +82,32 @@ impl<R: ClipboardReadJob, W: ClipboardWriteJob> ClipboardActions<R, W> {
         provider: &mut impl Clipboard<ReadJob = R, WriteJob = W>,
         writer: &mut impl Write,
         connection: &mut ClientConnection,
-    ) -> Result<Option<String>> {
-        let mut notice = None;
+    ) -> Result<Option<anyhow::Error>> {
+        let mut failure = None;
         loop {
             if let Some((id, job)) = &mut self.local_read {
                 if let Some(result) = job.poll() {
                     self.local_result = Some((*id, result));
                     self.local_read = None;
                 }
-                return Ok(notice);
+                return Ok(failure);
             }
-            self.read.poll(connection)?;
-            if let Some(message) = self.writes.poll(provider, writer) {
-                notice = Some(format!("Clipboard: {message}"));
+            self.read.poll(connection.attached_mut())?;
+            if let Some(error) = self.writes.poll(provider, writer) {
+                failure = Some(error);
             }
             if matches!(self.read, ClipboardRead::Reading { .. }) || !self.writes.is_idle() {
-                return Ok(notice);
+                return Ok(failure);
             }
             let Some(action) = self.queue.pop_front() else {
-                return Ok(notice);
+                return Ok(failure);
             };
             match action {
                 Action::ReadForEditor { id, primary } => match provider.read(primary) {
                     Ok(job) => self.local_read = Some((id, job)),
                     Err(error) => {
                         self.local_result = Some((id, Err(error)));
-                        return Ok(notice);
+                        return Ok(failure);
                     }
                 },
                 Action::Copy { primary, text } => self.writes.copy(primary, text),
@@ -116,21 +116,16 @@ impl<R: ClipboardReadJob, W: ClipboardWriteJob> ClipboardActions<R, W> {
                     id,
                     primary,
                 } => {
-                    if !connection.attached() {
+                    let Some(active) = connection.attached_mut() else {
                         self.queue.push_front(Action::Read {
                             instance,
                             id,
                             primary,
                         });
-                        return Ok(notice);
-                    }
-                    self.read.request(
-                        &instance,
-                        id,
-                        primary,
-                        connection.active_mut().unwrap(),
-                        provider,
-                    )?;
+                        return Ok(failure);
+                    };
+                    self.read
+                        .request(&instance, id, primary, active, provider)?;
                 }
             }
         }

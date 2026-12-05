@@ -194,7 +194,7 @@ fn an_invalid_file_prevents_a_partial_content_yank() {
     }
     assert!(matches!(
         output.completed_operations.as_slice(),
-        [zess_plugin::OperationCompletion { operation_id, result: zess_plugin::OperationResult::Failed { message } }]
+        [zess_plugin::OperationCompletion { operation_id, result: zess_plugin::OperationResult::Failed { error: zess_error::ErrorReport { message, .. } } }]
             if operation_id == "binary-content" && message.contains("binary")
     ));
     assert!(values(output).is_empty());
@@ -258,7 +258,7 @@ fn a_failed_yank_does_not_share_its_output_with_a_successful_yank() {
     let failure = outputs.pop().unwrap();
     assert!(matches!(
         failure.completed_operations.as_slice(),
-        [zess_plugin::OperationCompletion { operation_id, result: zess_plugin::OperationResult::Failed { message } }]
+        [zess_plugin::OperationCompletion { operation_id, result: zess_plugin::OperationResult::Failed { error: zess_error::ErrorReport { message, .. } } }]
             if operation_id == "binary-content" && message.contains("binary")
     ));
     assert!(values(failure).is_empty());

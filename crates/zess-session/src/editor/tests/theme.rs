@@ -74,7 +74,7 @@ fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
     }
 
     session.command("theme").unwrap();
-    let listing = &session.client_state.message;
+    let listing = &session.client_state.status.message;
     assert!(listing.contains("Theme: zed-one-dark"));
     assert!(listing.contains(
         "default, catppuccin-latte, catppuccin-frappe, catppuccin-macchiato, catppuccin-mocha, zed-one-dark"

@@ -48,9 +48,13 @@ register-statusline-component 'dynamic-part
     }
     assert!(view_snapshot(&mut session, id).statusline.is_none());
     assert!(
-        session.client_state.message.contains("component failed"),
+        session
+            .client_state
+            .status
+            .to_string()
+            .contains("component failed"),
         "{}",
-        session.client_state.message
+        session.client_state.status
     );
     fs::write(
         &config,

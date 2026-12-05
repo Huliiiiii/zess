@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+zess-error.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zess-plugin.workspace = true

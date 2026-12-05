@@ -212,7 +212,7 @@ fn subscribing_to_an_outline_for_plain_text_returns_a_subscription_rejection() {
     ));
     assert!(matches!(
         update.output.requests.as_slice(),
-        [HostRequest::Message { text }] if text.contains("outline")
+        [HostRequest::Error { error }] if error.message.contains("outline")
     ));
 }
 

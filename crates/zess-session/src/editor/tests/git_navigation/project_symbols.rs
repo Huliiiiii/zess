@@ -165,7 +165,7 @@ fn symbol_navigation_rejects_rows_from_before_a_live_disk_or_index_change() {
         }
         assert!(matches!(
             select_symbol(&mut session, side, 2, previous),
-            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed { message })
+            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed { error: zess_error::ErrorReport { message, .. } })
                 if message.contains("source has changed")
         ));
         if matches!(changed, Changed::Disk) {
@@ -272,7 +272,7 @@ fn a_failed_git_read_reports_the_file_instead_of_an_empty_symbol_list() {
         ));
         assert!(matches!(
             update.output.requests.as_slice(),
-            [HostRequest::Message { text }] if text.contains("broken.rs") && text.contains("index")
+            [HostRequest::Error { error }] if format!("{error:#}").contains("broken.rs") && format!("{error:#}").contains("index")
         ));
     }
 }

@@ -376,7 +376,7 @@ fn historical_diff_source_opens_the_complete_readonly_blob_from_that_commit() {
         .location
         .buffer;
     let Buffer::Snapshot { id, text } = &session.buffers[&buffer] else {
-        panic!("{}", session.client_state.message)
+        panic!("{}", session.client_state.status)
     };
     assert_eq!(id.commit, oid);
     assert_eq!(text.text(), "historical\n");

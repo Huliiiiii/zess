@@ -152,7 +152,8 @@ pub enum DocumentEvent {
     Failed {
         buffer_id: u64,
         sequence: u64,
-        message: String,
+        #[serde(flatten)]
+        error: zess_error::ErrorReport,
     },
 }
 
@@ -219,7 +220,10 @@ impl DocumentStream {
                 Some(DocumentEvent::Failed {
                     buffer_id: 0,
                     sequence: 0,
-                    message: format!("could not decode document: {error}"),
+                    error: zess_error::ErrorReport {
+                        message: "could not decode document".into(),
+                        source: Some(Box::new(zess_error::ErrorReport::from_error(&error))),
+                    },
                 })
             });
         }

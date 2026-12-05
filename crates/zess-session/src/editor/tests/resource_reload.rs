@@ -179,7 +179,7 @@ fn configuration_reload_refuses_to_discard_live_or_retained_script_drafts() {
     .unwrap();
     assert!(matches!(
         invoke(&mut session, 1, &input, "config-reload"),
-        Some(CommandOutcome::Failed { message }) if message.contains("save or undo")
+        Some(CommandOutcome::Failed { error: zess_error::ErrorReport { message, .. } }) if message.contains("save or undo")
     ));
     assert!(session.snapshot().editor_options.mouse);
     session.handle_resource(ResourceRequest::Release { subscription_id: 1 });
@@ -220,7 +220,12 @@ fn removing_a_buffer_plugin_requires_closing_its_live_and_retained_pages() {
             )
         };
         assert!(
-            matches!(outcome, Some(CommandOutcome::Failed { message }) if message.contains("removes the draft buffer plugin"))
+            matches!(&outcome, Some(CommandOutcome::Failed { error })
+            if error.message == "reload failed"
+                && error.source.as_deref().is_some_and(|source| {
+                    source.message.contains("removes the draft buffer plugin")
+                })),
+            "{outcome:?}"
         );
         assert!(session.snapshot().editor_options.mouse);
         session.handle_resource(ResourceRequest::Discard {
@@ -251,12 +256,21 @@ fn reload_reports_page_initialization_failure_after_installing_the_configuration
         "set-editor-options! : obj 'mouse #f\nregister-buffer \"draft\"\n  lambda : input\n    error \"draft initialization failed\"\n",
     )
     .unwrap();
-    let Some(CommandOutcome::Failed { message }) = invoke(&mut session, 1, &input, "config-reload")
+    let Some(CommandOutcome::Failed { error }) = invoke(&mut session, 1, &input, "config-reload")
     else {
         panic!("the reload receipt must report the page error");
     };
-    assert!(message.starts_with("could not refresh draft page after installing the configuration"));
-    assert!(message.contains("draft initialization failed"));
+    assert!(
+        error
+            .message
+            .starts_with("could not refresh draft page after installing the configuration")
+    );
+    let mut sources =
+        std::iter::successors(error.source.as_deref(), |source| source.source.as_deref());
+    assert!(
+        sources.any(|source| source.message.contains("draft initialization failed")),
+        "{error:#}"
+    );
     assert!(!session.snapshot().editor_options.mouse);
     assert!(session.take_resource_updates().iter().any(|update| {
         update.subscription_id == 1
@@ -264,7 +278,7 @@ fn reload_reports_page_initialization_failure_after_installing_the_configuration
                 .output
                 .requests
                 .iter()
-                .any(|request| matches!(request, HostRequest::Message { text } if text == &message))
+                .any(|request| matches!(request, HostRequest::Error { error: published } if published == &error))
     }));
 }
 

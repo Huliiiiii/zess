@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -108,6 +108,63 @@ pub struct SessionId(pub String);
 #[serde(transparent)]
 pub struct RequestId(pub u64);
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatus {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<zess_error::ErrorReport>,
+}
+
+impl SessionStatus {
+    pub fn is_empty(&self) -> bool {
+        self.message.is_empty() && self.errors.is_empty()
+    }
+
+    pub fn from_error(error: &anyhow::Error) -> Self {
+        zess_error::ErrorReport::capture(error).into()
+    }
+}
+
+impl From<String> for SessionStatus {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for SessionStatus {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<zess_error::ErrorReport> for SessionStatus {
+    fn from(error: zess_error::ErrorReport) -> Self {
+        Self {
+            errors: vec![error],
+            ..Self::default()
+        }
+    }
+}
+
+impl std::fmt::Display for SessionStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut needs_separator = !self.message.is_empty();
+        formatter.write_str(&self.message)?;
+        for error in &self.errors {
+            if needs_separator {
+                formatter.write_str("\n")?;
+            }
+            write!(formatter, "{error:#}")?;
+            needs_separator = true;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub workspace_root: String,
@@ -122,7 +179,7 @@ pub struct SessionSnapshot {
     pub layout: Vec<ViewArea>,
     pub focused_view: Option<u64>,
     pub prompt: Option<PromptSnapshot>,
-    pub status: String,
+    pub status: SessionStatus,
     pub modified: bool,
     pub buffers: Vec<BufferSummary>,
     pub workspace: ClientWorkspace,
@@ -427,7 +484,7 @@ pub struct SessionDelta {
     pub layout: Vec<ViewArea>,
     pub focused_view: Option<u64>,
     pub prompt: Option<PromptSnapshot>,
-    pub status: String,
+    pub status: SessionStatus,
     pub modified: bool,
     pub buffers: Vec<BufferSummary>,
     pub workspace: ClientWorkspace,
@@ -650,6 +707,9 @@ pub enum CommandOutcome {
     Message {
         message: String,
     },
+    Status {
+        status: SessionStatus,
+    },
     BufferClosed {
         buffer_id: u64,
         replacement: u64,
@@ -687,8 +747,23 @@ pub enum CommandOutcome {
         version: u64,
     },
     Failed {
-        message: String,
+        #[serde(flatten)]
+        error: zess_error::ErrorReport,
     },
+}
+
+impl CommandOutcome {
+    pub fn from_status(status: SessionStatus) -> Self {
+        if !status.errors.is_empty() {
+            Self::Status { status }
+        } else if status.message.is_empty() {
+            Self::Applied
+        } else {
+            Self::Message {
+                message: status.message,
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -739,7 +814,7 @@ pub enum ClientMessage {
     ClipboardResponse {
         id: u64,
         text: Option<String>,
-        error: Option<String>,
+        error: Option<zess_error::ErrorReport>,
     },
     Resync {
         session_id: SessionId,
@@ -830,7 +905,7 @@ pub enum ServerMessage {
     },
     FormattedStatusline {
         id: u64,
-        result: Result<zess_plugin::StatusLine, String>,
+        result: Result<zess_plugin::StatusLine, zess_error::ErrorReport>,
     },
     Resource {
         update: resource::ResourceUpdate,

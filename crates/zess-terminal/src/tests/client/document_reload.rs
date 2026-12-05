@@ -327,7 +327,7 @@ fn an_interrupted_reload_resumes_editing_after_its_failure_and_a_fresh_read() {
                     server_instance: ServerInstanceId("server".into()),
                     result: OperationResult::Completed {
                         outcome: CommandOutcome::Failed {
-                            message: "read 7.txt: access denied".into(),
+                            error: zess_error::ErrorReport::message("read 7.txt: access denied"),
                         },
                         state_revision: 1,
                     },

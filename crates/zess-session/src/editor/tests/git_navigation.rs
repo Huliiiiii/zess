@@ -327,11 +327,11 @@ fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
         assert_eq!(
             session.client_state.focus, preview,
             "{}",
-            session.client_state.message
+            session.client_state.status
         );
         let buffer = session.client_state.views[&preview].location.buffer;
         let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
-            panic!("{}", session.client_state.message)
+            panic!("{}", session.client_state.status)
         };
         assert_eq!(
             diff.raw.lines().skip(4).collect::<Vec<_>>(),
@@ -354,7 +354,7 @@ fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
         assert_eq!(
             session.client_state.focus, source,
             "{}",
-            session.client_state.message
+            session.client_state.status
         );
         assert_eq!(
             session.client_state.views[&source].location.buffer,
@@ -421,7 +421,7 @@ fn enter_reads_historical_diffs_and_escape_returns_through_the_history() {
     assert_eq!(session.client_state.focus, preview);
     let buffer = session.client_state.views[&preview].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
-        panic!("{}", session.client_state.message)
+        panic!("{}", session.client_state.status)
     };
     assert_eq!(
         diff.raw.lines().skip(5).collect::<Vec<_>>(),
@@ -740,6 +740,7 @@ fn owned_preview_and_layer_buffers_cannot_be_selected_as_editor_buffers() {
     session.command("buffers").unwrap();
     let candidates = session
         .client_state
+        .status
         .message
         .split_whitespace()
         .map(|id| id.parse::<u64>().unwrap())
@@ -757,6 +758,7 @@ fn owned_preview_and_layer_buffers_cannot_be_selected_as_editor_buffers() {
     assert!(
         !session
             .client_state
+            .status
             .message
             .split_whitespace()
             .any(|id| id == temporary.to_string())
@@ -790,7 +792,7 @@ fn unchanged_preview_refresh_keeps_the_active_text_prompt() {
     assert_eq!(panes(&session), layout);
     session.input("Enter");
     assert!(session.client_state.prompt.is_none());
-    assert_eq!(session.client_state.message, "");
+    assert!(session.client_state.status.is_empty());
 }
 
 #[test]
@@ -1134,7 +1136,7 @@ map-modal "user/git" "z" "custom-key"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("git").unwrap();
     let source = session.client_state.focus;
     session.command("customize-git").unwrap();
@@ -1177,7 +1179,7 @@ map-modal "user/git" "z" "custom-key"
         options
     );
     session.input("z");
-    assert_eq!(session.client_state.message, "USER KEY");
+    assert_eq!(session.client_state.status.message, "USER KEY");
     let view = view_snapshot(&mut session, source);
     assert_eq!(view.header.trim(), "/note");
     assert_eq!(view.options.unwrap()["header-style"], "keyword");

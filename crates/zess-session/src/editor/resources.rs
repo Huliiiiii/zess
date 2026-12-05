@@ -152,7 +152,7 @@ impl Subscriptions {
         !self.modified_buffers.is_empty()
     }
 
-    fn publish_error(&mut self, subscription_id: u64, generation: u64, error: anyhow::Error) {
+    fn publish_error(&mut self, subscription_id: u64, generation: u64, error: &anyhow::Error) {
         let page = self.active.get(&subscription_id);
         self.updates
             .push(ResourcePublication::ordered(ResourceUpdate {
@@ -169,8 +169,8 @@ impl Subscriptions {
                 document: None,
                 cache: Default::default(),
                 output: PluginOutput {
-                    requests: vec![HostRequest::Message {
-                        text: format!("{error:#}"),
+                    requests: vec![HostRequest::Error {
+                        error: zess_error::ErrorReport::capture(error),
                     }],
                     ..PluginOutput::default()
                 },
@@ -284,7 +284,9 @@ impl Session {
         self.client_state.resources.cache.release_page(page.page_id);
         page.patches = Default::default();
         if let Err(error) = leaving {
-            self.client_state.message = format!("leaving {}: {error:#}", page.source.kind);
+            self.client_state.status = zess_protocol::SessionStatus::from_error(
+                &error.context(format!("leaving {}", page.source.kind)),
+            );
         }
         self.client_state
             .resources
@@ -845,7 +847,7 @@ impl Session {
             Err(error) => {
                 for completion in &mut completed {
                     completion.result = zess_plugin::OperationResult::Failed {
-                        message: format!("{error:#}"),
+                        error: zess_error::ErrorReport::capture(&error),
                     };
                 }
                 self.complete_operations(completed);
@@ -861,7 +863,7 @@ impl Session {
                         .page_outcome(id, Vec::new(), Some(document))
                 }
                 None => zess_protocol::CommandOutcome::Failed {
-                    message: "missing opened page document".into(),
+                    error: zess_error::ErrorReport::message("missing opened page document"),
                 },
             };
             self.finish_operation(completion.operation_id, outcome);
@@ -894,8 +896,8 @@ impl Session {
                 self.dispatch_page(other, "render", Value::Null)?;
             }
         }
-        if let Some(message) = command_error {
-            bail!(message);
+        if let Some(error) = command_error {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -1267,7 +1269,7 @@ impl Session {
         if let Err(error) = result {
             self.client_state
                 .resources
-                .publish_error(id, generation, error);
+                .publish_error(id, generation, &error);
         }
     }
 
@@ -1304,10 +1306,10 @@ impl Session {
                 let error = error.context(format!(
                     "could not refresh {kind} page after installing the configuration"
                 ));
-                failure.get_or_insert_with(|| anyhow::anyhow!("{error:#}"));
                 self.client_state
                     .resources
-                    .publish_error(id, generation, error);
+                    .publish_error(id, generation, &error);
+                failure.get_or_insert(error);
             }
         }
         failure.map_or(Ok(()), Err)
@@ -1384,7 +1386,7 @@ impl Session {
                 let generation = self.client_state.resources.active[&id].input.generation;
                 self.client_state
                     .resources
-                    .publish_error(id, generation, error);
+                    .publish_error(id, generation, &error);
             }
         }
     }
@@ -1414,7 +1416,7 @@ impl Session {
             ) {
                 self.client_state
                     .resources
-                    .publish_error(id, generation, error);
+                    .publish_error(id, generation, &error);
             }
         }
     }

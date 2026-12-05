@@ -473,7 +473,8 @@ impl Session {
     pub(super) fn retire_view(&mut self, id: ViewId, view: View) {
         self.client_state.views.detach_layer(id);
         if let Err(error) = self.cancel_prompt_for_view(id) {
-            self.client_state.message = format!("prompt: {error:#}");
+            self.client_state.status =
+                zess_protocol::SessionStatus::from_error(&error.context("prompt"));
         }
         self.cancel_diff_source(Some(id));
         for buffer in self.buffers.values_mut() {

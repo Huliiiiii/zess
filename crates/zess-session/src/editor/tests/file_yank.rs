@@ -262,7 +262,8 @@ fn a_failed_command_discards_the_selected_register() {
     assert!(
         session
             .client_state
-            .message
+            .status
+            .to_string()
             .contains("does not support writing")
     );
     for key in ["\"", "\"", "y", "p"] {
@@ -382,7 +383,8 @@ fn a_read_only_content_yank_does_not_discard_a_later_clipboard_yank() {
     assert!(
         session
             .client_state
-            .message
+            .status
+            .to_string()
             .contains("does not support writing")
     );
     for key in ["\"", "+", "y", "n"] {
@@ -431,7 +433,7 @@ map-modal "deferred-yank" "y" "deferred.yank"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("deferred").unwrap();
     for key in ["\"", "+", "y", "\"", "*"] {
         session.input(key);
@@ -453,7 +455,7 @@ fn script_commands_can_yank_through_the_shared_host_request() {
     let config = fixture.0.join("config.w");
     fs::write(&config, "register-command \"custom-yank\" 'workspace \"Yank values\"\n  lambda : argument\n    request-yank : list \"custom\" \"values\"\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("custom-yank").unwrap();
     assert_eq!(replaced_lines(&mut session), "custom\nvalues");
 }

@@ -194,7 +194,7 @@ fn a_failed_file_list_keeps_its_error_visible_across_navigation() {
     let LoadResult::Failed(error) = &git.models[&1].result else {
         unreachable!();
     };
-    let error = error.clone();
+    let error = format!("{error:#}");
     assert!(error.starts_with("git.commit-files:"));
     for event in ["select", "tick", "render"] {
         input.event = event.into();

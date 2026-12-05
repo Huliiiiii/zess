@@ -65,7 +65,7 @@ fn file_filters_support_globs_and_regexes_without_changing_literal_case() {
                 .error
                 .is_none(),
             "{}",
-            session.client_state.message
+            session.client_state.status
         );
         assert_eq!(
             session.client_state.views[&session.client_state.focus].item_ids(),
@@ -326,7 +326,7 @@ fn outline_filters_match_symbol_names_and_preserve_valid_state_after_invalid_inp
                 .error
                 .is_none(),
             "{}",
-            session.client_state.message
+            session.client_state.status
         );
         let rows = &session.client_state.views[&session.client_state.focus]
             .location

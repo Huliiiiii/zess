@@ -835,7 +835,13 @@ register-buffer "counter"
         ))
         .unwrap();
     runtime.dispatch("counter", &input(10, "init")).unwrap();
-    assert!(runtime.dispatch("counter", &input(10, "invalid")).is_err());
+    let Err(error) = runtime.dispatch("counter", &input(10, "invalid")) else {
+        panic!("counter should reject invalid script output");
+    };
+    assert_eq!(
+        error.downcast_ref::<SteelErr>().unwrap().kind(),
+        ErrorKind::ConversionError
+    );
     let output = runtime.dispatch("counter", &input(10, "render")).unwrap();
     assert_eq!(output.display.unwrap().rows[0].text, "2");
 }

@@ -60,7 +60,7 @@ fn a_theme_preview_uses_the_latest_session_colors_after_cancellation_or_rejectio
         server_instance: ServerInstanceId("server".into()),
         result: OperationResult::Completed {
             outcome: CommandOutcome::Failed {
-                message: "Theme rejected".into(),
+                error: zess_error::ErrorReport::message("Theme rejected"),
             },
             state_revision: 2,
         },

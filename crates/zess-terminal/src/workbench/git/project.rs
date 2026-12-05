@@ -604,11 +604,11 @@ impl ProjectDiff {
                 .as_ref()
                 .err()
                 .expect("a cached section has an editor or a comparison error");
-            anyhow::anyhow!(
-                "cannot select {}: {}",
-                target.path,
-                comparison_message(error)
-            )
+            let error = match error {
+                GitComparisonUnavailable::Binary => anyhow::anyhow!("Binary file"),
+                GitComparisonUnavailable::Failed { error } => anyhow::Error::new(error.clone()),
+            };
+            error.context(format!("cannot select {}", target.path))
         })?;
         let text = editor
             .section_source(documents, source)

@@ -22,7 +22,10 @@ use zess_plugin::{
     SelectionChange, SnapshotId, SnapshotPresentation, TextContext, ViewId,
 };
 use zess_plugins::builtin::BuiltinPlugins;
-use zess_protocol::workspace_view::{Axis, Direction as ViewDirection};
+use zess_protocol::{
+    SessionStatus,
+    workspace_view::{Axis, Direction as ViewDirection},
+};
 use zess_script::{
     CommandOutput, KeyResolution, NativeSteelCompiler, ScriptCompiler, ScriptRuntime,
 };
@@ -477,7 +480,7 @@ struct ClientState {
     clipboard_writes: Vec<String>,
     primary_clipboard_writes: Vec<String>,
     clipboard_read: Option<ClipboardReadRequest>,
-    message: String,
+    status: SessionStatus,
     width: u16,
     height: u16,
     current_operation: Option<String>,
@@ -537,7 +540,7 @@ pub(crate) struct SharedChanges {
     file_changed: bool,
     syntax_changed: bool,
     language_servers_changed: bool,
-    watch_error: Option<String>,
+    watch_error: Option<anyhow::Error>,
 }
 
 impl Session {
@@ -565,10 +568,11 @@ impl Session {
             Arc::new(NativeSteelCompiler),
         )?;
         if let Some(error) = syntax_provider.configuration_error() {
-            if !session.client_state.message.is_empty() {
-                session.client_state.message.push('\n');
-            }
-            session.client_state.message.push_str(error);
+            session
+                .client_state
+                .status
+                .errors
+                .push(zess_error::ErrorReport::capture(error));
         }
         Ok(session)
     }
@@ -613,13 +617,23 @@ impl Session {
         };
 
         if let Err(error) = session.reload() {
-            session.client_state.message = match session.build_runtime(false) {
-                Ok(runtime) => {
-                    session.scripts = Some(runtime);
-                    format!("{error:#}")
+            match session.build_runtime(false) {
+                Ok(runtime) => session.scripts = Some(runtime),
+                Err(default_error) => {
+                    session
+                        .client_state
+                        .status
+                        .errors
+                        .push(zess_error::ErrorReport::capture(
+                            &default_error.context("defaults failed"),
+                        ))
                 }
-                Err(default_error) => format!("defaults failed: {default_error:#}; {error:#}"),
-            };
+            }
+            session
+                .client_state
+                .status
+                .errors
+                .push(zess_error::ErrorReport::capture(&error));
         }
 
         let (directory, files) = match files.split_first() {
@@ -850,7 +864,11 @@ impl Session {
         for request in output.requests {
             let result = match request {
                 HostRequest::Message { text } => {
-                    self.client_state.message = text;
+                    self.client_state.status = text.into();
+                    Ok(())
+                }
+                HostRequest::Error { error } => {
+                    self.client_state.status = error.into();
                     Ok(())
                 }
                 HostRequest::Yank { values, register } => {
@@ -861,10 +879,10 @@ impl Session {
             if let Err(error) = result {
                 for completion in &mut completions {
                     completion.result = zess_plugin::OperationResult::Failed {
-                        message: format!("{error:#}"),
+                        error: zess_error::ErrorReport::capture(&error),
                     };
                 }
-                self.client_state.message = format!("operation: {error:#}");
+                self.client_state.status = SessionStatus::from_error(&error.context("operation"));
                 break;
             }
         }
@@ -876,8 +894,8 @@ impl Session {
             .services
             .borrow_mut()
             .poll_changes()
-            .err()
-            .map(|error| format!("workspace watcher: {error:#}"));
+            .context("workspace watcher")
+            .err();
         let file_changed = self.poll_file_changes();
         let language_servers_changed = self.sync_language_servers();
         let mut syntax_changed = false;
@@ -902,16 +920,17 @@ impl Session {
             self.client_state.client_config_generation = self.generation;
             let refresh = self.refresh_client_config();
             if let Err(error) = refresh {
-                self.client_state.message = format!("configuration refresh: {error:#}");
+                self.client_state.status =
+                    SessionStatus::from_error(&error.context("configuration refresh"));
             }
         }
         if let Some(error) = &shared.watch_error {
-            self.client_state.message.clone_from(error);
+            self.client_state.status = SessionStatus::from_error(error);
         }
         if shared.file_changed
             && let Err(error) = self.refresh_context_plugins()
         {
-            self.client_state.message = format!("context plugin: {error:#}");
+            self.client_state.status = SessionStatus::from_error(&error.context("context plugin"));
         }
         let patch_changed = self.poll_git_patch();
         let source_changed = self.poll_diff_source();
@@ -927,7 +946,8 @@ impl Session {
                 match self.refresh_context_plugin(id) {
                     Ok(refreshed) => syntax_changed |= refreshed,
                     Err(error) => {
-                        self.client_state.message = format!("context plugin: {error:#}");
+                        self.client_state.status =
+                            SessionStatus::from_error(&error.context("context plugin"));
                         syntax_changed = true;
                     }
                 }
@@ -975,7 +995,8 @@ impl Session {
                     }
                 }
                 Err(error) => {
-                    self.client_state.message = format!("filesystem refresh: {error:#}");
+                    self.client_state.status =
+                        SessionStatus::from_error(&error.context("filesystem refresh"));
                 }
             }
         }
@@ -992,7 +1013,7 @@ impl Session {
         for id in &due {
             self.client_state.views.get_mut(id).unwrap().wake_at = None;
             if let Err(error) = self.dispatch(*id, "tick", Value::Null) {
-                self.client_state.message = format!("plugin task: {error:#}");
+                self.client_state.status = SessionStatus::from_error(&error.context("plugin task"));
             }
         }
         std::mem::take(&mut self.client_state.resources.workspace_changed)
@@ -1045,7 +1066,10 @@ impl Session {
                 }
             })();
             if let Err(error) = result {
-                self.client_state.message = format!("error: {error:#}");
+                self.client_state
+                    .status
+                    .errors
+                    .push(zess_error::ErrorReport::capture(&error));
                 break;
             }
         }
@@ -1089,7 +1113,7 @@ impl Session {
         if previous != self.client_state.last_text
             && let Err(error) = self.refresh_context_plugins()
         {
-            self.client_state.message = format!("context plugin: {error:#}");
+            self.client_state.status = SessionStatus::from_error(&error.context("context plugin"));
         }
     }
 
@@ -1318,9 +1342,10 @@ impl Session {
     }
 
     fn input_result(&mut self, key: &str) -> Result<()> {
-        self.client_state.message.clear();
+        self.client_state.status = SessionStatus::default();
         if let Err(error) = self.invalidate_prompt() {
-            self.client_state.message = format!("prompt: {error:#}");
+            let error = error.context("prompt");
+            self.client_state.status = SessionStatus::from_error(&error);
             return Err(error);
         }
         self.cancel_clipboard_read("clipboard read cancelled by later input");
@@ -1330,7 +1355,7 @@ impl Session {
             if self.active_prompt().is_none() {
                 self.cancel_text_command(self.client_state.focus);
             }
-            self.client_state.message = format!("error: {error:#}");
+            self.client_state.status = SessionStatus::from_error(error);
         }
         if !self.exiting() {
             let result = (|| -> Result<()> {
@@ -1349,7 +1374,8 @@ impl Session {
                 Ok(())
             })();
             if let Err(error) = result {
-                self.client_state.message = format!("event: {error:#}");
+                let error = error.context("event");
+                self.client_state.status = SessionStatus::from_error(&error);
                 return Err(error);
             }
         }
@@ -1483,7 +1509,8 @@ impl Session {
         let mut changed = false;
         for (id, area) in pending {
             if let Err(error) = self.dispatch(id, "render", Value::Null) {
-                self.client_state.message = format!("plugin geometry: {error:#}");
+                self.client_state.status =
+                    SessionStatus::from_error(&error.context("plugin geometry"));
                 changed = true;
             } else {
                 changed |= self
@@ -2099,7 +2126,7 @@ impl Session {
             });
         }
         if let Some(message) = effect.message {
-            self.client_state.message = message;
+            self.client_state.status = message.into();
         }
         if let Some(prompt) = effect.prompt {
             self.client_state.prompt = Some(Prompt {
@@ -2143,7 +2170,7 @@ impl Session {
         let requested = !writes.is_empty();
         for text in writes {
             if let Err(error) = write(text) {
-                self.client_state.message = format!("clipboard: {error:#}");
+                self.client_state.status = SessionStatus::from_error(&error.context("clipboard"));
             }
         }
         requested
@@ -2157,7 +2184,7 @@ impl Session {
         let requested = !writes.is_empty();
         for text in writes {
             if let Err(error) = write(text) {
-                self.client_state.message = format!("clipboard: {error:#}");
+                self.client_state.status = SessionStatus::from_error(&error.context("clipboard"));
             }
         }
         requested
@@ -2174,7 +2201,7 @@ impl Session {
         &mut self,
         id: u64,
         text: Option<String>,
-        error: Option<String>,
+        error: Option<zess_error::ErrorReport>,
     ) {
         let Some(request) = self.client_state.clipboard_read.take() else {
             return;
@@ -2192,7 +2219,7 @@ impl Session {
         } = request;
         let result = (|| -> Result<()> {
             if let Some(error) = error {
-                bail!(error);
+                return Err(error.into());
             }
             let text = text.context("no data returned")?;
             anyhow::ensure!(
@@ -2212,24 +2239,29 @@ impl Session {
                 .context("clipboard buffer no longer exists")?
                 .complete_clipboard_read(view, read, text)?;
             if let Err(error) = self.text_effect(effect) {
-                self.client_state.message = format!("clipboard applied; refresh: {error:#}");
+                self.client_state.status = "clipboard applied".into();
+                self.client_state
+                    .status
+                    .errors
+                    .push(zess_error::ErrorReport::capture(&error.context("refresh")));
             }
             let after = self.selection_snapshot();
             if before != after
                 && let Err(error) = self.emit_event("selection-changed", after)
             {
-                self.client_state.message = format!("event: {error:#}");
+                self.client_state.status = SessionStatus::from_error(&error.context("event"));
             }
             Ok(())
-        })();
+        })()
+        .context("paste from clipboard");
         if let Err(error) = &result {
-            self.client_state.message = format!("clipboard: {error:#}");
+            self.client_state.status = SessionStatus::from_error(error);
         }
         if let Some(operation_id) = operation_id {
             let outcome = match result {
                 Ok(()) => zess_protocol::CommandOutcome::Applied,
                 Err(error) => zess_protocol::CommandOutcome::Failed {
-                    message: format!("{error:#}"),
+                    error: zess_error::ErrorReport::capture(&error),
                 },
             };
             self.finish_operation(operation_id, outcome);
@@ -2243,7 +2275,7 @@ impl Session {
             self.finish_operation(
                 operation_id,
                 zess_protocol::CommandOutcome::Failed {
-                    message: reason.into(),
+                    error: zess_error::ErrorReport::message(reason),
                 },
             );
         }
@@ -2366,7 +2398,7 @@ impl Session {
     }
 
     fn execute_command_line(&mut self, command: &str, prompt: Option<&Prompt>) -> Result<()> {
-        self.client_state.message.clear();
+        self.client_state.status = SessionStatus::default();
         let (name, argument) = command
             .trim()
             .split_once(char::is_whitespace)
@@ -2877,7 +2909,7 @@ impl Session {
             if let Err(error) = observed {
                 for completion in &mut completions {
                     completion.result = zess_plugin::OperationResult::Failed {
-                        message: format!("{error:#}"),
+                        error: zess_error::ErrorReport::capture(&error),
                     };
                 }
                 self.complete_operations(completions);
@@ -2897,7 +2929,7 @@ impl Session {
             if let Err(error) = self.request(id, request) {
                 for completion in &mut completions {
                     completion.result = zess_plugin::OperationResult::Failed {
-                        message: format!("{error:#}"),
+                        error: zess_error::ErrorReport::capture(&error),
                     };
                 }
                 self.complete_operations(completions);
@@ -2916,8 +2948,8 @@ impl Session {
                 self.dispatch_inner(sibling, "render", Value::Null, false)?;
             }
         }
-        if let Some(message) = output.command_error {
-            bail!(message);
+        if let Some(error) = output.command_error {
+            return Err(error.into());
         }
         Ok(())
     }
@@ -3087,7 +3119,8 @@ impl Session {
                     .goto_line(self.client_state.focus, line);
                 self.remember_text();
             }
-            HostRequest::Message { text } => self.client_state.message = text,
+            HostRequest::Message { text } => self.client_state.status = text.into(),
+            HostRequest::Error { error } => self.client_state.status = error.into(),
             HostRequest::Yank { values, register } => {
                 let register = register.unwrap_or(match &self.client_state.views[&view].register {
                     RegisterInput::Selected(register) => *register,

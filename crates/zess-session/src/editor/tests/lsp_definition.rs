@@ -527,7 +527,7 @@ fn attaching_a_document_restores_definitions_after_the_server_exits() {
     });
     assert!(matches!(
         session.take_operation_completions().as_slice(),
-        [(operation, CommandOutcome::Failed { message })]
+        [(operation, CommandOutcome::Failed { error: zess_error::ErrorReport { message, .. } })]
             if operation == "interrupted" && message.contains("language server closed its output")
     ));
     assert!(!supports_definition(&mut session, buffer));

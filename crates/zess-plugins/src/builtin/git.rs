@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zess_filter::{Case, Filter};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use zess_error::ErrorReport;
 use zess_git::{Commit, CommitFile, CommitFileList, GitEntry, LineStats, PagerCommand};
 use zess_plugin::{
     BufferId, HostRequest, ItemSourceRevision, ModeId, Navigation, OperationCompletion,
@@ -201,7 +203,7 @@ enum ChangeTotals {
     #[default]
     Unknown,
     Ready(Counts),
-    Failed(String),
+    Failed(anyhow::Error),
     Unavailable,
 }
 
@@ -235,15 +237,12 @@ impl ChangeTotals {
         })
     }
 
-    fn from_commit(list: &CommitFileList) -> Self {
-        match &list.line_count_error {
-            Some(error) => Self::Failed(format!("git.commit-files: {error}")),
-            None => Self::from_files(
-                list.files
-                    .iter()
-                    .map(|file| (file.path.as_str(), file.line_stats())),
-            ),
-        }
+    fn from_commit_files(files: &[CommitFile]) -> Self {
+        Self::from_files(
+            files
+                .iter()
+                .map(|file| (file.path.as_str(), file.line_stats())),
+        )
     }
 
     fn status(&self, loading: bool) -> serde_json::Value {
@@ -271,7 +270,34 @@ enum LoadResult {
     Unloaded,
     Partial,
     Ready,
-    Failed(String),
+    Failed(anyhow::Error),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CommitLineCountError {
+    Report(ErrorReport),
+    Message(String),
+}
+
+#[derive(serde::Deserialize)]
+struct CommitFilesArgument {
+    files: Vec<CommitFile>,
+    path_warning: Option<String>,
+    line_count_error: Option<CommitLineCountError>,
+}
+
+impl From<CommitFilesArgument> for CommitFileList {
+    fn from(argument: CommitFilesArgument) -> Self {
+        Self {
+            files: argument.files,
+            path_warning: argument.path_warning,
+            line_count_error: argument.line_count_error.map(|error| match error {
+                CommitLineCountError::Report(report) => report.into(),
+                CommitLineCountError::Message(message) => anyhow::Error::msg(message),
+            }),
+        }
+    }
 }
 
 fn complete_operation(
@@ -287,15 +313,19 @@ fn complete_operation(
     }
 }
 
-fn operation_failed(operation_id: Option<String>, message: String, output: &mut PluginOutput) {
+fn operation_failed(
+    operation_id: Option<String>,
+    error: zess_error::ErrorReport,
+    output: &mut PluginOutput,
+) {
     complete_operation(
         operation_id,
         OperationResult::Failed {
-            message: message.clone(),
+            error: error.clone(),
         },
         output,
     );
-    output.requests.push(HostRequest::Message { text: message });
+    output.requests.push(HostRequest::Error { error });
 }
 
 #[derive(Default)]
@@ -330,6 +360,15 @@ impl Model {
             ));
         }
         self.entries = entries;
+    }
+
+    fn publish_commit_files(&mut self, list: CommitFileList) {
+        self.totals = match list.line_count_error {
+            Some(error) => ChangeTotals::Failed(error.context("git.commit-files")),
+            None => ChangeTotals::from_commit_files(&list.files),
+        };
+        self.files = list.files;
+        self.path_warning = list.path_warning;
     }
 }
 
@@ -540,10 +579,8 @@ impl BufferPlugin for Git {
                             .get("files")
                             .is_some_and(|files| !files.is_null())
                     {
-                        let list = serde_json::from_value(input.argument.clone())?;
-                        model.totals = ChangeTotals::from_commit(&list);
-                        model.files = list.files;
-                        model.path_warning = list.path_warning;
+                        let argument = CommitFilesArgument::deserialize(&input.argument)?;
+                        model.publish_commit_files(argument.into());
                         received_files = true;
                         model.result = LoadResult::Ready;
                         model.revision += 1;
@@ -622,8 +659,7 @@ impl BufferPlugin for Git {
                     Err(error) => {
                         view.load = None;
                         model.published_generation = model.load_generation;
-                        model.result =
-                            LoadResult::Failed(format!("{}: {error:#}", request.operation()));
+                        model.result = LoadResult::Failed(error.context(request.operation()));
                         model.totals = ChangeTotals::Unavailable;
                         let _ = model.mutation.status_settled();
                         model.revision += 1;
@@ -635,7 +671,7 @@ impl BufferPlugin for Git {
                 let result = load.task.poll();
                 match result {
                     Ok(Some(result)) => {
-                        model.totals = match (self.page, result) {
+                        match (self.page, result) {
                             (
                                 Page::Changes | Page::Sidebar,
                                 QueryResult::Status {
@@ -646,31 +682,27 @@ impl BufferPlugin for Git {
                             ) => {
                                 model.publish_entries(entries);
                                 model.path_warning = path_warning;
-                                match line_count_error {
-                                    Some(error) => ChangeTotals::Failed(format!(
-                                        "{}: {error}",
-                                        request.operation()
-                                    )),
+                                model.totals = match line_count_error {
+                                    Some(error) => {
+                                        ChangeTotals::Failed(error.context(request.operation()))
+                                    }
                                     None => ChangeTotals::from_files(
                                         model
                                             .entries
                                             .iter()
                                             .map(|entry| (entry.path.as_str(), entry.line_stats)),
                                     ),
-                                }
+                                };
                             }
                             (Page::History, QueryResult::Log { commits }) => {
                                 model.commits = commits;
-                                ChangeTotals::default()
+                                model.totals = ChangeTotals::default();
                             }
                             (Page::CommitFiles, QueryResult::CommitFiles(list)) => {
-                                let totals = ChangeTotals::from_commit(&list);
-                                model.files = list.files;
-                                model.path_warning = list.path_warning;
-                                totals
+                                model.publish_commit_files(list);
                             }
                             _ => bail!("Git query returned another kind of result"),
-                        };
+                        }
                         model.published_generation = load.generation;
                         let mut comparison_paths = load.comparison_paths.take();
                         view.load = None;
@@ -698,8 +730,7 @@ impl BufferPlugin for Git {
                     Err(error) => {
                         model.published_generation = load.generation;
                         view.load = None;
-                        model.result =
-                            LoadResult::Failed(format!("{}: {error:#}", request.operation()));
+                        model.result = LoadResult::Failed(error.context(request.operation()));
                         model.totals = ChangeTotals::Unavailable;
                         let _ = model.mutation.status_settled();
                         model.revision += 1;
@@ -778,10 +809,15 @@ impl BufferPlugin for Git {
             format!("{header}  /{}", view.filter.source())
         };
         let error = match (&model.result, &model.totals) {
-            (LoadResult::Failed(error), _) | (_, ChangeTotals::Failed(error)) => Some(error),
+            (LoadResult::Failed(error), _) | (_, ChangeTotals::Failed(error)) => {
+                Some(format!("{error:#}"))
+            }
             _ => None,
         };
-        for diagnostic in [error, model.path_warning.as_ref()].into_iter().flatten() {
+        for diagnostic in [error.as_ref(), model.path_warning.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if header.is_empty() {
                 header = diagnostic.clone();
             } else {
@@ -792,7 +828,7 @@ impl BufferPlugin for Git {
         let loading = view.load.is_some();
         let mut status = model.totals.status(loading && !received_files);
         if let Some(error) = error {
-            status["error"] = error.clone().into();
+            status["error"] = error.into();
         }
         output.display = Some(Display {
             title: "Git".into(),
@@ -951,7 +987,7 @@ impl BufferPlugin for Git {
                 command_primary = None;
                 operation_failed(
                     input.context.operation_id.clone(),
-                    format!("Selected item is unavailable: {id}"),
+                    zess_error::ErrorReport::message(format!("Selected item is unavailable: {id}")),
                     &mut output,
                 );
             }

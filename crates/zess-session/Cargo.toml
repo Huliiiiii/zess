@@ -8,6 +8,7 @@ zess-build.workspace = true
 zess-filter.workspace = true
 zess-git.workspace = true
 anyhow.workspace = true
+zess-error.workspace = true
 helix-core.workspace = true
 helix-lsp-types.workspace = true
 helix-stdx.workspace = true

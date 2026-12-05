@@ -63,7 +63,9 @@ impl PreviewUpdate<'_> {
                         "commit": oid,
                         "files": files.map(|list| &list.files),
                         "path_warning": files.and_then(|list| list.path_warning.as_ref()),
-                        "line_count_error": files.and_then(|list| list.line_count_error.as_ref()),
+                        "line_count_error": files
+                            .and_then(|list| list.line_count_error.as_ref())
+                            .map(zess_error::ErrorReport::capture),
                     }),
                 },
             });

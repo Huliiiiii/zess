@@ -80,7 +80,7 @@ impl NativeServices {
     ) -> Result<Self> {
         let root = filesystem
             .canonicalize(&root)
-            .context("cannot open workspace")?;
+            .with_context(|| format!("cannot open workspace {}", root.display()))?;
 
         if !filesystem.metadata(&root)?.is_dir() {
             bail!("workspace must be a directory");
@@ -181,7 +181,7 @@ impl NativeServices {
             match registration.ready() {
                 Ok(true) => return Ok(()),
                 Ok(false) => std::thread::sleep(std::time::Duration::from_millis(1)),
-                Err(error) => return Err(anyhow::Error::msg(error)),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -212,7 +212,7 @@ impl NativeServices {
             self.refresh_query(&query);
             let registration = query.registration();
             match registration.ready() {
-                Err(error) => break Err(anyhow::Error::msg(error)),
+                Err(error) => break Err(error.into()),
                 Ok(true) if query.cache_is_current(&registration) => {
                     match self.filesystem.read(&self.workspace, request, &query) {
                         Ok(Some(result)) => break Ok(result),
@@ -251,7 +251,7 @@ impl NativeServices {
                 return Ok(AppliedOperations {
                     applied,
                     remaining: operations[index..].to_vec(),
-                    error: Some(format!("{error:#}")),
+                    error: Some(error),
                 });
             }
             applied.push(operation.clone());
@@ -423,9 +423,16 @@ impl NativeServices {
                     self.validate_file_operations(&operations)?;
                     Ok(json!({"valid":true}))
                 } else {
-                    Ok(serde_json::to_value(
-                        self.apply_file_operations(&operations)?,
-                    )?)
+                    let AppliedOperations {
+                        applied,
+                        remaining,
+                        error,
+                    } = self.apply_file_operations(&operations)?;
+                    let mut result = json!({"applied": applied, "remaining": remaining});
+                    if let Some(error) = error {
+                        result["error"] = json!(format!("{error:#}"));
+                    }
+                    Ok(result)
                 }
             }
             "text.read" => {
@@ -434,7 +441,7 @@ impl NativeServices {
                     .workspace
                     .filesystem
                     .read_to_string(&self.workspace.path(relative)?)
-                    .context("cannot read UTF-8 file")?;
+                    .with_context(|| format!("cannot read UTF-8 file {relative}"))?;
 
                 Ok(json!({"path": relative, "text": text}))
             }
@@ -472,7 +479,7 @@ enum BackgroundState {
     Running {
         registration: Arc<Registration>,
         revision: u64,
-        job: Job<Result<QueryResult, String>>,
+        job: Job<Result<QueryResult>>,
         status_progress: Option<std::sync::mpsc::Receiver<StatusProgress>>,
     },
 }
@@ -499,7 +506,7 @@ impl BackgroundJob {
         // consumer has already requested a fresh registration.
         if let Err(error) = self.state.registration().ready() {
             self.state.cancel();
-            return Ok(QueryPoll::Ready(Err(error)));
+            return Ok(QueryPoll::Ready(Err(error.into())));
         }
         let registration = self.query.registration();
         if !Arc::ptr_eq(&registration, self.state.registration()) {
@@ -515,7 +522,7 @@ impl BackgroundJob {
                     };
                 }
                 Ok(false) => return Ok(QueryPoll::Pending),
-                Err(error) => return Ok(QueryPoll::Ready(Err(error))),
+                Err(error) => return Ok(QueryPoll::Ready(Err(error.into()))),
             }
         }
         // An observed change may still be waiting for the invalidation throttle.
@@ -567,8 +574,8 @@ impl BackgroundJob {
             BackgroundState::Running { job, .. } => match job.result.try_recv() {
                 Ok(result) => Ok(QueryPoll::Ready(result)),
                 Err(TryRecvError::Empty) => Ok(QueryPoll::Pending),
-                Err(TryRecvError::Disconnected) => {
-                    bail!("background service stopped without a result")
+                Err(error @ TryRecvError::Disconnected) => {
+                    Err(error).context("background service stopped without a result")
                 }
             },
             BackgroundState::WaitingRegistration { .. } | BackgroundState::WaitingQueue { .. } => {

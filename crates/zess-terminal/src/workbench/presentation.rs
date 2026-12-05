@@ -310,7 +310,7 @@ impl Workbench {
             height: source_height,
             styles,
             mouse_enabled: state.editor_options.mouse,
-            status: state.status.clone(),
+            status: state.status.message.clone(),
             ..Frame::default()
         };
         self.statuslines.begin_frame(Instant::now());

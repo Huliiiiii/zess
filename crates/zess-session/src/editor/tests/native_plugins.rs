@@ -35,7 +35,7 @@ fn preview_text(session: &Session, source: ViewId) -> String {
     match &session.buffers[&buffer] {
         Buffer::PreviewText { text, .. } => text.text(),
         Buffer::PreviewDiff { diff, .. } => diff.raw.clone(),
-        _ => panic!("{}", session.client_state.message),
+        _ => panic!("{}", session.client_state.status),
     }
 }
 
@@ -170,10 +170,16 @@ fn redirect_files_save_alias(fixture: &Fixture) {
 }
 
 #[cfg(unix)]
-fn files_save_error(fixture: &Fixture) -> String {
+fn files_save_error(fixture: &Fixture) -> zess_error::ErrorReport {
     let error = fs::File::create_new(fixture.0.join("dir/first")).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-    error.to_string()
+    zess_error::ErrorReport {
+        message: format!(
+            "create file {}",
+            fixture.0.join("alias/dir/first").display()
+        ),
+        source: Some(Box::new(zess_error::ErrorReport::from_error(&error))),
+    }
 }
 
 #[test]
@@ -284,10 +290,20 @@ fn files_save_reports_partial_failure_and_retries_pending_page_operations() {
             argument: Value::Null,
         };
         let outcome = session.begin_operation("save", &save);
-        let Some(CommandOutcome::Failed { message }) = outcome else {
+        let Some(CommandOutcome::Failed { error }) = outcome else {
             panic!("{name}: expected filesystem error, got {outcome:?}");
         };
-        assert_eq!(message, files_save_error(&fixture));
+        assert_eq!(error, files_save_error(&fixture));
+        let outcome = CommandOutcome::Failed { error };
+        let wire_outcome = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(
+            wire_outcome["source"]["message"],
+            files_save_error(&fixture).source.unwrap().message
+        );
+        assert_eq!(
+            serde_json::from_value::<CommandOutcome>(wire_outcome).unwrap(),
+            outcome
+        );
         let updates = session.take_resource_updates();
         let [update] = updates.as_slice() else {
             panic!("expected one update for the partially saved page");
@@ -378,7 +394,7 @@ fn legacy_files_save_reports_the_filesystem_error_and_preserves_pending_operatio
         assert_eq!(
             outcome,
             Some(CommandOutcome::Failed {
-                message: files_save_error(&fixture),
+                error: files_save_error(&fixture),
             })
         );
         assert_eq!(
@@ -417,7 +433,10 @@ fn direct_files_save_returns_the_filesystem_error_and_preserves_pending_operatio
 
         let result = session.command(command);
         let expected = files_save_error(&fixture);
-        assert_eq!(result.unwrap_err().to_string(), expected);
+        assert_eq!(
+            zess_error::ErrorReport::capture(&result.unwrap_err()),
+            expected
+        );
         assert_eq!(
             session.client_state.views[&session.client_state.focus]
                 .location
@@ -452,8 +471,8 @@ fn files_save_from_command_prompt_shows_the_filesystem_error_and_keeps_the_page_
         session.input(key);
     }
     assert_eq!(
-        session.client_state.message,
-        format!("error: {}", files_save_error(&fixture))
+        session.client_state.status.errors,
+        [files_save_error(&fixture)]
     );
     assert_eq!(
         session.client_state.views[&session.client_state.focus]
@@ -704,7 +723,7 @@ fn staged_and_unstaged_diffs_are_visible_together_and_keep_the_focused_pane() {
         let Buffer::PreviewDiff { diff, .. } =
             &session.buffers[&session.client_state.views[&view].location.buffer]
         else {
-            panic!("{}", session.client_state.message)
+            panic!("{}", session.client_state.status)
         };
         assert_eq!(diff.raw, format!("{}\n", git(&fixture, &args)));
     }
@@ -964,7 +983,7 @@ fn a_rejected_rename_can_be_corrected_without_losing_its_source() {
     assert!(
         session.client_state.prompt.is_none(),
         "{}",
-        session.client_state.message
+        session.client_state.status
     );
     assert!(session.modified());
     session.command("write").unwrap();
@@ -991,7 +1010,7 @@ fn structured_outline_symbols_keep_folding_and_source_navigation() {
             .len(),
         3,
         "{}",
-        session.client_state.message
+        session.client_state.status
     );
     session.input("j");
     session.input("h");
@@ -1003,7 +1022,7 @@ fn structured_outline_symbols_keep_folding_and_source_navigation() {
             .len(),
         2,
         "{}",
-        session.client_state.message
+        session.client_state.status
     );
     session.input("l");
     session.input("j");
@@ -1032,12 +1051,12 @@ fn native_file_operations_survive_configuration_reload_until_explicit_save() {
     for key in ["a", "n", "e", "w", ".", "t", "x", "t", "Enter"] {
         session.input(key);
     }
-    assert!(session.modified(), "{}", session.client_state.message);
+    assert!(session.modified(), "{}", session.client_state.status);
     assert!(!fixture.0.join("new.txt").exists());
     let layout = panes(&session);
     session.command("config-reload").unwrap();
     settle(&mut session);
-    assert!(session.modified(), "{}", session.client_state.message);
+    assert!(session.modified(), "{}", session.client_state.status);
     assert_eq!(panes(&session), layout);
     assert_eq!(session.client_state.focus, source);
     assert!(

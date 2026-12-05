@@ -165,7 +165,7 @@ fn changes_can_be_configured_flat_while_commit_files_keep_the_default_tree() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("git").unwrap();
     settle(&mut session);
     let source = session.client_state.focus;
@@ -287,7 +287,7 @@ fn invalid_projection_configuration_keeps_the_builtin_tree_at_startup() {
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert_eq!(
-        session.client_state.message,
+        session.client_state.status.to_string(),
         "reload failed: view options for git: git-view must be \"tree\" or \"flat\""
     );
     session.command("git").unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use zess_error::ErrorReport;
 use zess_plugin::{
     BindingCatalog, ItemSelection, PluginOutput, PluginRegistrar, PreviewContent, StatusConfig,
     StatusElement, StatusLayout, StatusLine,
@@ -325,11 +326,10 @@ fn a_failed_status_formatter_keeps_the_last_line_with_the_current_pane_backgroun
             _ => None,
         })
         .unwrap();
+    let error = ErrorReport::message("formatter failed");
     assert_eq!(
-        workbench
-            .statuslines
-            .receive(id, Err("formatter failed".into())),
-        Err("formatter failed".into())
+        workbench.statuslines.receive(id, Err(error.clone())),
+        Err(error)
     );
     let frame = workbench.render(&state, 24, 10).unwrap();
     let status = &frame.rows.last().unwrap().spans;

@@ -75,7 +75,9 @@ impl OperationTable {
                 } else {
                     OperationResult::Completed {
                         outcome: CommandOutcome::Failed {
-                            message: "request ID already belongs to another command".into(),
+                            error: zess_error::ErrorReport::message(
+                                "request ID already belongs to another command",
+                            ),
                         },
                         state_revision: published.revision,
                     }

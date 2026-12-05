@@ -6,6 +6,61 @@ use zess_git::{
 use super::*;
 
 #[test]
+fn a_failed_watch_registration_keeps_its_io_cause_for_both_pollers() {
+    struct DeniedWatch;
+
+    impl WatchBackend for DeniedWatch {
+        fn watch(
+            &self,
+            _path: &Path,
+            _recursive: bool,
+            _callback: Box<dyn Fn(anyhow::Result<WatchEvent>) + Send>,
+        ) -> anyhow::Result<Box<dyn WatchHandle>> {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "watch denied").into())
+        }
+    }
+
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("note.txt"), "text").unwrap();
+    let mut services = NativeServices::with_backends(
+        fixture.0.clone(),
+        Arc::new(NativeFileSystem),
+        Arc::new(SystemProcessRunner),
+        Arc::new(DeniedWatch),
+    )
+    .unwrap();
+    let handle = start(&mut services, "fs.preview", json!({"path": "note.txt"}));
+
+    let deadline = Instant::now() + TIMEOUT;
+    let registration_error = loop {
+        if let Err(error) = services.poll_changes() {
+            break error;
+        }
+        assert!(Instant::now() < deadline, "watch failure was not reported");
+        thread::yield_now();
+    };
+    let crate::QueryPoll::Ready(Err(query_error)) = services.poll_query(handle).unwrap() else {
+        panic!("the preview query did not report the watch failure");
+    };
+    for error in [registration_error, query_error] {
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot create filesystem watcher for {}",
+                services.workspace.root.display()
+            )
+        );
+        let cause = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+        assert_eq!(
+            cause.map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+}
+
+#[test]
 fn linked_worktree_previews_follow_local_ignore_rules() {
     let fixture = Fixture::new();
     let repository = fixture.0.join("repository");
@@ -220,7 +275,7 @@ fn a_live_preview_observation_recovers_from_a_broken_symbolic_link() {
     wait_for_change(&mut services, &mut preview);
     assert_eq!(services.call("fs.preview", args)["text"], "recovered");
     match services.poll_query(failed).unwrap() {
-        crate::QueryPoll::Ready(Err(failure)) => assert_eq!(failure, error),
+        crate::QueryPoll::Ready(Err(failure)) => assert_eq!(failure.to_string(), error),
         _ => panic!("the original preview did not keep its broken-link error"),
     }
 }

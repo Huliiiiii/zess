@@ -133,7 +133,8 @@ impl Workspace {
                     Ok((target, text)) => FileRead::Present { target, text },
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         FileRead::Missing {
-                            message: format!("read {}: {error}", path.display()),
+                            error: anyhow::Error::new(error)
+                                .context(format!("read {}", path.display())),
                         }
                     }
                     Err(error) => {
@@ -194,7 +195,7 @@ impl Workspace {
                 Ok(QueryResult::Status {
                     entries: status.entries,
                     path_warning: status.path_warning,
-                    line_count_error: status.line_count_error.map(|error| format!("{error:#}")),
+                    line_count_error: status.line_count_error,
                 })
             }
             QueryRequest::GitDecorations {} => {
@@ -413,7 +414,12 @@ impl Workspace {
     pub(crate) fn apply_operation(&self, operation: &FileOperation) -> Result<()> {
         let path = self.path(operation.path())?;
         if let Some(expected) = operation.expected_directory()
-            && self.filesystem.symlink_metadata(&path)?.is_dir() != expected
+            && self
+                .filesystem
+                .symlink_metadata(&path)
+                .with_context(|| format!("inspect {}", path.display()))?
+                .is_dir()
+                != expected
         {
             bail!("path kind changed: {}", operation.path());
         }
@@ -421,9 +427,13 @@ impl Workspace {
         match operation {
             FileOperation::Create { directory, .. } => {
                 if *directory {
-                    self.filesystem.create_dir(&path)?;
+                    self.filesystem
+                        .create_dir(&path)
+                        .with_context(|| format!("create directory {}", path.display()))?;
                 } else {
-                    self.filesystem.create_new(&path)?;
+                    self.filesystem
+                        .create_new(&path)
+                        .with_context(|| format!("create file {}", path.display()))?;
                 }
             }
             FileOperation::Rename { to, .. } => {
@@ -434,13 +444,19 @@ impl Workspace {
                     bail!("destination already exists");
                 }
 
-                self.filesystem.rename(&path, &to)?;
+                self.filesystem
+                    .rename(&path, &to)
+                    .with_context(|| format!("rename {} to {}", path.display(), to.display()))?;
             }
             FileOperation::Delete { directory, .. } => {
                 if *directory {
-                    self.filesystem.remove_dir_all(&path)?;
+                    self.filesystem
+                        .remove_dir_all(&path)
+                        .with_context(|| format!("delete directory {}", path.display()))?;
                 } else {
-                    self.filesystem.remove_file(&path)?;
+                    self.filesystem
+                        .remove_file(&path)
+                        .with_context(|| format!("delete file {}", path.display()))?;
                 }
             }
         }

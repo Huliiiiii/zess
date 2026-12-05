@@ -1,0 +1,698 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use anyhow::{Context, Result};
+use zess_ipc::framing;
+use zess_plugin::HostRequest;
+use zess_protocol::{
+    ClientActionKind, ClientMessage, CommandAction, CommandOutcome, CommandTarget, MAX_INPUT_BYTES,
+    OperationResult, RequestId, ServerInstanceId, ServerMessage, editor_events::EventSource,
+};
+
+use super::{ClientConnection, ClientUiState, Connection, RemoteStateCache, workbench};
+
+pub(super) fn requested_theme(action: &CommandAction) -> Option<&str> {
+    let CommandAction::Request {
+        request: HostRequest::Action { name, argument },
+        ..
+    } = action
+    else {
+        return None;
+    };
+    if name != "theme" {
+        return None;
+    }
+    argument["argument"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+}
+
+pub(super) enum OperationCompletion {
+    None,
+    Theme,
+    PageCommand,
+    Definition,
+    WorkspaceAction {
+        id: u64,
+        acknowledged_change: Option<ClientActionKind>,
+    },
+    PagePrompt {
+        subscription_id: u64,
+        purpose: String,
+    },
+    OpenDocument {
+        view_id: u64,
+    },
+    DocumentLocationOpened {
+        source: zess_protocol::workspace_view::DocumentPane,
+    },
+    DiscardScratch {
+        buffer_id: u64,
+    },
+    Reload {
+        buffer_id: u64,
+    },
+}
+
+impl OperationCompletion {
+    pub(super) fn for_action(action: &CommandAction) -> Self {
+        match action {
+            action if requested_theme(action).is_some() => Self::Theme,
+            CommandAction::PagePrompt {
+                subscription_id,
+                purpose,
+                ..
+            } => Self::PagePrompt {
+                subscription_id: *subscription_id,
+                purpose: purpose.clone(),
+            },
+            CommandAction::Invoke {
+                target: CommandTarget::Page { .. },
+                ..
+            }
+            | CommandAction::Request {
+                target: CommandTarget::Page { .. },
+                ..
+            } => Self::PageCommand,
+            CommandAction::DiscardScratch { buffer_id, .. } => Self::DiscardScratch {
+                buffer_id: *buffer_id,
+            },
+            CommandAction::GotoDefinition { .. } => Self::Definition,
+            CommandAction::Request {
+                target: CommandTarget::Document { buffer_id },
+                request: HostRequest::Action { name, .. },
+            } if name == "reload" => Self::Reload {
+                buffer_id: *buffer_id,
+            },
+            _ => Self::None,
+        }
+    }
+
+    pub(super) fn not_submitted(
+        &self,
+        workbench: &mut workbench::Workbench,
+        interaction: u64,
+        reason: &str,
+    ) {
+        match self {
+            Self::Theme => {
+                workbench.editor.finish_theme_preview(interaction);
+            }
+            Self::PagePrompt {
+                subscription_id,
+                purpose,
+            } => workbench.page_prompt_result(
+                *subscription_id,
+                purpose,
+                &CommandOutcome::Failed {
+                    error: zess_error::ErrorReport::message(reason),
+                },
+            ),
+            Self::DiscardScratch { buffer_id } => workbench.scratch_discard_result(*buffer_id),
+            Self::Reload { buffer_id } => workbench.documents.cancel_queued_reload(*buffer_id),
+            Self::None
+            | Self::PageCommand
+            | Self::Definition
+            | Self::WorkspaceAction { .. }
+            | Self::OpenDocument { .. }
+            | Self::DocumentLocationOpened { .. } => {}
+        }
+    }
+}
+
+struct QueuedCommand {
+    interaction: u64,
+    action: CommandAction,
+    completion: OperationCompletion,
+}
+
+enum CommandScope {
+    Workspace,
+    Document(u64),
+    Independent,
+}
+
+impl QueuedCommand {
+    fn scope(&self) -> CommandScope {
+        match &self.action {
+            CommandAction::ClientExit { .. }
+            | CommandAction::Command { .. }
+            | CommandAction::CommandLine { .. }
+            | CommandAction::Paste { .. } => CommandScope::Workspace,
+            CommandAction::Request {
+                request: HostRequest::Action { name, .. },
+                ..
+            } if name == "exit" => CommandScope::Workspace,
+            CommandAction::Request {
+                request: HostRequest::Action { name, .. },
+                ..
+            } if matches!(name.as_str(), "open" | "new" | "config-reload" | "buffers") => {
+                CommandScope::Independent
+            }
+            CommandAction::Invoke { target, .. } | CommandAction::Request { target, .. } => {
+                match target {
+                    CommandTarget::View { buffer_id, .. }
+                    | CommandTarget::Document { buffer_id } => CommandScope::Document(*buffer_id),
+                    CommandTarget::Page { .. } => CommandScope::Independent,
+                }
+            }
+            CommandAction::Observe {
+                source: EventSource::View { buffer_id, .. },
+                ..
+            }
+            | CommandAction::CloseBuffer { buffer_id, .. }
+            | CommandAction::ClosePageDocument { buffer_id, .. }
+            | CommandAction::DiscardScratch { buffer_id, .. }
+            | CommandAction::GotoDefinition { buffer_id, .. }
+            | CommandAction::Save { buffer_id, .. } => CommandScope::Document(*buffer_id),
+            CommandAction::OpenComparisonSource {
+                source_buffer_id, ..
+            } => CommandScope::Document(*source_buffer_id),
+            CommandAction::Observe {
+                source: EventSource::Page { .. },
+                ..
+            }
+            | CommandAction::AcknowledgeClientAction { .. }
+            | CommandAction::ApplyPagePatch { .. }
+            | CommandAction::StageWorktreeDeletion { .. }
+            | CommandAction::RestoreWorktreeDeletion { .. }
+            | CommandAction::PagePrompt { .. }
+            | CommandAction::OpenDocument { .. }
+            | CommandAction::OpenFileReferences { .. } => CommandScope::Independent,
+        }
+    }
+}
+
+pub(super) enum ReplayAfter {
+    Attach,
+    Resync,
+}
+
+struct PendingOperation {
+    completion: OperationCompletion,
+    interaction: u64,
+}
+
+pub(super) struct ClientCommands {
+    workspace: zess_protocol::ClientWorkspace,
+    interaction: u64,
+    next_request_id: u64,
+    queued: VecDeque<QueuedCommand>,
+    operations: HashMap<RequestId, PendingOperation>,
+    page_acks: HashSet<RequestId>,
+    submitted_actions: HashSet<u64>,
+}
+
+impl ClientCommands {
+    pub(super) fn new() -> Self {
+        Self {
+            workspace: zess_protocol::ClientWorkspace::default(),
+            interaction: 0,
+            next_request_id: 1,
+            queued: VecDeque::new(),
+            operations: HashMap::new(),
+            page_acks: HashSet::new(),
+            submitted_actions: HashSet::new(),
+        }
+    }
+
+    pub(super) fn workspace_snapshot(&mut self, workspace: &zess_protocol::ClientWorkspace) {
+        self.workspace = workspace.clone();
+    }
+
+    pub(super) fn next_interaction(&mut self) {
+        self.interaction = self.interaction.wrapping_add(1);
+    }
+
+    pub(super) fn interaction(&self) -> u64 {
+        self.interaction
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        self.queued.is_empty() && self.operations.is_empty()
+    }
+
+    pub(super) fn enqueue(&mut self, action: CommandAction, completion: OperationCompletion) {
+        self.queued.push_back(QueuedCommand {
+            interaction: self.interaction,
+            action,
+            completion,
+        });
+    }
+
+    pub(super) fn queue_workspace_action(
+        &mut self,
+        state: &zess_protocol::SessionSnapshot,
+        workbench: &mut workbench::Workbench,
+    ) -> bool {
+        if self.operations.values().any(|operation| {
+            matches!(
+                operation.completion,
+                OperationCompletion::WorkspaceAction { .. }
+            )
+        }) {
+            return false;
+        }
+        for pending in &state.client_actions {
+            if self.submitted_actions.contains(&pending.id) {
+                continue;
+            }
+            let action = match &pending.kind {
+                ClientActionKind::Close { buffer_id, force } => {
+                    let Some(buffer) = state.buffers.iter().find(|buffer| buffer.id == *buffer_id)
+                    else {
+                        continue;
+                    };
+                    let exit = if *force {
+                        self.workspace.buffers == [*buffer_id]
+                            && matches!(
+                                &buffer.kind,
+                                zess_protocol::BufferKind::Text { path: None }
+                            )
+                            && !buffer.modified
+                    } else {
+                        workbench.is_last_document_pane(*buffer_id, state)
+                    };
+                    if exit {
+                        if workbench.documents.has_closed_edits() {
+                            continue;
+                        }
+                        CommandAction::ClientExit {
+                            action_id: pending.id,
+                            buffer_id: *buffer_id,
+                        }
+                    } else {
+                        CommandAction::CloseBuffer {
+                            action_id: pending.id,
+                            buffer_id: *buffer_id,
+                            replacement: self
+                                .workspace
+                                .buffers
+                                .iter()
+                                .copied()
+                                .find(|id| *id != *buffer_id),
+                            force: *force,
+                        }
+                    }
+                }
+                _ => CommandAction::AcknowledgeClientAction {
+                    action_id: pending.id,
+                },
+            };
+            let opened_page = if let ClientActionKind::OpenPage { source } = &pending.kind {
+                workbench
+                    .pages
+                    .open(source.kind.as_str(), source.argument.clone());
+                true
+            } else {
+                false
+            };
+            let acknowledged_change =
+                matches!(action, CommandAction::AcknowledgeClientAction { .. })
+                    .then(|| pending.kind.clone());
+            self.submitted_actions.insert(pending.id);
+            self.enqueue(
+                action,
+                OperationCompletion::WorkspaceAction {
+                    id: pending.id,
+                    acknowledged_change,
+                },
+            );
+            return opened_page;
+        }
+        false
+    }
+
+    fn ready_command(&mut self, workbench: &workbench::Workbench) -> Option<QueuedCommand> {
+        let mut waiting_for_workspace = false;
+        for (index, command) in self.queued.iter().enumerate() {
+            match command.scope() {
+                CommandScope::Workspace
+                    if !self.operations.is_empty()
+                        || !workbench.documents.workspace_command_ready() =>
+                {
+                    waiting_for_workspace = true;
+                }
+                CommandScope::Document(buffer)
+                    if waiting_for_workspace || !workbench.documents.command_ready(buffer) => {}
+                _ => return self.queued.remove(index),
+            }
+        }
+        None
+    }
+
+    pub(super) fn submit_ready(
+        &mut self,
+        server: &ServerInstanceId,
+        active: &mut Connection,
+        workbench: &mut workbench::Workbench,
+        ui: &mut ClientUiState,
+    ) -> Result<()> {
+        while let Some(command) = self.ready_command(workbench) {
+            let sequence = self.next_request_id;
+            self.next_request_id = sequence
+                .checked_add(1)
+                .context("client request ID sequence exhausted")?;
+            let request_id = RequestId(sequence);
+            let message = ClientMessage::Command {
+                request_id,
+                server_instance: server.clone(),
+                action: command.action,
+            };
+            if framing::encode(&message)?.len() > MAX_INPUT_BYTES {
+                let reason = "Command exceeds the input byte limit";
+                command
+                    .completion
+                    .not_submitted(workbench, command.interaction, reason);
+                ui.show_notice(reason);
+                continue;
+            }
+            if let OperationCompletion::Reload { buffer_id } = &command.completion {
+                workbench.documents.reload_submitted(*buffer_id);
+            }
+            self.operations.insert(
+                request_id,
+                PendingOperation {
+                    completion: command.completion,
+                    interaction: command.interaction,
+                },
+            );
+            active.send(&message)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn query_outstanding(
+        &self,
+        active: &mut Connection,
+        server: &ServerInstanceId,
+        after: ReplayAfter,
+    ) -> Result<()> {
+        for (request_id, operation) in &self.operations {
+            if matches!(after, ReplayAfter::Attach)
+                || matches!(
+                    operation.completion,
+                    OperationCompletion::OpenDocument { .. }
+                        | OperationCompletion::DocumentLocationOpened { .. }
+                        | OperationCompletion::DiscardScratch { .. }
+                        | OperationCompletion::PageCommand
+                        | OperationCompletion::Definition
+                        | OperationCompletion::PagePrompt { .. }
+                )
+            {
+                active.send(&ClientMessage::QueryOperation {
+                    request_id: *request_id,
+                    server_instance: server.clone(),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_operation(&mut self, request_id: RequestId) -> Option<PendingOperation> {
+        self.operations.remove(&request_id)
+    }
+
+    fn take_unknown_operation(&mut self, request_id: RequestId) -> Option<PendingOperation> {
+        let operation = self.take_operation(request_id)?;
+        if let OperationCompletion::WorkspaceAction { id, .. } = &operation.completion {
+            self.submitted_actions.remove(id);
+        }
+        Some(operation)
+    }
+
+    fn acknowledge_result(
+        &self,
+        active: &mut Connection,
+        server_instance: ServerInstanceId,
+        request_id: RequestId,
+    ) -> Result<()> {
+        // A result whose earlier ACK was lost needs another ACK, but its effect
+        // has already been applied. A page effect still waits for a saved view.
+        if !self.page_acks.contains(&request_id) {
+            active.send(&ClientMessage::ResultAck {
+                request_id,
+                server_instance,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn wait_for_page_save(&mut self, request_id: RequestId) {
+        self.page_acks.insert(request_id);
+    }
+
+    fn apply_completed(
+        &mut self,
+        operation: PendingOperation,
+        outcome: CommandOutcome,
+        remote: &RemoteStateCache,
+        workbench: &mut workbench::Workbench,
+        ui: &mut ClientUiState,
+        effects: &mut Vec<workbench::Effect>,
+    ) -> Result<bool> {
+        match operation.completion {
+            OperationCompletion::Theme => {
+                ui.dirty |= workbench.editor.finish_theme_preview(operation.interaction);
+            }
+            OperationCompletion::DiscardScratch { buffer_id } => {
+                workbench.scratch_discard_result(buffer_id);
+            }
+            OperationCompletion::Reload { buffer_id } => {
+                workbench.documents.reload_result(buffer_id);
+            }
+            OperationCompletion::PagePrompt {
+                subscription_id,
+                purpose,
+            } => {
+                workbench.page_prompt_result(subscription_id, &purpose, &outcome);
+                ui.dirty = true;
+            }
+            OperationCompletion::WorkspaceAction {
+                acknowledged_change: Some(change),
+                ..
+            } if matches!(outcome, CommandOutcome::Applied) => {
+                self.workspace.apply(&change);
+            }
+            OperationCompletion::OpenDocument { view_id } => {
+                if let CommandOutcome::DocumentOpened { buffer_id } = &outcome {
+                    effects.extend(workbench.document_opened(view_id, *buffer_id, &remote.state));
+                    ui.dirty = true;
+                }
+            }
+            OperationCompletion::DocumentLocationOpened { source } => {
+                if operation.interaction == self.interaction
+                    && let CommandOutcome::DocumentLocationOpened {
+                        buffer_id,
+                        position,
+                        version,
+                    } = &outcome
+                {
+                    effects.extend(workbench.document_location_opened(
+                        source,
+                        *buffer_id,
+                        *position,
+                        *version,
+                        &remote.state,
+                    )?);
+                    ui.dirty = true;
+                }
+            }
+            OperationCompletion::None
+            | OperationCompletion::PageCommand
+            | OperationCompletion::Definition
+            | OperationCompletion::WorkspaceAction { .. } => {}
+        }
+        match outcome {
+            CommandOutcome::BufferClosed {
+                buffer_id,
+                replacement,
+            } => {
+                self.workspace.buffers.retain(|id| *id != buffer_id);
+                if !self.workspace.buffers.contains(&replacement) {
+                    self.workspace.buffers.push(replacement);
+                }
+                self.workspace.current = Some(replacement);
+            }
+            CommandOutcome::PageDocumentClosed { buffer_id } => {
+                workbench.page_document_closed(buffer_id);
+                ui.dirty = true;
+            }
+            CommandOutcome::PageApplied {
+                page_id,
+                subscription_id,
+                navigation,
+                document,
+            } => {
+                if let Some(applied) = workbench.apply_page_result(
+                    page_id,
+                    subscription_id,
+                    navigation,
+                    document,
+                    &remote.state,
+                )? {
+                    effects.extend(applied);
+                    ui.dirty = true;
+                    return Ok(true);
+                }
+            }
+            CommandOutcome::ScratchDiscarded {
+                buffer_id,
+                replacement,
+            } => {
+                if self.workspace.current == Some(buffer_id) {
+                    self.workspace.apply(&ClientActionKind::Open {
+                        buffer_id: replacement,
+                    });
+                    self.workspace.current = Some(replacement);
+                }
+                self.workspace.buffers.retain(|id| *id != buffer_id);
+            }
+            zess_protocol::CommandOutcome::Failed { error } => {
+                ui.show_error(error);
+            }
+            zess_protocol::CommandOutcome::Message { message } => {
+                ui.show_notice(message);
+            }
+            CommandOutcome::Status { status } => ui.show_status(status),
+            zess_protocol::CommandOutcome::Yanked { values, register } => {
+                effects.extend(workbench.yank(register, values)?);
+                ui.dirty = true;
+            }
+            CommandOutcome::DefinitionFound {
+                source_buffer_id,
+                source_version,
+                buffer_id,
+                position,
+                version,
+            } if operation.interaction == self.interaction => {
+                effects.extend(workbench.definition_found(
+                    source_buffer_id,
+                    source_version,
+                    buffer_id,
+                    position,
+                    version,
+                    &remote.state,
+                )?);
+                ui.dirty = true;
+            }
+            zess_protocol::CommandOutcome::ClientRequest { request }
+                if operation.interaction == self.interaction =>
+            {
+                effects.extend(workbench.apply_request(request, &remote.state)?);
+                ui.dirty = true;
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn apply_unknown(
+        operation: PendingOperation,
+        workbench: &mut workbench::Workbench,
+        ui: &mut ClientUiState,
+    ) {
+        let reason =
+            "The previous operation's outcome is unknown; check the remote state before retrying";
+        match operation.completion {
+            OperationCompletion::Theme => {
+                workbench.editor.finish_theme_preview(operation.interaction);
+            }
+            OperationCompletion::DiscardScratch { buffer_id } => {
+                workbench.scratch_discard_result(buffer_id);
+            }
+            OperationCompletion::Reload { buffer_id } => {
+                workbench.documents.reload_result(buffer_id);
+            }
+            OperationCompletion::PagePrompt {
+                subscription_id,
+                purpose,
+            } => {
+                workbench.page_prompt_result(
+                    subscription_id,
+                    &purpose,
+                    &CommandOutcome::Failed {
+                        error: zess_error::ErrorReport::message(reason),
+                    },
+                );
+            }
+            OperationCompletion::None
+            | OperationCompletion::PageCommand
+            | OperationCompletion::Definition
+            | OperationCompletion::OpenDocument { .. }
+            | OperationCompletion::DocumentLocationOpened { .. }
+            | OperationCompletion::WorkspaceAction { .. } => {}
+        }
+        ui.show_notice(reason);
+    }
+
+    pub(super) fn receive_result(
+        &mut self,
+        message: ServerMessage,
+        connection: &mut ClientConnection,
+        remote: &RemoteStateCache,
+        workbench: &mut workbench::Workbench,
+        ui: &mut ClientUiState,
+    ) -> Result<Vec<workbench::Effect>> {
+        let ServerMessage::CommandResult {
+            request_id,
+            server_instance,
+            result,
+        } = message
+        else {
+            unreachable!("a command result can only be received from a CommandResult message");
+        };
+        let mut effects = Vec::new();
+        if !connection.attached() || server_instance != remote.server_instance {
+            return Ok(effects);
+        }
+        match result {
+            OperationResult::Completed {
+                outcome:
+                    CommandOutcome::DocumentOpened { .. }
+                    | CommandOutcome::DocumentLocationOpened { .. }
+                    | CommandOutcome::DefinitionFound { .. }
+                    | CommandOutcome::ScratchDiscarded { .. }
+                    | CommandOutcome::PageApplied { .. },
+                ..
+            } if !connection.synchronized() => {}
+            OperationResult::Completed { outcome, .. } => {
+                if let Some(operation) = self.take_operation(request_id) {
+                    if self.apply_completed(
+                        operation,
+                        outcome,
+                        remote,
+                        workbench,
+                        ui,
+                        &mut effects,
+                    )? {
+                        self.wait_for_page_save(request_id);
+                    }
+                }
+                if let Some(active) = connection.attached_mut() {
+                    self.acknowledge_result(active, server_instance, request_id)?;
+                }
+            }
+            OperationResult::Unknown => {
+                if let Some(operation) = self.take_unknown_operation(request_id) {
+                    Self::apply_unknown(operation, workbench, ui);
+                }
+            }
+            OperationResult::Pending => {}
+        }
+        Ok(effects)
+    }
+
+    pub(super) fn acknowledge_saved_pages(
+        &mut self,
+        active: &mut Connection,
+        server: &ServerInstanceId,
+    ) -> Result<()> {
+        for request_id in self.page_acks.drain() {
+            active.send(&ClientMessage::ResultAck {
+                request_id,
+                server_instance: server.clone(),
+            })?;
+        }
+        Ok(())
+    }
+}

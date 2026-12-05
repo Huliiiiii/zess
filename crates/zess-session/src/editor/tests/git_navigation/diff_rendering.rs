@@ -242,7 +242,7 @@ fn opening_a_whole_file_diff_keeps_its_entire_block_selected_for_staging() {
         session.client_state.git_patch.is_none()
     });
     settle(&mut session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(fs::read_to_string(path).unwrap(), "working\n");
 }
@@ -504,7 +504,7 @@ fn staging_a_mapped_change_updates_only_its_source_file() {
         session.client_state.git_patch.is_none()
     });
     settle(&mut session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
         "new\ncontext\nsecond old"
@@ -557,7 +557,7 @@ fn a_mapped_line_stages_its_original_changes_without_the_next_addition() {
         session.client_state.git_patch.is_none()
     });
     settle(&mut session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
@@ -605,7 +605,7 @@ fn splitting_a_mapped_diff_keeps_navigation_independent_of_the_browsing_view() {
     else {
         panic!(
             "selected source was not opened: {}",
-            session.client_state.message
+            session.client_state.status
         );
     };
     assert_eq!(text.path(), Some(path.as_path()));
@@ -672,7 +672,7 @@ fn mapped_navigation_and_search_select_the_original_change_block_for_staging() {
         session.client_state.git_patch.is_none()
     });
     settle(&mut session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
         "working\nsecond addition"
@@ -943,7 +943,7 @@ fn staging_after_external_browsing_uses_the_original_patch() {
         session.client_state.git_patch.is_none()
     });
     settle(&mut session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(fs::read_to_string(path).unwrap(), "working\n");
 }
@@ -1011,7 +1011,7 @@ fn browsing_scrolls_the_external_output_before_opening_its_current_file() {
     session.input("e");
     let view = &session.client_state.views[&session.client_state.focus];
     let Buffer::Text(text) = &session.buffers[&view.location.buffer] else {
-        panic!("expected source editor: {}", session.client_state.message)
+        panic!("expected source editor: {}", session.client_state.status)
     };
     assert_eq!(
         text.path(),
@@ -1267,7 +1267,7 @@ fn file_headers_keep_multifile_changes_and_source_navigation_mapped() {
     let editor = session.client_state.focus;
     let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
     else {
-        panic!("source was not opened: {}", session.client_state.message);
+        panic!("source was not opened: {}", session.client_state.status);
     };
     assert_eq!(
         text.path(),
@@ -1359,7 +1359,7 @@ fn changing_pager_arguments_and_file_headers_preserves_the_mapped_selection() {
         session.client_state.git_patch.is_none()
     });
     settle(&mut session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(
         fs::read_to_string(path).unwrap(),
@@ -1414,7 +1414,7 @@ fn a_mapped_change_block_can_be_unstaged_without_the_next_block() {
         session.client_state.git_patch.is_none()
     });
     settle(&mut session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
         "old\ncontext\nsecond new"
@@ -1503,7 +1503,7 @@ fn refreshing_a_shared_diff_cancels_search_before_remapping_its_original_selecti
     let editor = session.client_state.focus;
     let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
     else {
-        panic!("source was not opened: {}", session.client_state.message);
+        panic!("source was not opened: {}", session.client_state.status);
     };
     assert_eq!(text.path(), Some(path.as_path()));
     assert_eq!(text.view(editor).cursor().0, 1);

@@ -320,7 +320,10 @@ pub struct PageMetadata {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GitComparisonUnavailable {
     Binary,
-    Failed { message: String },
+    Failed {
+        #[serde(flatten)]
+        error: zess_error::ErrorReport,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

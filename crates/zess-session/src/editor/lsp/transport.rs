@@ -15,7 +15,7 @@ use zess_platform::{OutputMode, OwnedProcess, ProcessRunner, ProcessSpec};
 pub(super) enum Event {
     Started(OwnedProcess),
     Message(Value),
-    Failed(String),
+    Failed(anyhow::Error),
 }
 
 pub(super) enum DocumentText {
@@ -50,7 +50,12 @@ fn read_message(reader: &mut impl BufRead) -> Result<Value> {
         if let Some((header, value)) = line.split_once(':')
             && header.eq_ignore_ascii_case("Content-Length")
         {
-            length = Some(value.trim().parse()?);
+            length = Some(
+                value
+                    .trim()
+                    .parse()
+                    .context("invalid language server Content-Length")?,
+            );
         }
     }
     let length = length.context("language server response has no Content-Length")?;
@@ -59,8 +64,10 @@ fn read_message(reader: &mut impl BufRead) -> Result<Value> {
         "language server response exceeds the size limit"
     );
     let mut bytes = vec![0; length];
-    reader.read_exact(&mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    reader
+        .read_exact(&mut bytes)
+        .context("read language server message body")?;
+    serde_json::from_slice(&bytes).context("decode language server message body")
 }
 
 pub(super) struct Transport {
@@ -103,7 +110,7 @@ impl Transport {
                                         }
                                     }
                                     Err(error) => {
-                                        let _ = events.send(Event::Failed(error.to_string()));
+                                        let _ = events.send(Event::Failed(error));
                                         break;
                                     }
                                 }
@@ -123,7 +130,7 @@ impl Transport {
                     Ok(())
                 })();
                 if let Err(error) = result {
-                    let _ = incoming.send(Event::Failed(format!("{error:#}")));
+                    let _ = incoming.send(Event::Failed(error));
                 }
             })?;
         Ok(Self {

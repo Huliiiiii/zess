@@ -540,7 +540,7 @@ impl Session {
                 match runtime.format_statusline(status_name, &context) {
                     Ok(line) => Some(line),
                     Err(error) => {
-                        self.client_state.message = format!("statusline: {error:#}");
+                        self.client_state.status = zess_protocol::SessionStatus::from_error(&error);
                         None
                     }
                 }
@@ -640,7 +640,8 @@ impl Session {
 
     pub fn snapshot(&mut self) -> SessionSnapshot {
         if let Err(error) = self.invalidate_prompt() {
-            self.client_state.message = format!("prompt: {error:#}");
+            self.client_state.status =
+                zess_protocol::SessionStatus::from_error(&error.context("prompt"));
         }
         self.synchronize_key_sequence();
         let targets = self.layout_with_layers();
@@ -746,7 +747,7 @@ impl Session {
                 .contains_key(&self.client_state.focus)
                 .then_some(self.client_state.focus),
             prompt,
-            status: self.client_state.message.clone(),
+            status: self.client_state.status.clone(),
             modified: self.modified(),
             buffers: self
                 .buffers

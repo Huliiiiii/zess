@@ -164,7 +164,7 @@ pub struct PluginOutput {
     pub completed_operations: Vec<OperationCompletion>,
     /// Error from synchronous dispatch. The host publishes the update before reporting it.
     #[serde(skip)]
-    pub command_error: Option<String>,
+    pub command_error: Option<zess_error::SharedError>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -184,7 +184,8 @@ pub enum OperationResult {
         register: char,
     },
     Failed {
-        message: String,
+        #[serde(flatten)]
+        error: zess_error::ErrorReport,
     },
     Cancelled,
 }

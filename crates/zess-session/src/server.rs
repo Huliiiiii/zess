@@ -811,7 +811,7 @@ pub fn serve_with_platform_on_ready(
                         {
                             let result = session
                                 .format_client_statusline(&name, &context)
-                                .map_err(|error| format!("{error:#}"));
+                                .map_err(|error| zess_error::ErrorReport::capture(&error));
                             connection.send(&ServerMessage::FormattedStatusline { id, result })?;
                         }
                         ClientMessage::SaveWorkspaceView { view }

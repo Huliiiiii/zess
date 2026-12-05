@@ -151,6 +151,94 @@ fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is
 }
 
 #[test]
+fn detach_is_resent_after_reconnect_and_workspace_save() {
+    let phase = Arc::new(Phase::default());
+    let first = ScriptedStream::new(
+        phase.clone(),
+        vec![(0, vec![attached(), snapshot(1, SessionSnapshot::default())])],
+        Some(5),
+    );
+    let first_output = first.output.clone();
+
+    let invalid = SessionSnapshot {
+        focused_view: Some(1),
+        ..Default::default()
+    };
+    let mut second = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (0, vec![attached(), snapshot(2, invalid)]),
+            (7, vec![snapshot(3, SessionSnapshot::default())]),
+            (8, vec![ServerMessage::WorkspaceViewSaved]),
+        ],
+        Some(9),
+    );
+    let second_output = second.output.clone();
+    second.workspace_view_reply = Box::new(|| None);
+    let current = phase.clone();
+    second.reply = Box::new(move |message| {
+        if !matches!(message, ClientMessage::Detach) {
+            return None;
+        }
+        assert!(
+            current.load(Ordering::SeqCst) >= 8,
+            "detach was resent before the reconnected server confirmed the workspace view",
+        );
+        Some(ServerMessage::Detached {
+            disposition: zess_protocol::ClientExitDisposition::Retained,
+        })
+    });
+    let detach = Some(Event::Key(KeyEvent::new(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL,
+    )));
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([None, detach, None, None, None, None, None, None, None]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([first, second])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+
+    let first_sent = messages(&first_output);
+    assert_eq!(
+        first_sent
+            .iter()
+            .filter(|message| matches!(message, ClientMessage::Detach))
+            .count(),
+        1,
+    );
+    let second_sent = messages(&second_output);
+    assert!(matches!(
+        second_sent
+            .iter()
+            .filter(|message| matches!(
+                message,
+                ClientMessage::Resync { .. }
+                    | ClientMessage::SaveWorkspaceView { .. }
+                    | ClientMessage::Detach
+            ))
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [
+            ClientMessage::Resync {
+                state_revision: 1,
+                ..
+            },
+            ClientMessage::SaveWorkspaceView { .. },
+            ClientMessage::Detach,
+        ]
+    ));
+}
+
+#[test]
 fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
     use zess_plugin::HostRequest;
     use zess_protocol::{
@@ -492,7 +580,7 @@ fn complete_document_open(
                 zess_protocol::CommandOutcome::DocumentOpened { buffer_id }
             } else {
                 zess_protocol::CommandOutcome::Failed {
-                    message: "open denied".into(),
+                    error: zess_error::ErrorReport::message("open denied"),
                 }
             },
             state_revision: 2,

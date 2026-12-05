@@ -264,15 +264,12 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
         assert_eq!(failed.editor_options, client.editor_options);
         assert_eq!(failed.text_options, client.text_options);
         assert_eq!(failed.focused_view, Some(id));
-        assert_ne!(failed.status, "user plugins reloaded");
+        assert_ne!(failed.status.message, "user plugins reloaded");
         outcome
     });
-    assert_eq!(
-        outcomes,
-        std::array::from_fn(|_| Some(CommandOutcome::Failed {
-            message: status.clone()
-        }))
-    );
+    assert!(outcomes.iter().all(|outcome| {
+        matches!(outcome, Some(CommandOutcome::Failed { error }) if format!("{error:#}") == status)
+    }));
 }
 
 #[test]
@@ -289,9 +286,10 @@ fn reload_reports_hook_failure_after_installing_the_configuration() {
     .unwrap();
     assert!(matches!(
         session.begin_operation("failed-hook", &CommandAction::CommandLine { text: "config-reload".into() }),
-        Some(CommandOutcome::Failed { message }) if message.starts_with("reload hook failed after installing the configuration") && message.contains("hook rejected configuration")
+        Some(CommandOutcome::Failed { error }) if error.message.starts_with("reload hook failed after installing the configuration")
+            && format!("{error:#}").contains("hook rejected configuration")
     ));
     let state = session.snapshot();
     assert!(!state.editor_options.mouse);
-    assert_ne!(state.status, "user plugins reloaded");
+    assert_ne!(state.status.message, "user plugins reloaded");
 }

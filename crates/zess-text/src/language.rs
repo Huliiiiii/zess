@@ -8,10 +8,12 @@ use std::{
     thread,
 };
 
+use anyhow::{Context, Result, anyhow};
 use helix_core::{
     ChangeSet, Language, Rope, RopeSlice, Selection, indent::IndentStyle, movement::Direction,
     syntax::Syntax,
 };
+use zess_error::SharedError;
 use zess_plugin::OutlineSymbol;
 
 use crate::SyntaxObject;
@@ -40,14 +42,14 @@ pub trait SyntaxProvider: Send + Sync {
         None
     }
     fn has_outline(&self, language: Language) -> bool;
-    fn parse(&self, rope: &Rope, language: Language) -> Result<Syntax, String>;
+    fn parse(&self, rope: &Rope, language: Language) -> Result<Syntax>;
     fn update(
         &self,
         syntax: &mut Syntax,
         old: &Rope,
         new: &Rope,
         changes: &ChangeSet,
-    ) -> Result<(), String>;
+    ) -> Result<()>;
     fn highlights(
         &self,
         syntax: &Syntax,
@@ -87,12 +89,7 @@ enum ParseWork {
 }
 
 impl ParseWork {
-    fn run(
-        self,
-        provider: &dyn SyntaxProvider,
-        language: Language,
-        rope: &Rope,
-    ) -> Result<Syntax, String> {
+    fn run(self, provider: &dyn SyntaxProvider, language: Language, rope: &Rope) -> Result<Syntax> {
         match self {
             Self::Full => provider.parse(rope, language),
             Self::Incremental { mut syntax, edits } => {
@@ -112,19 +109,19 @@ enum SyntaxState {
     Dormant,
     Pending(ParseWork),
     Running {
-        result: Receiver<Result<Syntax, String>>,
+        result: Receiver<Result<Syntax>>,
         _subscription: Arc<()>,
         edits: Option<SyntaxEdits>,
     },
     Ready(Syntax),
-    Unavailable(String),
+    Unavailable(SharedError),
 }
 
-impl From<Result<Syntax, String>> for SyntaxState {
-    fn from(result: Result<Syntax, String>) -> Self {
+impl From<Result<Syntax>> for SyntaxState {
+    fn from(result: Result<Syntax>) -> Self {
         match result {
             Ok(syntax) => Self::Ready(syntax),
-            Err(error) => Self::Unavailable(error),
+            Err(error) => Self::Unavailable(error.into()),
         }
     }
 }
@@ -134,12 +131,12 @@ struct ParseRequest {
     language: Language,
     rope: Rope,
     work: ParseWork,
-    result: mpsc::Sender<Result<Syntax, String>>,
+    result: mpsc::Sender<Result<Syntax>>,
     subscription: Weak<()>,
 }
 
-fn parser() -> Result<&'static SyncSender<ParseRequest>, String> {
-    static PARSER: OnceLock<Result<SyncSender<ParseRequest>, String>> = OnceLock::new();
+fn parser() -> Result<&'static SyncSender<ParseRequest>, SharedError> {
+    static PARSER: OnceLock<Result<SyncSender<ParseRequest>, SharedError>> = OnceLock::new();
     PARSER
         .get_or_init(|| {
             let (sender, receiver) = mpsc::sync_channel::<ParseRequest>(4);
@@ -158,7 +155,7 @@ fn parser() -> Result<&'static SyncSender<ParseRequest>, String> {
                         let _ = request.result.send(syntax);
                     }
                 })
-                .map_err(|error| format!("cannot start syntax parser: {error}"))?;
+                .context("cannot start syntax parser")?;
             Ok(sender)
         })
         .as_ref()
@@ -199,7 +196,7 @@ impl LanguageAttachment {
         Some((IndentStyle::from_str(&indent.unit), indent.tab_width))
     }
 
-    pub(crate) fn error(&self) -> Option<&str> {
+    pub(crate) fn error(&self) -> Option<&SharedError> {
         match &self.syntax {
             SyntaxState::Unavailable(error) => Some(error),
             _ => None,
@@ -226,7 +223,9 @@ impl LanguageAttachment {
         let result = match result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("syntax parser stopped without a result".into()),
+            Err(error @ TryRecvError::Disconnected) => {
+                Err(error).context("syntax parser stopped without a result")
+            }
         };
 
         if let Some(edits) = edits.take() {
@@ -283,7 +282,7 @@ impl LanguageAttachment {
                 false
             }
             Err(TrySendError::Disconnected(_)) => {
-                self.syntax = SyntaxState::Unavailable("syntax parser stopped".into());
+                self.syntax = SyntaxState::Unavailable(anyhow!("syntax parser stopped").into());
                 true
             }
         }
@@ -323,12 +322,12 @@ impl LanguageAttachment {
         direction: Direction,
         count: usize,
         extend: bool,
-    ) -> Result<Selection, String> {
+    ) -> Result<Selection> {
         self.prepare_command_syntax(rope);
         let syntax = self.ready_syntax().ok_or_else(|| {
             self.error().map_or_else(
-                || SYNTAX_UNAVAILABLE.into(),
-                |error| format!("{SYNTAX_UNAVAILABLE}: {error}"),
+                || anyhow!(SYNTAX_UNAVAILABLE),
+                |error| anyhow::Error::new(error.clone()).context(SYNTAX_UNAVAILABLE),
             )
         })?;
         let text = rope.slice(..);

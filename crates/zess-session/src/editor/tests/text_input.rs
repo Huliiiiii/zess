@@ -167,7 +167,7 @@ fn script_commands_can_forward_counted_text_actions() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     let mut input = Input::new(&mut session);
     input.keys(&["2", "z"]);
     assert_eq!(

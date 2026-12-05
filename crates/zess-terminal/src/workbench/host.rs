@@ -295,7 +295,7 @@ pub(crate) fn render(
         rows: vec![FrameRow::default(); body_height],
         styles,
         mouse_enabled: state.editor_options.mouse,
-        status: state.status.clone(),
+        status: state.status.message.clone(),
         ..Frame::default()
     };
     if let Some(id) = state.focused_view {

@@ -183,12 +183,12 @@ impl Model {
             .retain(|operation| !selected.iter().any(|path| path == operation.path()));
     }
 
-    pub(super) fn save(&mut self, services: &Services) -> Result<Option<String>> {
+    pub(super) fn save(&mut self, services: &Services) -> Result<Option<zess_error::SharedError>> {
         let AppliedOperations {
             remaining, error, ..
         } = services.borrow_mut().apply_file_operations(&self.pending)?;
         self.pending = remaining;
-        Ok(error)
+        Ok(error.map(Into::into))
     }
 }
 

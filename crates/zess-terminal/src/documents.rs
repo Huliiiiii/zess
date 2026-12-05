@@ -276,6 +276,7 @@ impl Replica {
 #[derive(Default)]
 pub(super) struct DocumentUpdate {
     pub(super) notice: Option<String>,
+    pub(super) error: Option<zess_error::ErrorReport>,
     pub(super) close: Option<DocumentPane>,
     pub(super) staged: Option<(u64, IndexSnapshot)>,
     pub(super) stage_failed: Option<u64>,
@@ -419,7 +420,7 @@ impl Documents {
         match self.apply_event(event) {
             Ok(update) => update,
             Err(error) => DocumentUpdate {
-                notice: Some(format!("{error:#}")),
+                error: Some(zess_error::ErrorReport::capture(&error)),
                 ..DocumentUpdate::default()
             },
         }
@@ -533,7 +534,7 @@ impl Documents {
             DocumentEvent::Failed {
                 buffer_id,
                 sequence,
-                message,
+                error,
             } => {
                 if sequence == 0 {
                     if let Some(read @ SubscriptionRead::Waiting) =
@@ -546,7 +547,7 @@ impl Documents {
                     {
                         doc.reload = None;
                     }
-                    update.notice = Some(message);
+                    update.error = Some(error);
                     return Ok(update);
                 }
                 let Some(doc) = self.copies.get_mut(&buffer_id) else {
@@ -570,13 +571,16 @@ impl Documents {
                         if let Some(snapshot) = doc.observed.take()
                             && doc.observe(snapshot)?
                         {
-                            update.notice =
-                                Some(format!("{message}. {}", conflict_notice(buffer_id)));
+                            update.error = Some(zess_error::ErrorReport {
+                                message: conflict_notice(buffer_id),
+                                source: Some(Box::new(error)),
+                            });
                             return Ok(update);
                         }
                     }
                 }
-                Some(message)
+                update.error = Some(error);
+                None
             }
             DocumentEvent::Chunk { .. } => unreachable!("DocumentStream assembles chunked events"),
         };

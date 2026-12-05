@@ -188,7 +188,7 @@ fn observe(services: &mut NativeServices, operation: &str, argument: &Value) -> 
         .acquire_key(super::watcher::QueryKey::from_call(operation, argument).unwrap())
         .unwrap();
     let deadline = Instant::now() + TIMEOUT;
-    while query.registration().ready() != Ok(true) {
+    while !matches!(query.registration().ready(), Ok(true)) {
         services.poll_changes().unwrap();
         assert!(
             Instant::now() < deadline,
@@ -286,10 +286,11 @@ fn git_decorations_report_a_corrupt_index() {
             super::QueryPoll::Pending => {}
             super::QueryPoll::Ready(result) => {
                 let error = result.unwrap_err();
-                assert!(
-                    error.starts_with(&format!("read Git status in {}:", fixture.0.display())),
-                    "{error}"
+                assert_eq!(
+                    error.to_string(),
+                    format!("read Git status in {}", fixture.0.display())
                 );
+                assert!(error.source().is_some());
                 break;
             }
         }
@@ -3325,7 +3326,7 @@ fn failed_watch_registration_is_reported_once_and_explicit_retries_keep_the_orig
     fs::write(fixture.0.join("note.txt"), "new\n").unwrap();
     let retry = start(&mut services, "git.status", json!({}));
     match services.poll_query(failed).unwrap() {
-        super::QueryPoll::Ready(Err(error)) => assert_eq!(error, expected),
+        super::QueryPoll::Ready(Err(error)) => assert_eq!(error.to_string(), expected),
         _ => panic!("the failed registration was replaced by the retry"),
     }
     let status = ready(&mut services, retry);
@@ -3416,7 +3417,7 @@ fn successful_preview_retries_preserve_the_original_registration_failure() {
     assert_eq!(retried["text"], "recovered");
     match services.poll_query(failed).unwrap() {
         super::QueryPoll::Ready(Err(error)) => {
-            assert_eq!(error, "broken symbolic link in workspace path")
+            assert_eq!(error.to_string(), "broken symbolic link in workspace path")
         }
         _ => panic!("the successful retry replaced the original failure"),
     }
