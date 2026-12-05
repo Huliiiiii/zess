@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use zess_git::{
     Commit, CommitFile, CommitFileList, DiffSide, GitEntry, LineStats, PagerCommand, StagingStatus,
+    WorktreeEntryStatus,
 };
 use zess_plugin::{
     BufferId, HostRequest, Navigation, OperationCompletion, OperationResult, PageNavigationSource,
@@ -1585,13 +1586,13 @@ impl BufferPlugin for Git {
                                 let tracked = request
                                     .entries
                                     .iter()
-                                    .filter(|entry| !entry.untracked)
+                                    .filter(|entry| entry.status != WorktreeEntryStatus::Untracked)
                                     .map(|entry| format!("{:?}", entry.path))
                                     .collect::<Vec<_>>();
                                 let untracked = request
                                     .entries
                                     .iter()
-                                    .filter(|entry| entry.untracked)
+                                    .filter(|entry| entry.status == WorktreeEntryStatus::Untracked)
                                     .map(|entry| format!("{:?}", entry.path))
                                     .collect::<Vec<_>>();
                                 let mut actions = Vec::new();

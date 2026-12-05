@@ -307,7 +307,7 @@ fn discard_requires_confirmation_and_preserves_the_staged_version() {
         "index\n"
     );
     assert_eq!(workspace.git(&["show", ":file"]), "index\n");
-    assert_eq!(git.models[&1].entries[0].worktree, " ");
+    assert_eq!(git.models[&1].entries[0].status.porcelain_codes().1, " ");
 }
 
 #[test]
@@ -1072,8 +1072,8 @@ fn another_view_waits_for_status_after_a_write_before_unstaging() {
         if let Some(progress) = load.task.status_progress().unwrap() {
             let entries = progress.entries;
             assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].index, " ");
-            assert_eq!(entries[0].worktree, "M");
+            assert_eq!(entries[0].status.porcelain_codes().0, " ");
+            assert_eq!(entries[0].status.porcelain_codes().1, "M");
             break;
         }
         // Advance registration and start the worker, then pause after its status

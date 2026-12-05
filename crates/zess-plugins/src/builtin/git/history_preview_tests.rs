@@ -80,7 +80,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
                     files: Some(CommitFileList {
                         files: vec![CommitFile {
                             path: "one".into(),
-                            status: "A".into(),
+                            status: zess_git::CommitFileStatus::Added,
                             original_path: None,
                             additions: None,
                             deletions: None,

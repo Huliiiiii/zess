@@ -106,7 +106,9 @@ pub use live_diff::{
 pub use renderer::{DiffRenderOptions, DiffRenderer, PagerCommand};
 mod queries;
 mod stats;
+mod status;
 pub use queries::{GitQueries, NativeGitQueries, RepositoryLocation};
+pub use status::{CommitFileStatus, MergeConflict, TrackedChange, WorktreeEntryStatus};
 #[cfg(test)]
 mod tests;
 
@@ -209,22 +211,6 @@ pub struct DiffColors {
     pub deleted: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GitEntry {
-    pub path: String,
-    pub original_path: Option<String>,
-    pub index: String,
-    pub worktree: String,
-    pub untracked: bool,
-    pub line_stats: Option<LineStats>,
-}
-
-pub struct WorktreeStatus {
-    pub entries: Vec<GitEntry>,
-    pub path_warning: Option<String>,
-    pub line_count_error: Option<anyhow::Error>,
-}
-
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LineStats {
     pub additions: u64,
@@ -259,41 +245,39 @@ pub struct GitDecoration {
     pub staging_status: StagingStatus,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct GitEntry {
+    pub path: String,
+    pub original_path: Option<String>,
+    #[serde(flatten, serialize_with = "WorktreeEntryStatus::serialize_porcelain")]
+    pub status: WorktreeEntryStatus,
+    pub line_stats: Option<LineStats>,
+}
+
 impl GitEntry {
+    pub fn same_worktree_change(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.original_path == other.original_path
+            && self.status == other.status
+    }
+
     pub fn has_changes(&self, side: DiffSide) -> bool {
-        match side {
-            DiffSide::Staged => !self.untracked && self.index != " ",
-            DiffSide::Unstaged => self.untracked || self.worktree != " ",
-        }
+        self.status.has_changes(side)
     }
 
-    pub fn staging_status(&self) -> StagingStatus {
-        match (self.index.as_str(), self.worktree.as_str()) {
-            ("D", "D")
-            | ("A", "U")
-            | ("U", "D")
-            | ("U", "A")
-            | ("D", "U")
-            | ("A", "A")
-            | ("U", "U") => StagingStatus::Conflict,
-            ("?", "?") => StagingStatus::Untracked,
-            ("!", "!") => StagingStatus::Ignored,
-            (" ", " ") => StagingStatus::Unmodified,
-            (" ", _) => StagingStatus::Unstaged,
-            (_, " ") => StagingStatus::Staged,
-            _ => StagingStatus::Both,
-        }
+    pub const fn staging_status(&self) -> StagingStatus {
+        self.status.staging_status()
     }
 
-    pub fn status(&self) -> FileStatus {
-        if self.index == "D" || self.worktree == "D" {
-            FileStatus::Deleted
-        } else if self.untracked || self.index == "A" || self.worktree == "A" {
-            FileStatus::Added
-        } else {
-            FileStatus::Modified
-        }
+    pub const fn file_status(&self) -> FileStatus {
+        self.status.file_status()
     }
+}
+
+pub struct WorktreeStatus {
+    pub entries: Vec<GitEntry>,
+    pub path_warning: Option<String>,
+    pub line_count_error: Option<anyhow::Error>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -307,7 +291,7 @@ pub struct Commit {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CommitFile {
     pub path: String,
-    pub status: String,
+    pub status: CommitFileStatus,
     pub original_path: Option<String>,
     pub additions: Option<u64>,
     pub deletions: Option<u64>,
@@ -334,8 +318,7 @@ pub struct CommitFileList {
 struct SkippedGitEntry {
     path: Vec<u8>,
     original: Option<Vec<u8>>,
-    index: u8,
-    worktree: u8,
+    status: WorktreeEntryStatus,
 }
 
 fn path_warning(skipped: usize) -> Option<String> {
@@ -525,11 +508,13 @@ impl Repository {
         let mut skipped = 0;
         while let Some(status) = fields.next() {
             cancellation.check()?;
-            let status = std::str::from_utf8(status)?.to_owned();
+            let status = CommitFileStatus::from_name_status(status)?;
             let first = fields.next().context("missing commit path")?;
-            let (path, original) = if status.starts_with(['R', 'C']) {
+            let (path, original) = if status.has_original_path() {
                 (
-                    fields.next().context("missing rename destination")?,
+                    fields
+                        .next()
+                        .context("missing rename or copy destination")?,
                     Some(first),
                 )
             } else {
@@ -839,13 +824,15 @@ impl Repository {
         };
         for entry in &mut entries {
             cancellation.check()?;
-            entry.line_stats = counts.remove(&entry.path).unwrap_or(if entry.untracked {
-                None
-            } else {
-                Some(LineStats {
-                    additions: 0,
-                    deletions: 0,
-                })
+            entry.line_stats = counts.remove(&entry.path).unwrap_or_else(|| {
+                if entry.status == WorktreeEntryStatus::Untracked {
+                    None
+                } else {
+                    Some(LineStats {
+                        additions: 0,
+                        deletions: 0,
+                    })
+                }
             });
         }
         Ok(WorktreeStatus {
@@ -888,7 +875,7 @@ impl Repository {
         let decorations = entries
             .into_iter()
             .map(|entry| GitDecoration {
-                status: entry.status(),
+                status: entry.file_status(),
                 staging_status: entry.staging_status(),
                 path: entry.path,
                 original_path: entry.original_path,
@@ -948,17 +935,20 @@ impl Repository {
         while let Some(record) = records.next() {
             cancellation.check()?;
 
-            if record.len() < 4 {
+            if record.len() < 4 || record[2] != b' ' {
                 bail!("invalid git status record");
             }
 
-            let original =
-                if record[0] == b'R' || record[0] == b'C' || record[1] == b'R' || record[1] == b'C'
-                {
-                    Some(records.next().context("missing git rename source")?)
-                } else {
-                    None
-                };
+            let status = WorktreeEntryStatus::from_porcelain(record[0], record[1])?;
+            let original = if status.has_original_path() {
+                Some(
+                    records
+                        .next()
+                        .context("missing Git rename or copy source")?,
+                )
+            } else {
+                None
+            };
             let Some(path) = record[3..].strip_prefix(prefix.as_bytes()) else {
                 continue;
             };
@@ -970,19 +960,15 @@ impl Repository {
                 skipped.push(SkippedGitEntry {
                     path: path.to_vec(),
                     original: original.map(<[u8]>::to_vec),
-                    index: record[0],
-                    worktree: record[1],
+                    status,
                 });
                 continue;
             };
 
-            let untracked = record[0] == b'?' && record[1] == b'?';
             entries.push(GitEntry {
                 path: path.into(),
                 original_path: original.map(str::to_owned),
-                index: char::from(record[0]).to_string(),
-                worktree: char::from(record[1]).to_string(),
-                untracked,
+                status,
                 line_stats: None,
             });
         }

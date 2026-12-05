@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     DiffSide, Execution, GitEntry, Repository, SkippedGitEntry, StagingStatus, SubmoduleStatus,
-    validate_relative,
+    WorktreeEntryStatus, validate_relative,
 };
 
 #[cfg(test)]
@@ -21,6 +21,22 @@ pub enum FileMutation {
     Stage,
     Unstage,
     Discard,
+}
+
+impl FileMutation {
+    pub const fn side(self) -> DiffSide {
+        match self {
+            Self::Stage | Self::Discard => DiffSide::Unstaged,
+            Self::Unstage => DiffSide::Staged,
+        }
+    }
+
+    pub fn affected_original_path(self, entry: &GitEntry) -> Option<&str> {
+        entry
+            .original_path
+            .as_deref()
+            .filter(|_| entry.status.is_rename(self.side()))
+    }
 }
 
 pub struct FileMutationRequest {
@@ -121,14 +137,9 @@ impl Repository {
     }
 }
 
-enum IndexMutation {
-    Stage,
-    Unstage,
-}
-
 enum FileMutationPlan {
     Index {
-        operation: IndexMutation,
+        side: DiffSide,
         paths: BTreeSet<String>,
     },
     Discard {
@@ -139,32 +150,25 @@ enum FileMutationPlan {
 
 impl FileMutationPlan {
     fn index(
-        operation: IndexMutation,
+        operation: FileMutation,
         selected: Vec<&GitEntry>,
         current: &[GitEntry],
         skipped: Vec<SkippedGitEntry>,
     ) -> Result<Self> {
+        let side = operation.side();
         let mut paths = BTreeSet::new();
         for entry in selected {
             paths.insert(entry.path.clone());
-            let renamed = match operation {
-                IndexMutation::Stage => entry.worktree == "R",
-                IndexMutation::Unstage => entry.index == "R",
-            };
-            if renamed && let Some(original) = &entry.original_path {
+            if let Some(original) = operation.affected_original_path(entry) {
                 validate_relative(original)?;
-                paths.insert(original.clone());
+                paths.insert(original.to_owned());
             }
         }
         for entry in current {
-            let (side, renamed) = match operation {
-                IndexMutation::Stage => (DiffSide::Unstaged, entry.worktree == "R"),
-                IndexMutation::Unstage => (DiffSide::Staged, entry.index == "R"),
-            };
             if !entry.has_changes(side) {
                 continue;
             }
-            let original = entry.original_path.as_deref().filter(|_| renamed);
+            let original = operation.affected_original_path(entry);
             for affected in [Some(entry.path.as_str()), original].into_iter().flatten() {
                 let overlaps = paths.iter().any(|path| {
                     Path::new(path).starts_with(affected) || Path::new(affected).starts_with(path)
@@ -176,17 +180,13 @@ impl FileMutationPlan {
             }
         }
         for entry in skipped {
-            let status = match operation {
-                IndexMutation::Stage => entry.worktree,
-                IndexMutation::Unstage => entry.index,
-            };
-            if status == b' ' || (matches!(operation, IndexMutation::Unstage) && status == b'?') {
+            if !entry.status.has_changes(side) {
                 continue;
             }
             let affects_unselected = paths.iter().any(|selected| {
                 let selected = selected.as_bytes();
                 related_git_paths(selected, &entry.path)
-                    || (status == b'R'
+                    || (entry.status.is_rename(side)
                         && entry
                             .original
                             .as_ref()
@@ -197,7 +197,7 @@ impl FileMutationPlan {
                 "Cannot change selected files without also changing a path that is not UTF-8"
             );
         }
-        Ok(Self::Index { operation, paths })
+        Ok(Self::Index { side, paths })
     }
 
     fn discard(
@@ -224,13 +224,11 @@ impl FileMutationPlan {
                 !indexed.starts_with(b"160000 "),
                 "Discard submodule changes in the submodule repository"
             );
-            if entry.worktree == "R"
-                && let Some(original) = &entry.original_path
-            {
+            if let Some(original) = FileMutation::Discard.affected_original_path(entry) {
                 validate_relative(original)?;
-                restore.insert(original.clone());
+                restore.insert(original.to_owned());
             }
-            if entry.untracked || indexed.is_empty() {
+            if entry.status == WorktreeEntryStatus::Untracked || indexed.is_empty() {
                 if let Ok(metadata) = repository.file_system.symlink_metadata(&path) {
                     ensure!(!metadata.is_dir(), "Cannot delete an untracked directory");
                     delete.push(path);
@@ -259,13 +257,7 @@ impl FileMutationPlan {
             ensure!(!requested.path.is_empty(), "Git path must not be empty");
             let entry = current
                 .iter()
-                .find(|entry| {
-                    entry.path == requested.path
-                        && entry.original_path == requested.original_path
-                        && entry.index == requested.index
-                        && entry.worktree == requested.worktree
-                        && entry.untracked == requested.untracked
-                })
+                .find(|entry| entry.same_worktree_change(requested))
                 .context("Git changes changed; refresh and select the files again")?;
             ensure!(
                 entry.staging_status() != StagingStatus::Conflict,
@@ -274,9 +266,8 @@ impl FileMutationPlan {
             selected.push(entry);
         }
         match request.operation {
-            FileMutation::Stage => Self::index(IndexMutation::Stage, selected, &current, skipped),
-            FileMutation::Unstage => {
-                Self::index(IndexMutation::Unstage, selected, &current, skipped)
+            FileMutation::Stage | FileMutation::Unstage => {
+                Self::index(request.operation, selected, &current, skipped)
             }
             FileMutation::Discard => Self::discard(repository, selected, execution),
         }
@@ -284,10 +275,10 @@ impl FileMutationPlan {
 
     fn execute(self, repository: &Repository, execution: &impl Execution) -> Result<()> {
         match self {
-            Self::Index { operation, paths } => {
-                let args: &[&str] = match operation {
-                    IndexMutation::Stage => &["add", "-A"],
-                    IndexMutation::Unstage => {
+            Self::Index { side, paths } => {
+                let args: &[&str] = match side {
+                    DiffSide::Unstaged => &["add", "-A"],
+                    DiffSide::Staged => {
                         if repository.head_oid(execution)?.is_some() {
                             &["reset", "--quiet", "HEAD"]
                         } else {

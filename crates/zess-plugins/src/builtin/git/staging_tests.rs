@@ -1,21 +1,27 @@
 use super::*;
-use zess_git::DiffTarget;
+use zess_git::{
+    DiffSide, DiffTarget, MergeConflict,
+    TrackedChange::{self, Added, Deleted, Modified, Renamed, TypeChanged, Unmodified},
+    WorktreeEntryStatus::{self, Unmerged, Untracked},
+};
+
+fn tracked(index: TrackedChange, worktree: TrackedChange) -> WorktreeEntryStatus {
+    WorktreeEntryStatus::Tracked { index, worktree }
+}
 
 #[test]
 fn sidebar_displays_index_and_worktree_statuses_in_one_row_per_file() {
     let entries = [
-        ("both.txt", "A", "M"),
-        ("gone.txt", " ", "D"),
-        ("new.txt", "?", "?"),
-        ("staged.txt", "M", " "),
-        ("conflict.txt", "U", "U"),
+        ("both.txt", tracked(Added, Modified)),
+        ("gone.txt", tracked(Unmodified, Deleted)),
+        ("new.txt", Untracked),
+        ("staged.txt", tracked(Modified, Unmodified)),
+        ("conflict.txt", Unmerged(MergeConflict::BothModified)),
     ]
-    .map(|(path, index, worktree)| GitEntry {
+    .map(|(path, status)| GitEntry {
         path: path.into(),
         original_path: None,
-        index: index.into(),
-        worktree: worktree.into(),
-        untracked: index == "?",
+        status,
         line_stats: None,
     });
     let mut tree = GitTree::default();
@@ -85,24 +91,23 @@ fn sidebar_orders_flat_paths_and_tree_siblings_naturally() {
             ][..],
         ),
     ] {
+        let modified = tracked(Unmodified, Modified);
         let files = [
-            ("SRC2/FILE10", "M"),
-            ("Readme", "M"),
-            (".env10", "M"),
-            ("SRC2/File2", "?"),
-            ("src10/file1", "M"),
-            ("SRC2/file02", "M"),
-            (".env2", "?"),
-            ("SRC2/case2", "M"),
-            ("SRC2/Case2", "M"),
+            ("SRC2/FILE10", modified),
+            ("Readme", modified),
+            (".env10", modified),
+            ("SRC2/File2", Untracked),
+            ("src10/file1", modified),
+            ("SRC2/file02", modified),
+            (".env2", Untracked),
+            ("SRC2/case2", modified),
+            ("SRC2/Case2", modified),
         ]
         .into_iter()
-        .map(|(path, worktree)| GitEntry {
+        .map(|(path, status)| GitEntry {
             path: path.into(),
             original_path: None,
-            index: " ".into(),
-            worktree: worktree.into(),
-            untracked: worktree == "?",
+            status,
             line_stats: None,
         })
         .collect::<Vec<_>>();
@@ -139,17 +144,15 @@ fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_lay
         Model {
             result: LoadResult::Ready,
             entries: [
-                ("src/z.txt", "M", "M"),
-                ("a.txt", "A", " "),
-                ("src/nested/a.txt", "?", "?"),
-                ("src/b.txt", " ", "M"),
+                ("src/z.txt", tracked(Modified, Modified)),
+                ("a.txt", tracked(Added, Unmodified)),
+                ("src/nested/a.txt", Untracked),
+                ("src/b.txt", tracked(Unmodified, Modified)),
             ]
-            .map(|(path, index, worktree)| GitEntry {
+            .map(|(path, status)| GitEntry {
                 path: path.into(),
                 original_path: None,
-                index: index.into(),
-                worktree: worktree.into(),
-                untracked: index == "?",
+                status,
                 line_stats: None,
             })
             .into(),
@@ -240,9 +243,7 @@ fn pending_line_counts_are_distinct_from_completed_unknown_counts() {
     let entry = GitEntry {
         path: "binary.bin".into(),
         original_path: None,
-        index: " ".into(),
-        worktree: "M".into(),
-        untracked: false,
+        status: tracked(Unmodified, Modified),
         line_stats: None,
     };
     tree.rebuild(
@@ -270,23 +271,21 @@ fn pending_line_counts_are_distinct_from_completed_unknown_counts() {
 
 #[test]
 fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
-    for (index, worktree, index_marker, worktree_marker, style) in [
-        ("M", " ", "✓", " ", "modified"),
-        (" ", "M", " ", " ", "modified"),
-        ("M", "M", "M", "M", "modified"),
-        ("A", "M", "A", "M", "git.added"),
-        (" ", "D", " ", "D", "git.deleted"),
-        (" ", "T", " ", "T", "modified"),
-        ("U", "U", "U", "U", "error"),
+    for (status, index_marker, worktree_marker, style) in [
+        (tracked(Modified, Unmodified), "✓", " ", "modified"),
+        (tracked(Unmodified, Modified), " ", " ", "modified"),
+        (tracked(Modified, Modified), "M", "M", "modified"),
+        (tracked(Added, Modified), "A", "M", "git.added"),
+        (tracked(Unmodified, Deleted), " ", "D", "git.deleted"),
+        (tracked(Unmodified, TypeChanged), " ", "T", "modified"),
+        (Unmerged(MergeConflict::BothModified), "U", "U", "error"),
     ] {
         let mut tree = GitTree::default();
         tree.rebuild(
             TreeFiles::Changes(&[GitEntry {
                 path: "folder/note.txt".into(),
                 original_path: None,
-                index: index.into(),
-                worktree: worktree.into(),
-                untracked: index == "?",
+                status,
                 line_stats: Some(LineStats {
                     additions: 3,
                     deletions: 2,
@@ -306,11 +305,15 @@ fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
         assert_eq!(row.prefix[1].text, worktree_marker);
         assert_eq!(
             row.prefix[0].style,
-            if index == "U" { "error" } else { "git.added" }
+            if style == "error" {
+                "error"
+            } else {
+                "git.added"
+            }
         );
         assert_eq!(
             row.prefix[1].style,
-            if worktree == "U" {
+            if style == "error" {
                 "error"
             } else {
                 "git.deleted"
@@ -338,9 +341,7 @@ fn untracked_files_keep_their_names_and_counts_without_question_marks() {
         TreeFiles::Changes(&[GitEntry {
             path: "new.txt".into(),
             original_path: None,
-            index: "?".into(),
-            worktree: "?".into(),
-            untracked: true,
+            status: Untracked,
             line_stats: Some(LineStats {
                 additions: 3,
                 deletions: 0,
@@ -362,17 +363,19 @@ fn untracked_files_keep_their_names_and_counts_without_question_marks() {
 fn directory_targets_follow_the_filtered_tree_beyond_collapsed_children() {
     let mut tree = GitTree::default();
     let files = [
-        ("dir/nested/keep.txt", " ", "M", None),
-        ("dir/keep.txt", "R", "M", Some("dir/old\tname\n.txt")),
-        ("dir/skip.txt", "M", " ", None),
+        ("dir/nested/keep.txt", tracked(Unmodified, Modified), None),
+        (
+            "dir/keep.txt",
+            tracked(Renamed, Modified),
+            Some("dir/old\tname\n.txt"),
+        ),
+        ("dir/skip.txt", tracked(Modified, Unmodified), None),
     ]
     .into_iter()
-    .map(|(path, index, worktree, original)| GitEntry {
+    .map(|(path, status, original)| GitEntry {
         path: path.into(),
         original_path: original.map(str::to_owned),
-        index: index.into(),
-        worktree: worktree.into(),
-        untracked: false,
+        status,
         line_stats: None,
     })
     .collect::<Vec<_>>();
