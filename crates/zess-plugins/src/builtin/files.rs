@@ -24,6 +24,9 @@ use zess_services::{DirectoryEntry as Entry, DirectoryEntryKind, QueryRequest, Q
 use zess_services::FileOperation as Operation;
 
 mod git_status;
+mod operations;
+
+use operations::{FilePrompt, FilePromptResult, RenameSession};
 
 #[cfg(test)]
 mod file_yank;
@@ -32,24 +35,6 @@ mod file_yank;
 struct Model {
     pending: Vec<Operation>,
     directories: BTreeMap<String, Vec<Entry>>,
-}
-
-impl Model {
-    fn replace_pending(&mut self, services: &Services, candidate: Vec<Operation>) -> Result<()> {
-        services.borrow().validate_file_operations(&candidate)?;
-        self.pending = candidate;
-        Ok(())
-    }
-}
-
-fn pending_creation(operations: &[Operation], path: &str) -> Option<bool> {
-    operations.iter().find_map(|operation| match operation {
-        Operation::Create {
-            path: created,
-            directory,
-        } if created == path => Some(*directory),
-        _ => None,
-    })
 }
 
 struct FilesOptions {
@@ -124,15 +109,18 @@ fn settle_directory(
     })
 }
 
-fn tree<'a>(model: &'a Model, view: &FileView) -> Vec<(Cow<'a, Entry>, usize)> {
+fn tree<'a>(
+    directories: &'a BTreeMap<String, Vec<Entry>>,
+    view: &FileView,
+) -> Vec<(Cow<'a, Entry>, usize)> {
     fn visit<'a>(
-        model: &'a Model,
+        directories: &'a BTreeMap<String, Vec<Entry>>,
         view: &FileView,
         path: &str,
         depth: usize,
         out: &mut Vec<(Cow<'a, Entry>, usize)>,
     ) {
-        if let Some(entries) = model.directories.get(path) {
+        if let Some(entries) = directories.get(path) {
             for entry in entries {
                 if entry.ignored && !view.show_ignored {
                     continue;
@@ -141,19 +129,19 @@ fn tree<'a>(model: &'a Model, view: &FileView) -> Vec<(Cow<'a, Entry>, usize)> {
                 if entry.kind == DirectoryEntryKind::Directory
                     && view.expanded.contains(&entry.path)
                 {
-                    visit(model, view, &entry.path, depth + 1, out);
+                    visit(directories, view, &entry.path, depth + 1, out);
                 }
             }
         }
     }
     let mut entries = Vec::new();
-    visit(model, view, "", 0, &mut entries);
+    visit(directories, view, "", 0, &mut entries);
     entries
 }
 
 fn expanded_directories(model: &Model, view: &FileView) -> BTreeSet<String> {
     let mut paths = BTreeSet::from([String::new()]);
-    for (entry, _) in tree(model, view) {
+    for (entry, _) in tree(&model.directories, view) {
         if entry.kind == DirectoryEntryKind::Directory && view.expanded.contains(&entry.path) {
             paths.insert(entry.path.clone());
         }
@@ -240,45 +228,8 @@ impl FileView {
     }
 }
 
-#[derive(Clone)]
-struct RenameTarget {
-    path: String,
-    directory: bool,
-}
-
-enum RenameSession {
-    Collecting {
-        targets: VecDeque<RenameTarget>,
-        destinations: Vec<(RenameTarget, String)>,
-    },
-    Ready {
-        destinations: Vec<(RenameTarget, String)>,
-    },
-}
-
-impl RenameSession {
-    fn collect(&self, text: &str) -> Self {
-        let Self::Collecting {
-            targets,
-            destinations,
-        } = self
-        else {
-            unreachable!("only collecting sessions accept a destination");
-        };
-        let mut targets = targets.clone();
-        let mut destinations = destinations.clone();
-        if let Some(source) = targets.pop_front() {
-            destinations.push((source, text.into()));
-        }
-        if targets.is_empty() {
-            Self::Ready { destinations }
-        } else {
-            Self::Collecting {
-                targets,
-                destinations,
-            }
-        }
-    }
+fn parent(path: &str) -> String {
+    file_tree_parent(path).into()
 }
 
 struct FindSession {
@@ -397,26 +348,6 @@ impl Files {
     }
 }
 
-fn selected_directory(
-    entries: &[(Cow<'_, Entry>, usize)],
-    find: Option<&FindSession>,
-    path: &str,
-) -> Result<bool> {
-    let entry = if let Some(find) = find {
-        find.traversal
-            .entries
-            .iter()
-            .find(|entry| entry.path == path)
-    } else {
-        entries
-            .iter()
-            .map(|(entry, _)| entry.as_ref())
-            .find(|entry| entry.path == path)
-    }
-    .with_context(|| format!("Selected path is unavailable: {path}"))?;
-    Ok(entry.kind == DirectoryEntryKind::Directory)
-}
-
 impl BufferPlugin for Files {
     fn rebuilds_page_projection(&self) -> bool {
         true
@@ -428,24 +359,6 @@ impl BufferPlugin for Files {
 
     fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
         let event = Event::parse(&input.event);
-        let prompt_result = if event == Event::LayerResult {
-            let purpose = input.argument["purpose"]
-                .as_str()
-                .context("Files prompt result requires a string purpose")?;
-            if matches!(purpose, "find" | "create" | "rename") {
-                let text = input.argument["text"]
-                    .as_str()
-                    .context("Files prompt result requires a string text value")?;
-                let cancelled = input.argument["cancelled"]
-                    .as_bool()
-                    .context("Files prompt result requires a boolean cancelled value")?;
-                Some((purpose, text, cancelled))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         let key = (input.buffer_id, input.view_id);
         if event == Event::ViewCloned
             && let Some(source) = input.argument["source_view"].as_u64()
@@ -475,12 +388,25 @@ impl BufferPlugin for Files {
             options.git_status,
             &mut output,
         )?;
-        let entries = tree(model, view);
+        let entries = tree(&model.directories, view);
         let primary = input.selection.primary.as_deref();
         let current = entries
             .iter()
             .find(|(entry, _)| Some(entry.path.as_str()) == primary);
         let selected = &input.selection.selected;
+        let operation_entry = |path: &str| {
+            if let Some(find) = &view.find {
+                find.traversal
+                    .entries
+                    .iter()
+                    .find(|entry| entry.path == path)
+            } else {
+                entries
+                    .iter()
+                    .map(|(entry, _)| entry.as_ref())
+                    .find(|entry| entry.path == path)
+            }
+        };
         match event {
             Event::Init | Event::Navigate => {
                 if let Some(path) = input.argument["path"].as_str() {
@@ -557,14 +483,16 @@ impl BufferPlugin for Files {
                 output.requests.push(HostRequest::SetMode {
                     mode: "find".into(),
                 });
-                output.requests.push(HostRequest::MiniBuffer {
-                    purpose: "find".into(),
-                    text: String::new(),
-                    key_scope: Some("files.find".into()),
-                    confirmation: None,
-                });
+                output
+                    .requests
+                    .push(FilePrompt::Find.request(String::new()));
             }
-            Event::MiniBufferChanged if input.argument["purpose"] == "find" => {
+            Event::MiniBufferChanged
+                if input.argument["purpose"]
+                    .as_str()
+                    .and_then(FilePrompt::from_purpose)
+                    == Some(FilePrompt::Find) =>
+            {
                 if let Some(find) = &mut view.find {
                     find.query = Filter::compile(
                         input.query.as_ref().context("Find query is required")?,
@@ -573,27 +501,40 @@ impl BufferPlugin for Files {
                     output.selection = Some(ItemSelection::default());
                 }
             }
-            Event::LayerResult if let Some(("find", _, cancelled)) = prompt_result => {
-                if cancelled {
+            Event::LayerResult => match FilePromptResult::parse(&input.argument)? {
+                Some(FilePromptResult::FindCancelled) => {
                     if let Some(find) = view.find.take() {
                         output.selection = Some(find.original_selection);
                     }
                     output.requests.push(HostRequest::SetMode {
                         mode: "normal".into(),
                     });
-                } else if let Some(find) = &view.find {
-                    let path = primary.filter(|path| {
-                        find.traversal
-                            .entries
-                            .iter()
-                            .any(|entry| entry.path == *path && find.query.is_match(&entry.path))
-                    });
-                    let Some(path) = path else {
-                        bail!("No file selected");
-                    };
-                    open(&mut output, path, false);
                 }
-            }
+                Some(FilePromptResult::FindAccepted) => {
+                    if let Some(find) = &view.find {
+                        let path = primary.filter(|path| {
+                            find.traversal.entries.iter().any(|entry| {
+                                entry.path == *path && find.query.is_match(&entry.path)
+                            })
+                        });
+                        let Some(path) = path else {
+                            bail!("No file selected");
+                        };
+                        open(&mut output, path, false);
+                    }
+                }
+                Some(FilePromptResult::Create(text)) => model.plan_create(&self.services, text)?,
+                Some(FilePromptResult::Rename(Some(text)))
+                    if let Some(rename) = &mut view.rename =>
+                {
+                    match rename.submit(text, model, &self.services)? {
+                        Some(request) => output.requests.push(request),
+                        None => view.rename = None,
+                    }
+                }
+                Some(FilePromptResult::Rename(None)) => view.rename = None,
+                Some(FilePromptResult::Rename(Some(_))) | None => {}
+            },
             Event::ToggleIgnored => {
                 view.show_ignored = !view.show_ignored;
                 if let Some(find) = view.find.take() {
@@ -622,146 +563,45 @@ impl BufferPlugin for Files {
                     open(&mut output, &entry.path, event == Event::EditLayer);
                 }
             }
-            Event::Create | Event::Rename => {
-                if event == Event::Rename && selected.is_empty() {
-                    output.requests.push(message("Select a path to rename"));
+            Event::Create => {
+                if let Some(path) = primary
+                    && current.is_none()
+                    && !model
+                        .pending
+                        .iter()
+                        .any(|operation| operation.path() == path)
+                {
+                    bail!("Selected path is unavailable: {path}");
+                }
+                let mut directory = match current {
+                    Some((entry, _)) if entry.kind == DirectoryEntryKind::Directory => {
+                        entry.path.clone()
+                    }
+                    Some((entry, _)) => parent(&entry.path),
+                    None => String::new(),
+                };
+                if !directory.is_empty() {
+                    directory.push('/');
+                }
+                view.rename = None;
+                output.requests.push(FilePrompt::Create.request(directory));
+            }
+            Event::Rename => {
+                let targets = model.edit_targets(selected, operation_entry)?;
+                if let Some(rename) = RenameSession::start(targets) {
+                    output.requests.push(rename.prompt(model));
+                    view.rename = Some(rename);
                 } else {
-                    view.rename = if event == Event::Rename {
-                        Some(RenameSession::Collecting {
-                            targets: selected
-                                .iter()
-                                .map(|path| {
-                                    let directory = match pending_creation(&model.pending, path) {
-                                        Some(directory) => directory,
-                                        None => {
-                                            selected_directory(&entries, view.find.as_ref(), path)?
-                                        }
-                                    };
-                                    Ok(RenameTarget {
-                                        path: path.clone(),
-                                        directory,
-                                    })
-                                })
-                                .collect::<Result<_>>()?,
-                            destinations: Vec::new(),
-                        })
-                    } else {
-                        None
-                    };
-                    let text = if let Some(RenameSession::Collecting { targets, .. }) = &view.rename
-                    {
-                        destination(model, &targets.front().unwrap().path)
-                    } else {
-                        if let Some(path) = primary
-                            && current.is_none()
-                            && !model
-                                .pending
-                                .iter()
-                                .any(|operation| operation.path() == path)
-                        {
-                            bail!("Selected path is unavailable: {path}");
-                        }
-                        let directory = current
-                            .map(|(entry, _)| {
-                                if entry.kind == DirectoryEntryKind::Directory {
-                                    entry.path.clone()
-                                } else {
-                                    parent(&entry.path)
-                                }
-                            })
-                            .unwrap_or_default();
-                        if directory.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{directory}/")
-                        }
-                    };
-                    output.requests.push(HostRequest::MiniBuffer {
-                        purpose: input.event.clone(),
-                        text,
-                        key_scope: None,
-                        confirmation: None,
-                    });
+                    output.requests.push(message("Select a path to rename"));
                 }
             }
             Event::Delete => {
-                let mut candidate = model.pending.clone();
-                let mut operations = Vec::new();
-                for path in selected {
-                    let created = pending_creation(&candidate, path).is_some();
-                    candidate.retain(|op| op.path() != path);
-                    if !created {
-                        operations.push(Operation::Delete {
-                            path: path.clone(),
-                            directory: selected_directory(&entries, view.find.as_ref(), path)?,
-                        });
-                    }
-                }
-                candidate.extend(operations);
-                model.replace_pending(&self.services, candidate)?;
+                let targets = model.edit_targets(selected, operation_entry)?;
+                model.plan_delete(&self.services, targets)?;
             }
-            Event::UndoPending => model
-                .pending
-                .retain(|op| !selected.iter().any(|path| path == op.path())),
-            Event::LayerResult if let Some(("rename", text, cancelled)) = prompt_result => {
-                if cancelled || text.is_empty() {
-                    view.rename = None;
-                } else {
-                    if let Some(session) = &view.rename {
-                        let next = session.collect(text);
-                        if let RenameSession::Collecting { targets, .. } = &next {
-                            output.requests.push(HostRequest::MiniBuffer {
-                                purpose: "rename".into(),
-                                text: destination(model, &targets.front().unwrap().path),
-                                key_scope: None,
-                                confirmation: None,
-                            });
-                            view.rename = Some(next);
-                        } else if let RenameSession::Ready { destinations } = next {
-                            let mut candidate = model.pending.clone();
-                            for (target, to) in &destinations {
-                                let path = &target.path;
-                                let created = pending_creation(&candidate, path);
-                                candidate.retain(|op| op.path() != path);
-                                candidate.push(if let Some(directory) = created {
-                                    Operation::Create {
-                                        path: to.trim_end_matches('/').into(),
-                                        directory,
-                                    }
-                                } else {
-                                    Operation::Rename {
-                                        path: path.clone(),
-                                        to: to.clone(),
-                                        directory: Some(target.directory),
-                                    }
-                                });
-                            }
-                            model.replace_pending(&self.services, candidate)?;
-                            view.rename = None;
-                        }
-                    }
-                }
-            }
-            Event::LayerResult
-                if let Some(("create", text, false)) = prompt_result
-                    && !text.is_empty() =>
-            {
-                let path = text.trim_end_matches('/').to_owned();
-                let mut candidate = model.pending.clone();
-                candidate.retain(|op| op.path() != path);
-                candidate.push(Operation::Create {
-                    path,
-                    directory: text.ends_with('/'),
-                });
-                model.replace_pending(&self.services, candidate)?;
-            }
+            Event::UndoPending => model.undo_pending(selected),
             Event::Save => {
-                let result = self
-                    .services
-                    .borrow_mut()
-                    .apply_file_operations(&model.pending)?;
-                model.pending = result.remaining;
-                output.command_error = result.error;
+                output.command_error = model.save(&self.services)?;
                 if output.command_error.is_none() {
                     output.requests.push(message("Saved file operations"));
                 }
@@ -781,7 +621,7 @@ impl BufferPlugin for Files {
             view.rename = None;
         }
         view.update_directories(&self.services, model, event, input, &mut output)?;
-        let mut entries = tree(model, view);
+        let mut entries = tree(&model.directories, view);
         let tree_loading = event != Event::ViewLeaving
             && (view.listing("") == FileTreeListing::Loading
                 || entries.iter().any(|(entry, _)| {
@@ -1001,19 +841,6 @@ fn row(entry: Cow<'_, Entry>, depth: usize, model: &Model, view: &FileView) -> D
     row
 }
 
-fn parent(path: &str) -> String {
-    file_tree_parent(path).into()
-}
-fn destination(model: &Model, path: &str) -> String {
-    model
-        .pending
-        .iter()
-        .find_map(|op| match op {
-            Operation::Rename { path: from, to, .. } if from == path => Some(to.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| path.into())
-}
 fn open(output: &mut PluginOutput, path: &str, layer: bool) {
     output.requests.push(if layer {
         HostRequest::FileLayer {
