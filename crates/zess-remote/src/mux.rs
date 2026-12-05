@@ -217,14 +217,14 @@ impl Channel {
 
 enum ConnectionEnd {
     Closed,
-    Failed(io::Error),
+    Failed(Arc<io::Error>),
 }
 
 impl ConnectionEnd {
     fn result(&self) -> io::Result<()> {
         match self {
             Self::Closed => Ok(()),
-            Self::Failed(error) => Err(io::Error::new(error.kind(), error.to_string())),
+            Self::Failed(error) => Err(io::Error::new(error.kind(), error.clone())),
         }
     }
 }
@@ -326,7 +326,7 @@ impl Shared {
         if state.end.is_none() {
             state.end = Some(match result {
                 Ok(()) => ConnectionEnd::Closed,
-                Err(error) => ConnectionEnd::Failed(error),
+                Err(error) => ConnectionEnd::Failed(Arc::new(error)),
             });
             self.changed.notify_all();
         }

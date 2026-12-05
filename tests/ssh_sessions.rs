@@ -283,9 +283,9 @@ fn check_first_attachment_cleanup(name: Option<&str>) -> Result<()> {
         assert!(matches!(
             handshake,
             zess_remote::ProxyHandshake::Failed {
-                message,
+                error,
                 retry: zess_remote::ProxyFailureRetry::RequiresIntervention,
-            } if message == format!("a session named {name} already exists")
+            } if error.message == format!("a session named {name} already exists")
         ));
     }
     // SSH closes the proxy input when the client disconnects before editor Hello/Attach.

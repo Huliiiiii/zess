@@ -26,6 +26,7 @@ pub use ssh::{Connector, ProxyReady, SshConnector, SshTarget, handshake_proxy};
 use std::io::{BufRead, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use zess_error::ErrorReport;
 use zess_protocol::{Retriable, ServerMessage, SessionId};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -76,7 +77,8 @@ pub enum ProxyHandshake {
         replaced_protocol: Option<u32>,
     },
     Failed {
-        message: String,
+        #[serde(flatten)]
+        error: ErrorReport,
         #[serde(default)]
         retry: ProxyFailureRetry,
     },

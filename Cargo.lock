@@ -3930,6 +3930,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "zess-build",
+ "zess-error",
  "zess-ipc",
  "zess-platform",
  "zess-protocol",
@@ -3945,6 +3946,14 @@ name = "zess-build"
 version = "0.1.0"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "zess-error"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
 ]
 
 [[package]]
@@ -4055,6 +4064,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "zess-build",
+ "zess-error",
  "zess-ipc",
  "zess-platform",
  "zess-protocol",

@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use zess_error::ErrorReport;
 use zess_ipc::{LocalIpc, NativeLocalIpc, ReadEvents, Stream, WakeSignal, platform::ProcessWait};
 use zess_platform::{Cancellation, FileSystem, Platform};
 use zess_protocol::{
@@ -546,7 +547,7 @@ impl RemoteOptions {
         )?;
         let response = transport::read_response(&mut connection, &self.target)?;
         match response {
-            ProxyResponse::Failed { message } => Err(ConnectionError::retryable(anyhow!(message))),
+            ProxyResponse::Failed { error } => Err(ConnectionError::retryable(error)),
             response => Ok(response),
         }
     }
@@ -673,10 +674,17 @@ impl RemoteOptions {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProxyResponse {
-    Sessions { sessions: Vec<SessionInfo> },
-    Session { session: SessionInfo },
+    Sessions {
+        sessions: Vec<SessionInfo>,
+    },
+    Session {
+        session: SessionInfo,
+    },
     Stopped,
-    Failed { message: String },
+    Failed {
+        #[serde(flatten)]
+        error: ErrorReport,
+    },
 }
 
 fn workspace_path(
@@ -802,7 +810,7 @@ fn serve_proxy_stream(
             return zess_remote::write_request(
                 &mut writer,
                 &ProxyHandshake::Failed {
-                    message: format!("{error:#}"),
+                    error: ErrorReport::from_error(&error),
                     retry,
                 },
             );

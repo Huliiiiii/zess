@@ -7,6 +7,53 @@ use zess_platform::{NativeFileSystem, NativePlatform};
 
 use super::*;
 
+#[test]
+fn proxy_reports_why_it_could_not_open_the_workspace() -> Result<()> {
+    use std::error::Error;
+
+    let fixture = tempfile::tempdir()?;
+    let workspace = fixture.path().join("missing-workspace");
+    let filesystem_error = NativeFileSystem.canonicalize(&workspace).unwrap_err();
+    let endpoint = SocketPath::private(fixture.path().join("proxy"));
+    let listener = NativeLocalIpc.bind(&endpoint)?;
+    let manager = SessionManager::new(
+        Arc::new(NativeFileSystem),
+        Arc::new(NativeLocalIpc),
+        Arc::new(NativeDaemonControl),
+        Arc::new(NativePlatform),
+    );
+    let timeout = Duration::from_secs(2);
+    let server = std::thread::spawn(move || -> Result<()> {
+        let stream = listener.accept_timeout(timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        serve_proxy_stream(
+            stream.try_clone()?,
+            stream,
+            &manager,
+            &NativeFileSystem,
+            &NativePlatform,
+        )
+    });
+    let mut stream = NativeLocalIpc.connect(&endpoint)?;
+    let mut target = SshTarget::new("unused".into());
+    target.request_deadline = Some(Instant::now() + timeout);
+    let request = ProxyRequest::new(ProxyOperation::WorkspaceSessions {
+        workspace: workspace.to_str().unwrap().into(),
+    });
+    let error = handshake_proxy(&mut stream, &target, &request, |_| Ok(false))
+        .err()
+        .context("the proxy must reject the missing workspace")?;
+    server.join().unwrap()?;
+
+    assert!(!error.is_retriable());
+    assert!(error.to_string().contains("open remote workspace"));
+    assert_eq!(
+        error.source().map(ToString::to_string).as_deref(),
+        Some(filesystem_error.to_string().as_str())
+    );
+    Ok(())
+}
+
 struct RoutedIpc {
     logical: SocketPath,
     physical: SocketPath,
