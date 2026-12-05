@@ -56,6 +56,9 @@ pub use fold::ProjectDiffFoldCommand;
 mod hunk;
 pub use hunk::HunkMotion;
 
+mod diff_selection;
+pub use diff_selection::{DiffEdge, DiffSelectionCommand};
+
 pub type BufferId = u64;
 pub type ViewId = u64;
 

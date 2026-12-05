@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::{CommandScope, CommandSurface, HunkMotion};
+use zess_plugin::{CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion};
 use zess_text::DiagnosticDirection;
 
 macro_rules! native_commands {
@@ -97,16 +97,6 @@ native_commands!(PreviewCommand, PREVIEW_COMMANDS, {
     DiffSearchBackward => ("diff.search-backward", "Search diff backward"),
     DiffSearchNext => ("diff.search-next", "Next diff search match"),
     DiffSearchPrevious => ("diff.search-previous", "Previous diff search match"),
-    DiffMoveNext => ("diff.move-next", "Move selection down"),
-    DiffMovePrevious => ("diff.move-previous", "Move selection up"),
-    DiffGotoFirst => ("diff.goto-first", "First diff line"),
-    DiffGotoLast => ("diff.goto-last", "Last diff line"),
-    DiffPageHalfDown => ("diff.page-half-down", "Half-page down"),
-    DiffPageHalfUp => ("diff.page-half-up", "Half-page up"),
-    DiffToggleSelection => ("diff.toggle-selection", "Switch line / hunk selection"),
-    DiffRangeSelection => ("diff.range-selection", "Toggle range selection"),
-    DiffCancelRangeSelection => ("diff.cancel-range-selection", "Cancel diff range selection"),
-    DiffSelectHunk => ("diff.select-hunk", "Select current change block"),
     DiffApplySelection => ("diff.apply-selection", "Stage / unstage selected diff lines"),
     DiffEditSource => ("diff.edit-source", "Edit source at this line"),
     DiffToggleText => ("diff.toggle-text", "Switch between formatted diff and source text"),
@@ -182,7 +172,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
         .chain(PROMPT_COMMANDS)
         .chain(TEXT_COMMANDS)
         .copied()
-        .chain(HunkMotion::ALL.map(|motion| (motion.id(), motion.description())))
+        .chain(DiffSelectionCommand::action_infos())
         .chain(
             DiagnosticDirection::ALL
                 .map(|direction| (direction.command(), direction.description())),
@@ -201,7 +191,7 @@ pub(super) enum NativeAction {
     Data(DataCommand),
     Help(HelpCommand),
     Preview(PreviewCommand),
-    Hunk(HunkMotion),
+    DiffSelection(DiffSelectionCommand),
     Diagnostic(DiagnosticDirection),
     Count(u8),
     Editor(EditorCommand),
@@ -231,8 +221,8 @@ impl NativeAction {
         if let Some(direction) = DiagnosticDirection::from_command(name) {
             return Ok(Self::Diagnostic(direction));
         }
-        if let Some(motion) = HunkMotion::parse(name) {
-            return Ok(Self::Hunk(motion));
+        if let Some(command) = DiffSelectionCommand::parse(name) {
+            return Ok(Self::DiffSelection(command));
         }
         if let Some(command) = EditorCommand::parse(name) {
             return Ok(Self::Editor(command));
@@ -299,27 +289,18 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             | PreviewCommand::DiffSearchBackward
             | PreviewCommand::DiffSearchNext
             | PreviewCommand::DiffSearchPrevious
-            | PreviewCommand::DiffMoveNext
-            | PreviewCommand::DiffMovePrevious
-            | PreviewCommand::DiffGotoFirst
-            | PreviewCommand::DiffGotoLast
-            | PreviewCommand::DiffPageHalfDown
-            | PreviewCommand::DiffPageHalfUp
-            | PreviewCommand::DiffToggleSelection
-            | PreviewCommand::DiffRangeSelection
-            | PreviewCommand::DiffCancelRangeSelection
-            | PreviewCommand::DiffSelectHunk
             | PreviewCommand::DiffEditSource
             | PreviewCommand::DiffToggleText,
         ) => &["diff", "diff-text", "git-diff-editor"],
         NativeAction::Preview(_) => &["preview", "data", "text"],
-        NativeAction::Hunk(_) => &[
+        NativeAction::DiffSelection(DiffSelectionCommand::MoveHunk(_)) => &[
             "git-gutter",
             "diff",
             "diff-text",
             "git-diff-editor",
             "git-sidebar",
         ],
+        NativeAction::DiffSelection(_) => &["diff", "diff-text", "git-diff-editor"],
     };
     CommandScope::focused(scopes)
 }
@@ -415,17 +396,8 @@ impl Session {
                 self.goto_diagnostic(origin, direction);
                 return Ok(());
             }
-            NativeAction::Hunk(motion) => {
-                let view = self.client_state.views.get_mut(&origin).unwrap();
-                let count = std::mem::take(&mut view.count).value().unwrap_or(1);
-                if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
-                    view.location.diff_selection.move_hunk(
-                        diff.index(view.location.diff_presentation),
-                        motion,
-                        count,
-                    );
-                    view.location.scroll_mode = ScrollMode::FollowSelection;
-                }
+            NativeAction::DiffSelection(command) => {
+                self.diff_selection_command(origin, command);
                 return Ok(());
             }
             NativeAction::Preview(command) => {
@@ -442,19 +414,6 @@ impl Session {
                     PreviewCommand::DiffSearchBackward => self.begin_diff_search(false),
                     PreviewCommand::DiffSearchNext => self.search_diff(origin, true),
                     PreviewCommand::DiffSearchPrevious => self.search_diff(origin, false),
-                    PreviewCommand::DiffMoveNext => self.move_diff(origin, true, false),
-                    PreviewCommand::DiffMovePrevious => self.move_diff(origin, false, false),
-                    PreviewCommand::DiffGotoFirst
-                    | PreviewCommand::DiffGotoLast
-                    | PreviewCommand::DiffPageHalfDown
-                    | PreviewCommand::DiffPageHalfUp => self.navigate_diff(origin, command),
-                    PreviewCommand::DiffToggleSelection => self.toggle_diff_selection(origin),
-                    PreviewCommand::DiffRangeSelection => self.range_diff_selection(origin),
-                    PreviewCommand::DiffCancelRangeSelection => {
-                        self.cancel_diff_range_selection(origin);
-                        Ok(())
-                    }
-                    PreviewCommand::DiffSelectHunk => self.select_diff_hunk(origin),
                     PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin),
                     PreviewCommand::DiffEditSource => self.edit_diff_source(origin),
                     PreviewCommand::DiffToggleText => {
