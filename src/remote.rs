@@ -885,6 +885,77 @@ enum ProxyOutput {
     Response(ProxyResponse),
 }
 
+fn attach_proxy_session(
+    selector: &str,
+    opening: Option<SessionOpening>,
+    manager: &SessionManager,
+    filesystem: &dyn FileSystem,
+    host: &dyn Platform,
+    confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
+) -> Result<ProxyOutput, ConnectionError> {
+    if let Some(opening) = opening {
+        let (target, config) = match opening {
+            SessionOpening::BySelector => (manager.resolve(selector)?, None),
+            SessionOpening::Selected { endpoint, config } => (
+                manager.session_at(Path::new(&endpoint), SessionId(selector.to_owned()))?,
+                config.map(PathBuf::from),
+            ),
+        };
+        let config = config.or_else(|| crate::default_config(filesystem, host));
+        let (stream, info, peer, replaced_protocol) = manager
+            .connect_or_replace_selected(&target, config.as_deref(), confirm)
+            .map_err(|error| error.context(format!("connect remote session {selector}")))?;
+        return Ok(ProxyOutput::Stream {
+            stream,
+            session_id: info.session_id.0,
+            peer,
+            replaced_protocol,
+        });
+    }
+    let target = manager.resolve(selector)?;
+    let (stream, info, peer): (_, _, Box<dyn ProcessWait>) = match &target {
+        SessionTarget::Instance { .. } => {
+            let (stream, info, peer) = manager
+                .connect_selected(&target)
+                .map_err(|error| error.context(format!("connect remote session {selector}")))?;
+            (stream, info, peer)
+        }
+        SessionTarget::Endpoint(endpoint) => {
+            let info = manager
+                .inspect(endpoint)
+                .with_context(|| format!("inspect remote session {selector}"))
+                .map_err(ConnectionError::retryable)?;
+            let stream = manager
+                .connect(endpoint)
+                .with_context(|| format!("connect remote session {selector}"))
+                .map_err(ConnectionError::retryable)?;
+            let peer = manager.watch(&stream).map_err(ConnectionError::retryable)?;
+            (stream, info, peer)
+        }
+    };
+    manager.check_protocol(&info.version)?;
+    Ok(ProxyOutput::Stream {
+        stream,
+        session_id: info.session_id.0,
+        peer,
+        replaced_protocol: None,
+    })
+}
+
+fn open_proxy_stream(
+    manager: &SessionManager,
+    stream: Stream,
+    info: SessionInfo,
+) -> Result<ProxyOutput, ConnectionError> {
+    let peer = manager.watch(&stream).map_err(ConnectionError::retryable)?;
+    Ok(ProxyOutput::Stream {
+        stream,
+        session_id: info.session_id.0,
+        peer,
+        replaced_protocol: None,
+    })
+}
+
 fn prepare_proxy(
     request: ProxyRequest,
     manager: &SessionManager,
@@ -892,100 +963,41 @@ fn prepare_proxy(
     host: &dyn Platform,
     confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
 ) -> Result<ProxyOutput, ConnectionError> {
-    if let ProxyOperation::AttachSession {
-        session_id: selector,
-        opening,
-    } = &request.operation
-    {
-        if let Some(opening) = opening {
-            let (target, config) = match opening {
-                SessionOpening::BySelector => (manager.resolve(selector)?, None),
-                SessionOpening::Selected { endpoint, config } => (
-                    manager.session_at(Path::new(endpoint), SessionId(selector.clone()))?,
-                    config.as_ref().map(PathBuf::from),
-                ),
-            };
-            let config = config.or_else(|| crate::default_config(filesystem, host));
-            let (stream, info, peer, replaced_protocol) = manager
-                .connect_or_replace_selected(&target, config.as_deref(), confirm)
-                .map_err(|error| error.context(format!("connect remote session {selector}")))?;
-            return Ok(ProxyOutput::Stream {
-                stream,
-                session_id: info.session_id.0,
-                peer,
-                replaced_protocol,
-            });
-        }
-        let target = manager.resolve(selector)?;
-        let (stream, info, peer): (_, _, Box<dyn ProcessWait>) = match &target {
-            SessionTarget::Instance { .. } => {
-                let (stream, info, peer) = manager
-                    .connect_selected(&target)
-                    .map_err(|error| error.context(format!("connect remote session {selector}")))?;
-                (stream, info, peer)
-            }
-            SessionTarget::Endpoint(endpoint) => {
-                let info = manager
-                    .inspect(endpoint)
-                    .with_context(|| format!("inspect remote session {selector}"))
-                    .map_err(ConnectionError::retryable)?;
-                let stream = manager
-                    .connect(endpoint)
-                    .with_context(|| format!("connect remote session {selector}"))
-                    .map_err(ConnectionError::retryable)?;
-                let peer = manager.watch(&stream).map_err(ConnectionError::retryable)?;
-                (stream, info, peer)
-            }
-        };
-        manager.check_protocol(&info.version)?;
-        return Ok(ProxyOutput::Stream {
-            stream,
-            session_id: info.session_id.0,
-            peer,
-            replaced_protocol: None,
-        });
-    }
-    let opened = match &request.operation {
+    let result = match request.operation {
+        ProxyOperation::AttachSession {
+            session_id,
+            opening,
+        } => return attach_proxy_session(&session_id, opening, manager, filesystem, host, confirm),
         ProxyOperation::Attach {
             workspace,
             files,
             config,
         } => {
-            let workspace = workspace_path(workspace, filesystem, host)?;
+            let workspace = workspace_path(&workspace, filesystem, host)?;
             let config = config
-                .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| crate::default_config(filesystem, host));
-            let files = files.iter().map(PathBuf::from).collect::<Vec<_>>();
+            let files = files.into_iter().map(PathBuf::from).collect::<Vec<_>>();
             let endpoint = manager
                 .endpoint_for_workspace(&workspace)
                 .map_err(ConnectionError::retryable)?;
-            Some(manager.open_workspace(&workspace, &endpoint, config.as_deref(), &files)?)
+            let (stream, info) =
+                manager.open_workspace(&workspace, &endpoint, config.as_deref(), &files)?;
+            return open_proxy_stream(manager, stream, info);
         }
         ProxyOperation::CreateAndAttach {
             name,
             workspace,
             config,
         } => {
-            let workspace = workspace_path(workspace, filesystem, host)?;
+            let workspace = workspace_path(&workspace, filesystem, host)?;
             let config = config
-                .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| crate::default_config(filesystem, host));
-            Some(manager.create_named_for_attach(name, &workspace, config.as_deref())?)
+            let (stream, info) =
+                manager.create_named_for_attach(&name, &workspace, config.as_deref())?;
+            return open_proxy_stream(manager, stream, info);
         }
-        _ => None,
-    };
-    if let Some((stream, info)) = opened {
-        let peer = manager.watch(&stream).map_err(ConnectionError::retryable)?;
-        return Ok(ProxyOutput::Stream {
-            stream,
-            session_id: info.session_id.0,
-            peer,
-            replaced_protocol: None,
-        });
-    }
-    let result = match request.operation {
         ProxyOperation::List | ProxyOperation::Status => manager
             .entries()
             .map(|sessions| ProxyResponse::Sessions { sessions }),
@@ -1079,9 +1091,6 @@ fn prepare_proxy(
                 )
                 .map(|session| ProxyResponse::Session { session })
         }
-        ProxyOperation::Attach { .. }
-        | ProxyOperation::AttachSession { .. }
-        | ProxyOperation::CreateAndAttach { .. } => unreachable!(),
     };
     result
         .map(ProxyOutput::Response)

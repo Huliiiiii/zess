@@ -148,6 +148,103 @@ fn connect_remote(
     zess_terminal::run_with_session_menu(Box::new(factory), files, &launcher)
 }
 
+fn serve_editor(
+    workspace: PathBuf,
+    socket: &SocketPath,
+    files: &[PathBuf],
+    config: Option<PathBuf>,
+    session_name: Option<String>,
+    session_lifetime: zess_session::SessionLifetime,
+    startup: &mut Option<File>,
+) -> Result<()> {
+    NativeLocalIpc.prepare(socket)?;
+    let mut session = Session::new(workspace, files, config)?;
+    if let Some(name) = session_name {
+        session.set_name(name);
+    }
+    let notify_startup = startup.is_some();
+    let mut on_ready = |status| {
+        if let Some(mut pipe) = startup.take() {
+            framing::write(&mut pipe, &DaemonStartup::Ok(status))?;
+        }
+        Ok(())
+    };
+    zess_session::serve_with_platform_on_ready(
+        &NativeLocalIpc,
+        socket,
+        session,
+        &NativePlatform,
+        session_lifetime,
+        notify_startup.then_some(&mut on_ready),
+    )
+}
+
+fn select_session(sessions: &[server::SessionInfo]) -> Result<&server::SessionInfo> {
+    use std::io::Write;
+    eprintln!("Multiple sessions are available:");
+    for (index, session) in sessions.iter().enumerate() {
+        eprintln!(
+            "  {}: {} ({})",
+            index + 1,
+            session.name.as_deref().unwrap_or("unnamed"),
+            session.id
+        );
+    }
+    eprint!("Select a session: ");
+    std::io::stderr().flush()?;
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let index: usize = input.trim().parse().context("enter a session number")?;
+    sessions
+        .get(index.wrapping_sub(1))
+        .context("invalid session number")
+}
+
+fn local_editor_target(
+    manager: &server::SessionManager,
+    mode: &Mode,
+    workspace: &std::path::Path,
+    socket: SocketPath,
+    socket_given: bool,
+    selected_session: Option<zess_protocol::SessionId>,
+    config: Option<PathBuf>,
+) -> Result<LocalSessionTarget> {
+    let target = if let Some(id) = selected_session {
+        LocalSessionTarget::Session {
+            endpoint: socket,
+            id,
+        }
+    } else if *mode == Mode::Attach && socket_given {
+        let id = manager.inspect(&socket)?.session_id;
+        LocalSessionTarget::Session {
+            endpoint: socket,
+            id,
+        }
+    } else {
+        let sessions = manager.workspace_sessions(workspace)?;
+        if *mode == Mode::Edit && sessions.is_empty() {
+            LocalSessionTarget::Workspace {
+                workspace: workspace.to_owned(),
+                endpoint: socket,
+                config,
+                connected_endpoint: None,
+            }
+        } else {
+            let session = match sessions.as_slice() {
+                [] => bail!("no session exists for {}", workspace.display()),
+                [session] => session,
+                _ => select_session(&sessions)?,
+            };
+            manager.check_protocol(&session.version)?;
+            LocalSessionTarget::Session {
+                endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),
+                id: session.session_id.clone(),
+            }
+        }
+    };
+    Ok(target)
+}
+
 fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
     let EditorArgs {
         mode,
@@ -432,25 +529,14 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
     };
     let config = config.or_else(|| default_config(&filesystem, &host));
     if mode == Mode::Server {
-        NativeLocalIpc.prepare(&socket)?;
-        let mut session = Session::new(workspace, &files, config)?;
-        if let Some(name) = session_name {
-            session.set_name(name);
-        }
-        let notify_startup = startup.is_some();
-        let mut on_ready = |status| {
-            if let Some(mut pipe) = startup.take() {
-                framing::write(&mut pipe, &DaemonStartup::Ok(status))?;
-            }
-            Ok(())
-        };
-        return zess_session::serve_with_platform_on_ready(
-            &NativeLocalIpc,
+        return serve_editor(
+            workspace,
             &socket,
-            session,
-            &host,
+            &files,
+            config,
+            session_name,
             session_lifetime,
-            notify_startup.then_some(&mut on_ready),
+            startup,
         );
     }
     if mode == Mode::New {
@@ -472,39 +558,15 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
 
     let launcher =
         session_manager::Launcher::local(manager.clone(), workspace.clone(), config.clone());
-    let target = if let Some(id) = selected_session {
-        LocalSessionTarget::Session {
-            endpoint: socket,
-            id,
-        }
-    } else if mode == Mode::Attach && socket_given {
-        let id = manager.inspect(&socket)?.session_id;
-        LocalSessionTarget::Session {
-            endpoint: socket,
-            id,
-        }
-    } else {
-        let sessions = manager.workspace_sessions(&workspace)?;
-        if mode == Mode::Edit && sessions.is_empty() {
-            LocalSessionTarget::Workspace {
-                workspace: workspace.clone(),
-                endpoint: socket,
-                config,
-                connected_endpoint: None,
-            }
-        } else {
-            let session = match sessions.as_slice() {
-                [] => bail!("no session exists for {}", workspace.display()),
-                [session] => session,
-                _ => select_session(&sessions)?,
-            };
-            manager.check_protocol(&session.version)?;
-            LocalSessionTarget::Session {
-                endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),
-                id: session.session_id.clone(),
-            }
-        }
-    };
+    let target = local_editor_target(
+        &manager,
+        &mode,
+        &workspace,
+        socket,
+        socket_given,
+        selected_session,
+        config,
+    )?;
     let files = files
         .into_iter()
         .map(|path| {
@@ -520,27 +582,6 @@ fn run_editor(args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         &files,
         &launcher,
     )
-}
-
-fn select_session(sessions: &[server::SessionInfo]) -> Result<&server::SessionInfo> {
-    use std::io::Write;
-    eprintln!("Multiple sessions are available:");
-    for (index, session) in sessions.iter().enumerate() {
-        eprintln!(
-            "  {}: {} ({})",
-            index + 1,
-            session.name.as_deref().unwrap_or("unnamed"),
-            session.id
-        );
-    }
-    eprint!("Select a session: ");
-    std::io::stderr().flush()?;
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
-    let index: usize = input.trim().parse().context("enter a session number")?;
-    sessions
-        .get(index.wrapping_sub(1))
-        .context("invalid session number")
 }
 
 fn default_config(filesystem: &dyn FileSystem, host: &dyn Platform) -> Option<PathBuf> {
