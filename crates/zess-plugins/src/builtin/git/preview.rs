@@ -55,12 +55,7 @@ impl PreviewUpdate<'_> {
         if matches!(event, Event::Open | Event::Edit)
             && let Some(oid) = command_primary
         {
-            let files = view
-                .history
-                .published
-                .as_ref()
-                .filter(|summary| summary.commit == oid)
-                .and_then(|summary| summary.files.as_ref());
+            let files = view.history.files(oid);
             output.requests.push(HostRequest::Navigate {
                 navigation: Navigation::Push {
                     kind: "git-commit-files".into(),
