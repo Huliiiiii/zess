@@ -1,7 +1,13 @@
+use super::super::{Counts, Git, GitView, LoadResult, Model, Page};
 use super::*;
+use serde_json::json;
 use std::{cell::RefCell, rc::Rc, time::Duration};
-use zess_plugin::{ItemSelection, PluginContext};
+use zess_git::{CommitFile, CommitFileStatus};
+use zess_plugin::{BufferPlugin, ItemSelection, Navigation, PluginContext};
 use zess_services::NativeServices;
+use zess_ui::Display;
+
+use crate::builtin::browser;
 
 fn services() -> Services {
     Rc::new(RefCell::new(
@@ -80,7 +86,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
                     files: Some(CommitFileList {
                         files: vec![CommitFile {
                             path: "one".into(),
-                            status: zess_git::CommitFileStatus::Added,
+                            status: CommitFileStatus::Added,
                             original_path: None,
                             additions: None,
                             deletions: None,
@@ -97,7 +103,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
     );
     let mut input = input();
     input.event = "open".into();
-    input.selection = browser::single(Some(first.oid.clone()));
+    input.selection = browser::single(Some(first.oid));
     let first_output = history.update(&input).unwrap();
     let first_argument = first_output
         .requests

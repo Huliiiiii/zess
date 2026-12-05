@@ -1,5 +1,9 @@
 use super::*;
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use zess_plugin::{ItemSelection, PluginContext};
 use zess_services::NativeServices;
 

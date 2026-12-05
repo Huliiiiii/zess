@@ -1,7 +1,14 @@
 use super::scheduling_tests::input;
 use super::*;
-use std::{cell::RefCell, fs, process::Command, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    fs,
+    process::Command,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use zess_git::{DiffRenderOptions, DiffSource, DiffTarget};
+use zess_plugin::{PreviewContent, PreviewPane};
 use zess_services::NativeServices;
 
 struct Workspace(std::path::PathBuf);
