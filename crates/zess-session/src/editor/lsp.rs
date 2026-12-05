@@ -473,7 +473,7 @@ impl Session {
                             version,
                         },
                         Err(error) => CommandOutcome::Failed {
-                            message: format!("{error:#}"),
+                            error: zess_error::ErrorReport::capture(&error),
                         },
                     };
                     self.finish_operation(operation.clone(), outcome);
@@ -503,7 +503,7 @@ impl Session {
                         },
                     );
                     if let Err(error) = result {
-                        self.client_state.message = format!("{error:#}");
+                        self.client_state.status = zess_protocol::SessionStatus::from_error(&error);
                     }
                     changed = true;
                 }

@@ -86,7 +86,7 @@ impl Workbench {
             .flatten();
         let mut effects = match apply(self) {
             Ok(effects) => effects,
-            Err(error) => vec![Effect::Notice(format!("{error:#}"))],
+            Err(error) => vec![Effect::Error(zess_error::ErrorReport::capture(&error))],
         };
         if let Some(key) = input
             && let Some(source) = self.event_source(state)

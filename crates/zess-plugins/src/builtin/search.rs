@@ -37,7 +37,7 @@ enum SearchState {
         task: browser::Task,
         change: PageChange,
     },
-    Failed(String),
+    Failed(anyhow::Error),
 }
 
 struct SearchView {
@@ -104,7 +104,7 @@ impl SearchView {
             }
             Ok(Some(_)) => anyhow::bail!("workspace search returned an unexpected result"),
             Ok(None) => {}
-            Err(error) => self.state = SearchState::Failed(error.to_string()),
+            Err(error) => self.state = SearchState::Failed(error),
         }
         Ok(())
     }
@@ -202,7 +202,7 @@ impl BufferPlugin for Search {
                 output.requests.push(HostRequest::Schedule { after_ms: 50 });
             }
             SearchState::Failed(error) => {
-                display.header = format!("{error} · {}", display.header);
+                display.header = format!("{error:#} · {}", display.header);
             }
         }
         if let Some(page) = &view.page {

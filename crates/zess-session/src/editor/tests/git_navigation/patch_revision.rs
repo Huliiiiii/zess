@@ -117,7 +117,7 @@ fn staging_rows_requires_the_published_diff_revision() {
         },
     };
     assert!(
-        matches!(session.begin_operation("stale", &stale), Some(CommandOutcome::Failed{message}) if message.contains("preview changed"))
+        matches!(session.begin_operation("stale", &stale), Some(CommandOutcome::Failed { error: zess_error::ErrorReport { message, .. } }) if message.contains("preview changed"))
     );
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     let apply = CommandAction::ApplyPagePatch {

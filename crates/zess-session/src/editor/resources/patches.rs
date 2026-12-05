@@ -205,7 +205,7 @@ impl Session {
             let generation = self.client_state.resources.active[&id].input.generation;
             self.client_state
                 .resources
-                .publish_error(id, generation, error);
+                .publish_error(id, generation, &error);
         }
     }
 }

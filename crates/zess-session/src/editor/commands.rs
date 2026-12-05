@@ -544,14 +544,20 @@ impl Session {
                                 version,
                             });
                         self.services.borrow_mut().invalidate_fs();
-                        self.client_state.message = message;
+                        self.client_state.status = message.into();
                     }
                     Buffer::Data { .. } => self.dispatch(origin, "save", Value::Null)?,
                     _ => bail!("buffer is read only"),
                 }
                 self.language_server_saved(buffer);
                 if let Err(error) = self.rebind_file_watch(buffer) {
-                    self.client_state.message = format!("buffer saved; file watch: {error:#}");
+                    self.client_state.status = "buffer saved".into();
+                    self.client_state
+                        .status
+                        .errors
+                        .push(zess_error::ErrorReport::capture(
+                            &error.context("file watch"),
+                        ));
                 }
             }
             EditorCommand::WriteQuit => {
@@ -610,13 +616,14 @@ impl Session {
                 self.switch_buffer_with(origin, id, Value::Null)?;
             }
             EditorCommand::Buffers => {
-                self.client_state.message = self
+                self.client_state.status = self
                     .buffers
                     .keys()
                     .filter(|id| self.is_switchable_buffer(**id))
                     .map(u64::to_string)
                     .collect::<Vec<_>>()
                     .join(" ")
+                    .into();
             }
             EditorCommand::SetLanguage => {
                 let buffer = self.client_state.views[&origin].location.buffer;
@@ -625,16 +632,17 @@ impl Session {
             EditorCommand::Theme => {
                 if argument.is_empty() {
                     let names = Theme::ALL.iter().map(Theme::name).collect::<Vec<_>>();
-                    self.client_state.message = format!(
+                    self.client_state.status = format!(
                         "Theme: {} (available: {})",
                         self.theme.name(),
                         names.join(", ")
-                    );
+                    )
+                    .into();
                 } else {
                     self.theme = Theme::named(argument).with_context(|| {
                         format!("Unknown theme {argument:?}. Run :theme to list themes.")
                     })?;
-                    self.client_state.message = format!("Theme: {}", self.theme.name());
+                    self.client_state.status = format!("Theme: {}", self.theme.name()).into();
                 }
             }
             EditorCommand::GotoFile => {
@@ -672,11 +680,11 @@ impl Session {
                 text.reload(origin)?;
                 self.rebind_file_watch(buffer)?;
                 self.services.borrow_mut().invalidate_fs();
-                self.client_state.message = "File reloaded".into();
+                self.client_state.status = "File reloaded".into();
                 self.refresh_context_plugins()?;
             }
             EditorCommand::ConfigReload => {
-                self.client_state.message.clear();
+                self.client_state.status = Default::default();
                 if self.plugin_buffers().any(|(kind, modified)| {
                     modified
                         && !self
@@ -692,14 +700,14 @@ impl Session {
                 self.emit_event("reload", json!({"generation":self.generation}))
                     .context("reload hook failed after installing the configuration")?;
                 resource_refresh?;
-                if self.client_state.message.is_empty() {
-                    self.client_state.message = "user plugins reloaded".into();
+                if self.client_state.status.is_empty() {
+                    self.client_state.status = "user plugins reloaded".into();
                 }
                 if self.client_state.current_operation.is_some() {
-                    let message = std::mem::take(&mut self.client_state.message);
+                    let status = std::mem::take(&mut self.client_state.status);
                     self.client_state
                         .operation_outcome
-                        .get_or_insert(zess_protocol::CommandOutcome::Message { message });
+                        .get_or_insert_with(|| zess_protocol::CommandOutcome::from_status(status));
                 }
             }
             EditorCommand::BrowserOpenSource => {
@@ -753,7 +761,7 @@ impl Session {
                 CommandOutput::Value(value) => {
                     self.cancel_text_command(owner);
                     if !value.is_null() {
-                        self.client_state.message = value.to_string();
+                        self.client_state.status = value.to_string().into();
                     }
                     false
                 }

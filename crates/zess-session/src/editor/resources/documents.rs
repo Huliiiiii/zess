@@ -359,8 +359,8 @@ impl Session {
         let document = match result {
             Ok(document) => Some(document),
             Err(error) => {
-                output.requests.push(HostRequest::Message {
-                    text: format!("{error:#}"),
+                output.requests.push(HostRequest::Error {
+                    error: zess_error::ErrorReport::capture(&error),
                 });
                 None
             }
@@ -395,7 +395,7 @@ impl Session {
                 GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary)
             }
             Err(error) => GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed {
-                message: format!("{error:#}"),
+                error: zess_error::ErrorReport::capture(&error),
             }),
         };
         if let Some(outcome) = self.validate_symbol_navigation(id, generation, outcome) {
@@ -567,9 +567,7 @@ impl Session {
                 };
                 let result = match services.poll_query(pending.handle) {
                     Ok(zess_services::QueryPoll::Pending) => continue,
-                    Ok(zess_services::QueryPoll::Ready(result)) => {
-                        result.map_err(anyhow::Error::msg)
-                    }
+                    Ok(zess_services::QueryPoll::Ready(result)) => result,
                     Err(error) => Err(error),
                 };
                 completed.push((id, page.pending_source.take().unwrap(), result));

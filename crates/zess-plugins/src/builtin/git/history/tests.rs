@@ -93,9 +93,12 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
                             deletions: None,
                         }],
                         path_warning: Some("Skipped 1 Git entry with a non-UTF-8 path".into()),
-                        line_count_error: Some("counts unavailable".into()),
+                        line_count_error: Some(
+                            anyhow::Error::new(std::io::Error::other("storage offline"))
+                                .context("counts unavailable"),
+                        ),
                     }),
-                    totals: ChangeTotals::Failed("counts unavailable".into()),
+                    totals: ChangeTotals::Unavailable,
                 }),
                 ..HistoryPreview::default()
             },
@@ -130,7 +133,7 @@ fn opening_a_commit_reuses_only_its_own_published_files() {
     );
     assert_eq!(
         display.status["error"],
-        "git.commit-files: counts unavailable"
+        "git.commit-files: counts unavailable: storage offline"
     );
 
     input.event = "open".into();

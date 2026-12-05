@@ -6,6 +6,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Case, Filter, Query};
 use zess_plugin::{BindingCatalog, CommandCount, KeyScopeId, ModeId};
+use zess_protocol::SessionStatus;
 use zess_ui::{
     DisplayCell, DisplayRow, Frame, MouseEvent, Span, TextStyle, fit_matches, fitting_prefix,
 };
@@ -655,7 +656,7 @@ pub fn run_session_manager(
                 &frame,
                 width,
                 height,
-                notice.as_deref(),
+                notice.as_ref(),
                 &mut presented,
             )?;
             previous = Some(frame);
@@ -672,7 +673,7 @@ pub fn run_session_manager(
         match layer.event(event, &mut clicks, width, height, scroll_lines) {
             Ok(SessionMenuAction::Continue) => {}
             Ok(action) => return Ok(action),
-            Err(error) => notice = Some(format!("{error:#}")),
+            Err(error) => notice = Some(SessionStatus::from_error(&error)),
         }
     }
 }

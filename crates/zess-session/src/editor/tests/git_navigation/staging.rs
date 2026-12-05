@@ -85,7 +85,7 @@ fn opening_an_index_comparison_source_resolves_its_line_in_the_worktree() {
     assert_eq!(
         session.begin_operation("open-deleted-source", &action),
         Some(CommandOutcome::Failed {
-            message: "Git source file no longer exists".into(),
+            error: zess_error::ErrorReport::message("Git source file no longer exists"),
         })
     );
     assert_eq!(session.snapshot().buffers, before);
@@ -218,7 +218,7 @@ fn staging_requires_the_invoked_selection_to_match_the_current_git_status() {
     });
     let outcome = session.begin_operation("stage-stale", &stale);
     assert!(
-        matches!(outcome, Some(CommandOutcome::Failed { ref message })
+        matches!(outcome, Some(CommandOutcome::Failed { error: zess_error::ErrorReport { ref message, .. } })
             if message == "Git status changed; select the files again"),
         "{outcome:?}"
     );
@@ -293,7 +293,7 @@ fn selected_diff_row(session: &mut Session, content: &str) {
 fn finish_patch(session: &mut Session) {
     wait_until(session, |session| session.client_state.git_patch.is_none());
     settle(session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
 }
 
 #[test]
@@ -480,7 +480,7 @@ fn a_failed_index_update_leaves_the_diff_available_for_retry() {
     });
     settle(&mut session);
     assert_eq!(
-        session.client_state.message,
+        session.client_state.status.to_string(),
         format!(
             "git apply: fatal: Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",
             fixture.0.join(".git/index.lock").display()
@@ -885,8 +885,8 @@ fn staged_source_navigation_waits_while_the_unstaged_pane_is_loading() {
         assert_eq!(session.client_state.focus, staged);
         assert!(session.client_state.views.child(staged).is_none());
         assert_eq!(
-            session.client_state.message,
-            "error: wait for Git previews to finish loading"
+            session.client_state.status.to_string(),
+            "wait for Git previews to finish loading"
         );
     }
 }

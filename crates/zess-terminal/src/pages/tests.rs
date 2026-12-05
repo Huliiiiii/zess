@@ -682,6 +682,8 @@ fn a_superseded_filter_response_cannot_replace_the_current_rows_or_selection() {
 
 #[test]
 fn settled_empty_find_rows_clear_the_preview_after_a_superseded_clear() {
+    use zess_protocol::resource::PageMetadata;
+
     let mut pages = Pages::default();
     pages.resize(60, 8);
     pages.command("files", 1);
@@ -737,6 +739,12 @@ fn settled_empty_find_rows_clear_the_preview_after_a_superseded_clear() {
     assert!(rendered(&mut pages).contains("original preview"));
 
     let mut loading = rows(id, current, &[]);
+    loading.metadata = Some(PageMetadata {
+        view_id: 12,
+        buffer_id: 7,
+        options: json!({}),
+        cache_policy: PageCachePolicy::FileTree,
+    });
     loading.output.display.as_mut().unwrap().loading = true;
     pages.apply(loading);
     assert!(rendered(&mut pages).contains("original preview"));

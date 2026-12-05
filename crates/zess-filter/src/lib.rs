@@ -26,6 +26,38 @@ pub struct Query {
     pub text: String,
 }
 
+#[derive(Debug)]
+pub enum CompileError {
+    Glob(globset::Error),
+    Regex(regex::Error),
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Glob(error) => write!(formatter, "Invalid glob: {error}"),
+            Self::Regex(error) => {
+                let message = error.to_string();
+                let reason = message.lines().last().unwrap_or(&message);
+                write!(
+                    formatter,
+                    "Invalid regex: {}",
+                    reason.trim_start_matches("error: ")
+                )
+            }
+        }
+    }
+}
+
+impl Error for CompileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Glob(error) => Some(error),
+            Self::Regex(error) => Some(error),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Filter {
     query: Query,
@@ -75,7 +107,7 @@ impl Filter {
                     matcher: GlobBuilder::new(&pattern)
                         .literal_separator(true)
                         .build()
-                        .map_err(|error| CompileError(format!("Invalid glob: {error}")))?
+                        .map_err(CompileError::Glob)?
                         .compile_matcher(),
                     case,
                 }
@@ -84,14 +116,7 @@ impl Filter {
                 RegexBuilder::new(pattern)
                     .case_insensitive(matches!(case, Case::Insensitive))
                     .build()
-                    .map_err(|error| {
-                        let message = error.to_string();
-                        let reason = message.lines().last().unwrap_or(&message);
-                        CompileError(format!(
-                            "Invalid regex: {}",
-                            reason.trim_start_matches("error: ")
-                        ))
-                    })?,
+                    .map_err(CompileError::Regex)?,
             ),
             QueryKind::Plain => Matcher::Substring {
                 text: match case {
@@ -203,14 +228,3 @@ impl Default for Filter {
         }
     }
 }
-
-#[derive(Debug)]
-pub struct CompileError(String);
-
-impl fmt::Display for CompileError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl Error for CompileError {}

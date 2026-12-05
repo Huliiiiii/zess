@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 zess-build.workspace = true
 anyhow.workspace = true
+zess-error.workspace = true
 crossterm = { workspace = true, features = ["event-stream", "osc52"] }
 futures-core = "0.3.34"
 serde_json.workspace = true

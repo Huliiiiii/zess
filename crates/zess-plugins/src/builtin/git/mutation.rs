@@ -111,7 +111,11 @@ impl RunningMutation {
                         .push(HostRequest::Message { text: text.into() });
                 }
             }
-            Err(message) => operation_failed(operation_id, message.clone(), &mut output),
+            Err(error) => operation_failed(
+                operation_id,
+                zess_error::ErrorReport::capture(error),
+                &mut output,
+            ),
         }
         Some(output)
     }
@@ -156,7 +160,7 @@ impl MutationState {
         let Self::Idle { epoch } = self else {
             operation_failed(
                 operation_id,
-                "Git status changed; retry the file operation".into(),
+                zess_error::ErrorReport::message("Git status changed; retry the file operation"),
                 output,
             );
             return;
@@ -172,7 +176,11 @@ impl MutationState {
                     },
                 }
             }
-            Err(error) => operation_failed(operation_id, format!("{error:#}"), output),
+            Err(error) => operation_failed(
+                operation_id,
+                zess_error::ErrorReport::capture(&error),
+                output,
+            ),
         }
     }
 
@@ -484,7 +492,11 @@ impl MutationIntent {
                     operation_id,
                 });
             }
-            Err(error) => operation_failed(operation_id, format!("{error:#}"), output),
+            Err(error) => operation_failed(
+                operation_id,
+                zess_error::ErrorReport::capture(&error),
+                output,
+            ),
         }
     }
 
@@ -505,7 +517,9 @@ impl MutationIntent {
         if !matches!(model.result, LoadResult::Ready) {
             operation_failed(
                 operation_id,
-                "Cannot change files while Git status is unavailable".into(),
+                zess_error::ErrorReport::message(
+                    "Cannot change files while Git status is unavailable",
+                ),
                 output,
             );
             return;
@@ -534,12 +548,20 @@ impl MutationIntent {
                             .mutation
                             .start_files(services, request, operation_id, output);
                     }
-                    Err(error) => operation_failed(operation_id, format!("{error:#}"), output),
+                    Err(error) => operation_failed(
+                        operation_id,
+                        zess_error::ErrorReport::capture(&error),
+                        output,
+                    ),
                 }
             }
             SelectedMutation::Ignore(request) => {
                 if let Err(error) = ensure_paths_available(&request.paths, &model.entries) {
-                    operation_failed(operation_id, format!("{error:#}"), output);
+                    operation_failed(
+                        operation_id,
+                        zess_error::ErrorReport::capture(&error),
+                        output,
+                    );
                     return;
                 }
                 let operation = MutationOperation::Ignore(request.destination);
@@ -585,7 +607,7 @@ impl MutationIntent {
         } else {
             operation_failed(
                 pending.operation_id,
-                "Git status changed; retry the file operation".into(),
+                zess_error::ErrorReport::message("Git status changed; retry the file operation"),
                 output,
             );
         }

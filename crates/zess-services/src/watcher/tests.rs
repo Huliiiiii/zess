@@ -131,13 +131,13 @@ fn replacement_watches_are_installed_before_previous_leases_are_released() {
     query.signal.invalidate();
     services.poll_changes().unwrap();
     let registration = query.registration();
-    assert_eq!(registration.ready(), Ok(false));
+    assert!(matches!(registration.ready(), Ok(false)));
     assert_eq!(listeners(&query), previous);
     assert_eq!(services.queries.watched_paths(), watched);
 
     drop(gate);
     services.wait_for_registration(&query).unwrap();
-    assert_eq!(registration.ready(), Ok(true));
+    assert!(matches!(registration.ready(), Ok(true)));
     assert_ne!(listeners(&query), previous);
     assert_eq!(services.queries.watched_paths(), watched);
 }

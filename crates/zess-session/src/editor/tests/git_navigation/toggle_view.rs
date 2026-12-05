@@ -10,7 +10,7 @@ fn toggle_uses_the_configured_flat_view_as_its_starting_point() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("git").unwrap();
     settle(&mut session);
     let source = session.client_state.focus;
@@ -111,7 +111,7 @@ fn commit_files_view_switches_between_tree_and_flat() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("git").unwrap();
     settle(&mut session);
     for key in ["C-w", "2", "Enter"] {

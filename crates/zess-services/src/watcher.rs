@@ -5,8 +5,9 @@ use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
+use zess_error::SharedError;
 use zess_git::ignore::IgnoreFiles;
 use zess_git::{DiffSource, DiffTarget};
 use zess_platform::{FileSystem, WatchBackend, WatchEvent, WatchEventKind, WatchHandle};
@@ -192,7 +193,7 @@ impl Query {
     pub(crate) fn cache_is_current(&self, registration: &Arc<Registration>) -> bool {
         let binding = self.binding.lock().unwrap();
         Arc::ptr_eq(&binding.registration, registration)
-            && registration.ready() == Ok(true)
+            && matches!(registration.ready(), Ok(true))
             && matches!(
                 *self.signal.invalidation.lock().unwrap(),
                 Invalidation::Clean
@@ -209,7 +210,7 @@ pub(crate) struct Registration(Mutex<RegistrationState>);
 enum RegistrationState {
     Pending,
     Ready,
-    Failed(String),
+    Failed(SharedError),
 }
 
 impl Registration {
@@ -217,7 +218,7 @@ impl Registration {
         Self(Mutex::new(RegistrationState::Pending))
     }
 
-    pub(crate) fn ready(&self) -> Result<bool, String> {
+    pub(crate) fn ready(&self) -> Result<bool, SharedError> {
         match &*self.0.lock().unwrap() {
             RegistrationState::Pending => Ok(false),
             RegistrationState::Ready => Ok(true),
@@ -274,7 +275,7 @@ impl RegistrationAttempt {
         }
     }
 
-    fn publish(self, result: Result<Vec<WatchLease>, String>) -> Result<(), String> {
+    fn publish(self, result: Result<Vec<WatchLease>>) -> Result<(), SharedError> {
         let Some(query) = self.query.upgrade() else {
             return Ok(());
         };
@@ -295,6 +296,7 @@ impl RegistrationAttempt {
                 Ok(())
             }
             Err(error) => {
+                let error = SharedError::from(error);
                 *self.registration.0.lock().unwrap() = RegistrationState::Failed(error.clone());
                 Err(error)
             }
@@ -309,7 +311,7 @@ enum Preparation {
     WaitingQueue(RegistrationAttempt),
     Running {
         attempt: RegistrationAttempt,
-        job: Job<Result<Vec<WatchLease>, String>>,
+        job: Job<Result<Vec<WatchLease>>>,
     },
 }
 
@@ -359,8 +361,8 @@ pub(crate) struct Queries {
     registry: Arc<Mutex<WatchRegistry>>,
     pending: VecDeque<RegistrationAttempt>,
     preparation: Preparation,
-    errors: VecDeque<String>,
-    backend_error: Arc<Mutex<Option<String>>>,
+    errors: VecDeque<SharedError>,
+    backend_error: Arc<Mutex<Option<anyhow::Error>>>,
     watched_paths: Arc<AtomicUsize>,
 }
 
@@ -422,9 +424,9 @@ impl Queries {
             let result = match job.result.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("watch preparation stopped without a result".into()))
-                }
+                Err(error @ TryRecvError::Disconnected) => Some(Err(
+                    anyhow!(error).context("watch preparation stopped without a result")
+                )),
             };
             let Some(result) = result else {
                 return;
@@ -463,7 +465,7 @@ impl Queries {
                 Ok(Some(job)) => Preparation::Running { attempt, job },
                 Ok(None) => Preparation::WaitingQueue(attempt),
                 Err(error) => {
-                    if let Err(error) = attempt.publish(Err(format!("{error:#}"))) {
+                    if let Err(error) = attempt.publish(Err(error)) {
                         self.errors.push_back(error);
                     }
                     Preparation::Idle
@@ -475,7 +477,7 @@ impl Queries {
 
     pub(crate) fn refresh(&mut self, query: &Arc<Query>) -> bool {
         let mut binding = query.binding.lock().unwrap();
-        if binding.registration.ready() == Ok(false)
+        if matches!(binding.registration.ready(), Ok(false))
             || binding
                 .last_invalidation
                 .is_some_and(|last| last.elapsed() < INVALIDATION_INTERVAL)
@@ -516,11 +518,9 @@ impl Queries {
         let error = self
             .errors
             .pop_front()
+            .map(anyhow::Error::from)
             .or_else(|| self.backend_error.lock().unwrap().take());
-        (
-            changed,
-            error.map_or(Ok(()), |error| Err(anyhow::anyhow!(error))),
-        )
+        (changed, error.map_or(Ok(()), Err))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -637,7 +637,7 @@ impl Drop for WatchLease {
 #[derive(Default)]
 struct WatchRegistry {
     entries: HashMap<WatchSpec, Weak<PhysicalWatch>>,
-    error: Arc<Mutex<Option<String>>>,
+    error: Arc<Mutex<Option<anyhow::Error>>>,
     next_listener: u64,
     watched_paths: Arc<AtomicUsize>,
 }
@@ -696,10 +696,11 @@ impl WatchRegistry {
                             }
                             Err(cause) => {
                                 changed_inode.store(true, Ordering::Relaxed);
-                                *error.lock().unwrap() = Some(format!(
-                                    "filesystem watcher failed for {}: {cause}",
+                                let failure = cause.context(format!(
+                                    "filesystem watcher failed for {}",
                                     path.display()
                                 ));
+                                *error.lock().unwrap() = Some(failure);
                                 for listener in listeners.values() {
                                     if let Some(signal) = listener.signal.upgrade() {
                                         signal.invalidate();

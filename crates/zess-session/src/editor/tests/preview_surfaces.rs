@@ -167,7 +167,7 @@ register-command "mixed" 'workspace "Show a surface and an interactive preview"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     let source = session.client_state.focus;
     session.command("mixed").unwrap();
     let interactive = session.client_state.focus;

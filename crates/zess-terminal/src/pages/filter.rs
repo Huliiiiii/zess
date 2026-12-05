@@ -132,8 +132,8 @@ impl Pages {
         let query = filter.map_or_else(Query::default, filter_query);
         match Filter::compile(&query, self.filter_case()) {
             Ok(filter) => self.set_filter(filter),
-            Err(error) => self.effects.push(HostRequest::Message {
-                text: error.to_string(),
+            Err(error) => self.effects.push(HostRequest::Error {
+                error: zess_error::ErrorReport::from_error(&error),
             }),
         }
     }

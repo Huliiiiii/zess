@@ -227,8 +227,8 @@ impl Statuslines {
     pub(crate) fn receive(
         &mut self,
         id: u64,
-        result: Result<StatusLine, String>,
-    ) -> Result<bool, String> {
+        result: Result<StatusLine, zess_error::ErrorReport>,
+    ) -> Result<bool, zess_error::ErrorReport> {
         let Some(entry) = self.entries.values_mut().find(|entry| {
             entry
                 .in_flight

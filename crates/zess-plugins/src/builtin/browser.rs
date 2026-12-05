@@ -52,7 +52,7 @@ impl Task {
             QueryPoll::Pending => Ok(None),
             QueryPoll::Ready(result) => {
                 self.handle = None;
-                result.map(Some).map_err(anyhow::Error::msg)
+                result.map(Some)
             }
         }
     }

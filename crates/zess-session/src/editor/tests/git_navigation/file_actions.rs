@@ -222,9 +222,9 @@ fn directories_and_deleted_files_keep_their_paths_without_fabricating_contents()
     );
     assert!(yank_operation(&mut session, "yank-content").is_empty());
     assert!(
-        session.client_state.message.contains("read "),
+        session.client_state.status.to_string().contains("read "),
         "{}",
-        session.client_state.message
+        session.client_state.status
     );
 }
 
@@ -246,7 +246,7 @@ fn historical_yanks_do_not_read_a_worktree_replacement_for_a_deleted_file() {
         [] as [std::string::String; 0]
     );
     assert_eq!(
-        session.client_state.message,
+        session.client_state.status.to_string(),
         "This file does not exist in this commit"
     );
     let diff = yank_operation(&mut session, "yank-diff");

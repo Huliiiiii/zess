@@ -89,7 +89,7 @@ fn ignore_keys_apply_to_the_selected_directory_and_refresh_the_tree() {
         assert_eq!(session.client_state.key_sequence.keys(), ["i"]);
         session.input(key);
         settle(&mut session);
-        assert_eq!(session.client_state.message, message);
+        assert_eq!(session.client_state.status.message, message);
         let mut expected = before;
         expected.extend_from_slice(b"/build\\ cache/\n");
         assert_eq!(fs::read(fixture.0.join(destination)).unwrap(), expected);

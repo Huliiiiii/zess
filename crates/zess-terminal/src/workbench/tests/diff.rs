@@ -2526,7 +2526,7 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
         second.1,
         ResourceUpdateKind::GitComparison(GitComparisonOutcome::Unavailable(
             GitComparisonUnavailable::Failed {
-                message: "The source has changed".into(),
+                error: zess_error::ErrorReport::message("The source has changed"),
             },
         )),
         Vec::new(),
@@ -4677,7 +4677,7 @@ fn a_mapped_range_with_an_unresolved_row_cannot_be_staged() {
     let effects = command(&mut workbench, &state, "diff.apply-selection");
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Notice(message)] if message == "selected row has no reliable original patch mapping"
+        [Effect::Error(error)] if error.message == "selected row has no reliable original patch mapping"
     ));
 }
 
@@ -4793,7 +4793,7 @@ fn a_binary_diff_has_no_text_selection_or_source_jump() {
     let effects = command(&mut workbench, &state, "diff.edit-source");
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Notice(message)] if message == "this diff has no selected source line"
+        [Effect::Error(error)] if error.message == "this diff has no selected source line"
     ));
     assert!(workbench.pages.take_requests().is_empty());
 }

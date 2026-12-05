@@ -94,6 +94,10 @@ pub enum HostRequest {
     Message {
         text: String,
     },
+    Error {
+        #[serde(flatten)]
+        error: zess_error::ErrorReport,
+    },
     Yank {
         values: Vec<String>,
         #[serde(default)]

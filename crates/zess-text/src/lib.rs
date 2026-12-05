@@ -2278,7 +2278,7 @@ impl TextBuffer {
         }
     }
 
-    pub fn syntax_error(&self) -> Option<&str> {
+    pub fn syntax_error(&self) -> Option<&zess_error::SharedError> {
         self.language.as_ref().and_then(LanguageAttachment::error)
     }
 

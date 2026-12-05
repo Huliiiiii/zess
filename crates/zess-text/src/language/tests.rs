@@ -34,8 +34,8 @@ impl SyntaxProvider for UnavailableSyntax {
         false
     }
 
-    fn parse(&self, _rope: &Rope, _language: Language) -> Result<Syntax, String> {
-        Err("syntax resources unavailable from provider".into())
+    fn parse(&self, _rope: &Rope, _language: Language) -> Result<Syntax> {
+        Err(anyhow!("syntax resources unavailable from provider"))
     }
 
     fn update(
@@ -44,7 +44,7 @@ impl SyntaxProvider for UnavailableSyntax {
         _old: &Rope,
         _new: &Rope,
         _changes: &ChangeSet,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         unreachable!()
     }
 
@@ -86,16 +86,14 @@ struct ControlledSyntax {
 }
 
 impl ControlledSyntax {
-    fn pause(&self, rope: &Rope) -> Result<(), String> {
+    fn pause(&self, rope: &Rope) -> Result<()> {
         assert_ne!(thread::current().id(), self.caller);
-        self.started
-            .send(rope.to_string())
-            .map_err(|error| error.to_string())?;
+        self.started.send(rope.to_string())?;
         self.resume
             .lock()
             .unwrap()
             .recv_timeout(Duration::from_secs(5))
-            .map_err(|error| error.to_string())
+            .context("wait to resume syntax parsing")
     }
 }
 
@@ -116,7 +114,7 @@ impl SyntaxProvider for ControlledSyntax {
         self.catalog.has_outline(language)
     }
 
-    fn parse(&self, rope: &Rope, language: Language) -> Result<Syntax, String> {
+    fn parse(&self, rope: &Rope, language: Language) -> Result<Syntax> {
         self.pause(rope)?;
         self.catalog.parse(rope, language)
     }
@@ -127,7 +125,7 @@ impl SyntaxProvider for ControlledSyntax {
         old: &Rope,
         new: &Rope,
         changes: &ChangeSet,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         self.pause(new)?;
         self.catalog.update(syntax, old, new, changes)
     }
@@ -242,8 +240,8 @@ fn previews_use_the_supplied_language_catalog_and_report_its_missing_resources()
         std::thread::yield_now();
     }
     assert_eq!(
-        buffer.syntax_error(),
-        Some("syntax resources unavailable from provider")
+        buffer.syntax_error().unwrap().to_string(),
+        "syntax resources unavailable from provider"
     );
     assert_eq!(buffer.text(), "print(1)\n");
 }

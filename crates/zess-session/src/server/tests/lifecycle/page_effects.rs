@@ -516,7 +516,7 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
         matches!(
             stale,
             OperationResult::Completed {
-                outcome: CommandOutcome::Failed { ref message },
+                outcome: CommandOutcome::Failed { error: zess_error::ErrorReport { ref message, .. } },
                 ..
             } if message == "Git status changed; select the files again"
         ),
@@ -750,7 +750,7 @@ fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged(
         );
         assert!(matches!(
             comparison(&mut client, DiffSide::Unstaged, 3, "file:missing.dat", "missing.dat"),
-            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed { message })
+            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed { error: zess_error::ErrorReport { message, .. } })
                 if !message.is_empty()
         ));
         client.detach();
@@ -1256,7 +1256,7 @@ fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
     };
     client.command(2, submit(expired.clone()));
     assert!(matches!(client.result(2), OperationResult::Completed {
-        outcome: CommandOutcome::Failed { message }, ..
+        outcome: CommandOutcome::Failed { error: zess_error::ErrorReport { message, .. } }, ..
     } if message.contains("confirmation expired")));
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
 
@@ -1265,7 +1265,7 @@ fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
     assert_eq!(fresh_purpose, purpose);
     client.command(4, submit(expired));
     assert!(matches!(client.result(4), OperationResult::Completed {
-        outcome: CommandOutcome::Failed { message }, ..
+        outcome: CommandOutcome::Failed { error: zess_error::ErrorReport { message, .. } }, ..
     } if message.contains("confirmation expired")));
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
 

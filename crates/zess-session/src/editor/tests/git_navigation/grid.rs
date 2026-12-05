@@ -117,7 +117,7 @@ fn invalid_alignment_keeps_the_builtin_configuration_at_startup() {
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert_eq!(
-        session.client_state.message,
+        session.client_state.status.to_string(),
         "reload failed: view options for git: stats-alignment must be \"none\", \"consecutive\", or \"all\""
     );
     session.command("git").unwrap();

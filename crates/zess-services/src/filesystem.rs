@@ -67,12 +67,10 @@ impl FileOperation {
     }
 }
 
-#[derive(serde::Serialize)]
 pub struct AppliedOperations {
     pub applied: Vec<FileOperation>,
     pub remaining: Vec<FileOperation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<anyhow::Error>,
 }
 
 #[derive(Clone, Copy)]
@@ -279,7 +277,7 @@ impl Workspace {
         let metadata = self
             .filesystem
             .metadata(&path)
-            .context("cannot inspect preview path")?;
+            .with_context(|| format!("cannot inspect preview path {}", path.display()))?;
 
         if metadata.is_dir() {
             return self.read_directory(relative, cancellation);
@@ -288,7 +286,7 @@ impl Workspace {
         let mut file = self
             .filesystem
             .open_read(&path)
-            .context("cannot open preview file")?;
+            .with_context(|| format!("cannot open preview file {}", path.display()))?;
         let mut bytes = Vec::with_capacity(
             usize::try_from(metadata.len())
                 .unwrap_or(usize::MAX)
@@ -302,7 +300,7 @@ impl Workspace {
             let limit = chunk.len().min(PREVIEW_LIMIT - bytes.len());
             let read = file
                 .read(&mut chunk[..limit])
-                .context("cannot read preview file")?;
+                .with_context(|| format!("cannot read preview file {}", path.display()))?;
 
             if read == 0 {
                 break;
@@ -325,7 +323,11 @@ impl Workspace {
     }
 
     fn read_directory(&self, relative: &str, cancellation: &Cancellation) -> Result<Snapshot> {
-        let path = self.filesystem.canonicalize(&self.path(relative)?)?;
+        let path = self.path(relative)?;
+        let path = self
+            .filesystem
+            .canonicalize(&path)
+            .with_context(|| format!("cannot resolve directory {}", path.display()))?;
         let mut visible = HashSet::new();
 
         cancellation.check()?;
@@ -347,7 +349,7 @@ impl Workspace {
                     }),
                 },
             )
-            .context("cannot read directory ignore rules")?
+            .with_context(|| format!("cannot read ignore rules for {}", path.display()))?
         {
             cancellation.check()?;
             visible.insert(path);
@@ -361,7 +363,7 @@ impl Workspace {
         for entry in self
             .filesystem
             .read_dir(&path)
-            .context("cannot list directory")?
+            .with_context(|| format!("cannot list directory {}", path.display()))?
         {
             cancellation.check()?;
 
@@ -369,7 +371,13 @@ impl Workspace {
                 skipped += 1;
                 continue;
             };
-            let metadata = self.filesystem.symlink_metadata(&entry.path())?;
+            let entry_path = entry.path();
+            let metadata = self
+                .filesystem
+                .symlink_metadata(&entry_path)
+                .with_context(|| {
+                    format!("cannot inspect directory entry {}", entry_path.display())
+                })?;
             let kind = if metadata.is_dir() {
                 DirectoryEntryKind::Directory
             } else if metadata.is_symlink() {
@@ -381,7 +389,7 @@ impl Workspace {
                 name,
                 kind,
                 size: metadata.len(),
-                ignored: !visible.contains(&entry.path()),
+                ignored: !visible.contains(&entry_path),
             });
         }
 

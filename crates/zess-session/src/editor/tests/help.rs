@@ -46,7 +46,7 @@ map-key "text" "normal" "F6" "focus-left-alias"
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("help").unwrap();
     let rows = &session.client_state.views[&session.client_state.focus]
         .location
@@ -70,7 +70,7 @@ map-key "git" "normal" "F6" "git.files.toggle-layout"
 "#,
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
 
     let mut catalog = session.binding_catalog();
     assert_eq!(
@@ -175,7 +175,7 @@ unmap-key "git" "select" (list "space" "/")
 "#,
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     let keymap = session.binding_catalog().bind_keymap(&session.identities);
     let scopes = &["global", "data", "git"];
     let keys = vec!["space".into(), "/".into()];
@@ -517,7 +517,7 @@ map-key "files" "normal" "z" "files.rename"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.resize(120, 100);
     session.command("files").unwrap();
     session.input("?");
@@ -542,7 +542,7 @@ map-key "files" "normal" "b" "files.rename"
     )
     .unwrap();
     session.command("config-reload").unwrap();
-    assert_eq!(session.generation, 2, "{}", session.client_state.message);
+    assert_eq!(session.generation, 2, "{}", session.client_state.status);
     assert_eq!(session.client_state.focus, pinned);
     let view = view_snapshot(&mut session, pinned);
     let rows = item_rows(&view.content);
@@ -575,7 +575,7 @@ map-modal "project/custom" "z" "files.rename"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.resize(120, 100);
     session.command("files").unwrap();
     session.command("custom-scope").unwrap();
@@ -672,8 +672,8 @@ fn empty_and_unmatched_commands_do_not_execute_a_candidate() {
     }
     session.input("Enter");
     assert_eq!(
-        session.client_state.message,
-        "error: unknown command: zzzzzzzz"
+        session.client_state.status.to_string(),
+        "unknown command: zzzzzzzz"
     );
     assert!(session.client_state.help.is_none());
 }
@@ -707,8 +707,8 @@ fn command_arguments_are_submitted_without_completion() {
     }
     session.input("Enter");
     assert_eq!(
-        session.client_state.message,
-        "error: unknown language \"unknown-language\""
+        session.client_state.status.to_string(),
+        "unknown language \"unknown-language\""
     );
 }
 
@@ -722,7 +722,7 @@ register-command-alias "dialect" "set-language"
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.input(":");
     session.input("语");
     assert_eq!(session.command_candidates("语").len(), 1);

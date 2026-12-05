@@ -16,6 +16,8 @@ use zess_protocol::bindings::{
 };
 use zess_ui::{CursorShape, Frame, MouseEvent, MouseKind};
 
+use crate::terminal_frame::{clip_to_width, sanitize};
+
 pub(crate) mod filter;
 mod help;
 #[cfg(test)]

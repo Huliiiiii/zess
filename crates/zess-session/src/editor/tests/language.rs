@@ -102,7 +102,7 @@ fn plain_text_sessions_remain_editable_when_the_syntax_runtime_is_invalid() {
     }
     let text = session.document(buffer).unwrap();
     assert_eq!(
-        text.syntax_error(),
+        text.syntax_error().map(ToString::to_string).as_deref(),
         Some("ZESS_RUNTIME must name a directory")
     );
     assert_eq!(text.text(), "!plain text");
@@ -143,7 +143,7 @@ fn invalid_user_language_settings_report_the_error_and_keep_builtin_languages() 
     let path = workspace.join("main.rs");
     fs::write(&path, "fn main() {}\n").unwrap();
     let mut session = Session::new(workspace, &[path], None).unwrap();
-    let message = &session.client_state.message;
+    let message = session.client_state.status.to_string();
     assert!(message.contains("config/zess/languages.toml"), "{message}");
     assert!(message.contains("invalid type: integer"), "{message}");
     let buffer = session.snapshot().workspace.current.unwrap();
@@ -161,17 +161,17 @@ fn language_command_shows_and_changes_the_current_language() {
     let mut session = fixture.session(&[path]);
 
     session.command("set-language").unwrap();
-    assert_eq!(session.client_state.message, "rust");
+    assert_eq!(session.client_state.status.message, "rust");
     session.command("lang wisp").unwrap();
     session.command("set-language").unwrap();
-    assert_eq!(session.client_state.message, "wisp");
+    assert_eq!(session.client_state.status.message, "wisp");
     let error = session.command("lang unknown-language").unwrap_err();
     assert_eq!(error.to_string(), "unknown language \"unknown-language\"");
     session.command("lang").unwrap();
-    assert_eq!(session.client_state.message, "wisp");
+    assert_eq!(session.client_state.status.message, "wisp");
     session.command("set-language text").unwrap();
     session.command("lang").unwrap();
-    assert_eq!(session.client_state.message, "text");
+    assert_eq!(session.client_state.status.message, "text");
 }
 
 #[test]
@@ -205,10 +205,10 @@ fn script_actions_use_the_language_command() {
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("choose-language rust").unwrap();
     session.command("lang").unwrap();
-    assert_eq!(session.client_state.message, "rust");
+    assert_eq!(session.client_state.status.message, "rust");
 }
 
 #[test]
@@ -275,7 +275,7 @@ register-command-alias "choose" "choose-language"
     );
     assert_eq!(session.client_state.focus, focused);
     session.command("lang").unwrap();
-    assert_eq!(session.client_state.message, "text");
+    assert_eq!(session.client_state.status.message, "text");
 
     session.focus_view(view_id).unwrap();
     session.command("new").unwrap();
@@ -284,7 +284,7 @@ register-command-alias "choose" "choose-language"
         Some(CommandOutcome::Failed { .. })
     ));
     session.command("lang").unwrap();
-    assert_eq!(session.client_state.message, "text");
+    assert_eq!(session.client_state.status.message, "text");
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn language_command_supports_read_only_text_and_rejects_non_text_buffers() {
     );
     session.command("lang rust").unwrap();
     session.command("lang").unwrap();
-    assert_eq!(session.client_state.message, "rust");
+    assert_eq!(session.client_state.status.message, "rust");
 
     session.buffers.insert(
         buffer,

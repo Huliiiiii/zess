@@ -469,7 +469,7 @@ impl Server {
             match self.transport.messages.try_recv() {
                 Ok(Event::Started(process)) => self.transport.process = Some(process),
                 Ok(Event::Message(message)) => self.message(message, responses)?,
-                Ok(Event::Failed(message)) => bail!("{message}"),
+                Ok(Event::Failed(error)) => return Err(error),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => bail!("language server closed its transport"),
             }
@@ -484,13 +484,14 @@ impl Server {
 
     pub(super) fn poll(&mut self, now: Instant, responses: &mut Vec<Response>) -> Result<bool> {
         if let Err(error) = self.receive(now, responses) {
+            let error = zess_error::SharedError::from(error);
             for (_, (pending, _)) in self.requests.drain() {
                 responses.push(Response {
                     pending,
-                    result: Err(anyhow::anyhow!("{error}")),
+                    result: Err(error.clone().into()),
                 });
             }
-            return Err(error);
+            return Err(error.into());
         }
         let expired = self
             .requests

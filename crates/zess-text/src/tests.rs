@@ -2130,7 +2130,7 @@ fn missing_runtime_keeps_text_editable() {
             effect
                 .message
                 .unwrap()
-                .contains(buffer.syntax_error().unwrap())
+                .contains(&buffer.syntax_error().unwrap().to_string())
         );
         buffer.execute(1, TextCommand::Insert).unwrap();
         for ch in "hello".chars() {

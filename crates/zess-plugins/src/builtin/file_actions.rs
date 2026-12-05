@@ -132,7 +132,7 @@ impl Yanks {
         let result = match yank.advance(services) {
             Ok(Some(values)) => Ok(values),
             Ok(None) => return None,
-            Err(error) => Err(format!("{error:#}")),
+            Err(error) => Err(zess_error::ErrorReport::capture(&error)),
         };
         let Yank {
             operation_id,
@@ -145,7 +145,7 @@ impl Yanks {
                 operation_id,
                 result: match result {
                     Ok(values) => OperationResult::Yanked { values, register },
-                    Err(message) => OperationResult::Failed { message },
+                    Err(error) => OperationResult::Failed { error },
                 },
             });
         } else {
@@ -154,7 +154,7 @@ impl Yanks {
                     values,
                     register: Some(register),
                 },
-                Err(text) => HostRequest::Message { text },
+                Err(error) => HostRequest::Error { error },
             });
         }
         Some(output)
@@ -267,7 +267,7 @@ impl Yank {
                 } => {
                     let value = match task.poll()? {
                         Some(QueryResult::FileRead { file }) => match file {
-                            FileRead::Missing { message } => bail!(message),
+                            FileRead::Missing { error } => return Err(error),
                             FileRead::Present { text, .. } => {
                                 ensure!(!text.contains('\0'), "Cannot yank binary file contents");
                                 text

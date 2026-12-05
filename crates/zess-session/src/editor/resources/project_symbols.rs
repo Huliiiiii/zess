@@ -47,7 +47,7 @@ impl Session {
                     }
                     let symbols = text.outline();
                     if let Some(error) = text.syntax_error() {
-                        anyhow::bail!("{error}");
+                        return Err(error.clone().into());
                     }
                     Ok(symbols)
                 })?;
@@ -74,7 +74,7 @@ impl Session {
             let symbols = match result {
                 Ok(symbols) => symbols,
                 Err(error) => {
-                    resources.publish_error(id, 0, error);
+                    resources.publish_error(id, 0, &error);
                     continue;
                 }
             };

@@ -1188,7 +1188,7 @@ fn write_quit_closes_its_pane_after_earlier_saves_fail(tc: TestCase) {
             DocumentEvent::Failed {
                 buffer_id: 7,
                 sequence: *sequence,
-                message: "permission denied".into(),
+                error: zess_error::ErrorReport::message("permission denied"),
             }
         };
         let effects = workbench.apply_document(event, &state).unwrap();
@@ -1196,7 +1196,7 @@ fn write_quit_closes_its_pane_after_earlier_saves_fail(tc: TestCase) {
             assert!(effects.is_empty());
         } else {
             assert!(
-                matches!(&effects[..], [Effect::Notice(message)] if message == "permission denied")
+                matches!(&effects[..], [Effect::Error(error)] if error.message == "permission denied")
             );
         }
         if i != last_save {
@@ -1330,7 +1330,7 @@ fn an_invalid_clipboard_search_pattern_reports_an_editing_error() {
         .paste_clipboard(id, Ok("[".into()), &state)
         .unwrap();
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice(message)] if message.contains("invalid regular expression"))
+        matches!(effects.as_slice(), [Effect::Error(error)] if format!("{error:#}").contains("invalid regular expression"))
     );
 }
 

@@ -149,7 +149,11 @@ impl HistoryPreview {
         if let QueryState::Running { query, task } = &mut self.state {
             let summary = match task.poll() {
                 Ok(Some(QueryResult::CommitFiles(list))) => {
-                    let totals = ChangeTotals::from_commit(&list);
+                    let totals = if list.line_count_error.is_some() {
+                        ChangeTotals::Unavailable
+                    } else {
+                        ChangeTotals::from_commit_files(&list.files)
+                    };
                     let files = &list.files;
                     let label = if files.len() == 1 { "file" } else { "files" };
                     let mut summary = DisplayRow {
@@ -182,7 +186,7 @@ impl HistoryPreview {
                     }
                     if let Some(error) = &list.line_count_error {
                         summary_rows.push(DisplayRow {
-                            text: error.clone(),
+                            text: format!("{error:#}"),
                             style: "error".into(),
                             ..DisplayRow::default()
                         });

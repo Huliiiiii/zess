@@ -13,9 +13,10 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use unicode_segmentation::UnicodeSegmentation;
 use zess_ipc::WakeSignal;
 use zess_platform::{Cancellation, CancellationToken};
-use zess_protocol::SessionId;
+use zess_protocol::{SessionId, SessionStatus};
 use zess_ui::{Frame, FrameRow, Span};
 
+use crate::terminal_frame::wrapped_error_rows;
 use crate::{clip_to_width, sanitize};
 
 #[cfg(test)]
@@ -470,15 +471,34 @@ impl ConnectionPage {
     }
 
     pub fn frame(&mut self, width: u16, height: u16, previous: Option<&Frame>) -> Frame {
+        self.frame_with_notice(width, height, previous, None)
+    }
+
+    pub(super) fn frame_with_notice(
+        &mut self,
+        width: u16,
+        height: u16,
+        previous: Option<&Frame>,
+        notice: Option<&SessionStatus>,
+    ) -> Frame {
         self.animation = self.animation.wrapping_add(1);
         let mut lines = vec![format!("Connecting to {}", self.target), String::new()];
         if self.cancelling {
             lines.push("Cancelling; cleaning up connection…".into());
         } else {
-            if !self.progress.message.is_empty() {
-                lines.push(self.progress.message.clone());
-            }
-            if let Some(bytes) = &self.progress.bytes {
+            let bytes = if let Some(status) = notice {
+                if !status.message.is_empty() {
+                    lines.push(status.message.clone());
+                }
+                lines.extend(wrapped_error_rows(&status.errors, usize::from(width), None));
+                None
+            } else {
+                if !self.progress.message.is_empty() {
+                    lines.push(self.progress.message.clone());
+                }
+                self.progress.bytes.as_ref()
+            };
+            if let Some(bytes) = bytes {
                 if let Some(total) = bytes.total.filter(|total| *total > 0) {
                     let cells = usize::from(width.saturating_sub(2)).min(40);
                     let filled = ((u128::from(bytes.completed.min(total)) * cells as u128)

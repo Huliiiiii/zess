@@ -25,9 +25,9 @@ fn watching_a_new_file_reports_no_reload_error_and_loads_external_creation() {
     wait_until(&mut session, read_pending);
     wait_until(&mut session, |session| !read_pending(session));
     assert!(
-        session.client_state.message.is_empty(),
+        session.client_state.status.is_empty(),
         "{}",
-        session.client_state.message
+        session.client_state.status
     );
     assert_eq!(contents(&session, buffer), "");
 
@@ -108,7 +108,7 @@ fn deleting_a_file_keeps_its_contents_and_recreation_refreshes_it() {
     let missing_file = fs::read_to_string(&path).unwrap_err();
     let expected_error = format!("file reload: read {}: {missing_file}", path.display());
     wait_until(&mut session, |session| {
-        session.client_state.message == expected_error
+        session.client_state.status.to_string() == expected_error
     });
     assert_eq!(contents(&session, buffer), "original\n");
 

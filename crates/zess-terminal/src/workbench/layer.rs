@@ -191,8 +191,8 @@ impl Workbench {
             return;
         }
         self.submitted_prompt = None;
-        if let zess_protocol::CommandOutcome::Failed { message } = outcome {
-            self.editor.set_prompt_error(message.clone());
+        if let zess_protocol::CommandOutcome::Failed { error } = outcome {
+            self.editor.set_prompt_error(error.message.clone());
             return;
         }
         self.draft = None;

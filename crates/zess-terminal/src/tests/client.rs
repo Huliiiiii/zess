@@ -1521,7 +1521,7 @@ fn reconnect_acknowledges_a_resent_result_without_applying_it_again() {
         server_instance: ServerInstanceId("server".into()),
         result: OperationResult::Completed {
             outcome: zess_protocol::CommandOutcome::Failed {
-                message: "operation failed".into(),
+                error: zess_error::ErrorReport::message("operation failed"),
             },
             state_revision: 2,
         },
@@ -2464,6 +2464,11 @@ fn connection_stops_when_a_factory_error_requires_intervention() {
         format!("{error:#}"),
         "connect to remote session: credentials expired"
     );
+    let display = String::from_utf8_lossy(&terminal.output);
+    let (_, after_context) = display
+        .split_once("connect to remote session")
+        .expect("the connection page should display the connection context");
+    assert!(after_context.contains("↳ credentials expired"));
 }
 
 #[test]
@@ -2526,6 +2531,7 @@ fn exiting_after_attachment_retries_are_exhausted_reports_the_connection_loss() 
         run_connection_with_devices(factory, &[], &mut terminal, &mut UnusedClipboard).unwrap_err();
 
     assert_eq!(error.to_string(), "server closed the connection");
+    assert!(String::from_utf8_lossy(&terminal.output).contains("server closed the connection"));
     for request in requests {
         assert!(matches!(
             messages(&request).as_slice(),

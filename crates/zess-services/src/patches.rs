@@ -1,6 +1,6 @@
 use std::{ops::RangeInclusive, path::PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use zess_git::{IndexIdentity, IndexSnapshot, PatchRequest};
 
 use crate::jobs::{Cancellation, MutationCommand};
@@ -8,7 +8,7 @@ use crate::jobs::{Cancellation, MutationCommand};
 /// A single index mutation runs away from the session's input/render thread.
 /// Once submitted it completes even if the preview is subsequently closed.
 pub struct PatchTask {
-    result: std::sync::mpsc::Receiver<Result<(), String>>,
+    result: std::sync::mpsc::Receiver<Result<()>>,
     command: MutationCommand,
 }
 
@@ -17,28 +17,28 @@ impl PatchTask {
         self.command.current()
     }
 
-    pub fn poll(&self) -> Option<Result<(), String>> {
+    pub fn poll(&self) -> Option<Result<()>> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err("Git patch worker stopped".into()))
+            Err(error @ std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err(anyhow!(error).context("Git patch worker stopped")))
             }
         }
     }
 }
 
 pub struct DocumentStageTask {
-    result: std::sync::mpsc::Receiver<Result<IndexSnapshot, String>>,
+    result: std::sync::mpsc::Receiver<Result<IndexSnapshot>>,
 }
 
 impl DocumentStageTask {
-    pub fn poll(&self) -> Option<Result<IndexSnapshot, String>> {
+    pub fn poll(&self) -> Option<Result<IndexSnapshot>> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err("Git staging worker stopped".into()))
+            Err(error @ std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err(anyhow!(error).context("Git staging worker stopped")))
             }
         }
     }
@@ -57,9 +57,9 @@ impl crate::NativeServices {
         std::thread::Builder::new()
             .name("zess-git-patch".into())
             .spawn(move || {
-                let outcome = run(&workspace, &execution).map_err(|error| format!("{error:#}"));
-                let _ = sender.send(outcome);
-            })?;
+                let _ = sender.send(run(&workspace, &execution));
+            })
+            .context("cannot start Git patch worker")?;
         Ok(PatchTask { result, command })
     }
 
@@ -117,10 +117,10 @@ impl crate::NativeServices {
                     .and_then(|()| workspace.repository())
                     .and_then(|repository| {
                         repository.stage_document_lines(&path, &contents, index, &lines, &execution)
-                    })
-                    .map_err(|error| format!("{error:#}"));
+                    });
                 let _ = sender.send(outcome);
-            })?;
+            })
+            .context("cannot start Git staging worker")?;
         Ok(DocumentStageTask { result })
     }
 }

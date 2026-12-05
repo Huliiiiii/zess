@@ -185,7 +185,6 @@ impl ScriptRuntime {
         runtime
             .compiler
             .compile_and_run(&mut runtime.engine, HELPERS.to_owned(), None)
-            .map_err(script_error)
             .context("initialize script helpers")?;
 
         for (name, source) in STANDARD_MODULES {
@@ -400,7 +399,7 @@ impl ScriptRuntime {
                 memories: BTreeMap::new(),
             });
         let arguments = vec![
-            bridge::input(input, mode).map_err(script_error)?,
+            bridge::input(input, mode).context("encode script buffer input")?,
             state.value.value().clone(),
             view.value.value().clone(),
             view.memories
@@ -420,8 +419,9 @@ impl ScriptRuntime {
             .engine
             .call_function_by_name_with_args("unpack-buffer-result", vec![result.value().clone()])
             .map_err(|e| self.source_error(e, None))?;
-        let values = Vec::<SteelVal>::from_steelval(&unpacked).map_err(script_error)?;
-        let mut output = bridge::output(&values[3]).map_err(script_error)?;
+        let values =
+            Vec::<SteelVal>::from_steelval(&unpacked).context("decode script buffer result")?;
+        let mut output = bridge::output(&values[3]).context("decode script buffer output")?;
         let state = self.states.get_mut(&input.buffer_id).unwrap();
         output.changed = state.value.value() != &values[0];
         state.value = values[0].as_rooted();
@@ -588,7 +588,7 @@ impl ScriptRuntime {
             CommandImplementation::External(handler) => {
                 let argument = Json(argument.clone())
                     .into_steelval()
-                    .map_err(script_error)?;
+                    .with_context(|| format!("encode argument for script command {name}"))?;
                 let value = self
                     .engine
                     .call_function_with_args(handler.function, vec![argument])
@@ -596,7 +596,9 @@ impl ScriptRuntime {
                 if let Ok(request) = bridge::Request::from_steelval(&value) {
                     Ok(CommandOutput::Request(request.0))
                 } else {
-                    let value = Json::from_steelval(&value).map_err(script_error)?.0;
+                    let value = Json::from_steelval(&value)
+                        .with_context(|| format!("decode result of script command {name}"))?
+                        .0;
                     if let Ok(request) = serde_json::from_value(value.clone()) {
                         Ok(CommandOutput::Request(request))
                     } else {
@@ -628,14 +630,14 @@ impl ScriptRuntime {
             .cloned()
             .ok_or_else(|| anyhow!("unknown script API: {name}"))?;
 
-        let argument = argument.into_steelval().map_err(script_error)?;
+        let argument = argument
+            .into_steelval()
+            .with_context(|| format!("encode argument for script API {name}"))?;
         let result = self
             .engine
             .call_function_with_args(handler.function, vec![argument])
             .map_err(|error| self.source_error(error, None))?;
-        R::from_steelval(&result)
-            .map_err(script_error)
-            .with_context(|| format!("script API {name}"))
+        R::from_steelval(&result).with_context(|| format!("decode result of script API {name}"))
     }
 
     pub fn event(&mut self, name: &str, argument: &Value) -> Result<Value> {
@@ -731,7 +733,7 @@ impl ScriptRuntime {
             (formatter.clone(), layout)
         };
         (|| -> Result<_> {
-            let argument = bridge::status::context(context).map_err(script_error)?;
+            let argument = bridge::status::context(context)?;
             let mut call = |handler: Handler| {
                 self.engine
                     .call_function_with_args(handler.function, vec![argument.clone()])
@@ -765,9 +767,7 @@ impl ScriptRuntime {
     }
 
     fn call(&mut self, handler: Handler, argument: &Value) -> Result<Value> {
-        let argument = Json(argument.clone())
-            .into_steelval()
-            .map_err(script_error)?;
+        let argument = Json(argument.clone()).into_steelval()?;
         let result = self
             .engine
             .call_function_with_args(handler.function, vec![argument]);
@@ -923,10 +923,6 @@ impl Drop for ScriptRuntime {
     fn drop(&mut self) {
         registration::remove(self.id);
     }
-}
-
-fn script_error(error: SteelErr) -> anyhow::Error {
-    anyhow!(error.to_string())
 }
 
 const HELPERS: &str = r#"

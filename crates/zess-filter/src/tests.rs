@@ -17,6 +17,23 @@ fn empty_queries_match_all_candidates_without_highlighting() {
 }
 
 #[test]
+fn invalid_patterns_expose_the_matcher_error() {
+    let invalid_pattern = |kind| Query {
+        kind,
+        text: "[".into(),
+    };
+    let glob = Filter::compile(&invalid_pattern(QueryKind::Glob), Case::Sensitive)
+        .err()
+        .unwrap();
+    assert!(glob.source().unwrap().is::<globset::Error>());
+
+    let regex = Filter::compile(&invalid_pattern(QueryKind::Regex), Case::Sensitive)
+        .err()
+        .unwrap();
+    assert!(regex.source().unwrap().is::<regex::Error>());
+}
+
+#[test]
 fn plain_queries_remain_literal_substrings_with_the_requested_case() {
     for (source, candidate, sensitive, insensitive) in [
         ("File", "src/File.rs", true, true),

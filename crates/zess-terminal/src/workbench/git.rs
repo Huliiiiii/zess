@@ -15,7 +15,7 @@ use project::{ProjectDiff, ProjectRead, SymbolSelection};
 fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
     match reason {
         GitComparisonUnavailable::Binary => "Binary file",
-        GitComparisonUnavailable::Failed { message } => message,
+        GitComparisonUnavailable::Failed { error } => &error.message,
     }
 }
 
@@ -819,8 +819,11 @@ impl Workbench {
             GitComparisonOutcome::Document(document) => {
                 self.open_git_comparison(document.buffer_id, document.comparison, &request, state);
             }
-            GitComparisonOutcome::Unavailable(reason) => {
-                effects.push(Effect::Notice(comparison_message(&reason).into()));
+            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary) => {
+                effects.push(Effect::Notice("Binary file".into()));
+            }
+            GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed { error }) => {
+                effects.push(Effect::Error(error));
             }
             GitComparisonOutcome::Symbol { .. } => {}
         }

@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use helix_core::{
     ChangeSet, Language, Rope, RopeSlice,
     movement::{self, Direction},
@@ -29,7 +29,7 @@ pub struct HelixSyntaxProvider {
     filesystem: Arc<dyn FileSystem>,
     loader: Loader,
     registration: Mutex<()>,
-    configuration_error: Option<String>,
+    configuration_error: Option<anyhow::Error>,
 }
 
 impl Default for HelixSyntaxProvider {
@@ -47,7 +47,7 @@ impl HelixSyntaxProvider {
                 Err(error) => (
                     language_loader(bundled_config())
                         .expect("bundled language configuration is valid"),
-                    Some(format!("{error:#}")),
+                    Some(error),
                 ),
             };
         Self {
@@ -59,8 +59,8 @@ impl HelixSyntaxProvider {
         }
     }
 
-    pub fn configuration_error(&self) -> Option<&str> {
-        self.configuration_error.as_deref()
+    pub const fn configuration_error(&self) -> Option<&anyhow::Error> {
+        self.configuration_error.as_ref()
     }
 
     /// Returns the language catalog shared by buffers on this host.
@@ -73,14 +73,13 @@ impl HelixSyntaxProvider {
         self.loader.language_for_filename(filename)
     }
 
-    fn initialize_runtime(&self) -> Result<(), String> {
+    fn initialize_runtime(&self) -> Result<()> {
         crate::runtime::initialize_with_platform(
             None,
             self.platform.as_ref(),
             self.filesystem.as_ref(),
         )
         .map(|_| ())
-        .map_err(|error| error.to_string())
     }
 
     // Appending preserves highlight IDs while other buffers are being rendered.
@@ -127,10 +126,15 @@ impl SyntaxProvider for HelixSyntaxProvider {
         self.initialize_runtime().is_ok() && self.loader.tag_query(language).is_some()
     }
 
-    fn parse(&self, rope: &Rope, language: Language) -> Result<Syntax, String> {
+    fn parse(&self, rope: &Rope, language: Language) -> Result<Syntax> {
+        ensure!(
+            u32::try_from(rope.len_bytes()).is_ok(),
+            "document exceeds the maximum size supported by Helix syntax"
+        );
         self.initialize_runtime()?;
         let syntax = Syntax::new(rope.slice(..), language, &self.loader)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| anyhow!(error))
+            .with_context(|| format!("parse {} syntax tree", self.config(language).language_id))?;
         self.register_scopes(language);
         Ok(syntax)
     }
@@ -141,10 +145,15 @@ impl SyntaxProvider for HelixSyntaxProvider {
         old: &Rope,
         new: &Rope,
         changes: &ChangeSet,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
+        ensure!(
+            u32::try_from(new.len_bytes()).is_ok(),
+            "document exceeds the maximum size supported by Helix syntax"
+        );
         syntax
             .update(old.slice(..), new.slice(..), changes, &self.loader)
-            .map_err(|error| error.to_string())
+            .map_err(|error| anyhow!(error))
+            .context("update syntax tree")
     }
 
     fn highlights(

@@ -39,10 +39,8 @@ impl SymbolNavigation {
     }
 }
 
-fn unavailable(message: impl Into<String>) -> GitComparisonOutcome {
-    GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed {
-        message: message.into(),
-    })
+const fn unavailable(error: zess_error::ErrorReport) -> GitComparisonOutcome {
+    GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Failed { error })
 }
 
 impl Session {
@@ -66,9 +64,9 @@ impl Session {
             return Some(outcome);
         };
         let Some(text) = self.document(document.buffer_id) else {
-            return Some(unavailable(
+            return Some(unavailable(zess_error::ErrorReport::message(
                 "The symbol's source document is no longer available",
-            ));
+            )));
         };
         let version = text.document_version();
         let clean_worktree = match &document.comparison {
@@ -100,7 +98,7 @@ impl Session {
                 if document.comparison.is_temporary() {
                     let _ = self.close_page_document(document.buffer_id, false);
                 }
-                Some(unavailable(format!("{error:#}")))
+                Some(unavailable(zess_error::ErrorReport::capture(&error)))
             }
         }
     }
@@ -146,8 +144,10 @@ impl Session {
                     );
                     continue;
                 }
-                Ok(_) => unavailable("The source has changed since the symbol search"),
-                Err(error) => unavailable(format!("{error:#}")),
+                Ok(_) => unavailable(zess_error::ErrorReport::message(
+                    "The source has changed since the symbol search",
+                )),
+                Err(error) => unavailable(zess_error::ErrorReport::capture(&error)),
             };
             if document.comparison.is_temporary() {
                 let _ = self.close_page_document(document.buffer_id, false);

@@ -655,7 +655,7 @@ impl Session {
                 }
             }
             if reselect {
-                self.client_state.message =
+                self.client_state.status =
                     "Diff layout changed; reselect changes before staging".into();
             }
             let selection = diff
@@ -1326,7 +1326,7 @@ impl Session {
                 self.finish_operation(
                     operation_id,
                     zess_protocol::CommandOutcome::Failed {
-                        message: "operation cancelled".into(),
+                        error: zess_error::ErrorReport::message("operation cancelled"),
                     },
                 );
             }
@@ -1350,7 +1350,7 @@ impl Session {
         let result = self.services.borrow_mut().poll_query(pending.handle);
         let result = match result {
             Ok(zess_services::QueryPoll::Pending) => return false,
-            Ok(zess_services::QueryPoll::Ready(result)) => result.map_err(anyhow::Error::msg),
+            Ok(zess_services::QueryPoll::Ready(result)) => result,
             Err(error) => Err(error),
         };
         let pending = self.client_state.pending_diff_source.take().unwrap();
@@ -1381,13 +1381,13 @@ impl Session {
             let outcome = match &opened {
                 Ok(()) => zess_protocol::CommandOutcome::Applied,
                 Err(error) => zess_protocol::CommandOutcome::Failed {
-                    message: format!("{error:#}"),
+                    error: zess_error::ErrorReport::capture(error),
                 },
             };
             self.finish_operation(operation_id, outcome);
         }
         if let Err(error) = opened {
-            self.client_state.message = format!("{error:#}");
+            self.client_state.status = zess_protocol::SessionStatus::from_error(&error);
         }
         true
     }

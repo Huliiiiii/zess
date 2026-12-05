@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use zess_git::{ignore::IgnoreRequest, mutation::FileMutationRequest};
 
 use crate::jobs::{Cancellation, MutationCommand};
@@ -10,8 +10,8 @@ pub struct FileMutationTask {
 }
 
 enum MutationState {
-    Pending(std::sync::mpsc::Receiver<Result<(), String>>),
-    Ready(Result<(), String>),
+    Pending(std::sync::mpsc::Receiver<Result<()>>),
+    Ready(Result<()>),
 }
 
 impl FileMutationTask {
@@ -19,13 +19,13 @@ impl FileMutationTask {
         self.command.current()
     }
 
-    pub fn poll(&mut self) -> Option<&Result<(), String>> {
+    pub fn poll(&mut self) -> Option<&Result<()>> {
         if let MutationState::Pending(receiver) = &self.state {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err("Git file worker stopped".into())
+                Err(error @ std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err(anyhow!(error).context("Git file worker stopped"))
                 }
             };
             self.state = MutationState::Ready(result);
@@ -44,15 +44,13 @@ impl crate::NativeServices {
         std::thread::Builder::new()
             .name("zess-git-ignore".into())
             .spawn(move || {
-                let outcome = workspace
-                    .repository()
-                    .and_then(|repository| {
-                        repository
-                            .ignore_paths(request, &Cancellation::new(workspace.processes.clone()))
-                    })
-                    .map_err(|error| format!("{error:#}"));
+                let outcome = workspace.repository().and_then(|repository| {
+                    repository
+                        .ignore_paths(request, &Cancellation::new(workspace.processes.clone()))
+                });
                 let _ = sender.send(outcome);
-            })?;
+            })
+            .context("cannot start Git ignore worker")?;
         Ok(FileMutationTask {
             state: MutationState::Pending(result),
             command: MutationCommand::default(),
@@ -70,10 +68,10 @@ impl crate::NativeServices {
             .spawn(move || {
                 let outcome = workspace
                     .repository()
-                    .and_then(|repository| repository.mutate_files(request, &execution))
-                    .map_err(|error| format!("{error:#}"));
+                    .and_then(|repository| repository.mutate_files(request, &execution));
                 let _ = sender.send(outcome);
-            })?;
+            })
+            .context("cannot start Git file worker")?;
         Ok(FileMutationTask {
             state: MutationState::Pending(result),
             command,

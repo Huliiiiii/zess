@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+zess-error.workspace = true
 zess-platform.workspace = true
 zess-git.workspace = true
 helix-core.workspace = true

@@ -44,23 +44,24 @@ impl<J: ClipboardWriteJob> ClipboardWrites<J> {
         &mut self,
         provider: &mut impl Clipboard<WriteJob = J>,
         writer: &mut impl Write,
-    ) -> Option<String> {
-        let mut notice = None;
-        if let Some(active) = &mut self.active
+    ) -> Option<anyhow::Error> {
+        let mut failure = if let Some(active) = &mut self.active
             && let Some(result) = active.poll()
         {
             self.active = None;
-            notice = result.err().map(|error| format!("{error:#}"));
-        }
+            result.err()
+        } else {
+            None
+        };
         if self.active.is_none()
             && let Some((primary, text)) = self.queue.pop_front()
         {
             match provider.write(primary, text, writer) {
                 Ok(Some(job)) => self.active = Some(job),
                 Ok(None) => {}
-                Err(error) => notice = Some(format!("{error:#}")),
+                Err(error) => failure = Some(error),
             }
         }
-        notice
+        failure.map(|error| error.context("write clipboard"))
     }
 }

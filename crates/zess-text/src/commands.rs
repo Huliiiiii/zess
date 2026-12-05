@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use helix_core::{
     Range, Selection, SmallVec, Transaction, char_idx_at_visual_offset, comment,
     doc_formatter::TextFormat,
@@ -306,7 +306,7 @@ impl TextBuffer {
         let selection = self
             .language
             .as_mut()
-            .ok_or_else(|| SYNTAX_UNAVAILABLE.into())
+            .context(SYNTAX_UNAVAILABLE)
             .and_then(|language| {
                 language.move_to_text_object(
                     &self.rope,
@@ -322,7 +322,7 @@ impl TextBuffer {
                 view.selection = selection;
                 None
             }
-            Err(error) => Some(error),
+            Err(error) => Some(format!("{error:#}")),
         }
     }
 
@@ -1105,7 +1105,8 @@ impl TextBuffer {
                     (ch != 'm').then_some(ch),
                     count,
                 )
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
+                .map_err(|error| anyhow!(error))
+                .context("find surround pair for selection")?;
                 if matches!(pending, PendingInput::SurroundReplace) {
                     let view = self.views.get_mut(&id).unwrap();
                     view.pending = PendingInput::SurroundReplaceWith(positions);

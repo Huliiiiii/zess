@@ -70,7 +70,7 @@ impl SnapshotUpdate<'_> {
                 Err(error) => {
                     operation_failed(
                         self.input.context.operation_id.clone(),
-                        format!("{error:#}"),
+                        zess_error::ErrorReport::capture(&error),
                         output,
                     );
                     None
@@ -104,20 +104,30 @@ impl SnapshotUpdate<'_> {
                     *pending = None;
                 }
                 Ok(Some(QueryResult::Unsupported { message })) => {
-                    operation_failed(snapshot.operation_id.take(), message, output);
+                    operation_failed(
+                        snapshot.operation_id.take(),
+                        zess_error::ErrorReport::message(message),
+                        output,
+                    );
                     *pending = None;
                 }
                 Ok(Some(_)) => {
                     operation_failed(
                         snapshot.operation_id.take(),
-                        "historical file query returned another kind of result".into(),
+                        zess_error::ErrorReport::message(
+                            "historical file query returned another kind of result",
+                        ),
                         output,
                     );
                     *pending = None;
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    operation_failed(snapshot.operation_id.take(), format!("{error:#}"), output);
+                    operation_failed(
+                        snapshot.operation_id.take(),
+                        zess_error::ErrorReport::capture(&error),
+                        output,
+                    );
                     *pending = None;
                 }
             }

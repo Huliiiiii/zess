@@ -92,7 +92,8 @@ impl Session {
             if let PatchTarget::Subscription { buffer } = pending.target
                 && let Err(error) = self.dispatch_patch_page(buffer, "render", Value::Null)
             {
-                self.client_state.message = format!("Git patch status: {error:#}");
+                self.client_state.status =
+                    zess_protocol::SessionStatus::from_error(&error.context("Git patch status"));
             }
             return true;
         };
@@ -101,14 +102,14 @@ impl Session {
             let outcome = match &result {
                 Ok(()) => zess_protocol::CommandOutcome::Applied,
                 Err(error) => zess_protocol::CommandOutcome::Failed {
-                    message: error.clone(),
+                    error: zess_error::ErrorReport::capture(error),
                 },
             };
             self.finish_operation(operation_id, outcome);
         }
-        let message = match result {
-            Ok(()) => pending.success_message.into(),
-            Err(error) => error,
+        let mut status = match result {
+            Ok(()) => zess_protocol::SessionStatus::from(pending.success_message),
+            Err(error) => zess_protocol::SessionStatus::from_error(&error),
         };
         let refresh = match pending.target {
             PatchTarget::View { source, buffer }
@@ -126,10 +127,11 @@ impl Session {
             PatchTarget::View { .. } => Ok(()),
         };
         if let Err(error) = refresh {
-            self.client_state.message = format!("{message}; refresh: {error:#}");
-            return true;
+            status.errors.push(zess_error::ErrorReport::capture(
+                &error.context("refresh after Git patch"),
+            ));
         }
-        self.client_state.message = message;
+        self.client_state.status = status;
         true
     }
 }

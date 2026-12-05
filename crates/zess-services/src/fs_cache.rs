@@ -4,7 +4,8 @@ use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Weak};
 
 use crate::query::{QueryPoll, QueryRequest, QueryResult};
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use zess_error::SharedError;
 
 use crate::filesystem::{Request, Snapshot};
 use crate::jobs::{Cancellation, Job, JobScheduler};
@@ -13,7 +14,7 @@ use crate::workspace::Workspace;
 
 const RELEASED_SNAPSHOTS: usize = 32;
 
-type Outcome = Result<Arc<Snapshot>, String>;
+type Outcome = Result<Arc<Snapshot>, SharedError>;
 
 #[derive(Clone)]
 struct CacheBinding {
@@ -54,11 +55,11 @@ enum SubscriptionState {
     Waiting,
     Reading,
     Ready(Outcome),
-    Failed(String),
+    Failed(anyhow::Error),
 }
 
 impl Subscription {
-    fn ready(&mut self) -> Result<bool, String> {
+    fn ready(&mut self) -> Result<bool, SharedError> {
         self.registration.ready()?;
         self.registration = self.query.registration();
         self.registration.ready()?;
@@ -67,7 +68,7 @@ impl Subscription {
 }
 
 struct Flight {
-    job: Job<Outcome>,
+    job: Job<Result<Arc<Snapshot>>>,
     subscribers: HashSet<u64>,
     binding: CacheBinding,
     retained_query: Option<Arc<Query>>,
@@ -297,7 +298,7 @@ impl FsCache {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
-                subscription.state = SubscriptionState::Failed(error);
+                subscription.state = SubscriptionState::Failed(error.into());
                 return;
             }
         }
@@ -326,7 +327,7 @@ impl FsCache {
             // A full queue leaves a live subscription to retry on the next poll.
             Ok(None) => {}
             Err(error) => {
-                subscription.state = SubscriptionState::Failed(format!("{error:#}"));
+                subscription.state = SubscriptionState::Failed(error);
             }
         }
     }
@@ -334,7 +335,7 @@ impl FsCache {
     fn publish(
         &mut self,
         path: &Path,
-        outcome: Outcome,
+        outcome: &Outcome,
         binding: CacheBinding,
         retained_query: Option<Arc<Query>>,
     ) -> bool {
@@ -342,7 +343,7 @@ impl FsCache {
             self.invalidate_path(path);
             return false;
         }
-        if let Ok(snapshot) = &outcome {
+        if let Ok(snapshot) = outcome {
             self.entries.entry(path.to_owned()).or_default().snapshot = Some(CachedSnapshot {
                 snapshot: snapshot.clone(),
                 binding,
@@ -361,7 +362,7 @@ impl FsCache {
                 subscription.state = match subscription.ready() {
                     Ok(true) => SubscriptionState::Ready(outcome.clone()),
                     Ok(false) => SubscriptionState::Waiting,
-                    Err(error) => SubscriptionState::Failed(error),
+                    Err(error) => SubscriptionState::Failed(error.into()),
                 };
             }
         }
@@ -377,8 +378,8 @@ impl FsCache {
                 let outcome = match flight.job.result.try_recv() {
                     Ok(outcome) => outcome,
                     Err(TryRecvError::Empty) => return None,
-                    Err(TryRecvError::Disconnected) => {
-                        Err("background service stopped without a result".into())
+                    Err(error @ TryRecvError::Disconnected) => {
+                        Err(anyhow!(error).context("background service stopped without a result"))
                     }
                 };
                 Some((path.clone(), outcome))
@@ -386,7 +387,12 @@ impl FsCache {
             .collect::<Vec<_>>();
         for (path, outcome) in completed {
             let flight = self.entries.get_mut(&path).unwrap().flight.take().unwrap();
-            self.publish(&path, outcome, flight.binding, flight.retained_query);
+            self.publish(
+                &path,
+                &outcome.map_err(SharedError::from),
+                flight.binding,
+                flight.retained_query,
+            );
         }
     }
 
@@ -421,15 +427,11 @@ impl FsCache {
         }
         let (relative, request, state) = self.detach(handle, Detach::Cancel).unwrap();
         let outcome = match state {
-            SubscriptionState::Ready(outcome) => outcome,
+            SubscriptionState::Ready(outcome) => outcome.map_err(anyhow::Error::from),
             SubscriptionState::Failed(error) => Err(error),
             SubscriptionState::Waiting | SubscriptionState::Reading => unreachable!(),
         };
-        let result = outcome.and_then(|snapshot| {
-            snapshot
-                .response(&relative, request)
-                .map_err(|error| format!("{error:#}"))
-        });
+        let result = outcome.and_then(|snapshot| snapshot.response(&relative, request));
         QueryPoll::Ready(result)
     }
 
@@ -454,26 +456,22 @@ impl FsCache {
                     self.invalidate_path(&path);
                     return Ok(None);
                 }
-                let outcome =
-                    flight.job.result.recv().unwrap_or_else(|_| {
-                        Err("background service stopped without a result".into())
-                    });
+                let outcome = flight.job.result.recv().unwrap_or_else(|error| {
+                    Err(anyhow!(error).context("background service stopped without a result"))
+                });
                 (outcome, flight.binding, flight.retained_query)
             } else {
                 let binding = CacheBinding::new(query);
                 let outcome = workspace
                     .read_fs(&path.to_string_lossy(), &Cancellation::default())
-                    .map(Arc::new)
-                    .map_err(|error| format!("{error:#}"));
+                    .map(Arc::new);
                 (outcome, binding, None)
             };
-        if !self.publish(&path, outcome.clone(), binding, retained_query) {
+        let outcome = outcome.map_err(SharedError::from);
+        if !self.publish(&path, &outcome, binding, retained_query) {
             return Ok(None);
         }
-        outcome
-            .map_err(anyhow::Error::msg)?
-            .response(relative, request)
-            .map(Some)
+        outcome?.response(relative, request).map(Some)
     }
 }
 

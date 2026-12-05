@@ -83,7 +83,7 @@ fn directory_diff_refresh_and_source_edit_keep_the_selected_file_among_identical
     let editor = session.client_state.focus;
     let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
     else {
-        panic!("expected editor: {}", session.client_state.message);
+        panic!("expected editor: {}", session.client_state.status);
     };
     assert_eq!(
         text.path(),
@@ -125,7 +125,7 @@ fn staging_the_second_file_uses_its_own_patch_rows() {
         session.client_state.git_patch.is_none()
     });
     settle(&mut session);
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":dir/first.txt"]), "baseline");
     assert_eq!(git(&fixture, &["show", ":dir/second.txt"]), "changed");
 }
@@ -161,8 +161,8 @@ fn a_deleted_diff_source_does_not_create_an_empty_editor() {
         assert_eq!(session.client_state.focus, source);
         assert!(session.client_state.views.child(source).is_none());
         assert_eq!(
-            session.client_state.message,
-            "error: Git source file no longer exists"
+            session.client_state.status.to_string(),
+            "Git source file no longer exists"
         );
         assert_eq!(
             session.buffers.keys().copied().collect::<HashSet<_>>(),
@@ -198,7 +198,7 @@ fn a_historical_directory_opens_the_selected_second_file_blob() {
     let Buffer::Snapshot { id, text } =
         &session.buffers[&session.client_state.views[&layer].location.buffer]
     else {
-        panic!("expected snapshot: {}", session.client_state.message);
+        panic!("expected snapshot: {}", session.client_state.status);
     };
     assert_eq!(id.commit, oid);
     assert_eq!(id.path, "dir/second.txt");
@@ -279,7 +279,7 @@ fn a_renamed_file_with_special_characters_keeps_one_source_target_for_all_patch_
     else {
         panic!(
             "expected renamed file editor: {}",
-            session.client_state.message
+            session.client_state.status
         );
     };
     assert_eq!(text.path(), Some(fixture.0.join(renamed).as_path()));
@@ -399,7 +399,7 @@ fn a_split_diff_opens_its_selected_worktree_file_in_an_editor() {
     assert_eq!(session.client_state.views.parent(layer), Some(independent));
     let Buffer::Text(text) = &session.buffers[&session.client_state.views[&layer].location.buffer]
     else {
-        panic!("expected file layer: {}", session.client_state.message);
+        panic!("expected file layer: {}", session.client_state.status);
     };
     assert_eq!(
         text.path(),
@@ -414,7 +414,7 @@ fn a_split_diff_opens_its_selected_worktree_file_in_an_editor() {
     let Buffer::Text(text) =
         &session.buffers[&session.client_state.views[&independent].location.buffer]
     else {
-        panic!("expected file editor: {}", session.client_state.message);
+        panic!("expected file editor: {}", session.client_state.status);
     };
     assert_eq!(
         text.path(),
@@ -507,7 +507,7 @@ register-command "raw-diff" 'workspace "Read a patch with an explicit source fil
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("raw-diff").unwrap();
     let preview = session.client_state.focus;
     let buffer = session.client_state.views[&preview].location.buffer;
@@ -524,7 +524,7 @@ register-command "raw-diff" 'workspace "Read a patch with an explicit source fil
     let editor = session.client_state.focus;
     let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
     else {
-        panic!("expected file layer: {}", session.client_state.message);
+        panic!("expected file layer: {}", session.client_state.status);
     };
     assert_eq!(text.path(), Some(fixture.0.join("note.txt").as_path()));
     assert_eq!(text.view(editor).cursor().0, 1);
@@ -536,7 +536,7 @@ register-command "raw-diff" 'workspace "Read a patch with an explicit source fil
     let editor = session.client_state.focus;
     let Buffer::Text(text) = &session.buffers[&session.client_state.views[&editor].location.buffer]
     else {
-        panic!("expected source editor: {}", session.client_state.message);
+        panic!("expected source editor: {}", session.client_state.status);
     };
     assert_eq!(text.path(), Some(fixture.0.join("note.txt").as_path()));
     assert_eq!(text.view(editor).cursor().0, 1);
@@ -623,7 +623,7 @@ fn a_pending_directory_group_keeps_its_old_contents_readonly_until_publication()
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
     });
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(
         git(&fixture, &["show", ":other/other.txt"]),
         "other directory"
@@ -671,7 +671,7 @@ fn a_published_group_stays_actionable_while_only_the_status_list_refreshes() {
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
     });
-    assert_eq!(session.client_state.message, "Git index updated");
+    assert_eq!(session.client_state.status.message, "Git index updated");
     assert_eq!(git(&fixture, &["show", ":dir/second.txt"]), "changed");
     assert_eq!(git(&fixture, &["show", ":dir/first.txt"]), "baseline");
 }
@@ -692,7 +692,7 @@ register-command "raw-diff" 'workspace "Read a patch for an explicit new file"
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.message);
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("raw-diff").unwrap();
     let preview = session.client_state.focus;
     session.input("e");
@@ -701,10 +701,7 @@ register-command "raw-diff" 'workspace "Read a patch for an explicit new file"
     assert_eq!(session.client_state.views.parent(layer), Some(preview));
     let Buffer::Text(text) = &session.buffers[&session.client_state.views[&layer].location.buffer]
     else {
-        panic!(
-            "expected empty file layer: {}",
-            session.client_state.message
-        );
+        panic!("expected empty file layer: {}", session.client_state.status);
     };
     assert_eq!(text.path(), Some(fixture.0.join("new.txt").as_path()));
     assert_eq!(text.text(), "");
@@ -721,7 +718,7 @@ register-command "raw-diff" 'workspace "Read a patch for an explicit new file"
     else {
         panic!(
             "expected empty source editor: {}",
-            session.client_state.message
+            session.client_state.status
         );
     };
     assert_eq!(text.path(), Some(fixture.0.join("new.txt").as_path()));

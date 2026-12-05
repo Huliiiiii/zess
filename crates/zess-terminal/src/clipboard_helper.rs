@@ -25,7 +25,7 @@ mod windows {
         time::{Duration, Instant},
     };
 
-    use anyhow::{Context, Result, bail, ensure};
+    use anyhow::{Context, Result, ensure};
     use windows_sys::{
         Win32::{
             Foundation::{GlobalFree, HGLOBAL, HWND},
@@ -122,18 +122,17 @@ mod windows {
                 ptr::null(),
             )
         });
-        ensure!(
-            !window.0.is_null(),
-            "create clipboard owner window: {}",
-            io::Error::last_os_error()
-        );
+        if window.0.is_null() {
+            return Err(io::Error::last_os_error()).context("create clipboard owner window");
+        }
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if unsafe { OpenClipboard(window.0) } != 0 {
                 break;
             }
+            let error = io::Error::last_os_error();
             if Instant::now() >= deadline {
-                bail!("open Windows clipboard: {}", io::Error::last_os_error());
+                return Err(error).context("open Windows clipboard");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -143,11 +142,9 @@ mod windows {
                 return Ok(());
             }
             let handle = unsafe { GetClipboardData(CF_UNICODETEXT as u32) };
-            ensure!(
-                !handle.is_null(),
-                "read Windows clipboard: {}",
-                io::Error::last_os_error()
-            );
+            if handle.is_null() {
+                return Err(io::Error::last_os_error()).context("read Windows clipboard");
+            }
             let size = unsafe { GlobalSize(handle) };
             ensure!(
                 size <= (MAX_INPUT_BYTES + 1) * 2,
@@ -158,11 +155,9 @@ mod windows {
                 "invalid Windows clipboard text size"
             );
             let pointer = unsafe { GlobalLock(handle) };
-            ensure!(
-                !pointer.is_null(),
-                "lock Windows clipboard memory: {}",
-                io::Error::last_os_error()
-            );
+            if pointer.is_null() {
+                return Err(io::Error::last_os_error()).context("lock Windows clipboard memory");
+            }
             let _locked = LockedMemory(handle);
             let words = unsafe { std::slice::from_raw_parts(pointer.cast::<u16>(), size / 2) };
             let end = words
@@ -181,34 +176,26 @@ mod windows {
         } else {
             let words = input.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
             let mut memory = Memory(unsafe { GlobalAlloc(GMEM_MOVEABLE, words.len() * 2) });
-            ensure!(
-                !memory.0.is_null(),
-                "allocate clipboard memory: {}",
-                io::Error::last_os_error()
-            );
+            if memory.0.is_null() {
+                return Err(io::Error::last_os_error()).context("allocate clipboard memory");
+            }
             let pointer = unsafe { GlobalLock(memory.0) };
-            ensure!(
-                !pointer.is_null(),
-                "lock clipboard memory: {}",
-                io::Error::last_os_error()
-            );
+            if pointer.is_null() {
+                return Err(io::Error::last_os_error()).context("lock clipboard memory");
+            }
             {
                 let _locked = LockedMemory(memory.0);
                 unsafe {
                     ptr::copy_nonoverlapping(words.as_ptr(), pointer.cast::<u16>(), words.len());
                 }
             }
-            ensure!(
-                unsafe { EmptyClipboard() } != 0,
-                "empty Windows clipboard: {}",
-                io::Error::last_os_error()
-            );
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(io::Error::last_os_error()).context("empty Windows clipboard");
+            }
             let result = unsafe { SetClipboardData(CF_UNICODETEXT as u32, memory.0) };
-            ensure!(
-                !result.is_null(),
-                "write Windows clipboard: {}",
-                io::Error::last_os_error()
-            );
+            if result.is_null() {
+                return Err(io::Error::last_os_error()).context("write Windows clipboard");
+            }
             // SetClipboardData transferred ownership to Windows.
             memory.0 = ptr::null_mut();
         }

@@ -144,7 +144,11 @@ pub struct SearchMatch {
 #[serde(untagged)]
 pub enum FileRead {
     Missing {
-        message: String,
+        #[serde(
+            rename = "message",
+            serialize_with = "zess_error::serialize_error_message"
+        )]
+        error: anyhow::Error,
     },
     Present {
         #[serde(skip)]
@@ -201,8 +205,11 @@ pub enum QueryResult {
         entries: Vec<GitEntry>,
         #[serde(skip_serializing_if = "Option::is_none")]
         path_warning: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        line_count_error: Option<String>,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "zess_error::serialize_optional_error_message"
+        )]
+        line_count_error: Option<anyhow::Error>,
     },
     GitDecorations {
         entries: Vec<GitDecoration>,
@@ -235,7 +242,7 @@ impl QueryResult {
 
 pub enum QueryPoll {
     Pending,
-    Ready(Result<QueryResult, String>),
+    Ready(Result<QueryResult>),
 }
 
 impl QueryPoll {
@@ -243,7 +250,11 @@ impl QueryPoll {
         match self {
             Self::Pending => json!({"status":"pending"}),
             Self::Ready(result) => {
-                json!({"status":"ready","result":match result {Ok(result)=>result.into_value(handle),Err(error)=>json!({"error":error})}})
+                let result = match result {
+                    Ok(result) => result.into_value(handle),
+                    Err(error) => json!({"error": format!("{error:#}")}),
+                };
+                json!({"status": "ready", "result": result})
             }
         }
     }
