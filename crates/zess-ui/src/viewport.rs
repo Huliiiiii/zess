@@ -11,6 +11,7 @@ pub enum ScrollMode {
     UserControlled,
 }
 
+#[derive(Clone, Copy)]
 pub enum ScrollDirection {
     Up,
     Down,
@@ -35,12 +36,15 @@ impl HalfPageScroll {
         self.distance
     }
 
+    pub const fn target_row(&self, row: usize) -> usize {
+        match self.direction {
+            ScrollDirection::Up => row.saturating_sub(self.distance),
+            ScrollDirection::Down => row.saturating_add(self.distance),
+        }
+    }
+
     pub fn viewport_start(&self, scroll: usize, row: usize, scrolloff: usize) -> usize {
-        let scroll = match self.direction {
-            ScrollDirection::Up => scroll.saturating_sub(self.distance),
-            ScrollDirection::Down => scroll.saturating_add(self.distance),
-        };
-        scroll_with_margin(scroll, row, self.height, scrolloff)
+        scroll_with_margin(self.target_row(scroll), row, self.height, scrolloff)
     }
 }
 

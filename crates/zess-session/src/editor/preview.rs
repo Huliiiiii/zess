@@ -1,10 +1,11 @@
 use super::ScrollMode;
-use super::commands::PreviewCommand;
 use super::pages::{
     PreviewPublication, PreviewSlots, PreviewSurface, RenderTarget, Slot, SlotContent,
 };
 use super::*;
+use zess_plugin::{DiffEdge, DiffSelectionCommand};
 use zess_services::{QueryRequest, QueryResult};
+use zess_ui::{HalfPageScroll, ScrollDirection};
 
 enum SourceLine {
     ExplicitPath {
@@ -1044,96 +1045,55 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn move_diff(&mut self, origin: ViewId, forward: bool, block: bool) -> Result<()> {
-        let view = self.client_state.views.get_mut(&origin).unwrap();
-        if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
-            view.location.diff_selection.move_by(
-                diff.index(view.location.diff_presentation),
-                forward,
-                block,
-            );
-            view.location.scroll_mode = ScrollMode::FollowSelection;
-        }
-        Ok(())
-    }
-
-    pub(super) fn navigate_diff(&mut self, origin: ViewId, command: PreviewCommand) -> Result<()> {
+    pub(super) fn diff_selection_command(&mut self, origin: ViewId, command: DiffSelectionCommand) {
         let view = self.client_state.views.get_mut(&origin).unwrap();
         let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
-            return Ok(());
-        };
-        let count = std::mem::take(&mut view.count).value();
-        match command {
-            PreviewCommand::DiffGotoFirst | PreviewCommand::DiffGotoLast => {
-                view.location.diff_selection.move_to_edge(
-                    diff.index(view.location.diff_presentation),
-                    command == PreviewCommand::DiffGotoLast,
-                    count,
-                );
+            if matches!(command, DiffSelectionCommand::MoveHunk(_)) {
+                view.count = CommandCount::default();
             }
-            PreviewCommand::DiffPageHalfDown | PreviewCommand::DiffPageHalfUp => {
-                let forward = command == PreviewCommand::DiffPageHalfDown;
-                let page = zess_ui::HalfPageScroll::new(
-                    view.viewport_height,
-                    count.unwrap_or(1),
-                    if forward {
-                        zess_ui::ScrollDirection::Down
-                    } else {
-                        zess_ui::ScrollDirection::Up
-                    },
-                );
-                let row = view
-                    .location
-                    .diff_selection
-                    .row()
-                    .unwrap_or(view.location.scroll);
-                let target = if forward {
-                    row.saturating_add(page.distance())
-                } else {
-                    row.saturating_sub(page.distance())
-                };
-                view.location
-                    .diff_selection
-                    .move_to(diff.index(view.location.diff_presentation), target);
-                if let Some(row) = view.location.diff_selection.row() {
+            return;
+        };
+        let index = diff.index(view.location.diff_presentation);
+        let selection = &mut view.location.diff_selection;
+        match command {
+            DiffSelectionCommand::Move(direction) => {
+                selection.move_by(index, matches!(direction, ScrollDirection::Down), false);
+            }
+            DiffSelectionCommand::MoveHunk(motion) => {
+                let count = std::mem::take(&mut view.count).value().unwrap_or(1);
+                selection.move_hunk(index, motion, count);
+            }
+            DiffSelectionCommand::GotoEdge(edge) => {
+                let count = std::mem::take(&mut view.count).value();
+                selection.move_to_edge(index, matches!(edge, DiffEdge::Last), count);
+            }
+            DiffSelectionCommand::HalfPage(direction) => {
+                let count = std::mem::take(&mut view.count).value().unwrap_or(1);
+                let page = HalfPageScroll::new(view.viewport_height, count, direction);
+                let row = selection.row().unwrap_or(view.location.scroll);
+                selection.move_to(index, page.target_row(row));
+                if let Some(row) = selection.row() {
                     view.location.scroll = page.viewport_start(view.location.scroll, row, 5);
                 }
             }
-            _ => unreachable!("only diff navigation commands are dispatched here"),
+            DiffSelectionCommand::SelectHunk => {
+                selection.select_block(index);
+                return;
+            }
+            DiffSelectionCommand::ToggleMode => {
+                selection.toggle(index);
+                return;
+            }
+            DiffSelectionCommand::ToggleRange => {
+                selection.toggle_range();
+                return;
+            }
+            DiffSelectionCommand::CancelRange => {
+                selection.cancel_range();
+                return;
+            }
         }
         view.location.scroll_mode = ScrollMode::FollowSelection;
-        Ok(())
-    }
-
-    pub(super) fn select_diff_hunk(&mut self, origin: ViewId) -> Result<()> {
-        let view = self.client_state.views.get_mut(&origin).unwrap();
-        if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
-            view.location
-                .diff_selection
-                .select_block(diff.index(view.location.diff_presentation));
-        }
-        Ok(())
-    }
-
-    pub(super) fn toggle_diff_selection(&mut self, origin: ViewId) -> Result<()> {
-        let view = self.client_state.views.get_mut(&origin).unwrap();
-        if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
-            view.location
-                .diff_selection
-                .toggle(diff.index(view.location.diff_presentation));
-        }
-        Ok(())
-    }
-
-    pub(super) fn range_diff_selection(&mut self, origin: ViewId) -> Result<()> {
-        let view = self.client_state.views.get_mut(&origin).unwrap();
-        if matches!(
-            self.buffers[&view.location.buffer],
-            Buffer::PreviewDiff { .. }
-        ) {
-            view.location.diff_selection.toggle_range();
-        }
-        Ok(())
     }
 
     pub(super) fn cancel_diff_range_selection(&mut self, origin: ViewId) -> bool {

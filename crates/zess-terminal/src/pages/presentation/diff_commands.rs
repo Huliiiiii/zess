@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffSource, patch::RawPatch};
-use zess_text::{TextPromptKind, diff::Presentation};
+use zess_text::diff::Presentation;
 
-use super::{Content, DiffPreview, Pane, PreviewPublication, Previews, Selection};
+use super::diff_preview::DiffPreview;
+
+use super::{Content, Pane, PreviewPublication, Previews};
 
 pub(in crate::pages) enum PreviewSource {
     Directory {
@@ -17,37 +19,6 @@ pub(in crate::pages) enum PreviewSource {
         path: String,
         line: usize,
     },
-}
-
-pub(super) struct Search {
-    forward: bool,
-    selection: Selection,
-    scroll: usize,
-    horizontal_scroll: usize,
-    follow_selection: bool,
-    show_search_match: bool,
-}
-
-impl Search {
-    pub(super) fn kind(&self) -> TextPromptKind {
-        if self.forward {
-            TextPromptKind::SearchForward
-        } else {
-            TextPromptKind::SearchBackward
-        }
-    }
-}
-
-impl DiffPreview {
-    pub(super) fn cancel_search(&mut self, viewport: &mut zess_text::PreviewViewport) {
-        if let Some(search) = self.search.take() {
-            self.selection = search.selection;
-            self.follow_selection = search.follow_selection;
-            self.show_search_match = search.show_search_match;
-            viewport.scroll = search.scroll;
-            viewport.horizontal_scroll = search.horizontal_scroll;
-        }
-    }
 }
 
 impl Previews {
@@ -237,14 +208,7 @@ impl Previews {
         let Some((diff, viewport)) = self.diff_view() else {
             return false;
         };
-        diff.search = Some(Search {
-            forward,
-            selection: diff.selection.clone(),
-            scroll: viewport.scroll,
-            horizontal_scroll: viewport.horizontal_scroll,
-            follow_selection: diff.follow_selection,
-            show_search_match: diff.show_search_match,
-        });
+        diff.begin_search(viewport, forward);
         true
     }
 
@@ -252,29 +216,7 @@ impl Previews {
         let Some((diff, viewport)) = self.diff_view() else {
             return Ok(false);
         };
-        let Some(search) = &diff.search else {
-            return Ok(false);
-        };
-        diff.selection.clone_from(&search.selection);
-        viewport.scroll = search.scroll;
-        viewport.horizontal_scroll = search.horizontal_scroll;
-        diff.follow_selection = search.follow_selection;
-        diff.show_search_match = false;
-        if pattern.is_empty() {
-            return Ok(false);
-        }
-        let found = diff.diff.search(
-            diff.presentation,
-            pattern,
-            diff.selection.row(),
-            search.forward,
-        )?;
-        if let Some(found) = found {
-            diff.selection.set_head(Some(found));
-            diff.follow_selection = true;
-            diff.show_search_match = true;
-        }
-        Ok(found.is_some())
+        diff.search(viewport, pattern)
     }
 
     pub(in crate::pages) fn cancel_search(&mut self) {
@@ -285,7 +227,7 @@ impl Previews {
 
     pub(in crate::pages) fn accept_search(&mut self) {
         if let Some((diff, _)) = self.diff_view() {
-            diff.search = None;
+            diff.accept_search();
         }
     }
 
@@ -293,17 +235,6 @@ impl Previews {
         let Some((diff, _)) = self.diff_view() else {
             return Ok(false);
         };
-        if pattern.is_empty() {
-            return Ok(false);
-        }
-        let found = diff
-            .diff
-            .search(diff.presentation, pattern, diff.selection.row(), forward)?;
-        if let Some(found) = found {
-            diff.selection.set_head(Some(found));
-            diff.follow_selection = true;
-            diff.show_search_match = true;
-        }
-        Ok(found.is_some())
+        diff.repeat_search(pattern, forward)
     }
 }
