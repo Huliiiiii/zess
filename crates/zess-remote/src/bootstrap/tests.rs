@@ -372,10 +372,7 @@ fn package(directory: &std::path::Path) -> Vec<u8> {
 }
 
 fn install_command(home: &std::path::Path, bytes: &[u8]) -> std::process::Child {
-    let hash: String = Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = crate::sha256_hex(Sha256::digest(bytes));
     Command::new("sh")
         .args([
             "-c",

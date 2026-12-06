@@ -23,11 +23,22 @@ pub use mux::{Mux, MuxReader, MuxRole, MuxStream, MuxWriter};
 pub use progress::{ProgressReporter, RemoteProgress, RemoteStage};
 pub use ssh::{Connector, ProxyReady, SshConnector, SshTarget, handshake_proxy};
 
-use std::io::{BufRead, Write};
+use std::{
+    fmt::Write as _,
+    io::{BufRead, Write},
+};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zess_error::ErrorReport;
 use zess_protocol::{Retriable, ServerMessage, SessionId};
+
+fn sha256_hex(digest: sha2::digest::Output<sha2::Sha256>) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in &digest {
+        write!(hex, "{byte:02x}").expect("formatting into a String should succeed");
+    }
+    hex
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProxyHello {

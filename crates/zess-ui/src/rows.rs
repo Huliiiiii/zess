@@ -22,7 +22,7 @@ pub fn fit(text: &str, width: usize) -> String {
         output.push_str(grapheme);
         used += size;
     }
-    output.push_str(&" ".repeat(width - used));
+    output.extend(std::iter::repeat_n(' ', width - used));
     output
 }
 
@@ -348,15 +348,19 @@ pub fn item_label(
         });
         let (bytes, padding) = skipped_prefix(&row.text, 2);
         let rest = &row.text[bytes..];
+        let mut text = String::with_capacity(padding + rest.len());
+        text.extend(std::iter::repeat_n(' ', padding));
+        text.push_str(rest);
         spans.push(Span {
             base_style: None,
-            text: format!("{}{rest}", " ".repeat(padding)),
+            text,
             style: style.name().into(),
         });
     } else {
+        indent.push_str(&row.text);
         spans.push(Span {
             base_style: None,
-            text: format!("{indent}{}", row.text),
+            text: indent,
             style: style.name().into(),
         });
     }

@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use hegel::{TestCase, generators as gs};
 
 use super::read;
@@ -71,14 +73,12 @@ fn layout_forms_preserve_explicit_scheme_datums(tc: TestCase) {
         ]))
         .max_size(8),
     );
-    let tail = atoms
-        .iter()
-        .map(|atom| format!(" {atom}"))
-        .collect::<String>();
-    let children = atoms
-        .iter()
-        .map(|atom| format!("  . {atom}\n"))
-        .collect::<String>();
+    let mut tail = String::new();
+    let mut children = String::new();
+    for atom in &atoms {
+        write!(tail, " {atom}").unwrap();
+        writeln!(children, "  . {atom}").unwrap();
+    }
     for (source, expected) in [
         (format!("{head}{tail}\n"), format!("({head}{tail})")),
         (format!("{head}\n{children}"), format!("({head}{tail})")),

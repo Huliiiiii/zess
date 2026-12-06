@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, io::Write, ops::Range};
+use std::{borrow::Cow, collections::HashMap, fmt::Write as _, io::Write, ops::Range};
 
 use anyhow::{Context, Result};
 use crossterm::{
@@ -29,7 +29,7 @@ pub(super) fn sanitize(text: &str) -> Cow<'_, str> {
             '\t' => escaped.push_str("\\t"),
             '\u{1b}' => escaped.push_str("\\x1b"),
             character if character.is_control() => {
-                escaped.push_str(&format!("\\u{{{:x}}}", character as u32));
+                write!(escaped, "\\u{{{:x}}}", character as u32).unwrap();
             }
             character => escaped.push(character),
         }
@@ -545,7 +545,7 @@ pub(super) fn render(
         let mut visible = frame.rows[..frame.rows.len().min(usize::from(error_start))].to_vec();
         visible.resize_with(usize::from(error_start), FrameRow::default);
         visible.extend(rows.into_iter().map(|mut text| {
-            text.push_str(&" ".repeat(usize::from(width) - text.width()));
+            text.extend(std::iter::repeat_n(' ', usize::from(width) - text.width()));
             FrameRow {
                 spans: vec![Span {
                     base_style: None,

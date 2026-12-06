@@ -85,11 +85,7 @@ impl BootstrapCache {
         if !hash_ssh_target(&mut hash, target, runner)? {
             return Ok(None);
         }
-        let key: String = hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let key = crate::sha256_hex(hash.finalize());
         Ok(Some(Self(directory.join(format!("{key}.json")))))
     }
 
@@ -369,10 +365,7 @@ impl SshBootstrap {
             .read(&artifact.path)
             .context("read server artifact")
             .map_err(ConnectionError::retryable)?;
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let hash = crate::sha256_hex(Sha256::digest(&bytes));
         if hash != artifact.sha256.to_ascii_lowercase() {
             return Err(ConnectionError::non_retryable(anyhow!(
                 "local server SHA-256 mismatch"
@@ -639,8 +632,7 @@ impl ServerBootstrap for InstalledSshBootstrap {
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<String, ConnectionError> {
-        Ok(self
-            .prepare_candidate(target, runner)?
+        Ok(Self::prepare_candidate(target, runner)?
             .launch(ProxyMode::Single)
             .command)
     }
@@ -650,8 +642,7 @@ impl ServerBootstrap for InstalledSshBootstrap {
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<String, ConnectionError> {
-        Ok(self
-            .prepare_candidate(target, runner)?
+        Ok(Self::prepare_candidate(target, runner)?
             .launch(ProxyMode::Multiplexed)
             .command)
     }
@@ -671,13 +662,12 @@ impl ServerBootstrap for InstalledSshBootstrap {
         {
             return Ok(record.candidate.cached_launch(mode));
         }
-        Ok(self.prepare_candidate(target, runner)?.launch(mode))
+        Ok(Self::prepare_candidate(target, runner)?.launch(mode))
     }
 }
 
 impl InstalledSshBootstrap {
     fn prepare_candidate(
-        &self,
         target: &SshTarget,
         runner: &dyn ProcessRunner,
     ) -> Result<BootstrapCandidate, ConnectionError> {

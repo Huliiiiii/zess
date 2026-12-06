@@ -1,3 +1,8 @@
+use std::{
+    borrow::Cow,
+    fmt::{self, Write as _},
+};
+
 use serde_json::Value;
 use zess_ui::Span;
 
@@ -24,29 +29,43 @@ struct Formatter<'a> {
 }
 
 impl Formatter<'_> {
-    fn template(&self, key: &str, fields: &[(&str, String)]) -> String {
-        let mut text = status_format_template(Some(self.config), Some(&self.context.options), key)
-            .unwrap_or("")
-            .to_owned();
-        for (field, value) in fields {
-            text = text.replace(&format!("{{{field}}}"), value);
+    fn template(&self, key: &str, fields: &[(&str, fmt::Arguments<'_>)]) -> String {
+        let template = status_format_template(Some(self.config), Some(&self.context.options), key)
+            .unwrap_or_default();
+        let mut text = String::with_capacity(template.len());
+        let mut copied = 0;
+        for (start, _) in template.match_indices('{') {
+            let Some(&(field, value)) = fields.iter().find(|&&(field, _)| {
+                template[start + 1..]
+                    .strip_prefix(field)
+                    .is_some_and(|tail| tail.starts_with('}'))
+            }) else {
+                continue;
+            };
+            text.push_str(&template[copied..start]);
+            text.write_fmt(value).unwrap();
+            copied = start + field.len() + 2;
         }
+        text.push_str(&template[copied..]);
         text
     }
 
     fn mode(&self) -> Span {
         let mode = self.context.mode.as_deref().unwrap_or("normal");
-        let label = self
-            .config
-            .mode_labels
-            .get(mode)
-            .cloned()
-            .unwrap_or_else(|| mode.chars().take(3).collect::<String>().to_uppercase());
+        let label = self.config.mode_labels.get(mode).map_or_else(
+            || Cow::Owned(mode.chars().take(3).collect::<String>().to_uppercase()),
+            |label| Cow::Borrowed(label.as_str()),
+        );
         let text = format_mode_label(&label, self.context.width, self.context.active);
-        if self.context.active {
-            span(text, &format!("status.{mode}"))
+        let style = if self.context.active {
+            format!("status.{mode}")
         } else {
-            span(text, "status.inactive")
+            "status.inactive".into()
+        };
+        Span {
+            text,
+            style,
+            base_style: None,
         }
     }
 
@@ -70,8 +89,8 @@ impl Formatter<'_> {
         self.template(
             "items",
             &[
-                ("selected", selected.to_string()),
-                ("items", items.to_string()),
+                ("selected", format_args!("{selected}")),
+                ("items", format_args!("{items}")),
             ],
         )
     }
@@ -81,7 +100,7 @@ impl Formatter<'_> {
             .as_u64()
             .unwrap_or(0);
         if count > 0 {
-            self.template("pending", &[("count", count.to_string())])
+            self.template("pending", &[("count", format_args!("{count}"))])
         } else {
             String::new()
         }
@@ -125,7 +144,7 @@ impl Formatter<'_> {
             return None;
         }
         let command = git["write_command"].as_str()?;
-        Some(self.template("git-writing", &[("command", command.into())]))
+        Some(self.template("git-writing", &[("command", format_args!("{command}"))]))
     }
 
     fn git(&self) -> Vec<Span> {
@@ -169,17 +188,17 @@ impl Formatter<'_> {
                 "",
             ),
             span(
-                self.template("git-added", &[("count", added.to_string())]),
+                self.template("git-added", &[("count", format_args!("{added}"))]),
                 "git.added",
             ),
             span("  ", ""),
             span(
-                self.template("git-deleted", &[("count", deleted.to_string())]),
+                self.template("git-deleted", &[("count", format_args!("{deleted}"))]),
                 "git.deleted",
             ),
             span(
                 if uncounted > 0 {
-                    self.template("git-uncounted", &[("count", uncounted.to_string())])
+                    self.template("git-uncounted", &[("count", format_args!("{uncounted}"))])
                 } else {
                     String::new()
                 },
@@ -225,15 +244,18 @@ impl Formatter<'_> {
             }),
             "text" => plain(match &ctx.content {
                 StatusContent::Text {
+                    position,
                     selection_count,
                     encoding,
-                    ..
                 } => self.template(
                     "text",
                     &[
-                        ("selections", selection_count.to_string()),
-                        ("position", self.position()),
-                        ("encoding", encoding.clone()),
+                        ("selections", format_args!("{selection_count}")),
+                        (
+                            "position",
+                            format_args!("{}:{}", position.row, position.column),
+                        ),
+                        ("encoding", format_args!("{encoding}")),
                     ],
                 ),
                 _ => String::new(),

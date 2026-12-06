@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
@@ -48,11 +49,14 @@ impl CommandCandidate {
 
     fn documentation(&self) -> Vec<(String, &'static str)> {
         let mut lines = vec![(self.description.clone(), "popup")];
-        if !self.aliases.is_empty() {
-            lines.push((
-                format!("Aliases: {}", self.aliases.join(", ")),
-                "popup.secondary",
-            ));
+        if let Some((first, rest)) = self.aliases.split_first() {
+            let mut aliases = String::from("Aliases: ");
+            aliases.push_str(first);
+            for alias in rest {
+                aliases.push_str(", ");
+                aliases.push_str(alias);
+            }
+            lines.push((aliases, "popup.secondary"));
         }
         lines
     }
@@ -303,17 +307,21 @@ pub fn render_key_hints(
     let y = rows.len() - count - 2;
     for offset in 0..=count {
         let (text, style) = if offset == 0 {
-            (title.to_owned(), "status")
+            (Cow::Borrowed(title), "status")
         } else {
             let (key, label) = &entries[offset - 1];
-            let key = fit(key.as_ref(), key_width);
-            let label = label.as_ref();
-            (format!("{key}  {label}"), "popup")
+            let mut text = fit(key.as_ref(), key_width);
+            text.push_str("  ");
+            text.push_str(label.as_ref());
+            (Cow::Owned(text), "popup")
         };
+        let mut text = fit(&text, popup_width - 2);
+        text.insert(0, ' ');
+        text.push(' ');
         rows[y + offset].spans = clip_spans(std::mem::take(&mut rows[y + offset].spans), x);
         rows[y + offset].spans.push(Span {
             base_style: None,
-            text: format!(" {} ", fit(&text, popup_width - 2)),
+            text,
             style: style.into(),
         });
     }
@@ -504,15 +512,21 @@ pub fn binding_entries(
             continue;
         }
         let identity = command.map_or(binding.command, |command| command.id.as_str());
-        let key = binding.keys[prefix.len()..].join(" ");
+        let key = &binding.keys[prefix.len()..];
         if let Some(index) = groups.get(&(binding.scope, identity)).copied() {
             let (keys, _) = &mut entries[index];
             keys.push_str(", ");
-            keys.push_str(&key);
+            if let Some((first, rest)) = key.split_first() {
+                keys.push_str(first);
+                for key in rest {
+                    keys.push(' ');
+                    keys.push_str(key);
+                }
+            }
         } else {
             groups.insert((binding.scope, identity), entries.len());
             entries.push((
-                key,
+                key.join(" "),
                 command
                     .map_or(binding.command, |command| command.description.as_str())
                     .to_owned(),
@@ -554,13 +568,13 @@ pub fn help_rows(
         rows.extend(
             binding_entries(commands, bindings, context, &[])
                 .into_iter()
-                .map(|(key, label)| DisplayRow {
-                    id: key.clone(),
-                    text: format!(
-                        "{key}{} {label}",
-                        " ".repeat(20usize.saturating_sub(key.width()))
-                    ),
-                    ..DisplayRow::default()
+                .map(|(key, label)| {
+                    let padding = 20usize.saturating_sub(key.width());
+                    DisplayRow {
+                        text: format!("{key}{:padding$} {label}", ""),
+                        id: key,
+                        ..DisplayRow::default()
+                    }
                 }),
         );
     }

@@ -1,5 +1,7 @@
 use std::{
-    env, fs,
+    env,
+    fmt::Write as _,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -21,9 +23,11 @@ fn build_query_installer(manifest: &Path, output: &Path, queries: &[PathBuf]) {
     let mut resources = String::from("&[\n");
     for path in queries {
         let relative = path.strip_prefix(manifest).unwrap().to_str().unwrap();
-        resources.push_str(&format!(
-            "({relative:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/\", {relative:?}))),\n"
-        ));
+        writeln!(
+            resources,
+            "({relative:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/\", {relative:?}))),"
+        )
+        .expect("writing a query installer entry to a String should succeed");
     }
     resources.push_str("]\n");
     fs::write(output.join("queries.rs"), resources).unwrap();

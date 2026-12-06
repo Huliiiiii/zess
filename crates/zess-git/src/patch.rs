@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, ops::RangeInclusive, path::Path};
+use std::{collections::BTreeSet, fmt::Write as _, ops::RangeInclusive, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use gix::{bstr::BStr, quote::ansi_c};
@@ -226,17 +226,18 @@ impl<'a> RawPatch<'a> {
                 // Selecting content keeps an existing index file's mode, even
                 // when every content change is selected. Creation/deletion
                 // metadata is only needed when the index file itself changes.
-                let old = if old == "/dev/null\n" {
-                    opposite_path(new, 'a')?
+                result.push_str("--- ");
+                if old == "/dev/null\n" {
+                    write_opposite_path(&mut result, new, 'a')?;
                 } else {
-                    old.into()
-                };
-                let new = if new == "/dev/null\n" {
-                    opposite_path(&old, 'b')?
+                    result.push_str(old);
+                }
+                result.push_str("+++ ");
+                if new == "/dev/null\n" {
+                    write_opposite_path(&mut result, old, 'b')?;
                 } else {
-                    new.into()
-                };
-                result.push_str(&format!("--- {old}+++ {new}"));
+                    result.push_str(new);
+                }
             }
             let mut offset = 0isize;
             let mut output_ended = false;
@@ -289,7 +290,8 @@ impl<'a> RawPatch<'a> {
                     // block. A skipped insertion splits that block, fixing the next
                     // selected insertion after those retained lines instead.
                     if line.kind == LineKind::Context || old_side || skipped_new {
-                        body.push_str(&std::mem::take(&mut deferred_context));
+                        body.push_str(&deferred_context);
+                        deferred_context.clear();
                     }
                     if line.kind == LineKind::Context {
                         skipped_new = false;
@@ -324,9 +326,10 @@ impl<'a> RawPatch<'a> {
                     );
                     (old_start, new_start)
                 };
-                result.push_str(&format!(
+                write!(
+                    result,
                     "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{body}"
-                ));
+                )?;
                 let delta = new_count
                     .checked_signed_diff(old_count)
                     .context("Selected Git hunk line count difference is too large")?;
@@ -352,7 +355,7 @@ fn parse_range(range: &str) -> Result<(usize, usize)> {
     Ok((start, count))
 }
 
-fn opposite_path(path: &str, side: char) -> Result<String> {
+fn write_opposite_path(output: &mut String, path: &str, side: char) -> Result<()> {
     let (quote, path) = path
         .strip_prefix('"')
         .map_or(("", path), |path| ("\"", path));
@@ -360,7 +363,10 @@ fn opposite_path(path: &str, side: char) -> Result<String> {
         path.starts_with(['a', 'b']) && path.as_bytes().get(1) == Some(&b'/'),
         "patch path has no canonical prefix"
     );
-    Ok(format!("{quote}{side}{}", &path[1..]))
+    output.push_str(quote);
+    output.push(side);
+    output.push_str(&path[1..]);
+    Ok(())
 }
 
 struct IndexPatch {

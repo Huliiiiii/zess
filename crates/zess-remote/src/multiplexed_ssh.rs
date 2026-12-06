@@ -110,11 +110,7 @@ pub fn ssh_transport_profile(
     }
 
     // Pair the shorter IPC name with a full profile check in the local handshake.
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(crate::sha256_hex(hash.finalize()))
 }
 
 #[derive(Deserialize, Serialize)]

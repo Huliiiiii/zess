@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::{
+    fmt::Write as _,
     fs::{self, File},
     io::{BufRead, BufReader},
     os::unix::net::UnixStream,
@@ -33,9 +34,11 @@ struct Fixture {
 }
 
 fn diff_lines(marker: &str) -> String {
-    (0..40)
-        .map(|line| format!("{marker}_{line:02}\n"))
-        .collect()
+    let mut lines = String::new();
+    for line in 0..40 {
+        writeln!(lines, "{marker}_{line:02}").unwrap();
+    }
+    lines
 }
 
 impl Fixture {

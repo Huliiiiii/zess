@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::{
+    fmt::Write as _,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
@@ -10,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use zess_platform::{
     Cancellation, OwnedProcess, ProcessError, ProcessRunner, ProcessSpec, SystemProcessRunner,
 };
@@ -594,9 +596,17 @@ fn missing_installed_server_reports_how_to_install_it() -> Result<()> {
     Ok(())
 }
 
+fn archive_sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in &digest {
+        write!(hash, "{byte:02x}").unwrap();
+    }
+    hash
+}
+
 #[test]
 fn ssh_deploys_and_reuses_a_verified_server() -> Result<()> {
-    use sha2::{Digest, Sha256};
     use zess_remote::{ProgressReporter, RemoteProgress, RemoteStage, ServerBootstrap};
     struct Reporter(std::sync::Mutex<Vec<RemoteProgress>>);
     impl ProgressReporter for Reporter {
@@ -642,10 +652,7 @@ fn ssh_deploys_and_reuses_a_verified_server() -> Result<()> {
         ],
     )?;
     let bytes = std::fs::read(&path)?;
-    let hash = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = archive_sha256(&bytes);
     let artifacts = std::sync::Arc::new(FixtureArtifacts {
         path,
         hash,
@@ -737,7 +744,6 @@ fn ssh_rejects_an_artifact_with_the_wrong_hash() -> Result<()> {
 #[test]
 #[ignore = "requires ZESS_TEST_SERVER_ARCHIVE containing a GNU Zess runtime package"]
 fn installed_server_starts_a_session_with_its_own_executable() -> Result<()> {
-    use sha2::{Digest, Sha256};
     use zess_remote::ServerBootstrap;
 
     let fixture = SshFixture::new()?;
@@ -760,10 +766,7 @@ fn installed_server_starts_a_session_with_its_own_executable() -> Result<()> {
             .context("ZESS_TEST_SERVER_ARCHIVE is required")?,
     );
     let bytes = std::fs::read(&path)?;
-    let hash = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = archive_sha256(&bytes);
     let bootstrap = zess_remote::SshBootstrap {
         artifacts: std::sync::Arc::new(FixtureArtifacts {
             path,
@@ -898,7 +901,6 @@ impl ProcessRunner for InterruptedUpload {
 
 #[test]
 fn cancelling_an_ssh_upload_removes_only_the_new_staging_directory() -> Result<()> {
-    use sha2::{Digest, Sha256};
     use zess_remote::ServerBootstrap;
 
     let fixture = SshFixture::new()?;
@@ -923,10 +925,7 @@ fn cancelling_an_ssh_upload_removes_only_the_new_staging_directory() -> Result<(
         ],
     )?;
     let bytes = std::fs::read(&path)?;
-    let hash = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = archive_sha256(&bytes);
     let base = fixture
         .directory
         .path()
