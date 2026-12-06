@@ -33,8 +33,6 @@ mod compiler;
 mod registration;
 mod sources;
 
-pub use compiler::{NativeSteelCompiler, ScriptCompiler};
-
 #[cfg(test)]
 mod tests;
 
@@ -117,7 +115,6 @@ struct ModuleSource {
 
 pub struct ScriptRuntime {
     filesystem: Arc<dyn FileSystem>,
-    compiler: Arc<dyn ScriptCompiler>,
     engine: Engine,
     states: BTreeMap<BufferId, ScriptState>,
     registry: Rc<RefCell<ScriptRegistry>>,
@@ -143,18 +140,7 @@ impl ScriptRuntime {
         identities: IdentityRegistry,
         filesystem: Arc<dyn FileSystem>,
     ) -> Result<Self> {
-        Self::with_capabilities(host, identities, filesystem, Arc::new(NativeSteelCompiler))
-    }
-
-    /// Uses `filesystem` for configuration reads and module preloading.
-    /// The compiler owns engine initialization and imported-module resolution.
-    pub fn with_capabilities(
-        host: impl Fn(String, Value) -> Value + 'static,
-        identities: IdentityRegistry,
-        filesystem: Arc<dyn FileSystem>,
-        compiler: Arc<dyn ScriptCompiler>,
-    ) -> Result<Self> {
-        let mut engine = compiler.create_engine();
+        let mut engine = Engine::new_sandboxed();
         bridge::register(&mut engine);
         let registry = Rc::new(RefCell::new(ScriptRegistry {
             plugins: Registry::with_identities(identities),
@@ -173,7 +159,6 @@ impl ScriptRuntime {
         engine.register_value("null", SteelVal::Void);
         let mut runtime = Self {
             filesystem,
-            compiler,
             engine,
             states: BTreeMap::new(),
             registry,
@@ -182,16 +167,14 @@ impl ScriptRuntime {
             sources: sources::Sources::default(),
         };
 
-        runtime
-            .compiler
-            .compile_and_run(&mut runtime.engine, HELPERS.to_owned(), None)
+        compiler::compile_and_run(&mut runtime.engine, HELPERS.to_owned(), None)
             .context("initialize script helpers")?;
 
         for (name, source) in STANDARD_MODULES {
             runtime.register_module_source(name, source, &PathBuf::from(format!("{name}.w")))?;
         }
 
-        let result = runtime.compiler.compile_and_run(
+        let result = compiler::compile_and_run(
             &mut runtime.engine,
             r#"(require "zess/buffer")
                    (require (prefix-in standard: "zess/status"))
@@ -230,9 +213,7 @@ impl ScriptRuntime {
             ),
         ] {
             self.register_module_source(name, source, Path::new(path))?;
-            let result = self
-                .compiler
-                .compile_and_run(&mut self.engine, imports.to_owned(), None);
+            let result = compiler::compile_and_run(&mut self.engine, imports.to_owned(), None);
             self.sources.bind_pending(&self.engine);
             result
                 .map_err(|error| self.source_error(error, Some(Path::new(path))))
@@ -254,9 +235,7 @@ impl ScriptRuntime {
         let (origin, scheme) = sources::SourceOrigin::translate(&source, &path)?;
         self.sources
             .register(sources::SourceIdentity::ProgramPath(path.clone()), origin);
-        let result = self
-            .compiler
-            .compile_and_run(&mut self.engine, scheme, Some(path.clone()));
+        let result = compiler::compile_and_run(&mut self.engine, scheme, Some(path.clone()));
         self.sources.bind_pending(&self.engine);
         result
             .map_err(|error| self.source_error(error, Some(&path)))

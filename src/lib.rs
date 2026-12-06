@@ -11,7 +11,7 @@ use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
 use zess_protocol::ConnectionError;
 use zess_remote::{SshTarget, StopTarget};
 use zess_session::Session;
-use zess_text::runtime::{GrammarToolchain, NativeGrammarToolchain};
+use zess_text::runtime::NativeGrammarToolchain;
 
 use crate::cli::{Command, EditorArgs, GrammarAction, Mode, SSH_USAGE, SshCommand};
 use crate::server::{DaemonStartup, STARTUP_NOTIFY_ARG, SessionTarget};

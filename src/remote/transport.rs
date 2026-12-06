@@ -236,6 +236,10 @@ fn connection_lost(error: &io::Error) -> bool {
     )
 }
 
+fn check_cancelled(target: &SshTarget) -> Result<(), ConnectionError> {
+    target.check().map_err(ConnectionError::non_retryable)
+}
+
 fn connect_local(
     ipc: &dyn LocalIpc,
     endpoint: &SocketPath,
@@ -247,7 +251,7 @@ fn connect_local(
     let mut next_spawn = Instant::now();
     let result = (|| {
         loop {
-            target.check_cancelled()?;
+            check_cancelled(target)?;
             match ipc.connect(endpoint) {
                 Ok(stream) => return Ok(stream),
                 Err(error) if connection_missing(&error) && Instant::now() < deadline => {
@@ -291,16 +295,6 @@ fn read_control<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> Re
     framing::read(reader, CONTROL_LIMIT)?
         .map(|bytes| framing::decode(&bytes).context("decode local SSH transport message"))
         .transpose()
-}
-
-trait CheckCancelled {
-    fn check_cancelled(&self) -> Result<(), ConnectionError>;
-}
-
-impl CheckCancelled for SshTarget {
-    fn check_cancelled(&self) -> Result<(), ConnectionError> {
-        self.check().map_err(ConnectionError::non_retryable)
-    }
 }
 
 struct CancellableInput<'a> {
@@ -500,7 +494,7 @@ fn open_channel(
                 }
             }
             OpenReply::Opened { instance } => {
-                target.check_cancelled()?;
+                check_cancelled(target)?;
                 local
                     .set_read_timeout(None)
                     .map_err(ConnectionError::retryable)?;
@@ -531,7 +525,7 @@ pub(super) fn open(
     program: &Path,
 ) -> Result<Channel, ConnectionError> {
     let target = &options.target;
-    target.check_cancelled()?;
+    check_cancelled(target)?;
     let profile = ssh_transport_profile(target, program, &SystemProcessRunner)?;
     let endpoint = profile_endpoint(&profile).map_err(ConnectionError::non_retryable)?;
     let spec = daemon_spec(target, program, &profile, &endpoint);
@@ -596,7 +590,7 @@ pub(super) fn read_response<T: serde::de::DeserializeOwned>(
         deadline: target.request_deadline,
     });
     let response = zess_remote::read_request(&mut reader);
-    target.check_cancelled()?;
+    check_cancelled(target)?;
     response
         .context("read remote management response")
         .map_err(ConnectionError::retryable)

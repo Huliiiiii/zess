@@ -55,7 +55,7 @@ Session daemon 负责 Session、文件及插件操作。终端客户端持有终
 
 ## 平台能力的职责
 
-根程序的运行时依赖装配一次选择各能力，管理器及会话使用同一组注入实例。`Platform` 提供主机、用户目录、绝对路径、进程 ID、时间和环境；`FileSystem`、`WatchBackend`、`ProcessRunner`、`LocalIpc` 和 `DaemonControl` 分别处理文件、监听、进程、本机连接与 daemon 生命周期。消费方只接收所需能力，而不是依赖一个包含全部操作的系统对象。监听句柄负责订阅生命周期，进程调用报告启动及退出错误；客户端剪贴板接口可以即时完成写入，也可以返回可轮询任务。Git 元数据查询、语法、grammar 工具链和脚本编译分别由 `GitQueries`、`SyntaxProvider`、`GrammarToolchain` 和 `ScriptCompiler` 管理。原生 Git、Helix 工具链和 Steel 在各自 provider 内使用其原生 I/O；注入的 `FileSystem` 负责 Zess 自身的路径、配置和资源准备，不拦截这些库的内部文件访问。语法资源按需加载，纯文本无需有效的 `ZESS_RUNTIME`。
+根程序的运行时依赖装配一次选择各能力，管理器及会话使用同一组注入实例。`Platform` 提供主机、用户目录、绝对路径、进程 ID、时间和环境；`FileSystem`、`WatchBackend`、`ProcessRunner`、`LocalIpc` 和 `DaemonControl` 分别处理文件、监听、进程、本机连接与 daemon 生命周期。消费方只接收所需能力，而不是依赖一个包含全部操作的系统对象。监听句柄负责订阅生命周期，进程调用报告启动及退出错误；客户端剪贴板接口可以即时完成写入，也可以返回可轮询任务。Git 元数据查询和语法分别由 `GitQueries` 和 `SyntaxProvider` 提供。Grammar 的获取和构建使用 Helix 工具链，脚本使用 Steel 的沙箱引擎编译。原生 Git、Helix 工具链和 Steel 使用各自的原生 I/O；注入的 `FileSystem` 负责 Zess 自身的路径、配置和资源准备，不拦截这些库的内部文件访问。语法资源按需加载，纯文本无需有效的 `ZESS_RUNTIME`。
 
 ## 相关设计参考
 

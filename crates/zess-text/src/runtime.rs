@@ -19,22 +19,6 @@ const INSTALLABLE_QUERIES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), 
 
 static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Fetches and builds grammars using a host toolchain and its native resource APIs.
-pub trait GrammarToolchain: Send + Sync {
-    fn fetch(
-        &self,
-        directory: Option<&Path>,
-        names: &[String],
-        progress: &(dyn Fn(&str, &str) + Sync),
-    ) -> Result<PathBuf>;
-    fn build(
-        &self,
-        directory: Option<&Path>,
-        names: &[String],
-        progress: &(dyn Fn(&str, &str) + Sync),
-    ) -> Result<PathBuf>;
-}
-
 /// Uses Helix's native Git, compiler, library, and resource handling.
 ///
 /// The supplied filesystem handles Zess resource preparation; Helix's toolchain
@@ -51,10 +35,8 @@ impl NativeGrammarToolchain {
             filesystem,
         }
     }
-}
 
-impl GrammarToolchain for NativeGrammarToolchain {
-    fn fetch(
+    pub fn fetch(
         &self,
         directory: Option<&Path>,
         names: &[String],
@@ -69,7 +51,7 @@ impl GrammarToolchain for NativeGrammarToolchain {
         )
     }
 
-    fn build(
+    pub fn build(
         &self,
         directory: Option<&Path>,
         names: &[String],

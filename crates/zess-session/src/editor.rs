@@ -26,9 +26,7 @@ use zess_protocol::{
     SessionStatus,
     workspace_view::{Axis, Direction as ViewDirection},
 };
-use zess_script::{
-    CommandOutput, KeyResolution, NativeSteelCompiler, ScriptCompiler, ScriptRuntime,
-};
+use zess_script::{CommandOutput, KeyResolution, ScriptRuntime};
 use zess_services::{NativeServices, Observation};
 use zess_text::{
     ClipboardRead, HelixSyntaxProvider, InsertHistory, Registers, SyntaxProvider, TEXT_COMMANDS,
@@ -497,7 +495,6 @@ struct ClientState {
 pub struct Session {
     syntax_provider: Arc<dyn SyntaxProvider>,
     language_servers: lsp::LanguageServers,
-    script_compiler: Arc<dyn ScriptCompiler>,
     file_watches: BTreeMap<BufferId, files::FileWatch>,
     workspace: PathBuf,
     name: Option<String>,
@@ -559,14 +556,8 @@ impl Session {
             Arc::new(zess_platform::NativePlatform),
             services.file_system(),
         ));
-        let mut session = Self::with_capabilities(
-            workspace,
-            files,
-            config,
-            services,
-            syntax_provider.clone(),
-            Arc::new(NativeSteelCompiler),
-        )?;
+        let mut session =
+            Self::with_capabilities(workspace, files, config, services, syntax_provider.clone())?;
         if let Some(error) = syntax_provider.configuration_error() {
             session
                 .client_state
@@ -583,7 +574,6 @@ impl Session {
         config: Option<PathBuf>,
         services: NativeServices,
         syntax_provider: Arc<dyn SyntaxProvider>,
-        script_compiler: Arc<dyn ScriptCompiler>,
     ) -> Result<Self> {
         let filesystem = services.file_system();
         let workspace = filesystem
@@ -593,7 +583,6 @@ impl Session {
         let mut session = Self {
             syntax_provider,
             language_servers: lsp::LanguageServers::default(),
-            script_compiler,
             file_watches: BTreeMap::new(),
             workspace,
             name: None,

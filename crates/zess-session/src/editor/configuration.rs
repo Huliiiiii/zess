@@ -69,11 +69,10 @@ impl Session {
             services: self.services.clone(),
             jobs: RefCell::new(HashSet::new()),
         };
-        let mut runtime = ScriptRuntime::with_capabilities(
+        let mut runtime = ScriptRuntime::with_identities_and_filesystem(
             move |operation, argument| host.call(&operation, argument),
             self.identities.clone(),
             self.services.borrow().file_system(),
-            self.script_compiler.clone(),
         )?;
         for (id, description) in commands::command_infos() {
             runtime.register_native_action(id, description, commands::native_scope(id));
