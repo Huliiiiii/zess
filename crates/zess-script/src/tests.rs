@@ -1,13 +1,14 @@
 use steel::steel_vm::register_fn::RegisterFn;
 
 use super::*;
+use std::fmt::Write as _;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use steel::{rvals::Custom, steel_vm::builtin::BuiltInModule};
-use zess_plugin::ItemSelection;
+use zess_plugin::{BindingCommand, ItemSelection, OUTLINE};
 
 mod configuration;
 mod status_layout;
@@ -21,6 +22,8 @@ fn input(view_id: ViewId, event: &str) -> PluginInput {
         preview_area: None,
         event: event.into(),
         argument: Value::Null,
+        query_changes: None,
+        resource_argument: None,
         query: None,
         options: Value::Null,
         mode: zess_plugin::ModeId::NORMAL,
@@ -333,6 +336,8 @@ fn dynamic_callbacks_preserve_nested_json_numbers_exactly() {
     "#)).unwrap();
     let value = serde_json::json!({"nested": [i64::MIN, i64::MAX, u64::MAX, 9007199254740993_u64, 1.25, null, true]});
     assert_eq!(runtime.event("echo", &value).unwrap(), value);
+    assert!(runtime.event_effect("echo", &value).unwrap().is_none());
+    assert!(runtime.event_effect("missing", &value).unwrap().is_none());
     let CommandOutput::Value(actual) = runtime.command("echo", &value).unwrap() else {
         panic!("echo returned a request");
     };
@@ -404,9 +409,11 @@ fn script_json_functions_match_sandboxed_steel() {
     ];
     let mut source = String::from("(require-builtin steel/json as json:)\n");
     for (index, expression) in expressions.iter().enumerate() {
-        source.push_str(&format!(
-            "(register-event \"{index}\" (lambda (_) {expression}))\n"
-        ));
+        writeln!(
+            source,
+            "(register-event \"{index}\" (lambda (_) {expression}))"
+        )
+        .unwrap();
     }
     runtime.load(&directory.write("json.scm", &source)).unwrap();
     steel.run("(require-builtin steel/json as json:)").unwrap();
@@ -451,7 +458,10 @@ register-buffer "dynamic"
     input.options = value.clone();
     let output = runtime.dispatch("dynamic", &input).unwrap();
     assert_eq!(output.display.unwrap().status, value);
-    assert_eq!(output.watches.unwrap()[0].argument, value);
+    assert!(matches!(
+        output.watches.unwrap().as_slice(),
+        [zess_plugin::QueryWatch::Script { argument, .. }] if argument == &value
+    ));
     assert!(
         matches!(&output.requests[0], HostRequest::Action { argument, .. } if argument == &value)
     );
@@ -461,6 +471,45 @@ register-buffer "dynamic"
     assert!(
         matches!(&output.requests[2], HostRequest::ConfigureView { options } if options == &value)
     );
+
+    input.event = "fs_changed".into();
+    input.argument = Value::Null;
+    input.query_changes = Some(zess_plugin::QueryChanges::Watched(vec![
+        zess_plugin::QueryWatch::Script {
+            operation: "echo".into(),
+            argument: value.clone(),
+        },
+    ]));
+    let notification = runtime.dispatch("dynamic", &input).unwrap();
+    assert_eq!(
+        notification.display.unwrap().status,
+        serde_json::json!({"queries": [{"operation": "echo", "argument": value}]}),
+    );
+
+    input.query_changes = None;
+    for (event, argument, expected) in [
+        (
+            "file_directories",
+            zess_plugin::ResourceArgument::FileDirectories(vec![
+                String::new(),
+                "nested files".into(),
+            ]),
+            serde_json::json!(["", "nested files"]),
+        ),
+        (
+            "next-page",
+            zess_plugin::ResourceArgument::SearchNextPage(zess_plugin::SearchCursor {
+                path: "nested files/needle.txt".into(),
+                line: 4002,
+            }),
+            serde_json::json!({"start": {"path": "nested files/needle.txt", "line": 4002}}),
+        ),
+    ] {
+        input.event = event.into();
+        input.resource_argument = Some(argument);
+        let output = runtime.dispatch("dynamic", &input).unwrap();
+        assert_eq!(output.display.unwrap().status, expected);
+    }
 }
 
 #[test]
@@ -656,18 +705,22 @@ register-command "extra-input-argument" 'workspace "Reject an extra argument"
         ("plain-input", None),
         ("scoped-input", Some("custom.input")),
     ] {
-        let CommandOutput::Request(HostRequest::MiniBuffer {
-            purpose,
-            text,
-            key_scope,
-            ..
-        }) = runtime.command(command, &Value::Null).unwrap()
+        let CommandOutput::Request(request @ HostRequest::MiniBuffer { .. }) =
+            runtime.command(command, &Value::Null).unwrap()
         else {
             panic!("script did not return a minibuffer request");
         };
-        assert_eq!(purpose, "answer");
-        assert_eq!(text, "initial");
-        assert_eq!(key_scope.as_deref(), expected_scope);
+        let legacy = serde_json::json!({
+            "type": "mini_buffer",
+            "purpose": "answer",
+            "text": "initial",
+            "key_scope": expected_scope
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), legacy);
+        assert_eq!(
+            serde_json::from_value::<HostRequest>(legacy).unwrap(),
+            request,
+        );
     }
     assert!(
         runtime
@@ -1438,17 +1491,21 @@ register-event "fail"
 "#,
         ))
         .unwrap();
-    let error = runtime.event("fail", &Value::Null).unwrap_err();
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("plugins/失败.w:4:14"),
-        "{message} {:?}",
-        error.downcast_ref::<SteelErr>()
-    );
-    assert!(message.contains("callbacks.w:4:"), "{message}");
-    let original = error.downcast_ref::<SteelErr>().unwrap();
-    assert!(original.span().is_some());
-    assert!(original.stack_trace().is_some());
+    for error in [
+        runtime.event("fail", &Value::Null).unwrap_err(),
+        runtime.event_effect("fail", &Value::Null).unwrap_err(),
+    ] {
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("plugins/失败.w:4:14"),
+            "{message} {:?}",
+            error.downcast_ref::<SteelErr>()
+        );
+        assert!(message.contains("callbacks.w:4:"), "{message}");
+        let original = error.downcast_ref::<SteelErr>().unwrap();
+        assert!(original.span().is_some());
+        assert!(original.stack_trace().is_some());
+    }
 }
 
 #[test]
@@ -1494,12 +1551,19 @@ fn builtin_plugins_preserve_configuration_bindings_and_initialize_once() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     runtime.load_builtin_plugins().unwrap();
+    assert!(matches!(
+        runtime.binding_catalog().implementation(OUTLINE),
+        Some(BindingCommand::OpenOutline)
+    ));
     runtime
         .load(&directory.write(
             "builtin-configuration.w",
             r#"
 define-mode "custom" "probe" ("x" "outline")
 set-view-options! "help" : obj 'gutter #t
+register-command "outline.extra" 'workspace "An unrelated command"
+  lambda : argument
+    . "unrelated"
 register-event "builtin-bindings"
   lambda : value
     and
@@ -1529,11 +1593,55 @@ register-event "builtin-bindings"
         matches!(runtime.command("outline", &serde_json::json!({})).unwrap(), CommandOutput::Request(HostRequest::OpenBuffer { kind, .. }) if kind == "outline")
     );
     runtime.load_builtin_plugins().unwrap();
+    assert!(matches!(
+        runtime.binding_catalog().implementation(OUTLINE),
+        Some(BindingCommand::OpenOutline)
+    ));
     assert_eq!(runtime.view_options("help")["gutter"], true);
     assert_eq!(
         runtime.event("builtin-bindings", &Value::Null).unwrap(),
         true
     );
+    runtime
+        .load(&directory.write(
+            "custom-outline.w",
+            "register-buffer \"outline\" outline-handler\n",
+        ))
+        .unwrap();
+    assert!(matches!(
+        runtime.binding_catalog().implementation(OUTLINE),
+        Some(BindingCommand::Script)
+    ));
+    runtime.load_builtin_plugins().unwrap();
+    assert!(matches!(
+        runtime.binding_catalog().implementation(OUTLINE),
+        Some(BindingCommand::Script)
+    ));
+}
+
+#[test]
+fn a_script_command_replaces_the_builtin_outline_command() {
+    let directory = SourceDirectory::new();
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    runtime.load_builtin_plugins().unwrap();
+    runtime
+        .load(&directory.write(
+            "outline-command.w",
+            r#"
+register-command "outline" (list "text") "Custom outline command"
+  lambda : argument
+    . "custom result"
+"#,
+        ))
+        .unwrap();
+    assert!(matches!(
+        runtime.binding_catalog().implementation(OUTLINE),
+        Some(BindingCommand::Script)
+    ));
+    assert!(matches!(
+        runtime.command(OUTLINE, &Value::Null).unwrap(),
+        CommandOutput::Value(value) if value == "custom result"
+    ));
 }
 
 #[test]

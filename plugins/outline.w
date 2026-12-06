@@ -29,34 +29,7 @@ define : outline-children? symbols
     > (symbol-depth (cadr symbols)) : symbol-depth : car symbols
 
 define : outline-project symbols collapsed compiled-filter
-  let loop
-    : remaining symbols
-      hidden-depth #f
-      rows '()
-    if (null? remaining)
-      reverse rows
-      let*
-        : symbol : car remaining
-          depth : symbol-depth symbol
-          id : symbol-id symbol
-        if (and hidden-depth (> depth hidden-depth))
-          loop (cdr remaining) hidden-depth rows
-          let*
-            : children : outline-children? remaining
-              folded : and children : member id collapsed
-              label
-                string-append
-                  if children (tree-disclosure (not folded)) "  "
-                  symbol-kind symbol
-                  . " "
-                  symbol-name symbol
-              row : display-row id label "symbol" depth
-            loop
-              cdr remaining
-              if folded depth #f
-              if (filter-matches? compiled-filter (symbol-name symbol))
-                cons row rows
-                . rows
+  %outline-project compiled-filter symbols collapsed
 
 define : outline-update input
   let*
@@ -113,14 +86,8 @@ define : outline-handler input
       buffer-output #f #f '()
     outline-update input
 
-register-buffer "outline" outline-handler
-register-context "outline" "text.symbols"
-  array "init" "refresh" "render" "open" "view_cloned" "view_entered" "mode_changed" "toggle" "fold" "unfold" "filter_changed"
+%register-builtin-outline outline-handler
 define-mode "outline" "filter"
-
-register-command "outline" (list "text") "Open outline buffer"
-  lambda : argument
-    request-open-buffer "outline" argument
 
 for-each
   lambda : entry

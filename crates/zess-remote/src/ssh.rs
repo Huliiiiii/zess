@@ -19,9 +19,9 @@ use zess_platform::{
 use zess_protocol::{ClientMessage, ConnectionError, Retriable, ServerMessage, VersionInfo};
 
 use crate::{
-    AskpassConfig, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello, ProxyOperation,
-    ProxyRequest, RemoteProgress, RemoteStage, ServerBootstrap, SessionReplacement,
-    SessionReplacementDecision, SshConnection,
+    AskpassConfig, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyRequest,
+    RemoteProgress, RemoteStage, ServerBootstrap, SessionReplacement, SessionReplacementDecision,
+    SshConnection,
     bootstrap::{BootstrapCache, CachedProxyStatus, ProxyMode, launch_proxy},
 };
 
@@ -322,7 +322,7 @@ pub struct SshConnector<R> {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum CachedProxyHello {
-    Hello(ProxyHello),
+    Hello(ServerMessage),
     Status(CachedProxyStatus),
 }
 
@@ -541,14 +541,10 @@ fn complete_proxy_handshake(
     target: &SshTarget,
     request: &ProxyRequest,
     version: &VersionInfo,
-    hello: ProxyHello,
+    hello: ServerMessage,
     confirm: impl FnOnce(&SessionReplacement) -> Result<bool, ConnectionError>,
 ) -> Result<(ProxyReady, VersionInfo), ConnectionError> {
-    let ProxyHello {
-        message: ServerMessage::Hello { version: peer },
-        create_and_attach,
-    } = hello
-    else {
+    let ServerMessage::Hello { version: peer } = hello else {
         return Err(ConnectionError::non_retryable(anyhow!(
             "remote proxy did not send hello"
         )));
@@ -557,11 +553,6 @@ fn complete_proxy_handshake(
         ConnectionError::new(error)
             .context("Use a Zess build with a matching protocol version on the remote host")
     })?;
-    if matches!(&request.operation, ProxyOperation::CreateAndAttach { .. }) && !create_and_attach {
-        return Err(ConnectionError::non_retryable(anyhow!(
-            "The remote Zess does not support --new. Update Zess on the SSH host and retry"
-        )));
-    }
     write_initial_request(connection, request, target)?;
     let handshake = match read_initial(connection, target)? {
         ProxyHandshake::ConfirmReplacement { session } => {

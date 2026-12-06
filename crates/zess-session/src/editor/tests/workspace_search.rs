@@ -1,4 +1,88 @@
 use super::*;
+use zess_plugin::{SearchPage, SearchPageUpdate};
+use zess_protocol::resource::{PageId, PageInput, PageSource, ResourceEvent, ResourceRequest};
+
+fn receive_search_page(session: &mut Session, generation: u64) -> SearchPage {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        session.tick();
+        for update in session.take_resource_updates() {
+            let Some(SearchPageUpdate::Ready(page)) = update.output.workspace_search else {
+                continue;
+            };
+            assert_eq!(update.generation, generation);
+            assert_eq!(
+                update.output.display.unwrap().rows,
+                [] as [zess_ui::DisplayRow; 0]
+            );
+            return page;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "search did not publish a result page"
+        );
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn search_subscription_publishes_typed_matches_and_reads_the_requested_cursor() {
+    let fixture = Fixture::new();
+    fixture.write("query.txt", &"needle\n".repeat(1001));
+    let mut session = fixture.session(&[]);
+    let mut input = PageInput {
+        generation: 0,
+        selection: zess_plugin::ItemSelection::default(),
+        register: None,
+        mode: "normal".into(),
+        filter: None,
+        source_buffer: None,
+        width: 80,
+        active: true,
+        preview_width: 40,
+        preview_height: 19,
+    };
+    let subscription_id = 7;
+    session.handle_resource(ResourceRequest::Subscribe {
+        subscription_id,
+        page_id: PageId {
+            context_epoch: 0,
+            sequence: 7,
+        },
+        clone_from: None,
+        source: PageSource {
+            kind: "workspace-search".into(),
+            argument: json!({"pattern": "^needle$"}),
+        },
+        input: input.clone(),
+    });
+    let first = receive_search_page(&mut session, input.generation);
+    assert!(first.start.is_none());
+    assert_eq!(first.matches.len(), 1000);
+    let start = first
+        .next
+        .expect("the initial page has more matching lines");
+
+    input.generation += 1;
+    let generation = input.generation;
+    session.handle_resource(ResourceRequest::Update {
+        subscription_id,
+        input,
+        event: ResourceEvent::SearchNextPage {
+            start: start.clone(),
+        },
+    });
+    let last = receive_search_page(&mut session, generation);
+    assert_eq!(last.start, Some(start));
+    let [found] = last.matches.as_slice() else {
+        panic!("expected only the final matching line")
+    };
+    assert_eq!(
+        (&*found.path, found.line, &*found.text),
+        ("query.txt", 1000, "needle")
+    );
+    assert!(last.next.is_none());
+}
 
 #[test]
 fn workspace_search_from_files_opens_the_selected_matching_line() {

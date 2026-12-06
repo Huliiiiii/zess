@@ -1,5 +1,7 @@
 mod files_cache;
 
+use std::fmt::Write as _;
+
 use zess_plugin::{
     ItemNavigation, ItemSelection, PluginOutput, PluginRegistrar, PreviewContent, PreviewLayout,
     PreviewPane,
@@ -117,6 +119,7 @@ impl Terminal {
                     document: None,
                     patch_revision: None,
                     metadata: Some(PageMetadata {
+                        item_filter_domain: zess_plugin::ItemFilterDomain::default(),
                         cache_policy: zess_plugin::PageCachePolicy::FileTree,
                         view_id: 2,
                         buffer_id: 8,
@@ -334,7 +337,10 @@ fn scrolling_the_git_file_tree_leaves_the_preview_untouched() {
         )
         .unwrap();
     let subscription = terminal.workbench.pages.subscription().unwrap();
-    let preview = (0..60).map(|line| format!("預覽行 {line:02}\n")).collect();
+    let mut preview = String::new();
+    for line in 0..60 {
+        writeln!(preview, "預覽行 {line:02}").unwrap();
+    }
     terminal.publish(
         subscription,
         0,
@@ -564,9 +570,10 @@ fn preview_gestures_are_owned_by_the_page_under_the_pointer() {
     let mut terminal = Terminal::document("source\n");
     terminal.width = 160;
     terminal.height = 16;
-    let preview = (0..60)
-        .map(|line| format!("preview row {line:02}\n"))
-        .collect::<String>();
+    let mut preview = String::new();
+    for line in 0..60 {
+        writeln!(preview, "preview row {line:02}").unwrap();
+    }
     let left_subscription = terminal.open_files(
         ["a.txt", "b.txt"].into_iter().map(item).collect(),
         vec![text_preview(preview)],

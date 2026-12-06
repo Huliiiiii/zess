@@ -394,11 +394,11 @@ pub(crate) enum ProjectHunk {
 }
 
 impl ProjectHunk {
-    fn marker(self) -> &'static str {
+    const fn marker(self) -> HunkMarker {
         match self {
-            Self::Staged { .. } => "S",
-            Self::Unstaged { .. } => "U",
-            Self::Overlap => "*",
+            Self::Staged { .. } => HunkMarker::Staged,
+            Self::Unstaged { .. } => HunkMarker::Unstaged,
+            Self::Overlap => HunkMarker::Overlap,
         }
     }
 }
@@ -465,7 +465,7 @@ impl CombinedSection {
         layout: Layout,
         start: usize,
         focused: bool,
-        selection: Option<(SectionSource, Range<usize>)>,
+        selection: Option<&(SectionSource, Range<usize>)>,
     ) {
         self.editor.render_section(
             frame,
@@ -521,7 +521,7 @@ impl CombinedSection {
             )
         };
         editor.pane = unstaged.pane;
-        editor.compared_version = unstaged.compared_version;
+        editor.compared_document = unstaged.compared_document;
         editor.changes = AlignedChange::project(changes).into();
         editor.sync_section_fold_default(folds_open);
         editor.section_folds.rebuild(
@@ -657,7 +657,10 @@ impl Editor {
         documents: &Documents,
     ) -> usize {
         let mut mapped = line;
-        for change in self.section_changes(documents) {
+        if !self.section_layout_ready(documents) {
+            return line;
+        }
+        for change in &*self.changes {
             let (before, after) = match source {
                 SectionSource::Baseline => (&change.lines.original, &change.lines.modified),
                 SectionSource::Current => (&change.lines.modified, &change.lines.original),
@@ -677,7 +680,13 @@ impl Editor {
     pub(crate) fn section_layout_ready(&self, documents: &Documents) -> bool {
         documents
             .text(self.pane.buffer_id)
-            .is_some_and(|document| self.compared_version == Some(document.version()))
+            .is_some_and(|document| self.compared_document == Some(ComparedDocument::new(document)))
+    }
+
+    fn section_geometry_available(&self, documents: &Documents) -> bool {
+        documents
+            .line_count(self.pane.buffer_id)
+            .is_some_and(|lines| self.can_render_comparison(lines))
     }
 
     fn section_mode<'a>(&'a self, documents: &'a Documents) -> &'a str {
@@ -691,7 +700,7 @@ impl Editor {
     }
 
     fn section_changes(&self, documents: &Documents) -> &[AlignedChange] {
-        if self.section_layout_ready(documents) {
+        if self.section_geometry_available(documents) {
             &self.changes
         } else {
             &[]
@@ -707,7 +716,7 @@ impl Editor {
             };
             end - change.lines.modified.end
         });
-        let hidden = if self.section_layout_ready(documents) {
+        let hidden = if self.section_geometry_available(documents) {
             self.section_folds.hidden_rows()
         } else {
             0
@@ -741,7 +750,7 @@ impl Editor {
         layout: Layout,
         raw: usize,
     ) -> usize {
-        if self.section_layout_ready(documents) {
+        if self.section_geometry_available(documents) {
             self.section_folds.display_row(layout, raw)
         } else {
             raw
@@ -762,7 +771,7 @@ impl Editor {
         layout: Layout,
         row: usize,
     ) -> Result<usize, usize> {
-        if self.section_layout_ready(documents) {
+        if self.section_geometry_available(documents) {
             self.section_folds.raw_row(layout, row)
         } else {
             Ok(row)
@@ -777,6 +786,44 @@ impl Editor {
     ) -> usize {
         self.section_raw_row(documents, layout, row)
             .unwrap_or_else(|index| self.section_folds.folds[index].start(layout))
+    }
+
+    pub(crate) fn section_top_line(
+        &self,
+        documents: &Documents,
+        layout: Layout,
+        row: usize,
+    ) -> Option<(SectionSource, usize)> {
+        let row = self.section_unfolded_row(documents, layout, row);
+        let entry = SectionRow::at(self.section_changes(documents), row, layout);
+        if let Some(line) = entry
+            .original
+            .filter(|&line| line < self.index.line_count())
+        {
+            return Some((SectionSource::Baseline, line));
+        }
+        let lines = documents.line_count(self.pane.buffer_id)?;
+        entry
+            .current
+            .filter(|&line| line < lines)
+            .map(|line| (SectionSource::Current, line))
+    }
+
+    pub(crate) fn section_top_row(
+        &self,
+        documents: &Documents,
+        layout: Layout,
+        (source, line): (SectionSource, usize),
+    ) -> usize {
+        let baseline = source == SectionSource::Baseline;
+        let lines = if baseline {
+            self.index.line_count()
+        } else {
+            documents.line_count(self.pane.buffer_id).unwrap_or(1)
+        };
+        let line = line.min(lines.saturating_sub(1));
+        let raw = section_source_row(self.section_changes(documents), layout, line, baseline);
+        self.section_display_row(documents, layout, raw)
     }
 
     pub(crate) fn expand_section_row(
@@ -860,7 +907,7 @@ impl Editor {
             };
             (row, lines)
         };
-        if self.section_layout_ready(documents) {
+        if self.section_geometry_available(documents) {
             self.section_folds
                 .source_distance(self.baseline_focused, row, 1, lines, down)
                 == 0
@@ -876,7 +923,7 @@ impl Editor {
         documents: &mut Documents,
         down: bool,
     ) -> Result<bool> {
-        if self.section_folds.hidden_rows() == 0 || !self.section_layout_ready(documents) {
+        if self.section_folds.hidden_rows() == 0 || !self.section_geometry_available(documents) {
             return Ok(false);
         }
         let command = if down {
@@ -998,7 +1045,7 @@ impl Editor {
         use ProjectDiffFoldCommand::*;
 
         let count = self.take_hunk_count(documents);
-        if !self.section_layout_ready(documents) {
+        if !self.section_geometry_available(documents) {
             return;
         }
         let raw = self.section_cursor_raw(documents, layout);
@@ -1048,7 +1095,7 @@ impl Editor {
         line: usize,
     ) {
         let row = section_source_row(self.section_changes(documents), layout, line, false);
-        let display = if self.section_layout_ready(documents) {
+        let display = if self.section_geometry_available(documents) {
             let display = self.section_folds.display_row(layout, row);
             self.expand_section_row(documents, layout, display);
             self.section_folds.display_row(layout, row)
@@ -1188,7 +1235,7 @@ impl Editor {
         layout: Layout,
         start: usize,
         focused: bool,
-        selection: Option<(SectionSource, Range<usize>)>,
+        selection: Option<&(SectionSource, Range<usize>)>,
         project_hunks: Option<&[ProjectHunk]>,
     ) {
         let pane = self.pane;
@@ -1201,33 +1248,37 @@ impl Editor {
         } else {
             (area, area)
         };
-        let changes = if self.section_layout_ready(documents) {
+        let comparison_ready = self.section_layout_ready(documents);
+        let changes = if self.can_render_comparison(current_lines) {
             self.changes.as_ref()
         } else {
             &[]
         };
+        let old_lines = self.index.line_count();
         let rows: Vec<_> = (start..start + area.height)
             .map(|row| {
-                self.section_raw_row(documents, layout, row)
-                    .map(|row| SectionRow::at(changes, row, layout))
+                self.section_raw_row(documents, layout, row).map(|row| {
+                    let mut row = SectionRow::at(changes, row, layout);
+                    row.original = row.original.filter(|&line| line < old_lines);
+                    row.current = row.current.filter(|&line| line < current_lines);
+                    row
+                })
             })
             .collect();
         let unified_rows = (!split).then(|| {
             rows.iter()
                 .map(|row| {
-                    row.as_ref().ok().map(|row| match row.current {
-                        Some(line) => UnifiedRow::Current {
-                            line,
-                            original: row.original,
-                        },
-                        None => UnifiedRow::Removed(
-                            row.original.expect("a removed row has original text"),
-                        ),
+                    row.as_ref().ok().and_then(|row| {
+                        row.current
+                            .map(|line| UnifiedRow::Current {
+                                line,
+                                original: row.original,
+                            })
+                            .or_else(|| row.original.map(UnifiedRow::Removed))
                     })
                 })
                 .collect()
         });
-        let old_lines = self.index.line_count();
         let old_gutter = gutter_width(
             if split {
                 old_lines
@@ -1251,17 +1302,15 @@ impl Editor {
         let projected_selection;
         let (old_selection, current_selection) = if let Some((source, range)) = &selection {
             let selected_baseline = *source == SectionSource::Baseline;
-            projected_selection = if !split
-                && selected_baseline != self.baseline_focused
-                && self.section_layout_ready(documents)
-            {
-                let text = documents
-                    .text(pane.buffer_id)
-                    .expect("the project section has a document");
-                context_selection(*source, range, &self.index, text, &rows)
-            } else {
-                Vec::new()
-            };
+            projected_selection =
+                if !split && selected_baseline != self.baseline_focused && comparison_ready {
+                    let text = documents
+                        .text(pane.buffer_id)
+                        .expect("the project section has a document");
+                    context_selection(*source, range, &self.index, text, &rows)
+                } else {
+                    Vec::new()
+                };
             let range = std::slice::from_ref(range);
             let projected = projected_selection.as_slice();
             if selected_baseline {
@@ -1321,8 +1370,10 @@ impl Editor {
                 self.section_cursor_raw(documents, layout),
             )),
             rows,
+            ..UnifiedViewport::default()
         });
 
+        let staged_marker = self.staged_marker();
         let mut old = old.rows.into_iter().zip(old.hit_positions);
         let mut current = current.rows.into_iter().zip(current.hit_positions);
         for (offset, row) in rows.into_iter().enumerate() {
@@ -1356,6 +1407,14 @@ impl Editor {
             let (current_line, mut current_hit) = row.current.and_then(|_| current.next()).unzip();
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
+            let marker = if let Some(hunks) = project_hunks {
+                let raw = self.section_unfolded_row(documents, layout, start + offset);
+                project_hunk_at(changes, hunks, raw, layout).map(ProjectHunk::marker)
+            } else if row.changed {
+                staged_marker
+            } else {
+                None
+            };
             if let Some(line) = row.original {
                 render_line(
                     &mut before,
@@ -1363,6 +1422,7 @@ impl Editor {
                     old_area.width,
                     old_gutter,
                     row.changed.then_some(ChangedLine::Deleted),
+                    marker,
                 );
             }
             if let Some(line) = row.current {
@@ -1372,26 +1432,12 @@ impl Editor {
                     current_area.width,
                     current_gutter,
                     row.changed.then_some(ChangedLine::Added),
+                    marker,
                 );
-            }
-            let marker = if let Some(hunks) = project_hunks {
-                let raw = self.section_unfolded_row(documents, layout, start + offset);
-                project_hunk_at(changes, hunks, raw, layout).map(ProjectHunk::marker)
-            } else if row.changed && matches!(self.source, Source::Staged { .. }) {
-                Some("S")
-            } else {
-                None
-            };
-            if let Some(marker) = marker {
-                if row.original.is_some() && old_gutter != 0 {
-                    before.spans[0].text = marker.into();
-                }
-                if row.current.is_some() && current_gutter != 0 {
-                    after.spans[0].text = marker.into();
-                }
             }
             if !split
                 && !row.changed
+                && comparison_ready
                 && let (Some(original), Some(modified), Some(old_hit), Some(current_hit)) =
                     (row.original, row.current, &mut old_hit, &mut current_hit)
             {

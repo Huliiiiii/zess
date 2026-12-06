@@ -131,6 +131,58 @@ impl Sidebar {
 }
 
 impl Workbench {
+    pub(super) fn request_git_worktree_recovery(&self) {
+        let subscription = self
+            .git
+            .as_ref()
+            .and_then(|git| git.pages.subscription())
+            .or_else(|| self.git_gutter_subscription_id())
+            .or_else(|| self.pages.subscription())
+            .or_else(|| self.other_pages.values().find_map(Pages::subscription));
+        if let Some(subscription) = subscription {
+            self.pages.request_git_worktree(subscription);
+        }
+    }
+
+    pub(super) fn refresh_open_git_project(&mut self, state: &SessionSnapshot) {
+        if self.git.as_ref().is_some_and(|git| git.project.is_some()) {
+            self.update_git_project(state);
+        }
+    }
+
+    pub(super) fn prune_saved_git_worktree_comparisons(&mut self, state: &SessionSnapshot) {
+        if self
+            .git
+            .as_ref()
+            .and_then(|git| git.project.as_ref())
+            .is_some_and(|project| project.has_clean_retained_worktree(&self.documents))
+        {
+            self.update_git_project(state);
+        }
+    }
+
+    pub(super) fn apply_git_worktree_changes(&mut self, changes: &GitWorktreeChanges) -> bool {
+        if changes.inventory.is_some() {
+            self.refresh_git_file_views();
+        }
+        if matches!(changes.inventory, Some(GitWorktreeChange::Resynchronized)) {
+            self.invalidate_git_sidebar_comparison(None);
+        } else if !changes.comparisons.is_empty() {
+            self.invalidate_git_sidebar_comparison(Some(&changes.comparisons));
+        }
+        changes.inventory.is_some() || !changes.comparisons.is_empty()
+    }
+
+    pub(super) fn refresh_git_file_views(&mut self) {
+        self.pages.refresh_git_files();
+        for pages in self.other_pages.values_mut() {
+            pages.refresh_git_files();
+        }
+        if let Some(git) = &mut self.git {
+            git.pages.refresh_git_files();
+        }
+    }
+
     pub(super) fn git_sidebar_focused(&self) -> bool {
         self.git
             .as_ref()
@@ -507,6 +559,7 @@ impl Workbench {
         } else {
             self.refresh_git_comparison_paths(paths);
         }
+        self.invalidate_git_gutter(paths);
     }
 
     pub(super) fn refresh_git_comparison(&mut self) {
@@ -524,12 +577,14 @@ impl Workbench {
         }
         match std::mem::take(&mut git.query) {
             ComparisonQuery::Idle => {}
-            ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request) => {
-                git.query = if paths.is_none_or(|paths| paths.contains(&request.target.path)) {
-                    ComparisonQuery::Invalidated(request)
-                } else {
-                    ComparisonQuery::Reading(request)
-                };
+            ComparisonQuery::Reading(request)
+                if paths.is_none_or(|paths| paths.contains(&request.target.path)) =>
+            {
+                git.query = ComparisonQuery::Invalidated(request);
+                return;
+            }
+            pending => {
+                git.query = pending;
                 return;
             }
         }
@@ -639,27 +694,42 @@ impl Workbench {
     pub(super) fn update_git_comparison(
         &mut self,
         buffer: u64,
-        baseline: IndexSnapshot,
+        baseline: &IndexSnapshot,
         state: &SessionSnapshot,
+        invalidate_comparison: bool,
     ) {
         if let Some(path) = super::git_gutter::file_path(state, buffer) {
-            if let Some(git) = &mut self.git {
+            if invalidate_comparison && let Some(git) = &mut self.git {
                 git.query = match std::mem::take(&mut git.query) {
                     ComparisonQuery::Reading(request)
-                        if request.side == DiffSide::Unstaged && request.target.path == &*path =>
+                        if request.side == DiffSide::Unstaged && request.target.path == *path =>
                     {
                         ComparisonQuery::Invalidated(request)
                     }
                     query => query,
                 };
             }
-            self.publish_git_worktree(&state.workspace_root, buffer, &path, &baseline);
-            if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) {
+            self.publish_git_worktree(&state.workspace_root, buffer, &path, baseline);
+            if invalidate_comparison
+                && let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut())
+            {
                 project.invalidate_comparisons(Some(&[path.into_owned()]));
-                self.read_git_project(ProjectRead::Active);
             }
         } else {
-            self.apply_worktree_baseline_to_views(buffer, &baseline, None);
+            self.apply_worktree_baseline_to_views(buffer, baseline, None);
+        }
+    }
+
+    pub(super) fn revalidate_git_document_comparison(
+        &mut self,
+        buffer: u64,
+        state: &SessionSnapshot,
+    ) {
+        for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
+            pages.update_live_diff(buffer, None, None);
+        }
+        if let Some(path) = super::git_gutter::file_path(state, buffer) {
+            self.invalidate_git_sidebar_comparison(Some(&[path.into_owned()]));
         }
     }
 
@@ -743,10 +813,14 @@ impl Workbench {
                     .is_some_and(|(side, _)| side == DiffSide::Unstaged)
             {
                 git.previous = Some(previous);
-            } else if !focus && staged && pane.buffer_id != previous.buffer_id {
+            } else if !focus
+                && staged
+                && pane.buffer_id != editor.pane.buffer_id
+                && editor.target() == Some((request.side, &request.target))
+            {
                 previous_position = self
                     .documents
-                    .position(previous.buffer_id, previous.view_id);
+                    .view_state(editor.pane.buffer_id, editor.pane.view_id);
             }
             editor.update_comparison(pane, comparison);
         } else {
@@ -761,9 +835,9 @@ impl Workbench {
         }
         panes.set_buffer(pane.view_id, pane.buffer_id);
         self.documents.open(pane.buffer_id);
-        if let Some((row, _)) = previous_position {
-            self.initial_lines
-                .insert((pane.buffer_id, pane.view_id), row);
+        if let Some(position) = previous_position {
+            self.positions
+                .insert((pane.buffer_id, pane.view_id), position);
         }
         if focus && self.git_sidebar_focused() && !self.modal_input_active() {
             self.focus_pane(pane.view_id);

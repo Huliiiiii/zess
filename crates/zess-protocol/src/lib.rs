@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -609,15 +609,12 @@ pub enum CommandAction {
         action_id: u64,
         buffer_id: u64,
     },
-    Paste {
-        text: String,
+    StopSession {
+        target: CommandTarget,
     },
-    CommandLine {
-        text: String,
-    },
-    Command {
+    SetTheme {
+        target: CommandTarget,
         name: String,
-        argument: serde_json::Value,
     },
     ClosePageDocument {
         buffer_id: u64,
@@ -676,8 +673,9 @@ pub enum CommandAction {
         buffer_id: u64,
         replacement: u64,
     },
-    Save {
+    ReloadDocument {
         buffer_id: u64,
+        path: String,
         version: u64,
     },
 }
@@ -745,6 +743,11 @@ pub enum CommandOutcome {
     Saved {
         buffer_id: u64,
         version: u64,
+    },
+    DocumentReloaded {
+        buffer_id: u64,
+        version: u64,
+        status: SessionStatus,
     },
     Failed {
         #[serde(flatten)]

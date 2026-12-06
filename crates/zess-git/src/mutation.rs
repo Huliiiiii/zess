@@ -245,7 +245,7 @@ impl FileMutationPlan {
 
     fn prepare(
         repository: &Repository,
-        request: FileMutationRequest,
+        request: &FileMutationRequest,
         execution: &impl Execution,
     ) -> Result<Self> {
         ensure!(!request.entries.is_empty(), "No Git changes selected");
@@ -314,7 +314,7 @@ impl FileMutationPlan {
 impl Repository {
     pub fn mutate_files(
         &self,
-        request: FileMutationRequest,
+        request: &FileMutationRequest,
         execution: &impl Execution,
     ) -> Result<()> {
         FileMutationPlan::prepare(self, request, execution)?.execute(self, execution)

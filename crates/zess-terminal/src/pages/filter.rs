@@ -1,8 +1,10 @@
+use anyhow::Result;
+use std::collections::HashMap;
 use zess_filter::{Case, Filter, Query, QueryKind};
-use zess_plugin::BindingCatalog;
+use zess_plugin::{BindingCatalog, PathFilter};
 use zess_protocol::workspace_view::pages::PreviewPosition;
 
-use crate::editor::filter::FilterTarget;
+use crate::editor::filter::{FilterExit, FilterTarget};
 
 use super::*;
 
@@ -13,14 +15,47 @@ pub(crate) struct ItemAnchors {
     scroll: usize,
 }
 
+impl ItemAnchors {
+    pub(super) fn remap(&mut self, ids: &HashMap<String, String>) {
+        self.selection.primary = self
+            .selection
+            .primary
+            .as_ref()
+            .and_then(|id| ids.get(id))
+            .cloned();
+        self.selection.anchor = self
+            .selection
+            .anchor
+            .as_ref()
+            .and_then(|id| ids.get(id))
+            .cloned();
+        self.selection.selected = self
+            .selection
+            .selected
+            .iter()
+            .filter_map(|id| ids.get(id).cloned())
+            .collect();
+        self.top = self
+            .top
+            .as_ref()
+            .and_then(|(id, offset)| ids.get(id).map(|id| (id.clone(), *offset)));
+    }
+}
+
+enum LocalFilter {
+    Text(Filter),
+    Path(PathFilter),
+}
+
 pub(super) struct PageFilterEdit {
     original: Option<PageFilter>,
+    compiled: Option<LocalFilter>,
     mode: ModeId,
     preview: Option<PreviewPosition>,
     anchors: ItemAnchors,
 }
 
-fn filter_query(filter: &PageFilter) -> Query {
+pub(super) fn filter_query(filter: &PageFilter) -> Query {
     Query {
         kind: match filter.kind {
             FilterKind::Plain => QueryKind::Plain,
@@ -32,7 +67,43 @@ fn filter_query(filter: &PageFilter) -> Query {
 }
 
 impl Page {
-    fn item_anchors(&self) -> ItemAnchors {
+    fn local_filter(&self) -> Option<LocalFilter> {
+        match &self.rows {
+            PageRows::WorkspaceFiles(_) => self.local_file_filter().cloned().map(LocalFilter::Path),
+            PageRows::Git(_) => self.local_git_filter().cloned().map(LocalFilter::Path),
+            PageRows::ClientOutline(_) => self.outline_filter().cloned().map(LocalFilter::Text),
+            PageRows::ProjectSymbols(symbols) => Some(LocalFilter::Text(symbols.filter().clone())),
+            PageRows::WorkspaceSearch(search) => Some(LocalFilter::Text(search.filter().clone())),
+            _ => None,
+        }
+    }
+
+    fn compile_item_filter(&self, query: &Query) -> Result<LocalFilter> {
+        match &self.rows {
+            PageRows::Git(_) | PageRows::WorkspaceFiles(_) => Ok(LocalFilter::Path(
+                PathFilter::compile(query, Case::Sensitive)?,
+            )),
+            PageRows::ProjectSymbols(_) => Ok(LocalFilter::Text(Filter::compile(
+                query,
+                Case::Insensitive,
+            )?)),
+            PageRows::Plugin(_) if self.item_filter_domain == ItemFilterDomain::WorkspacePath => {
+                Ok(LocalFilter::Path(PathFilter::compile(
+                    query,
+                    Case::Sensitive,
+                )?))
+            }
+            _ => Ok(LocalFilter::Text(Filter::compile(query, Case::Sensitive)?)),
+        }
+    }
+
+    pub(super) fn remap_filter_anchors(&mut self, ids: &HashMap<String, String>) {
+        if let Some(edit) = &mut self.filter_edit {
+            edit.anchors.remap(ids);
+        }
+    }
+
+    pub(super) fn item_anchors(&self) -> ItemAnchors {
         let scroll = self.position.scroll;
         let top = self
             .display
@@ -68,9 +139,12 @@ impl Page {
                     self.item_rows(height).len(),
                     5,
                 ));
-        if let Some(primary) = &anchors.selection.primary
-            && !rows.iter().any(|row| &row.id == primary)
-            && let Some(previous_row) = anchors.primary_row
+        if let Some(previous_row) = anchors.primary_row
+            && !anchors
+                .selection
+                .primary
+                .as_ref()
+                .is_some_and(|primary| rows.iter().any(|row| &row.id == primary))
         {
             anchors.selection.primary = rows
                 .iter()
@@ -82,6 +156,9 @@ impl Page {
         anchors.selection.reconcile(rows);
         let moved = anchors.selection != self.position.selection;
         self.position.selection = anchors.selection;
+        if let Some(subscription) = &mut self.subscription {
+            subscription.reconcile_source_navigation(self.position.selection.primary.as_deref());
+        }
         moved
     }
 
@@ -118,67 +195,68 @@ impl Pages {
     pub(crate) fn filter_target_id(
         &self,
         catalog: Option<&BindingCatalog>,
-    ) -> Option<(PageId, u64)> {
+    ) -> Option<(PageId, Option<u64>)> {
+        if self.suspended {
+            return None;
+        }
         let page = self.stack.last()?;
-        let subscription = page.subscription_id()?;
-        let filterable = page.project_symbols.is_some()
+        let subscription = page.subscription_id();
+        let filterable = page.has_local_outline()
+            || matches!(page.rows, PageRows::ProjectSymbols(_))
             || catalog
                 .is_some_and(|catalog| catalog.supports_item_filter(&page.position.source.kind));
-        (filterable && page.previews.scope().is_none())
-            .then_some((page.position.page_id, subscription))
+        (filterable
+            && (subscription.is_some() || page.has_local_outline())
+            && page.previews.scope().is_none())
+        .then_some((page.position.page_id, subscription))
     }
 
     pub(crate) fn filter(&mut self, filter: Option<&PageFilter>) {
         let query = filter.map_or_else(Query::default, filter_query);
-        match Filter::compile(&query, self.filter_case()) {
-            Ok(filter) => self.set_filter(filter),
-            Err(error) => self.effects.push(HostRequest::Error {
-                error: zess_error::ErrorReport::from_error(&error),
-            }),
+        if let Err(error) = self.set_filter(&query) {
+            self.effects.push(HostRequest::Error {
+                error: zess_error::ErrorReport::capture(&error),
+            });
         }
     }
 
     pub(crate) fn abort_filter(&mut self) {
-        let Some(edit) = self.stack.last().and_then(|page| page.filter_edit.as_ref()) else {
-            return;
-        };
-        let query = edit
-            .original
-            .as_ref()
-            .map_or_else(Query::default, filter_query);
-        let original = Filter::compile(&query, self.filter_case())
-            .expect("the original item filter was accepted before editing");
-        self.finish_filter(Some(original));
+        self.finish_filter(FilterExit::Cancel);
     }
 
-    fn apply_item_filter(&mut self, filter: Filter, position: Option<PageFilter>) {
+    fn apply_item_filter(&mut self, filter: Option<LocalFilter>, position: Option<PageFilter>) {
         let page = self
             .stack
             .last_mut()
             .expect("applying an item filter requires an open list");
         page.position.filter = position;
-        if let Some(project) = &mut page.project_symbols {
-            project.set_filter(filter);
-            self.publish_project_symbol_rows();
-        } else {
+        let applied = match (&mut page.rows, filter) {
+            (PageRows::ProjectSymbols(project), Some(LocalFilter::Text(filter))) => {
+                project.set_filter(filter);
+                self.publish_project_symbol_rows();
+                true
+            }
+            (PageRows::ClientOutline(_), Some(LocalFilter::Text(filter))) => {
+                self.apply_outline_filter(&filter)
+            }
+            (PageRows::WorkspaceSearch(_), Some(LocalFilter::Text(filter))) => {
+                self.apply_workspace_search_filter(&filter)
+            }
+            (PageRows::WorkspaceFiles(_), Some(LocalFilter::Path(filter))) => {
+                self.apply_local_file_filter(&filter)
+            }
+            (PageRows::Git(_), Some(LocalFilter::Path(filter))) => {
+                self.apply_local_git_filter(&filter)
+            }
+            _ => false,
+        };
+        if !applied {
             self.update(ResourceEvent::FilterChanged);
         }
     }
 }
 
 impl FilterTarget for Pages {
-    fn filter_case(&self) -> Case {
-        if self
-            .stack
-            .last()
-            .is_some_and(|page| page.project_symbols.is_some())
-        {
-            Case::Insensitive
-        } else {
-            Case::Sensitive
-        }
-    }
-
     fn begin_filter(&mut self) -> Query {
         let page = self
             .stack
@@ -188,6 +266,7 @@ impl FilterTarget for Pages {
         let query = original.as_ref().map_or_else(Query::default, filter_query);
         page.filter_edit = Some(PageFilterEdit {
             original,
+            compiled: page.local_filter(),
             mode: page.position.mode,
             preview: page
                 .previews
@@ -202,12 +281,11 @@ impl FilterTarget for Pages {
         query
     }
 
-    fn set_filter(&mut self, filter: Filter) {
+    fn set_filter(&mut self, query: &Query) -> Result<()> {
         let Some(page) = self.stack.last_mut() else {
-            return;
+            return Ok(());
         };
-        let query = filter.query();
-        let position = (!filter.is_empty()).then(|| PageFilter {
+        let position = (!query.text.is_empty()).then(|| PageFilter {
             kind: match query.kind {
                 QueryKind::Plain => FilterKind::Plain,
                 QueryKind::Glob => FilterKind::Glob,
@@ -216,32 +294,62 @@ impl FilterTarget for Pages {
             text: query.text.clone(),
         });
         if page.position.filter == position {
-            return;
+            return Ok(());
         }
+        let filter = page.compile_item_filter(query)?;
         page.pending_filter_anchors = None;
-        self.apply_item_filter(filter, position);
+        self.apply_item_filter(Some(filter), position);
+        Ok(())
     }
 
-    fn finish_filter(&mut self, restore: Option<Filter>) {
+    fn finish_filter(&mut self, exit: FilterExit) {
         let Some(page) = self.stack.last_mut() else {
             return;
         };
         let Some(edit) = page.filter_edit.take() else {
             return;
         };
-        let Some(original) = restore else {
+        if matches!(exit, FilterExit::Accept) {
+            let select = (page.has_local_file_rows()
+                || (page.has_local_git_files()
+                    && page.cache_policy
+                        == PageCachePolicy::GitFiles(zess_plugin::GitFilePage::Changes)))
+                && page.position.selection.primary != edit.anchors.selection.primary;
+            let has_selection = page.position.selection.primary.is_some();
+            if select && !has_selection {
+                page.previews = Previews::default();
+                page.visible_preview = None;
+                page.preview_primary = None;
+                page.preview_pending();
+            }
             self.set_mode(edit.mode);
+            if select && has_selection {
+                self.update(ResourceEvent::Select {
+                    navigation: ItemNavigation::Jump,
+                });
+            }
             return;
-        };
+        }
         let mut anchors = Some(edit.anchors);
-        if page.project_symbols.is_none() {
+        if page.local_filter().is_none() {
             page.pending_filter_anchors = anchors.take();
         }
         if page.position.filter == edit.original {
             self.set_mode(edit.mode);
         } else {
             page.position.mode = edit.mode;
-            self.apply_item_filter(original, edit.original);
+            let compiled = edit.compiled.or_else(|| {
+                if page.local_filter().is_some() {
+                    let query = edit
+                        .original
+                        .as_ref()
+                        .map_or_else(Query::default, filter_query);
+                    page.compile_item_filter(&query).ok()
+                } else {
+                    None
+                }
+            });
+            self.apply_item_filter(compiled, edit.original);
         }
         if let Some(anchors) = anchors {
             self.restore_item_anchors(anchors);

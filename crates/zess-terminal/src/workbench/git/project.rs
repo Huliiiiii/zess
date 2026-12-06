@@ -1,4 +1,8 @@
-use std::{collections::HashMap, ops::Range, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    time::Instant,
+};
 
 use zess_plugin::{
     HunkMotion, ProjectDiffFoldCommand, StatusContent, StatusContext, StatusPosition,
@@ -7,10 +11,7 @@ use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 
 use super::*;
 use crate::{
-    pages::{
-        GitSidebarItems,
-        live_diff::{CombinedSection, Layout, ProjectHunk, SectionSource},
-    },
+    pages::live_diff::{CombinedSection, Layout, ProjectHunk, SectionSource},
     statusline::{LOADING_DELAY, Statuslines, Target},
 };
 
@@ -18,6 +19,12 @@ use crate::{
 struct SectionPosition {
     file: usize,
     row: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SectionCursor {
+    file: usize,
+    line: (SectionSource, usize),
 }
 
 enum SectionEntry {
@@ -34,6 +41,7 @@ struct ProjectFile {
     path: String,
     staged: Option<DiffTarget>,
     unstaged: Option<DiffTarget>,
+    unsaved_worktree: Option<u64>,
 }
 
 impl ProjectFile {
@@ -161,12 +169,13 @@ pub(super) struct ProjectDiff {
     default_revision: u64,
     active: usize,
     top: SectionPosition,
+    top_line: Option<(SectionSource, usize)>,
     direction: ScrollDirection,
     layout: Layout,
     folds_open: bool,
     area: Option<PreviewArea>,
     // The cursor can stay away from the viewport while reading with the mouse wheel.
-    cursor: Option<SectionPosition>,
+    cursor: Option<SectionCursor>,
     enter_row: Option<SectionEntry>,
     pending_symbol: Option<PendingSymbolJump>,
     hunk_jump: Option<HunkJump>,
@@ -188,6 +197,7 @@ impl ProjectDiff {
             default_revision: 0,
             active: 0,
             top: SectionPosition::default(),
+            top_line: None,
             direction: ScrollDirection::Down,
             layout: Layout::Unified,
             folds_open: false,
@@ -340,9 +350,8 @@ impl ProjectDiff {
                         .as_ref()
                         .ok()?;
                     editor
-                        .staged_hunk_patch_at(Self::hunk_source(baseline), line, documents)
-                        .ok()?;
-                    Some(CursorHunk::Exact(DiffSide::Staged))
+                        .has_staged_hunk_at(Self::hunk_source(baseline), line, documents)
+                        .then_some(CursorHunk::Exact(DiffSide::Staged))
                 }
                 ProjectHunk::Unstaged { .. } => Some(CursorHunk::Exact(DiffSide::Unstaged)),
                 ProjectHunk::Overlap => Some(CursorHunk::Overlap),
@@ -860,6 +869,7 @@ impl ProjectDiff {
             std::cmp::Ordering::Equal => return,
         };
         self.top = top;
+        self.top_line = None;
     }
 
     fn jump(&mut self, file: usize) {
@@ -867,6 +877,7 @@ impl ProjectDiff {
         self.text_selection = None;
         self.active = file;
         self.set_top(SectionPosition { file, row: 0 });
+        self.top_line = None;
         self.cursor = None;
         self.enter_row = Some(SectionEntry::Row(0));
         self.drag = None;
@@ -874,7 +885,7 @@ impl ProjectDiff {
 
     fn update_files(
         &mut self,
-        items: GitSidebarItems,
+        items: zess_plugin::git_tree::SidebarItems,
         primary: Option<&str>,
         documents: &Documents,
     ) {
@@ -888,14 +899,39 @@ impl ProjectDiff {
             .into_iter()
             .map(|target| (target.path.clone(), target))
             .collect();
-        let files = items
-            .targets
+        let mut targets = items.targets;
+        let paths = targets
+            .iter()
+            .map(|target| target.path.as_str())
+            .collect::<HashSet<_>>();
+        let mut unsaved = HashMap::new();
+        let mut retained = Vec::new();
+        // Keep loaded editor changes when Git's disk status loses the unstaged side.
+        for (position, file) in self.files.iter().enumerate() {
+            if !unstaged.contains_key(&file.path)
+                && let Some(target) = &file.unstaged
+                && let Some(section) = self.sections.get(&(DiffSide::Unstaged, target.clone()))
+                && let Ok(editor) = &section.content
+                && documents.modified(editor.pane.buffer_id) == Some(true)
+            {
+                unsaved.insert(file.path.clone(), editor.pane.buffer_id);
+                unstaged.insert(file.path.clone(), target.clone());
+                if !paths.contains(file.path.as_str()) {
+                    retained.push((position, target.clone()));
+                }
+            }
+        }
+        for (position, target) in retained {
+            targets.insert(position.min(targets.len()), target);
+        }
+        let files = targets
             .into_iter()
             .map(|target| {
                 let path = target.path;
                 ProjectFile {
                     staged: staged.remove(&path),
                     unstaged: unstaged.remove(&path),
+                    unsaved_worktree: unsaved.remove(&path),
                     path,
                 }
             })
@@ -929,14 +965,21 @@ impl ProjectDiff {
         }) {
             self.explicit_comparison = None;
         }
-        if self.files.get(active).map(|file| &file.path) == previous_active.as_ref()
-            && let Some(top) = previous_top.as_deref().and_then(|path| self.file(path))
-        {
+        if self.files.get(active).map(|file| &file.path) == previous_active.as_ref() {
             if let Some(cursor) = &mut self.cursor {
                 cursor.file = active;
             }
             self.active = active;
-            self.top.file = top;
+            if let Some(top) = previous_top.as_deref().and_then(|path| self.file(path)) {
+                self.top.file = top;
+            } else {
+                self.set_top(SectionPosition {
+                    file: active,
+                    row: 0,
+                });
+                self.top_line = None;
+                self.cursor = None;
+            }
             if self.key(active) != previous_key {
                 self.enter_row = previous_line.map(SectionEntry::SourceLine);
             }
@@ -954,6 +997,13 @@ impl ProjectDiff {
         self.sections.retain(|(side, target), _| {
             files.iter().any(|file| file.target(*side) == Some(target))
         });
+    }
+
+    pub(super) fn has_clean_retained_worktree(&self, documents: &Documents) -> bool {
+        self.files.iter().any(|file| {
+            file.unsaved_worktree
+                .is_some_and(|buffer| documents.modified(buffer) != Some(true))
+        })
     }
 
     pub(super) fn invalidate_comparisons(&mut self, paths: Option<&[String]>) {
@@ -1083,6 +1133,7 @@ impl ProjectDiff {
             && let Some(editor) = self.editor(self.top.file)
         {
             self.top.row = 1 + editor.section_display_row(documents, layout, top);
+            self.top_line = None;
         }
         self.cursor = None;
     }
@@ -1098,6 +1149,14 @@ impl ProjectDiff {
         Some(SectionPosition {
             file: self.active,
             row,
+        })
+    }
+
+    fn source_cursor(&self, documents: &Documents) -> Option<SectionCursor> {
+        let line = self.active_editor()?.cursor_source_line(documents).ok()?;
+        Some(SectionCursor {
+            file: self.active,
+            line,
         })
     }
 
@@ -1196,7 +1255,7 @@ impl ProjectDiff {
             };
             editor.goto_section_source_line(documents, layout, line);
             self.enter_row = None;
-            self.cursor = self.cursor_position(documents);
+            self.cursor = self.source_cursor(documents);
             return true;
         }
         let (row, baseline) = match self.enter_row {
@@ -1212,7 +1271,7 @@ impl ProjectDiff {
             editor.goto_section_row(documents, layout, row, baseline);
             self.enter_row = None;
             self.cursor = (self.active == self.top.file)
-                .then(|| self.cursor_position(documents))
+                .then(|| self.source_cursor(documents))
                 .flatten();
             return true;
         }
@@ -1463,13 +1522,18 @@ impl ProjectDiff {
             editor.reveal_section_cursor(documents, layout);
         }
         let height = area.height.saturating_sub(1);
+        if let Some(line) = self.top_line
+            && let Some(editor) = self.editor(self.top.file)
+        {
+            self.top.row = 1 + editor.section_top_row(documents, layout, line);
+        }
         self.top.row = self
             .top
             .row
             .min(self.rows(self.top.file, documents).saturating_sub(1));
-        let cursor = self.cursor_position(documents);
+        let cursor = self.source_cursor(documents);
         if cursor != self.cursor
-            && let Some(cursor) = cursor
+            && let Some(cursor) = self.cursor_position(documents)
         {
             let offset = isize::try_from(height.saturating_sub(1)).unwrap_or(isize::MAX);
             let bottom = self.shifted(self.top, offset, documents);
@@ -1480,6 +1544,12 @@ impl ProjectDiff {
             }
         }
         self.cursor = cursor;
+        if self.top_line.is_none()
+            && let Some(row) = self.top.row.checked_sub(1)
+            && let Some(editor) = self.editor(self.top.file)
+        {
+            self.top_line = editor.section_top_line(documents, layout, row);
+        }
 
         let mut y = 0;
         let mut row = self.top.row;
@@ -1535,7 +1605,7 @@ impl ProjectDiff {
                     layout,
                     row - 1,
                     self.active == file && focused,
-                    selected,
+                    selected.as_ref(),
                 );
                 y += body_height;
                 row = 0;
@@ -1555,7 +1625,7 @@ impl ProjectDiff {
                         layout,
                         row - 1,
                         active,
-                        selected,
+                        selected.as_ref(),
                         None,
                     );
                 }
@@ -1699,7 +1769,7 @@ impl ProjectDiff {
                             editor.goto_section_row(documents, layout, row, false);
                         }
                         self.enter_row = None;
-                        self.cursor = self.cursor_position(documents);
+                        self.cursor = self.source_cursor(documents);
                         return Ok(true);
                     }
                     self.enter_row = Some(SectionEntry::Row(position.row.saturating_sub(1)));
@@ -2112,7 +2182,7 @@ impl Workbench {
         if !git.project_requested {
             return;
         }
-        let Some(items) = git.pages.git_sidebar_items() else {
+        let Some(items) = git.pages.git_items() else {
             return;
         };
         let mut previous = self.panes.as_ref().map(DocumentPanes::active);

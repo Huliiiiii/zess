@@ -307,12 +307,18 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
     settle(&mut session);
     assert_ne!(session.client_state.focus, source);
     session
-        .execute_command("diff.select-hunk", json!({}))
+        .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
     assert_eq!(
         session.begin_operation(
             "stage-hunk",
-            &zess_protocol::CommandAction::Command {
+            &zess_protocol::CommandAction::Invoke {
+                target: zess_protocol::CommandTarget::View {
+                    view_id: session.client_state.focus,
+                    buffer_id: session.client_state.views[&session.client_state.focus]
+                        .location
+                        .buffer,
+                },
                 name: "diff.apply-selection".into(),
                 argument: json!({}),
             }
@@ -340,10 +346,10 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
             .any(|member| diff_side(&session, member) == Some(zess_git::DiffSide::Staged))
     );
     session
-        .execute_command("diff.select-hunk", json!({}))
+        .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     finish_patch(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
@@ -363,7 +369,7 @@ fn staging_one_diff_line_keeps_unselected_changes_out_of_the_index() {
     settle(&mut session);
     selected_diff_row(&mut session, "+first addition");
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     finish_patch(&mut session);
     assert_eq!(
@@ -379,7 +385,10 @@ fn staging_one_diff_line_keeps_unselected_changes_out_of_the_index() {
 #[test]
 fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
     let (fixture, path) = repository();
-    let baseline = (0..25).map(|n| format!("line {n}\n")).collect::<String>();
+    let mut baseline = String::new();
+    for n in 0..25 {
+        writeln!(baseline, "line {n}").unwrap();
+    }
     fs::write(&path, &baseline).unwrap();
     git(&fixture, &["add", "note.txt"]);
     git(&fixture, &["commit", "--quiet", "-m", "many lines"]);
@@ -470,10 +479,10 @@ fn a_failed_index_update_leaves_the_diff_available_for_retry() {
     settle(&mut session);
     fs::write(fixture.0.join(".git/index.lock"), "held").unwrap();
     session
-        .execute_command("diff.select-hunk", json!({}))
+        .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -495,10 +504,10 @@ fn a_failed_index_update_leaves_the_diff_available_for_retry() {
     ));
     fs::remove_file(fixture.0.join(".git/index.lock")).unwrap();
     session
-        .execute_command("diff.select-hunk", json!({}))
+        .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     finish_patch(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
@@ -518,7 +527,7 @@ fn visual_line_selection_stages_only_the_selected_additions() {
         session.input(key);
     }
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     finish_patch(&mut session);
     assert_eq!(
@@ -970,7 +979,7 @@ fn a_diff_without_text_lines_has_no_selection_or_source_jump() {
     assert_eq!(snapshot["diff_selection"]["start_row"], Value::Null);
     assert_eq!(snapshot["diff_selection"]["end_row"], Value::Null);
     let error = session
-        .execute_command("diff.edit-source", json!({}))
+        .execute_command("diff.edit-source", &json!({}))
         .unwrap_err();
     assert_eq!(error.to_string(), "this diff has no selected source line");
     assert_eq!(session.client_state.focus, target);
@@ -1051,9 +1060,10 @@ fn diff_half_page_navigation_uses_the_viewport_and_preserves_line_mode() {
     let mut session = fixture.session(&[]);
     session.resize(80, 12);
     let source = session.client_state.focus;
-    let lines = (0..40)
-        .map(|line| format!("+line {line}\n"))
-        .collect::<String>();
+    let mut lines = String::new();
+    for line in 0..40 {
+        writeln!(lines, "+line {line}").unwrap();
+    }
     session
         .show_preview(
             session.client_state.views.page_id(source),

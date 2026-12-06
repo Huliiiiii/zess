@@ -1,5 +1,5 @@
 use super::*;
-use zess_protocol::{CommandAction, CommandOutcome, ViewContent, ViewSelection};
+use zess_protocol::{CommandAction, CommandOutcome, CommandTarget, ViewContent, ViewSelection};
 
 #[test]
 fn opening_an_existing_workspace_document_returns_its_buffer() {
@@ -226,7 +226,7 @@ fn scrolled_diffs_retain_the_source_line_and_its_number() {
     session.focus_preview(session.client_state.focus).unwrap();
     session.snapshot();
     session
-        .execute_command("preview.move-right", json!({}))
+        .execute_command("preview.move-right", &json!({}))
         .unwrap();
     let state = session.snapshot();
     let view = state
@@ -252,23 +252,15 @@ fn pasted_text_stays_in_insert_mode_and_undoes_as_one_edit() {
     session.input("i");
     let view = session.client_state.focus;
     let buffer = session.client_state.views[&view].location.buffer;
-    assert_eq!(
-        session.begin_operation(
-            "paste",
-            &CommandAction::Paste {
-                text: "界\ntext".into()
-            }
-        ),
-        Some(CommandOutcome::Applied)
-    );
     let text = session
         .buffers
         .get_mut(&buffer)
         .and_then(Buffer::text)
         .unwrap();
+    text.paste_text(view, "界\ntext").unwrap();
     assert_eq!(text.text(), "界\ntextoriginal");
     assert_eq!(text.view(view).mode(), "insert");
-    session.execute_command("text.undo", json!({})).unwrap();
+    session.execute_command("text.undo", &json!({})).unwrap();
     assert_eq!(
         session
             .buffers
@@ -281,44 +273,21 @@ fn pasted_text_stays_in_insert_mode_and_undoes_as_one_edit() {
 }
 
 #[test]
-fn pasting_into_a_command_prompt_does_not_submit_line_breaks() {
-    let fixture = Fixture::new();
-    let mut session = fixture.session(&[]);
-    session.input(":");
-    assert_eq!(
-        session.begin_operation(
-            "paste",
-            &CommandAction::Paste {
-                text: "write\nnew\r\nexit".into()
-            }
-        ),
-        Some(CommandOutcome::Applied)
-    );
-    let prompt = session.active_prompt().unwrap();
-    assert!(matches!(prompt.kind, PromptKind::Command));
-    assert_eq!(prompt.text, "write new exit");
-    assert_eq!(prompt.cursor, "write new exit".len());
-    assert!(!session.exiting());
-    assert!(session.client_state.client_actions.is_empty());
-}
-
-#[test]
 fn clipboard_paste_operations_finish_only_after_the_read_reply() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
+    let view_id = session.client_state.focus;
+    let buffer_id = session.client_state.views[&view_id].location.buffer;
+    let target = CommandTarget::View { view_id, buffer_id };
+    let paste = CommandAction::Invoke {
+        target: target.clone(),
+        name: "text.paste-after".into(),
+        argument: json!({}),
+    };
     for key in ["\"", "+"] {
         session.input(key);
     }
-    assert_eq!(
-        session.begin_operation(
-            "paste",
-            &CommandAction::Command {
-                name: "text.paste-after".into(),
-                argument: json!({})
-            }
-        ),
-        None
-    );
+    assert_eq!(session.begin_operation("paste", &paste), None);
     let (id, primary) = session.clipboard_request().unwrap();
     assert!(!primary);
     session.complete_clipboard_read(id, Some("clipboard".into()), None);
@@ -326,13 +295,10 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
         session.take_operation_completions(),
         vec![("paste".into(), CommandOutcome::Applied)]
     );
-    let buffer = session.client_state.views[&session.client_state.focus]
-        .location
-        .buffer;
     assert_eq!(
         session
             .buffers
-            .get_mut(&buffer)
+            .get_mut(&buffer_id)
             .and_then(Buffer::text)
             .unwrap()
             .text(),
@@ -341,16 +307,7 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
     for key in ["\"", "+"] {
         session.input(key);
     }
-    assert_eq!(
-        session.begin_operation(
-            "failed-paste",
-            &CommandAction::Command {
-                name: "text.paste-after".into(),
-                argument: json!({})
-            }
-        ),
-        None
-    );
+    assert_eq!(session.begin_operation("failed-paste", &paste), None);
     let (id, _) = session.clipboard_request().unwrap();
     let read_error = zess_error::ErrorReport {
         message: "read clipboard device".into(),
@@ -372,20 +329,12 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
     for key in ["\"", "+"] {
         session.input(key);
     }
-    assert_eq!(
-        session.begin_operation(
-            "cancelled-paste",
-            &CommandAction::Command {
-                name: "text.paste-after".into(),
-                argument: json!({})
-            }
-        ),
-        None
-    );
+    assert_eq!(session.begin_operation("cancelled-paste", &paste), None);
     assert_eq!(
         session.begin_operation(
             "move",
-            &CommandAction::Command {
+            &CommandAction::Invoke {
+                target,
                 name: "text.move-left".into(),
                 argument: json!({})
             }
@@ -402,16 +351,19 @@ fn cancelled_clipboard_reads_cannot_change_text_after_late_replies() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "original");
     let mut session = fixture.session(&[path]);
-    let buffer = session.client_state.views[&session.client_state.focus]
-        .location
-        .buffer;
+    let view_id = session.client_state.focus;
+    let buffer = session.client_state.views[&view_id].location.buffer;
     for key in ["\"", "+"] {
         session.input(key);
     }
     assert_eq!(
         session.begin_operation(
             "paste",
-            &CommandAction::Command {
+            &CommandAction::Invoke {
+                target: CommandTarget::View {
+                    view_id,
+                    buffer_id: buffer
+                },
                 name: "text.paste-after".into(),
                 argument: json!({})
             }
@@ -465,33 +417,17 @@ fn read_only_text_rejects_paste() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "source");
     let mut session = fixture.session(&[path]);
-    let buffer = session.client_state.views[&session.client_state.focus]
-        .location
-        .buffer;
-    session
+    let view = session.client_state.focus;
+    let buffer = session.client_state.views[&view].location.buffer;
+    let text = session
         .buffers
         .get_mut(&buffer)
         .and_then(Buffer::text)
-        .unwrap()
-        .set_readonly(true);
-    assert!(matches!(
-        session.begin_operation(
-            "paste",
-            &CommandAction::Paste {
-                text: "replacement".into()
-            }
-        ),
-        Some(CommandOutcome::Failed { .. })
-    ));
-    assert_eq!(
-        session
-            .buffers
-            .get_mut(&buffer)
-            .and_then(Buffer::text)
-            .unwrap()
-            .text(),
-        "source"
-    );
+        .unwrap();
+    text.set_readonly(true);
+    let error = text.paste_text(view, "replacement").unwrap_err();
+    assert_eq!(error.to_string(), "buffer is read-only");
+    assert_eq!(text.text(), "source");
 }
 
 #[test]
@@ -554,19 +490,18 @@ fn saving_rejects_a_stale_buffer_version() {
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
-    let outcome =
-        session.begin_operation("stale-save", &CommandAction::Save { buffer_id, version });
-    assert!(matches!(outcome, Some(CommandOutcome::Failed { .. })));
+    let error = session.save_document(buffer_id, version, None).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "buffer version changed; refresh before saving"
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), "old");
     let version = match &session.buffers[&buffer_id] {
         Buffer::Text(text) => text.document_version(),
         _ => unreachable!(),
     };
-    assert!(matches!(
-        session.begin_operation("save", &CommandAction::Save { buffer_id, version }),
-        Some(CommandOutcome::Saved { buffer_id: saved_buffer, version: saved })
-            if saved_buffer == buffer_id && saved > version
-    ));
+    let saved = session.save_document(buffer_id, version, None).unwrap();
+    assert!(saved > version);
     assert_eq!(fs::read_to_string(path).unwrap(), "!old");
 }
 

@@ -1,10 +1,8 @@
-use std::collections::BTreeMap;
-
 use anyhow::{Result, bail};
-use zess_git::{FileStatus, GitDecoration, GitPath, StagingStatus};
-use zess_plugin::{PluginInput, PluginOutput, QueryWatch};
+use zess_git::GitStatusRevision;
+use zess_plugin::{FileBadges, PluginInput, PluginOutput, QueryWatch};
 use zess_services::{QueryRequest, QueryResult};
-use zess_ui::{DisplayCell, DisplayRow, Span};
+use zess_ui::DisplayRow;
 
 use super::{Event, Services, Task, browser, message};
 
@@ -22,13 +20,8 @@ enum State {
 #[derive(Default)]
 pub(super) struct GitStatus {
     state: State,
-    entries: BTreeMap<String, GitDecoration>,
-    directories: BTreeMap<String, DirectoryStatus>,
-}
-
-enum DirectoryStatus {
-    Modified,
-    Conflict,
+    badges: FileBadges,
+    shared_scan: Option<GitStatusRevision>,
 }
 
 impl GitStatus {
@@ -41,18 +34,27 @@ impl GitStatus {
         output: &mut PluginOutput,
     ) -> Result<()> {
         if !enabled || event == Event::ViewLeaving {
-            output.changed |= !self.entries.is_empty() || !self.directories.is_empty();
+            output.changed |= !self.badges.is_empty();
             *self = Self::default();
             return Ok(());
         }
         let request = QueryRequest::GitDecorations {};
-        output.watches.get_or_insert_default().push(QueryWatch {
-            operation: request.operation().into(),
-            argument: request.argument(),
-        });
+        output
+            .watches
+            .get_or_insert_default()
+            .push(QueryWatch::GitStatus);
+        let snapshot = services.borrow().git_worktree().cloned();
+        if let Some(snapshot) = snapshot
+            && self.shared_scan != Some(snapshot.scan)
+        {
+            self.update_badges(FileBadges::from_worktree(&snapshot.entries), output);
+            self.shared_scan = Some(snapshot.scan);
+            self.state = State::Ready;
+            return Ok(());
+        }
         if matches!(self.state, State::Unloaded)
             || matches!(event, Event::Refresh | Event::Init | Event::ViewEntered)
-            || browser::changed(event, input, request.operation(), None)
+            || browser::changed(event, input, |watch| *watch == QueryWatch::GitStatus)
         {
             self.state = match Task::start(services, request) {
                 Ok(task) => State::Loading(task),
@@ -75,17 +77,17 @@ impl GitStatus {
                             .requests
                             .push(message(&format!("Git status: {warning}")));
                     }
-                    self.entries.clear();
-                    self.directories.clear();
+                    let mut badges = FileBadges::default();
                     for entry in entries {
-                        self.ancestors(&entry.path, entry.staging_status);
-                        if let Some(original) = &entry.original_path {
-                            self.ancestors(original, entry.staging_status);
-                        }
-                        self.entries.insert(entry.path.clone(), entry);
+                        badges.insert(
+                            &entry.path,
+                            entry.original_path.as_deref(),
+                            entry.status,
+                            entry.staging_status,
+                        );
                     }
+                    self.update_badges(badges, output);
                     self.state = State::Ready;
-                    output.changed = true;
                 }
                 Ok(Some(_)) => bail!("Git decorations query returned another kind of result"),
                 Ok(None) => {}
@@ -100,58 +102,26 @@ impl GitStatus {
         Ok(())
     }
 
-    fn ancestors(&mut self, path: &str, staging_status: StagingStatus) {
-        let mut path = GitPath::new(path);
-        while let (Some(parent), _) = path.parent_and_name() {
-            let entry = self
-                .directories
-                .entry(parent.as_str().into())
-                .or_insert(DirectoryStatus::Modified);
-            if staging_status == StagingStatus::Conflict {
-                *entry = DirectoryStatus::Conflict;
-            }
-            path = parent;
-        }
+    fn update_badges(&mut self, badges: FileBadges, output: &mut PluginOutput) {
+        output.changed |= self.badges != badges;
+        self.badges = badges;
     }
 
     pub(super) const fn loading(&self) -> bool {
         matches!(self.state, State::Loading(_))
     }
 
+    pub(super) const fn badges(&self) -> &FileBadges {
+        &self.badges
+    }
+
+    pub(super) const fn shared_scan(&self) -> Option<GitStatusRevision> {
+        self.shared_scan
+    }
+
     pub(super) fn decorate(&self, row: &mut DisplayRow, directory: bool) {
-        let (text, style) = if directory {
-            match self.directories.get(&row.id) {
-                Some(DirectoryStatus::Modified) => ("M", "modified"),
-                Some(DirectoryStatus::Conflict) => ("!", "error"),
-                None => return,
-            }
-        } else {
-            let Some(entry) = self.entries.get(&row.id) else {
-                return;
-            };
-            match entry.staging_status {
-                StagingStatus::Conflict => ("!", "error"),
-                StagingStatus::Untracked => {
-                    row.style = "git.added".into();
-                    return;
-                }
-                StagingStatus::Unmodified | StagingStatus::Ignored => return,
-                StagingStatus::Staged | StagingStatus::Unstaged | StagingStatus::Both => {
-                    match entry.status {
-                        FileStatus::Added => ("A", "git.added"),
-                        FileStatus::Modified => ("M", "modified"),
-                        FileStatus::Deleted => ("D", "git.deleted"),
-                    }
-                }
-            }
-        };
-        row.style = style.into();
-        row.cells.push(DisplayCell {
-            spans: vec![Span {
-                base_style: None,
-                text: text.into(),
-                style: style.into(),
-            }],
-        });
+        if let Some(badge) = self.badges.get(&row.id, directory) {
+            badge.decorate(row);
+        }
     }
 }

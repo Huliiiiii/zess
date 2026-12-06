@@ -121,7 +121,7 @@ fn a_pending_worktree_read_allows_edits_and_reuses_the_edited_document() {
     let session_filesystem = filesystem.clone();
     let server = Server::start_with("keep", move |workspace, config| {
         let services = NativeServices::with_backends(
-            workspace.clone(),
+            &workspace,
             session_filesystem,
             Arc::new(SystemProcessRunner),
             Arc::new(NativeWatchBackend),
@@ -144,7 +144,7 @@ fn a_pending_worktree_read_allows_edits_and_reuses_the_edited_document() {
     let (started, reading) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     *filesystem.read.lock().unwrap() = Some((started, wait));
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
             input: page_input(1, "file:changed.txt"),
@@ -180,12 +180,14 @@ fn a_pending_worktree_read_allows_edits_and_reuses_the_edited_document() {
     else {
         panic!("ordinary open should complete during the comparison read");
     };
-    client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+    client.send(&ClientMessage::Document(DocumentRequest::Read {
+        buffer_id,
+    }));
     let DocumentEvent::Snapshot(opened) = event(&mut client.reader) else {
         panic!("expected the open document");
     };
     assert_eq!(opened.text, "worktree\n");
-    client.send(ClientMessage::Document(DocumentRequest::Edit {
+    client.send(&ClientMessage::Document(DocumentRequest::Edit {
         buffer_id,
         sequence: 1,
         base_version: opened.version,
@@ -213,7 +215,9 @@ fn a_pending_worktree_read_allows_edits_and_reuses_the_edited_document() {
             break;
         }
     }
-    client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+    client.send(&ClientMessage::Document(DocumentRequest::Read {
+        buffer_id,
+    }));
     let DocumentEvent::Snapshot(reused) = event(&mut client.reader) else {
         panic!("expected the same document after comparison publication");
     };

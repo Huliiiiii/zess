@@ -18,7 +18,9 @@ use zess_text::{PreviewViewport, RenderResult, TextBuffer, TextEffect};
 use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
 
 use crate::documents::Documents;
-use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, change_gutter, diff_line_number};
+use crate::presentation::{
+    CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, change_gutter, diff_line_number,
+};
 
 use super::presentation::{put_row, put_rows};
 
@@ -227,10 +229,25 @@ fn restore_worktree_change(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ComparedDocument {
+    version: u64,
+    lines: usize,
+}
+
+impl ComparedDocument {
+    fn new(document: &TextBuffer) -> Self {
+        Self {
+            version: document.version(),
+            lines: document.line_count(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ComparisonWork {
-    completed: Option<(u64, Rc<[AlignedChange]>)>,
-    running: Option<mpsc::Receiver<(u64, Vec<AlignedChange>)>>,
+    completed: Option<(ComparedDocument, Rc<[AlignedChange]>)>,
+    running: Option<mpsc::Receiver<(ComparedDocument, Vec<AlignedChange>)>>,
 }
 
 #[derive(Clone, Default)]
@@ -255,18 +272,18 @@ impl ComparisonLines {
                 Err(mpsc::TryRecvError::Disconnected) => work.running = None,
             }
         }
-        let version = modified.version();
+        let compared = ComparedDocument::new(modified);
         if work
             .completed
             .as_ref()
-            .is_none_or(|(done, _)| *done != version)
+            .is_none_or(|(done, _)| *done != compared)
         {
             let modified = modified.rope().clone();
             let (send, receive) = mpsc::channel();
             work.running = Some(receive);
             thread::spawn(move || {
                 let changes = compare_lines(&original(), &modified.to_string());
-                let _ = send.send((version, AlignedChange::project(changes)));
+                let _ = send.send((compared, AlignedChange::project(changes)));
             });
         }
         completed
@@ -275,13 +292,17 @@ impl ComparisonLines {
     fn completed(&self, version: u64) -> Option<Ref<'_, Rc<[AlignedChange]>>> {
         Ref::filter_map(self.0.borrow(), |work| {
             let (compared, changes) = work.completed.as_ref()?;
-            (*compared == version).then_some(changes)
+            (compared.version == version).then_some(changes)
         })
         .ok()
     }
 
-    pub(crate) fn line_mark(&self, version: u64, lines: usize, line: usize) -> Option<ChangedLine> {
-        let changes = self.completed(version)?;
+    pub(crate) fn line_mark(&self, lines: usize, line: usize) -> Option<ChangedLine> {
+        let work = self.0.borrow();
+        let (compared, changes) = work.completed.as_ref()?;
+        if compared.lines != lines {
+            return None;
+        }
         let last = lines.saturating_sub(1);
         let i = changes.partition_point(|change| change.lines.modified_rows(last).end <= line);
         let change = &changes.get(i)?.lines;
@@ -295,10 +316,14 @@ impl ComparisonLines {
         }
     }
 
-    fn worktree_hunk(&self, pane: DocumentPane, documents: &Documents) -> Result<LineChange> {
+    fn worktree_hunk(
+        &self,
+        pane: DocumentPane,
+        documents: &Documents,
+    ) -> Result<Ref<'_, LineChange>, &'static str> {
         let (line, _) = documents
             .position(pane.buffer_id, pane.view_id)
-            .context("document view has not loaded")?;
+            .ok_or("document view has not loaded")?;
         self.worktree_hunk_at(pane, SectionSource::Current, line, documents)
     }
 
@@ -308,22 +333,24 @@ impl ComparisonLines {
         source: SectionSource,
         line: usize,
         documents: &Documents,
-    ) -> Result<LineChange> {
+    ) -> Result<Ref<'_, LineChange>, &'static str> {
         let text = documents
             .text(pane.buffer_id)
-            .context("document has not loaded")?;
+            .ok_or("document has not loaded")?;
         let changes = self
             .completed(text.version())
-            .context("wait for the Git comparison to finish")?;
+            .ok_or("wait for the Git comparison to finish")?;
         let last = text.line_count().saturating_sub(1);
-        changes
-            .iter()
-            .find(|change| match source {
-                SectionSource::Baseline => change.lines.original.contains(&line),
-                SectionSource::Current => change.lines.modified_rows(last).contains(&line),
-            })
-            .map(|change| change.lines.clone())
-            .context("move the cursor onto a Git hunk")
+        Ref::filter_map(changes, |changes| {
+            changes
+                .iter()
+                .map(|change| &change.lines)
+                .find(|change| match source {
+                    SectionSource::Baseline => change.original.contains(&line),
+                    SectionSource::Current => change.modified_rows(last).contains(&line),
+                })
+        })
+        .map_err(|_| "move the cursor onto a Git hunk")
     }
 
     pub(crate) fn has_worktree_hunk(&self, pane: DocumentPane, documents: &Documents) -> bool {
@@ -336,7 +363,9 @@ impl ComparisonLines {
         index: &IndexIdentity,
         documents: &mut Documents,
     ) -> Result<()> {
-        let change = self.worktree_hunk(pane, documents)?;
+        let change = self
+            .worktree_hunk(pane, documents)
+            .map_err(anyhow::Error::msg)?;
         stage_worktree_change(pane, index, documents, &change)
     }
 
@@ -346,13 +375,15 @@ impl ComparisonLines {
         index: &str,
         documents: &mut Documents,
     ) -> Result<()> {
-        let change = self.worktree_hunk(pane, documents)?;
+        let change = self
+            .worktree_hunk(pane, documents)
+            .map_err(anyhow::Error::msg)?;
         let replacement = index
             .split_inclusive('\n')
             .skip(change.original.start)
             .take(change.original.len())
             .collect();
-        restore_worktree_change(pane, documents, change.modified, replacement)
+        restore_worktree_change(pane, documents, change.modified.clone(), replacement)
     }
 
     pub(crate) fn move_worktree_hunk(
@@ -463,6 +494,8 @@ fn display_row(changes: &[AlignedChange], line: usize, baseline: bool) -> usize 
 struct UnifiedViewport {
     scroll: usize,
     cursor: Option<(bool, usize)>,
+    source_cursor: Option<(bool, usize)>,
+    top_line: Option<(bool, usize)>,
     rows: Vec<Option<UnifiedRow>>,
 }
 
@@ -482,7 +515,7 @@ pub(crate) struct Editor {
     split_scroll: usize,
     changes: Rc<[AlignedChange]>,
     section_folds: project::SectionFolds,
-    compared_version: Option<u64>,
+    compared_document: Option<ComparedDocument>,
     comparison_lines: ComparisonLines,
 }
 
@@ -500,12 +533,19 @@ fn header(title: &str, width: usize) -> FrameRow {
     }
 }
 
-fn prepend_gutter(row: &mut FrameRow, line: usize, gutter: usize, change: Option<ChangedLine>) {
+fn prepend_gutter(
+    row: &mut FrameRow,
+    line: usize,
+    gutter: usize,
+    change: Option<ChangedLine>,
+    hunk: Option<HunkMarker>,
+) {
     if gutter == 0 {
         return;
     }
     let digits = gutter - CHANGE_GUTTER_WIDTH - 1;
     let [marker, gap] = change_gutter(change);
+    let marker = hunk.map_or(marker, |hunk| hunk.gutter(change));
     let number = diff_line_number(format!("{:>digits$} ", line + 1), change);
     row.spans.splice(..0, [marker, gap, number]);
 }
@@ -516,11 +556,12 @@ fn render_line(
     width: usize,
     gutter: usize,
     change: Option<ChangedLine>,
+    hunk: Option<HunkMarker>,
 ) {
     if let Some(change) = change {
         change.paint(&mut row.spans, width - gutter);
     }
-    prepend_gutter(row, line, gutter, change);
+    prepend_gutter(row, line, gutter, change, hunk);
 }
 
 fn gutter_width(lines: usize, width: usize) -> usize {
@@ -630,7 +671,7 @@ impl Editor {
             split_scroll: 0,
             changes: Rc::default(),
             section_folds: project::SectionFolds::default(),
-            compared_version: None,
+            compared_document: None,
             comparison_lines: ComparisonLines::default(),
         }
     }
@@ -670,6 +711,10 @@ impl Editor {
         Some((side, self.target.as_ref()?))
     }
 
+    fn staged_marker(&self) -> Option<HunkMarker> {
+        matches!(self.source, Source::Staged { .. }).then_some(HunkMarker::Staged)
+    }
+
     pub(crate) fn update_comparison(&mut self, pane: DocumentPane, comparison: GitComparison) {
         let comparison = match comparison {
             GitComparison::Unstaged { target, baseline }
@@ -689,7 +734,7 @@ impl Editor {
             {
                 if !matches!(&self.source, Source::Staged { hunks: previous, .. } if *previous == hunks)
                 {
-                    self.compared_version = None;
+                    self.compared_document = None;
                 }
                 self.source = Source::Staged {
                     patch_revision,
@@ -727,7 +772,7 @@ impl Editor {
             .context("wait for the Git comparison to finish")?;
         if self.baseline_focused {
             ensure!(
-                self.compared_version == Some(document.version()),
+                self.compared_document == Some(ComparedDocument::new(document)),
                 "wait for the Git comparison to finish"
             );
             let line = self.index.view(BASELINE_VIEW).cursor().0;
@@ -794,7 +839,7 @@ impl Editor {
             self.index.replace_readonly(&baseline.text).unwrap();
             self.changes = Rc::default();
             self.section_folds.clear();
-            self.compared_version = None;
+            self.compared_document = None;
             self.comparison_lines = ComparisonLines::default();
         }
         self.source = Source::Worktree(baseline.index);
@@ -805,7 +850,7 @@ impl Editor {
             && !Rc::ptr_eq(&self.comparison_lines.0, &lines.0)
         {
             self.comparison_lines = lines;
-            self.compared_version = None;
+            self.compared_document = None;
         }
     }
 
@@ -814,11 +859,11 @@ impl Editor {
         let Some(document) = documents.text(self.pane.buffer_id) else {
             return syntax_changed;
         };
-        let version = document.version();
+        let compared = ComparedDocument::new(document);
         let changes = if let Source::Staged { hunks, .. } = &self.source
             && !hunks.is_empty()
         {
-            if self.compared_version == Some(version) {
+            if self.compared_document == Some(compared) {
                 return syntax_changed;
             }
             Some(
@@ -829,17 +874,17 @@ impl Editor {
             let index = self.index.rope().clone();
             self.comparison_lines
                 .poll(document, move || index.to_string());
-            if self.compared_version == Some(version) {
+            if self.compared_document == Some(compared) {
                 return syntax_changed;
             }
             self.comparison_lines
-                .completed(version)
+                .completed(compared.version)
                 .map(|changes| Rc::clone(&changes))
         };
         let Some(changes) = changes else {
             return syntax_changed;
         };
-        self.compared_version = Some(version);
+        self.compared_document = Some(compared);
         self.changes = changes;
         self.section_folds.rebuild(
             &self.changes,
@@ -868,7 +913,10 @@ impl Editor {
         stage_worktree_selection(self.pane, index, documents)
     }
 
-    fn cursor_source_line(&self, documents: &Documents) -> Result<(SectionSource, usize)> {
+    pub(crate) fn cursor_source_line(
+        &self,
+        documents: &Documents,
+    ) -> Result<(SectionSource, usize)> {
         if self.baseline_focused {
             let line = self.index.view(BASELINE_VIEW).cursor().0;
             return Ok((SectionSource::Baseline, line));
@@ -890,7 +938,8 @@ impl Editor {
         };
         let change = self
             .comparison_lines
-            .worktree_hunk_at(self.pane, source, line, documents)?;
+            .worktree_hunk_at(self.pane, source, line, documents)
+            .map_err(anyhow::Error::msg)?;
         stage_worktree_change(self.pane, index, documents, &change)
     }
 
@@ -911,11 +960,12 @@ impl Editor {
         );
         let change = self
             .comparison_lines
-            .worktree_hunk_at(self.pane, source, line, documents)?;
+            .worktree_hunk_at(self.pane, source, line, documents)
+            .map_err(anyhow::Error::msg)?;
         let start = self.index.line_to_char(change.original.start);
         let end = self.index.line_to_char(change.original.end);
         let replacement = self.index.rope().slice(start..end).to_string();
-        restore_worktree_change(self.pane, documents, change.modified, replacement)
+        restore_worktree_change(self.pane, documents, change.modified.clone(), replacement)
     }
 
     pub(crate) fn restore_hunk(&mut self, documents: &mut Documents) -> Result<()> {
@@ -1006,23 +1056,23 @@ impl Editor {
         })
     }
 
-    pub(crate) fn staged_hunk_patch_at(
+    fn staged_hunk_at(
         &self,
         source: SectionSource,
         line: usize,
         documents: &Documents,
-    ) -> Result<PagePatch> {
+    ) -> Result<(u64, &DiffTarget, &StagedHunk), &'static str> {
         let Source::Staged {
             patch_revision,
             hunks,
         } = &self.source
         else {
-            anyhow::bail!("open a staged comparison to unstage a hunk");
+            return Err("open a staged comparison to unstage a hunk");
         };
-        let revision = patch_revision.context("No staged text hunks to unstage")?;
+        let revision = patch_revision.ok_or("No staged text hunks to unstage")?;
         let last = documents
             .line_count(self.pane.buffer_id)
-            .context("wait for the Git comparison to finish")?
+            .ok_or("wait for the Git comparison to finish")?
             .saturating_sub(1);
         let hunk = hunks
             .iter()
@@ -1030,14 +1080,36 @@ impl Editor {
                 SectionSource::Baseline => hunk.change.original.contains(&line),
                 SectionSource::Current => hunk.change.modified_rows(last).contains(&line),
             })
-            .context("move the cursor onto a staged hunk")?;
+            .ok_or("move the cursor onto a staged hunk")?;
+        let target = self
+            .target
+            .as_ref()
+            .ok_or("Git comparison has no source file")?;
+        Ok((revision, target, hunk))
+    }
+
+    pub(crate) fn has_staged_hunk_at(
+        &self,
+        source: SectionSource,
+        line: usize,
+        documents: &Documents,
+    ) -> bool {
+        self.staged_hunk_at(source, line, documents).is_ok()
+    }
+
+    pub(crate) fn staged_hunk_patch_at(
+        &self,
+        source: SectionSource,
+        line: usize,
+        documents: &Documents,
+    ) -> Result<PagePatch> {
+        let (revision, target, hunk) = self
+            .staged_hunk_at(source, line, documents)
+            .map_err(anyhow::Error::msg)?;
         Ok(PagePatch {
             revision,
             side: DiffSide::Staged,
-            target: self
-                .target
-                .clone()
-                .context("Git comparison has no source file")?,
+            target: target.clone(),
             rows: vec![hunk.rows.clone()],
         })
     }
@@ -1059,9 +1131,8 @@ impl Editor {
                 self.deleted_file_hunk().ok().map(|_| DiffSide::Unstaged)
             }
             Source::Staged { .. } => self
-                .staged_hunk_patch_at(source, line, documents)
-                .ok()
-                .map(|_| DiffSide::Staged),
+                .has_staged_hunk_at(source, line, documents)
+                .then_some(DiffSide::Staged),
         }
     }
 
@@ -1088,7 +1159,7 @@ impl Editor {
         let baseline = baseline || self.is_worktree_deleted();
         let DocumentPane { buffer_id, view_id } = self.pane;
         let document = documents.text(buffer_id)?;
-        if self.compared_version != Some(document.version()) {
+        if self.compared_document != Some(ComparedDocument::new(document)) {
             return None;
         }
         let (cursor, last) = if baseline {
@@ -1151,8 +1222,9 @@ impl Editor {
         Ok(())
     }
 
-    fn line_mark(&self, version: Option<u64>, lines: usize, line: usize) -> Option<ChangedLine> {
-        self.comparison_lines.line_mark(version?, lines, line)
+    fn can_render_comparison(&self, lines: usize) -> bool {
+        self.compared_document
+            .is_some_and(|compared| compared.lines == lines)
     }
 
     fn render_unified(
@@ -1173,14 +1245,15 @@ impl Editor {
             put_rows(frame, area, rows);
             return;
         };
-        let comparison_ready = self.compared_version == Some(document.version());
-        let changes = if comparison_ready {
+        let comparison_ready = self.compared_document == Some(ComparedDocument::new(document));
+        let current_lines = document.line_count();
+        let geometry_available = self.can_render_comparison(current_lines);
+        let changes = if geometry_available {
             &self.changes[..]
         } else {
             &[]
         };
         let baseline_lines = self.index.line_count();
-        let current_lines = document.line_count();
         let line_count = current_lines
             + changes
                 .last()
@@ -1199,24 +1272,45 @@ impl Editor {
                 .0
         };
         let cursor_row = display_row(changes, cursor_line, baseline);
+        let staged_marker = self.staged_marker();
         let viewport = self.unified.get_or_insert_with(|| UnifiedViewport {
             scroll: display_row(changes, self.split_scroll, baseline),
             ..UnifiedViewport::default()
         });
-        if viewport.cursor != Some((baseline, cursor_row)) {
+        if let Some((baseline, line)) = viewport.top_line {
+            let lines = if baseline {
+                baseline_lines
+            } else {
+                current_lines
+            };
+            viewport.scroll = display_row(changes, line.min(lines.saturating_sub(1)), baseline);
+        }
+        if viewport.source_cursor != Some((baseline, cursor_line)) {
             if cursor_row < viewport.scroll {
                 viewport.scroll = cursor_row;
+                viewport.top_line = None;
             } else if cursor_row >= viewport.scroll + height.max(1) {
                 viewport.scroll = cursor_row + 1 - height.max(1);
+                viewport.top_line = None;
             }
-            viewport.cursor = Some((baseline, cursor_row));
+            viewport.source_cursor = Some((baseline, cursor_line));
         }
+        viewport.cursor = Some((baseline, cursor_row));
         viewport.scroll = viewport
             .scroll
             .min(line_count.saturating_sub(height.max(1)));
         viewport.rows = (viewport.scroll..(viewport.scroll + height).min(line_count))
             .map(|row| Some(UnifiedRow::at(changes, row)))
             .collect();
+        if viewport.top_line.is_none()
+            && let Some(row) = viewport.rows.first().and_then(Option::as_ref)
+        {
+            viewport.top_line = row
+                .original()
+                .filter(|&line| line < baseline_lines)
+                .map(|line| (true, line))
+                .or_else(|| row.current().map(|line| (false, line)));
+        }
 
         let old_lines = visible_source_lines(
             viewport
@@ -1287,7 +1381,7 @@ impl Editor {
                     line,
                     original: Some(original),
                 } => {
-                    let show_baseline = baseline && comparison_ready;
+                    let show_baseline = baseline && geometry_available;
                     if comparison_ready
                         && let (Some(original_hit), Some(current_hit)) =
                             (&mut original_hit, &mut current_hit)
@@ -1311,7 +1405,8 @@ impl Editor {
             };
             self.baseline_hit.positions.push(original_hit);
             self.worktree.positions.push(current_hit);
-            render_line(&mut rendered, line, area.width, gutter, change);
+            let marker = change.and(staged_marker);
+            render_line(&mut rendered, line, area.width, gutter, change, marker);
             rows.push(rendered);
         }
         put_rows(frame, area, rows);
@@ -1336,16 +1431,16 @@ impl Editor {
         }
         let baseline_focused = focused && self.baseline_focused;
         let worktree_focused = focused && !self.baseline_focused;
+        let staged_marker = self.staged_marker();
         let DocumentPane { buffer_id, view_id } = self.pane;
         let cursor_shape =
             CursorShape::for_mode(documents.mode(buffer_id, view_id).unwrap_or("normal"));
-        let version = documents.text(buffer_id).map(TextBuffer::version);
-        let changes = if version == self.compared_version {
+        let lines = documents.line_count(buffer_id).unwrap_or(1);
+        let changes = if self.can_render_comparison(lines) {
             &self.changes[..]
         } else {
             &[]
         };
-        let lines = documents.line_count(buffer_id).unwrap_or(1);
         let gutter = gutter_width(lines, worktree_area.width);
         let height = worktree_area.height - 1;
         let mut rows = vec![header(after, worktree_area.width)];
@@ -1368,13 +1463,20 @@ impl Editor {
                 if change.is_none()
                     && index_area.width == 0
                     && matches!(
-                        self.line_mark(version, lines, line),
+                        self.comparison_lines.line_mark(lines, line),
                         Some(ChangedLine::Deleted)
                     )
                 {
-                    prepend_gutter(&mut row, line, gutter, Some(ChangedLine::Deleted));
+                    prepend_gutter(
+                        &mut row,
+                        line,
+                        gutter,
+                        Some(ChangedLine::Deleted),
+                        staged_marker,
+                    );
                 } else {
-                    render_line(&mut row, line, worktree_area.width, gutter, change);
+                    let marker = change.and(staged_marker);
+                    render_line(&mut row, line, worktree_area.width, gutter, change, marker);
                 }
                 rows.push(row);
             }
@@ -1448,7 +1550,8 @@ impl Editor {
                     .get(i)
                     .filter(|change| change.lines.original.contains(&line))
                     .map(|_| ChangedLine::Deleted);
-                render_line(&mut row, line, index_area.width, gutter, change);
+                let marker = change.and(staged_marker);
+                render_line(&mut row, line, index_area.width, gutter, change, marker);
                 index_rows.push(row);
             }
             put_rows(frame, index_area, index_rows);
@@ -1548,6 +1651,7 @@ impl Editor {
                 self.baseline_hit.dragging = false;
                 self.worktree.dragging = false;
                 viewport.scroll = viewport.scroll.saturating_add_signed(delta);
+                viewport.top_line = None;
                 return Ok(true);
             }
             let Some(row) = usize::from(event.row)

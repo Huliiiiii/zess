@@ -1,5 +1,29 @@
 use super::*;
 
+#[test]
+fn a_script_minibuffer_named_find_keeps_text_input() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[]);
+    session
+        .scripts
+        .as_mut()
+        .unwrap()
+        .load(&fixture.write(
+            "prompt.w",
+            r#"
+require "zess/ui"
+register-command "custom-find" 'workspace "Open an ordinary prompt"
+  lambda : argument
+    request-mini-buffer "find" "draft"
+"#,
+        ))
+        .unwrap();
+    session.command("custom-find").unwrap();
+    let prompt = session.active_prompt().unwrap();
+    assert_eq!(prompt.text, "draft");
+    assert!(prompt.query().is_none());
+}
+
 fn cancellable_session(fixture: &Fixture) -> Session {
     let scripts = Fixture::new();
     let mut session = fixture.session(&[]);
@@ -55,6 +79,7 @@ fn failed_minibuffer_cancellation_keeps_the_input_and_focus_for_retry() {
             HostRequest::MiniBuffer {
                 purpose: "retry".into(),
                 text: "draft".into(),
+                mode: zess_plugin::MiniBufferMode::Text,
                 key_scope: None,
                 confirmation: None,
             },
@@ -88,7 +113,7 @@ fn failed_filter_cancellation_keeps_filter_mode_and_allows_retry() {
     session.command("vsplit").unwrap();
     let other = session.client_state.focus;
     session.focus_view(source).unwrap();
-    session.execute_command("data.filter", json!({})).unwrap();
+    session.execute_command("data.filter", &json!({})).unwrap();
     for key in ["n", "e", "e", "d", "l", "e"] {
         session.input(key);
     }
@@ -126,6 +151,7 @@ fn buffer_replacement_waits_for_minibuffer_cancellation_to_succeed() {
             HostRequest::MiniBuffer {
                 purpose: "retry".into(),
                 text: "draft".into(),
+                mode: zess_plugin::MiniBufferMode::Text,
                 key_scope: None,
                 confirmation: None,
             },
@@ -156,15 +182,16 @@ fn failed_help_pinning_keeps_suspended_input_available_when_help_is_closed() {
             HostRequest::MiniBuffer {
                 purpose: "retry".into(),
                 text: "draft".into(),
+                mode: zess_plugin::MiniBufferMode::Text,
                 key_scope: None,
                 confirmation: None,
             },
         )
         .unwrap();
     session.command("help").unwrap();
-    assert!(session.execute_command("help.pin", json!({})).is_err());
+    assert!(session.execute_command("help.pin", &json!({})).is_err());
     assert!(session.client_state.help.is_some());
-    session.execute_command("help.close", json!({})).unwrap();
+    session.execute_command("help.close", &json!({})).unwrap();
     assert_eq!(session.client_state.focus, source);
     let prompt = session.active_prompt().unwrap();
     assert_eq!(prompt.text, "draft");
@@ -189,6 +216,7 @@ fn retiring_a_source_waits_for_its_suspended_input_to_cancel() {
             HostRequest::MiniBuffer {
                 purpose: "retry".into(),
                 text: "draft".into(),
+                mode: zess_plugin::MiniBufferMode::Text,
                 key_scope: None,
                 confirmation: None,
             },
@@ -198,7 +226,7 @@ fn retiring_a_source_waits_for_its_suspended_input_to_cancel() {
     assert!(session.retire_page(page).is_err());
     assert!(session.client_state.views.contains_key(&source));
     assert!(session.client_state.help.is_some());
-    session.execute_command("help.close", json!({})).unwrap();
+    session.execute_command("help.close", &json!({})).unwrap();
     assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_prompt().unwrap().text, "draft");
     session.input("Esc");
@@ -257,9 +285,9 @@ fn rejecting_help_pinning_inside_a_fullscreen_layer_preserves_suspended_input() 
     session.input("/");
     session.input("b");
     session.command("help").unwrap();
-    assert!(session.execute_command("help.pin", json!({})).is_err());
+    assert!(session.execute_command("help.pin", &json!({})).is_err());
     assert!(session.client_state.help.is_some());
-    session.execute_command("help.close", json!({})).unwrap();
+    session.execute_command("help.close", &json!({})).unwrap();
     assert_eq!(session.client_state.focus, layer);
     assert_eq!(session.active_prompt().unwrap().text, "b");
     session.input("l");
@@ -302,7 +330,7 @@ register-command "query-aware" 'workspace "Open a query-aware buffer"
         .unwrap();
     session.command("query-aware").unwrap();
     let source = session.client_state.focus;
-    session.execute_command("data.filter", json!({})).unwrap();
+    session.execute_command("data.filter", &json!({})).unwrap();
     session.input("n");
     session.command("help").unwrap();
     session.dispatch(source, "render", Value::Null).unwrap();
@@ -310,7 +338,7 @@ register-command "query-aware" 'workspace "Open a query-aware buffer"
         session.client_state.views[&source].location.display.title,
         "query present"
     );
-    session.execute_command("help.close", json!({})).unwrap();
+    session.execute_command("help.close", &json!({})).unwrap();
     assert_eq!(session.active_prompt().unwrap().text, "n");
 }
 
@@ -321,7 +349,7 @@ fn failed_input_cancellation_does_not_create_a_split() {
         let mut session = cancellable_session(&fixture);
         let source = session.client_state.focus;
         if input == "filter" {
-            session.execute_command("data.filter", json!({})).unwrap();
+            session.execute_command("data.filter", &json!({})).unwrap();
         } else {
             session
                 .request(
@@ -329,6 +357,7 @@ fn failed_input_cancellation_does_not_create_a_split() {
                     HostRequest::MiniBuffer {
                         purpose: "retry".into(),
                         text: "draft".into(),
+                        mode: zess_plugin::MiniBufferMode::Text,
                         key_scope: None,
                         confirmation: None,
                     },
@@ -369,6 +398,7 @@ fn failed_input_cancellation_does_not_create_a_layer_or_close_help() {
                 HostRequest::MiniBuffer {
                     purpose: "retry".into(),
                     text: "draft".into(),
+                    mode: zess_plugin::MiniBufferMode::Text,
                     key_scope: None,
                     confirmation: None,
                 },

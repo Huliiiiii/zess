@@ -112,7 +112,7 @@ impl NativeServices {
         parse: impl Fn(&Path, SymbolSourceText) -> Result<Vec<OutlineSymbol>> + Send + 'static,
     ) -> Result<ProjectSymbolTask> {
         if self.scheduler.is_none() {
-            self.scheduler = Some(JobScheduler::new(self.workspace.clone())?);
+            self.scheduler = Some(JobScheduler::new(&self.workspace)?);
         }
         let task = self
             .scheduler

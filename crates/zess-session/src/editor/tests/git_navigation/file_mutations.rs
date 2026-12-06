@@ -13,7 +13,11 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
     assert_eq!(
         session.begin_operation(
             "unstage-file",
-            &zess_protocol::CommandAction::Command {
+            &zess_protocol::CommandAction::Invoke {
+                target: zess_protocol::CommandTarget::View {
+                    view_id: source,
+                    buffer_id: session.client_state.views[&source].location.buffer,
+                },
                 name: "git.unstage".into(),
                 argument: json!({}),
             }
@@ -31,7 +35,7 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
     assert_eq!(session.client_state.focus, source);
-    session.execute_command("git.stage", json!({})).unwrap();
+    session.execute_command("git.stage", &json!({})).unwrap();
     settle(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "worktree");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
@@ -60,7 +64,7 @@ fn the_selected_file_can_be_staged_when_line_counts_fail() {
     );
     assert_eq!(selected_row(&session, source).id, "file:note.txt");
 
-    session.execute_command("git.stage", json!({})).unwrap();
+    session.execute_command("git.stage", &json!({})).unwrap();
     settle(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
 }
@@ -125,7 +129,7 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
-    session.execute_command("git.discard", json!({})).unwrap();
+    session.execute_command("git.discard", &json!({})).unwrap();
     assert_eq!(
         prompt_text(&mut session),
         "Restore working tree from index: \"note.txt\". Type yes to confirm: "
@@ -133,7 +137,7 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
     session.input("Esc");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
-    session.execute_command("git.discard", json!({})).unwrap();
+    session.execute_command("git.discard", &json!({})).unwrap();
     for key in ["y", "e", "s", "Enter"] {
         session.input(key);
     }

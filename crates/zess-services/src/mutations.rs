@@ -1,7 +1,17 @@
 use anyhow::{Context, Result, anyhow};
-use zess_git::{ignore::IgnoreRequest, mutation::FileMutationRequest};
+use zess_git::{
+    GitWorktreeSnapshot,
+    ignore::IgnoreRequest,
+    mutation::{FileMutation, FileMutationRequest},
+};
 
 use crate::jobs::{Cancellation, MutationCommand};
+
+pub struct GitWrite<T> {
+    pub value: T,
+    pub git_worktree: Result<GitWorktreeSnapshot>,
+    pub index_paths: Vec<String>,
+}
 
 /// Submitted mutations finish once, independently of view and query lifetimes.
 pub struct FileMutationTask {
@@ -10,8 +20,8 @@ pub struct FileMutationTask {
 }
 
 enum MutationState {
-    Pending(std::sync::mpsc::Receiver<Result<()>>),
-    Ready(Result<()>),
+    Pending(std::sync::mpsc::Receiver<Result<GitWrite<()>>>),
+    Ready(Result<GitWrite<()>>),
 }
 
 impl FileMutationTask {
@@ -19,7 +29,7 @@ impl FileMutationTask {
         self.command.current()
     }
 
-    pub fn poll(&mut self) -> Option<&Result<()>> {
+    pub fn poll(&mut self) -> Option<&Result<GitWrite<()>>> {
         if let MutationState::Pending(receiver) = &self.state {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
@@ -44,9 +54,9 @@ impl crate::NativeServices {
         std::thread::Builder::new()
             .name("zess-git-ignore".into())
             .spawn(move || {
-                let outcome = workspace.repository().and_then(|repository| {
-                    repository
-                        .ignore_paths(request, &Cancellation::new(workspace.processes.clone()))
+                let execution = Cancellation::new(workspace.processes.clone());
+                let outcome = workspace.write_git(&execution, None, |repository| {
+                    repository.ignore_paths(&request, &execution)
                 });
                 let _ = sender.send(outcome);
             })
@@ -66,9 +76,20 @@ impl crate::NativeServices {
         std::thread::Builder::new()
             .name("zess-git-files".into())
             .spawn(move || {
-                let outcome = workspace
-                    .repository()
-                    .and_then(|repository| repository.mutate_files(request, &execution));
+                let affected = (request.operation != FileMutation::Discard).then(|| {
+                    request
+                        .entries
+                        .iter()
+                        .flat_map(|entry| {
+                            std::iter::once(entry.path.as_str())
+                                .chain(request.operation.affected_original_path(entry))
+                        })
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                });
+                let outcome = workspace.write_git(&execution, affected.as_deref(), |repository| {
+                    repository.mutate_files(&request, &execution)
+                });
                 let _ = sender.send(outcome);
             })
             .context("cannot start Git file worker")?;

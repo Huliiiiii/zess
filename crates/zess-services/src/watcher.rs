@@ -5,12 +5,12 @@ use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
-use serde_json::Value;
+use anyhow::{Context, Result, anyhow};
 use zess_error::SharedError;
 use zess_git::ignore::IgnoreFiles;
 use zess_git::{DiffSource, DiffTarget};
 use zess_platform::{FileSystem, WatchBackend, WatchEvent, WatchEventKind, WatchHandle};
+use zess_plugin::QueryWatch;
 
 use crate::QueryRequest;
 use crate::fs_cache;
@@ -28,6 +28,7 @@ pub(crate) enum QueryKey {
     Filesystem(PathBuf),
     WorkspaceSearch,
     GitStatus,
+    GitDecorations,
     GitIndexDocument(PathBuf),
     GitStagedDocument(zess_git::DiffTarget),
     GitLog,
@@ -55,6 +56,26 @@ pub(crate) enum QueryKey {
 }
 
 impl QueryKey {
+    pub(crate) fn from_watch(watch: &QueryWatch) -> Result<Self> {
+        match watch {
+            QueryWatch::Directory { path } | QueryWatch::FilePreview { path } => {
+                Self::filesystem(path)
+            }
+            QueryWatch::GitStatus => Ok(Self::GitStatus),
+            QueryWatch::GitDecorations => Ok(Self::GitDecorations),
+            QueryWatch::GitLog => Ok(Self::GitLog),
+            QueryWatch::GitCommitFiles { commit } => Ok(Self::GitCommitFiles {
+                commit: commit.clone(),
+                path: None,
+            }),
+            QueryWatch::GitDiffFiles { source, files } => Self::diff_files(source, files),
+            QueryWatch::Script {
+                operation,
+                argument,
+            } => crate::script_query::watch(operation, argument),
+        }
+    }
+
     pub(crate) fn from_request(request: &QueryRequest) -> Result<Self> {
         match request {
             QueryRequest::ReadFile { path } | QueryRequest::ReadComparisonFile { path } => {
@@ -68,7 +89,8 @@ impl QueryKey {
                 Self::filesystem(path)
             }
             QueryRequest::Search { .. } => Ok(Self::WorkspaceSearch),
-            QueryRequest::Status {} | QueryRequest::GitDecorations {} => Ok(Self::GitStatus),
+            QueryRequest::Status {} | QueryRequest::StatusCounts { .. } => Ok(Self::GitStatus),
+            QueryRequest::GitDecorations {} => Ok(Self::GitDecorations),
             QueryRequest::Log {} => Ok(Self::GitLog),
             QueryRequest::CommitFiles { commit } => Ok(Self::GitCommitFiles {
                 commit: commit.clone(),
@@ -94,64 +116,32 @@ impl QueryKey {
                 original_path,
                 ..
             } => Self::diff(path, original_path.as_deref()),
-            QueryRequest::DiffFiles { source, files, .. } => {
-                for target in files {
-                    fs_cache::key(&target.path)?;
-                    if let Some(original) = &target.original_path {
-                        fs_cache::key(original)?;
-                    }
-                }
-                Ok(Self::GitDiffFiles {
-                    source: source.clone(),
-                    files: files.clone(),
-                })
-            }
+            QueryRequest::DiffFiles { source, files, .. } => Self::diff_files(source, files),
         }
     }
 
-    pub(crate) fn from_call(operation: &str, args: &Value) -> Result<Self> {
-        match operation {
-            "fs.list" | "fs.preview" => {
-                if operation == "fs.preview" {
-                    crate::string(args, "path")?;
-                }
-                let relative = args["path"].as_str().unwrap_or("");
-                Self::filesystem(relative)
-            }
-            "git.status" | "git.decorations" => Ok(Self::GitStatus),
-            "git.log" => Ok(Self::GitLog),
-            "git.commit-files" => Ok(Self::GitCommitFiles {
-                commit: crate::string(args, "commit")?.into(),
-                path: args["path"].as_str().map(str::to_owned),
-            }),
-            "git.blob" => Ok(Self::GitBlob {
-                commit: crate::string(args, "commit")?.into(),
-                path: args["path"].as_str().map(str::to_owned),
-            }),
-            "git.commit-diff" => Ok(Self::GitCommitDiff {
-                commit: crate::string(args, "commit")?.into(),
-                path: crate::string(args, "path")?.into(),
-                original_path: args["original_path"].as_str().map(str::to_owned),
-            }),
-            "git.diff" => {
-                let path = crate::string(args, "path")?;
-                let original = args["original_path"].as_str();
-                Self::diff(path, original)
-            }
-            "git.diff-files" => Self::from_request(&QueryRequest::from_call(operation, args)?),
-            _ => bail!("operation cannot be observed: {operation}"),
-        }
-    }
-
-    fn filesystem(relative: &str) -> Result<Self> {
+    pub(super) fn filesystem(relative: &str) -> Result<Self> {
         let path = fs_cache::key(relative)?;
         Ok(Self::Filesystem(path))
     }
 
-    fn diff(path: &str, original: Option<&str>) -> Result<Self> {
+    pub(super) fn diff(path: &str, original: Option<&str>) -> Result<Self> {
         Ok(Self::GitDiff {
             path: fs_cache::key(path)?,
             original: original.map(fs_cache::key).transpose()?,
+        })
+    }
+
+    pub(super) fn diff_files(source: &DiffSource, files: &[DiffTarget]) -> Result<Self> {
+        for target in files {
+            fs_cache::key(&target.path)?;
+            if let Some(original) = &target.original_path {
+                fs_cache::key(original)?;
+            }
+        }
+        Ok(Self::GitDiffFiles {
+            source: source.clone(),
+            files: files.to_owned(),
         })
     }
 }
@@ -286,13 +276,16 @@ impl RegistrationAttempt {
         match result {
             Ok(watches) => {
                 // Keep the previous leases until all replacement watches succeeded.
-                binding.watches = watches;
+                let previous = std::mem::replace(&mut binding.watches, watches);
                 *self.registration.0.lock().unwrap() = RegistrationState::Ready;
                 // Editor files are read before registration and need an initial refresh.
                 if binding.last_invalidation.is_none() && matches!(query.key, QueryKey::OpenFile(_))
                 {
                     query.signal.revision.fetch_add(1, Ordering::Relaxed);
                 }
+                // Releasing a lease can wait for a watcher callback to finish.
+                drop(binding);
+                drop(previous);
                 Ok(())
             }
             Err(error) => {
@@ -339,18 +332,32 @@ impl WatchRequest {
         check()?;
         let plan = Plan::new(workspace, &self.key)?;
         let metadata = Arc::<[PathBuf]>::from(plan.metadata);
-        let mut registry = self.registry.lock().unwrap();
+        // On a failed registration, release the registry before dropping any leases.
         let mut watches = Vec::new();
+        let mut registry = self.registry.lock().unwrap();
         for dependency in plan.dependencies {
             check()?;
-            watches.push(registry.subscribe(
-                dependency,
-                &self.signal,
-                metadata.clone(),
-                matches!(self.key, QueryKey::GitLog),
-                workspace.watches.as_ref(),
-            )?);
+            watches.push(
+                registry.subscribe(
+                    dependency,
+                    &self.signal,
+                    metadata.clone(),
+                    matches!(self.key, QueryKey::GitLog),
+                    matches!(
+                        self.key,
+                        QueryKey::GitStatus
+                            | QueryKey::GitDiff { .. }
+                            | QueryKey::GitDiffFiles {
+                                source: DiffSource::Changes { .. },
+                                ..
+                            }
+                    )
+                    .then(|| workspace.index_writes.clone()),
+                    workspace.watches.as_ref(),
+                )?,
+            );
         }
+        drop(registry);
         check()?;
         Ok(watches)
     }
@@ -391,7 +398,7 @@ impl Queries {
         &mut self,
         key: QueryKey,
         scheduler: &JobScheduler,
-    ) -> Result<(Arc<Query>, bool)> {
+    ) -> (Arc<Query>, bool) {
         self.entries.retain(|_, query| query.strong_count() > 0);
         if let Some(query) = self.entries.get(&key).and_then(Weak::upgrade) {
             if query.registration().ready().is_err() {
@@ -399,7 +406,7 @@ impl Queries {
                 self.pending.push_back(RegistrationAttempt::new(&query));
             }
             self.advance(scheduler);
-            return Ok((query, false));
+            return (query, false);
         }
         let query = Arc::new(Query {
             key: key.clone(),
@@ -413,7 +420,7 @@ impl Queries {
         self.entries.insert(key, Arc::downgrade(&query));
         self.pending.push_back(RegistrationAttempt::new(&query));
         self.advance(scheduler);
-        Ok((query, true))
+        (query, true)
     }
 
     pub(crate) fn advance(&mut self, scheduler: &JobScheduler) {
@@ -497,6 +504,7 @@ impl Queries {
         }
         binding.last_invalidation = Some(Instant::now());
         query.signal.revision.fetch_add(1, Ordering::Relaxed);
+        drop(binding);
         true
     }
 
@@ -577,6 +585,7 @@ struct Listener {
     filter: Filter,
     metadata: Arc<[PathBuf]>,
     history: bool,
+    index_writes: Option<IndexWrites>,
 }
 
 impl Listener {
@@ -584,6 +593,26 @@ impl Listener {
         let accepted = event.rescan
             || event.paths.is_empty()
             || event.paths.iter().any(|path| {
+                let git_artifact = !matches!(event.kind, WatchEventKind::Other)
+                    && self.metadata.iter().any(|directory| {
+                        let Ok(relative) = path.strip_prefix(directory) else {
+                            return false;
+                        };
+                        let mut components = relative.components();
+                        let Some(first) = components.next() else {
+                            return false;
+                        };
+                        let first = first.as_os_str();
+                        // Private indexes and object storage don't change the public Index or refs.
+                        // Keep objects/info, including repository alternates, observable.
+                        first
+                            .as_encoded_bytes()
+                            .starts_with(zess_git::INDEX_STAGING_PREFIX.as_bytes())
+                            || (first == "objects"
+                                && components
+                                    .next()
+                                    .is_none_or(|part| part.as_os_str() != "info"))
+                    });
                 let git_metadata = self
                     .metadata
                     .iter()
@@ -599,14 +628,140 @@ impl Listener {
                 let shared_index_refresh =
                     matches!(event.kind, WatchEventKind::Modify) && shared_index && at_git_root;
                 let index_change = at_git_root && (name == Some(b"index") || shared_index);
-                !(git_metadata && lock_file || shared_index_refresh || self.history && index_change)
+                !(git_artifact
+                    || git_metadata && lock_file
+                    || shared_index_refresh
+                    || self.history && index_change)
                     && self.filter.matches(path)
             });
         if accepted && let Some(signal) = self.signal.upgrade() {
+            if let Some(writes) = &self.index_writes
+                && let Some(index) = self.known_index_event(event)
+                && writes.covers_event(index, &signal)
+            {
+                return;
+            }
             // Rescan can hide path-identity changes, including symlink retargets.
             // Rebuild logical dependencies while reusing valid physical watches.
             signal.invalidate();
         }
+    }
+
+    fn known_index_event<'a>(&self, event: &'a WatchEvent) -> Option<&'a Path> {
+        if event.rescan
+            || !matches!(
+                event.kind,
+                WatchEventKind::Create
+                    | WatchEventKind::ModifyData
+                    | WatchEventKind::Modify
+                    | WatchEventKind::Rename
+            )
+        {
+            return None;
+        }
+        let index = event.paths.iter().find(|path| {
+            path.file_name().is_some_and(|name| name == "index")
+                && path
+                    .parent()
+                    .is_some_and(|parent| self.metadata.iter().any(|directory| directory == parent))
+        })?;
+        event
+            .paths
+            .iter()
+            .all(|path| {
+                path == index || {
+                    path.parent() == index.parent()
+                        && path.file_name().is_some_and(|name| name == "index.lock")
+                }
+            })
+            .then_some(index.as_path())
+    }
+}
+
+#[derive(Default)]
+struct IndexWriteState {
+    active: usize,
+    overlapping: bool,
+    covered: Option<zess_git::GitIndexVersion>,
+    deferred: Vec<(PathBuf, Weak<Signal>)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct IndexWrites {
+    state: Arc<Mutex<IndexWriteState>>,
+    filesystem: Arc<dyn FileSystem>,
+}
+
+impl IndexWrites {
+    pub(crate) fn new(filesystem: Arc<dyn FileSystem>) -> Self {
+        Self {
+            state: Arc::default(),
+            filesystem,
+        }
+    }
+
+    pub(crate) fn begin(&self) -> PendingIndexWrite {
+        let mut state = self.state.lock().unwrap();
+        state.active += 1;
+        state.overlapping |= state.active > 1;
+        state.covered = None;
+        drop(state);
+        PendingIndexWrite {
+            writes: self.clone(),
+            covered: None,
+        }
+    }
+
+    fn covers_event(&self, index: &Path, signal: &Arc<Signal>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.active != 0 {
+            let signal = Arc::downgrade(signal);
+            if !state
+                .deferred
+                .iter()
+                .any(|(path, pending)| path == index && Weak::ptr_eq(pending, &signal))
+            {
+                state.deferred.push((index.to_owned(), signal));
+            }
+            return true;
+        }
+        state.covered.as_ref().is_some_and(|version| {
+            version.path == index && version.matches(self.filesystem.as_ref())
+        })
+    }
+}
+
+pub(crate) struct PendingIndexWrite {
+    writes: IndexWrites,
+    covered: Option<zess_git::GitIndexVersion>,
+}
+
+impl PendingIndexWrite {
+    pub(crate) fn observed(mut self, version: zess_git::GitIndexVersion) {
+        self.covered = Some(version);
+    }
+}
+
+impl Drop for PendingIndexWrite {
+    fn drop(&mut self) {
+        let mut state = self.writes.state.lock().unwrap();
+        state.active -= 1;
+        if state.active != 0 {
+            return;
+        }
+        let isolated = !std::mem::take(&mut state.overlapping);
+        let covered = self
+            .covered
+            .take()
+            .filter(|version| isolated && version.matches(self.writes.filesystem.as_ref()));
+        for (path, signal) in state.deferred.drain(..) {
+            if covered.as_ref().is_none_or(|version| version.path != path)
+                && let Some(signal) = signal.upgrade()
+            {
+                signal.invalidate();
+            }
+        }
+        state.covered = covered;
     }
 }
 
@@ -649,6 +804,7 @@ impl WatchRegistry {
         signal: &Arc<Signal>,
         metadata: Arc<[PathBuf]>,
         history: bool,
+        index_writes: Option<IndexWrites>,
         backend: &dyn WatchBackend,
     ) -> Result<WatchLease> {
         self.entries.retain(|_, watch| watch.strong_count() > 0);
@@ -735,6 +891,7 @@ impl WatchRegistry {
                 filter: dependency.filter,
                 metadata,
                 history,
+                index_writes,
             },
         );
         Ok(WatchLease { owner, listener })
@@ -807,6 +964,7 @@ impl<'a> Plan<'a> {
                 ..
             } => {}
             QueryKey::GitStatus
+            | QueryKey::GitDecorations
             | QueryKey::GitLog
             | QueryKey::GitDiff { .. }
             | QueryKey::GitDiffFiles {
@@ -838,7 +996,7 @@ impl<'a> Plan<'a> {
                     }
                 }
                 match key {
-                    QueryKey::GitStatus => {
+                    QueryKey::GitStatus | QueryKey::GitDecorations => {
                         plan.exact(&workspace.root)?;
                         if workspace
                             .filesystem

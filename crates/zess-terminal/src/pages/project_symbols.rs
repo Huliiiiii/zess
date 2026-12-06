@@ -26,6 +26,10 @@ impl ProjectSymbols {
         }
     }
 
+    pub(super) const fn filter(&self) -> &Filter {
+        &self.filter
+    }
+
     pub(super) fn set_filter(&mut self, filter: Filter) {
         self.filter = filter;
     }
@@ -68,7 +72,7 @@ impl Pages {
         );
         page.display.title = "Project Diff symbols".into();
         page.options = json!({"double-click-command": "git.project-diff.symbols.open"});
-        page.project_symbols = Some(ProjectSymbols {
+        page.rows = PageRows::ProjectSymbols(ProjectSymbols {
             targets,
             symbols: Vec::new(),
             filter: Filter::default(),
@@ -79,7 +83,9 @@ impl Pages {
 
     pub(crate) fn selected_project_symbol(&self) -> Option<&ProjectSymbol> {
         let page = self.stack.last()?;
-        let symbols = page.project_symbols.as_ref()?;
+        let PageRows::ProjectSymbols(symbols) = &page.rows else {
+            return None;
+        };
         let primary = self.primary_item()?;
         symbols
             .symbols
@@ -89,7 +95,7 @@ impl Pages {
 
     pub(super) fn receive_project_symbols(&mut self, symbols: Vec<ProjectSymbol>) {
         let page = self.stack.last_mut().unwrap();
-        let Some(project) = &mut page.project_symbols else {
+        let PageRows::ProjectSymbols(project) = &mut page.rows else {
             return;
         };
         page.display.loading = false;
@@ -104,7 +110,10 @@ impl Pages {
         let project = self
             .stack
             .last()
-            .and_then(|page| page.project_symbols.as_ref())
+            .and_then(|page| match &page.rows {
+                PageRows::ProjectSymbols(symbols) => Some(symbols),
+                _ => None,
+            })
             .expect("publishing Project Diff symbols requires its list");
         let rows = project.rows();
         self.publish_local_items(rows, None);

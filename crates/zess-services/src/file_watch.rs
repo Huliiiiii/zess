@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::{NativeServices, Observation, QueryRequest, watcher::QueryKey};
+use crate::{NativeServices, Observation, QueryRequest, QueryTask, watcher::QueryKey};
 
 impl NativeServices {
     /// Observes an editor file, including paths outside the workspace.
@@ -16,7 +16,7 @@ impl NativeServices {
         ))
     }
 
-    pub fn start_file_read(&mut self, path: &Path) -> Result<u64> {
+    pub fn start_file_read(&mut self, path: &Path) -> Result<QueryTask> {
         self.start_query(QueryRequest::ReadFile {
             path: path.to_owned(),
         })

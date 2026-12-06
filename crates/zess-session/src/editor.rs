@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -18,8 +18,8 @@ use zess_plugin::command_menu::{
 use zess_plugin::{
     BufferId, CommandCount, FileSnapshot, HostRequest, IdentityRegistry, ItemNavigation,
     ItemSelection, ItemSelectionSource, KeyScopeId, KeyState, ModeId, Navigation, PluginContext,
-    PluginInput, PreviewArea as Rect, PreviewContent, PreviewLayout, PreviewPane, QueryWatch,
-    SelectionChange, SnapshotId, SnapshotPresentation, TextContext, ViewId,
+    PluginInput, PreviewArea as Rect, PreviewContent, PreviewLayout, PreviewPane, QueryChanges,
+    QueryWatch, SelectionChange, SnapshotId, SnapshotPresentation, TextContext, ViewId,
 };
 use zess_plugins::builtin::BuiltinPlugins;
 use zess_protocol::{
@@ -170,12 +170,37 @@ enum LayerPresentation {
 }
 
 #[derive(Clone)]
+enum ItemFilter {
+    Text(Filter),
+    Delegated(Query),
+}
+
+impl ItemFilter {
+    const fn query(&self) -> &Query {
+        match self {
+            Self::Text(filter) => filter.query(),
+            Self::Delegated(query) => query,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.query().text.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct PluginViewConfiguration {
+    initialized_generation: Cell<Option<u64>>,
+    initializing_generation: Cell<Option<u64>>,
+}
+
+#[derive(Clone)]
 struct ViewLocation {
     buffer: BufferId,
-    config_generation: Option<u64>,
+    plugin_configuration: Option<Rc<PluginViewConfiguration>>,
     mode: ModeId,
     memories: HashMap<String, Value>,
-    filter: zess_filter::Filter,
+    filter: ItemFilter,
     options: Value,
     display: Display,
     columns: zess_ui::RowColumns,
@@ -201,10 +226,10 @@ impl ViewLocation {
     fn new(buffer: BufferId) -> Self {
         Self {
             buffer,
-            config_generation: None,
+            plugin_configuration: None,
             mode: ModeId::NORMAL,
             memories: HashMap::new(),
-            filter: zess_filter::Filter::default(),
+            filter: ItemFilter::Delegated(Query::default()),
             options: json!({}),
             display: Display::default(),
             columns: zess_ui::RowColumns::default(),
@@ -296,6 +321,34 @@ enum RegisterInput {
     Selected(char),
 }
 
+enum PluginArgument {
+    Value(Value),
+    QueryChanges(QueryChanges),
+    Resource(zess_plugin::ResourceArgument),
+}
+
+impl PluginArgument {
+    fn into_input(
+        self,
+    ) -> (
+        Value,
+        Option<QueryChanges>,
+        Option<zess_plugin::ResourceArgument>,
+    ) {
+        match self {
+            Self::Value(argument) => (argument, None, None),
+            Self::QueryChanges(changes) => (Value::Null, Some(changes), None),
+            Self::Resource(argument) => (Value::Null, None, Some(argument)),
+        }
+    }
+}
+
+impl From<Value> for PluginArgument {
+    fn from(value: Value) -> Self {
+        Self::Value(value)
+    }
+}
+
 struct View {
     id: ViewId,
     location: ViewLocation,
@@ -348,7 +401,7 @@ enum MiniBufferInput {
 }
 
 struct FilterCheckpoint {
-    filter: Filter,
+    filter: ItemFilter,
     selection: ItemSelection,
     scroll: usize,
     first_item: Option<(String, usize)>,
@@ -542,7 +595,7 @@ pub(crate) struct SharedChanges {
 
 impl Session {
     pub fn new(workspace: PathBuf, files: &[PathBuf], config: Option<PathBuf>) -> Result<Self> {
-        let services = NativeServices::new(workspace.clone())?;
+        let services = NativeServices::new(&workspace)?;
         Self::with_services(workspace, files, config, services)
     }
 
@@ -966,12 +1019,12 @@ impl Session {
         }
         let notified = !notifications.is_empty();
         for (id, refresh_all, queries) in notifications {
-            let argument = if refresh_all {
-                Value::Null
+            let changes = if refresh_all {
+                QueryChanges::All
             } else {
-                json!({"queries":queries})
+                QueryChanges::Watched(queries.clone())
             };
-            match self.dispatch(id, "fs_changed", argument) {
+            match self.dispatch(id, "fs_changed", PluginArgument::QueryChanges(changes)) {
                 Ok(()) => {
                     if let Some(view) = self.client_state.views.get_mut(&id) {
                         for (query, observation) in &mut view.observations {
@@ -1345,7 +1398,7 @@ impl Session {
             let result = (|| -> Result<()> {
                 self.emit_event(
                     "input",
-                    json!({
+                    &json!({
                         "key": key,
                         "view_id": self.client_state.focus,
                         "buffer_id": self.client_state.views[&self.client_state.focus].location.buffer,
@@ -1353,7 +1406,7 @@ impl Session {
                 )?;
                 let after = self.selection_snapshot();
                 if before != after {
-                    self.emit_event("selection-changed", after)?;
+                    self.emit_event("selection-changed", &after)?;
                 }
                 Ok(())
             })();
@@ -1385,14 +1438,11 @@ impl Session {
         }
     }
 
-    fn emit_event(&mut self, name: &str, argument: Value) -> Result<()> {
+    fn emit_event(&mut self, name: &str, argument: &Value) -> Result<()> {
         if let Some(runtime) = &mut self.scripts
-            && runtime.has_event(name)
+            && let Some(request) = runtime.event_effect(name, argument)?
         {
-            let result = runtime.event(name, &argument)?;
-            if let Ok(request) = serde_json::from_value::<HostRequest>(result) {
-                self.request(self.client_state.focus, request)?;
-            }
+            self.request(self.client_state.focus, request)?;
         }
         Ok(())
     }
@@ -2027,7 +2077,7 @@ impl Session {
         match resolution {
             KeyResolution::Command(command) => {
                 self.client_state.key_sequence.clear();
-                self.execute_command(&command, json!({}))
+                self.execute_command(&command, &json!({}))
             }
             KeyResolution::Prefix => Ok(()),
             KeyResolution::Unbound => {
@@ -2233,7 +2283,7 @@ impl Session {
             }
             let after = self.selection_snapshot();
             if before != after
-                && let Err(error) = self.emit_event("selection-changed", after)
+                && let Err(error) = self.emit_event("selection-changed", &after)
             {
                 self.client_state.status = SessionStatus::from_error(&error.context("event"));
             }
@@ -2346,38 +2396,33 @@ impl Session {
                 return Ok(());
             }
             let buffer = self.client_state.views[&view].location.buffer;
-            let case = if matches!(self.buffers[&buffer], Buffer::Items { .. }) {
-                Case::Insensitive
-            } else {
-                Case::Sensitive
-            };
-            let filter = match Filter::compile(&query, case) {
-                Ok(filter) => filter,
-                Err(error) => {
-                    self.client_state.prompt.as_mut().unwrap().error = Some(error.to_string());
-                    return Ok(());
-                }
-            };
             if let Buffer::Items {
                 display,
                 help_context,
                 ..
             } = &self.buffers[&buffer]
             {
+                let filter = match Filter::compile(&query, Case::Insensitive) {
+                    Ok(filter) => filter,
+                    Err(error) => {
+                        self.client_state.prompt.as_mut().unwrap().error = Some(error.to_string());
+                        return Ok(());
+                    }
+                };
                 let view = self.client_state.views.get_mut(&view).unwrap();
-                view.location.filter = filter;
+                view.location.filter = ItemFilter::Text(filter);
                 view.location.selection = ItemSelection::default();
                 view.location.scroll = 0;
                 view.project_items(display, help_context.as_ref());
             } else if let Err(error) = self.dispatch(view, "filter_changed", Value::Null) {
-                self.client_state.prompt.as_mut().unwrap().error = Some(format!("{error:#}"));
+                self.client_state.prompt.as_mut().unwrap().error = Some(error.to_string());
             } else {
                 self.client_state
                     .views
                     .get_mut(&view)
                     .unwrap()
                     .location
-                    .filter = filter;
+                    .filter = ItemFilter::Delegated(query);
             }
         }
         Ok(())
@@ -2744,7 +2789,25 @@ impl Session {
         )
     }
 
-    fn dispatch(&mut self, id: ViewId, event: &str, argument: Value) -> Result<()> {
+    fn dispatch(
+        &mut self,
+        id: ViewId,
+        event: &str,
+        argument: impl Into<PluginArgument>,
+    ) -> Result<()> {
+        if event == "init"
+            && let Some(view) = self.client_state.views.get_mut(&id)
+            && matches!(self.buffers[&view.location.buffer], Buffer::Data { .. })
+        {
+            let configuration =
+                Rc::clone(view.location.plugin_configuration.get_or_insert_default());
+            let previous = configuration
+                .initializing_generation
+                .replace(Some(self.generation));
+            let result = self.dispatch_inner(id, event, argument, true);
+            configuration.initializing_generation.set(previous);
+            return result;
+        }
         self.dispatch_inner(id, event, argument, true)
     }
 
@@ -2760,7 +2823,7 @@ impl Session {
                 continue;
             }
             if !current.iter().any(|(existing, _)| existing == &query) {
-                let observation = services.observe(&query.operation, &query.argument)?;
+                let observation = services.observe_query(&query)?;
                 added.push((query.clone(), observation));
             }
             desired.push(query);
@@ -2788,7 +2851,7 @@ impl Session {
         &mut self,
         id: ViewId,
         event: &str,
-        argument: Value,
+        argument: impl Into<PluginArgument>,
         propagate: bool,
     ) -> Result<()> {
         let Some(view) = self.client_state.views.get(&id) else {
@@ -2804,6 +2867,7 @@ impl Session {
         let text_source = *text_source;
         let buffer = view.location.buffer;
         let preview_area = self.preview_area(id);
+        let (argument, query_changes, resource_argument) = argument.into().into_input();
         let mut input = PluginInput {
             preview_area,
             buffer_id: buffer,
@@ -2817,6 +2881,8 @@ impl Session {
                 .preview_debounce,
             event: event.into(),
             argument,
+            query_changes,
+            resource_argument,
             query: self
                 .prompts()
                 .find(|prompt| prompt.target.view == id && prompt.target.buffer == buffer)
@@ -2852,20 +2918,26 @@ impl Session {
             .as_mut()
             .context("plugin runtime unavailable; fix configuration and :config-reload")?
             .dispatch(&kind, &input)?;
+        #[cfg(test)]
+        let (output, file_selection) = tests::project_workspace_files(
+            output,
+            &input,
+            self.client_state.views[&id].location.filter.query(),
+            &self.client_state.views[&id].location.display.rows,
+        );
         self.client_state
             .pending_operations
             .extend(output.pending_operations);
         let mut completions = output.completed_operations;
         let view = self.client_state.views.get_mut(&id).unwrap();
-        if matches!(event, "init" | "view_entered") {
-            view.location.config_generation = Some(self.generation);
-        }
+        let configuration = matches!(event, "init" | "view_entered")
+            .then(|| Rc::clone(view.location.plugin_configuration.get_or_insert_default()));
         let changed = output.changed;
         view.preview_area = preview_area;
-        if let Buffer::Data { modified, .. } = self.buffers.get_mut(&buffer).unwrap() {
-            if let Some(value) = output.modified {
-                *modified = value;
-            }
+        if let Buffer::Data { modified, .. } = self.buffers.get_mut(&buffer).unwrap()
+            && let Some(value) = output.modified
+        {
+            *modified = value;
         }
         if let Some(display) = output.display {
             if view.location.display.header != display.header
@@ -2922,6 +2994,16 @@ impl Session {
             }
         }
         self.complete_operations(completions);
+        if output.command_error.is_none()
+            && self.generation == input.generation
+            && let Some(configuration) = configuration
+            && (event == "init"
+                || configuration.initializing_generation.get() != Some(input.generation))
+        {
+            configuration
+                .initialized_generation
+                .set(Some(input.generation));
+        }
         if changed && propagate {
             let mut siblings = Vec::new();
             for (&other, view) in self.client_state.views.iter() {
@@ -2935,6 +3017,23 @@ impl Session {
         }
         if let Some(error) = output.command_error {
             return Err(error.into());
+        }
+        #[cfg(test)]
+        if file_selection
+            && self
+                .client_state
+                .views
+                .get(&id)
+                .is_some_and(|view| view.location.buffer == buffer)
+        {
+            self.dispatch_inner(
+                id,
+                "select",
+                json!(SelectionChange {
+                    navigation: Some(ItemNavigation::Jump)
+                }),
+                false,
+            )?;
         }
         Ok(())
     }
@@ -2995,9 +3094,17 @@ impl Session {
 
     fn enter_plugin_view(&mut self, id: ViewId, argument: Value) -> Result<()> {
         let location = &self.client_state.views[&id].location;
+        // An init request can navigate away and return before the init finishes.
         if location
-            .config_generation
-            .is_some_and(|generation| generation != self.generation)
+            .plugin_configuration
+            .as_ref()
+            .is_some_and(|configuration| {
+                configuration
+                    .initialized_generation
+                    .get()
+                    .is_some_and(|generation| generation != self.generation)
+                    && configuration.initializing_generation.get() != Some(self.generation)
+            })
             && let Some(kind) = self.buffers[&location.buffer].plugin_kind()
             && self
                 .scripts
@@ -3043,6 +3150,7 @@ impl Session {
                     previews.publication = pages::PreviewPublication::Pending;
                 }
             }
+            HostRequest::RefreshGitGutter | HostRequest::RefreshGitComparisons { .. } => {}
             HostRequest::ConfigurePreview { header, key_scope } => {
                 if let Some(previews) = self.client_state.views.previews_mut(page) {
                     for slot in &mut previews.members {
@@ -3060,7 +3168,7 @@ impl Session {
             }
             HostRequest::Action { name, argument } => {
                 let action = NativeAction::resolve(&name)?;
-                self.native_command(view, action, argument)?;
+                self.native_command(view, action, &argument)?;
             }
             HostRequest::BufferEvent {
                 kind,
@@ -3165,6 +3273,9 @@ impl Session {
                 }
                 self.remember_text();
             }
+            HostRequest::OpenBrowserSource { path, line } => {
+                self.open_browser_source(view, &path, line)?;
+            }
             HostRequest::OpenWorktreeSource {
                 path,
                 line,
@@ -3218,6 +3329,7 @@ impl Session {
             HostRequest::MiniBuffer {
                 purpose,
                 text,
+                mode,
                 key_scope,
                 confirmation,
             } => {
@@ -3225,11 +3337,9 @@ impl Session {
                     view == self.client_state.focus,
                     "minibuffer input requires the focused view"
                 );
-                let input = if purpose == "find" {
-                    MiniBufferInput::Query(QueryKind::Plain)
-                } else {
-                    MiniBufferInput::Text
-                };
+                let input = mode
+                    .initial_query()
+                    .map_or(MiniBufferInput::Text, MiniBufferInput::Query);
                 self.client_state.prompt = Some(Prompt {
                     kind: PromptKind::MiniBuffer {
                         purpose,
@@ -3302,7 +3412,17 @@ impl Session {
             .get(&source)
             .context("source view no longer exists")?;
         self.ensure_buffer_switch_allowed(source)?;
-        let location = view.location.clone();
+        let mut location = view.location.clone();
+        location.plugin_configuration =
+            view.location
+                .plugin_configuration
+                .as_ref()
+                .map(|configuration| {
+                    Rc::new(PluginViewConfiguration {
+                        initialized_generation: configuration.initialized_generation.clone(),
+                        initializing_generation: Cell::default(),
+                    })
+                });
         let buffer = location.buffer;
         let target = self.create_page(buffer);
         if self
@@ -3335,7 +3455,7 @@ impl Session {
         Ok(())
     }
 
-    fn focus_next(&mut self, delta: isize) -> Result<()> {
+    fn focus_next(&mut self) -> Result<()> {
         let leaves = self
             .visible_rectangles()
             .into_iter()
@@ -3351,8 +3471,7 @@ impl Session {
             root = parent;
         }
         let current = leaves.iter().position(|id| *id == root).unwrap_or(0);
-        let mut target =
-            leaves[(current as isize + delta).rem_euclid(leaves.len() as isize) as usize];
+        let mut target = leaves[(current + 1) % leaves.len()];
         while let Some(layer) = self.client_state.views.child(target) {
             target = layer;
         }

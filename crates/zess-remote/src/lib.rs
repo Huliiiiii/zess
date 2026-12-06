@@ -30,7 +30,7 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zess_error::ErrorReport;
-use zess_protocol::{Retriable, ServerMessage, SessionId};
+use zess_protocol::{Retriable, SessionId};
 
 fn sha256_hex(digest: sha2::digest::Output<sha2::Sha256>) -> String {
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -38,14 +38,6 @@ fn sha256_hex(digest: sha2::digest::Output<sha2::Sha256>) -> String {
         write!(hex, "{byte:02x}").expect("formatting into a String should succeed");
     }
     hex
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ProxyHello {
-    #[serde(flatten)]
-    pub message: ServerMessage,
-    #[serde(default)]
-    pub create_and_attach: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

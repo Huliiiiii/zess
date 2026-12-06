@@ -45,6 +45,8 @@ fn plain_queries_remain_literal_substrings_with_the_requested_case() {
         ("glob:*.rs", "glob:*.rs", true, true),
         ("glob:*.rs", "main.rs", false, false),
         ("fb", "foo/bar", false, false),
+        ("./foo", "foo/bar", false, false),
+        ("./foo", "run ./foo", true, true),
     ] {
         for (case, expected) in [
             (Case::Sensitive, sensitive),

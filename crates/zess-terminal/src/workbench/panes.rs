@@ -86,7 +86,7 @@ impl Workbench {
             let view = host_view(state).map_or(1, |view| view.view_id);
             DocumentPanes::new(view, buffer)
         };
-        let next = if self.pages.subscription().is_some() {
+        let next = if self.pages.scope().is_some() {
             self.pages.split()?
         } else {
             self.pages.sibling()

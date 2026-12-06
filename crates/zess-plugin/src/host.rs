@@ -4,6 +4,27 @@ use zess_ui::DisplayRow;
 
 use crate::BufferId;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniBufferMode {
+    #[default]
+    Text,
+    Query,
+}
+
+impl MiniBufferMode {
+    fn is_text(&self) -> bool {
+        *self == Self::Text
+    }
+
+    pub const fn initial_query(self) -> Option<zess_filter::QueryKind> {
+        match self {
+            Self::Text => None,
+            Self::Query => Some(zess_filter::QueryKind::Plain),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostRequest {
@@ -14,6 +35,10 @@ pub enum HostRequest {
         focus: bool,
     },
     PreviewPending,
+    RefreshGitGutter,
+    RefreshGitComparisons {
+        paths: Option<Vec<String>>,
+    },
     ConfigurePreview {
         header: String,
         key_scope: Option<String>,
@@ -49,6 +74,12 @@ pub enum HostRequest {
         #[serde(default)]
         line: usize,
     },
+    /// Opens a source in the browser's own view.
+    OpenBrowserSource {
+        path: String,
+        #[serde(default)]
+        line: usize,
+    },
     OpenWorktreeSource {
         path: String,
         #[serde(default)]
@@ -74,6 +105,8 @@ pub enum HostRequest {
     MiniBuffer {
         purpose: String,
         text: String,
+        #[serde(default, skip_serializing_if = "MiniBufferMode::is_text")]
+        mode: MiniBufferMode,
         #[serde(default)]
         key_scope: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

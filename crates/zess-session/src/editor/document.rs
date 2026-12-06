@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use zess_error::ErrorReport;
 use zess_plugin::BufferId;
+use zess_protocol::SessionStatus;
 use zess_protocol::document::{
     DocumentChange, DocumentHistoryAction, DocumentOrigin, DocumentSnapshot,
 };
@@ -65,6 +67,23 @@ impl Session {
         Ok((text.document_version(), text.modified()))
     }
 
+    pub(crate) fn observe_git_write(
+        &self,
+        snapshot: &mut zess_git::GitWorktreeSnapshot,
+        affected: &[String],
+    ) -> Result<zess_git::GitStageUpdate> {
+        let mut services = self.services.borrow_mut();
+        let base = services.observe_git_write(snapshot, Some(affected))?;
+        Ok(zess_git::GitStageUpdate {
+            worktree: snapshot.worktree.clone(),
+            workspace: snapshot.workspace.clone(),
+            scan: snapshot.scan,
+            delta: base
+                .as_ref()
+                .and_then(|base| services.git_worktree_delta(snapshot, base)),
+        })
+    }
+
     pub(crate) fn start_document_stage(
         &self,
         buffer: BufferId,
@@ -96,18 +115,44 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn reload_document(&mut self, buffer: BufferId) -> Result<()> {
+    pub(super) fn reload_document(
+        &mut self,
+        buffer: BufferId,
+        path: &Path,
+        version: u64,
+    ) -> Result<(u64, SessionStatus)> {
         let filesystem = self.services.borrow().file_system();
         let text = self.editable_document(buffer)?;
-        let path = text.path().context("buffer has no file name")?;
+        ensure!(
+            text.path() == Some(path),
+            "buffer path changed; refresh before reloading"
+        );
+        ensure!(
+            text.document_version() == version,
+            "buffer version changed; refresh before reloading"
+        );
         let (target, contents) = filesystem
             .read_text_file(path)
             .with_context(|| format!("read {}", path.display()))?;
         text.reload_contents(target, &contents);
-        self.rebind_file_watch(buffer)?;
+        let version = text.document_version();
+        Ok((version, self.finish_document_reload(buffer)))
+    }
+
+    pub(super) fn finish_document_reload(&mut self, buffer: BufferId) -> SessionStatus {
+        let mut status = SessionStatus::from("File reloaded");
+        if let Err(error) = self.rebind_file_watch(buffer) {
+            status
+                .errors
+                .push(ErrorReport::capture(&error.context("file watch")));
+        }
         self.services.borrow_mut().invalidate_fs();
-        self.client_state.status = "File reloaded".into();
-        self.refresh_context_plugins()
+        if let Err(error) = self.refresh_context_plugins() {
+            status.errors.push(ErrorReport::capture(
+                &error.context("refresh context plugins"),
+            ));
+        }
+        status
     }
 
     pub(super) fn write_document(

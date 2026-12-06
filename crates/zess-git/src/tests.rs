@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     fs,
     io::{self, Read},
     path::PathBuf,
@@ -240,7 +241,7 @@ fn git_queries_and_patch_staging_preserve_path_whitespace() {
     let added = row(&raw, "+new");
     repository
         .apply_patch(
-            PatchRequest {
+            &PatchRequest {
                 path: path.into(),
                 original_path: None,
                 side: DiffSide::Unstaged,
@@ -436,7 +437,7 @@ fn every_unmerged_index_state_is_a_conflict() {
         ("UU", &[1, 2, 3][..]),
     ] {
         for stage in stages {
-            index.push_str(&format!("100644 {} {stage}\t{path}\n", oid.trim()));
+            writeln!(index, "100644 {} {stage}\t{path}", oid.trim()).unwrap();
         }
     }
     let mut child = Command::new("git")
@@ -760,7 +761,7 @@ impl Repository {
         crate::Repository::open(&self.0)
             .unwrap()
             .apply_patch(
-                PatchRequest {
+                &PatchRequest {
                     path: "file".into(),
                     original_path: None,
                     side,
@@ -823,7 +824,7 @@ fn staging_patch_rows_rejects_descendants_of_the_requested_path() {
     let added = row(&raw, "+new");
     let error = repository
         .apply_patch(
-            PatchRequest {
+            &PatchRequest {
                 path: "directory".into(),
                 original_path: None,
                 side: DiffSide::Unstaged,
@@ -928,7 +929,10 @@ fn parsing_a_patch_rejects_hunk_ranges_that_exceed_line_coordinates() {
 #[test]
 fn a_later_hunk_can_be_staged_without_earlier_line_count_changes() {
     let repo = Repository::new();
-    let baseline = (0..30).map(|n| format!("line {n}\n")).collect::<String>();
+    let mut baseline = String::new();
+    for n in 0..30 {
+        writeln!(baseline, "line {n}").unwrap();
+    }
     repo.commit(&baseline);
     let working = baseline
         .replace("line 1\n", "extra\nlines\nline 1\n")
@@ -1036,7 +1040,10 @@ fn hunk_staging_preserves_a_missing_final_newline() {
 #[test]
 fn unstaging_a_later_hunk_preserves_earlier_staged_insertions() {
     let repo = Repository::new();
-    let baseline = (0..30).map(|n| format!("line {n}\n")).collect::<String>();
+    let mut baseline = String::new();
+    for n in 0..30 {
+        writeln!(baseline, "line {n}").unwrap();
+    }
     repo.commit(&baseline);
     let staged = baseline
         .replace("line 1\n", "extra\nlines\nline 1\n")

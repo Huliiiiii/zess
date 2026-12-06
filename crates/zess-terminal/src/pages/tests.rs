@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use super::*;
 use hegel::{TestCase, generators as gs};
 use zess_git::{DiffSide, DiffSource, DiffTarget, FileDiff, GitDiff};
@@ -7,6 +9,16 @@ use zess_plugin::{
 use zess_ui::DisplayRow;
 
 mod preview_cache;
+
+fn git_file_metadata(file_page: zess_plugin::GitFilePage) -> zess_protocol::resource::PageMetadata {
+    zess_protocol::resource::PageMetadata {
+        view_id: 12,
+        buffer_id: 7,
+        options: json!({}),
+        cache_policy: PageCachePolicy::GitFiles(file_page),
+        item_filter_domain: ItemFilterDomain::WorkspacePath,
+    }
+}
 
 fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
     ResourceUpdate {
@@ -45,6 +57,58 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
 }
 
 #[test]
+fn git_recovery_does_not_make_a_document_scoped_outline_reusable_for_another_buffer() {
+    use zess_git::{GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate};
+    use zess_protocol::resource::PageMetadata;
+
+    let mut pages = Pages::default();
+    pages.set_workspace("/repo".into());
+    pages.set_source_buffer(Some(7));
+    pages.open(zess_plugin::OUTLINE, Value::Null);
+    let outline = pages.active_page_id().unwrap();
+    let subscription = pages.subscription().unwrap();
+    let mut initial = rows(subscription, 0, &["first buffer symbol"]);
+    initial.document_scoped = true;
+    initial.metadata = Some(PageMetadata {
+        view_id: 10,
+        buffer_id: 11,
+        options: json!({}),
+        item_filter_domain: ItemFilterDomain::default(),
+        cache_policy: PageCachePolicy::Rows,
+    });
+    pages.apply(initial);
+
+    let recovered = pages.apply(ResourceUpdate {
+        kind: ResourceUpdateKind::Page,
+        subscription_id: subscription,
+        generation: 0,
+        document_scoped: false,
+        metadata: None,
+        cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+        patch_revision: None,
+        document: None,
+        output: PluginOutput {
+            git_worktree: Some(GitWorktreeUpdate::Snapshot(GitWorktreeSnapshot {
+                worktree: "/repo".into(),
+                workspace: "/repo".into(),
+                scan: GitStatusRevision::next(),
+                line_counts: GitLineCountPhase::Complete,
+                entries: Vec::new(),
+                path_warning: None,
+            })),
+            ..PluginOutput::default()
+        },
+    });
+    assert!(recovered.git_worktree_changes.inventory.is_some());
+
+    pages.return_to_document();
+    pages.set_source_buffer(Some(8));
+    pages.open(zess_plugin::OUTLINE, Value::Null);
+    assert_ne!(pages.active_page_id(), Some(outline));
+    assert_eq!(pages.primary_item(), None);
+}
+
+#[test]
 fn a_split_keeps_revalidating_filtered_rows_until_the_provider_withdraws_its_file_tree_policy() {
     use zess_protocol::resource::PageMetadata;
 
@@ -66,6 +130,7 @@ fn a_split_keeps_revalidating_filtered_rows_until_the_provider_withdraws_its_fil
         view_id: 2,
         buffer_id: 3,
         options: json!({}),
+        item_filter_domain: ItemFilterDomain::default(),
         cache_policy: PageCachePolicy::FileTree,
     });
     pages.apply(filtered);
@@ -80,6 +145,7 @@ fn a_split_keeps_revalidating_filtered_rows_until_the_provider_withdraws_its_fil
         view_id: 4,
         buffer_id: 3,
         options: json!({}),
+        item_filter_domain: ItemFilterDomain::default(),
         cache_policy: PageCachePolicy::Rows,
     });
     split.apply(replacement);
@@ -125,7 +191,7 @@ fn commands_carry_the_git_status_revision_of_the_displayed_rows() {
     pages.apply(initial);
     assert_eq!(command(&pages), Some(current_revision));
 
-    pages.update(ResourceEvent::Register);
+    pages.update(ResourceEvent::Resize);
     let mut obsolete = rows(subscription, 0, &[row]);
     obsolete.output.item_source_revision = Some(refreshed_revision);
     pages.apply(obsolete);
@@ -151,8 +217,31 @@ fn commands_carry_the_git_status_revision_of_the_displayed_rows() {
     assert_eq!(command(&pages), None);
 }
 
+fn edit_symbol_source(documents: &mut Documents, id: u64, path: &str) {
+    use zess_protocol::document::{DocumentEvent, DocumentSnapshot};
+
+    documents.open(id);
+    documents.receive(DocumentEvent::Snapshot(DocumentSnapshot {
+        buffer_id: id,
+        version: 1,
+        modified: false,
+        readonly: false,
+        language: None,
+        path: Some(path.into()),
+        text: "fn old() {}\n".into(),
+        history: zess_protocol::document::DocumentHistory::default(),
+    }));
+    documents
+        .execute(id, id, zess_text::TextCommand::Append)
+        .unwrap();
+    documents.input(id, id, "x").unwrap();
+    assert!(!documents.command_ready(id));
+}
+
 #[test]
-fn a_worktree_symbol_scan_waits_for_edits_and_closing_cancels_it() {
+fn a_worktree_symbol_scan_waits_for_source_edits_and_closing_cancels_it() {
+    use zess_protocol::document::DocumentEvent;
+
     let targets = vec![
         (
             DiffSide::Staged,
@@ -170,12 +259,23 @@ fn a_worktree_symbol_scan_waits_for_edits_and_closing_cancels_it() {
         ),
     ];
     let mut pages = Pages::default();
+    pages.set_workspace("/workspace".into());
+    let mut documents = Documents::default();
+    edit_symbol_source(&mut documents, 1, "/workspace/worktree.rs");
     pages.open_project_symbols(targets.clone());
-    assert!(pages.take_ready_requests(false).is_empty());
+    assert!(pages.take_ready_requests(&documents).is_empty());
     assert!(pages.close(false));
+
+    documents.requests();
+    documents.receive(DocumentEvent::Applied {
+        buffer_id: 1,
+        sequence: 1,
+        version: 2,
+        modified: true,
+    });
     assert!(
         !pages
-            .take_ready_requests(true)
+            .take_ready_requests(&documents)
             .iter()
             .any(|message| matches!(
                 message,
@@ -186,9 +286,47 @@ fn a_worktree_symbol_scan_waits_for_edits_and_closing_cancels_it() {
     );
 
     pages.open_project_symbols(targets.clone());
-    assert!(pages.take_ready_requests(false).is_empty());
     assert!(matches!(
-        pages.take_ready_requests(true).as_slice(),
+        pages.take_ready_requests(&documents).as_slice(),
+        [ClientMessage::Resource {
+            request: ResourceRequest::ProjectSymbols { targets: requested, .. },
+        }] if requested == &targets
+    ));
+}
+
+#[test]
+fn a_worktree_symbol_scan_ignores_unrelated_edits_and_waits_for_its_closed_source() {
+    let targets = vec![(
+        DiffSide::Unstaged,
+        DiffTarget {
+            path: "source.rs".into(),
+            original_path: None,
+        },
+    )];
+    let mut pages = Pages::default();
+    pages.set_workspace("/workspace".into());
+    let mut documents = Documents::default();
+    edit_symbol_source(&mut documents, 1, "/workspace/other.rs");
+    pages.open_project_symbols(targets.clone());
+    assert!(matches!(
+        pages.take_ready_requests(&documents).as_slice(),
+        [ClientMessage::Resource {
+            request: ResourceRequest::ProjectSymbols { targets: requested, .. },
+        }] if requested == &targets
+    ));
+    assert!(pages.close(false));
+    pages.take_requests();
+
+    edit_symbol_source(&mut documents, 2, "/workspace/source.rs");
+    pages.open_project_symbols(targets.clone());
+    assert!(pages.take_ready_requests(&documents).is_empty());
+    documents.retain(&[]);
+    assert!(pages.take_ready_requests(&documents).is_empty());
+
+    documents.recover_closed(2, false).unwrap();
+    assert!(documents.has_closed_edits());
+    assert!(matches!(
+        pages.take_ready_requests(&documents).as_slice(),
         [ClientMessage::Resource {
             request: ResourceRequest::ProjectSymbols { targets: requested, .. },
         }] if requested == &targets
@@ -229,8 +367,74 @@ fn a_rejected_subscription_returns_to_the_origin_and_can_be_retried() {
 }
 
 #[test]
+fn git_count_publications_keep_each_files_cells_after_a_delta_or_reordered_snapshot() {
+    use zess_git::{
+        GitEntry, GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate,
+        LineStats, WorktreeEntryStatus,
+    };
+
+    for send_delta in [true, false] {
+        let mut pages = Pages::default();
+        pages.command("git", 1);
+        let id = pages.subscription().unwrap();
+        let pending = GitWorktreeSnapshot {
+            worktree: std::path::PathBuf::default(),
+            workspace: std::path::PathBuf::default(),
+            scan: GitStatusRevision::next(),
+            line_counts: GitLineCountPhase::Pending,
+            entries: ["z.txt", "a.txt"]
+                .map(|path| GitEntry {
+                    path: path.into(),
+                    original_path: None,
+                    status: WorktreeEntryStatus::Untracked,
+                    line_stats: None,
+                })
+                .into(),
+            path_warning: None,
+        };
+        let publish = |pages: &mut Pages, worktree| {
+            let mut update = rows(id, 0, &[]);
+            update.metadata = Some(git_file_metadata(zess_plugin::GitFilePage::Changes));
+            update.output.git_worktree = Some(worktree);
+            pages.apply(update);
+        };
+        publish(&mut pages, GitWorktreeUpdate::Snapshot(pending.clone()));
+
+        let mut counted = pending.clone();
+        counted.line_counts = GitLineCountPhase::Complete;
+        for (entry, additions) in counted.entries.iter_mut().zip([2, 7]) {
+            entry.line_stats = Some(LineStats {
+                additions,
+                deletions: 0,
+            });
+        }
+        let update = if send_delta {
+            GitWorktreeUpdate::Delta(counted.delta_from(&pending).unwrap())
+        } else {
+            counted.entries.reverse();
+            GitWorktreeUpdate::Snapshot(counted)
+        };
+        publish(&mut pages, update);
+
+        let display = &pages.stack.last().unwrap().display;
+        assert_eq!(
+            display
+                .rows
+                .iter()
+                .map(|row| (row.id.as_str(), row.cells[0].spans[0].text.as_str()))
+                .collect::<Vec<_>>(),
+            [("file:a.txt", "+7"), ("file:z.txt", "+2")],
+        );
+    }
+}
+
+#[test]
 fn git_status_delays_queries_and_shows_writes_immediately() {
     use std::time::{Duration, Instant};
+    use zess_git::{
+        GitEntry, GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, LineStats,
+        WorktreeEntryStatus,
+    };
     use zess_protocol::resource::PageMetadata;
 
     let mut pages = Pages::default();
@@ -266,8 +470,26 @@ fn git_status_delays_queries_and_shows_writes_immediately() {
     assert_eq!(render(&mut pages, now + delay).matches("FETCH").count(), 1);
 
     let mut update = rows(id, 0, &["note.txt"]);
+    let mut snapshot = GitWorktreeSnapshot {
+        worktree: std::path::PathBuf::default(),
+        workspace: std::path::PathBuf::default(),
+        scan: GitStatusRevision::next(),
+        line_counts: GitLineCountPhase::Complete,
+        entries: vec![GitEntry {
+            path: "note.txt".into(),
+            original_path: None,
+            status: WorktreeEntryStatus::Untracked,
+            line_stats: Some(LineStats {
+                additions: 2,
+                deletions: 1,
+            }),
+        }],
+        path_warning: None,
+    };
+    update.output.git_worktree = Some(zess_git::GitWorktreeUpdate::Snapshot(snapshot.clone()));
     update.metadata = Some(PageMetadata {
-        cache_policy: zess_plugin::PageCachePolicy::Rows,
+        item_filter_domain: ItemFilterDomain::default(),
+        cache_policy: PageCachePolicy::GitFiles(zess_plugin::GitFilePage::Changes),
         view_id: 12,
         buffer_id: 7,
         options: json!({"status-formats": {"loading": "GENERIC", "git-refreshing": "WAIT "}}),
@@ -335,12 +557,22 @@ fn git_status_delays_queries_and_shows_writes_immediately() {
     assert!(!writing.contains("WAIT"));
     assert!(!writing.contains("GENERIC"));
 
-    pages.apply(rows(id, 0, &["updated.txt"]));
+    let mut update = rows(id, 0, &["updated.txt"]);
+    snapshot.entries[0].path = "updated.txt".into();
+    snapshot.entries[0].line_stats = None;
+    snapshot.line_counts = GitLineCountPhase::Pending;
+    snapshot.scan = GitStatusRevision::next();
+    update.output.git_worktree = Some(zess_git::GitWorktreeUpdate::Snapshot(snapshot));
+    update.output.display.as_mut().unwrap().status = json!({"git": {
+        "state": "refreshing", "additions": 2, "deletions": 1, "unknown_files": 0,
+    }});
+    pages.apply(update);
     let settled = render(&mut pages, refresh_started + delay);
     assert!(settled.contains("updated.txt"));
     assert!(!settled.contains("WAIT"));
     assert!(!settled.contains("GENERIC"));
     assert!(!settled.contains("git … add -A"));
+    assert!(!settled.contains("+2  -1"));
 }
 
 #[test]
@@ -352,6 +584,7 @@ fn page_statusline_reflects_local_selection_before_the_server_replies() {
     pages.command("files", 1);
     let mut update = rows(pages.subscription().unwrap(), 0, &["first", "second"]);
     update.metadata = Some(PageMetadata {
+        item_filter_domain: ItemFilterDomain::default(),
         cache_policy: zess_plugin::PageCachePolicy::FileTree,
         view_id: 12,
         buffer_id: 7,
@@ -396,6 +629,7 @@ fn browser_rows_and_status_share_the_right_inset_beside_a_preview() {
     pages.command("git", 1);
     let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
     update.metadata = Some(PageMetadata {
+        item_filter_domain: ItemFilterDomain::default(),
         cache_policy: zess_plugin::PageCachePolicy::Rows,
         view_id: 12,
         buffer_id: 7,
@@ -608,7 +842,7 @@ fn render_preview(pages: &mut Pages) -> Frame {
 }
 
 #[test]
-fn a_superseded_filter_response_cannot_replace_the_current_rows_or_selection() {
+fn a_list_keeps_its_previous_rows_with_filtering_visible_until_the_current_filter_settles() {
     for kind in ["files", "git", "git-sidebar"] {
         let mut pages = Pages::default();
         pages.resize(80, 24);
@@ -642,11 +876,11 @@ fn a_superseded_filter_response_cannot_replace_the_current_rows_or_selection() {
             input.generation
         };
         let assert_projection =
-            |pages: &mut Pages, primary: &str, visible: &[&str], hidden: &str| {
+            |pages: &mut Pages, primary: Option<&str>, visible: &[&str], hidden: &str, pending| {
                 let snapshot = pages.snapshot();
                 assert_eq!(
                     snapshot.stack[0].selection.primary.as_deref(),
-                    Some(primary),
+                    primary,
                     "{kind} selection"
                 );
                 let rendered = render_preview(pages)
@@ -659,13 +893,90 @@ fn a_superseded_filter_response_cannot_replace_the_current_rows_or_selection() {
                     assert!(rendered.contains(name), "{kind} should show {name}");
                 }
                 assert!(!rendered.contains(hidden), "{kind} should hide {hidden}");
+                assert_eq!(rendered.contains("Filtering…"), pending, "{kind}");
             };
 
         let older = request_filter(&mut pages, Some("older"));
+        assert_projection(
+            &mut pages,
+            Some("original.txt"),
+            &["original.txt", "older.txt", "current.txt"],
+            "partial.txt",
+            true,
+        );
         let current = request_filter(&mut pages, Some("current"));
-        pages.apply(rows(id, current, &["current.txt"]));
         pages.apply(rows(id, older, &["older.txt"]));
-        assert_projection(&mut pages, "current.txt", &["current.txt"], "older.txt");
+        let mut partial = rows(id, current, &["current.txt"]);
+        let display = partial.output.display.as_mut().unwrap();
+        display.loading = true;
+        let entry = PageCacheEntry {
+            page_id: pages.active_page_id().unwrap(),
+            key: PageCacheKey::Rows,
+            revision: 1,
+        };
+        partial.cache.rows = Some(zess_protocol::resource::CachedRows {
+            entry: entry.clone(),
+            data: Some(std::mem::take(&mut display.rows)),
+        });
+        pages.apply(partial);
+        assert_projection(
+            &mut pages,
+            Some("original.txt"),
+            &["original.txt", "older.txt", "current.txt"],
+            "partial.txt",
+            true,
+        );
+        pages.update(ResourceEvent::ModeChanged);
+        pages.update(ResourceEvent::Register);
+        let requests = pages.take_requests();
+        let [
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::Update {
+                        event: ResourceEvent::ModeChanged,
+                        input,
+                        ..
+                    },
+            },
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::Update {
+                        event: ResourceEvent::Register,
+                        input: register,
+                        ..
+                    },
+            },
+        ] = requests.as_slice()
+        else {
+            panic!("{kind} should publish the mode and register on its subscription");
+        };
+        assert!(input.generation > current);
+        assert_eq!(register.generation, input.generation);
+        pages.apply(rows(id, current, &["superseded.txt"]));
+        assert_projection(
+            &mut pages,
+            Some("original.txt"),
+            &["original.txt", "older.txt", "current.txt"],
+            "superseded.txt",
+            true,
+        );
+
+        let mut complete = rows(id, input.generation, &["current.txt"]);
+        complete.output.display.as_mut().unwrap().rows.clear();
+        complete.cache.rows = Some(zess_protocol::resource::CachedRows { entry, data: None });
+        pages.apply(complete);
+        pages.apply(rows(id, older, &["older.txt"]));
+        assert_projection(
+            &mut pages,
+            Some("current.txt"),
+            &["current.txt"],
+            "older.txt",
+            false,
+        );
+
+        let empty = request_filter(&mut pages, Some("missing"));
+        pages.apply(rows(id, empty, &[]));
+        assert_projection(&mut pages, None, &[], "current.txt", false);
 
         let draft = request_filter(&mut pages, Some("draft"));
         let restored = request_filter(&mut pages, None);
@@ -673,9 +984,31 @@ fn a_superseded_filter_response_cannot_replace_the_current_rows_or_selection() {
         pages.apply(rows(id, draft, &["draft.txt"]));
         assert_projection(
             &mut pages,
-            "original.txt",
+            Some("original.txt"),
             &["original.txt", "new.txt"],
             "draft.txt",
+            false,
+        );
+
+        let failing = request_filter(&mut pages, Some("failure"));
+        let mut failed = rows(id, failing, &[]);
+        failed.output = PluginOutput {
+            requests: vec![HostRequest::Error {
+                error: zess_error::ErrorReport::message("filter failed"),
+            }],
+            ..PluginOutput::default()
+        };
+        let publication = pages.apply(failed);
+        assert!(matches!(
+            publication.requests.as_slice(),
+            [HostRequest::Error { .. }]
+        ));
+        assert_projection(
+            &mut pages,
+            Some("original.txt"),
+            &["original.txt", "new.txt"],
+            "failure",
+            false,
         );
     }
 }
@@ -743,6 +1076,7 @@ fn settled_empty_find_rows_clear_the_preview_after_a_superseded_clear() {
         view_id: 12,
         buffer_id: 7,
         options: json!({}),
+        item_filter_domain: ItemFilterDomain::default(),
         cache_policy: PageCachePolicy::FileTree,
     });
     loading.output.display.as_mut().unwrap().loading = true;
@@ -850,6 +1184,7 @@ fn passive_file_previews_wrap_at_the_pane_edge_without_a_gutter() {
         pages.command("files", 1);
         let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
         update.metadata = Some(PageMetadata {
+            item_filter_domain: ItemFilterDomain::default(),
             cache_policy: zess_plugin::PageCachePolicy::FileTree,
             view_id: 12,
             buffer_id: 7,
@@ -1175,6 +1510,7 @@ fn late_results_for_a_closed_page_release_its_fullscreen_document() {
     update.output.requests.push(HostRequest::MiniBuffer {
         purpose: "rename".into(),
         text: "file".into(),
+        mode: zess_plugin::MiniBufferMode::Text,
         key_scope: None,
         confirmation: None,
     });
@@ -1288,6 +1624,132 @@ fn source_navigation_tracks_its_target_across_local_interaction() {
 }
 
 #[test]
+fn a_sibling_git_publication_discards_source_navigation_for_the_removed_item() {
+    use zess_git::{
+        GitEntry, GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate,
+        WorktreeEntryStatus,
+    };
+    use zess_plugin::GitFilePage;
+
+    let mut pages = Pages::default();
+    pages.set_workspace("/repo".into());
+    pages.resize(100, 24);
+    pages.open("git-sidebar", Value::Null);
+    let sidebar = pages.subscription().unwrap();
+    let snapshot = |paths: &[&str]| {
+        GitWorktreeUpdate::Snapshot(GitWorktreeSnapshot {
+            worktree: "/repo".into(),
+            workspace: "/repo".into(),
+            scan: GitStatusRevision::next(),
+            entries: paths
+                .iter()
+                .map(|path| GitEntry {
+                    path: (*path).into(),
+                    original_path: None,
+                    status: WorktreeEntryStatus::Untracked,
+                    line_stats: None,
+                })
+                .collect(),
+            line_counts: GitLineCountPhase::Complete,
+            path_warning: None,
+        })
+    };
+    let mut initial = rows(sidebar, 0, &["file:a", "file:b"]);
+    initial.metadata = Some(git_file_metadata(GitFilePage::Sidebar));
+    initial.output.git_worktree = Some(snapshot(&["a", "b"]));
+    initial.output.requests.push(HostRequest::Preview {
+        path: "a".into(),
+        content: PreviewContent::Diff {
+            text: "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-before\n+after\n".into(),
+        },
+        focus: true,
+    });
+    pages.apply(initial);
+    assert_eq!(pages.primary_item(), Some("file:a"));
+    pages.take_requests();
+    assert!(pages.command("diff.edit-source", 1));
+    let requests = pages.take_requests();
+    let [
+        ClientMessage::Resource {
+            request:
+                ResourceRequest::Update {
+                    input,
+                    event:
+                        ResourceEvent::OpenSource {
+                            fullscreen: true, ..
+                        },
+                    ..
+                },
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected a source request for the selected Git row");
+    };
+    assert_eq!(input.selection.primary.as_deref(), Some("file:a"));
+
+    let mut sibling = pages.split().unwrap();
+    let mut current = rows(sibling.subscription().unwrap(), 0, &[]);
+    current.output.git_worktree = Some(snapshot(&["b"]));
+    sibling.apply(current);
+    pages.refresh_git_files();
+    assert_eq!(pages.primary_item(), Some("file:b"));
+
+    let reply = pages.apply(ResourceUpdate {
+        cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+        kind: ResourceUpdateKind::SourceNavigation,
+        subscription_id: sidebar,
+        generation: input.generation,
+        document_scoped: false,
+        metadata: None,
+        document: Some(PageDocument {
+            buffer_id: 57,
+            line: 0,
+            fullscreen: true,
+            live_diff: None,
+        }),
+        patch_revision: None,
+        output: PluginOutput::default(),
+    });
+    assert!(reply.document.is_none());
+    assert_eq!(pages.primary_item(), Some("file:b"));
+    assert!(matches!(
+        pages.take_actions().as_slice(),
+        [CommandAction::ClosePageDocument {
+            buffer_id: 57,
+            force: false
+        }]
+    ));
+}
+
+#[test]
+fn a_plugin_named_git_keeps_its_rows_when_the_worktree_replica_is_loaded() {
+    use zess_git::{GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate};
+
+    let mut pages = Pages::default();
+    pages.set_workspace("/repo".into());
+    pages.open("git", Value::Null);
+    let mut update = rows(pages.subscription().unwrap(), 0, &["custom-row"]);
+    let mut metadata = git_file_metadata(zess_plugin::GitFilePage::Changes);
+    metadata.cache_policy = PageCachePolicy::Rows;
+    metadata.item_filter_domain = ItemFilterDomain::Text;
+    update.metadata = Some(metadata);
+    update.output.git_worktree = Some(GitWorktreeUpdate::Snapshot(GitWorktreeSnapshot {
+        worktree: "/repo".into(),
+        workspace: "/repo".into(),
+        scan: GitStatusRevision::next(),
+        entries: Vec::new(),
+        line_counts: GitLineCountPhase::Complete,
+        path_warning: None,
+    }));
+
+    pages.apply(update);
+
+    assert_eq!(pages.primary_item(), Some("custom-row"));
+    assert_eq!(pages.stack.last().unwrap().display.rows[0].id, "custom-row");
+    assert!(pages.git_items().is_some());
+}
+
+#[test]
 fn refreshing_a_text_preview_preserves_the_dragged_selection() {
     use zess_protocol::editor_events::{Cursor, EditorSelection};
 
@@ -1346,7 +1808,10 @@ fn restoring_a_preview_waits_for_its_content_before_scrolling() {
     let mut pages = Pages::default();
     pages.resize(60, 8);
     pages.command("files", 1);
-    let text: String = (0..30).map(|n| format!("preview line {n}\n")).collect();
+    let mut text = String::new();
+    for n in 0..30 {
+        writeln!(text, "preview line {n}").unwrap();
+    }
     let preview = |loading: bool| HostRequest::PreviewGroup {
         panes: vec![PreviewPane::View {
             id: "file".into(),

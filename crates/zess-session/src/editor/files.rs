@@ -1,7 +1,7 @@
 use super::*;
 use helix_core::{Position, pos_at_coords};
 use helix_stdx::{Url, path};
-use zess_services::{FileRead, QueryPoll, QueryResult};
+use zess_services::{FileRead, QueryPoll, QueryResult, QueryTask};
 
 pub(super) struct FileWatch {
     path: PathBuf,
@@ -12,7 +12,7 @@ pub(super) struct FileWatch {
 enum Reload {
     Idle,
     Pending,
-    Reading { handle: u64, version: u64 },
+    Reading { task: QueryTask, version: u64 },
 }
 
 impl FileWatch {
@@ -24,39 +24,29 @@ impl FileWatch {
         })
     }
 
-    fn cancel(self, services: &mut NativeServices) {
-        if let Reload::Reading { handle, .. } = self.reload {
-            services.cancel_query(handle);
-        }
-    }
-
     fn poll(&mut self, text: &mut TextBuffer, services: &mut NativeServices) -> Result<bool> {
         if self.observation.changed() {
-            if let Reload::Reading { handle, .. } = self.reload {
-                services.cancel_query(handle);
-            }
             self.observation.acknowledge();
             self.reload = Reload::Pending;
         }
 
-        match self.reload {
+        match &mut self.reload {
             Reload::Idle => Ok(false),
             Reload::Pending => {
                 if !text.modified() {
                     self.reload = Reload::Reading {
-                        handle: services.start_file_read(&self.path)?,
+                        task: services.start_file_read(&self.path)?,
                         version: text.version(),
                     };
                 }
                 Ok(false)
             }
-            Reload::Reading { handle, version } => {
-                if text.modified() || text.version() != version {
-                    services.cancel_query(handle);
+            Reload::Reading { task, version } => {
+                if text.modified() || text.version() != *version {
                     self.reload = Reload::Pending;
                     return Ok(false);
                 }
-                let result = match services.poll_query(handle) {
+                let result = match services.poll_query(task) {
                     Ok(result) => result,
                     Err(error) => {
                         self.reload = Reload::Idle;
@@ -258,9 +248,7 @@ impl Session {
     }
 
     pub(super) fn remove_file_watch(&mut self, buffer: BufferId) {
-        if let Some(watch) = self.file_watches.remove(&buffer) {
-            watch.cancel(&mut self.services.borrow_mut());
-        }
+        self.file_watches.remove(&buffer);
     }
 
     pub(super) fn poll_file_changes(&mut self) -> bool {

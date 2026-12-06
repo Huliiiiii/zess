@@ -56,15 +56,14 @@ fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
     ] {
         let outcome = session.begin_operation(
             name,
-            &CommandAction::Request {
+            &CommandAction::SetTheme {
                 target: target.clone(),
-                request: HostRequest::Action {
-                    name: "theme".into(),
-                    argument: json!({"argument": name}),
-                },
+                name: name.into(),
             },
         );
-        assert!(matches!(outcome, Some(CommandOutcome::Message { .. })));
+        assert!(
+            matches!(outcome, Some(CommandOutcome::Message { message }) if message == format!("Theme: {name}"))
+        );
 
         SessionDelta::between(&terminal, &session.snapshot()).apply(&mut terminal);
         assert_eq!(

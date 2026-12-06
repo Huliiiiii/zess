@@ -30,6 +30,45 @@ fn open() -> Documents {
 }
 
 #[test]
+fn queued_reload_keeps_the_last_edit_receipt_version_when_a_newer_snapshot_arrives() {
+    let mut docs = open();
+    let mut initial = snapshot(18, "猫");
+    initial.path = Some("note.txt".into());
+    docs.receive(DocumentEvent::Snapshot(initial.clone()));
+    docs.execute(7, 12, TextCommand::Append).unwrap();
+    docs.input(7, 12, "犬").unwrap();
+    docs.queue_reload(7).unwrap();
+
+    let requests = docs.requests();
+    let [DocumentRequest::Edit { sequence, .. }] = requests.as_slice() else {
+        panic!("the edit should precede the reload: {requests:?}");
+    };
+    assert!(!docs.reload_ready(7));
+    docs.receive(DocumentEvent::Snapshot(DocumentSnapshot {
+        version: 20,
+        text: "edited by another client".into(),
+        ..initial
+    }));
+    docs.receive(DocumentEvent::Applied {
+        buffer_id: 7,
+        sequence: *sequence,
+        version: 19,
+        modified: true,
+    });
+
+    assert_eq!(docs.text(7).unwrap().text(), "edited by another client");
+    assert!(docs.reload_ready(7));
+    assert_eq!(
+        docs.reload_action(7).unwrap(),
+        CommandAction::ReloadDocument {
+            buffer_id: 7,
+            path: "note.txt".into(),
+            version: 19,
+        }
+    );
+}
+
+#[test]
 fn a_lost_edit_receipt_can_be_replayed_before_saving_its_version() {
     let mut docs = open();
     docs.execute(7, 12, TextCommand::Append).unwrap();

@@ -129,8 +129,87 @@ fn native_plugins_publish_directory_cache_entries_by_policy() {
                 let rows = update.cache.rows.unwrap().data.unwrap();
                 assert_eq!(rows[0].id, "note.txt");
             }
+            PageCachePolicy::WorkspaceFiles | PageCachePolicy::GitFiles(_) => {
+                unreachable!("only fixture-declared policies are tested")
+            }
         }
     }
+}
+
+#[test]
+fn workspace_files_lists_requested_directories_and_opens_the_captured_item() {
+    use zess_protocol::resource::PageCacheKey;
+
+    let workspace = Fixture::new();
+    fs::create_dir_all(workspace.0.join("open")).unwrap();
+    fs::create_dir_all(workspace.0.join("closed")).unwrap();
+    let path = workspace.write("open/note.txt", "hello\n");
+    workspace.write("closed/another.txt", "closed\n");
+    let mut session = workspace.session(&[]);
+    let mut input = page_input();
+    let initial = subscribe(&mut session, 1, 1, "files", input.clone());
+    assert!(initial.iter().any(|update| {
+        update.output.workspace_files.is_some()
+            && update.metadata.as_ref().is_some_and(|metadata| {
+                metadata.cache_policy == zess_plugin::PageCachePolicy::WorkspaceFiles
+            })
+    }));
+    session.handle_resource(ResourceRequest::CacheInterest { entries: vec![] });
+    input.generation += 1;
+    session.handle_resource(ResourceRequest::Update {
+        subscription_id: 1,
+        input: input.clone(),
+        event: ResourceEvent::FileDirectories {
+            paths: vec![String::new(), "open".into()],
+        },
+    });
+    wait_until(&mut session, |session| {
+        session.take_resource_updates().into_iter().any(|update| {
+            let Some(files) = update.output.workspace_files else {
+                return false;
+            };
+            assert!(!files.directories.contains_key("closed"));
+            update.cache.directories.into_iter().any(|directory| {
+                matches!(directory.entry.key, PageCacheKey::FileTreeDirectory(key) if key.path == "open")
+                    && directory.data
+                        .and_then(|data| data.entries)
+                        .is_some_and(|entries| entries.iter().any(|entry| entry.path == "open/note.txt"))
+            })
+        })
+    });
+    session
+        .page_request(
+            1,
+            &PageCommandInput {
+                generation: input.generation,
+                selection: ItemSelection {
+                    primary: Some("open/note.txt".into()),
+                    selected: vec!["open/note.txt".into()],
+                    anchor: Some("open/note.txt".into()),
+                },
+                item_source_revision: None,
+                register: None,
+            },
+            HostRequest::BufferEvent {
+                kind: "files".into(),
+                event: "open".into(),
+                argument: Value::Null,
+            },
+        )
+        .unwrap();
+    let opened = session
+        .take_resource_updates()
+        .into_iter()
+        .find_map(|update| update.document)
+        .unwrap();
+    assert!(!opened.fullscreen);
+    let document = session
+        .buffers
+        .get_mut(&opened.buffer_id)
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(document.path(), Some(path.as_path()));
 }
 
 fn invoke(
@@ -155,6 +234,63 @@ fn invoke(
             argument: json!({}),
         },
     )
+}
+
+#[test]
+fn workspace_files_publishes_stage_paths_without_directory_rows() {
+    use zess_git::{
+        GitEntry, GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate,
+        TrackedChange, WorktreeEntryStatus,
+    };
+    use zess_plugin::FileTreeListing;
+
+    let workspace = Fixture::new();
+    let mut session = workspace.session(&[]);
+    let base = GitWorktreeSnapshot {
+        workspace: workspace.0.clone(),
+        worktree: workspace.0.clone(),
+        path_warning: None,
+        scan: GitStatusRevision::next(),
+        line_counts: GitLineCountPhase::Pending,
+        entries: ["changed.txt", "untouched.txt"]
+            .into_iter()
+            .map(|path| GitEntry {
+                path: path.into(),
+                original_path: None,
+                status: WorktreeEntryStatus::Untracked,
+                line_stats: None,
+            })
+            .collect(),
+    };
+    session.services.borrow_mut().observe_git_worktree(&base);
+    session.handle_resource(ResourceRequest::CacheInterest { entries: vec![] });
+    subscribe(&mut session, 1, 1, "files", page_input());
+    wait_until(&mut session, |session| {
+        session.take_resource_updates().into_iter().any(|update| {
+            update
+                .output
+                .workspace_files
+                .is_some_and(|files| files.directories.get("") == Some(&FileTreeListing::Ready))
+        })
+    });
+    let mut staged = base.clone();
+    staged.scan = GitStatusRevision::next();
+    staged.entries[0].status = WorktreeEntryStatus::Tracked {
+        index: TrackedChange::Added,
+        worktree: TrackedChange::Unmodified,
+    };
+    session.services.borrow_mut().observe_git_worktree(&staged);
+    session.tick_resources(false);
+    let [update] = session.take_resource_updates().try_into().unwrap();
+    assert!(update.output.workspace_files.is_none());
+    assert!(update.cache.directories.is_empty());
+    let Some(GitWorktreeUpdate::Delta(delta)) = update.output.git_worktree else {
+        panic!("Files should publish its accepted worktree change as a delta");
+    };
+    assert_eq!(delta.base, base.scan);
+    assert_eq!(delta.scan, staged.scan);
+    assert_eq!(delta.upserted, [staged.entries[0].clone()]);
+    assert_eq!(delta.removed, [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -207,6 +343,7 @@ fn removing_a_buffer_plugin_requires_closing_its_live_and_retained_pages() {
         );
     }
     session.handle_resource(ResourceRequest::Release { subscription_id: 2 });
+    let buffer_id = session.snapshot().workspace.current.unwrap();
     fs::write(&config, "set-editor-options! : obj 'mouse #f\n").unwrap();
     for sequence in [1, 2] {
         let outcome = if sequence == 1 {
@@ -214,8 +351,12 @@ fn removing_a_buffer_plugin_requires_closing_its_live_and_retained_pages() {
         } else {
             session.begin_operation(
                 "reload",
-                &CommandAction::CommandLine {
-                    text: "config-reload".into(),
+                &CommandAction::Request {
+                    target: CommandTarget::Document { buffer_id },
+                    request: HostRequest::Action {
+                        name: "config-reload".into(),
+                        argument: Value::Null,
+                    },
                 },
             )
         };
@@ -370,21 +511,149 @@ register-buffer "retry-init"
 }
 
 #[test]
+fn returning_to_a_plugin_view_retries_initialization_after_a_host_request_fails() {
+    let root = Fixture::new();
+    let source = r#"
+require "zess/buffer"
+require "zess/ui"
+define fail-next-init #f
+register-buffer "retry-view"
+  lambda : input
+    cond
+      : not (equal? (input-event input) "init")
+        buffer-result null null null : buffer-output #f #f '()
+      fail-next-init
+        set! fail-next-init #f
+        buffer-result null null null
+          buffer-output #f #f : list : request-action "unknown-init-action" : obj
+      else
+        buffer-result null null null
+          buffer-output
+            buffer-display "Before reload" "" '() #f ""
+            . #f '()
+register-command "retry-view" 'workspace "Open the retry view"
+  lambda : argument
+    request-open-buffer "retry-view" argument
+"#;
+    let config = root.write("init.w", source);
+    let mut session = Session::new(root.0.clone(), &[], Some(config.clone())).unwrap();
+    session.command("retry-view").unwrap();
+    let view = session.client_state.focus;
+    let before = view_snapshot(&mut session, view);
+    assert_eq!(before.title, "Before reload");
+
+    fs::write(
+        &config,
+        source
+            .replace("define fail-next-init #f", "define fail-next-init #t")
+            .replace("Before reload", "After reload"),
+    )
+    .unwrap();
+    assert!(session.command("config-reload").is_err());
+
+    session
+        .navigate(
+            view,
+            Navigation::Push {
+                kind: "files".into(),
+                argument: json!({}),
+            },
+        )
+        .unwrap();
+    session.navigate(view, Navigation::Back).unwrap();
+
+    let restored = view_snapshot(&mut session, view);
+    assert_eq!(restored.buffer_id, before.buffer_id);
+    assert_eq!(restored.title, "After reload");
+}
+
+#[test]
+fn navigating_away_during_initialization_initializes_the_original_view_once() {
+    let root = Fixture::new();
+    let source = r#"
+require "zess/buffer"
+require "zess/ui"
+define round-trip #f
+define init-count 0
+define : run-command name
+  list
+    request-action "command-prompt" : obj
+    request-action "prompt.insert-text" : obj 'text name
+    request-action "prompt.submit" : obj
+register-buffer "round-trip-view"
+  lambda : input
+    if (equal? (input-event input) "init")
+      begin
+        set! init-count (+ init-count 1)
+        buffer-result null null null
+          buffer-output
+            buffer-display (number->string init-count) "" '() #f ""
+            . #f
+            if (and round-trip (= init-count 1))
+              append (run-command "push-inner") (run-command "push-files")
+              . '()
+      buffer-result null null null : buffer-output #f #f '()
+register-buffer "inner-view"
+  lambda : input
+    buffer-result null null null
+      buffer-output #f #f
+        if (equal? (input-event input) "view_entered") (run-command "back-outer") '()
+register-command "round-trip" 'workspace "Open the round-trip view"
+  lambda : argument
+    request-open-buffer "round-trip-view" argument
+register-command "push-inner" 'workspace "Enter the inner view"
+  lambda : argument
+    obj 'type "navigate" 'navigation
+      obj 'action "push" 'kind "inner-view" 'argument : obj
+register-command "push-files" 'workspace "Enter the files view"
+  lambda : argument
+    obj 'type "navigate" 'navigation
+      obj 'action "push" 'kind "files" 'argument : obj
+register-command "back-outer" 'workspace "Return to the outer view"
+  lambda : argument
+    obj 'type "navigate" 'navigation : obj 'action "back"
+"#;
+    let config = root.write("init.w", source);
+    let mut session = Session::new(root.0.clone(), &[], Some(config.clone())).unwrap();
+    session.command("round-trip").unwrap();
+    let view = session.client_state.focus;
+    let before = view_snapshot(&mut session, view);
+
+    fs::write(
+        &config,
+        source.replace("define round-trip #f", "define round-trip #t"),
+    )
+    .unwrap();
+    session.command("config-reload").unwrap();
+    assert_ne!(
+        view_snapshot(&mut session, view).buffer_id,
+        before.buffer_id
+    );
+    session.command("back-outer").unwrap();
+
+    let reloaded = view_snapshot(&mut session, view);
+    assert_eq!(reloaded.buffer_id, before.buffer_id);
+    assert_eq!(reloaded.title, "1");
+}
+
+#[test]
 fn native_file_drafts_survive_reload_and_prevent_changing_their_backend() {
     let root = Fixture::new();
     let config = root.write("init.w", "");
     let file = root.write("pending.txt", "draft contents");
     let mut session = Session::new(root.0.clone(), &[], Some(config.clone())).unwrap();
     let mut input = page_input();
-    let published_file =
-        |updates: &[ResourceUpdate]| {
-            updates.iter().any(|update| {
-                update.subscription_id == 1
-                    && update.output.display.as_ref().is_some_and(|display| {
-                        display.rows.iter().any(|row| row.id == "pending.txt")
-                    })
-            })
-        };
+    let published_file = |updates: &[ResourceUpdate]| {
+        updates.iter().any(|update| {
+            update.subscription_id == 1
+                && update
+                    .output
+                    .workspace_files
+                    .as_ref()
+                    .and_then(|files| files.entries.get(""))
+                    .is_some_and(|entries| entries.iter().any(|entry| entry.path == "pending.txt"))
+        })
+    };
     let updates = subscribe(&mut session, 1, 1, "files", input.clone());
     if !published_file(&updates) {
         wait_until(&mut session, |session| {

@@ -11,7 +11,7 @@ use crate::builtin::browser;
 
 fn services() -> Services {
     Rc::new(RefCell::new(
-        NativeServices::new(std::env::current_dir().unwrap()).unwrap(),
+        NativeServices::new(&std::env::current_dir().unwrap()).unwrap(),
     ))
 }
 
@@ -24,6 +24,8 @@ fn input() -> PluginInput {
         preview_area: None,
         event: "select".into(),
         argument: serde_json::Value::Null,
+        query_changes: None,
+        resource_argument: None,
         query: None,
         options: serde_json::Value::Null,
         mode: zess_plugin::ModeId::NORMAL,
@@ -52,9 +54,11 @@ fn commit(oid: &str) -> Commit {
 }
 
 fn next_handle(services: &Services) -> u64 {
-    services
-        .borrow_mut()
-        .call("service.stats", serde_json::Value::Null)["next_handle"]
+    services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &serde_json::Value::Null,
+    )["next_handle"]
         .as_u64()
         .unwrap()
 }
@@ -263,9 +267,11 @@ fn repeated_steps_at_the_same_commit_cancel_the_unpublished_summary() {
             "previous summary"
         );
     }
-    let stats = services
-        .borrow_mut()
-        .call("service.stats", serde_json::Value::Null);
+    let stats = services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &serde_json::Value::Null,
+    );
     assert_eq!(stats["jobs"], 0);
     assert_eq!(stats["next_handle"], before + 1);
 }
@@ -433,9 +439,11 @@ fn leaving_the_view_releases_the_running_commit_query() {
 
     assert!(matches!(preview.state, QueryState::Idle { query: None }));
     assert_eq!(
-        services
-            .borrow_mut()
-            .call("service.stats", serde_json::Value::Null)["jobs"],
+        services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &serde_json::Value::Null
+        )["jobs"],
         0
     );
     assert!(output.requests.is_empty());

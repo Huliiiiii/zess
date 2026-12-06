@@ -222,15 +222,11 @@ fn help_highlights_filter_matches_within_the_selected_binding() {
             vec!["s                    İ Save Save"],
         ),
     ] {
-        let filter = Filter::compile(
-            &Query {
-                kind,
-                text: query.into(),
-            },
-            help.filter_case(),
-        )
+        help.set_filter(&Query {
+            kind,
+            text: query.into(),
+        })
         .unwrap();
-        help.set_filter(filter);
         let mut frame = source();
         help.render(&mut frame, None);
         let heading = &frame.rows[1].spans[0];

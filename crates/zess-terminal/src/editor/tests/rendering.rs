@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn pasted_tab_uses_both_cells_of_its_escape_when_positioning_the_prompt_cursor() {
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
+    assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
+    assert!(editor.paste("ab\t"));
+
+    let wide = frame_at_width(&editor, 10);
+    assert_eq!(wide.prompt, ":ab\t");
+    assert_eq!(wide.cursor, Some((5, 9)));
+
+    let narrow = frame_at_width(&editor, 4);
+    assert_eq!(narrow.prompt, "b\t");
+    assert_eq!(narrow.cursor, Some((3, 9)));
+}
+
+#[test]
+fn prompt_footer_keeps_the_input_visible_and_places_the_cursor_after_it() {
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
+    assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
+    assert!(editor.paste("لا\t"));
+
+    for (width, prompt, column) in [(6, ":لا\\t", 5), (5, "لا\\t", 4)] {
+        let frame = frame_at_width(&editor, width);
+        assert_eq!(frame.cursor, Some((column, 9)));
+        let mut output = Vec::new();
+        crate::terminal_frame::render(&mut output, &frame, width, 10, None, &mut None).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let (_, after_prompt) = output
+            .split_once(prompt)
+            .expect("the terminal prints the prompt");
+        assert!(after_prompt.contains(&format!("\x1b[10;{}H", column + 1)));
+    }
+}
+
+#[test]
 fn key_hints_align_rows_and_keep_their_margins_when_unicode_is_clipped() {
     let mut registry = commands();
     registry.register_action(

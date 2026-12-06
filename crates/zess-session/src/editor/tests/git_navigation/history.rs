@@ -342,10 +342,11 @@ fn rapid_history_selection_keeps_the_latest_summary_without_stealing_help_focus(
         ["1 file", "", "first.txt"]
     );
     assert_eq!(
-        session
-            .services
-            .borrow_mut()
-            .call("service.stats", json!({}))["jobs"],
+        session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &json!({})
+        )["jobs"],
         0
     );
     session.input("q");
@@ -605,10 +606,11 @@ fn quitting_either_history_pane_returns_to_the_original_editor() {
             buffers
         );
         assert_eq!(
-            session
-                .services
-                .borrow_mut()
-                .call("service.stats", json!({}))["jobs"],
+            session.services.borrow_mut().call_script(
+                &mut zess_services::ScriptJobs::default(),
+                "service.stats",
+                &json!({})
+            )["jobs"],
             0
         );
     }

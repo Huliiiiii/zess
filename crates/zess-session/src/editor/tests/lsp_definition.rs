@@ -298,7 +298,7 @@ fn definitions_use_the_current_document_and_the_servers_selection_range() {
         &format!("{SERVER_PROTOCOL}{DEFINITION_SERVER}"),
     );
     let services = NativeServices::with_backends(
-        fixture.0.clone(),
+        &fixture.0,
         Arc::new(NativeFileSystem),
         Arc::new(DefinitionServer {
             script,
@@ -403,7 +403,7 @@ fn diagnostic_keys_select_versioned_language_server_ranges_until_the_server_clea
         &format!("{SERVER_PROTOCOL}{DIAGNOSTIC_SERVER}"),
     );
     let services = NativeServices::with_backends(
-        fixture.0.clone(),
+        &fixture.0,
         Arc::new(NativeFileSystem),
         Arc::new(DefinitionServer {
             script,
@@ -499,7 +499,7 @@ fn attaching_a_document_restores_definitions_after_the_server_exits() {
         launches: AtomicUsize::new(0),
     });
     let services = NativeServices::with_backends(
-        fixture.0.clone(),
+        &fixture.0,
         Arc::new(NativeFileSystem),
         server.clone(),
         Arc::new(NativeWatchBackend),

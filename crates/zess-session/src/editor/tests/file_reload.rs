@@ -8,6 +8,43 @@ fn contents(session: &Session, buffer: BufferId) -> String {
 }
 
 #[test]
+fn a_queued_reload_rejects_a_clean_save_as_that_changed_the_path_without_changing_the_version() {
+    let fixture = Fixture::new();
+    let path = fixture.write("before.txt", "original\n");
+    let renamed = fixture.0.join("after.txt");
+    let mut session = fixture.session(std::slice::from_ref(&path));
+    let buffer_id = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
+    let before = session.document_snapshot(buffer_id).unwrap();
+    let version = session
+        .save_document(buffer_id, before.version, Some(renamed.to_str().unwrap()))
+        .unwrap();
+    assert_eq!(version, before.version);
+    fs::write(&renamed, "new content on disk\n").unwrap();
+
+    let action = |path| zess_protocol::CommandAction::ReloadDocument {
+        buffer_id,
+        path,
+        version,
+    };
+    assert!(matches!(
+        session.begin_operation("stale-reload", &action(before.path.unwrap())),
+        Some(zess_protocol::CommandOutcome::Failed { error }) if error.message.contains("buffer path changed")
+    ));
+    assert_eq!(contents(&session, buffer_id), "original\n");
+    let moved = session.document_snapshot(buffer_id).unwrap();
+    assert_eq!(moved.path.as_deref(), renamed.to_str());
+
+    assert!(matches!(
+        session.begin_operation("current-reload", &action(moved.path.unwrap())),
+        Some(zess_protocol::CommandOutcome::DocumentReloaded { buffer_id: reloaded, version: refreshed, .. })
+            if reloaded == buffer_id && refreshed > version
+    ));
+    assert_eq!(contents(&session, buffer_id), "new content on disk\n");
+}
+
+#[test]
 fn watching_a_new_file_reports_no_reload_error_and_loads_external_creation() {
     let fixture = Fixture::new();
     let path = fixture.0.join("new.txt");
@@ -16,10 +53,11 @@ fn watching_a_new_file_reports_no_reload_error_and_loads_external_creation() {
         .location
         .buffer;
     let read_pending = |session: &mut Session| {
-        session
-            .services
-            .borrow_mut()
-            .call("service.stats", json!({}))["jobs"]
+        session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &json!({}),
+        )["jobs"]
             != 0
     };
     wait_until(&mut session, read_pending);
@@ -150,12 +188,16 @@ fn separate_file_layers_keep_local_edits_when_the_same_file_changes() {
 fn write_quit_retains_edits_when_the_file_has_changed_on_disk() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "original\n");
-    let mut session = fixture.session(&[path.clone()]);
+    let mut session = fixture.session(std::slice::from_ref(&path));
     let view = session.client_state.focus;
     let buffer = session.client_state.views[&view].location.buffer;
-    session.execute_command("text.insert", Value::Null).unwrap();
+    session
+        .execute_command("text.insert", &Value::Null)
+        .unwrap();
     session.input("!");
-    session.execute_command("text.escape", Value::Null).unwrap();
+    session
+        .execute_command("text.escape", &Value::Null)
+        .unwrap();
 
     let modified_at = fs::metadata(&path).unwrap().modified().unwrap();
     fs::write(&path, "external\n").unwrap();
@@ -179,33 +221,35 @@ fn write_quit_retains_edits_when_the_file_has_changed_on_disk() {
 fn saving_a_stale_file_layer_preserves_the_other_buffers_write() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "original\n");
-    let mut session = fixture.session(&[path.clone()]);
+    let mut session = fixture.session(std::slice::from_ref(&path));
     let parent = session.client_state.focus;
     let buffer_id = session.client_state.views[&parent].location.buffer;
-    session.execute_command("text.insert", Value::Null).unwrap();
+    session
+        .execute_command("text.insert", &Value::Null)
+        .unwrap();
     session.input("a");
-    session.execute_command("text.escape", Value::Null).unwrap();
+    session
+        .execute_command("text.escape", &Value::Null)
+        .unwrap();
     session.open_file_layer(parent, "note.txt", 0).unwrap();
     let layer_buffer = session.client_state.views[&session.client_state.focus]
         .location
         .buffer;
     assert_ne!(buffer_id, layer_buffer);
-    session.execute_command("text.insert", Value::Null).unwrap();
+    session
+        .execute_command("text.insert", &Value::Null)
+        .unwrap();
     session.input("b");
-    session.execute_command("text.escape", Value::Null).unwrap();
+    session
+        .execute_command("text.escape", &Value::Null)
+        .unwrap();
 
     let Buffer::Text(text) = &session.buffers[&buffer_id] else {
         unreachable!()
     };
     let version = text.document_version();
-    assert!(matches!(
-        session.begin_operation(
-            "save-original",
-            &zess_protocol::CommandAction::Save { buffer_id, version },
-        ),
-        Some(zess_protocol::CommandOutcome::Saved { buffer_id: saved_buffer, version: saved })
-            if saved_buffer == buffer_id && saved > version
-    ));
+    let saved = session.save_document(buffer_id, version, None).unwrap();
+    assert!(saved > version);
 
     let error = session.command("w").unwrap_err();
     assert!(format!("{error:#}").contains("file changed on disk"));
@@ -217,10 +261,14 @@ fn saving_a_stale_file_layer_preserves_the_other_buffers_write() {
 fn writing_a_new_file_preserves_contents_created_after_opening() {
     let fixture = Fixture::new();
     let path = fixture.0.join("new.txt");
-    let mut session = fixture.session(&[path.clone()]);
-    session.execute_command("text.insert", Value::Null).unwrap();
+    let mut session = fixture.session(std::slice::from_ref(&path));
+    session
+        .execute_command("text.insert", &Value::Null)
+        .unwrap();
     session.input("!");
-    session.execute_command("text.escape", Value::Null).unwrap();
+    session
+        .execute_command("text.escape", &Value::Null)
+        .unwrap();
     fs::write(&path, "external\n").unwrap();
 
     let error = session.command("w").unwrap_err();

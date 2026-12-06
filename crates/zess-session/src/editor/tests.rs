@@ -10,6 +10,7 @@ mod count_input;
 mod file_reload;
 mod file_yank;
 mod files_find;
+mod files_projection;
 mod filters;
 mod git_navigation;
 mod help;
@@ -33,6 +34,8 @@ mod sync_state;
 mod text_input;
 mod theme;
 mod workspace_search;
+
+pub(super) use files_projection::project_workspace_files;
 
 struct Fixture(PathBuf);
 
@@ -94,7 +97,7 @@ fn settle(session: &mut Session) {
     }
 }
 
-fn wait_until(session: &mut Session, condition: impl Fn(&mut Session) -> bool) {
+fn wait_until(session: &mut Session, mut condition: impl FnMut(&mut Session) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         session.tick();
@@ -616,16 +619,18 @@ fn saving_text_invalidates_cached_previews_and_directory_metadata() {
     let fixture = Fixture::new();
     let path = fixture.0.join("note.txt");
     fs::write(&path, "old").unwrap();
-    let mut session = fixture.session(&[path.clone()]);
-    let preview = session
-        .services
-        .borrow_mut()
-        .call("fs.preview", json!({"path":"note.txt"}));
+    let mut session = fixture.session(std::slice::from_ref(&path));
+    let preview = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "fs.preview",
+        &json!({"path":"note.txt"}),
+    );
     assert_eq!(preview["text"], "old");
-    session
-        .services
-        .borrow_mut()
-        .call("fs.list", json!({"path":""}));
+    session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "fs.list",
+        &json!({"path":""}),
+    );
     let editor = session.client_state.focus;
     session.command("vsplit").unwrap();
     session.command("files").unwrap();
@@ -636,15 +641,17 @@ fn saving_text_invalidates_cached_previews_and_directory_metadata() {
     }
     session.command("write").unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), "newold");
-    let preview = session
-        .services
-        .borrow_mut()
-        .call("fs.preview", json!({"path":"note.txt"}));
+    let preview = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "fs.preview",
+        &json!({"path":"note.txt"}),
+    );
     assert_eq!(preview["text"], "newold");
-    let listing = session
-        .services
-        .borrow_mut()
-        .call("fs.list", json!({"path":""}));
+    let listing = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "fs.list",
+        &json!({"path":""}),
+    );
     assert_eq!(listing["entries"][0]["size"], 6);
     settle(&mut session);
     let group = preview_groups(&session).next().unwrap();
@@ -693,10 +700,11 @@ fn closing_one_file_view_keeps_the_other_views_requests_alive() {
         ["folder", "folder/note.txt"]
     );
     assert_eq!(
-        session
-            .services
-            .borrow_mut()
-            .call("service.stats", json!({}))["jobs"],
+        session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &json!({})
+        )["jobs"],
         0
     );
 }
@@ -708,20 +716,22 @@ fn leaving_a_file_view_releases_its_pending_subscriptions() {
     let mut session = fixture.session(&[]);
     session.command("files").unwrap();
     assert!(
-        session
-            .services
-            .borrow_mut()
-            .call("service.stats", json!({}))["jobs"]
+        session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &json!({})
+        )["jobs"]
             .as_u64()
             .unwrap()
             > 0
     );
     session.command("new").unwrap();
     assert_eq!(
-        session
-            .services
-            .borrow_mut()
-            .call("service.stats", json!({}))["jobs"],
+        session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &json!({})
+        )["jobs"],
         0
     );
 }
@@ -1155,7 +1165,7 @@ fn cloned_directory_previews_keep_scroll_on_refresh_and_reset_for_a_new_path() {
     session.snapshot();
     for _ in 0..8 {
         session
-            .execute_command("preview.move-down", serde_json::json!({}))
+            .execute_command("preview.move-down", &serde_json::json!({}))
             .unwrap();
     }
     session.focus_view(target).unwrap();
@@ -1217,7 +1227,7 @@ fn directory_preview_does_not_scroll_past_the_last_visible_row() {
     let target = session.preview_target(source).unwrap();
     for _ in 0..20 {
         session
-            .execute_command("preview.move-down", serde_json::json!({}))
+            .execute_command("preview.move-down", &serde_json::json!({}))
             .unwrap();
     }
     let view = &session.client_state.views[&target];
@@ -1334,7 +1344,7 @@ fn saving_a_fullscreen_file_layer_keeps_it_open_until_explicitly_closed() {
     session.command("help").unwrap();
     assert!(
         session
-            .execute_command("help.pin", serde_json::json!({}))
+            .execute_command("help.pin", &serde_json::json!({}))
             .is_err()
     );
     assert!(session.command("edit note.txt").is_err());
@@ -1342,7 +1352,7 @@ fn saving_a_fullscreen_file_layer_keeps_it_open_until_explicitly_closed() {
     assert_eq!(session.client_state.views.child(source), Some(layer));
     assert_eq!(session.client_state.views.parent(layer), Some(source));
     session
-        .execute_command("help.close", serde_json::json!({}))
+        .execute_command("help.close", &serde_json::json!({}))
         .unwrap();
     assert_eq!(session.client_state.focus, layer);
     for key in ["i", "!", "Esc"] {
@@ -1707,43 +1717,48 @@ fn file_browser_observations_are_shared_until_the_last_view_leaves() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("note.txt"), "preview").unwrap();
     let mut session = fixture.session(&[]);
-    let stats = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let stats = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert_eq!(stats["observed_queries"], 0);
     assert_eq!(stats["watched_paths"], 0);
     session.command("files").unwrap();
     settle(&mut session);
     let source = session.client_state.focus;
-    let active = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let active = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert_eq!(active["observed_queries"], 3);
     assert!(active["watched_paths"].as_u64().unwrap() > 0);
 
     session.command("vsplit").unwrap();
     settle(&mut session);
-    let cloned = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let cloned = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert_eq!(cloned["observed_queries"], active["observed_queries"]);
     assert_eq!(cloned["watched_paths"], active["watched_paths"]);
     session.command("quit").unwrap();
     session.focus_view(source).unwrap();
-    let remaining = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let remaining = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert_eq!(remaining["observed_queries"], active["observed_queries"]);
     assert_eq!(remaining["watched_paths"], active["watched_paths"]);
     session.command("new").unwrap();
-    let stopped = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let stopped = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert_eq!(stopped["observed_queries"], 0);
     assert_eq!(stopped["watched_paths"], 0);
     assert_eq!(stopped["jobs"], 0);
@@ -1766,12 +1781,13 @@ fn leaving_files_releases_browser_observations_and_reopening_reads_current_conte
             .page(source)
             .previews
             .as_ref()
-            .is_some()
+            .is_none()
     );
-    let stats = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let stats = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert_eq!(stats["observed_queries"], 0);
     assert_eq!(stats["jobs"], 0);
 
@@ -1791,10 +1807,11 @@ fn leaving_files_releases_browser_observations_and_reopening_reads_current_conte
             .as_ref()
             .is_some()
     );
-    let stats = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let stats = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert_eq!(stats["observed_queries"], 3);
 }
 
@@ -1830,10 +1847,11 @@ fn closing_one_git_view_keeps_the_other_views_requests_and_observations_alive() 
     );
     assert_eq!(selected_row(&session, source).id, "file:note.txt");
     session.command("new").unwrap();
-    let stats = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let stats = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert_eq!(stats["observed_queries"], 0);
     assert_eq!(stats["watched_paths"], 0);
     assert_eq!(stats["jobs"], 0);

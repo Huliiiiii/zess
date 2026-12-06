@@ -201,6 +201,18 @@ fn session_manager_excludes_workspace_commands_from_completion_and_submit() {
 }
 
 #[test]
+fn pasting_into_a_command_prompt_inserts_line_breaks_as_spaces() {
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(commands().binding_catalog(), editor.identities.clone());
+    assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
+    assert!(editor.paste("write\nnew\r\nexit"));
+    assert!(editor.command_prompt_active());
+    let prompt = editor.prompt.as_ref().unwrap();
+    assert_eq!(prompt.text, "write new exit");
+    assert_eq!(prompt.cursor, "write new exit".len());
+}
+
+#[test]
 fn the_command_prompt_completes_only_commands_for_its_buffer() {
     use zess_plugin::PluginRegistrar;
 
@@ -692,7 +704,7 @@ fn a_minibuffer_uses_its_own_bindings_for_query_edits_and_submission() {
     editor.open_prompt(
         "find".into(),
         "中".into(),
-        vec!["global".into(), "minibuffer".into(), "find".into()],
+        &["global".into(), "minibuffer".into(), "find".into()],
         Some(QueryKind::Plain),
     );
     assert!(matches!(

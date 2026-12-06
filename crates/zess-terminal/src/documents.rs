@@ -1,12 +1,15 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
-use zess_git::IndexSnapshot;
+use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
 use zess_plugin::CommandCount;
 use zess_protocol::{
+    CommandAction,
     document::{
         DocumentEvent, DocumentHistoryAction, DocumentRequest, DocumentSnapshot, DocumentStream,
     },
@@ -49,10 +52,15 @@ enum Recovery {
     Conflict(DocumentSnapshot),
 }
 
+enum ReloadBase {
+    Predecessor(u64),
+    Accepted(u64),
+}
+
 enum Reload {
-    Queued,
+    Queued { path: String, base: ReloadBase },
     Submitted,
-    AwaitingSnapshot,
+    AwaitingSnapshot { version: Option<u64> },
 }
 
 struct Replica {
@@ -119,7 +127,7 @@ impl Replica {
     }
 
     fn command_ready(&self) -> bool {
-        !self.has_pending() && matches!(self.reload, None | Some(Reload::Queued))
+        !self.has_pending() && matches!(self.reload, None | Some(Reload::Queued { .. }))
     }
 
     fn metadata(&mut self, snapshot: &DocumentSnapshot) -> Option<String> {
@@ -188,7 +196,13 @@ impl Replica {
     }
 
     fn complete(&mut self, version: u64, modified: bool) -> Result<bool> {
-        self.pending.pop_front();
+        let completed = self.pending.pop_front();
+        if let Some(Reload::Queued { base, .. }) = &mut self.reload
+            && let ReloadBase::Predecessor(sequence) = *base
+            && completed.is_some_and(|pending| pending.sequence == sequence)
+        {
+            *base = ReloadBase::Accepted(version);
+        }
         self.version = version;
         self.modified = modified;
         if let Some(snapshot) = self.observed.take()
@@ -278,8 +292,14 @@ pub(super) struct DocumentUpdate {
     pub(super) notice: Option<String>,
     pub(super) error: Option<zess_error::ErrorReport>,
     pub(super) close: Option<DocumentPane>,
-    pub(super) staged: Option<(u64, IndexSnapshot)>,
+    pub(super) staged: Option<StagedDocument>,
     pub(super) stage_failed: Option<u64>,
+}
+
+pub(super) struct StagedDocument {
+    pub(super) buffer_id: u64,
+    pub(super) baseline: IndexSnapshot,
+    pub(super) git_worktree: Result<zess_git::GitStageUpdate, zess_error::ErrorReport>,
 }
 
 enum SubscriptionRead {
@@ -288,15 +308,35 @@ enum SubscriptionRead {
     Settled,
 }
 
+struct ClosedEdits {
+    path: Option<PathBuf>,
+    text: String,
+}
+
 #[derive(Default)]
 pub(crate) struct Documents {
     copies: BTreeMap<u64, Replica>,
-    closed: BTreeMap<u64, String>,
+    closed: BTreeMap<u64, ClosedEdits>,
     // Open documents remain subscribed until their workspace buffer closes.
     subscriptions: BTreeMap<u64, SubscriptionRead>,
     stream: DocumentStream,
     registers: Registers,
     history: InsertHistory,
+}
+
+pub(crate) fn workspace_relative_document_path<'a>(
+    workspace: &str,
+    path: &'a str,
+) -> Option<Cow<'a, str>> {
+    if workspace.is_empty() {
+        return None;
+    }
+    let suffix = path.strip_prefix(workspace.trim_end_matches(['/', '\\']))?;
+    let relative = suffix.strip_prefix(['/', '\\'])?;
+    if suffix.starts_with('\\') && relative.contains('\\') {
+        return Some(relative.replace('\\', "/").into());
+    }
+    Some(relative.into())
 }
 
 fn conflict_notice(buffer: u64) -> String {
@@ -347,7 +387,13 @@ impl Documents {
                 return true;
             }
             if doc.has_pending() {
-                self.closed.insert(*id, doc.text.text());
+                self.closed.insert(
+                    *id,
+                    ClosedEdits {
+                        path: doc.text.path().map(Path::to_owned),
+                        text: doc.text.text(),
+                    },
+                );
             }
             false
         });
@@ -371,12 +417,12 @@ impl Documents {
     }
 
     pub(crate) fn recover_closed(&mut self, buffer: u64, keep_local: bool) -> Result<String> {
-        let text = self
+        let edits = self
             .closed
             .get(&buffer)
             .with_context(|| format!("no local edits to recover for closed buffer {buffer}"))?;
         if keep_local {
-            self.registers.write('"', vec![text.clone()])?;
+            self.registers.write('"', vec![edits.text.clone()])?;
             Ok(format!(
                 "Copied buffer {buffer} to the unnamed register. Paste with p."
             ))
@@ -434,12 +480,17 @@ impl Documents {
                 let Some(read) = self.subscriptions.get_mut(&id) else {
                     return Ok(update);
                 };
+                if self.copies.get(&id).is_some_and(|doc| {
+                    matches!(doc.reload, Some(Reload::AwaitingSnapshot { version: Some(version) }) if snapshot.version < version)
+                }) {
+                    return Ok(update);
+                }
                 if matches!(read, SubscriptionRead::Waiting) {
                     *read = SubscriptionRead::Settled;
                 }
                 if let Some(doc) = self.copies.get_mut(&id) {
                     let notice = doc.metadata(&snapshot);
-                    if matches!(doc.reload, Some(Reload::AwaitingSnapshot)) {
+                    if matches!(doc.reload, Some(Reload::AwaitingSnapshot { .. })) {
                         doc.reload = None;
                         doc.applied_snapshot(&snapshot)?;
                         notice
@@ -502,6 +553,7 @@ impl Documents {
                 version,
                 index,
                 text,
+                git_worktree,
             } => {
                 let Some(doc) = self.copies.get_mut(&buffer_id) else {
                     return Ok(update);
@@ -511,7 +563,11 @@ impl Documents {
                 }
                 let modified = doc.modified;
                 let conflicted = doc.complete(version, modified)?;
-                update.staged = Some((buffer_id, IndexSnapshot { index, text }));
+                update.staged = Some(StagedDocument {
+                    buffer_id,
+                    baseline: IndexSnapshot { index, text },
+                    git_worktree,
+                });
                 conflicted.then(|| conflict_notice(buffer_id))
             }
             DocumentEvent::Conflict {
@@ -543,7 +599,7 @@ impl Documents {
                         *read = SubscriptionRead::Settled;
                     }
                     if let Some(doc) = self.copies.get_mut(&buffer_id)
-                        && matches!(doc.reload, Some(Reload::AwaitingSnapshot))
+                        && matches!(doc.reload, Some(Reload::AwaitingSnapshot { .. }))
                     {
                         doc.reload = None;
                     }
@@ -614,6 +670,38 @@ impl Documents {
         !self.has_closed_edits() && self.copies.values().all(Replica::command_ready)
     }
 
+    pub(crate) fn project_symbol_sources_ready(
+        &self,
+        workspace: &str,
+        targets: &[(DiffSide, DiffTarget)],
+    ) -> bool {
+        if !targets.iter().any(|(side, _)| *side == DiffSide::Unstaged) {
+            return true;
+        }
+        let reads_document = |path: &Path| {
+            path.to_str()
+                .and_then(|path| workspace_relative_document_path(workspace, path))
+                .is_some_and(|path| {
+                    targets.iter().any(|(side, target)| {
+                        *side == DiffSide::Unstaged && target.path == path.as_ref()
+                    })
+                })
+        };
+        !self.copies.values().any(|doc| {
+            // Save As may change which document owns a target path once the server resolves it.
+            doc.pending
+                .iter()
+                .any(|pending| matches!(pending.action, Action::Save { path: Some(_), .. }))
+                || (doc.text.path().is_some_and(reads_document)
+                    && (doc.has_pending()
+                        || doc.reload.is_some()
+                        || !matches!(doc.recovery, Recovery::Ready)))
+        }) && !self
+            .closed
+            .values()
+            .any(|edits| edits.path.as_deref().is_some_and(reads_document))
+    }
+
     pub(crate) fn is_reloading(&self, buffer: u64) -> bool {
         self.copies
             .get(&buffer)
@@ -625,14 +713,60 @@ impl Documents {
             .copies
             .get_mut(&buffer)
             .context("document has not loaded")?;
+        ensure!(
+            matches!(doc.recovery, Recovery::Ready),
+            "resolve the document conflict before reloading"
+        );
+        let path = doc
+            .text
+            .path()
+            .context("buffer has no file name")?
+            .to_str()
+            .context("buffer path is not valid UTF-8")?
+            .to_owned();
         doc.queue_recorded_steps();
-        doc.reload = Some(Reload::Queued);
+        let base = doc
+            .pending
+            .back()
+            .map_or(ReloadBase::Accepted(doc.version), |pending| {
+                ReloadBase::Predecessor(pending.sequence)
+            });
+        doc.reload = Some(Reload::Queued { path, base });
         Ok(())
+    }
+
+    pub(super) fn reload_ready(&self, buffer: u64) -> bool {
+        self.copies
+            .get(&buffer)
+            .is_none_or(|doc| matches!(doc.recovery, Recovery::Conflict(_)) || doc.command_ready())
+    }
+
+    pub(super) fn reload_action(&self, buffer: u64) -> Result<CommandAction> {
+        let doc = self
+            .copies
+            .get(&buffer)
+            .context("document has not loaded")?;
+        ensure!(
+            matches!(doc.recovery, Recovery::Ready),
+            "resolve the document conflict before reloading"
+        );
+        let Some(Reload::Queued {
+            path,
+            base: ReloadBase::Accepted(version),
+        }) = &doc.reload
+        else {
+            anyhow::bail!("preceding document changes were not accepted; refresh before reloading");
+        };
+        Ok(CommandAction::ReloadDocument {
+            buffer_id: buffer,
+            path: path.clone(),
+            version: *version,
+        })
     }
 
     pub(super) fn cancel_queued_reload(&mut self, buffer: u64) {
         if let Some(doc) = self.copies.get_mut(&buffer)
-            && matches!(doc.reload, Some(Reload::Queued))
+            && matches!(doc.reload, Some(Reload::Queued { .. }))
         {
             doc.reload = None;
         }
@@ -640,20 +774,20 @@ impl Documents {
 
     pub(super) fn reload_submitted(&mut self, buffer: u64) {
         if let Some(doc) = self.copies.get_mut(&buffer)
-            && matches!(doc.reload, Some(Reload::Queued))
+            && matches!(doc.reload, Some(Reload::Queued { .. }))
         {
             doc.reload = Some(Reload::Submitted);
         }
     }
 
-    pub(super) fn reload_result(&mut self, buffer: u64) {
+    pub(super) fn reload_result(&mut self, buffer: u64, version: Option<u64>) {
         if let Some(doc) = self.copies.get_mut(&buffer)
             && matches!(doc.reload, Some(Reload::Submitted))
         {
             // Results and snapshots share the same ordered connection. A snapshot
             // received after the result reflects the completed command.
             // Read explicitly because reload can leave the document version unchanged.
-            doc.reload = Some(Reload::AwaitingSnapshot);
+            doc.reload = Some(Reload::AwaitingSnapshot { version });
             self.subscriptions.insert(buffer, SubscriptionRead::Queued);
         }
     }
@@ -721,6 +855,10 @@ impl Documents {
 
     pub(crate) fn text(&self, buffer: u64) -> Option<&TextBuffer> {
         Some(&self.copies.get(&buffer)?.text)
+    }
+
+    pub(crate) fn text_mut(&mut self, buffer: u64) -> Option<&mut TextBuffer> {
+        Some(&mut self.copies.get_mut(&buffer)?.text)
     }
 
     pub(super) fn synchronized_version(&self, buffer: u64) -> Option<u64> {

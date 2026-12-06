@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use super::*;
 
 #[test]
@@ -19,7 +21,7 @@ fn file_previews_keep_keyboard_focus_in_the_browser() {
         "focus-left",
         "focus-next",
     ] {
-        session.execute_command(command, json!({})).unwrap();
+        session.execute_command(command, &json!({})).unwrap();
         settle(&mut session);
         assert_eq!(session.client_state.focus, source, "{command}");
     }
@@ -105,7 +107,7 @@ fn file_preview_help_uses_the_browser_context() {
     let source = session.client_state.focus;
     let target = session.active_preview(source).unwrap();
     session
-        .execute_command("preview.focus", serde_json::json!({}))
+        .execute_command("preview.focus", &serde_json::json!({}))
         .unwrap();
     session.command("help").unwrap();
     let help = session.client_state.focus;
@@ -117,6 +119,27 @@ fn file_preview_help_uses_the_browser_context() {
     session.input("Esc");
     assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_preview(source), Some(target));
+}
+
+#[test]
+fn opening_a_selected_file_replaces_the_browser_even_when_another_pane_shows_it() {
+    let fixture = Fixture::new();
+    let file = fixture.write("note.txt", "content\n");
+    let mut session = fixture.session(&[file]);
+    let editor = session.client_state.focus;
+    let buffer = session.client_state.views[&editor].location.buffer;
+    session.command("vsplit").unwrap();
+    session.command("files").unwrap();
+    settle(&mut session);
+    let browser = session.client_state.focus;
+    assert_ne!(browser, editor);
+
+    session.input_result("Enter").unwrap();
+
+    assert_eq!(session.client_state.focus, browser);
+    assert_eq!(session.client_state.views[&browser].location.buffer, buffer);
+    assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
+    assert!(session.active_preview(browser).is_none());
 }
 
 #[test]
@@ -191,11 +214,11 @@ register-command "mixed" 'workspace "Show a surface and an interactive preview"
         .unwrap();
     assert!(session.client_state.views.references_buffer(surface.buffer));
     session
-        .execute_command("preview.return", serde_json::json!({}))
+        .execute_command("preview.return", &serde_json::json!({}))
         .unwrap();
     assert_eq!(session.client_state.focus, source);
     session
-        .execute_command("preview.focus", serde_json::json!({}))
+        .execute_command("preview.focus", &serde_json::json!({}))
         .unwrap();
     assert_eq!(session.client_state.focus, interactive);
 }
@@ -204,9 +227,12 @@ register-command "mixed" 'workspace "Show a surface and an interactive preview"
 fn unwrapped_previews_preserve_their_viewport_until_replacement_contents_shrink() {
     let fixture = Fixture::new();
     let content = |label| {
-        (0..70)
-            .map(|index| format!("{label}{index:02} {}\n", "x".repeat(100)))
-            .collect::<String>()
+        let mut text = String::new();
+        let suffix = "x".repeat(100);
+        for index in 0..70 {
+            writeln!(text, "{label}{index:02} {suffix}").unwrap();
+        }
+        text
     };
     fs::write(fixture.0.join("a.txt"), content("a")).unwrap();
     fs::write(fixture.0.join("b.txt"), content("b")).unwrap();

@@ -763,7 +763,7 @@ fn command_line_entries_exclude_internal_actions() {
             .any(|candidate| candidate.name == "set-language")
     );
     session
-        .execute_command("command-prompt", json!({}))
+        .execute_command("command-prompt", &json!({}))
         .unwrap();
     assert!(matches!(
         session.client_state.prompt.as_ref().unwrap().kind,

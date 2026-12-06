@@ -16,7 +16,7 @@ pub(super) enum PageEffect {
 
 enum WorktreeSourceOutcome {
     Reading {
-        handle: u64,
+        task: QueryTask,
         read: WorktreeRead,
     },
     Document {
@@ -117,12 +117,12 @@ impl Session {
             "path must remain relative to the workspace"
         );
         let path = self.workspace.join(path);
-        let handle = self
+        let task = self
             .services
             .borrow_mut()
             .start_query(QueryRequest::IndexDocument { path: path.clone() })?;
         Ok(PendingSource {
-            handle,
+            task,
             generation,
             line,
             target: PendingSourceTarget::Worktree {
@@ -147,27 +147,28 @@ impl Session {
         side: DiffSide,
         target: DiffTarget,
         generation: u64,
+        symbol: Option<SymbolSourceFingerprint>,
     ) -> Result<PendingSource> {
         if side == DiffSide::Unstaged {
             let path = target.path.clone();
             return self.start_worktree_source(
                 &path,
-                WorktreeSource::GitComparison(target),
+                WorktreeSource::GitComparison { target, symbol },
                 generation,
                 0,
             );
         }
-        let handle = self
+        let task = self
             .services
             .borrow_mut()
             .start_query(QueryRequest::StagedDocument {
                 target: target.clone(),
             })?;
         Ok(PendingSource {
-            handle,
+            task,
             generation,
             line: 0,
-            target: PendingSourceTarget::StagedComparison { target },
+            target: PendingSourceTarget::StagedComparison { target, symbol },
         })
     }
 
@@ -282,7 +283,10 @@ impl Session {
                         .contains(&buffer_id),
                 )
             }
-            HostRequest::OpenFile { path, line } => (self.load_plugin_file(&path)?, line, false),
+            HostRequest::OpenFile { path, line }
+            | HostRequest::OpenBrowserSource { path, line } => {
+                (self.load_plugin_file(&path)?, line, false)
+            }
             HostRequest::FileLayer { path, line } => {
                 let path = self.plugin_file_path(&path)?;
                 (self.open_file_buffer(&path)?, line, true)
@@ -304,13 +308,6 @@ impl Session {
                 0,
                 matches!(presentation, SnapshotPresentation::Fullscreen),
             ),
-            HostRequest::Action { name, argument } if name == "browser.open-source" => {
-                let path = argument["path"]
-                    .as_str()
-                    .context("browser.open-source requires a path")?;
-                let line = argument["line"].as_u64().unwrap_or(0) as usize;
-                (self.load_plugin_file(path)?, line, false)
-            }
             request => return Ok(PageEffect::Request(request)),
         };
         Ok(PageEffect::Document(
@@ -387,6 +384,7 @@ impl Session {
         &mut self,
         id: u64,
         generation: u64,
+        symbol: Option<SymbolSourceFingerprint>,
         result: Result<ComparisonContent<GitComparisonDocument>>,
     ) {
         let outcome = match result {
@@ -398,7 +396,12 @@ impl Session {
                 error: zess_error::ErrorReport::capture(&error),
             }),
         };
-        if let Some(outcome) = self.validate_symbol_navigation(id, generation, outcome) {
+        let outcome = if let Some(symbol) = symbol {
+            self.validate_symbol_navigation(id, generation, symbol, outcome)
+        } else {
+            Some(outcome)
+        };
+        if let Some(outcome) = outcome {
             self.publish_git_comparison_outcome(id, generation, outcome);
         }
     }
@@ -447,11 +450,11 @@ impl Session {
 
                     let mut services = self.services.borrow_mut();
                     let watch = FileWatch::new(path, &mut services)?;
-                    let handle = services.start_query(QueryRequest::ReadComparisonFile {
+                    let task = services.start_query(QueryRequest::ReadComparisonFile {
                         path: path.to_owned(),
                     })?;
                     Ok(WorktreeSourceOutcome::Reading {
-                        handle,
+                        task,
                         read: WorktreeRead::File { baseline, watch },
                     })
                 }
@@ -489,13 +492,13 @@ impl Session {
                         })
                     }
                     QueryResult::ComparisonFile(ComparisonFile::Missing) => {
-                        let handle = self.services.borrow_mut().start_query(
+                        let task = self.services.borrow_mut().start_query(
                             QueryRequest::IndexDocument {
                                 path: path.to_owned(),
                             },
                         )?;
                         Ok(WorktreeSourceOutcome::Reading {
-                            handle,
+                            task,
                             read: WorktreeRead::Index,
                         })
                     }
@@ -537,7 +540,7 @@ impl Session {
                 });
                 self.publish_source_navigation(id, generation, document);
             }
-            WorktreeSource::GitComparison(target) => {
+            WorktreeSource::GitComparison { target, symbol } => {
                 let comparison = result.and_then(|outcome| match outcome {
                     WorktreeSourceOutcome::Document {
                         buffer_id,
@@ -552,7 +555,7 @@ impl Session {
                     WorktreeSourceOutcome::Binary => Ok(ComparisonContent::Binary),
                     WorktreeSourceOutcome::Reading { .. } => unreachable!(),
                 });
-                self.publish_git_comparison(id, generation, comparison);
+                self.publish_git_comparison(id, generation, symbol, comparison);
             }
         }
     }
@@ -562,15 +565,18 @@ impl Session {
         {
             let mut services = self.services.borrow_mut();
             for (&id, page) in &mut self.client_state.resources.active {
-                let Some(pending) = &page.pending_source else {
+                let Some(SourceNavigation::Reading(pending)) = &mut page.source_navigation else {
                     continue;
                 };
-                let result = match services.poll_query(pending.handle) {
+                let result = match services.poll_query(&mut pending.task) {
                     Ok(zess_services::QueryPoll::Pending) => continue,
                     Ok(zess_services::QueryPoll::Ready(result)) => result,
                     Err(error) => Err(error),
                 };
-                completed.push((id, page.pending_source.take().unwrap(), result));
+                let Some(SourceNavigation::Reading(pending)) = page.source_navigation.take() else {
+                    unreachable!("the source read was just polled");
+                };
+                completed.push((id, pending, result));
             }
         }
         for (id, pending, result) in completed {
@@ -583,25 +589,26 @@ impl Session {
             match target {
                 PendingSourceTarget::Worktree { path, source, read } => {
                     match self.worktree_source_outcome(&path, read, result) {
-                        Ok(WorktreeSourceOutcome::Reading { handle, read }) => {
+                        Ok(WorktreeSourceOutcome::Reading { task, read }) => {
                             self.client_state
                                 .resources
                                 .active
                                 .get_mut(&id)
                                 .unwrap()
-                                .pending_source = Some(PendingSource {
-                                handle,
-                                generation,
-                                line,
-                                target: PendingSourceTarget::Worktree { path, source, read },
-                            });
+                                .source_navigation =
+                                Some(SourceNavigation::Reading(PendingSource {
+                                    task,
+                                    generation,
+                                    line,
+                                    target: PendingSourceTarget::Worktree { path, source, read },
+                                }));
                         }
                         result => {
                             self.publish_worktree_source(id, generation, line, source, result);
                         }
                     }
                 }
-                PendingSourceTarget::StagedComparison { target } => {
+                PendingSourceTarget::StagedComparison { target, symbol } => {
                     let comparison = result.and_then(|result| match result {
                         QueryResult::StagedDocument(ComparisonContent::Text(snapshot)) => self
                             .staged_comparison(id, target, snapshot)
@@ -611,7 +618,7 @@ impl Session {
                         }
                         _ => bail!("Git comparison query returned another kind of result"),
                     });
-                    self.publish_git_comparison(id, generation, comparison);
+                    self.publish_git_comparison(id, generation, symbol, comparison);
                 }
                 PendingSourceTarget::Commit { fullscreen } => {
                     let document = result.and_then(|result| match result {

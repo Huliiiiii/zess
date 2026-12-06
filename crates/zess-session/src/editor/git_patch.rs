@@ -100,17 +100,32 @@ impl Session {
         let pending = self.client_state.git_patch.take().unwrap();
         if let Some(operation_id) = pending.operation_id {
             let outcome = match &result {
-                Ok(()) => zess_protocol::CommandOutcome::Applied,
+                Ok(_) => zess_protocol::CommandOutcome::Applied,
                 Err(error) => zess_protocol::CommandOutcome::Failed {
                     error: zess_error::ErrorReport::capture(error),
                 },
             };
             self.finish_operation(operation_id, outcome);
         }
-        let mut status = match result {
-            Ok(()) => zess_protocol::SessionStatus::from(pending.success_message),
-            Err(error) => zess_protocol::SessionStatus::from_error(&error),
+        let (mut status, checkpoint) = match result {
+            Ok(write) => {
+                let mut status = zess_protocol::SessionStatus::from(pending.success_message);
+                let checkpoint = match write.git_worktree.and_then(|mut snapshot| {
+                    self.observe_git_write(&mut snapshot, &pending.refresh_paths)
+                }) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        status.errors.push(zess_error::ErrorReport::capture(
+                            &error.context("refresh Git status after applying patch"),
+                        ));
+                        false
+                    }
+                };
+                (status, checkpoint)
+            }
+            Err(error) => (zess_protocol::SessionStatus::from_error(&error), false),
         };
+        let refresh_event = if checkpoint { "tick" } else { "refresh" };
         let refresh = match pending.target {
             PatchTarget::View { source, buffer }
                 if self
@@ -119,10 +134,10 @@ impl Session {
                     .get(&source)
                     .is_some_and(|view| view.location.buffer == buffer) =>
             {
-                self.dispatch(source, "refresh", Value::Null)
+                self.dispatch(source, refresh_event, Value::Null)
             }
             PatchTarget::Subscription { buffer } => {
-                self.dispatch_patch_page(buffer, "refresh", json!(pending.refresh_paths))
+                self.dispatch_patch_page(buffer, refresh_event, json!(pending.refresh_paths))
             }
             PatchTarget::View { .. } => Ok(()),
         };

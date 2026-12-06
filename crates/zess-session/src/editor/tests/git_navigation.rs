@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use super::*;
 
 mod diff_rendering;
@@ -646,10 +648,11 @@ fn closing_changes_after_leaving_either_diff_pane_releases_its_previews() {
             |(view, buffer)| !session.client_state.views.contains_key(view)
                 && !session.buffers.contains_key(buffer)
         ));
-        let stats = session
-            .services
-            .borrow_mut()
-            .call("service.stats", json!({}));
+        let stats = session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &json!({}),
+        );
         assert_eq!(stats["jobs"], 0);
         assert_eq!(stats["observed_queries"], 0);
         session.command("git").unwrap();
@@ -704,10 +707,11 @@ fn leaving_changes_releases_both_diff_previews_and_their_observations() {
             |(view, buffer)| !session.client_state.views.contains_key(view)
                 && !session.buffers.contains_key(buffer)
         ));
-        let stats = session
-            .services
-            .borrow_mut()
-            .call("service.stats", json!({}));
+        let stats = session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &json!({}),
+        );
         assert_eq!(stats["jobs"], 0);
         assert_eq!(stats["observed_queries"], file_queries);
         assert!(!session.exiting());
@@ -891,9 +895,10 @@ fn initial_diff_position_preserves_patch_headers_and_later_user_navigation() {
         let mut session = fixture.session(&[]);
         session.resize(120, height + 1);
         let source = session.client_state.focus;
-        let body = (0..line_count)
-            .map(|line| format!("+line {line}\n"))
-            .collect::<String>();
+        let mut body = String::new();
+        for line in 0..line_count {
+            writeln!(body, "+line {line}").unwrap();
+        }
         let patch = format!(
             "diff --git a/note.txt b/note.txt\nindex abc..def 100644\n--- a/note.txt\n+++ b/note.txt\n@@ -0,0 +1,{line_count} @@\n{body}"
         );

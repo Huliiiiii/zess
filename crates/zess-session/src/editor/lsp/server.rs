@@ -154,7 +154,7 @@ impl Server {
         })
     }
 
-    fn notify(&self, method: &str, params: Value, text: Option<DocumentText>) -> Result<()> {
+    fn notify(&self, method: &str, params: &Value, text: Option<DocumentText>) -> Result<()> {
         self.transport.send(
             json!({
                 "jsonrpc": "2.0", "method": method, "params": params,
@@ -225,7 +225,7 @@ impl Server {
             };
             self.notify(
                 "textDocument/didChange",
-                json!({
+                &json!({
                     "textDocument": { "uri": uri, "version": version },
                     "contentChanges": [contents],
                 }),
@@ -235,7 +235,7 @@ impl Server {
         } else if self.open_close() {
             self.notify(
                 "textDocument/didOpen",
-                json!({
+                &json!({
                     "textDocument": {
                         "uri": uri, "languageId": language, "version": version,
                     },
@@ -270,7 +270,7 @@ impl Server {
         };
         self.notify(
             "textDocument/didSave",
-            json!({ "textDocument": { "uri": uri } }),
+            &json!({ "textDocument": { "uri": uri } }),
             include_text.then(|| DocumentText::Save(text.rope().clone())),
         )
     }
@@ -281,7 +281,7 @@ impl Server {
             if self.open_close() {
                 let _ = self.notify(
                     "textDocument/didClose",
-                    json!({ "textDocument": { "uri": uri } }),
+                    &json!({ "textDocument": { "uri": uri } }),
                     None,
                 );
             }
@@ -420,7 +420,7 @@ impl Server {
         }
     }
 
-    fn message(&mut self, message: Value, responses: &mut Vec<Response>) -> Result<()> {
+    fn message(&mut self, message: &Value, responses: &mut Vec<Response>) -> Result<()> {
         let Some(id) = message.get("id") else {
             if message["method"] == "textDocument/publishDiagnostics"
                 && let Ok(params) = serde_json::from_value(message["params"].clone())
@@ -444,18 +444,18 @@ impl Server {
                 }
                 let capabilities =
                     serde_json::from_value(message["result"]["capabilities"].clone())?;
-                self.notify("initialized", json!({}), None)?;
+                self.notify("initialized", &json!({}), None)?;
                 self.phase = Phase::Ready(capabilities);
             }
             Some(1) if matches!(self.phase, Phase::ShuttingDown(_)) => {
-                self.notify("exit", Value::Null, None)?;
+                self.notify("exit", &Value::Null, None)?;
             }
             Some(id) => {
                 if let Some((pending, _)) = self.requests.remove(&id) {
                     let encoding = Encoding::negotiated(self.capabilities().unwrap());
                     responses.push(Response {
                         pending,
-                        result: Self::response(&message, encoding),
+                        result: Self::response(message, encoding),
                     });
                 }
             }
@@ -468,7 +468,7 @@ impl Server {
         loop {
             match self.transport.messages.try_recv() {
                 Ok(Event::Started(process)) => self.transport.process = Some(process),
-                Ok(Event::Message(message)) => self.message(message, responses)?,
+                Ok(Event::Message(message)) => self.message(&message, responses)?,
                 Ok(Event::Failed(error)) => return Err(error),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => bail!("language server closed its transport"),
@@ -506,7 +506,7 @@ impl Server {
                     "language server definition request timed out"
                 )),
             });
-            let _ = self.notify("$/cancelRequest", json!({ "id": id }), None);
+            let _ = self.notify("$/cancelRequest", &json!({ "id": id }), None);
         }
         Ok(std::mem::take(&mut self.diagnostics_changed))
     }

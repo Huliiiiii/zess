@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    fmt::{Display, Write as _},
+};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -23,9 +27,10 @@ mod help;
 #[cfg(test)]
 mod tests;
 
-use filter::{FilterEdit, FilterTarget};
+use filter::{FilterExit, FilterTarget};
 use help::{Help, HelpAction};
 
+#[derive(Clone, Copy)]
 pub(super) enum PromptEvent {
     Changed,
     Submit,
@@ -46,7 +51,6 @@ enum PromptKind {
     Command,
     HelpFilter {
         kind: QueryKind,
-        edit: FilterEdit,
     },
     External {
         label: String,
@@ -69,7 +73,7 @@ struct Prompt {
 
 pub(crate) fn render_prompt(
     frame: &mut Frame,
-    label: &str,
+    label: impl Display,
     text: &str,
     cursor: usize,
     error: Option<&str>,
@@ -98,19 +102,26 @@ pub(crate) fn render_prompt(
             base_style: None,
         }];
     }
-    let mut column = UnicodeWidthStr::width(label) + UnicodeWidthStr::width(&text[..cursor]);
-    let value = format!("{label}{text}");
-    let mut start = 0;
-    for grapheme in value.graphemes(true) {
-        if column < usize::from(frame.width) {
+    frame.prompt.clear();
+    write!(frame.prompt, "{label}").unwrap();
+    frame.prompt.push_str(&text[..cursor]);
+    let mut column = 0;
+    let mut start = frame.prompt.len();
+    // Keep each escaped control character together when scrolling the prompt.
+    for (index, grapheme) in frame.prompt.grapheme_indices(true).rev() {
+        let (_, columns) = clip_to_width(&sanitize(grapheme), usize::MAX);
+        let next_column = column + columns;
+        if next_column >= usize::from(frame.width) {
             break;
         }
-        start += grapheme.len();
-        column = column.saturating_sub(UnicodeWidthStr::width(grapheme));
+        column = next_column;
+        start = index;
     }
-    frame.prompt = value[start..].to_owned();
+    frame.prompt.drain(..start);
+    frame.prompt.push_str(&text[cursor..]);
     frame.cursor_shape = CursorShape::Bar;
-    frame.cursor = Some((column as u16, frame.height.saturating_sub(1)));
+    let column = u16::try_from(column).expect("the visible prompt cursor fits the frame width");
+    frame.cursor = Some((column, frame.height.saturating_sub(1)));
 }
 
 impl Prompt {
@@ -223,20 +234,31 @@ impl Prompt {
         text: &str,
         kind: QueryKind,
         error: &mut Option<String>,
-        edit: &FilterEdit,
         target: &mut dyn FilterTarget,
         event: PromptEvent,
     ) -> bool {
-        let closing = matches!(event, PromptEvent::Submit | PromptEvent::Cancel);
-        let query = Query {
-            kind,
-            text: text.to_owned(),
-        };
-        *error = edit
-            .handle(target, event, query)
-            .err()
-            .map(|error| error.to_string());
-        closing && error.is_none()
+        match event {
+            PromptEvent::Cancel => {
+                target.finish_filter(FilterExit::Cancel);
+                *error = None;
+                true
+            }
+            PromptEvent::Changed | PromptEvent::Submit => {
+                let query = Query {
+                    kind,
+                    text: text.to_owned(),
+                };
+                *error = target
+                    .set_filter(&query)
+                    .err()
+                    .map(|error| error.to_string());
+                if matches!(event, PromptEvent::Submit) && error.is_none() {
+                    target.finish_filter(FilterExit::Accept);
+                    return true;
+                }
+                false
+            }
+        }
     }
 
     fn resolve_command_line<'a>(
@@ -300,15 +322,15 @@ impl Prompt {
             PromptKind::HelpFilter { kind: query, .. } => ("filter", Some(query)),
             PromptKind::External { label, query, .. } => (label.as_str(), query.as_ref()),
         };
-        let label = match query {
-            None => Cow::Borrowed(label),
-            Some(QueryKind::Plain) => Cow::Owned(format!("{label}:")),
-            Some(QueryKind::Regex) => Cow::Owned(format!("{label}(re):")),
-            Some(QueryKind::Glob) => Cow::Owned(format!("{label}(glob):")),
+        let suffix = match query {
+            None => "",
+            Some(QueryKind::Plain) => ":",
+            Some(QueryKind::Regex) => "(re):",
+            Some(QueryKind::Glob) => "(glob):",
         };
         render_prompt(
             frame,
-            &label,
+            format_args!("{label}{suffix}"),
             &self.text,
             self.cursor,
             self.error.as_deref(),
@@ -552,7 +574,7 @@ impl ClientEditor {
         &mut self,
         label: String,
         text: String,
-        scopes: Vec<String>,
+        scopes: &[String],
         query: Option<QueryKind>,
     ) {
         self.reset_input();
@@ -572,19 +594,17 @@ impl ClientEditor {
         });
     }
 
-    pub(super) fn open_filter_prompt(&mut self, edit: &FilterEdit) {
-        let query = edit.query();
+    pub(super) fn open_filter_prompt(&mut self, query: Query) {
         self.open_prompt(
             "filter".into(),
-            query.text.clone(),
-            vec!["global".into()],
+            query.text,
+            &["global".into()],
             Some(query.kind),
         );
     }
 
     pub(super) fn filter_prompt_event(
         &mut self,
-        edit: &FilterEdit,
         target: &mut dyn FilterTarget,
         event: PromptEvent,
     ) -> bool {
@@ -598,7 +618,7 @@ impl ClientEditor {
             return false;
         };
         let closed =
-            Prompt::apply_filter_event(&prompt.text, kind, &mut prompt.error, edit, target, event);
+            Prompt::apply_filter_event(&prompt.text, kind, &mut prompt.error, target, event);
         if closed {
             self.reset_input();
         }
@@ -656,20 +676,13 @@ impl ClientEditor {
         match prompt.kind {
             PromptKind::Command => ClientInput::Consumed,
             PromptKind::External { .. } => ClientInput::Prompt(event),
-            PromptKind::HelpFilter { kind, ref edit } => {
+            PromptKind::HelpFilter { kind } => {
                 let help = &mut self
                     .help
                     .as_mut()
                     .expect("a Help filter prompt requires its Help page")
                     .page;
-                if Prompt::apply_filter_event(
-                    &prompt.text,
-                    kind,
-                    &mut prompt.error,
-                    edit,
-                    help,
-                    event,
-                ) {
+                if Prompt::apply_filter_event(&prompt.text, kind, &mut prompt.error, help, event) {
                     self.reset_input();
                 }
                 ClientInput::Consumed
@@ -845,15 +858,11 @@ impl ClientEditor {
             && let (Some(help), Some(command)) = (&mut self.help, native)
         {
             if help.page.focused() && command == "data.filter" {
-                let edit = help.page.start_filter(height);
-                let query = edit.query();
+                let query = help.page.start_filter(height);
                 self.prompt = Some(Prompt {
-                    text: query.text.clone(),
                     cursor: query.text.len(),
-                    kind: PromptKind::HelpFilter {
-                        kind: query.kind,
-                        edit,
-                    },
+                    text: query.text,
+                    kind: PromptKind::HelpFilter { kind: query.kind },
                     ..Prompt::default()
                 });
                 return Ok(ClientInput::Consumed);

@@ -18,6 +18,8 @@ pub(super) fn input() -> PluginInput {
         preview_area: None,
         event: "fs_changed".into(),
         argument: serde_json::Value::Null,
+        query_changes: None,
+        resource_argument: None,
         query: None,
         options: serde_json::Value::Null,
         mode: zess_plugin::ModeId::NORMAL,
@@ -31,16 +33,67 @@ pub(super) fn input() -> PluginInput {
 
 fn services() -> Services {
     Rc::new(RefCell::new(
-        NativeServices::new(std::env::current_dir().unwrap()).unwrap(),
+        NativeServices::new(&std::env::current_dir().unwrap()).unwrap(),
     ))
 }
 
 fn next_handle(services: &Services) -> u64 {
-    services
-        .borrow_mut()
-        .call("service.stats", serde_json::Value::Null)["next_handle"]
+    services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &serde_json::Value::Null,
+    )["next_handle"]
         .as_u64()
         .unwrap()
+}
+
+pub(super) fn worktree_snapshot(entries: Vec<GitEntry>) -> Arc<GitWorktreeSnapshot> {
+    let root = std::env::current_dir().unwrap();
+    Arc::new(GitWorktreeSnapshot {
+        worktree: root.clone(),
+        workspace: root,
+        scan: GitStatusRevision::next(),
+        line_counts: GitLineCountPhase::Complete,
+        entries,
+        path_warning: None,
+    })
+}
+
+#[test]
+fn publishing_git_line_counts_refreshes_display_cells_under_the_same_selection_revision() {
+    let services = services();
+    let mut git = Git::new(services.clone(), Page::Changes);
+    let mut input = input();
+    input.event = "render".into();
+    let mut snapshot = Arc::unwrap_or_clone(worktree_snapshot(vec![GitEntry {
+        path: "src/file.rs".into(),
+        original_path: None,
+        status: Tracked {
+            index: Unmodified,
+            worktree: Modified,
+        },
+        line_stats: None,
+    }]));
+    snapshot.line_counts = GitLineCountPhase::Pending;
+    services.borrow_mut().observe_git_worktree(&snapshot);
+    let pending = git.update(&input).unwrap();
+    let pending_display = pending.display.unwrap();
+    assert_eq!(pending_display.rows[1].cells[0].spans[0].text, "  ");
+
+    snapshot.line_counts = GitLineCountPhase::Complete;
+    snapshot.entries[0].line_stats = Some(LineStats {
+        additions: 7,
+        deletions: 3,
+    });
+    services.borrow_mut().observe_git_worktree(&snapshot);
+    let counted = git.update(&input).unwrap();
+    let counted_display = counted.display.unwrap();
+    assert_eq!(counted.item_source_revision, pending.item_source_revision);
+    assert_ne!(counted_display.rows_revision, pending_display.rows_revision);
+    let row = &counted_display.rows[1];
+    assert_eq!(row.id, "file:src/file.rs");
+    assert_eq!(row.cells[0].spans[0].text, "+7");
+    assert_eq!(row.cells[1].spans[0].text, "-3");
 }
 
 #[test]
@@ -50,17 +103,19 @@ fn changing_filter_syntax_rebuilds_rows_for_the_same_query_text() {
         1,
         Model {
             result: LoadResult::Ready,
-            entries: ["a.rs", "z.rs", "README"]
-                .map(|path| GitEntry {
-                    path: path.into(),
-                    original_path: None,
-                    status: Tracked {
-                        index: Unmodified,
-                        worktree: Modified,
-                    },
-                    line_stats: None,
-                })
-                .into(),
+            worktree: Some(worktree_snapshot(
+                ["a.rs", "z.rs", "README"]
+                    .map(|path| GitEntry {
+                        path: path.into(),
+                        original_path: None,
+                        status: Tracked {
+                            index: Unmodified,
+                            worktree: Modified,
+                        },
+                        line_stats: None,
+                    })
+                    .into(),
+            )),
             ..Model::default()
         },
     );
@@ -113,17 +168,19 @@ fn filtering_the_sidebar_preserves_the_complete_comparison_inventory() {
         1,
         Model {
             result: LoadResult::Ready,
-            entries: [
-                ("a.txt", Added, Modified),
-                ("z/other.txt", Modified, Unmodified),
-            ]
-            .map(|(path, index, worktree)| GitEntry {
-                path: path.into(),
-                original_path: None,
-                status: Tracked { index, worktree },
-                line_stats: None,
-            })
-            .into(),
+            worktree: Some(worktree_snapshot(
+                [
+                    ("a.txt", Added, Modified),
+                    ("z/other.txt", Modified, Unmodified),
+                ]
+                .map(|(path, index, worktree)| GitEntry {
+                    path: path.into(),
+                    original_path: None,
+                    status: Tracked { index, worktree },
+                    line_stats: None,
+                })
+                .into(),
+            )),
             ..Model::default()
         },
     );
@@ -131,19 +188,27 @@ fn filtering_the_sidebar_preserves_the_complete_comparison_inventory() {
     input.event = "filter_changed".into();
     input.options = json!({"git-view": "tree"});
     input.query = Some(Query::default());
-    let full = git.update(&input).unwrap().display.unwrap();
+    let Some(GitWorktreeUpdate::Snapshot(full)) = git.update(&input).unwrap().git_worktree else {
+        panic!("the first status publication should contain the complete inventory");
+    };
 
     input.query.as_mut().unwrap().text = "a.txt".into();
-    let filtered = git.update(&input).unwrap().display.unwrap();
-    assert_eq!(filtered.rows.len(), 1);
-    assert_eq!(filtered.rows[0].id, "file:a.txt");
-    let a = json!({"path": "a.txt", "original_path": null});
-    let z = json!({"path": "z/other.txt", "original_path": null});
+    let filtered = git.update(&input).unwrap();
+    let display = filtered.display.unwrap();
+    assert_eq!(display.rows.len(), 1);
+    assert_eq!(display.rows[0].id, "file:a.txt");
     assert_eq!(
-        filtered.status_data,
-        json!({"targets": [z, a], "staged": [z, a], "unstaged": [a]}),
+        full.entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>(),
+        ["a.txt", "z/other.txt"]
     );
-    assert_eq!(filtered.status_data, full.status_data);
+    assert_eq!(
+        filtered.item_source_revision,
+        Some(ItemSourceRevision(full.scan.get()))
+    );
+    assert!(filtered.git_worktree.is_none());
 }
 
 #[test]
@@ -166,6 +231,7 @@ fn filesystem_notifications_reuse_the_running_file_list_query() {
                 generation: 0,
                 published_revision: 0,
                 comparison_paths: None,
+                comparison_scan: None,
             }),
             ..GitView::default()
         },

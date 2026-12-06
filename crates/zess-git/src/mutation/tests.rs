@@ -6,7 +6,7 @@ fn mutate(repo: &Fixture, operation: FileMutation) {
     let repository = Repository::open(&repo.0).unwrap();
     let entries = repository.status(&Execute).unwrap();
     repository
-        .mutate_files(FileMutationRequest { operation, entries }, &Execute)
+        .mutate_files(&FileMutationRequest { operation, entries }, &Execute)
         .unwrap();
 }
 
@@ -30,7 +30,7 @@ fn staging_and_unstaging_keep_unselected_paths_in_a_file_directory_replacement()
             .cloned()
             .collect();
         let error = repository
-            .mutate_files(FileMutationRequest { operation, entries }, &Execute)
+            .mutate_files(&FileMutationRequest { operation, entries }, &Execute)
             .unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -40,7 +40,7 @@ fn staging_and_unstaging_keep_unselected_paths_in_a_file_directory_replacement()
 
         repository
             .mutate_files(
-                FileMutationRequest {
+                &FileMutationRequest {
                     operation,
                     entries: current,
                 },
@@ -74,7 +74,7 @@ fn discarding_a_deleted_file_preserves_ignored_paths_in_its_replacement_director
 
     let error = repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Discard,
                 entries,
             },
@@ -101,7 +101,7 @@ fn staging_updates_a_split_index() {
 
     repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Stage,
                 entries,
             },
@@ -159,7 +159,7 @@ fn literal_paths_can_be_staged_unstaged_and_deleted_before_the_first_commit() {
             .filter(|entry| entry.path == name)
             .collect();
         repository
-            .mutate_files(FileMutationRequest { operation, entries }, &Execute)
+            .mutate_files(&FileMutationRequest { operation, entries }, &Execute)
             .unwrap();
     }
     assert!(!repo.0.join(name).exists());
@@ -187,7 +187,7 @@ fn unstaging_a_rename_restores_both_index_paths_in_a_linked_worktree() {
     let status = repository.status(&Execute).unwrap();
     repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Stage,
                 entries: status,
             },
@@ -199,7 +199,7 @@ fn unstaging_a_rename_restores_both_index_paths_in_a_linked_worktree() {
     assert_eq!(entries[0].original_path.as_deref(), Some("file"));
     repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Unstage,
                 entries,
             },
@@ -249,7 +249,7 @@ fn unstaging_a_copy_keeps_the_sources_staged_edit() {
 
     repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Unstage,
                 entries: vec![copy],
             },
@@ -296,7 +296,7 @@ fn conflicts_reject_the_entire_selection_before_changing_the_index() {
         let entries = repository.status(&Execute).unwrap();
         assert_eq!(
             repository
-                .mutate_files(FileMutationRequest { operation, entries }, &Execute)
+                .mutate_files(&FileMutationRequest { operation, entries }, &Execute)
                 .unwrap_err()
                 .to_string(),
             "Cannot change a selection containing unresolved conflicts"
@@ -327,7 +327,7 @@ fn unstaging_a_file_deletion_preserves_an_unselected_gitlink_under_its_path() {
     assert_eq!(entries[0].path, "file");
 
     let result = repository.mutate_files(
-        FileMutationRequest {
+        &FileMutationRequest {
             operation: FileMutation::Unstage,
             entries,
         },
@@ -383,7 +383,7 @@ fn staging_uses_the_configured_clean_filter() {
         .collect();
     repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Stage,
                 entries,
             },
@@ -415,7 +415,7 @@ fn discarding_uses_the_configured_smudge_filter_without_changing_the_index() {
         .collect();
     repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Discard,
                 entries,
             },
@@ -447,7 +447,7 @@ fn staging_a_recreated_untracked_file_replaces_its_staged_deletion() {
         .collect();
     repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Stage,
                 entries,
             },
@@ -475,7 +475,7 @@ fn deleting_a_recreated_untracked_file_keeps_its_staged_deletion() {
         .collect();
     repository
         .mutate_files(
-            FileMutationRequest {
+            &FileMutationRequest {
                 operation: FileMutation::Discard,
                 entries,
             },
@@ -553,7 +553,7 @@ fn file_mutation_preserves_related_paths_that_are_not_utf8() {
             .cloned()
             .collect();
         let error = repository
-            .mutate_files(FileMutationRequest { operation, entries }, &Execute)
+            .mutate_files(&FileMutationRequest { operation, entries }, &Execute)
             .unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -566,7 +566,7 @@ fn file_mutation_preserves_related_paths_that_are_not_utf8() {
             .filter(|entry| entry.path == "separate")
             .collect();
         repository
-            .mutate_files(FileMutationRequest { operation, entries }, &Execute)
+            .mutate_files(&FileMutationRequest { operation, entries }, &Execute)
             .unwrap();
         if operation == FileMutation::Stage {
             assert_eq!(repo.git(&["show", ":separate"]), "separate\n");

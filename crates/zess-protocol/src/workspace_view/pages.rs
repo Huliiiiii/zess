@@ -22,6 +22,8 @@ pub struct PagePosition<M = String> {
     pub horizontal_scroll: usize,
     pub mode: M,
     pub filter: Option<PageFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_expanded: Option<BTreeSet<String>>,
     pub preview: Option<PreviewPosition>,
 }
 
@@ -37,6 +39,7 @@ impl<M> PagePosition<M> {
             horizontal_scroll: self.horizontal_scroll,
             mode: map(self.mode),
             filter: self.filter,
+            files_expanded: self.files_expanded,
             preview: self.preview,
         }
     }
@@ -67,3 +70,4 @@ impl PageWorkspace {
             .chain(self.inactive_tabs.iter().flat_map(|tab| &tab.stack))
     }
 }
+use std::collections::BTreeSet;

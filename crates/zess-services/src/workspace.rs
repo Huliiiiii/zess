@@ -2,13 +2,11 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use zess_git::ComparisonContent;
+use zess_git::{ComparisonContent, GitWorktreeSnapshot};
 
 use crate::filesystem::{FileOperation, Request, preview_file_text};
 use crate::jobs::Cancellation;
-use crate::query::{
-    ComparisonFile, FileRead, IndexDocument, QueryRequest, QueryResult, StatusProgress,
-};
+use crate::query::{ComparisonFile, FileRead, IndexDocument, QueryRequest, QueryResult};
 
 struct ComparisonReader<'a> {
     file: Box<dyn Read + Send>,
@@ -33,11 +31,42 @@ pub(crate) struct Workspace {
     pub(crate) watches: std::sync::Arc<dyn zess_platform::WatchBackend>,
     pub(crate) git_queries: std::sync::Arc<dyn zess_git::GitQueries>,
     pub(crate) git_colors: std::sync::Arc<std::sync::Mutex<crate::git_colors::GitColors>>,
+    pub(crate) index_writes: crate::watcher::IndexWrites,
     #[cfg(test)]
     pub(crate) read_hook: Option<ReadHook>,
 }
 
 impl Workspace {
+    pub(crate) fn write_git<T>(
+        &self,
+        execution: &Cancellation,
+        affected_index_paths: Option<&[String]>,
+        run: impl FnOnce(&zess_git::Repository) -> Result<T>,
+    ) -> Result<crate::GitWrite<T>> {
+        let repository = self.repository()?;
+        let pending = affected_index_paths.map(|_| self.index_writes.begin());
+        let before = pending
+            .as_ref()
+            .and_then(|_| repository.git_index_inventory(execution).ok());
+        let value = run(&repository)?;
+        let covered = before
+            .zip(affected_index_paths)
+            .and_then(|(before, affected)| {
+                repository
+                    .verify_written_index(before, affected, execution)
+                    .ok()
+            });
+        let git_worktree = repository.worktree_snapshot(execution);
+        if let (Some(pending), Some(covered), Ok(_)) = (pending, covered, &git_worktree) {
+            pending.observed(covered);
+        }
+        Ok(crate::GitWrite {
+            value,
+            git_worktree,
+            index_paths: affected_index_paths.unwrap_or_default().to_vec(),
+        })
+    }
+
     fn index_document(&self, path: &Path) -> Result<bool> {
         Ok(path.starts_with(&self.root)
             && self.filesystem.canonicalize(path)? == path
@@ -126,7 +155,7 @@ impl Workspace {
         &self,
         request: &QueryRequest,
         cancellation: &Cancellation,
-        status_progress: Option<&std::sync::mpsc::Sender<StatusProgress>>,
+        status_progress: Option<&std::sync::mpsc::Sender<GitWorktreeSnapshot>>,
     ) -> Result<QueryResult> {
         cancellation.check()?;
         let result: Result<_> = match request {
@@ -181,23 +210,28 @@ impl Workspace {
                 self.search(pattern, start.as_ref(), cancellation)
             }
             QueryRequest::Status {} => {
-                let status =
-                    self.repository()?
-                        .worktree_status(cancellation, |entries, path_warning| {
-                            if let Some(progress) = status_progress {
-                                let _ = progress.send(StatusProgress {
-                                    entries: entries.to_owned(),
-                                    path_warning: path_warning.map(str::to_owned),
-                                });
-                            }
-                            #[cfg(test)]
-                            if let Some(hook) = &self.read_hook {
-                                hook("git.status");
-                            }
-                        })?;
+                let status = self
+                    .repository()?
+                    .worktree_status(cancellation, |snapshot| {
+                        if let Some(progress) = status_progress {
+                            let _ = progress.send(snapshot.clone());
+                        }
+                        #[cfg(test)]
+                        if let Some(hook) = &self.read_hook {
+                            hook("git.status");
+                        }
+                    })?;
                 Ok(QueryResult::Status {
-                    entries: status.entries,
-                    path_warning: status.path_warning,
+                    snapshot: status.snapshot,
+                    line_count_error: status.line_count_error,
+                })
+            }
+            QueryRequest::StatusCounts { snapshot } => {
+                let status = self
+                    .repository()?
+                    .count_worktree_snapshot((**snapshot).clone(), cancellation)?;
+                Ok(QueryResult::Status {
+                    snapshot: status.snapshot,
                     line_count_error: status.line_count_error,
                 })
             }

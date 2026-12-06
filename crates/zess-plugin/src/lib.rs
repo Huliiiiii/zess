@@ -20,21 +20,33 @@ pub use registry::{BufferBackend, ModeRegistration, Registry};
 
 mod buffer;
 pub use buffer::{
-    ItemNavigation, ItemSelection, ItemSelectionSource, ItemSourceRevision, OperationCompletion,
-    OperationResult, OutlineSymbol, PageCachePolicy, PluginContext, PluginInput, PluginOutput,
-    QueryWatch, SelectionChange, SymbolSourceFingerprint, TextContext,
+    GitFilePage, ItemFilterDomain, ItemNavigation, ItemSelection, ItemSelectionSource,
+    ItemSourceRevision, OperationCompletion, OperationResult, OutlineSymbol, PageCachePolicy,
+    PluginContext, PluginInput, PluginOutput, QueryChanges, QueryWatch, ResourceArgument,
+    SelectionChange, SymbolSourceFingerprint, TextContext,
 };
+
+mod outline;
+pub use outline::{OUTLINE, OutlineAction, outline_rows};
 
 mod file_tree;
 pub use file_tree::{
-    FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, FileTreeRow, compare_file_paths,
-    file_tree_parent, set_file_tree_expanded,
+    FileBadge, FileBadges, FileEdit, FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing,
+    FileTreeRow, PathFilter, WorkspaceFileEntry, WorkspaceFileTree, compare_file_paths,
+    file_tree_parent, project_match_ranges, set_file_tree_expanded, workspace_file_row,
+    write_workspace_file_row,
 };
+
+pub mod git_tree;
+
+mod workspace_search;
+pub use workspace_search::{SearchCursor, SearchMatch, SearchPage, SearchPageUpdate};
 
 mod host;
 pub use host::{
-    FileSnapshot, HostRequest, Navigation, PageNavigationSource, PreviewArea, PreviewContent,
-    PreviewLayout, PreviewPane, SnapshotId, SnapshotPresentation, validate_register_write,
+    FileSnapshot, HostRequest, MiniBufferMode, Navigation, PageNavigationSource, PreviewArea,
+    PreviewContent, PreviewLayout, PreviewPane, SnapshotId, SnapshotPresentation,
+    validate_register_write,
 };
 
 mod options;
@@ -69,6 +81,10 @@ use anyhow::Result;
 /// A buffer backend owns its model and view-local plugin state. The host owns
 /// selection, layout and rendering, for both native and scripted backends.
 pub trait BufferPlugin {
+    fn item_filter_domain(&self) -> ItemFilterDomain {
+        ItemFilterDomain::Text
+    }
+
     /// Declares how the host can cache this buffer's rows across projections.
     fn page_cache_policy(&self) -> PageCachePolicy {
         PageCachePolicy::Rows
@@ -76,7 +92,7 @@ pub trait BufferPlugin {
 
     /// A refresh rebuilds the page's cacheable rows and preview for the current input.
     fn rebuilds_page_projection(&self) -> bool {
-        self.page_cache_policy() == PageCachePolicy::FileTree
+        self.page_cache_policy().uses_file_tree()
     }
 
     fn validate_view_options(&self, _options: &serde_json::Value) -> Result<()> {

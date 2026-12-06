@@ -10,7 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use zess_plugin::{CommandImplementation, HostRequest, PluginRegistrar, Registry};
+use zess_plugin::{CommandImplementation, PluginRegistrar, Registry};
 use zess_protocol::{
     BufferKind, BufferSummary, ClientWorkspace, CommandAction, CommandOutcome, CommandTarget,
     OperationResult, ProtocolMismatch, RequestId, Retriable, SessionId, SessionSnapshot, ViewArea,
@@ -614,8 +614,8 @@ fn session_manager_accepts_quit_and_keeps_ordinary_keys_local() {
     };
     run_client(
         Box::new(ScriptedFactory(VecDeque::from([stream]))),
-        "client".into(),
-        Vec::new(),
+        "client",
+        &[],
         &mut terminal,
         &mut UnusedClipboard,
         Some(&ScriptedSessionMenu::default()),
@@ -829,8 +829,8 @@ fn a_large_snapshot_can_finish_attaching_while_data_keeps_arriving() {
     };
     run_client(
         Box::new(ScriptedFactory(VecDeque::from([stream]))),
-        "client".into(),
-        Vec::new(),
+        "client",
+        &[],
         &mut terminal,
         &mut UnusedClipboard,
         None,
@@ -995,8 +995,8 @@ fn quitting_the_last_pane_exits_with_a_clean_hidden_buffer() {
     };
     run_client(
         Box::new(factory),
-        "client".into(),
-        Vec::new(),
+        "client",
+        &[],
         &mut terminal,
         &mut UnusedClipboard,
         None,
@@ -1056,8 +1056,8 @@ fn an_unknown_workspace_action_is_submitted_again() {
     };
     run_client(
         Box::new(factory),
-        "client".into(),
-        Vec::new(),
+        "client",
+        &[],
         &mut terminal,
         &mut UnusedClipboard,
         None,
@@ -1136,8 +1136,8 @@ fn resynchronization_restores_the_workspace_before_quitting() {
     };
     run_client(
         Box::new(factory),
-        "client".into(),
-        Vec::new(),
+        "client",
+        &[],
         &mut terminal,
         &mut UnusedClipboard,
         None,

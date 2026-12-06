@@ -5,7 +5,9 @@ use zess_filter::Filter;
 use zess_platform::{WalkExcludes, WalkOptions};
 
 use crate::jobs::Cancellation;
-use crate::query::{QueryResult, SearchCursor, SearchMatch};
+use zess_plugin::{SearchCursor, SearchMatch};
+
+use crate::query::QueryResult;
 use crate::workspace::Workspace;
 
 const PAGE_SIZE: usize = 1000;
@@ -107,7 +109,7 @@ impl Workspace {
                 if line >= first_line && next.is_none() && filter.is_match(text) {
                     if matches.len() == PAGE_SIZE {
                         next = Some(SearchCursor {
-                            path: relative.to_owned(),
+                            path: relative_text.to_owned(),
                             line,
                         });
                     } else {

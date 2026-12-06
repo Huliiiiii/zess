@@ -4,7 +4,7 @@ use super::pages::{
 };
 use super::*;
 use zess_plugin::{DiffEdge, DiffSelectionCommand};
-use zess_services::{QueryRequest, QueryResult};
+use zess_services::{QueryRequest, QueryResult, QueryTask};
 use zess_ui::{HalfPageScroll, ScrollDirection};
 
 enum SourceLine {
@@ -27,7 +27,7 @@ pub(super) struct PendingDiffSource {
     operation_id: Option<String>,
     origin: ViewId,
     buffer: BufferId,
-    handle: u64,
+    task: QueryTask,
     presentation: SnapshotPresentation,
     line: usize,
 }
@@ -834,7 +834,12 @@ impl Session {
         Ok(target)
     }
 
-    pub(super) fn open_browser_source(&mut self, source: ViewId, argument: Value) -> Result<()> {
+    pub(super) fn open_browser_source(
+        &mut self,
+        source: ViewId,
+        path: &str,
+        line: usize,
+    ) -> Result<()> {
         self.focus_view(source)?;
         if !matches!(
             &self.buffers[&self.client_state.views[&source].location.buffer],
@@ -842,11 +847,6 @@ impl Session {
         ) {
             bail!("command requires an item browser");
         }
-        let path = argument
-            .get("path")
-            .and_then(Value::as_str)
-            .context("browser.open-source requires a path")?;
-        let line = argument.get("line").and_then(Value::as_u64).unwrap_or(0) as usize;
         let buffer = self.load_plugin_file(path)?;
         self.switch_buffer(buffer)?;
         self.buffers
@@ -858,7 +858,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn move_preview(&mut self, origin: ViewId, direction: ViewDirection) -> Result<()> {
+    pub(super) fn move_preview(&mut self, origin: ViewId, direction: ViewDirection) {
         if let Some(RenderTarget::Surface { page, slot }) = self.active_preview(origin) {
             let (horizontal, vertical) = match direction {
                 ViewDirection::Left => (-1, 0),
@@ -867,17 +867,17 @@ impl Session {
                 ViewDirection::Down => (0, 1),
             };
             self.scroll_surface(page, &slot, horizontal, vertical);
-            return Ok(());
+            return;
         }
         let target = if self.buffers[&self.client_state.views[&origin].location.buffer].is_preview()
         {
             origin
         } else {
             let Some(target) = self.preview_target(origin) else {
-                return Ok(());
+                return;
             };
             if !self.client_state.views.contains_key(&target) {
-                return Ok(());
+                return;
             }
             target
         };
@@ -933,7 +933,6 @@ impl Session {
             }
             _ => {}
         }
-        Ok(())
     }
 
     pub(super) fn scroll_surface(
@@ -994,13 +993,13 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn begin_diff_search(&mut self, forward: bool) -> Result<()> {
+    pub(super) fn begin_diff_search(&mut self, forward: bool) {
         let view = &self.client_state.views[&self.client_state.focus];
         if !matches!(
             self.buffers[&view.location.buffer],
             Buffer::PreviewDiff { .. }
         ) {
-            return Ok(());
+            return;
         }
         self.client_state.prompt = Some(Prompt {
             kind: PromptKind::DiffSearch(diff::Search {
@@ -1019,7 +1018,6 @@ impl Session {
             cursor: 0,
             error: None,
         });
-        Ok(())
     }
 
     pub(super) fn search_diff(&mut self, origin: ViewId, forward: bool) -> Result<()> {
@@ -1280,7 +1278,7 @@ impl Session {
             },
             SourceLine::Commit { commit, path, line } => {
                 self.cancel_diff_source(None);
-                let handle = self
+                let task = self
                     .services
                     .borrow_mut()
                     .start_query(QueryRequest::Blob { commit, path })?;
@@ -1288,7 +1286,7 @@ impl Session {
                     operation_id: self.client_state.current_operation.clone(),
                     origin,
                     buffer: self.client_state.views[&origin].location.buffer,
-                    handle,
+                    task,
                     presentation,
                     line,
                 });
@@ -1320,21 +1318,19 @@ impl Session {
             .as_ref()
             .is_some_and(|pending| origin.is_none_or(|origin| pending.origin == origin))
             && let Some(pending) = self.client_state.pending_diff_source.take()
+            && let Some(operation_id) = pending.operation_id
         {
-            self.services.borrow_mut().cancel_query(pending.handle);
-            if let Some(operation_id) = pending.operation_id {
-                self.finish_operation(
-                    operation_id,
-                    zess_protocol::CommandOutcome::Failed {
-                        error: zess_error::ErrorReport::message("operation cancelled"),
-                    },
-                );
-            }
+            self.finish_operation(
+                operation_id,
+                zess_protocol::CommandOutcome::Failed {
+                    error: zess_error::ErrorReport::message("operation cancelled"),
+                },
+            );
         }
     }
 
     pub(super) fn poll_diff_source(&mut self) -> bool {
-        let Some(pending) = &self.client_state.pending_diff_source else {
+        let Some(pending) = &mut self.client_state.pending_diff_source else {
             return false;
         };
         if self.client_state.focus != pending.origin
@@ -1347,7 +1343,7 @@ impl Session {
             self.cancel_diff_source(None);
             return false;
         }
-        let result = self.services.borrow_mut().poll_query(pending.handle);
+        let result = self.services.borrow_mut().poll_query(&mut pending.task);
         let result = match result {
             Ok(zess_services::QueryPoll::Pending) => return false,
             Ok(zess_services::QueryPoll::Ready(result)) => result,
@@ -1455,8 +1451,7 @@ impl Session {
             self.buffers[&self.client_state.views[&source].location.buffer],
             Buffer::Data { .. } | Buffer::Items { .. }
         ) {
-            self.focus_view(source)?;
-            return self.open_browser_source(source, json!({"path":path, "line":line}));
+            return self.open_browser_source(source, &path, line);
         }
         self.request(origin, HostRequest::OpenFile { path, line })
     }

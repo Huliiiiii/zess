@@ -21,7 +21,8 @@ use zess_plugin::{
     PluginRegistrar, Registry,
 };
 use zess_plugin::{
-    BufferId, EditorOptions, HostRequest, PageCachePolicy, PluginInput, PluginOutput, ViewId,
+    BufferId, EditorOptions, HostRequest, ItemFilterDomain, PageCachePolicy, PluginInput,
+    PluginOutput, ViewId,
 };
 pub use zess_plugin::{
     BufferKindId, IdentityRegistry, KeyResolution, KeyScopeId, KeyState, ModeId, ModeRegistration,
@@ -85,6 +86,21 @@ pub enum CommandOutput {
     Value(Value),
 }
 
+enum ScriptOutput {
+    Request(HostRequest),
+    Value(Value),
+}
+
+impl ScriptOutput {
+    fn decode(value: &SteelVal) -> steel::rvals::Result<Self> {
+        if let Ok(request) = bridge::Request::from_steelval(value) {
+            return Ok(Self::Request(request.0));
+        }
+        let Json(value) = Json::from_steelval(value)?;
+        Ok(serde_json::from_value(value.clone()).map_or(Self::Value(value), Self::Request))
+    }
+}
+
 struct ScriptView {
     value: steel::RootedSteelVal,
     memories: BTreeMap<ModeId, steel::RootedSteelVal>,
@@ -135,6 +151,8 @@ impl ScriptRuntime {
         Self::with_identities_and_filesystem(host, identities, Arc::new(NativeFileSystem))
     }
 
+    /// Uses `filesystem` for configuration reads and module preloading.
+    /// Steel resolves imports through the host filesystem.
     pub fn with_identities_and_filesystem(
         host: impl Fn(String, Value) -> Value + 'static,
         identities: IdentityRegistry,
@@ -343,7 +361,7 @@ impl ScriptRuntime {
                 )
             })?;
         let handler = match backend {
-            BufferBackend::External(handler) => handler,
+            BufferBackend::External(handler) | BufferBackend::Outline(handler) => handler,
             BufferBackend::Native(backend) => return backend.borrow_mut().update(input),
         };
         let mode = self.identities().mode_name(input.mode).to_string();
@@ -422,6 +440,13 @@ impl ScriptRuntime {
             self.registry.borrow().plugins.buffer_backend(kind),
             Some(BufferBackend::Native(_))
         )
+    }
+
+    pub fn item_filter_domain(&self, kind: &str) -> ItemFilterDomain {
+        match self.registry.borrow().plugins.buffer_backend(kind) {
+            Some(BufferBackend::Native(backend)) => backend.borrow().item_filter_domain(),
+            _ => ItemFilterDomain::default(),
+        }
     }
 
     pub fn page_cache_policy(&self, kind: &str) -> PageCachePolicy {
@@ -563,6 +588,12 @@ impl ScriptRuntime {
                 name,
                 argument: argument.clone(),
             }),
+            CommandImplementation::OpenOutline => {
+                Ok(CommandOutput::Request(HostRequest::OpenBuffer {
+                    kind: zess_plugin::OUTLINE.into(),
+                    argument: argument.clone(),
+                }))
+            }
             CommandImplementation::Request(request) => Ok(CommandOutput::Request(request)),
             CommandImplementation::External(handler) => {
                 let argument = Json(argument.clone())
@@ -572,18 +603,12 @@ impl ScriptRuntime {
                     .engine
                     .call_function_with_args(handler.function, vec![argument])
                     .map_err(|error| self.source_error(error, None))?;
-                if let Ok(request) = bridge::Request::from_steelval(&value) {
-                    Ok(CommandOutput::Request(request.0))
-                } else {
-                    let value = Json::from_steelval(&value)
-                        .with_context(|| format!("decode result of script command {name}"))?
-                        .0;
-                    if let Ok(request) = serde_json::from_value(value.clone()) {
-                        Ok(CommandOutput::Request(request))
-                    } else {
-                        Ok(CommandOutput::Value(value))
-                    }
-                }
+                let result = ScriptOutput::decode(&value)
+                    .with_context(|| format!("decode result of script command {name}"))?;
+                Ok(match result {
+                    ScriptOutput::Request(request) => CommandOutput::Request(request),
+                    ScriptOutput::Value(value) => CommandOutput::Value(value),
+                })
             }
             CommandImplementation::BufferEvent { kind, event } => {
                 Ok(CommandOutput::Request(HostRequest::BufferEvent {
@@ -621,16 +646,36 @@ impl ScriptRuntime {
 
     pub fn event(&mut self, name: &str, argument: &Value) -> Result<Value> {
         let handler = self
-            .registry
-            .borrow()
-            .plugins
-            .events
-            .get(name)
-            .cloned()
+            .event_handler(name)
             .ok_or_else(|| anyhow!("unknown event: {name}"))?;
 
-        self.call(handler, argument)
-            .with_context(|| format!("event {name}"))
+        (|| {
+            let result = self.call_event(handler, argument)?;
+            Json::from_steelval(&result)
+                .map(|value| value.0)
+                .map_err(|error| self.source_error(error, None))
+        })()
+        .with_context(|| format!("event {name}"))
+    }
+
+    pub fn event_effect(&mut self, name: &str, argument: &Value) -> Result<Option<HostRequest>> {
+        let Some(handler) = self.event_handler(name) else {
+            return Ok(None);
+        };
+        (|| -> Result<_> {
+            let result = self.call_event(handler, argument)?;
+            let result =
+                ScriptOutput::decode(&result).map_err(|error| self.source_error(error, None))?;
+            Ok(match result {
+                ScriptOutput::Request(request) => Some(request),
+                ScriptOutput::Value(_) => None,
+            })
+        })()
+        .with_context(|| format!("event {name}"))
+    }
+
+    fn event_handler(&self, name: &str) -> Option<Handler> {
+        self.registry.borrow().plugins.events.get(name).cloned()
     }
 
     pub fn has_event(&self, name: &str) -> bool {
@@ -745,16 +790,10 @@ impl ScriptRuntime {
         .with_context(|| format!("statusline {name}"))
     }
 
-    fn call(&mut self, handler: Handler, argument: &Value) -> Result<Value> {
+    fn call_event(&mut self, handler: Handler, argument: &Value) -> Result<SteelVal> {
         let argument = Json(argument.clone()).into_steelval()?;
-        let result = self
-            .engine
-            .call_function_with_args(handler.function, vec![argument]);
-
-        let result = result.map_err(|error| self.source_error(error, None))?;
-
-        Json::from_steelval(&result)
-            .map(|value| value.0)
+        self.engine
+            .call_function_with_args(handler.function, vec![argument])
             .map_err(|error| self.source_error(error, None))
     }
 

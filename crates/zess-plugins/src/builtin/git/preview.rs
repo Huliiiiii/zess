@@ -91,7 +91,7 @@ impl PreviewUpdate<'_> {
         } = self;
         let event = *event;
         let Some((item_id, item)) =
-            primary.and_then(|id| view.tree.projection.item_path(id).map(|item| (id, item)))
+            primary.and_then(|id| view.tree.item_path(id).map(|item| (id, item)))
         else {
             if matches!(view.diff_refresh, DiffRefresh::WaitingForStatus { .. }) {
                 for browser in &mut view.diffs {
@@ -108,13 +108,7 @@ impl PreviewUpdate<'_> {
             (DiffSide::Unstaged, "Unstaged"),
             (DiffSide::Staged, "Staged"),
         ]
-        .map(|(side, header)| {
-            (
-                side,
-                header,
-                view.tree.projection.file_targets(item_id, Some(side)),
-            )
-        });
+        .map(|(side, header)| (side, header, view.tree.file_targets(item_id, Some(side))));
         let [(_, _, unstaged), (_, _, staged)] = &sides;
         let shared_file_header = matches!(
             (unstaged.as_slice(), staged.as_slice()),
@@ -136,6 +130,23 @@ impl PreviewUpdate<'_> {
                 continue;
             }
             let visible = !files.is_empty();
+            let written_paths = match &output.git_worktree {
+                Some(zess_git::GitWorktreeUpdate::Delta(delta))
+                    if !delta.changed_comparisons.is_empty() =>
+                {
+                    Some(delta.changed_comparisons.as_slice())
+                }
+                _ => None,
+            };
+            let touched = written_paths.is_some_and(|paths| {
+                files.iter().any(|file| {
+                    paths.contains(&file.path)
+                        || file
+                            .original_path
+                            .as_ref()
+                            .is_some_and(|original| paths.contains(original))
+                })
+            });
             let query = visible.then(|| PreviewQuery {
                 request: QueryRequest::DiffFiles {
                     source: DiffSource::Changes { side },
@@ -152,7 +163,7 @@ impl PreviewUpdate<'_> {
                 },
                 path: path.into(),
             });
-            if refresh_diffs {
+            if touched || (refresh_diffs && written_paths.is_none()) {
                 browser.invalidate(query.clone());
             }
             if let Some(pane) = browser.pane(
@@ -234,7 +245,7 @@ impl PreviewUpdate<'_> {
             ..
         } = self;
         let Some((id, item)) =
-            primary.and_then(|id| view.tree.projection.item_path(id).map(|item| (id, item)))
+            primary.and_then(|id| view.tree.item_path(id).map(|item| (id, item)))
         else {
             return self.empty();
         };
@@ -244,7 +255,7 @@ impl PreviewUpdate<'_> {
                 source: DiffSource::Commit {
                     commit: model.commit.clone(),
                 },
-                files: view.tree.projection.file_targets(id, None),
+                files: view.tree.file_targets(id, None),
                 render: DiffRenderOptions {
                     file_header: options.diff_file_header,
                     width: input
@@ -330,7 +341,7 @@ impl PreviewUpdate<'_> {
             && event != Event::ViewLeaving
             && view.load.is_none()
             && matches!(model.mutation, MutationState::Idle { .. })
-            && matches!(model.result, LoadResult::Ready);
+            && matches!(model.result, LoadResult::Ready | LoadResult::Partial);
         if refresh_diffs {
             let DiffRefresh::WaitingForStatus { epoch, focus } =
                 std::mem::take(&mut view.diff_refresh)

@@ -1,4 +1,9 @@
-use std::{collections::HashMap, ops::Range, time::Instant};
+use std::{
+    collections::HashMap,
+    fmt::{self, Write as _},
+    ops::Range,
+    time::Instant,
+};
 
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -15,7 +20,7 @@ use crate::{
     ClickTracker, ConnectionFactory, ConnectionPage, EVENT_POLL_INTERVAL, TerminalIo,
     editor::{
         ClientEditor, ClientInput, KeyContext, PromptEvent,
-        filter::{FilterEdit, FilterTarget},
+        filter::{FilterExit, FilterTarget},
     },
     encode_key,
     pages::{ItemAnchors, PageMouseHit, Pages},
@@ -192,7 +197,7 @@ struct SessionList {
     rows: Vec<SessionMenuEntry>,
     width: usize,
     filter: Filter,
-    filter_anchors: Option<ItemAnchors>,
+    filter_checkpoint: Option<(Filter, ItemAnchors)>,
 }
 
 impl SessionList {
@@ -202,7 +207,7 @@ impl SessionList {
             rows: Vec::new(),
             width: 0,
             filter: Filter::default(),
-            filter_anchors: None,
+            filter_checkpoint: None,
         }
     }
 
@@ -300,33 +305,32 @@ impl SessionList {
 }
 
 impl FilterTarget for SessionList {
-    fn filter_case(&self) -> Case {
-        Case::Insensitive
-    }
-
     fn begin_filter(&mut self) -> Query {
-        self.filter_anchors = Some(self.pages.item_anchors());
+        self.filter_checkpoint = Some((self.filter.clone(), self.pages.item_anchors()));
         self.filter.query().clone()
     }
 
-    fn set_filter(&mut self, filter: Filter) {
-        self.filter = filter;
+    fn set_filter(&mut self, query: &Query) -> Result<()> {
+        if query == self.filter.query() {
+            return Ok(());
+        }
+        self.filter = Filter::compile(query, Case::Insensitive)?;
         self.publish(None);
+        Ok(())
     }
 
-    fn finish_filter(&mut self, restore: Option<Filter>) {
-        let anchors = self.filter_anchors.take();
-        if let Some(filter) = restore {
-            self.set_filter(filter);
-            if let Some(anchors) = anchors {
-                self.pages.restore_item_anchors(anchors);
-            }
+    fn finish_filter(&mut self, exit: FilterExit) {
+        let checkpoint = self.filter_checkpoint.take();
+        if let (FilterExit::Cancel, Some((filter, anchors))) = (exit, checkpoint) {
+            self.filter = filter;
+            self.publish(None);
+            self.pages.restore_item_anchors(anchors);
         }
     }
 }
 
 enum Prompt {
-    Filter(FilterEdit),
+    Filter,
     Operation { confirm: bool },
 }
 
@@ -399,25 +403,32 @@ impl SessionManagerLayer {
             None if self.list.rows.is_empty() => (CREATE, "create"),
             None => (FILTER, "edit filter"),
         };
-        let mut append = |text: &str| {
+        let mut append = |text: fmt::Arguments<'_>| {
             if status.is_empty() {
-                status.push_str(text);
-            } else if status.width() + 2 + text.width() <= self.list.width {
-                status.push_str("  ");
-                status.push_str(text);
+                status.write_fmt(text).unwrap();
+                return;
+            }
+
+            let width = status.width();
+            let end = status.len();
+            status.push_str("  ");
+            let start = status.len();
+            status.write_fmt(text).unwrap();
+            if width + 2 + status[start..].width() > self.list.width {
+                status.truncate(end);
             }
         };
         if let Some(key) = self.editor.command_key(&context, command) {
-            append(&format!("{key} {label}"));
+            append(format_args!("{key} {label}"));
         }
         if !self.list.filter.is_empty() {
-            append(&format!("Filter: {}", self.list.filter.query().text));
+            append(format_args!("Filter: {}", self.list.filter.query().text));
         }
         if command != FILTER
             && !self.list.rows.is_empty()
             && let Some(key) = self.editor.command_key(&context, FILTER)
         {
-            append(&format!("{key} filter"));
+            append(format_args!("{key} filter"));
         }
         status
     }
@@ -479,7 +490,7 @@ impl SessionManagerLayer {
         {
             self.prompt = Some(Prompt::Operation { confirm });
             self.editor
-                .open_prompt(label, text, vec!["global".into()], None);
+                .open_prompt(label, text, &["global".into()], None);
             return Ok(SessionMenuAction::Continue);
         }
         Ok(action)
@@ -487,8 +498,8 @@ impl SessionManagerLayer {
 
     fn prompt_event(&mut self, event: PromptEvent) -> Result<SessionMenuAction> {
         match self.prompt.as_mut() {
-            Some(Prompt::Filter(edit)) => {
-                if self.editor.filter_prompt_event(edit, &mut self.list, event) {
+            Some(Prompt::Filter) => {
+                if self.editor.filter_prompt_event(&mut self.list, event) {
                     self.prompt = None;
                 }
             }
@@ -520,9 +531,9 @@ impl SessionManagerLayer {
         let command = match name {
             "quit" if typed => return Ok(SessionMenuAction::Close),
             FILTER => {
-                let edit = FilterEdit::begin(&mut self.list);
-                self.editor.open_filter_prompt(&edit);
-                self.prompt = Some(Prompt::Filter(edit));
+                let query = self.list.begin_filter();
+                self.editor.open_filter_prompt(query);
+                self.prompt = Some(Prompt::Filter);
                 return Ok(SessionMenuAction::Continue);
             }
             OPEN | "session-manager.attach" => SessionMenuCommand::Attach,

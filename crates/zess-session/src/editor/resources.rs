@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::{PageCachePolicy, PluginOutput};
+use zess_plugin::{PageCachePolicy, PluginOutput, SymbolSourceFingerprint};
 use zess_protocol::resource::{
     FilterKind, PageCacheEntry, PageCommandInput, PageDocument, PageId, PageInput, PageMetadata,
     PageSource, PageSplit, ResourceCacheInvalidation, ResourceEvent, ResourceRequest,
@@ -7,6 +7,7 @@ use zess_protocol::resource::{
 };
 
 use super::files::FileWatch;
+use zess_services::QueryTask;
 
 mod cache;
 mod documents;
@@ -27,7 +28,10 @@ const fn page_query(kind: FilterKind, text: String) -> Query {
 
 enum WorktreeSource {
     LiveDiff,
-    GitComparison(zess_git::DiffTarget),
+    GitComparison {
+        target: zess_git::DiffTarget,
+        symbol: Option<SymbolSourceFingerprint>,
+    },
 }
 
 enum WorktreeRead {
@@ -49,14 +53,29 @@ enum PendingSourceTarget {
     },
     StagedComparison {
         target: zess_git::DiffTarget,
+        symbol: Option<SymbolSourceFingerprint>,
     },
 }
 
 struct PendingSource {
-    handle: u64,
+    task: QueryTask,
     generation: u64,
     line: usize,
     target: PendingSourceTarget,
+}
+
+enum SourceNavigation {
+    Reading(PendingSource),
+    ValidatingSymbol(symbol_navigation::SymbolValidation),
+}
+
+impl SourceNavigation {
+    fn temporary_document(self) -> Option<u64> {
+        match self {
+            Self::Reading(_) => None,
+            Self::ValidatingSymbol(validation) => validation.temporary_document(),
+        }
+    }
 }
 
 struct Subscription {
@@ -72,9 +91,15 @@ struct Subscription {
     options: serde_json::Map<String, Value>,
     watches: Vec<(QueryWatch, Observation)>,
     wake_at: Option<Instant>,
-    pending_source: Option<PendingSource>,
-    pending_symbol: Option<symbol_navigation::SymbolNavigation>,
+    git_worktree: Option<(zess_git::GitStatusRevision, zess_git::GitLineCountPhase)>,
+    files_git: Option<FileGitPublication>,
+    source_navigation: Option<SourceNavigation>,
     patches: patches::PublishedPatches,
+}
+
+#[derive(Default)]
+struct FileGitPublication {
+    previous: Option<Arc<zess_git::GitWorktreeSnapshot>>,
 }
 
 impl Subscription {
@@ -87,6 +112,7 @@ impl Subscription {
             view_id: self.view,
             buffer_id: self.buffer,
             options,
+            item_filter_domain: runtime.item_filter_domain(self.source.kind.as_str()),
             cache_policy: runtime.page_cache_policy(self.source.kind.as_str()),
         }
     }
@@ -269,15 +295,12 @@ impl Session {
             false
         });
         unpublished.extend(
-            page.pending_symbol
+            page.source_navigation
                 .take()
-                .and_then(|pending| pending.temporary_document()),
+                .and_then(SourceNavigation::temporary_document),
         );
         for buffer in unpublished {
             let _ = self.close_page_document(buffer, false);
-        }
-        if let Some(pending) = page.pending_source.take() {
-            self.services.borrow_mut().cancel_query(pending.handle);
         }
         page.wake_at = None;
         page.watches.clear();
@@ -584,8 +607,9 @@ impl Session {
                         options,
                         watches: Vec::new(),
                         wake_at: None,
-                        pending_source: None,
-                        pending_symbol: None,
+                        git_worktree: None,
+                        files_git: None,
+                        source_navigation: None,
                         patches: patches::PublishedPatches::default(),
                     },
                     event,
@@ -606,6 +630,9 @@ impl Session {
     ) -> Result<ResourceUpdate> {
         let page = self.client_state.resources.active.get_mut(&id).unwrap();
         let generation = page.input.generation;
+        if let Some(snapshot) = &output.git_worktree {
+            page.git_worktree = Some(snapshot.position());
+        }
         let document_scoped = page.text_source.is_some();
         if let Some(modified) = output.modified {
             self.client_state.resources.workspace_changed |= if modified {
@@ -627,15 +654,18 @@ impl Session {
                     .contains(&page.buffer),
             );
         }
-        let waiting_for_rows = output
-            .display
-            .as_ref()
-            .is_some_and(|display| display.loading && display.rows.is_empty());
+        let waiting_for_rows = output.workspace_files.is_none()
+            && output
+                .display
+                .as_ref()
+                .is_some_and(|display| display.loading && display.rows.is_empty());
         if !waiting_for_rows || page.input.selection.primary.is_none() {
             if let Some(selection) = &output.selection {
                 page.input.selection.clone_from(selection);
             }
-            if let Some(display) = &output.display {
+            if let Some(display) = &output.display
+                && output.workspace_files.is_none()
+            {
                 page.input.selection.reconcile(&display.rows);
                 if page.input.selection != *input.view_selection() || output.selection.is_some() {
                     output.selection = Some(page.input.selection.clone());
@@ -646,9 +676,9 @@ impl Session {
         }
         if page.input.selection.primary != input.view_selection().primary
             && page.source.kind.as_str() != "git-sidebar"
-            && let Some(pending) = page.pending_source.take()
         {
-            self.services.borrow_mut().cancel_query(pending.handle);
+            page.source_navigation
+                .take_if(|pending| matches!(pending, SourceNavigation::Reading(_)));
         }
         if let Some(watches) = output.watches.take() {
             Self::observe_queries(&mut self.services.borrow_mut(), &mut page.watches, watches)?;
@@ -675,7 +705,12 @@ impl Session {
                 _ => requests.push(request),
             }
         }
-        let metadata = Some(page.metadata(runtime, input.options));
+        let metadata = page.metadata(runtime, input.options);
+        if metadata.cache_policy == PageCachePolicy::WorkspaceFiles {
+            page.files_git.get_or_insert_default();
+        } else {
+            page.files_git = None;
+        }
         let mut document = None;
         for request in requests {
             match self.page_document_request(request)? {
@@ -709,7 +744,7 @@ impl Session {
             document_scoped,
             output,
             cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-            metadata,
+            metadata: Some(metadata),
             patch_revision,
             document,
         })
@@ -723,7 +758,7 @@ impl Session {
         &mut self,
         id: u64,
         event: &str,
-        argument: Value,
+        argument: impl Into<PluginArgument>,
         command: Option<&PageCommandInput>,
         prompt_query: Option<Query>,
         dispatch: ResourceDispatch,
@@ -761,6 +796,7 @@ impl Session {
             return Ok(());
         }
         let options = page.effective_options(runtime);
+        let (argument, query_changes, resource_argument) = argument.into().into_input();
         let mut input = PluginInput {
             buffer_id: page.buffer,
             view_id: page.view,
@@ -774,6 +810,8 @@ impl Session {
             }),
             event: event.into(),
             argument,
+            query_changes,
+            resource_argument,
             query: prompt_query
                 .or_else(|| {
                     page.input
@@ -813,6 +851,7 @@ impl Session {
             && self.client_state.git_patch.is_none()
             && output.pending_operations.is_empty()
             && output.completed_operations.is_empty()
+            && output.git_worktree.is_none()
             && command_error.is_none()
             && output.modified.is_none_or(|modified| {
                 modified
@@ -945,7 +984,7 @@ impl Session {
                 );
                 if matches!(event.as_str(), "left" | "right" | "toggle")
                     && self.scripts.as_ref().is_some_and(|runtime| {
-                        runtime.page_cache_policy(kind.as_str()) == PageCachePolicy::FileTree
+                        runtime.page_cache_policy(kind.as_str()).uses_file_tree()
                     })
                 {
                     let page = self
@@ -1061,6 +1100,32 @@ impl Session {
 
     pub(crate) fn handle_resource(&mut self, request: ResourceRequest) {
         let (id, generation, result) = match request {
+            ResourceRequest::GitWorktree { subscription_id } => {
+                if let Some(page) = self.client_state.resources.active.get(&subscription_id)
+                    && let Some(snapshot) = self.services.borrow().git_worktree()
+                {
+                    self.client_state
+                        .resources
+                        .updates
+                        .push(ResourcePublication::ordered(ResourceUpdate {
+                            subscription_id,
+                            generation: page.input.generation,
+                            kind: ResourceUpdateKind::Page,
+                            document_scoped: false,
+                            cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                            metadata: None,
+                            patch_revision: None,
+                            document: None,
+                            output: PluginOutput {
+                                git_worktree: Some(zess_git::GitWorktreeUpdate::Snapshot(
+                                    (**snapshot).clone(),
+                                )),
+                                ..PluginOutput::default()
+                            },
+                        }));
+                }
+                return;
+            }
             ResourceRequest::ProjectSymbols {
                 subscription_id,
                 targets,
@@ -1108,12 +1173,9 @@ impl Session {
                             ResourceEvent::OpenGitComparison { .. }
                                 | ResourceEvent::OpenGitSymbol { .. }
                         )) {
-                    if let Some(pending) = page.pending_source.take() {
-                        self.services.borrow_mut().cancel_query(pending.handle);
-                    }
-                    page.pending_symbol
+                    page.source_navigation
                         .take()
-                        .and_then(|pending| pending.temporary_document())
+                        .and_then(SourceNavigation::temporary_document)
                 } else {
                     None
                 };
@@ -1156,18 +1218,19 @@ impl Session {
                             .borrow_mut()
                             .start_query(zess_services::QueryRequest::Blob { commit, path });
                         match result {
-                            Ok(handle) => {
+                            Ok(task) => {
                                 self.client_state
                                     .resources
                                     .active
                                     .get_mut(&subscription_id)
                                     .unwrap()
-                                    .pending_source = Some(PendingSource {
-                                    handle,
-                                    generation,
-                                    line,
-                                    target: PendingSourceTarget::Commit { fullscreen },
-                                })
+                                    .source_navigation =
+                                    Some(SourceNavigation::Reading(PendingSource {
+                                        task,
+                                        generation,
+                                        line,
+                                        target: PendingSourceTarget::Commit { fullscreen },
+                                    }));
                             }
                             Err(error) => self.publish_source_navigation(
                                 subscription_id,
@@ -1186,7 +1249,7 @@ impl Session {
                                     .active
                                     .get_mut(&subscription_id)
                                     .unwrap()
-                                    .pending_source = Some(pending)
+                                    .source_navigation = Some(SourceNavigation::Reading(pending));
                             }
                             Err(error) => self.publish_source_navigation(
                                 subscription_id,
@@ -1198,7 +1261,7 @@ impl Session {
                     }
                     ResourceEvent::OpenGitComparison { side, target }
                     | ResourceEvent::OpenGitSymbol { side, target, .. } => {
-                        let result = self.start_git_comparison(side, target, generation);
+                        let result = self.start_git_comparison(side, target, generation, symbol);
                         match result {
                             Ok(pending) => {
                                 let page = self
@@ -1207,14 +1270,14 @@ impl Session {
                                     .active
                                     .get_mut(&subscription_id)
                                     .unwrap();
-                                page.pending_source = Some(pending);
-                                page.pending_symbol = symbol.map(|source| {
-                                    symbol_navigation::SymbolNavigation::request(generation, source)
-                                });
+                                page.source_navigation = Some(SourceNavigation::Reading(pending));
                             }
-                            Err(error) => {
-                                self.publish_git_comparison(subscription_id, generation, Err(error))
-                            }
+                            Err(error) => self.publish_git_comparison(
+                                subscription_id,
+                                generation,
+                                None,
+                                Err(error),
+                            ),
                         }
                         return;
                     }
@@ -1223,7 +1286,15 @@ impl Session {
                         "select",
                         json!(SelectionChange {
                             navigation: Some(navigation)
-                        }),
+                        })
+                        .into(),
+                        None,
+                    ),
+                    ResourceEvent::FileDirectories { paths } => (
+                        "file_directories",
+                        PluginArgument::Resource(zess_plugin::ResourceArgument::FileDirectories(
+                            paths,
+                        )),
                         None,
                     ),
                     ResourceEvent::MiniBufferChanged {
@@ -1232,13 +1303,20 @@ impl Session {
                         query_kind,
                     } => (
                         "minibuffer_changed",
-                        json!({"purpose": purpose, "text": text}),
+                        json!({"purpose": purpose, "text": text}).into(),
                         Some(page_query(query_kind, text)),
                     ),
-                    ResourceEvent::FilterChanged => ("filter_changed", Value::Null, None),
-                    ResourceEvent::ModeChanged => ("mode_changed", Value::Null, None),
-                    ResourceEvent::Resize => ("render", Value::Null, None),
-                    ResourceEvent::Refresh => ("refresh", Value::Null, None),
+                    ResourceEvent::FilterChanged => ("filter_changed", Value::Null.into(), None),
+                    ResourceEvent::SearchNextPage { start } => (
+                        "next-page",
+                        PluginArgument::Resource(zess_plugin::ResourceArgument::SearchNextPage(
+                            start,
+                        )),
+                        None,
+                    ),
+                    ResourceEvent::ModeChanged => ("mode_changed", Value::Null.into(), None),
+                    ResourceEvent::Resize => ("render", Value::Null.into(), None),
+                    ResourceEvent::Refresh => ("refresh", Value::Null.into(), None),
                 };
                 (
                     subscription_id,
@@ -1321,8 +1399,46 @@ impl Session {
         self.client_state.resources.cache.poll();
         self.poll_page_sources();
         let now = Instant::now();
+        let services = self.services.borrow();
+        let inventory = services.git_worktree();
+        let git_worktree = inventory.map(|snapshot| (snapshot.scan, snapshot.line_counts));
         let mut events = Vec::new();
+        let mut file_badge_updates = Vec::new();
         for (&id, page) in &mut self.client_state.resources.active {
+            if let Some(publication) = &mut page.files_git
+                && let Some(snapshot) = inventory
+                && publication.previous.as_ref().is_none_or(|previous| {
+                    (previous.scan, previous.line_counts) != (snapshot.scan, snapshot.line_counts)
+                })
+                && page
+                    .watches
+                    .iter()
+                    .any(|(query, _)| *query == QueryWatch::GitStatus)
+            {
+                let update = publication
+                    .previous
+                    .as_ref()
+                    .and_then(|previous| services.git_worktree_delta(snapshot, previous))
+                    .map_or_else(
+                        || zess_git::GitWorktreeUpdate::Snapshot((**snapshot).clone()),
+                        zess_git::GitWorktreeUpdate::Delta,
+                    );
+                publication.previous = Some(Arc::clone(snapshot));
+                file_badge_updates.push(ResourcePublication::ordered(ResourceUpdate {
+                    subscription_id: id,
+                    generation: page.input.generation,
+                    kind: ResourceUpdateKind::Page,
+                    document_scoped: false,
+                    cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                    metadata: None,
+                    patch_revision: None,
+                    document: None,
+                    output: PluginOutput {
+                        git_worktree: Some(update),
+                        ..PluginOutput::default()
+                    },
+                }));
+            }
             let queries = page
                 .watches
                 .iter_mut()
@@ -1343,15 +1459,12 @@ impl Session {
                         .any(|field| field == "fs.revision")
                 });
             if refresh_fs || !queries.is_empty() {
-                events.push((
-                    id,
-                    "fs_changed",
-                    if refresh_fs {
-                        Value::Null
-                    } else {
-                        json!({"queries": queries})
-                    },
-                ));
+                let changes = if refresh_fs {
+                    QueryChanges::All
+                } else {
+                    QueryChanges::Watched(queries)
+                };
+                events.push((id, "fs_changed", PluginArgument::QueryChanges(changes)));
             }
             let mut text = page
                 .text_source
@@ -1366,14 +1479,23 @@ impl Session {
                     && (!fields.iter().any(|field| field == "text.symbols")
                         || text.as_mut().is_none_or(|text| text.poll_outline_syntax()))
                 {
-                    events.push((id, "refresh", Value::Null));
+                    events.push((id, "refresh", Value::Null.into()));
                 }
             }
-            if page.wake_at.is_some_and(|when| when <= now) {
+            if page.wake_at.is_some_and(|when| when <= now)
+                || page
+                    .git_worktree
+                    .is_some_and(|published| git_worktree != Some(published))
+            {
                 page.wake_at = None;
-                events.push((id, "tick", Value::Null));
+                events.push((id, "tick", Value::Null.into()));
             }
         }
+        drop(services);
+        self.client_state
+            .resources
+            .updates
+            .extend(file_badge_updates);
         for (id, name, argument) in events {
             if let Err(error) = self.dispatch_page_event(
                 id,
@@ -1430,7 +1552,12 @@ impl Session {
             .filter(move |publication| !suspend_projections || !publication.replaceable)
             .map(move |mut publication| {
                 let update = &mut publication.update;
-                if matches!(update.kind, ResourceUpdateKind::Page)
+                if update.output.workspace_search.is_some() {
+                    update.output.selection = None;
+                    if let Some(display) = &mut update.output.display {
+                        display.rows.clear();
+                    }
+                } else if matches!(update.kind, ResourceUpdateKind::Page)
                     && let Some(page) = self
                         .client_state
                         .resources

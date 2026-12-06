@@ -171,6 +171,7 @@ fn reconnecting_clears_the_minibuffer_for_a_cancelled_discard() {
     update.output.requests.push(HostRequest::MiniBuffer {
         purpose: "Restore working tree from index: \"note.txt\". Type yes to confirm".into(),
         text: String::new(),
+        mode: zess_plugin::MiniBufferMode::Text,
         key_scope: None,
         confirmation: Some("client:1".into()),
     });
@@ -195,6 +196,7 @@ fn reconnecting_preserves_an_ordinary_minibuffer_draft() {
     update.output.requests.push(HostRequest::MiniBuffer {
         purpose: "create".into(),
         text: String::new(),
+        mode: zess_plugin::MiniBufferMode::Text,
         key_scope: None,
         confirmation: None,
     });
@@ -340,6 +342,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
         HostRequest::MiniBuffer {
             purpose: purpose.into(),
             text: String::new(),
+            mode: zess_plugin::MiniBufferMode::Text,
             key_scope: None,
             confirmation: Some("client:1".into()),
         },
@@ -370,6 +373,7 @@ fn cancelling_a_page_minibuffer_preserves_the_filter() {
     let mut registry = Registry::<()>::default();
     registry.mode("git", "filter");
     registry.mode("files", "filter");
+    registry.mode("custom", "filter");
     for (command, key) in [("prompt.cancel", "Esc"), ("prompt.toggle-regex", "C-r")] {
         registry.register_action(
             command,
@@ -382,10 +386,12 @@ fn cancelling_a_page_minibuffer_preserves_the_filter() {
             .map("global", "prompt", vec![key.into()], Some(command.into()));
     }
 
-    for (kind, purpose, draft, query_kind) in [
-        ("git", "Type yes to confirm", "no", FilterKind::Plain),
-        ("files", "rename", "new-name", FilterKind::Plain),
-        ("files", "find", "^new-name$", FilterKind::Regex),
+    use zess_plugin::MiniBufferMode::{Query, Text};
+    for (kind, purpose, draft, mode, query_kind) in [
+        ("git", "Type yes to confirm", "no", Text, FilterKind::Plain),
+        ("files", "rename", "new-name", Text, FilterKind::Plain),
+        ("custom", "find", "^new-name$", Text, FilterKind::Plain),
+        ("files", "find", "^new-name$", Query, FilterKind::Regex),
     ] {
         let mut workbench = Workbench::default();
         workbench.set_catalog(registry.binding_catalog());
@@ -401,15 +407,15 @@ fn cancelling_a_page_minibuffer_preserves_the_filter() {
                 HostRequest::MiniBuffer {
                     purpose: purpose.into(),
                     text: String::new(),
+                    mode,
                     key_scope: None,
                     confirmation: None,
                 },
                 &state,
             )
             .unwrap();
-        if query_kind == FilterKind::Regex {
-            workbench.key("C-r", &state, 80).unwrap();
-        }
+        assert!(workbench.editor.query_kind() == mode.initial_query());
+        workbench.key("C-r", &state, 80).unwrap();
         workbench.pages.take_requests();
         workbench.paste(draft, &state).unwrap();
         let requests = workbench.pages.take_requests();
@@ -476,6 +482,7 @@ fn a_late_confirmation_preserves_an_open_command_prompt() {
     update.output.requests.push(HostRequest::MiniBuffer {
         purpose: purpose.into(),
         text: String::new(),
+        mode: zess_plugin::MiniBufferMode::Text,
         key_scope: None,
         confirmation: None,
     });
@@ -501,6 +508,7 @@ fn a_background_page_reports_its_notice_and_cancels_its_prompt() {
             HostRequest::MiniBuffer {
                 purpose: "find".into(),
                 text: "foreground query".into(),
+                mode: zess_plugin::MiniBufferMode::Query,
                 key_scope: None,
                 confirmation: None,
             },
@@ -515,6 +523,7 @@ fn a_background_page_reports_its_notice_and_cancels_its_prompt() {
         HostRequest::MiniBuffer {
             purpose: "rename".into(),
             text: "background prompt".into(),
+            mode: zess_plugin::MiniBufferMode::Text,
             key_scope: None,
             confirmation: None,
         },

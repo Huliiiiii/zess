@@ -131,8 +131,8 @@ fn a_theme_preview_uses_the_latest_session_colors_after_cancellation_or_rejectio
             commands.as_slice(),
             [(
                 RequestId(1),
-                CommandAction::Request { request: HostRequest::Action { name, argument }, .. }
-            )] if name == "theme" && argument["argument"] == "catppuccin-latte"
+                CommandAction::SetTheme { name, .. }
+            )] if name == "catppuccin-latte"
         ),
         "{commands:?}"
     );

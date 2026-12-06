@@ -110,10 +110,11 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
     )
     .unwrap();
     session.command("config-reload").unwrap();
-    let before = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}))["next_handle"]
+    let before = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    )["next_handle"]
         .as_u64()
         .unwrap();
 
@@ -143,10 +144,11 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
             assert_eq!(&diff.raw, text);
         }
     }
-    let after = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}))["next_handle"]
+    let after = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    )["next_handle"]
         .as_u64()
         .unwrap();
     assert_eq!(after, before + 1);

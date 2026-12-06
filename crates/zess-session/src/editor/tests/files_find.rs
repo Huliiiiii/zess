@@ -612,10 +612,11 @@ fn escape_restores_the_tree_and_selection() {
     session.input("f");
     type_text(&mut session, "first");
     session.input("Esc");
-    let stats = session
-        .services
-        .borrow_mut()
-        .call("service.stats", json!({}));
+    let stats = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
     assert!(
         stats["jobs"].as_u64().unwrap() <= 1,
         "only the restored preview may still be loading: {stats}"
@@ -824,11 +825,12 @@ fn closing_help_restores_find_input_and_its_original_cancellation_target() {
     type_text(&mut session, "first");
     settle(&mut session);
     session.command("help").unwrap();
-    session.execute_command("help.close", json!({})).unwrap();
+    session.execute_command("help.close", &json!({})).unwrap();
     assert_eq!(session.client_state.focus, source);
     assert_eq!(session.active_prompt().unwrap().text, "first");
-    assert!(
-        session.client_state.views[&source].location.mode == session.identities.intern_mode("find")
+    assert_eq!(
+        session.client_state.views[&source].location.mode,
+        session.identities.intern_mode("find")
     );
     assert_eq!(
         session.client_state.views[&source].item_ids(),
@@ -867,10 +869,13 @@ fn pinning_help_cancels_find_before_leaving_the_source_in_another_split() {
     session.input("f");
     type_text(&mut session, "first");
     session.command("help").unwrap();
-    session.execute_command("help.pin", json!({})).unwrap();
+    session.execute_command("help.pin", &json!({})).unwrap();
     assert!(session.client_state.help.is_none());
     assert!(session.client_state.prompt.is_none());
-    assert!(session.client_state.views[&source].location.mode == ModeId::NORMAL);
+    assert_eq!(
+        session.client_state.views[&source].location.mode,
+        ModeId::NORMAL
+    );
     session.focus_view(source).unwrap();
     settle(&mut session);
     assert_eq!(session.client_state.views[&source].item_ids(), rows);
@@ -900,7 +905,7 @@ fn changing_the_source_mode_ends_find_while_help_owns_its_input() {
         )
         .unwrap();
     assert!(session.client_state.help.is_some());
-    session.execute_command("help.close", json!({})).unwrap();
+    session.execute_command("help.close", &json!({})).unwrap();
     settle(&mut session);
     assert_eq!(session.client_state.focus, source);
     assert!(session.client_state.prompt.is_none());

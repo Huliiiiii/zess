@@ -1,89 +1,81 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
-use zess_plugin::FileSnapshot;
+use zess_plugin::{FileSnapshot, QueryWatch, SearchCursor, SearchMatch};
 
 use crate::DirectoryEntry;
 use zess_git::{
     Commit, CommitFileList, DiffSide, DiffSource, DiffTarget, GitDecoration, GitDiff, GitEntry,
+    GitWorktreeSnapshot,
 };
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SearchCursor {
-    pub(crate) path: PathBuf,
-    pub(crate) line: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "operation", content = "argument")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum QueryRequest {
-    #[serde(rename = "text.read-file")]
-    ReadFile { path: std::path::PathBuf },
-    #[serde(rename = "git.read-comparison-file")]
-    ReadComparisonFile { path: PathBuf },
-    #[serde(rename = "fs.list")]
+    ReadFile {
+        path: std::path::PathBuf,
+    },
+    ReadComparisonFile {
+        path: PathBuf,
+    },
     List {
-        #[serde(default)]
         path: String,
     },
-    #[serde(rename = "fs.preview")]
     Preview {
         path: String,
-        #[serde(default)]
         show_ignored: bool,
     },
-    #[serde(rename = "fs.search")]
     Search {
         pattern: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<SearchCursor>,
     },
-    #[serde(rename = "git.status")]
     Status {},
-    #[serde(rename = "git.decorations")]
+    StatusCounts {
+        snapshot: std::sync::Arc<GitWorktreeSnapshot>,
+    },
     GitDecorations {},
-    #[serde(rename = "git.diff")]
     Diff {
         path: String,
         original_path: Option<String>,
         side: Option<DiffSide>,
     },
-    #[serde(rename = "git.diff-files")]
     DiffFiles {
         source: DiffSource,
         files: Vec<DiffTarget>,
-        #[serde(default)]
         render: zess_git::DiffRenderOptions,
     },
-    #[serde(rename = "git.log")]
     Log {},
-    #[serde(rename = "git.commit-files")]
-    CommitFiles { commit: String },
-    #[serde(rename = "git.commit-diff")]
+    CommitFiles {
+        commit: String,
+    },
     CommitDiff {
         commit: String,
         path: String,
         original_path: Option<String>,
     },
-    #[serde(rename = "git.blob")]
-    Blob { commit: String, path: String },
-    #[serde(rename = "git.index-document")]
-    IndexDocument { path: std::path::PathBuf },
-    #[serde(rename = "git.staged-document")]
-    StagedDocument { target: DiffTarget },
+    Blob {
+        commit: String,
+        path: String,
+    },
+    IndexDocument {
+        path: std::path::PathBuf,
+    },
+    StagedDocument {
+        target: DiffTarget,
+    },
 }
 
 impl QueryRequest {
-    pub fn operation(&self) -> &'static str {
+    /// Names the query in diagnostics. Subscriptions identify the source with `QueryWatch`.
+    pub const fn operation(&self) -> &'static str {
         match self {
             Self::ReadFile { .. } => "text.read-file",
             Self::ReadComparisonFile { .. } => "git.read-comparison-file",
             Self::List { .. } => "fs.list",
             Self::Preview { .. } => "fs.preview",
             Self::Search { .. } => "fs.search",
-            Self::Status {} => "git.status",
+            Self::Status {} | Self::StatusCounts { .. } => "git.status",
             Self::GitDecorations {} => "git.decorations",
             Self::Diff { .. } => "git.diff",
             Self::DiffFiles { .. } => "git.diff-files",
@@ -96,62 +88,32 @@ impl QueryRequest {
         }
     }
 
-    /// Arguments for the dynamic host-call and watch notification boundary.
-    pub fn argument(&self) -> Value {
-        serde_json::to_value(self).expect("query fields are serializable")["argument"].clone()
-    }
-
-    pub(crate) fn from_call(operation: &str, argument: &Value) -> Result<Self> {
-        match operation {
-            "text.read-file" => anyhow::bail!("file reads require the native editor API"),
-            "git.index-document" | "git.staged-document" | "git.read-comparison-file" => {
-                anyhow::bail!("Git document comparisons require the native editor API")
-            }
-            "fs.list" => Ok(Self::List {
-                path: argument["path"].as_str().unwrap_or("").into(),
-            }),
-            "fs.preview" => Ok(Self::Preview {
-                path: crate::string(argument, "path")?.into(),
-                show_ignored: argument["show_ignored"].as_bool().unwrap_or(false),
-            }),
-            "git.status" => Ok(Self::Status {}),
-            "git.decorations" => Ok(Self::GitDecorations {}),
-            "git.diff" => Ok(Self::Diff {
-                path: crate::string(argument, "path")?.into(),
-                original_path: argument["original_path"].as_str().map(str::to_owned),
-                side: serde_json::from_value(argument["side"].clone())?,
-            }),
-            _ => Ok(serde_json::from_value(
-                json!({"operation":operation,"argument":argument}),
-            )?),
-        }
+    /// Identifies the source to observe for a native page's read.
+    pub fn watch(&self) -> Option<QueryWatch> {
+        Some(match self {
+            Self::List { path } => QueryWatch::Directory { path: path.clone() },
+            Self::Preview { path, .. } => QueryWatch::FilePreview { path: path.clone() },
+            Self::Status {} => QueryWatch::GitStatus,
+            Self::GitDecorations {} => QueryWatch::GitDecorations,
+            Self::Log {} => QueryWatch::GitLog,
+            Self::CommitFiles { commit } => QueryWatch::GitCommitFiles {
+                commit: commit.clone(),
+            },
+            Self::DiffFiles { source, files, .. } => QueryWatch::GitDiffFiles {
+                source: source.clone(),
+                files: files.clone(),
+            },
+            _ => return None,
+        })
     }
 }
 
-pub struct StatusProgress {
-    pub entries: Vec<GitEntry>,
-    pub path_warning: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SearchMatch {
-    pub path: String,
-    pub line: usize,
-    pub text: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
+#[derive(Debug)]
 pub enum FileRead {
     Missing {
-        #[serde(
-            rename = "message",
-            serialize_with = "zess_error::serialize_error_message"
-        )]
         error: anyhow::Error,
     },
     Present {
-        #[serde(skip)]
         target: std::path::PathBuf,
         text: String,
     },
@@ -170,6 +132,24 @@ pub enum IndexDocument {
     Deleted(zess_git::ComparisonContent<zess_git::IndexSnapshot>),
 }
 
+fn serialize_status_entries<S: serde::Serializer>(
+    snapshot: &GitWorktreeSnapshot,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct StatusEntries<'a> {
+        entries: &'a [GitEntry],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path_warning: Option<&'a str>,
+    }
+
+    StatusEntries {
+        entries: &snapshot.entries,
+        path_warning: snapshot.path_warning.as_deref(),
+    }
+    .serialize(serializer)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryResult {
@@ -184,8 +164,8 @@ pub enum QueryResult {
         text: String,
         truncated: bool,
     },
+    #[serde(skip)]
     FileRead {
-        #[serde(flatten)]
         file: FileRead,
     },
     #[serde(skip)]
@@ -202,9 +182,8 @@ pub enum QueryResult {
         diff: GitDiff,
     },
     Status {
-        entries: Vec<GitEntry>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        path_warning: Option<String>,
+        #[serde(flatten, serialize_with = "serialize_status_entries")]
+        snapshot: GitWorktreeSnapshot,
         #[serde(
             skip_serializing_if = "Option::is_none",
             serialize_with = "zess_error::serialize_optional_error_message"
@@ -233,10 +212,10 @@ pub enum QueryResult {
 }
 
 impl QueryResult {
-    pub(crate) fn into_value(self, handle: u64) -> Value {
-        let mut value = serde_json::to_value(self).expect("query results are serializable");
+    pub(crate) fn into_value(self, handle: u64) -> Result<Value> {
+        let mut value = serde_json::to_value(self)?;
         value["handle"] = handle.into();
-        value
+        Ok(value)
     }
 }
 
@@ -250,8 +229,8 @@ impl QueryPoll {
         match self {
             Self::Pending => json!({"status":"pending"}),
             Self::Ready(result) => {
-                let result = match result {
-                    Ok(result) => result.into_value(handle),
+                let result = match result.and_then(|result| result.into_value(handle)) {
+                    Ok(value) => value,
                     Err(error) => json!({"error": format!("{error:#}")}),
                 };
                 json!({"status": "ready", "result": result})

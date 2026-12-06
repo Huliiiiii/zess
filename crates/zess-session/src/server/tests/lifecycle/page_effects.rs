@@ -1,11 +1,13 @@
 mod cache;
 mod worktree_loading;
 
+use std::fmt::Write as _;
+
 use serde_json::json;
-use zess_plugin::{HostRequest, ItemSelection};
+use zess_plugin::{HostRequest, ItemNavigation, ItemSelection};
 use zess_protocol::{
     CommandTarget, SessionSnapshot,
-    resource::{PageCommandInput, PageId, PageInput, PageSource, ResourceRequest},
+    resource::{PageCommandInput, PageId, PageInput, PageSource, ResourceEvent, ResourceRequest},
     workspace_view::{DocumentLayer, DocumentPane, WorkspaceView},
 };
 
@@ -61,8 +63,8 @@ impl Client {
         )
     }
 
-    fn send(&mut self, message: ClientMessage) {
-        framing::write(&mut self.stream, &message).unwrap();
+    fn send(&mut self, message: &ClientMessage) {
+        framing::write(&mut self.stream, message).unwrap();
     }
 
     fn subscribe(
@@ -72,7 +74,19 @@ impl Client {
         kind: &str,
         path: &str,
     ) -> PageCommandInput {
-        self.send(ClientMessage::Resource {
+        let mut input = PageInput {
+            generation: 0,
+            mode: "normal".into(),
+            selection: ItemSelection::default(),
+            register: None,
+            filter: None,
+            source_buffer: None,
+            width: 80,
+            active: true,
+            preview_width: 39,
+            preview_height: 22,
+        };
+        self.send(&ClientMessage::Resource {
             request: ResourceRequest::Subscribe {
                 subscription_id,
                 page_id,
@@ -81,18 +95,7 @@ impl Client {
                     kind: kind.into(),
                     argument: json!({}),
                 },
-                input: PageInput {
-                    generation: 0,
-                    mode: "normal".into(),
-                    selection: ItemSelection::default(),
-                    register: None,
-                    filter: None,
-                    source_buffer: None,
-                    width: 80,
-                    active: true,
-                    preview_width: 39,
-                    preview_height: 22,
-                },
+                input: input.clone(),
             },
         });
         let item_source_revision = loop {
@@ -100,28 +103,47 @@ impl Client {
                 && update.subscription_id == subscription_id
                 && (!matches!(kind, "git" | "git-sidebar")
                     || update.output.item_source_revision.is_some())
-                && update
-                    .output
-                    .display
-                    .is_some_and(|display| display.rows.iter().any(|row| row.id == path))
+                && (if kind == "files" {
+                    workspace_files_contains(&update, path)
+                } else {
+                    update
+                        .output
+                        .display
+                        .as_ref()
+                        .is_some_and(|display| display.rows.iter().any(|row| row.id == path))
+                })
             {
                 break update.output.item_source_revision;
             }
         };
+        let selection = ItemSelection {
+            primary: Some(path.into()),
+            anchor: Some(path.into()),
+            selected: vec![path.into()],
+        };
+        if kind == "files" {
+            input.generation += 1;
+            input.selection = selection.clone();
+            self.send(&ClientMessage::Resource {
+                request: ResourceRequest::Update {
+                    subscription_id,
+                    input: input.clone(),
+                    event: ResourceEvent::Select {
+                        navigation: ItemNavigation::Jump,
+                    },
+                },
+            });
+        }
         PageCommandInput {
-            generation: 0,
-            selection: ItemSelection {
-                primary: Some(path.into()),
-                anchor: Some(path.into()),
-                selected: vec![path.into()],
-            },
+            generation: input.generation,
+            selection,
             item_source_revision,
             register: None,
         }
     }
 
     fn command(&mut self, id: u64, action: CommandAction) {
-        self.send(ClientMessage::Command {
+        self.send(&ClientMessage::Command {
             request_id: RequestId(id),
             server_instance: self.instance.clone(),
             action,
@@ -142,7 +164,7 @@ impl Client {
     }
 
     fn detach(mut self) {
-        self.send(ClientMessage::Detach);
+        self.send(&ClientMessage::Detach);
         self.reader.read_to_end(&mut Vec::new()).unwrap();
     }
 }
@@ -167,7 +189,7 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
         sequence: 1,
     };
     client.subscribe(1, sidebar, "git-sidebar", "file:changed.rs");
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
             input: page_input(1, "file:changed.rs"),
@@ -222,7 +244,7 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
         selection: ItemSelection::default(),
         ..page_input(0, "")
     };
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Subscribe {
             subscription_id: 2,
             page_id: outline,
@@ -269,10 +291,10 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
             ..
         } if document.buffer_id == buffer_id && document.line == 2
     ));
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Release { subscription_id: 2 },
     });
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Subscribe {
             subscription_id: 3,
             page_id: outline,
@@ -323,7 +345,7 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
         sequence: 1,
     };
     client.subscribe(1, page_id, "git", "file:note.txt");
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
             input: page_input(1, "file:note.txt"),
@@ -345,13 +367,15 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     assert_eq!(index.text, "one\ntwo\nthree\n");
     assert!(!comparison.fullscreen);
 
-    client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+    client.send(&ClientMessage::Document(DocumentRequest::Read {
+        buffer_id,
+    }));
     let DocumentEvent::Snapshot(original) = event(&mut client.reader) else {
         panic!("expected the worktree document");
     };
     assert_eq!(original.text, disk);
     let edit = "ONE FROM EDITOR\nTWO ON DISK\nTHREE FROM EDITOR\n";
-    client.send(ClientMessage::Document(DocumentRequest::Edit {
+    client.send(&ClientMessage::Document(DocumentRequest::Edit {
         buffer_id,
         sequence: 1,
         base_version: original.version,
@@ -370,7 +394,7 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     else {
         panic!("expected dirty document at the edited revision");
     };
-    client.send(ClientMessage::Document(DocumentRequest::Stage {
+    client.send(&ClientMessage::Document(DocumentRequest::Stage {
         buffer_id,
         sequence: 2,
         version: original.version,
@@ -384,29 +408,49 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     );
     assert_eq!(git(&server, &["show", ":note.txt"]), "one\ntwo\nthree");
 
-    let stage = DocumentRequest::Stage {
+    let stage = ClientMessage::Document(DocumentRequest::Stage {
         buffer_id,
         sequence: 3,
         version,
         request: DocumentStage {
             index: index.index,
-            lines: vec![0..=0],
+            lines: std::iter::once(0..=0).collect(),
         },
-    };
-    client.send(ClientMessage::Document(stage.clone()));
+    });
+    client.send(&stage);
     let receipt = event(&mut client.reader);
-    assert!(
-        matches!(&receipt, DocumentEvent::Staged { version: staged_version, text, .. }
-        if *staged_version == version && text == "ONE FROM EDITOR\ntwo\nthree\n")
-    );
+    let DocumentEvent::Staged {
+        version: staged_version,
+        text,
+        git_worktree: Ok(snapshot),
+        ..
+    } = &receipt
+    else {
+        panic!("staging should return the written Index and its worktree inventory");
+    };
+    assert_eq!(*staged_version, version);
+    assert_eq!(text, "ONE FROM EDITOR\ntwo\nthree\n");
+    let delta = snapshot
+        .delta
+        .as_ref()
+        .expect("staging should return an incremental status update");
+    assert_eq!(delta.changed_comparisons, ["note.txt"]);
+    let note = delta
+        .upserted
+        .iter()
+        .find(|entry| entry.path == "note.txt")
+        .expect("the staged file should be present in the worktree inventory");
+    assert_eq!(note.status.porcelain_codes(), ("M", "M"));
     assert_eq!(
         git(&server, &["show", ":note.txt"]),
         "ONE FROM EDITOR\ntwo\nthree"
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), disk);
-    client.send(ClientMessage::Document(stage));
+    client.send(&stage);
     assert_eq!(event(&mut client.reader), receipt);
-    client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+    client.send(&ClientMessage::Document(DocumentRequest::Read {
+        buffer_id,
+    }));
     let DocumentEvent::Snapshot(current) = event(&mut client.reader) else {
         panic!("expected the dirty worktree document after staging")
     };
@@ -487,14 +531,14 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
                 if update.subscription_id == 1
                     && let Some(revision) = update.output.item_source_revision
                     && Some(revision) != input.item_source_revision
-                    && let Some(display) = update.output.display
-                    && !display.loading
-                    && let Ok(staged) = serde_json::from_value::<Vec<zess_git::DiffTarget>>(
-                        display.status_data["staged"].clone(),
-                    )
-                    && paths
-                        .iter()
-                        .all(|path| staged.iter().any(|target| target.path == *path))
+                    && let Some(zess_git::GitWorktreeUpdate::Delta(delta)) =
+                        update.output.git_worktree
+                    && revision == zess_plugin::ItemSourceRevision(delta.scan.get())
+                    && ["added.txt", "also.txt"].iter().all(|path| {
+                        delta.upserted.iter().any(|entry| {
+                            entry.path == *path && entry.has_changes(zess_git::DiffSide::Staged)
+                        })
+                    })
                 {
                     staged_revision = Some(revision);
                 }
@@ -584,7 +628,7 @@ fn project_diff_stages_a_tracked_worktree_deletion_without_recreating_the_file()
         path: "deleted.txt".into(),
         original_path: None,
     };
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
             input: page_input(1, selected),
@@ -613,7 +657,7 @@ fn project_diff_stages_a_tracked_worktree_deletion_without_recreating_the_file()
     };
     assert_eq!(compared, target);
     assert_eq!(baseline.text, original);
-    client.send(ClientMessage::Document(DocumentRequest::Read {
+    client.send(&ClientMessage::Document(DocumentRequest::Read {
         buffer_id: document.buffer_id,
     }));
     let DocumentEvent::Snapshot(right) = event(&mut client.reader) else {
@@ -662,7 +706,7 @@ fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged(
     };
 
     let comparison = |client: &mut Client, side, generation, selected, path: &str| {
-        client.send(ClientMessage::Resource {
+        client.send(&ClientMessage::Resource {
             request: ResourceRequest::Update {
                 subscription_id: 1,
                 input: page_input(generation, selected),
@@ -785,7 +829,7 @@ fn comparison_snapshots_are_released_without_closing_another_terminals_compariso
         client
     };
     let compare = |client: &mut Client, generation| {
-        client.send(ClientMessage::Resource {
+        client.send(&ClientMessage::Resource {
             request: ResourceRequest::Update {
                 subscription_id: 1,
                 input: page_input(generation, "file:note.txt"),
@@ -808,7 +852,9 @@ fn comparison_snapshots_are_released_without_closing_another_terminals_compariso
         }
     };
     let read = |client: &mut Client, buffer_id| {
-        client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+        client.send(&ClientMessage::Document(DocumentRequest::Read {
+            buffer_id,
+        }));
         event(&mut client.reader)
     };
     let release = |client: &mut Client, id, buffer_id| {
@@ -920,9 +966,10 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     git(&server, &["init", "--quiet"]);
     let path = server.root.join("note.txt");
     let other_path = server.root.join("other.txt");
-    let context = (1..=9)
-        .map(|line| format!("context {line}\n"))
-        .collect::<String>();
+    let mut context = String::new();
+    for line in 1..=9 {
+        writeln!(context, "context {line}").unwrap();
+    }
     let head = format!("first\n{context}last\n");
     fs::write(&path, &head).unwrap();
     fs::write(&other_path, "other baseline\n").unwrap();
@@ -945,7 +992,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
         path: "note.txt".into(),
         original_path: None,
     };
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
             input: page_input(1, "file:note.txt"),
@@ -981,7 +1028,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
             modified: 0..1,
         }
     );
-    client.send(ClientMessage::Document(DocumentRequest::Read {
+    client.send(&ClientMessage::Document(DocumentRequest::Read {
         buffer_id: document.buffer_id,
     }));
     let DocumentEvent::Snapshot(index) = event(&mut client.reader) else {
@@ -994,7 +1041,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
         path: "other.txt".into(),
         original_path: None,
     };
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
             input: page_input(2, "file:other.txt"),
@@ -1049,13 +1096,14 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
                 completed = true;
             }
             ServerMessage::Resource { update } if update.subscription_id == 1 => {
-                refreshed |= update.output.requests.iter().any(|request| {
-                    matches!(
-                        request,
-                        HostRequest::Action { name, argument }
-                        if name == "git.refresh-comparison" && argument == &json!(["note.txt"])
-                    )
-                });
+                if let Some(zess_git::GitWorktreeUpdate::Delta(delta)) = update.output.git_worktree
+                    && !delta.changed_comparisons.is_empty()
+                {
+                    assert_eq!(delta.changed_comparisons, ["note.txt"]);
+                    assert!(delta.upserted.iter().all(|entry| entry.path == "note.txt"));
+                    assert_eq!(delta.removed, [] as [std::string::String; 0]);
+                    refreshed = true;
+                }
             }
             _ => {}
         }
@@ -1093,7 +1141,7 @@ fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
         first.detach(); // Discard the original result without reading its document or acknowledging it.
 
         let (mut other, _) = Client::attach(&server, "other terminal");
-        other.send(ClientMessage::QueryOperation {
+        other.send(&ClientMessage::QueryOperation {
             request_id: RequestId(1),
             server_instance: other.instance.clone(),
         });
@@ -1125,7 +1173,7 @@ fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
         );
 
         if save_view {
-            client.send(ClientMessage::SaveWorkspaceView {
+            client.send(&ClientMessage::SaveWorkspaceView {
                 view: WorkspaceView {
                     page_document: Some(DocumentLayer {
                         buffer_id: document.buffer_id,
@@ -1146,11 +1194,11 @@ fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
                 }
             }
         }
-        client.send(ClientMessage::ResultAck {
+        client.send(&ClientMessage::ResultAck {
             request_id: RequestId(1),
             server_instance: client.instance.clone(),
         });
-        client.send(ClientMessage::QueryOperation {
+        client.send(&ClientMessage::QueryOperation {
             request_id: RequestId(1),
             server_instance: client.instance.clone(),
         });
@@ -1279,7 +1327,7 @@ fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
     ));
     assert_eq!(fs::read_to_string(&path).unwrap(), "tracked\n");
 
-    client.send(ClientMessage::Resync {
+    client.send(&ClientMessage::Resync {
         session_id: client.session.clone(),
         state_revision: 0,
     });
@@ -1355,7 +1403,7 @@ fn detaching_a_terminal_keeps_other_terminals_page_subscriptions_active() {
     assert_eq!(page_id, second_page);
     assert_ne!(first_document.buffer_id, second_document.buffer_id);
 
-    second.send(ClientMessage::Document(
+    second.send(&ClientMessage::Document(
         zess_protocol::document::DocumentRequest::Read {
             buffer_id: first_document.buffer_id,
         },

@@ -13,7 +13,7 @@ fn a_revision_evicted_for_capacity_needs_its_data_again() {
         PageCacheKey::Rows,
         "rows",
         Vec::new(),
-        Publication::Projection,
+        &Publication::Projection,
     );
     publications.set_interest(vec![first.clone()]);
 
@@ -23,7 +23,7 @@ fn a_revision_evicted_for_capacity_needs_its_data_again() {
             PageCacheKey::Rows,
             "rows",
             Vec::new(),
-            Publication::Projection,
+            &Publication::Projection,
         );
     }
     assert_eq!(
@@ -37,7 +37,7 @@ fn a_revision_evicted_for_capacity_needs_its_data_again() {
         PageCacheKey::Rows,
         "rows",
         Vec::new(),
-        Publication::Projection,
+        &Publication::Projection,
     );
     assert_ne!(new.revision, first.revision);
     assert_eq!(data, Some("rows"));

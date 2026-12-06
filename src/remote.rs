@@ -16,7 +16,7 @@ use zess_protocol::{
     VersionInfo,
 };
 use zess_remote::{
-    AskpassBroker, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyHello, ProxyOperation,
+    AskpassBroker, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyOperation,
     ProxyRequest, RemoteProgress, RemoteStage, SessionOpening, SessionReplacement,
     SessionReplacementDecision, SshPrompt, SshPromptHandler, SshPromptKind, SshTarget, StopTarget,
     handshake_proxy,
@@ -781,11 +781,8 @@ fn serve_proxy_stream(
     let version = VersionInfo::new(zess_build::version());
     zess_remote::write_request(
         &mut writer,
-        &ProxyHello {
-            message: ServerMessage::Hello {
-                version: version.clone(),
-            },
-            create_and_attach: true,
+        &ServerMessage::Hello {
+            version: version.clone(),
         },
     )?;
     version.check_compatible(&peer)?;

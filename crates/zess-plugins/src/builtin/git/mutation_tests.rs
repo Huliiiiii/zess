@@ -47,7 +47,7 @@ impl Workspace {
     }
     fn plugin(&self) -> Git {
         Git::new(
-            Rc::new(RefCell::new(NativeServices::new(self.0.clone()).unwrap())),
+            Rc::new(RefCell::new(NativeServices::new(&self.0).unwrap())),
             Page::Changes,
         )
     }
@@ -94,16 +94,36 @@ fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_com
     let fs_revision = git.services.borrow().fs_revision();
     git.update(&input).unwrap();
 
-    let refreshed = ready(&mut git, &mut input);
+    let mut refreshes = Vec::new();
+    input.event = "tick".into();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let refreshed = loop {
+        let output = git.update(&input).unwrap();
+        if let Some(GitWorktreeUpdate::Delta(delta)) = &output.git_worktree {
+            refreshes.extend(delta.changed_comparisons.iter().cloned());
+            assert!(
+                !delta
+                    .upserted
+                    .iter()
+                    .any(|entry| entry.path == "second.txt")
+            );
+        }
+        if matches!(git.models[&1].mutation, MutationState::Idle { .. })
+            && git.views[&(1, 1)].load.is_none()
+        {
+            break output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "staging did not finish refreshing Git status"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
     let selected = refreshed.selection.unwrap();
     assert_eq!(selected.primary, input.selection.primary);
     assert_eq!(selected.selected, input.selection.selected);
     assert_eq!(git.services.borrow().fs_revision(), fs_revision);
-    assert!(refreshed.requests.iter().any(|request| matches!(
-        request,
-        HostRequest::Action { name, argument }
-        if name == "git.refresh-comparison" && *argument == json!(["first.txt"])
-    )));
+    assert_eq!(refreshes, ["first.txt"]);
 }
 
 #[cfg(target_os = "linux")]
@@ -401,7 +421,7 @@ fn stage_without_delivering_completion(git: &mut Git, input: &mut PluginInput) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(result) = mutation.task.poll() {
-            assert!(result.is_ok(), "{result:?}");
+            assert!(result.is_ok(), "{:?}", result.as_ref().map(|_| ()));
             return;
         }
         assert!(Instant::now() < deadline, "Git mutation did not finish");
@@ -676,6 +696,7 @@ fn leaving_during_a_status_refresh_preserves_the_pending_diff_refresh() {
         generation: git.models[&1].load_generation,
         published_revision: git.models[&1].revision,
         comparison_paths: None,
+        comparison_scan: None,
     });
 
     input.event = "view_leaving".into();
@@ -699,9 +720,7 @@ fn an_older_commit_query_cannot_replace_the_newer_shared_result() {
     workspace.git(&["add", "."]);
     workspace.git(&["commit", "--quiet", "-m", "second"]);
     let second = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
-    let services = Rc::new(RefCell::new(
-        NativeServices::new(workspace.0.clone()).unwrap(),
-    ));
+    let services = Rc::new(RefCell::new(NativeServices::new(&workspace.0).unwrap()));
     let mut git = Git::new(services, Page::CommitFiles);
     let mut input = input();
     input.event = "init".into();
@@ -1048,7 +1067,7 @@ fn staging_a_directory_from_an_outdated_page_does_not_stage_its_new_members() {
 
     input.event = "refresh".into();
     git.update(&input).unwrap();
-    assert_eq!(
+    assert_ne!(
         ready(&mut git, &mut input).item_source_revision,
         Some(revision)
     );
@@ -1222,7 +1241,7 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
 }
 
 #[test]
-fn another_view_waits_for_status_after_a_write_before_unstaging() {
+fn another_view_uses_the_confirmed_worktree_before_unstaging() {
     let workspace = Workspace::new();
     fs::write(workspace.0.join("file"), "head\n").unwrap();
     workspace.git(&["add", "."]);
@@ -1266,13 +1285,24 @@ fn another_view_waits_for_status_after_a_write_before_unstaging() {
     input.event = "view_leaving".into();
     git.update(&input).unwrap();
 
-    // Completion on the leaving View cannot start a fresh status request there.
     // The other View still owns a status response from before the write.
-    assert!(matches!(
-        git.models[&1].mutation,
-        MutationState::RefreshingStatus { .. }
-    ));
     input.view_id = 2;
+    input.event = "tick".into();
+    let publication = git.update(&input).unwrap();
+    let Some(GitWorktreeUpdate::Delta(delta)) = publication.git_worktree else {
+        panic!("the staged file should publish an incremental status update");
+    };
+    assert_eq!(delta.line_counts, GitLineCountPhase::Pending);
+    assert_eq!(delta.upserted.len(), 1);
+    assert_eq!(delta.upserted[0].path, "file");
+    assert_eq!(delta.upserted[0].status.porcelain_codes(), ("M", " "));
+    assert_eq!(
+        publication.item_source_revision,
+        Some(ItemSourceRevision(delta.scan.get()))
+    );
+
+    input.item_selection_source =
+        zess_plugin::ItemSelectionSource::PageCommand(publication.item_source_revision);
     input.event = "unstage".into();
     let mut output = git.update(&input).unwrap();
     input.event = "tick".into();

@@ -159,8 +159,8 @@ impl Client {
         }
     }
 
-    fn send(&mut self, message: ClientMessage) {
-        framing::write(&mut self.stream, &message).unwrap();
+    fn send(&mut self, message: &ClientMessage) {
+        framing::write(&mut self.stream, message).unwrap();
     }
 
     fn receive(&mut self) -> ServerMessage {
@@ -186,7 +186,7 @@ impl Client {
     }
 
     fn snapshot_without_device_requests(&mut self) -> SessionSnapshot {
-        self.send(ClientMessage::Resync {
+        self.send(&ClientMessage::Resync {
             session_id: self.session.clone(),
             state_revision: 0,
         });
@@ -204,7 +204,7 @@ impl Client {
     }
 
     fn detach(mut self) {
-        self.send(ClientMessage::Detach);
+        self.send(&ClientMessage::Detach);
         let mut line = String::new();
         while self.reader.read_line(&mut line).unwrap() != 0 {
             line.clear();
@@ -225,7 +225,7 @@ fn document(state: &SessionSnapshot) -> &ViewContent {
 fn a_second_terminal_cannot_take_over_a_pending_clipboard_read() {
     let server = Server::start();
     let (mut first, original) = Client::attach(&server, "A");
-    first.send(first.command(RequestId(1), "text.paste-after"));
+    first.send(&first.command(RequestId(1), "text.paste-after"));
     let read_id = loop {
         if let ServerMessage::ClipboardRead { id, .. } = first.receive() {
             break id;
@@ -245,22 +245,22 @@ fn a_second_terminal_cannot_take_over_a_pending_clipboard_read() {
     let (mut second, _) = Client::attach(&server, "B");
     assert_ne!(second.epoch, first_epoch);
     second.snapshot_without_device_requests();
-    second.send(ClientMessage::ClipboardResponse {
+    second.send(&ClientMessage::ClipboardResponse {
         id: read_id,
         text: Some("B clipboard".into()),
         error: None,
     });
-    second.send(ClientMessage::ResultAck {
+    second.send(&ClientMessage::ResultAck {
         request_id: RequestId(1),
         server_instance: second.instance.clone(),
     });
-    second.send(second.command(RequestId(1), "text.move-left"));
+    second.send(&second.command(RequestId(1), "text.move-left"));
     assert_eq!(second.result(RequestId(1)), CommandOutcome::Applied);
     let state = second.snapshot_without_device_requests();
     assert_eq!(document(&state), document(&original));
     assert!(!state.modified);
     second.detach();
-    resumed.send(ClientMessage::ClipboardResponse {
+    resumed.send(&ClientMessage::ClipboardResponse {
         id: read_id,
         text: Some("A clipboard".into()),
         error: None,
@@ -278,7 +278,7 @@ fn reconnecting_while_the_old_transport_is_open_preserves_the_pending_clipboard_
     let server = Server::start();
     let (mut old, state) = Client::attach(&server, "clipboard-reconnect");
     let request_id = RequestId(1);
-    old.send(old.command(request_id, "text.paste-after"));
+    old.send(&old.command(request_id, "text.paste-after"));
     let read_id = loop {
         if let ServerMessage::ClipboardRead { id, .. } = old.receive() {
             break id;
@@ -323,14 +323,14 @@ fn reconnecting_while_the_old_transport_is_open_preserves_the_pending_clipboard_
     }
     drop(old);
 
-    resumed.send(ClientMessage::QueryOperation {
+    resumed.send(&ClientMessage::QueryOperation {
         request_id,
         server_instance: resumed.instance.clone(),
     });
     assert!(matches!(resumed.receive(), ServerMessage::CommandResult {
         request_id: received, result: OperationResult::Pending, ..
     } if received == request_id));
-    resumed.send(ClientMessage::ClipboardResponse {
+    resumed.send(&ClientMessage::ClipboardResponse {
         id: read_id,
         text: Some("from the replacement".into()),
         error: None,
@@ -348,15 +348,15 @@ fn a_pending_clipboard_command_survives_early_acknowledgment_and_replay() {
     let (mut client, _) = Client::attach(&server, client_id);
     let request_id = RequestId(1);
     let instance = client.instance.clone();
-    client.send(client.command(request_id, "text.paste-after"));
+    client.send(&client.command(request_id, "text.paste-after"));
     let read_id = loop {
         if let ServerMessage::ClipboardRead { id, .. } = client.receive() {
             break id;
         }
     };
-    client.send(ClientMessage::ResultAck {
+    client.send(&ClientMessage::ResultAck {
         request_id,
-        server_instance: instance.clone(),
+        server_instance: instance,
     });
     client.detach();
 
@@ -366,12 +366,12 @@ fn a_pending_clipboard_command_survives_early_acknowledgment_and_replay() {
     } if received == request_id));
     assert!(matches!(client.receive(), ServerMessage::ClipboardRead { id, .. } if id == read_id));
 
-    client.send(client.command(request_id, "text.paste-after"));
+    client.send(&client.command(request_id, "text.paste-after"));
     assert!(matches!(client.receive(), ServerMessage::ClipboardRead { id, .. } if id == read_id));
     assert!(matches!(client.receive(), ServerMessage::CommandResult {
         request_id: received, result: OperationResult::Pending, ..
     } if received == request_id));
-    client.send(ClientMessage::ClipboardResponse {
+    client.send(&ClientMessage::ClipboardResponse {
         id: read_id,
         text: Some("paste".into()),
         error: None,
@@ -387,7 +387,7 @@ fn clipboard_effects_arrive_before_the_command_result() {
     ] {
         let server = Server::start();
         let (mut client, _) = Client::attach(&server, "device-order");
-        client.send(client.command(RequestId(1), command));
+        client.send(&client.command(RequestId(1), command));
         let mut effect_received = false;
         loop {
             match client.receive() {
@@ -464,7 +464,7 @@ fn files_and_git_yanks_deliver_the_copied_values_to_the_requesting_client() {
             preview_width: 39,
             preview_height: 22,
         };
-        client.send(ClientMessage::Resource {
+        client.send(&ClientMessage::Resource {
             request: ResourceRequest::Subscribe {
                 subscription_id: id,
                 page_id: zess_protocol::resource::PageId {
@@ -484,21 +484,40 @@ fn files_and_git_yanks_deliver_the_copied_values_to_the_requesting_client() {
                 continue;
             };
             if update.subscription_id == id
-                && update
-                    .output
-                    .display
-                    .is_some_and(|display| display.rows.iter().any(|row| row.id == path))
+                && (if kind == "files" {
+                    workspace_files_contains(&update, path)
+                } else {
+                    update
+                        .output
+                        .display
+                        .as_ref()
+                        .is_some_and(|display| display.rows.iter().any(|row| row.id == path))
+                })
             {
                 break;
             }
         }
+        let selection = ItemSelection {
+            primary: Some(path.into()),
+            anchor: Some(path.into()),
+            selected: vec![path.into()],
+        };
+        if kind == "files" {
+            input.generation += 1;
+            input.selection = selection.clone();
+            client.send(&ClientMessage::Resource {
+                request: ResourceRequest::Update {
+                    subscription_id: id,
+                    input: input.clone(),
+                    event: ResourceEvent::Select {
+                        navigation: ItemNavigation::Jump,
+                    },
+                },
+            });
+        }
         let command_input = PageCommandInput {
             generation: input.generation,
-            selection: ItemSelection {
-                primary: Some(path.into()),
-                anchor: Some(path.into()),
-                selected: vec![path.into()],
-            },
+            selection,
             item_source_revision: None,
             register: Some(register),
         };
@@ -514,7 +533,7 @@ fn files_and_git_yanks_deliver_the_copied_values_to_the_requesting_client() {
             selected: vec![other.into()],
         };
         input.register = Some('b');
-        client.send(ClientMessage::Resource {
+        client.send(&ClientMessage::Resource {
             request: ResourceRequest::Update {
                 subscription_id: id,
                 input,
@@ -524,7 +543,7 @@ fn files_and_git_yanks_deliver_the_copied_values_to_the_requesting_client() {
             },
         });
         let request_id = RequestId(id);
-        client.send(ClientMessage::Command {
+        client.send(&ClientMessage::Command {
             request_id,
             server_instance: client.instance.clone(),
             action: CommandAction::Invoke {

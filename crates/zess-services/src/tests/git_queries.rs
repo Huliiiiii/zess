@@ -58,16 +58,16 @@ fn service_queries_use_the_injected_git_backend() {
     git(&fixture.0, &["commit", "--quiet", "-m", "baseline"]);
     fs::write(fixture.0.join("note.txt"), "changed\n").unwrap();
     let mut services = NativeServices::with_git_queries(
-        fixture.0.clone(),
+        &fixture.0,
         Arc::new(NativeFileSystem),
         Arc::new(SystemProcessRunner),
         Arc::new(NativeWatchBackend),
         Arc::new(Queries),
     )
     .unwrap();
-    let decorations = services.call("git.decorations", json!({}));
+    let decorations = services.call("git.decorations", &json!({}));
     assert_eq!(decorations["entries"], json!([]), "{decorations}");
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(status["entries"][0]["path"], "note.txt", "{status}");
     assert_eq!(
         status["entries"][0]["line_stats"],

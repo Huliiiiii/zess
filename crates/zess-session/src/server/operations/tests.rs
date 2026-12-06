@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader};
 
 use zess_ipc::Readiness;
+use zess_protocol::CommandTarget;
 
 use super::super::tests::stream_pair;
 use super::*;
@@ -13,8 +14,13 @@ fn unacknowledged_results_are_replayed_in_completion_order() {
         client.unacknowledged.insert(
             request_id,
             Operation {
-                action: CommandAction::CommandLine {
-                    text: String::new(),
+                action: CommandAction::Invoke {
+                    target: CommandTarget::View {
+                        view_id: 1,
+                        buffer_id: 2,
+                    },
+                    name: "new".into(),
+                    argument: serde_json::Value::Null,
                 },
                 completed: None,
             },

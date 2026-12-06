@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStru
 
 use crate::{DiffSide, FileStatus, StagingStatus};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackedChange {
     Unmodified,
     Modified,
@@ -43,7 +43,7 @@ impl TrackedChange {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeConflict {
     BothDeleted,
     AddedByUs,
@@ -68,7 +68,7 @@ impl MergeConflict {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorktreeEntryStatus {
     Untracked,
     Ignored,
@@ -119,6 +119,24 @@ impl WorktreeEntryStatus {
         status.serialize_field("worktree", worktree)?;
         status.serialize_field("untracked", &matches!(self, Self::Untracked))?;
         status.end()
+    }
+
+    pub(crate) fn deserialize_porcelain<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct PorcelainStatus {
+            index: String,
+            worktree: String,
+        }
+
+        let status = PorcelainStatus::deserialize(deserializer)?;
+        let ([index], [worktree]) = (status.index.as_bytes(), status.worktree.as_bytes()) else {
+            return Err(serde::de::Error::custom(
+                "Git porcelain status codes must be single bytes",
+            ));
+        };
+        Self::from_porcelain(*index, *worktree).map_err(serde::de::Error::custom)
     }
 
     pub(crate) const fn has_original_path(self) -> bool {

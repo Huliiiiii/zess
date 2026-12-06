@@ -324,6 +324,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
                     horizontal_scroll: 0,
                     mode: "normal".into(),
                     filter: None,
+                    files_expanded: None,
                     preview: None,
                 }],
                 ..Default::default()

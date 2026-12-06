@@ -236,7 +236,7 @@ fn opening_a_whole_file_diff_keeps_its_entire_block_selected_for_staging() {
     assert_eq!(diff.line(*rows.start()), "-historical");
     assert_eq!(diff.line(*rows.end()), "+working");
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -405,7 +405,7 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
         assert!(!rendered.contains(header));
     }
     session
-        .execute_command("diff.hunk-next", json!({}))
+        .execute_command("diff.hunk-next", &json!({}))
         .unwrap();
     let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
@@ -418,7 +418,7 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
         Some(2)
     );
     session
-        .execute_command("diff.hunk-previous", json!({}))
+        .execute_command("diff.hunk-previous", &json!({}))
         .unwrap();
     let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
@@ -431,7 +431,7 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
         Some(0)
     );
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -498,7 +498,7 @@ fn staging_a_mapped_change_updates_only_its_source_file() {
         6..=7
     );
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -534,7 +534,7 @@ fn a_mapped_line_stages_its_original_changes_without_the_next_addition() {
     let preview = session.preview_target(session.client_state.focus).unwrap();
     session.input("Enter");
     session
-        .execute_command("diff.toggle-selection", json!({}))
+        .execute_command("diff.toggle-selection", &json!({}))
         .unwrap();
     assert_eq!(session.client_state.focus, preview);
     assert!(matches!(
@@ -551,7 +551,7 @@ fn a_mapped_line_stages_its_original_changes_without_the_next_addition() {
         Some(1)
     );
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -650,7 +650,7 @@ fn mapped_navigation_and_search_select_the_original_change_block_for_staging() {
         Some(2)
     );
     session
-        .execute_command("diff.search-forward", json!({}))
+        .execute_command("diff.search-forward", &json!({}))
         .unwrap();
     for key in ["w", "o", "r", "k", "i", "n", "g", "Enter"] {
         session.input(key);
@@ -663,10 +663,10 @@ fn mapped_navigation_and_search_select_the_original_change_block_for_staging() {
         Some(1)
     );
     session
-        .execute_command("diff.select-hunk", json!({}))
+        .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -733,7 +733,7 @@ fn separate_display_segments_stage_only_their_original_change_block() {
         assert_eq!(selected, expected);
     }
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -865,7 +865,7 @@ fn unresolved_rendered_references_cannot_stage_the_previous_selection() {
     assert_eq!(diff.files[0].rendered.as_ref().unwrap().text, invalid);
     assert!(diff.mapped_rendering());
     session
-        .execute_command("diff.goto-first", json!({}))
+        .execute_command("diff.goto-first", &json!({}))
         .unwrap();
     assert_eq!(
         session
@@ -934,10 +934,10 @@ fn staging_after_external_browsing_uses_the_original_patch() {
     session.input("Enter");
     settle(&mut session);
     session
-        .execute_command("diff.select-hunk", json!({}))
+        .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -973,12 +973,8 @@ fn browsing_scrolls_the_external_output_before_opening_its_current_file() {
     assert_eq!(selected_row(&session, source).id, "directory:dir");
     let preview = session.preview_target(source).unwrap();
     for _ in 0..200 {
-        session
-            .move_preview(session.client_state.focus, ViewDirection::Down)
-            .unwrap();
-        session
-            .move_preview(session.client_state.focus, ViewDirection::Right)
-            .unwrap();
+        session.move_preview(session.client_state.focus, ViewDirection::Down);
+        session.move_preview(session.client_state.focus, ViewDirection::Right);
     }
     let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
@@ -1121,9 +1117,7 @@ fn browsing_mapped_output_keeps_its_scroll_and_focuses_the_visible_change_block(
         .diff_selection
         .row();
     for _ in 0..50 {
-        session
-            .move_preview(session.client_state.focus, ViewDirection::Down)
-            .unwrap();
+        session.move_preview(session.client_state.focus, ViewDirection::Down);
     }
     let scroll = session.client_state.views[&preview].location.scroll;
     assert!(scroll > 9);
@@ -1237,7 +1231,7 @@ fn file_headers_keep_multifile_changes_and_source_navigation_mapped() {
     assert!(diff.raw_row(diff::Presentation::Rendered, 3).is_none());
     session.input("Enter");
     session
-        .execute_command("diff.hunk-next", json!({}))
+        .execute_command("diff.hunk-next", &json!({}))
         .unwrap();
     let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
@@ -1353,7 +1347,7 @@ fn changing_pager_arguments_and_file_headers_preserves_the_mapped_selection() {
         ["note.txt", "changed", "replacement", "second addition"]
     );
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -1408,7 +1402,7 @@ fn a_mapped_change_block_can_be_unstaged_without_the_next_block() {
         })
     );
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()

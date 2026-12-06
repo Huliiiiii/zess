@@ -34,7 +34,7 @@ fn staging_a_worktree_deletion_removes_only_that_index_entry() {
         assert_eq!(snapshot.text, content);
 
         repository
-            .stage_worktree_deletion(&path, snapshot.index, &Execute)
+            .stage_worktree_deletion(&path, &snapshot.index, &Execute)
             .unwrap();
 
         assert_eq!(
@@ -62,7 +62,7 @@ fn staging_a_worktree_deletion_refuses_a_restored_file() {
     fs::write(&path, "restored but unstaged\n").unwrap();
 
     let error = repository
-        .stage_worktree_deletion(&path, snapshot.index, &Execute)
+        .stage_worktree_deletion(&path, &snapshot.index, &Execute)
         .unwrap_err();
 
     assert!(error.to_string().contains("no longer deleted"));
@@ -91,14 +91,14 @@ fn restoring_a_worktree_deletion_recreates_only_the_missing_file_from_the_index(
     };
 
     repository
-        .restore_worktree_deletion(&path, snapshot.index.clone(), &Execute)
+        .restore_worktree_deletion(&path, &snapshot.index, &Execute)
         .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), snapshot.text);
     assert_eq!(repo.git(&["ls-files", "--stage"]), indexed);
 
     fs::write(&path, "new worktree contents\n").unwrap();
     let error = repository
-        .restore_worktree_deletion(&path, snapshot.index, &Execute)
+        .restore_worktree_deletion(&path, &snapshot.index, &Execute)
         .unwrap_err();
     assert!(error.to_string().contains("no longer deleted"));
     assert_eq!(

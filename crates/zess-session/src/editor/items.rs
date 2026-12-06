@@ -24,14 +24,16 @@ impl View {
     pub(super) fn project_items(&mut self, display: &Display, help: Option<&HelpContext>) {
         self.jump = None;
         self.location.set_display(display.clone());
-        if !self.location.filter.is_empty() {
+        if let ItemFilter::Text(filter) = &self.location.filter
+            && !filter.is_empty()
+        {
             if help.is_some() {
-                self.location.display.rows = filter_help_rows(&display.rows, &self.location.filter);
+                self.location.display.rows = filter_help_rows(&display.rows, filter);
             } else {
                 let visible = display
                     .rows
                     .iter()
-                    .filter(|row| self.location.filter.is_match(&row.text))
+                    .filter(|row| filter.is_match(&row.text))
                     .map(|row| row.id.as_str())
                     .collect::<HashSet<_>>();
                 self.location
@@ -41,7 +43,7 @@ impl View {
             }
             for row in &mut self.location.display.rows {
                 if !row.id.is_empty() {
-                    row.matches = self.location.filter.match_ranges(&row.text);
+                    row.matches = filter.match_ranges(&row.text);
                 }
             }
         }

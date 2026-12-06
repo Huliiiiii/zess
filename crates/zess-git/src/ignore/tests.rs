@@ -38,7 +38,7 @@ fn literal_patterns_match_only_the_selected_paths() {
     for _ in 0..2 {
         repository
             .ignore_paths(
-                request(
+                &request(
                     IgnoreDestination::Repository,
                     &[(name, false), ("dir [x]", true)],
                 ),
@@ -66,7 +66,7 @@ fn tracked_paths_reject_the_whole_request_before_writing() {
     for path in ["tracked", "tracked/file", "bad\nname"] {
         let error = repository
             .ignore_paths(
-                request(
+                &request(
                     IgnoreDestination::Repository,
                     &[("new", false), (path, path == "tracked")],
                 ),
@@ -109,7 +109,7 @@ fn local_rules_use_the_common_git_directory_in_linked_worktrees() {
     let repository = Repository::open(&linked).unwrap();
     repository
         .ignore_paths(
-            request(IgnoreDestination::Local, &[("local file", false)]),
+            &request(IgnoreDestination::Local, &[("local file", false)]),
             &Execute,
         )
         .unwrap();
@@ -125,7 +125,7 @@ fn workspace_paths_are_anchored_to_the_repository_root() {
     let repository = Repository::open(repo.0.join("nested")).unwrap();
     repository
         .ignore_paths(
-            request(IgnoreDestination::Repository, &[("file", false)]),
+            &request(IgnoreDestination::Repository, &[("file", false)]),
             &Execute,
         )
         .unwrap();
@@ -144,7 +144,7 @@ fn a_later_negation_is_overridden_by_a_new_rule() {
     let repository = Repository::open(&repo.0).unwrap();
     repository
         .ignore_paths(
-            request(IgnoreDestination::Repository, &[("file", false)]),
+            &request(IgnoreDestination::Repository, &[("file", false)]),
             &Execute,
         )
         .unwrap();
@@ -166,7 +166,7 @@ fn a_nested_negation_reports_that_the_path_remains_unignored() {
         (IgnoreDestination::Local, repo.0.join(".git/info/exclude")),
     ] {
         let error = repository
-            .ignore_paths(request(destination, &[("nested/file", false)]), &Execute)
+            .ignore_paths(&request(destination, &[("nested/file", false)]), &Execute)
             .err()
             .unwrap();
         assert_eq!(
@@ -187,7 +187,7 @@ fn local_rules_create_a_missing_info_directory() {
     let repository = Repository::open(&repo.0).unwrap();
     repository
         .ignore_paths(
-            request(IgnoreDestination::Local, &[("file", false)]),
+            &request(IgnoreDestination::Local, &[("file", false)]),
             &Execute,
         )
         .unwrap();

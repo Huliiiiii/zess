@@ -1,4 +1,8 @@
-use zess_plugin::{FileTree, FileTreeListing};
+use zess_git::{FileStatus, StagingStatus};
+use zess_plugin::{
+    CommandImplementation, FileBadges, FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing,
+    ItemFilterDomain, PageCachePolicy, WorkspaceFileEntry, WorkspaceFileTree,
+};
 use zess_protocol::resource::{
     CachedDirectory, PageCacheEntry, PageCacheKey, ResourceCacheInvalidation, ResourceCacheUpdate,
 };
@@ -21,8 +25,22 @@ fn install_files_commands(terminal: &mut Terminal) {
         ("tree.expand", "right"),
         ("tree.collapse", "left"),
         ("tree.delete", "delete"),
+        ("tree.open-selected", "open"),
     ] {
         commands.buffer_command(name, name, "files", event);
+    }
+    commands.mode("files", "filter");
+    for (name, scope, mode, key) in [
+        ("data.filter", "filter-list", "normal", "/"),
+        ("prompt.cancel", "global", "prompt", "Esc"),
+    ] {
+        commands.register_action(
+            name,
+            name,
+            zess_plugin::CommandScope::focused(&[scope]),
+            CommandImplementation::Native,
+        );
+        commands.binding(scope, mode, &[key], name);
     }
     terminal.workbench.set_catalog(commands.binding_catalog());
 }
@@ -89,6 +107,7 @@ fn publish_tree(
                 document: None,
                 patch_revision: None,
                 metadata: Some(PageMetadata {
+                    item_filter_domain: ItemFilterDomain::default(),
                     cache_policy: zess_plugin::PageCachePolicy::FileTree,
                     view_id: 2,
                     buffer_id: 8,
@@ -137,6 +156,257 @@ fn shows(terminal: &mut Terminal, text: &str) -> bool {
         .rows
         .iter()
         .any(|row| row_text(row).contains(text))
+}
+
+fn publish_workspace_tree(
+    terminal: &mut Terminal,
+    generation: u64,
+    badge: Option<(FileStatus, StagingStatus)>,
+) {
+    let page_id = terminal.active_page().page_id;
+    let subscription_id = terminal.workbench.pages.subscription().unwrap();
+    let mut badges = FileBadges::default();
+    if let Some((status, staging)) = badge {
+        badges.insert("A/cached-child", None, status, staging);
+    }
+    let root = vec![
+        WorkspaceFileEntry {
+            path: "A".into(),
+            name: "A".into(),
+            directory: true,
+        },
+        WorkspaceFileEntry {
+            path: "B".into(),
+            name: "B".into(),
+            directory: true,
+        },
+    ];
+    let child = vec![WorkspaceFileEntry {
+        path: "A/cached-child".into(),
+        name: "cached-child".into(),
+        directory: false,
+    }];
+    let directories = [("", root), ("A", child)]
+        .into_iter()
+        .map(|(path, entries)| CachedDirectory {
+            entry: PageCacheEntry {
+                page_id,
+                key: PageCacheKey::FileTreeDirectory(FileTreeKey {
+                    path: path.into(),
+                    show_ignored: false,
+                }),
+                revision: 1,
+            },
+            data: badge.is_none().then_some(FileTreeDirectory {
+                entries: Some(entries),
+                ..Default::default()
+            }),
+        })
+        .collect();
+    terminal
+        .workbench
+        .apply_resource(
+            ResourceUpdate {
+                cache: ResourceCacheUpdate {
+                    directories,
+                    ..Default::default()
+                },
+                kind: zess_protocol::resource::ResourceUpdateKind::default(),
+                subscription_id,
+                generation,
+                document_scoped: false,
+                document: None,
+                patch_revision: None,
+                metadata: Some(PageMetadata {
+                    item_filter_domain: ItemFilterDomain::WorkspacePath,
+                    cache_policy: PageCachePolicy::WorkspaceFiles,
+                    view_id: 2,
+                    buffer_id: 8,
+                    options: json!({}),
+                }),
+                output: PluginOutput {
+                    display: Some(Display {
+                        title: "Files".into(),
+                        ..Default::default()
+                    }),
+                    selection: badge.is_none().then(|| single_selection("A")),
+                    workspace_files: Some(WorkspaceFileTree {
+                        expanded: ["A".into()].into(),
+                        directories: [
+                            (String::new(), FileTreeListing::Ready),
+                            ("A".into(), FileTreeListing::Ready),
+                        ]
+                        .into(),
+                        badges: Some(badges),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            &terminal.state,
+        )
+        .unwrap();
+}
+
+#[test]
+fn warm_workspace_file_navigation_and_filter_keep_selection_local() {
+    let mut terminal = Terminal::document("source\n");
+    install_files_commands(&mut terminal);
+    terminal.render();
+    let subscription = terminal.open_files(vec![item("A"), item("B")], vec![]);
+    publish_workspace_tree(&mut terminal, 0, None);
+    terminal.updates(subscription);
+
+    assert!(command(&mut terminal, "tree.collapse").is_empty());
+    assert!(!shows(&mut terminal, "cached-child"));
+    assert!(command(&mut terminal, "tree.expand").is_empty());
+    assert!(shows(&mut terminal, "cached-child"));
+    assert!(terminal.updates(subscription).is_empty());
+
+    terminal.native("data.move-down");
+    let (event, input) = terminal.last_update(subscription);
+    assert!(matches!(event, ResourceEvent::Select { .. }));
+    assert_eq!(input.selection, single_selection("A/cached-child"));
+    for key in ["/", ".", "/", "A", "space", "x"] {
+        terminal.key(key);
+    }
+    assert!(!shows(&mut terminal, "cached-child"));
+    terminal.key("Esc");
+    assert!(shows(&mut terminal, "cached-child"));
+    assert!(terminal.updates(subscription).is_empty());
+
+    for key in ["/", ".", "/", "B"] {
+        terminal.key(key);
+    }
+    assert!(!shows(&mut terminal, "cached-child"));
+    let (event, _) = terminal.last_update(subscription);
+    assert!(matches!(event, ResourceEvent::FileDirectories { paths } if paths == ["", "B"]));
+    terminal.key("Esc");
+    assert_eq!(
+        terminal.active_page().selection,
+        single_selection("A/cached-child")
+    );
+    assert!(shows(&mut terminal, "cached-child"));
+    assert!(terminal.updates(subscription).is_empty());
+
+    assert!(matches!(
+        command(&mut terminal, "tree.open-selected").as_slice(),
+        [Effect::Command(CommandAction::Invoke {
+            target: CommandTarget::Page { input, .. },
+            ..
+        })] if input.selection == single_selection("A/cached-child")
+    ));
+}
+
+#[test]
+fn workspace_file_badges_update_without_reloading_directory_rows() {
+    let mut terminal = Terminal::document("source\n");
+    install_files_commands(&mut terminal);
+    terminal.render();
+    let subscription = terminal.open_files(vec![item("A"), item("B")], vec![]);
+    publish_workspace_tree(&mut terminal, 0, None);
+    terminal.native("data.move-down");
+    let (_, input) = terminal.last_update(subscription);
+
+    publish_workspace_tree(
+        &mut terminal,
+        input.generation,
+        Some((FileStatus::Modified, StagingStatus::Unstaged)),
+    );
+    assert!(shows(&mut terminal, "cached-child"));
+    assert!(shows(&mut terminal, "M"));
+    assert_eq!(
+        terminal.active_page().selection,
+        single_selection("A/cached-child")
+    );
+    assert!(terminal.updates(subscription).is_empty());
+}
+
+#[test]
+fn git_sidebar_stage_delta_repaints_the_files_badge_without_requesting_directories() {
+    use zess_git::{
+        GitEntry, GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate,
+        TrackedChange, WorktreeEntryStatus,
+    };
+
+    let mut terminal = Terminal::document("source\n");
+    install_files_commands(&mut terminal);
+    terminal.render();
+    let files = terminal.open_files(vec![item("A"), item("B")], vec![]);
+    publish_workspace_tree(&mut terminal, 0, None);
+    terminal.native("data.move-down");
+    terminal.updates(files);
+    terminal.native("git.sidebar");
+    let git = terminal.workbench.git.as_ref().unwrap();
+    let sidebar = git.pages.subscription().unwrap();
+    let CommandTarget::Page { input, .. } = git.pages.command_target(None).unwrap() else {
+        panic!("the Git sidebar has its own page subscription");
+    };
+    let publish = |terminal: &mut Terminal, update| {
+        terminal.publish(
+            sidebar,
+            input.generation,
+            PluginOutput {
+                display: Some(Display::default()),
+                git_worktree: Some(update),
+                ..Default::default()
+            },
+        );
+    };
+    let untracked = GitWorktreeSnapshot {
+        workspace: terminal.state.workspace_root.clone().into(),
+        worktree: terminal.state.workspace_root.clone().into(),
+        scan: GitStatusRevision::next(),
+        line_counts: GitLineCountPhase::Pending,
+        path_warning: None,
+        entries: vec![GitEntry {
+            path: "A/cached-child".into(),
+            original_path: None,
+            status: WorktreeEntryStatus::Untracked,
+            line_stats: None,
+        }],
+    };
+    publish(
+        &mut terminal,
+        GitWorktreeUpdate::Snapshot(untracked.clone()),
+    );
+    let pane = terminal.workbench.active_pane().unwrap();
+    assert!(terminal.workbench.close_git_comparison(pane));
+    terminal.native("git.sidebar");
+    assert_eq!(
+        terminal
+            .workbench
+            .git
+            .as_ref()
+            .unwrap()
+            .pages
+            .subscription(),
+        Some(sidebar)
+    );
+    let has_added_badge = |terminal: &mut Terminal| {
+        terminal.render().rows.iter().any(|row| {
+            row_text(row).contains("cached-child") && row.spans.iter().any(|span| span.text == "A")
+        })
+    };
+    assert!(!has_added_badge(&mut terminal));
+    terminal.updates(files);
+
+    let mut staged = untracked.clone();
+    staged.scan = GitStatusRevision::next();
+    staged.entries[0].status = WorktreeEntryStatus::Tracked {
+        index: TrackedChange::Added,
+        worktree: TrackedChange::Unmodified,
+    };
+    publish(
+        &mut terminal,
+        GitWorktreeUpdate::Delta(staged.delta_from(&untracked).unwrap()),
+    );
+    assert!(has_added_badge(&mut terminal));
+    assert_eq!(
+        terminal.active_page().selection,
+        single_selection("A/cached-child")
+    );
+    assert!(terminal.updates(files).is_empty());
 }
 
 #[test]

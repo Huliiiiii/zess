@@ -169,8 +169,10 @@ fn symbol_navigation_rejects_rows_from_before_a_live_disk_or_index_change() {
                 if message.contains("source has changed")
         ));
         if matches!(changed, Changed::Disk) {
-            assert_eq!(session.document(buffer).unwrap().text(), original);
-            session.reload_document(buffer).unwrap();
+            let document = session.document(buffer).unwrap();
+            assert_eq!(document.text(), original);
+            let version = document.document_version();
+            session.reload_document(buffer, &path, version).unwrap();
         }
         let refreshed = pick_symbol(&mut session, side);
         assert_eq!(refreshed.symbol.line, 1);

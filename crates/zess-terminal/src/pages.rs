@@ -9,8 +9,8 @@ use std::{
 use serde_json::{Value, json};
 use zess_git::{DiffSide, IndexSnapshot};
 use zess_plugin::{
-    HostRequest, IdentityRegistry, ItemNavigation, ItemSelection, ItemSourceRevision, ModeId,
-    Navigation, PageCachePolicy, PageNavigationSource, StatusConfig,
+    HostRequest, IdentityRegistry, ItemFilterDomain, ItemNavigation, ItemSelection,
+    ItemSourceRevision, ModeId, Navigation, PageCachePolicy, PageNavigationSource, StatusConfig,
 };
 use zess_protocol::{
     ClientMessage, CommandAction, CommandTarget,
@@ -33,49 +33,33 @@ use crate::{documents::Documents, statusline::Statuslines};
 mod cache;
 mod files;
 mod filter;
+mod git;
 pub(crate) mod live_diff;
+mod outline;
 mod presentation;
 mod project_symbols;
+mod publication;
 mod render_cache;
+mod subscription;
 #[cfg(test)]
 mod tests;
-use files::{DirectoryCache, FileRows, FileRowsUpdate};
+mod workspace_search;
+use files::{DirectoryCache, FileRows, FileRowsUpdate, LocalFiles};
 pub(crate) use filter::ItemAnchors;
 use filter::PageFilterEdit;
+use git::{GitFiles, GitWorktree, WorktreePublication};
+pub(crate) use git::{GitWorktreeChange, GitWorktreeChanges, StageWorktreePublication};
+use outline::{ClientOutline, OutlineBackend};
 pub(crate) use presentation::item_rows;
 use presentation::{PreviewSource, Previews};
 use project_symbols::ProjectSymbols;
-use render_cache::{RenderCache, RowsProjection};
+use render_cache::RenderCache;
+use subscription::PageSubscription;
+use workspace_search::WorkspaceSearch;
 
 struct PageIdentity {
     view_id: u64,
     buffer_id: u64,
-}
-
-struct PendingSourceNavigation {
-    generation: u64,
-    fullscreen: bool,
-}
-
-struct PageSubscription {
-    id: u64,
-    // An active page gets a new transport ID after reconnect.
-    first_id: u64,
-    item_source_revision: Option<ItemSourceRevision>,
-    patch_revision: Option<u64>,
-    source_navigation: Option<PendingSourceNavigation>,
-}
-
-impl PageSubscription {
-    fn cancel_fullscreen_navigation(&mut self) {
-        if self
-            .source_navigation
-            .as_ref()
-            .is_some_and(|pending| pending.fullscreen)
-        {
-            self.source_navigation = None;
-        }
-    }
 }
 
 enum PreviewFocus {
@@ -84,12 +68,43 @@ enum PreviewFocus {
     Requested(u64),
 }
 
+enum PageRows {
+    Plugin(FileRows),
+    WorkspaceFiles(Box<LocalFiles>),
+    Git(GitFiles),
+    ClientOutline(Box<ClientOutline>),
+    ServerOutline,
+    WorkspaceSearch(WorkspaceSearch),
+    ProjectSymbols(ProjectSymbols),
+    LocalItems,
+}
+
+impl Default for PageRows {
+    fn default() -> Self {
+        Self::Plugin(FileRows::default())
+    }
+}
+
+impl PageRows {
+    fn split(&self) -> Self {
+        match self {
+            Self::ProjectSymbols(symbols) => Self::ProjectSymbols(symbols.clone()),
+            Self::WorkspaceSearch(search) => Self::WorkspaceSearch(search.clone()),
+            Self::ClientOutline(outline) => Self::ClientOutline(outline.clone()),
+            Self::ServerOutline => Self::ServerOutline,
+            Self::LocalItems => Self::LocalItems,
+            _ => Self::default(),
+        }
+    }
+}
+
 struct Page {
     position: PagePosition<ModeId>,
     identities: IdentityRegistry,
     display: Display,
+    item_filter_domain: ItemFilterDomain,
     cache_policy: PageCachePolicy,
-    file_rows: FileRows,
+    rows: PageRows,
     columns: RowColumns,
     item_count: usize,
     identity: Option<PageIdentity>,
@@ -101,11 +116,8 @@ struct Page {
     visible_preview: Option<PageCacheEntry>,
     visible_rows: Option<PageCacheEntry>,
     subscription: Option<PageSubscription>,
-    project_symbols: Option<ProjectSymbols>,
     filter_edit: Option<PageFilterEdit>,
     pending_filter_anchors: Option<ItemAnchors>,
-    local: bool,
-    generation: u64,
     preview_focus: PreviewFocus,
     document_scoped: bool,
     modified: bool,
@@ -141,12 +153,14 @@ impl Page {
                 horizontal_scroll: 0,
                 mode: ModeId::NORMAL,
                 filter: None,
+                files_expanded: None,
                 preview: None,
             },
             identities,
             display,
+            item_filter_domain: ItemFilterDomain::default(),
             cache_policy: PageCachePolicy::default(),
-            file_rows: FileRows::default(),
+            rows: PageRows::default(),
             columns: RowColumns::default(),
             item_count: 0,
             identity: None,
@@ -158,11 +172,8 @@ impl Page {
             visible_preview: None,
             visible_rows: None,
             subscription: None,
-            project_symbols: None,
             filter_edit: None,
             pending_filter_anchors: None,
-            local: false,
-            generation: 0,
             preview_focus: PreviewFocus::Automatic,
             document_scoped: true,
             modified: false,
@@ -173,14 +184,10 @@ impl Page {
         }
     }
 
-    fn subscription_id(&self) -> Option<u64> {
-        self.subscription
-            .as_ref()
-            .map(|subscription| subscription.id)
-    }
-
-    fn ready(&self) -> bool {
-        self.local || self.subscription.is_some()
+    const fn ready(&self) -> bool {
+        matches!(self.rows, PageRows::LocalItems)
+            || self.subscription.is_some()
+            || self.has_local_outline()
     }
 
     fn live_diff_visible(&self) -> bool {
@@ -188,25 +195,6 @@ impl Page {
             !editor.fallback && self.position.selection.primary.as_ref() == Some(&editor.primary)
         }) && self.previews.has_live_diff_slot()
             && !self.previews.retains_stale_content()
-    }
-
-    fn command_input(&self, register: Option<char>) -> PageCommandInput {
-        PageCommandInput {
-            generation: self.generation,
-            selection: self.position.selection.clone(),
-            item_source_revision: self
-                .subscription
-                .as_ref()
-                .and_then(|subscription| subscription.item_source_revision),
-            register,
-        }
-    }
-
-    fn command_target(&self, register: Option<char>) -> Option<CommandTarget> {
-        Some(CommandTarget::Page {
-            subscription_id: self.subscription_id()?,
-            input: self.command_input(register),
-        })
     }
 
     fn preview_pending(&mut self) {
@@ -286,29 +274,19 @@ impl Page {
         !matches!(self.preview_focus, PreviewFocus::Local(current) if current == generation)
     }
 
-    fn input(&self, width: u16, height: u16, focused: bool) -> PageInput {
-        PageInput {
-            generation: self.generation,
-            selection: self.verified_file_selection().clone(),
-            register: self.register,
-            mode: self.identities.mode_name(self.position.mode).to_string(),
-            filter: self.position.filter.clone(),
-            source_buffer: self.position.source_buffer,
-            width: if self.previews.snapshot().is_some() {
-                usize::from(width.saturating_sub(1)) / 2
-            } else {
-                usize::from(width)
-            },
-            active: focused && self.previews.scope().is_none(),
-            preview_width: usize::from(width) / 2,
-            preview_height: usize::from(height.saturating_sub(1)),
-        }
+    fn filter_pending(&self) -> bool {
+        self.subscription
+            .as_ref()
+            .is_some_and(|subscription| subscription.filter_pending)
     }
 
     fn item_rows(&self, height: u16) -> Range<usize> {
         let status = self.options.get("statusline").and_then(Value::as_str) != Some("");
         let end = usize::from(height.saturating_sub(1)).saturating_sub(usize::from(status));
-        let header = end > 0 && (!self.display.tabs.is_empty() || !self.display.header.is_empty());
+        let header = end > 0
+            && (!self.display.tabs.is_empty()
+                || !self.display.header.is_empty()
+                || (!status && self.filter_pending()));
         usize::from(header)..end
     }
 
@@ -338,65 +316,6 @@ impl Page {
         true
     }
 
-    fn update(
-        &mut self,
-        event: ResourceEvent,
-        width: u16,
-        height: u16,
-        focused: bool,
-    ) -> Option<ClientMessage> {
-        if let ResourceEvent::Select { navigation } = &event {
-            self.pending_filter_anchors = None;
-            self.preview_selection_pending();
-            if self.defer_file_selection(*navigation) {
-                if let Some(subscription) = &mut self.subscription {
-                    subscription.source_navigation = None;
-                }
-                return None;
-            }
-        }
-        let subscription = self.subscription.as_mut()?;
-        let subscription_id = subscription.id;
-        self.generation += 1;
-        if matches!(event, ResourceEvent::Resize)
-            && let PreviewFocus::Local(generation) | PreviewFocus::Requested(generation) =
-                &mut self.preview_focus
-            && *generation + 1 == self.generation
-        {
-            *generation = self.generation;
-        }
-        match event {
-            ResourceEvent::OpenSource { fullscreen, .. }
-            | ResourceEvent::CommitSource { fullscreen, .. } => {
-                subscription.source_navigation = Some(PendingSourceNavigation {
-                    generation: self.generation,
-                    fullscreen,
-                });
-            }
-            ResourceEvent::OpenLiveDiff { .. }
-            | ResourceEvent::OpenGitComparison { .. }
-            | ResourceEvent::OpenGitSymbol { .. } => {
-                subscription.source_navigation = Some(PendingSourceNavigation {
-                    generation: self.generation,
-                    fullscreen: false,
-                });
-            }
-            _ if event.supersedes_source_navigation()
-                && self.position.source.kind.as_str() != "git-sidebar" =>
-            {
-                subscription.source_navigation = None;
-            }
-            _ => {}
-        }
-        Some(ClientMessage::Resource {
-            request: ResourceRequest::Update {
-                subscription_id,
-                input: self.input(width, height, focused),
-                event,
-            },
-        })
-    }
-
     fn measure_display(&mut self) {
         self.columns = RowColumns::measure(&self.display.rows, self.display.column_alignment);
         self.item_count = self
@@ -409,104 +328,9 @@ impl Page {
             .len();
     }
 
-    fn apply_projection(&mut self, update: &mut ResourceUpdate, height: u16, rows_unchanged: bool) {
-        self.document_scoped = update.document_scoped;
-        let output = &mut update.output;
-        if let Some(metadata) = update.metadata.take() {
-            self.identity = Some(PageIdentity {
-                view_id: metadata.view_id,
-                buffer_id: metadata.buffer_id,
-            });
-            self.options = metadata.options;
-        }
-        if let Some(modified) = output.modified {
-            self.modified = modified;
-        }
-        let waiting_for_rows = !rows_unchanged
-            && output
-                .display
-                .as_ref()
-                .is_some_and(|display| display.loading && display.rows.is_empty());
-        if waiting_for_rows && !self.display.rows.is_empty() {
-            let display = output.display.as_mut().unwrap();
-            self.display.loading = display.loading;
-            self.display.status = std::mem::take(&mut display.status);
-        } else {
-            let sidebar_rows_changed = !rows_unchanged
-                && output.display.is_some()
-                && self.position.source.kind.as_str() == "git-sidebar";
-            let previous_sidebar_row = if sidebar_rows_changed
-                && let Some(id) = self.position.selection.primary.as_ref()
-            {
-                self.display.rows.iter().position(|row| &row.id == id)
-            } else {
-                None
-            };
-            if let Some(mut display) = output.display.take() {
-                if self.jump.is_some()
-                    && (display.header != self.display.header
-                        || !rows_unchanged
-                            && !display.rows.iter().map(|row| &row.id).eq(self
-                                .display
-                                .rows
-                                .iter()
-                                .map(|row| &row.id)))
-                {
-                    self.jump = None;
-                }
-                let measure =
-                    !rows_unchanged || display.column_alignment != self.display.column_alignment;
-                if rows_unchanged {
-                    display.rows = std::mem::take(&mut self.display.rows);
-                }
-                self.display = display;
-                let subscription = self
-                    .subscription
-                    .as_mut()
-                    .expect("page projections belong to an active subscription");
-                subscription.item_source_revision = output.item_source_revision;
-                if measure {
-                    self.measure_display();
-                }
-            }
-            if let Some(selection) = output.selection.take()
-                && (!waiting_for_rows || self.position.selection.primary.is_none())
-            {
-                let moved = selection.primary != self.position.selection.primary;
-                self.position.selection = selection;
-                if moved {
-                    if self.is_git() {
-                        self.preview_selection_pending();
-                    }
-                    if self.position.source.kind.as_str() != "git-sidebar" {
-                        self.subscription.as_mut().unwrap().source_navigation = None;
-                    }
-                    if matches!(self.preview_focus, PreviewFocus::Requested(generation) if generation == update.generation)
-                    {
-                        self.preview_focus = PreviewFocus::Local(update.generation);
-                    }
-                }
-                if (moved || sidebar_rows_changed)
-                    && let Some(row) = self
-                        .display
-                        .rows
-                        .iter()
-                        .position(|r| Some(&r.id) == self.position.selection.primary.as_ref())
-                    && (moved || previous_sidebar_row != Some(row))
-                {
-                    self.position.scroll = zess_ui::scroll_with_margin(
-                        self.position.scroll,
-                        row,
-                        self.item_rows(height).len(),
-                        5,
-                    );
-                }
-            }
-        }
-    }
-
     fn snapshot(&self) -> PagePosition {
         let mut position = self.position.clone();
+        position.files_expanded = self.files_expansion();
         position.preview = self.previews.snapshot().or(position.preview);
         self.save_filter_position(&mut position);
         position.map_mode(|mode| self.identities.mode_name(mode).to_string())
@@ -528,6 +352,7 @@ impl Page {
 #[derive(Default)]
 struct PageTransport {
     identities: IdentityRegistry,
+    outline_backend: RefCell<OutlineBackend>,
     context_epoch: Cell<u64>,
     page_watermarks: RefCell<BTreeMap<u64, u64>>,
     subscription: Cell<u64>,
@@ -535,6 +360,7 @@ struct PageTransport {
     requests: RefCell<Vec<ClientMessage>>,
     file_cache: RefCell<DirectoryCache>,
     render_cache: RefCell<RenderCache>,
+    git_worktree: RefCell<GitWorktree>,
     announced_cache: RefCell<Option<HashSet<PageCacheEntry>>>,
 }
 
@@ -567,6 +393,7 @@ pub(crate) struct PagePublication {
     pub(crate) requests: Vec<HostRequest>,
     pub(crate) document: Option<PageDocument>,
     pub(crate) git_comparison: Option<GitComparisonOutcome>,
+    pub(crate) git_worktree_changes: GitWorktreeChanges,
 }
 
 pub(crate) enum PageMouseHit {
@@ -595,12 +422,6 @@ pub(crate) struct Pages {
     inactive: bool,
     source_buffer: Option<u64>,
     workspace: String,
-}
-
-pub(crate) struct GitSidebarItems {
-    pub(crate) targets: Vec<zess_git::DiffTarget>,
-    pub(crate) staged: Vec<zess_git::DiffTarget>,
-    pub(crate) unstaged: Vec<zess_git::DiffTarget>,
 }
 
 impl Pages {
@@ -840,7 +661,7 @@ impl Pages {
             None,
             pages.identities().clone(),
         );
-        page.local = true;
+        page.rows = PageRows::LocalItems;
         page.display.title = title.into();
         page.options = json!({"double-click-command": open_command});
         pages.stack.push(page);
@@ -849,37 +670,6 @@ impl Pages {
 
     pub(crate) fn primary_item(&self) -> Option<&str> {
         self.stack.last()?.position.selection.primary.as_deref()
-    }
-
-    pub(crate) fn git_sidebar_selection_has_changes(&self, side: DiffSide) -> bool {
-        let Some(page) = self.stack.last() else {
-            return false;
-        };
-        let selection = &page.position.selection;
-        let ids = if selection.selected.is_empty() {
-            selection.primary.as_slice()
-        } else {
-            selection.selected.as_slice()
-        };
-        let Some(targets) = page.display.status_data[side.as_str()].as_array() else {
-            return false;
-        };
-        ids.iter()
-            .filter_map(|id| id.strip_prefix("file:"))
-            .any(|path| {
-                targets
-                    .iter()
-                    .any(|target| target["path"].as_str() == Some(path))
-            })
-    }
-
-    pub(crate) fn git_sidebar_items(&self) -> Option<GitSidebarItems> {
-        let data = &self.stack.last()?.display.status_data;
-        Some(GitSidebarItems {
-            targets: serde_json::from_value(data["targets"].clone()).ok()?,
-            staged: serde_json::from_value(data[DiffSide::Staged.as_str()].clone()).ok()?,
-            unstaged: serde_json::from_value(data[DiffSide::Unstaged.as_str()].clone()).ok()?,
-        })
     }
 
     pub(crate) fn git_sidebar_directory_selected(&self) -> bool {
@@ -892,6 +682,9 @@ impl Pages {
             return;
         };
         if page.position.selection.primary.as_deref() == Some(id) {
+            return;
+        }
+        if page.has_local_git_files() && !page.reveal_git_file(id, self.height) {
             return;
         }
         if let Some(row) = page.display.rows.iter().position(|row| row.id == id) {
@@ -910,9 +703,10 @@ impl Pages {
     }
 
     pub(crate) fn label_width(&self) -> usize {
-        self.stack
-            .last()
-            .map_or(0, |page| page.columns.label_width())
+        self.stack.last().map_or(0, |page| match &page.rows {
+            PageRows::Git(files) => files.label_width,
+            _ => page.columns.label_width(),
+        })
     }
 
     pub(crate) fn publish_local_items(
@@ -978,7 +772,12 @@ impl Pages {
         }
     }
 
-    pub(crate) fn attach(&self, context_epoch: u64) -> u64 {
+    pub(crate) fn attach(
+        &self,
+        context_epoch: u64,
+        server: &zess_protocol::ServerInstanceId,
+    ) -> u64 {
+        self.transport.git_worktree.borrow_mut().attach(server);
         self.transport.context_epoch.replace(context_epoch)
     }
 
@@ -1010,6 +809,10 @@ impl Pages {
             return;
         }
         self.workspace = workspace;
+        self.transport
+            .git_worktree
+            .borrow_mut()
+            .set_workspace(&self.workspace);
         self.clear_cache();
         for page in self
             .stack
@@ -1017,6 +820,10 @@ impl Pages {
             .chain(&mut self.cached)
             .chain(self.inactive_tabs.values_mut().flatten())
         {
+            if matches!(page.rows, PageRows::Git(_)) {
+                page.rows = PageRows::default();
+            }
+            page.invalidate_workspace_search();
             page.visible_preview = None;
             page.visible_rows = None;
             page.previews.set_root(&self.workspace);
@@ -1024,7 +831,7 @@ impl Pages {
     }
 
     pub(crate) fn event_slot(&self) -> Option<&str> {
-        self.stack.last()?.previews.focused_slot()
+        self.stack.last()?.previews.interaction_slot()
     }
 
     pub(crate) fn diff_search_kind(&self) -> Option<TextPromptKind> {
@@ -1050,7 +857,9 @@ impl Pages {
 
     pub(crate) fn command_buffer_kind(&self) -> Option<&str> {
         let page = self.stack.last()?;
-        page.subscription_id()?;
+        if page.subscription.is_none() && !page.has_local_outline() {
+            return None;
+        }
         Some(page.position.source.kind.as_str())
     }
 
@@ -1063,25 +872,32 @@ impl Pages {
         target: &mut CommandTarget,
         kind: &str,
         event: &str,
-    ) {
+    ) -> bool {
         let CommandTarget::Page {
             subscription_id,
             input,
         } = target
         else {
-            return;
+            return false;
         };
         let Some(page) = self.stack.last_mut().filter(|page| {
             page.subscription_id() == Some(*subscription_id)
                 && page.position.source.kind.as_str() == kind
                 && page.previews.scope().is_none()
         }) else {
-            return;
+            return false;
         };
-        if page.navigate_file_rows(event, &mut self.transport.file_cache.borrow_mut()) {
-            page.generation += 1;
-            input.generation = page.generation;
+        if page.has_local_file_rows() {
+            return self.navigate_local_file_rows(event);
         }
+        if page.navigate_file_rows(event, &mut self.transport.file_cache.borrow_mut()) {
+            input.generation = page
+                .subscription
+                .as_mut()
+                .expect("the Files command targets the current subscription")
+                .advance();
+        }
+        false
     }
 
     fn file_cache_entries(&self) -> Vec<PageCacheEntry> {
@@ -1094,10 +910,15 @@ impl Pages {
         reason: ResourceCacheInvalidation,
     ) {
         self.transport.file_cache.borrow_mut().invalidate(entries);
-        if matches!(reason, ResourceCacheInvalidation::Changed)
-            && let Some(page) = self.stack.last_mut()
-        {
-            page.file_cache_invalidated(entries);
+        if matches!(reason, ResourceCacheInvalidation::Changed) {
+            for page in self
+                .stack
+                .iter_mut()
+                .chain(&mut self.cached)
+                .chain(self.inactive_tabs.values_mut().flatten())
+            {
+                page.file_cache_invalidated(entries);
+            }
         }
     }
 
@@ -1112,7 +933,12 @@ impl Pages {
             }
         } else {
             self.clear_file_cache();
-            if let Some(page) = self.stack.last_mut() {
+            for page in self
+                .stack
+                .iter_mut()
+                .chain(&mut self.cached)
+                .chain(self.inactive_tabs.values_mut().flatten())
+            {
                 page.revalidate_file_rows();
             }
         }
@@ -1196,10 +1022,13 @@ impl Pages {
     }
 
     pub(crate) fn scope(&self) -> Option<&str> {
+        if self.suspended {
+            return None;
+        }
         let page = self
             .stack
             .last()
-            .filter(|page| page.subscription.is_some())?;
+            .filter(|page| page.subscription.is_some() || page.has_local_outline())?;
         Some(
             page.previews
                 .scope()
@@ -1208,10 +1037,13 @@ impl Pages {
     }
 
     pub(crate) fn kind(&self) -> Option<&str> {
+        if self.suspended {
+            return None;
+        }
         let page = self
             .stack
             .last()
-            .filter(|page| page.subscription.is_some())?;
+            .filter(|page| page.subscription.is_some() || page.has_local_outline())?;
         Some(
             page.previews
                 .kind()
@@ -1230,7 +1062,7 @@ impl Pages {
     pub(crate) fn allow_preview_focus(&mut self, kind: &str, event: &str) {
         if let Some(page) = self.stack.last_mut()
             && page.position.source.kind.as_str() == kind
-            && page.cache_policy == PageCachePolicy::FileTree
+            && page.cache_policy.uses_file_tree()
             && matches!(event, "find" | "toggle_ignored")
         {
             page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
@@ -1241,13 +1073,13 @@ impl Pages {
                 || (event == "open" && matches!(kind, "git" | "git-commit-files")))
         {
             // A preview reply for this generation refers to the current selection.
-            page.preview_focus = PreviewFocus::Requested(page.generation);
+            page.preview_focus = PreviewFocus::Requested(page.generation());
         }
     }
 
     pub(crate) fn focus_changed(&mut self) {
         if let Some(page) = self.stack.last_mut() {
-            page.preview_focus = PreviewFocus::Local(page.generation);
+            page.preview_focus = PreviewFocus::Local(page.generation());
             page.position.preview = None;
             if let Some(subscription) = &mut page.subscription {
                 subscription.cancel_fullscreen_navigation();
@@ -1255,55 +1087,12 @@ impl Pages {
         }
     }
 
-    fn subscribe(&mut self) {
-        if self.suspended {
-            return;
-        }
-        let Some(page) = self.stack.last_mut() else {
-            return;
-        };
-        page.live_diff_request = None;
-        page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
-        let subscription_id = allocate_id(&self.transport.subscription);
-        let first_id = page
-            .subscription
-            .as_ref()
-            .map_or(subscription_id, |previous| previous.first_id);
-        page.subscription = Some(PageSubscription {
-            id: subscription_id,
-            first_id,
-            item_source_revision: None,
-            patch_revision: None,
-            source_navigation: None,
-        });
-        page.generation = 0;
-        page.preview_focus = PreviewFocus::Automatic;
-        page.identity = None;
-        page.revalidate_file_rows();
-        page.preview_pending();
-        let request = if let Some(project) = &page.project_symbols {
-            page.display.loading = true;
-            project.request(subscription_id)
-        } else {
-            ResourceRequest::Subscribe {
-                subscription_id,
-                page_id: page.position.page_id,
-                clone_from: page.position.clone_from,
-                source: page.position.source.clone(),
-                input: page.input(self.width, self.height, !self.inactive),
-            }
-        };
-        self.transport
-            .requests
-            .borrow_mut()
-            .push(ClientMessage::Resource { request });
-    }
-
     pub(crate) fn split(&self) -> anyhow::Result<Self> {
         let source = self.stack.last().expect("split requires a visible page");
         let mut pages = self.sibling();
         pages.last_search.clone_from(&self.last_search);
         let mut position = source.position.clone();
+        position.files_expanded = source.files_expansion();
         let page_id = self.transport.allocate_page();
         position.page_id = page_id;
         position.clone_from = Some(PageSplit {
@@ -1318,8 +1107,9 @@ impl Pages {
             display: source.display.clone(),
             columns: source.columns.clone(),
             item_count: source.item_count,
+            item_filter_domain: source.item_filter_domain,
             cache_policy: source.cache_policy,
-            project_symbols: source.project_symbols.clone(),
+            rows: source.rows.split(),
             options: source.options.clone(),
             previews: source.previews.split()?,
             preview_primary: source.preview_primary.clone(),
@@ -1344,80 +1134,6 @@ impl Pages {
         self.stack.last().map(|page| page.position.page_id)
     }
 
-    pub(crate) fn command_origin(&self) -> Option<(PageId, u64)> {
-        let page = self.stack.last()?;
-        Some((page.position.page_id, page.subscription.as_ref()?.first_id))
-    }
-
-    pub(crate) fn command_result_subscription(&self, page_id: PageId, origin: u64) -> Option<u64> {
-        let page = self.stack.last()?;
-        let subscription = page.subscription.as_ref()?;
-        (page.position.page_id == page_id
-            && (subscription.first_id..=subscription.id).contains(&origin))
-        .then_some(subscription.id)
-    }
-
-    pub(crate) fn reconnect(&mut self) {
-        self.abort_filter();
-        self.subscribe();
-    }
-
-    fn release(&mut self, discard: bool) {
-        self.abort_filter();
-        if let Some(page) = self.stack.last_mut() {
-            page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
-            let subscription = page.subscription.take();
-            if page.project_symbols.is_some()
-                && let Some(subscription) = &subscription
-            {
-                self.transport.cancel_project_symbols(subscription.id);
-            }
-            let request = if discard && page.project_symbols.is_none() {
-                self.transport
-                    .file_cache
-                    .borrow_mut()
-                    .forget_page(page.position.page_id);
-                ResourceRequest::Discard {
-                    page_id: page.position.page_id,
-                }
-            } else if let Some(subscription) = subscription {
-                ResourceRequest::Release {
-                    subscription_id: subscription.id,
-                }
-            } else {
-                return;
-            };
-            self.transport
-                .requests
-                .borrow_mut()
-                .push(ClientMessage::Resource { request });
-        }
-    }
-
-    pub(crate) fn discard(self) {
-        let mut cache = self.transport.file_cache.borrow_mut();
-        let requests = self
-            .stack
-            .iter()
-            .chain(&self.cached)
-            .chain(self.inactive_tabs.values().flatten())
-            .map(|page| {
-                let page_id = page.position.page_id;
-                cache.forget_page(page_id);
-                let request = if page.project_symbols.is_some()
-                    && let Some(subscription_id) = page.subscription_id()
-                {
-                    self.transport.cancel_project_symbols(subscription_id);
-                    ResourceRequest::Release { subscription_id }
-                } else {
-                    ResourceRequest::Discard { page_id }
-                };
-                ClientMessage::Resource { request }
-            })
-            .collect::<Vec<_>>();
-        self.transport.requests.borrow_mut().extend(requests);
-    }
-
     pub(crate) fn suspend(&mut self) {
         self.release(false);
         self.suspended = true;
@@ -1435,7 +1151,7 @@ impl Pages {
         self.cached.extend(
             self.stack
                 .drain(..)
-                .filter(|page| page.project_symbols.is_none()),
+                .filter(|page| !matches!(page.rows, PageRows::ProjectSymbols(_))),
         );
         self.suspended = false;
     }
@@ -1494,6 +1210,9 @@ impl Pages {
         for page in stack {
             let page_id = page.position.page_id;
             self.discard_child_tabs(page_id);
+            if page.has_local_outline() {
+                continue;
+            }
             self.transport.file_cache.borrow_mut().forget_page(page_id);
             self.transport
                 .requests
@@ -1531,7 +1250,7 @@ impl Pages {
         let page = self.stack.pop().unwrap();
         if force {
             self.discard_child_tabs(page.position.page_id);
-        } else if page.project_symbols.is_none() {
+        } else if !matches!(page.rows, PageRows::ProjectSymbols(_)) {
             self.cached.push(page);
         }
         self.subscribe();
@@ -1603,7 +1322,7 @@ impl Pages {
     fn update(&mut self, event: ResourceEvent) {
         if matches!(event, ResourceEvent::Refresh)
             && let Some(page) = self.stack.last_mut()
-            && page.cache_policy == PageCachePolicy::FileTree
+            && page.cache_policy.uses_file_tree()
         {
             self.transport.file_cache.borrow_mut().clear();
             page.revalidate_file_rows();
@@ -1611,8 +1330,19 @@ impl Pages {
         let Some(page) = self.stack.last_mut() else {
             return;
         };
-        if page.project_symbols.is_some() {
+        if matches!(page.rows, PageRows::ProjectSymbols(_)) || page.has_local_outline() {
             return;
+        }
+        if matches!(page.rows, PageRows::WorkspaceSearch(_)) {
+            match event {
+                ResourceEvent::Select { .. }
+                | ResourceEvent::FilterChanged
+                | ResourceEvent::ModeChanged
+                | ResourceEvent::Resize
+                | ResourceEvent::Register => return,
+                ResourceEvent::Refresh => page.begin_workspace_search_refresh(),
+                _ => {}
+            }
         }
         if page.subscription.is_some() && matches!(event, ResourceEvent::Select { .. }) {
             self.transport
@@ -1647,7 +1377,7 @@ impl Pages {
         if self.inactive == focused {
             self.inactive = !focused;
             if !focused && let Some(page) = self.stack.last_mut() {
-                page.preview_focus = PreviewFocus::Local(page.generation);
+                page.preview_focus = PreviewFocus::Local(page.generation());
                 if let Some(subscription) = &mut page.subscription {
                     subscription.cancel_fullscreen_navigation();
                 }
@@ -1718,8 +1448,16 @@ impl Pages {
         if let Some(page) = self.stack.last_mut()
             && page.position.mode != mode
         {
+            let local_filter = (page.has_local_git_files() || page.has_local_file_rows())
+                && (mode == ModeId::FILTER || page.position.mode == ModeId::FILTER);
             page.position.mode = mode;
-            self.update(ResourceEvent::ModeChanged);
+            if page.has_local_outline() {
+                page.publish_outline_header();
+            } else if page.has_local_file_rows() && local_filter {
+                page.display.header = page.file_filter_header();
+            } else if !local_filter {
+                self.update(ResourceEvent::ModeChanged);
+            }
         }
     }
 
@@ -1800,6 +1538,9 @@ impl Pages {
 
     pub(crate) fn command(&mut self, name: &str, count: usize) -> bool {
         let count = count.max(1);
+        if self.outline_command(name) || self.workspace_search_command(name) {
+            return true;
+        }
         if matches!(name, "git" | "files") {
             self.open(name, json!({}));
             return true;
@@ -1831,7 +1572,7 @@ impl Pages {
             return true;
         }
         match name {
-            "diff.apply-selection" if !page.local => {
+            "diff.apply-selection" if !matches!(page.rows, PageRows::LocalItems) => {
                 let subscription = page.subscription.as_ref().unwrap();
                 match subscription
                     .patch_revision
@@ -1855,6 +1596,7 @@ impl Pages {
                     self.effects.push(HostRequest::MiniBuffer {
                         purpose: "diff-search".into(),
                         text: String::new(),
+                        mode: zess_plugin::MiniBufferMode::Text,
                         key_scope: None,
                         confirmation: None,
                     });
@@ -1936,7 +1678,7 @@ impl Pages {
                 if page.position.mode == ModeId::NORMAL
                     && page.position.selection.selected.len() <= 1
                 {
-                    if page.local {
+                    if matches!(page.rows, PageRows::LocalItems) {
                         return true;
                     }
                     return self.close(false);
@@ -2113,317 +1855,14 @@ impl Pages {
         true
     }
 
-    fn discard_document(&mut self, document: PageDocument) {
-        if document.fullscreen {
-            self.actions.push(CommandAction::ClosePageDocument {
-                buffer_id: document.buffer_id,
-                force: false,
-            });
-        }
-    }
-
-    pub(crate) fn apply(&mut self, mut update: ResourceUpdate) -> PagePublication {
-        if let ResourceUpdateKind::ProjectSymbols(symbols) = update.kind {
-            if self.subscription() == Some(update.subscription_id) {
-                self.receive_project_symbols(symbols);
-            }
-            return PagePublication::default();
-        }
-        if matches!(update.kind, ResourceUpdateKind::SubscriptionRejected) {
-            if self.subscription() != Some(update.subscription_id) {
-                return PagePublication::default();
-            }
-            self.release(false);
-            let page = self.stack.pop().unwrap();
-            if page.project_symbols.is_none() {
-                self.cached.push(page);
-            }
-            self.subscribe();
-            return PagePublication {
-                requests: update.output.requests,
-                ..PagePublication::default()
-            };
-        }
-        let is_source_navigation = matches!(
-            update.kind,
-            ResourceUpdateKind::SourceNavigation | ResourceUpdateKind::GitComparison(_)
-        );
-        let Some(page) = self.stack.last_mut().filter(|page| {
-            let Some(subscription) = &page.subscription else {
-                return false;
-            };
-            if subscription.id != update.subscription_id {
-                return false;
-            }
-            if is_source_navigation {
-                subscription
-                    .source_navigation
-                    .as_ref()
-                    .is_some_and(|pending| pending.generation == update.generation)
-            } else {
-                update.generation <= page.generation
-            }
-        }) else {
-            if let Some(document) = update.document {
-                self.discard_document(document);
-            }
-            return PagePublication::default();
-        };
-        let subscription = page.subscription.as_mut().unwrap();
-        if is_source_navigation {
-            subscription.source_navigation = None;
-            return PagePublication {
-                requests: update.output.requests,
-                document: update.document,
-                git_comparison: match update.kind {
-                    ResourceUpdateKind::GitComparison(outcome) => Some(outcome),
-                    _ => None,
-                },
-            };
-        }
-        let current_projection = page.generation == update.generation;
-        let mut show_preview = false;
-        let mut retry_rows = false;
-        let mut deferred_selection = None;
-        let mut settled_empty_file_rows = false;
-        if current_projection {
-            let mut rows_unchanged = false;
-            let mut cache = self.transport.render_cache.borrow_mut();
-            if let Some(metadata) = &update.metadata {
-                let policy_changed = metadata.cache_policy != page.cache_policy;
-                let options_changed = metadata.options != page.options;
-                if policy_changed || options_changed {
-                    page.forget_cached_projections(&mut cache);
-                }
-                if policy_changed
-                    || (page.cache_policy == PageCachePolicy::FileTree && options_changed)
-                {
-                    self.transport
-                        .file_cache
-                        .borrow_mut()
-                        .forget_page(page.position.page_id);
-                    if policy_changed {
-                        page.cache_policy = metadata.cache_policy;
-                        page.file_rows = FileRows::Untracked;
-                    }
-                    if update.output.display.is_none() {
-                        page.revalidate_file_rows();
-                        retry_rows = true;
-                    }
-                }
-            }
-            show_preview = !page.has_deferred_file_selection();
-            if let Some(display) = &mut update.output.display {
-                if let Some(rows) = update.cache.rows.take() {
-                    match cache.fill_rows(page, display, rows) {
-                        RowsProjection::Received => {}
-                        RowsProjection::Unchanged => rows_unchanged = true,
-                        RowsProjection::Missing => {
-                            display.loading = true;
-                            retry_rows = true;
-                        }
-                    }
-                } else if !display.loading || !display.rows.is_empty() {
-                    page.visible_rows = None;
-                }
-            }
-            match page.receive_file_rows(&mut update, &mut self.transport.file_cache.borrow_mut()) {
-                FileRowsUpdate::None => {}
-                FileRowsUpdate::Missing => retry_rows = true,
-                FileRowsUpdate::Selection(navigation) => deferred_selection = Some(navigation),
-            }
-            settled_empty_file_rows = page.cache_policy == PageCachePolicy::FileTree
-                && !retry_rows
-                && update
-                    .output
-                    .display
-                    .as_ref()
-                    .is_some_and(|display| !display.loading && display.rows.is_empty())
-                && update
-                    .output
-                    .selection
-                    .as_ref()
-                    .is_some_and(|selection| selection.primary.is_none());
-            let restoring_filter = !retry_rows
-                && update
-                    .output
-                    .display
-                    .as_ref()
-                    .is_some_and(|display| !display.loading);
-            page.apply_projection(&mut update, self.height, rows_unchanged);
-            if restoring_filter
-                && let Some(anchors) = page.pending_filter_anchors.take()
-                && page.restore_item_anchors(anchors, self.height)
-            {
-                deferred_selection = Some(ItemNavigation::Jump);
-                show_preview = false;
-            }
-        }
-        if !show_preview {
-            // Preserve one-time effects even when the projection refers to an older selection.
-            update.output.requests.retain(|request| {
-                !matches!(
-                    request,
-                    HostRequest::PreviewGroup { .. }
-                        | HostRequest::Preview { .. }
-                        | HostRequest::PreviewPending
-                        | HostRequest::ConfigurePreview { .. }
-                )
-            });
-        }
-        let output = update.output;
-        let last_preview = output.requests.iter().rposition(|request| {
-            matches!(
-                request,
-                HostRequest::PreviewGroup { .. }
-                    | HostRequest::Preview { .. }
-                    | HostRequest::PreviewPending
-            )
-        });
-        let mut preview = show_preview.then(|| update.cache.preview.take()).flatten();
-        if settled_empty_file_rows && last_preview.is_none() && preview.is_none() {
-            page.visible_preview = None;
-            page.previews.clear_file_preview();
-        }
-        let preview_index = preview
-            .as_ref()
-            .map(|preview| preview.request_index.min(output.requests.len()));
-        let mut retry_preview = false;
-        let mut requests = Vec::new();
-        let effects = output.requests.into_iter().map(Some).chain([None]);
-        for (index, request) in effects.enumerate() {
-            // A navigation effect can retire the target before the rest of its output is drained.
-            let Some(page) = self
-                .stack
-                .last_mut()
-                .filter(|page| page.subscription_id() == Some(update.subscription_id))
-            else {
-                break;
-            };
-            if preview_index == Some(index) {
-                let confirmed = self.transport.render_cache.borrow_mut().confirm_preview(
-                    page,
-                    preview.take().unwrap(),
-                    self.width,
-                    self.height,
-                    update.generation,
-                );
-                if confirmed && last_preview.is_none_or(|last| last < index) {
-                    page.subscription.as_mut().unwrap().patch_revision = update.patch_revision;
-                } else if !confirmed {
-                    page.preview_pending();
-                    retry_preview = true;
-                }
-            }
-            let Some(request) = request else {
-                break;
-            };
-            match request {
-                HostRequest::PreviewGroup {
-                    panes,
-                    layout,
-                    focus,
-                } => {
-                    let focus = focus && page.can_focus_preview(update.generation);
-                    let loading = panes.iter().any(|pane| pane.loading());
-                    let has_selected_preview = page.has_selected_preview(self.width, self.height);
-                    if loading && page.position.source.kind.as_str() == "git" {
-                        if page.previews.retains_stale_content() {
-                            page.previews.set_pending_layout(panes, layout);
-                        } else if page.preview_primary != page.position.selection.primary {
-                            page.previews.replace(panes, layout, false);
-                        }
-                        page.preview_pending();
-                        continue;
-                    }
-                    if loading && (has_selected_preview || page.previews.retains_stale_content()) {
-                        if focus && has_selected_preview {
-                            page.previews.focus();
-                        }
-                        page.preview_pending();
-                        continue;
-                    }
-                    let last =
-                        last_preview == Some(index) && preview_index.is_none_or(|at| at <= index);
-                    page.subscription.as_mut().unwrap().patch_revision =
-                        last.then_some(update.patch_revision).flatten();
-                    page.visible_preview = None;
-                    page.previews.replace(panes, layout, focus);
-                    if !loading {
-                        page.own_preview();
-                    }
-                }
-                HostRequest::Preview {
-                    path,
-                    content,
-                    focus,
-                } => {
-                    page.subscription.as_mut().unwrap().patch_revision = None;
-                    let focus = focus && page.can_focus_preview(update.generation);
-                    page.visible_preview = None;
-                    page.previews.single(path, content, focus);
-                    page.own_preview();
-                }
-                HostRequest::PreviewPending => {
-                    page.preview_pending();
-                    if page.is_git() && page.position.selection.primary.is_some() {
-                        page.previews.ensure_loading_pane();
-                    }
-                }
-                HostRequest::ConfigurePreview { header, key_scope } => {
-                    page.previews.configure(header, key_scope)
-                }
-                HostRequest::SetMode { mode } => {
-                    page.position.mode = page.identities.intern_mode(&mode)
-                }
-                HostRequest::Schedule { .. } => {}
-                request => {
-                    if !self.request(&request, 1) {
-                        requests.push(request);
-                    }
-                }
-            }
-        }
-        if current_projection
-            && let Some(page) = self
-                .stack
-                .last_mut()
-                .filter(|page| page.subscription_id() == Some(update.subscription_id))
-            && let Some(preview) = &page.position.preview
-            && !page.previews.retains_stale_content()
-            && page.previews.restore(preview)
-        {
-            page.position.preview = None;
-        }
-        if self.subscription() == Some(update.subscription_id) {
-            if let Some(navigation) = deferred_selection {
-                self.update(ResourceEvent::Select { navigation });
-            } else if retry_preview {
-                self.update(ResourceEvent::Refresh);
-            } else if retry_rows {
-                self.update(ResourceEvent::Resize);
-            } else if show_preview {
-                self.request_live_diff(false);
-            }
-        }
-        let mut document = update.document;
-        if self.subscription() != Some(update.subscription_id)
-            && let Some(discarded) = document.take()
-        {
-            self.discard_document(discarded);
-        }
-        PagePublication {
-            requests,
-            document,
-            git_comparison: None,
-        }
-    }
-
     pub(crate) fn mouse(
         &mut self,
         event: &MouseEvent,
         scroll_lines: usize,
     ) -> Option<PageMouseHit> {
+        if self.suspended {
+            return None;
+        }
         if event.kind != MouseKind::Release
             && (event.column >= self.width || event.row >= self.height.saturating_sub(1))
         {
@@ -2526,6 +1965,9 @@ impl Pages {
         focused: bool,
         documents: Option<&mut Documents>,
     ) -> bool {
+        if self.suspended {
+            return false;
+        }
         let Some(page) = self.stack.last_mut() else {
             return false;
         };
@@ -2557,7 +1999,7 @@ impl Pages {
             stack: self
                 .stack
                 .iter()
-                .filter(|page| page.project_symbols.is_none())
+                .filter(|page| !matches!(page.rows, PageRows::ProjectSymbols(_)))
                 .map(Page::snapshot)
                 .collect(),
             cached: self.cached.iter().map(Page::snapshot).collect(),
@@ -2635,20 +2077,15 @@ impl Pages {
         std::mem::take(&mut *self.transport.requests.borrow_mut())
     }
 
-    pub(crate) fn take_ready_requests(&self, documents_ready: bool) -> Vec<ClientMessage> {
-        if documents_ready {
-            return self.take_requests();
-        }
+    pub(crate) fn take_ready_requests(&self, documents: &Documents) -> Vec<ClientMessage> {
         self.transport
             .requests
             .borrow_mut()
-            .extract_if(.., |message| {
-                !matches!(
-                    message,
-                    ClientMessage::Resource {
-                        request: ResourceRequest::ProjectSymbols { targets, .. },
-                    } if targets.iter().any(|(side, _)| *side == DiffSide::Unstaged)
-                )
+            .extract_if(.., |message| match message {
+                ClientMessage::Resource {
+                    request: ResourceRequest::ProjectSymbols { targets, .. },
+                } => documents.project_symbol_sources_ready(&self.workspace, targets),
+                _ => true,
             })
             .collect()
     }

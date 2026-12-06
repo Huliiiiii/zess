@@ -703,6 +703,14 @@ impl Previews {
             .map(|pane| pane.id.as_str())
     }
 
+    const fn has_interactive_focus(&self) -> bool {
+        self.focused && !self.retains_stale_content()
+    }
+
+    pub(super) fn interaction_slot(&self) -> Option<&str> {
+        self.focused_slot().filter(|_| self.has_interactive_focus())
+    }
+
     pub(super) fn live_diff_candidate(&self) -> Option<(&str, usize, bool)> {
         if !matches!(self.publication, PreviewPublication::Ready) {
             return None;
@@ -758,7 +766,7 @@ impl Previews {
     }
 
     pub(super) fn diff_search_kind(&self) -> Option<TextPromptKind> {
-        if self.focused
+        if self.has_interactive_focus()
             && let Content::Diff(diff) = &self.panes.get(self.active)?.content
         {
             return diff.search_kind();
@@ -771,7 +779,7 @@ impl Previews {
         let pane = self
             .panes
             .get(self.active)
-            .filter(|_| self.focused && !self.retains_stale_content())?;
+            .filter(|_| self.has_interactive_focus())?;
         Some(match &pane.content {
             Content::Text { buffer, .. } => EditorSelection::Text {
                 cursors: buffer.selections(PREVIEW_VIEW),
@@ -798,7 +806,7 @@ impl Previews {
     }
 
     pub(super) fn scope(&self) -> Option<&str> {
-        if !self.focused {
+        if !self.has_interactive_focus() {
             return None;
         }
         let pane = self.panes.get(self.active)?;
@@ -810,14 +818,14 @@ impl Previews {
     }
 
     pub(super) fn kind(&self) -> Option<&str> {
-        if !self.focused {
+        if !self.has_interactive_focus() {
             return None;
         }
         self.panes.get(self.active).map(|pane| pane.content.scope())
     }
 
     pub(super) fn mode(&self) -> Option<&str> {
-        if !self.focused {
+        if !self.has_interactive_focus() {
             return None;
         }
         match &self.panes.get(self.active)?.content {
@@ -843,7 +851,7 @@ impl Previews {
     }
 
     pub(super) fn text_view(&mut self) -> Option<(&mut TextBuffer, u64)> {
-        if !self.focused {
+        if !self.has_interactive_focus() {
             return None;
         }
         let buffer = self.panes.get_mut(self.active)?.content.text_buffer()?;
@@ -1131,11 +1139,14 @@ impl Previews {
         }
     }
 
-    pub(super) fn configure(&mut self, header: String, key_scope: Option<String>) {
+    pub(super) fn configure(&mut self, header: &str, key_scope: Option<&str>) {
         for pane in &mut self.panes {
-            pane.header.clone_from(&header);
+            header.clone_into(&mut pane.header);
             if pane.interactive {
-                pane.key_scope.clone_from(&key_scope);
+                match (&mut pane.key_scope, key_scope) {
+                    (Some(current), Some(scope)) => scope.clone_into(current),
+                    (current, scope) => *current = scope.map(str::to_owned),
+                }
             }
         }
     }
@@ -1175,7 +1186,7 @@ impl Previews {
         *pending_layout = Some(PendingPreviewLayout { layout, slots });
     }
 
-    pub(super) fn retains_stale_content(&self) -> bool {
+    pub(super) const fn retains_stale_content(&self) -> bool {
         matches!(self.publication, PreviewPublication::Stale { .. })
     }
 
@@ -1199,7 +1210,11 @@ impl Previews {
 
     pub(super) fn command(&mut self, name: &str, count: usize) -> bool {
         let name = if matches!(name, "q" | "q!" | "quit" | "quit!")
-            && matches!(self.kind(), Some("diff" | "diff-text"))
+            && self.focused
+            && self
+                .panes
+                .get(self.active)
+                .is_some_and(|pane| matches!(pane.content, Content::Diff(_)))
         {
             "preview.return"
         } else {
@@ -1304,8 +1319,11 @@ pub(super) fn render(
     mut documents: Option<&mut Documents>,
 ) {
     let item_area = page.item_rows(frame.height);
+    let filter_indicator = page.filter_pending().then_some("Filtering…");
     let git_preview = page.is_git();
+    let local_outline = page.has_local_outline();
     let live_diff_visible = page.live_diff_visible();
+    let generation = page.generation();
     let Page {
         position,
         display,
@@ -1316,7 +1334,6 @@ pub(super) fn render(
         previews,
         modified,
         jump,
-        generation,
         live_diff,
         ..
     } = page;
@@ -1353,6 +1370,11 @@ pub(super) fn render(
             .unwrap_or("default");
         let status = !status_name.is_empty();
         let mut labels: Vec<_> = display.tabs.iter().map(tab_label).collect();
+        if let Some(indicator) = filter_indicator
+            && !status
+        {
+            labels.insert(0, indicator.into());
+        }
         if !display.header.is_empty() {
             labels.push(display.header.clone());
         }
@@ -1388,21 +1410,22 @@ pub(super) fn render(
                 && (git["write_command"].is_string() || git["write_epoch"].is_u64());
             let pending = if writing {
                 None
-            } else if identity.is_none() {
-                Some(LoadingScope::View(*generation))
+            } else if identity.is_none() && !local_outline {
+                Some(LoadingScope::View(generation))
             } else if display.loading {
-                Some(if let Some(query) = git["query_id"].as_u64() {
-                    LoadingScope::GitQuery {
-                        generation: *generation,
-                        query,
-                    }
-                } else {
-                    LoadingScope::View(*generation)
-                })
+                Some(
+                    git["query_id"]
+                        .as_u64()
+                        .map_or(LoadingScope::View(generation), |query| {
+                            LoadingScope::GitQuery { generation, query }
+                        }),
+                )
             } else {
                 None
             };
-            let status_target = subscription.map(Target::Page);
+            let status_target = subscription
+                .map(Target::Page)
+                .or_else(|| local_outline.then_some(Target::LocalPage(position.page_id)));
             let loading = status_target.as_ref().map_or(display.loading, |target| {
                 statuslines.show_loading(target, pending) || writing
             });
@@ -1412,8 +1435,15 @@ pub(super) fn render(
             } else {
                 &display.title
             };
-            let mut spans = if let (Some(identity), Some(status_target), Some(config)) =
-                (identity.as_ref(), status_target, config)
+            let status_identity = identity
+                .as_ref()
+                .map(|identity| (identity.view_id, identity.buffer_id))
+                .or_else(|| {
+                    let buffer = position.source_buffer?;
+                    local_outline.then_some((position.page_id.sequence, buffer))
+                });
+            let mut spans = if let (Some((view_id, buffer_id)), Some(status_target), Some(config)) =
+                (status_identity, status_target, config)
             {
                 let context = StatusContext {
                     kind: kind.into(),
@@ -1421,8 +1451,8 @@ pub(super) fn render(
                     active,
                     modified: *modified,
                     loading,
-                    view_id: identity.view_id,
-                    buffer_id: identity.buffer_id,
+                    view_id,
+                    buffer_id,
                     width: main.width,
                     right_inset: inset,
                     mode: Some(page.identities.mode_name(position.mode).to_string()),
@@ -1439,7 +1469,10 @@ pub(super) fn render(
             } else {
                 Vec::new()
             };
-            if spans.is_empty() {
+            if let Some(indicator) = filter_indicator {
+                let style = if active { "status" } else { "status.inactive" };
+                spans = vec![span(fit(indicator, main.width), style)];
+            } else if spans.is_empty() {
                 let style = if active { "status" } else { "status.inactive" };
                 let indicator = if loading && (identity.is_none() || config.is_none()) {
                     loading_text(config, Some(options))
@@ -1559,7 +1592,7 @@ pub(super) fn render(
                 config,
                 statuslines,
                 subscription,
-                *generation,
+                generation,
                 loading,
             );
             if pending_layout.is_some() {

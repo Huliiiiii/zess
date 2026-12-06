@@ -158,7 +158,7 @@ fn leaving_a_search_restores_the_original_selection_before_focusing_another_view
     let mut session = fixture.session(&[path]);
     session.command("vsplit").unwrap();
     let other = session.client_state.focus;
-    session.focus_next(1).unwrap();
+    session.focus_next().unwrap();
     let source = session.client_state.focus;
     let mut input = Input::new(&mut session);
     input.keys(&["v", "/", "b"]);
@@ -205,7 +205,7 @@ fn closing_help_restores_search_input_and_preserves_its_original_selection() {
     input.session.command("help").unwrap();
     input
         .session
-        .execute_command("help.close", json!({}))
+        .execute_command("help.close", &json!({}))
         .unwrap();
     assert_eq!(input.session.active_prompt().unwrap().text, "b");
     assert_eq!(input.text_state().cursors, [(0, 4, 0, 4)]);

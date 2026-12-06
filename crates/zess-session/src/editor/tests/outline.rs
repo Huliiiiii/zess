@@ -286,8 +286,9 @@ fn an_outline_keeps_its_rows_until_reloaded_source_syntax_is_available() {
     session.command("outline").unwrap();
     let outline = session.client_state.focus;
 
-    fs::write(path, "fn revised() {}\n").unwrap();
-    session.reload_document(source).unwrap();
+    fs::write(&path, "fn revised() {}\n").unwrap();
+    let version = session.document(source).unwrap().document_version();
+    session.reload_document(source, &path, version).unwrap();
     assert_eq!(
         session.client_state.views[&outline].location.display.rows[0].text,
         "  function_item original"

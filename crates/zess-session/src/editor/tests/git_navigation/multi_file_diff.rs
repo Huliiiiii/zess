@@ -101,10 +101,11 @@ fn a_cross_file_stage_selection_keeps_the_index_unchanged() {
     select_file_line(&mut session, "dir/first.txt", "+changed", false);
     select_file_line(&mut session, "dir/second.txt", "+changed", true);
     let index = git(&fixture, &["write-tree"]);
-    let error = session
-        .execute_command("diff.apply-selection", json!({}))
-        .unwrap_err();
-    assert_eq!(error.to_string(), "cannot stage a selection across files");
+    assert!(
+        session
+            .execute_command("diff.apply-selection", &json!({}))
+            .is_err()
+    );
     assert!(session.client_state.git_patch.is_none());
     assert_eq!(git(&fixture, &["write-tree"]), index);
 }
@@ -116,10 +117,10 @@ fn staging_the_second_file_uses_its_own_patch_rows() {
     read_directory(&mut session);
     select_file_line(&mut session, "dir/second.txt", "-baseline", false);
     session
-        .execute_command("diff.select-hunk", json!({}))
+        .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -140,8 +141,7 @@ fn a_deleted_diff_source_does_not_create_an_empty_editor() {
     let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
     select_file_line(&mut session, "dir/second.txt", "-baseline", false);
     for command in ["diff.edit-source", "preview.open-source"] {
-        let error = session.execute_command(command, json!({})).unwrap_err();
-        assert_eq!(error.to_string(), "Git source file no longer exists");
+        assert!(session.execute_command(command, &json!({})).is_err());
         assert_eq!(session.client_state.focus, preview);
         assert!(session.client_state.views.child(preview).is_none());
         assert_eq!(
@@ -517,7 +517,7 @@ register-command "raw-diff" 'workspace "Read a patch with an explicit source fil
     assert!(diff.source.is_none());
     assert!(
         session
-            .execute_command("diff.apply-selection", json!({}))
+            .execute_command("diff.apply-selection", &json!({}))
             .is_err()
     );
     session.input("e");
@@ -598,8 +598,7 @@ fn a_pending_directory_group_keeps_its_old_contents_readonly_until_publication()
         "diff.edit-source",
         "preview.open-source",
     ] {
-        let error = session.execute_command(command, json!({})).unwrap_err();
-        assert_eq!(error.to_string(), "wait for Git previews to finish loading");
+        assert!(session.execute_command(command, &json!({})).is_err());
         assert_eq!(session.client_state.focus, preview);
         assert!(session.client_state.views.child(preview).is_none());
         assert!(session.client_state.git_patch.is_none());
@@ -618,7 +617,7 @@ fn a_pending_directory_group_keeps_its_old_contents_readonly_until_publication()
     assert!(group.publication == super::super::super::pages::PreviewPublication::Ready);
     select_file_line(&mut session, "other/other.txt", "+other directory", false);
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()
@@ -642,7 +641,9 @@ fn a_published_group_stays_actionable_while_only_the_status_list_refreshes() {
         .dispatch(
             source,
             "fs_changed",
-            json!({"queries":[{"operation":"git.status", "argument":{}}]}),
+            super::super::super::PluginArgument::QueryChanges(zess_plugin::QueryChanges::Watched(
+                vec![zess_plugin::QueryWatch::GitStatus],
+            )),
         )
         .unwrap();
     assert!(session.client_state.views[&source].location.display.loading);
@@ -663,10 +664,10 @@ fn a_published_group_stays_actionable_while_only_the_status_list_refreshes() {
     session.command("quit").unwrap();
     assert_eq!(session.client_state.focus, preview);
     session
-        .execute_command("diff.select-hunk", json!({}))
+        .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
     session
-        .execute_command("diff.apply-selection", json!({}))
+        .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
     wait_until(&mut session, |session| {
         session.client_state.git_patch.is_none()

@@ -1,6 +1,6 @@
 use super::*;
 use zess_plugin::{CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion};
-use zess_text::DiagnosticDirection;
+use zess_text::{DiagnosticDirection, SourceCopyCommand};
 
 macro_rules! native_commands {
     ($kind:ident, $table:ident, { $( $variant:ident => ($id:literal, $description:literal) ),+ $(,)? }) => {
@@ -61,7 +61,6 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     FocusUp => ("focus-up", "Focus up"),
     FocusDown => ("focus-down", "Focus down"),
     FocusNext => ("focus-next", "Focus next window"),
-    BrowserOpenSource => ("browser.open-source", "Finish browsing and open source"),
 });
 
 native_commands!(DataCommand, DATA_COMMANDS, {
@@ -150,10 +149,7 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
         .filter(|(id, _)| {
             !matches!(
                 *id,
-                "command-prompt"
-                    | "key-sequence-cancel"
-                    | "browser.open-source"
-                    | "workspace.search.close"
+                "command-prompt" | "key-sequence-cancel" | "workspace.search.close"
             )
         })
         .chain(
@@ -163,6 +159,7 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
                 .filter(|(id, _)| *id == "data.filter"),
         )
         .chain(HunkMotion::ALL.map(|motion| (motion.id(), motion.description())))
+        .chain(SourceCopyCommand::ALL.map(|command| (command.command(), command.description())))
         .chain(
             DiagnosticDirection::ALL
                 .map(|direction| (direction.command(), direction.description())),
@@ -179,6 +176,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
         .chain(TEXT_COMMANDS)
         .copied()
         .chain(DiffSelectionCommand::action_infos())
+        .chain(SourceCopyCommand::ALL.map(|command| (command.command(), command.description())))
         .chain(
             DiagnosticDirection::ALL
                 .map(|direction| (direction.command(), direction.description())),
@@ -199,6 +197,7 @@ pub(super) enum NativeAction {
     Preview(PreviewCommand),
     DiffSelection(DiffSelectionCommand),
     Diagnostic(DiagnosticDirection),
+    SourceCopy(SourceCopyCommand),
     Count(u8),
     Editor(EditorCommand),
 }
@@ -226,6 +225,9 @@ impl NativeAction {
         }
         if let Some(direction) = DiagnosticDirection::from_command(name) {
             return Ok(Self::Diagnostic(direction));
+        }
+        if let Some(command) = SourceCopyCommand::from_command(name) {
+            return Ok(Self::SourceCopy(command));
         }
         if let Some(command) = DiffSelectionCommand::parse(name) {
             return Ok(Self::DiffSelection(command));
@@ -259,6 +261,7 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             | EditorCommand::GotoFile,
         )
         | NativeAction::Text(_)
+        | NativeAction::SourceCopy(_)
         | NativeAction::Diagnostic(_) => &["text"],
         NativeAction::Editor(EditorCommand::GotoDefinition) => {
             &[zess_protocol::DEFINITION_KEY_SCOPE]
@@ -348,7 +351,7 @@ impl Session {
         &mut self,
         origin: ViewId,
         action: NativeAction,
-        argument: Value,
+        argument: &Value,
     ) -> Result<()> {
         let command = match action {
             NativeAction::Text(command) => {
@@ -389,7 +392,7 @@ impl Session {
                     origin == self.client_state.focus,
                     "prompt commands require the focused view"
                 );
-                return self.prompt_command(command, &argument);
+                return self.prompt_command(command, argument);
             }
             NativeAction::Data(command) => return self.data_command(origin, command),
             NativeAction::Help(command) => {
@@ -402,6 +405,21 @@ impl Session {
             NativeAction::Diagnostic(direction) => {
                 self.goto_diagnostic(origin, direction);
                 return Ok(());
+            }
+            NativeAction::SourceCopy(command) => {
+                let buffer = self.client_state.views[&origin].location.buffer;
+                let text = self
+                    .buffers
+                    .get_mut(&buffer)
+                    .and_then(Buffer::text)
+                    .context("Copying source information requires a text buffer")?;
+                let relative_path = text
+                    .path()
+                    .and_then(|path| path.strip_prefix(&self.workspace).ok())
+                    .and_then(Path::to_str)
+                    .map(str::to_owned);
+                let effect = text.copy_source(origin, command, relative_path.as_deref())?;
+                return self.text_effect_for(origin, effect);
             }
             NativeAction::DiffSelection(command) => {
                 self.diff_selection_command(origin, command);
@@ -416,24 +434,25 @@ impl Session {
                 {
                     bail!("preview interaction requires the focused view");
                 }
-                return match command {
+                match command {
                     PreviewCommand::DiffSearchForward => self.begin_diff_search(true),
                     PreviewCommand::DiffSearchBackward => self.begin_diff_search(false),
-                    PreviewCommand::DiffSearchNext => self.search_diff(origin, true),
-                    PreviewCommand::DiffSearchPrevious => self.search_diff(origin, false),
-                    PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin),
-                    PreviewCommand::DiffEditSource => self.edit_diff_source(origin),
+                    PreviewCommand::DiffSearchNext => self.search_diff(origin, true)?,
+                    PreviewCommand::DiffSearchPrevious => self.search_diff(origin, false)?,
+                    PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin)?,
+                    PreviewCommand::DiffEditSource => self.edit_diff_source(origin)?,
                     PreviewCommand::DiffToggleText => {
                         bail!("switching diff presentation requires a terminal preview")
                     }
-                    PreviewCommand::OpenSource => self.open_preview_source(origin),
+                    PreviewCommand::OpenSource => self.open_preview_source(origin)?,
                     PreviewCommand::MoveLeft => self.move_preview(origin, ViewDirection::Left),
                     PreviewCommand::MoveRight => self.move_preview(origin, ViewDirection::Right),
                     PreviewCommand::MoveUp => self.move_preview(origin, ViewDirection::Up),
                     PreviewCommand::MoveDown => self.move_preview(origin, ViewDirection::Down),
-                    PreviewCommand::Focus => self.focus_preview(origin),
-                    PreviewCommand::Return => self.return_from_preview(origin),
-                };
+                    PreviewCommand::Focus => self.focus_preview(origin)?,
+                    PreviewCommand::Return => self.return_from_preview(origin)?,
+                }
+                return Ok(());
             }
             NativeAction::Count(digit) => {
                 let view = self.client_state.views.get_mut(&origin).unwrap();
@@ -448,9 +467,6 @@ impl Session {
             }
             NativeAction::Editor(command) => command,
         };
-        if command == EditorCommand::BrowserOpenSource {
-            return self.open_browser_source(origin, argument);
-        }
         if origin != self.client_state.focus
             && matches!(
                 command,
@@ -498,7 +514,7 @@ impl Session {
                     completion: None,
                     error: None,
                     cursor: 0,
-                })
+                });
             }
             EditorCommand::CloseWorkspaceSearch => self.close_workspace_search(origin)?,
             EditorCommand::Help => self.show_help(),
@@ -515,7 +531,7 @@ impl Session {
             EditorCommand::FocusDown => self.focus_direction(ViewDirection::Down)?,
             EditorCommand::FocusUp => self.focus_direction(ViewDirection::Up)?,
             EditorCommand::FocusRight => self.focus_direction(ViewDirection::Right)?,
-            EditorCommand::FocusNext => self.focus_next(1)?,
+            EditorCommand::FocusNext => self.focus_next()?,
             EditorCommand::Exit => {
                 self.request_stop(false)?;
             }
@@ -531,7 +547,7 @@ impl Session {
                     Buffer::Text(_)
                         if self.client_state.views.parent(origin).is_some() && !file_layer =>
                     {
-                        self.close_view_from(origin, false)?
+                        self.close_view_from(origin, false)?;
                     }
                     Buffer::Text(_) => {
                         let text = self
@@ -565,7 +581,7 @@ impl Session {
                 self.native_command(
                     origin,
                     NativeAction::Editor(EditorCommand::Write),
-                    json!({"argument": argument}),
+                    &json!({"argument": argument}),
                 )?;
                 if self
                     .client_state
@@ -600,9 +616,12 @@ impl Session {
                     .collect::<Vec<_>>();
                 let buffer = self.client_state.views[&owner].location.buffer;
                 let next = if command == EditorCommand::BufferPrevious {
-                    ids.iter().rev().find(|&&id| id < buffer).or(ids.last())
+                    ids.iter()
+                        .rev()
+                        .find(|&&id| id < buffer)
+                        .or_else(|| ids.last())
                 } else {
-                    ids.iter().find(|&&id| id > buffer).or(ids.first())
+                    ids.iter().find(|&&id| id > buffer).or_else(|| ids.first())
                 }
                 .copied()
                 .context("no selectable editor buffers")?;
@@ -639,10 +658,7 @@ impl Session {
                     )
                     .into();
                 } else {
-                    self.theme = Theme::named(argument).with_context(|| {
-                        format!("Unknown theme {argument:?}. Run :theme to list themes.")
-                    })?;
-                    self.client_state.status = format!("Theme: {}", self.theme.name()).into();
+                    self.set_theme(argument)?;
                 }
             }
             EditorCommand::GotoFile => {
@@ -678,13 +694,10 @@ impl Session {
                     bail!("command requires a file buffer");
                 };
                 text.reload(origin)?;
-                self.rebind_file_watch(buffer)?;
-                self.services.borrow_mut().invalidate_fs();
-                self.client_state.status = "File reloaded".into();
-                self.refresh_context_plugins()?;
+                self.client_state.status = self.finish_document_reload(buffer);
             }
             EditorCommand::ConfigReload => {
-                self.client_state.status = Default::default();
+                self.client_state.status = SessionStatus::default();
                 if self.plugin_buffers().any(|(kind, modified)| {
                     modified
                         && !self
@@ -697,7 +710,7 @@ impl Session {
                 self.reload()?;
                 let resource_refresh = self.reload_resource_pages();
                 self.reconfigure_client_views()?;
-                self.emit_event("reload", json!({"generation":self.generation}))
+                self.emit_event("reload", &json!({"generation":self.generation}))
                     .context("reload hook failed after installing the configuration")?;
                 resource_refresh?;
                 if self.client_state.status.is_empty() {
@@ -709,9 +722,6 @@ impl Session {
                         .operation_outcome
                         .get_or_insert_with(|| zess_protocol::CommandOutcome::from_status(status));
                 }
-            }
-            EditorCommand::BrowserOpenSource => {
-                unreachable!("handled before parsing command arguments")
             }
         }
         Ok(())
@@ -728,13 +738,35 @@ impl Session {
             .command(name, argument)
     }
 
+    pub(super) fn set_theme(&mut self, name: &str) -> Result<()> {
+        self.theme = Theme::named(name)
+            .with_context(|| format!("Unknown theme {name:?}. Run :theme to list themes."))?;
+        self.client_state.status = format!("Theme: {}", self.theme.name()).into();
+        Ok(())
+    }
+
+    pub(super) fn with_view_command(
+        &mut self,
+        owner: ViewId,
+        command: impl FnOnce(&mut Self) -> Result<bool>,
+    ) -> Result<()> {
+        self.client_state.views.get_mut(&owner).unwrap().jump = None;
+        let result = command(self);
+        if !matches!(result, Ok(true))
+            && let Some(view) = self.client_state.views.get_mut(&owner)
+        {
+            view.count.clear();
+            view.register = RegisterInput::None;
+        }
+        result.map(|_| ())
+    }
+
     pub(super) fn execute_view_command(
         &mut self,
         owner: ViewId,
         command: Result<CommandOutput>,
     ) -> Result<()> {
-        self.client_state.views.get_mut(&owner).unwrap().jump = None;
-        let result = (|| -> Result<bool> {
+        self.with_view_command(owner, |session| {
             Ok(match command? {
                 CommandOutput::Native { name, argument }
                 | CommandOutput::Request(HostRequest::Action { name, argument }) => {
@@ -745,38 +777,31 @@ impl Session {
                             | NativeAction::Prompt(_)
                             | NativeAction::Editor(EditorCommand::Help)
                     ) {
-                        self.cancel_text_command(owner);
+                        session.cancel_text_command(owner);
                     }
-                    self.native_command(owner, action, argument)?;
+                    session.native_command(owner, action, &argument)?;
                     matches!(
                         action,
                         NativeAction::Count(_) | NativeAction::Data(DataCommand::SelectRegister)
                     )
                 }
                 CommandOutput::Request(request) => {
-                    self.cancel_text_command(owner);
-                    self.request(owner, request)?;
+                    session.cancel_text_command(owner);
+                    session.request(owner, request)?;
                     false
                 }
                 CommandOutput::Value(value) => {
-                    self.cancel_text_command(owner);
+                    session.cancel_text_command(owner);
                     if !value.is_null() {
-                        self.client_state.status = value.to_string().into();
+                        session.client_state.status = value.to_string().into();
                     }
                     false
                 }
             })
-        })();
-        if !matches!(result, Ok(true))
-            && let Some(view) = self.client_state.views.get_mut(&owner)
-        {
-            view.count.clear();
-            view.register = RegisterInput::None;
-        }
-        result.map(|_| ())
+        })
     }
 
-    pub(super) fn execute_command(&mut self, name: &str, argument: Value) -> Result<()> {
+    pub(super) fn execute_command(&mut self, name: &str, argument: &Value) -> Result<()> {
         let origin = self.client_state.focus;
         let command = (|| {
             {
@@ -797,9 +822,9 @@ impl Session {
                         },
                         name,
                     )
-                })?
+                })?;
             }
-            self.resolve_command(name, &argument)
+            self.resolve_command(name, argument)
         })();
         self.execute_view_command(origin, command)
     }

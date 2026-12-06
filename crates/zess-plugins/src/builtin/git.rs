@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use zess_filter::{Case, Filter};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zess_error::ErrorReport;
-use zess_git::{Commit, CommitFile, CommitFileList, GitEntry, LineStats, PagerCommand};
+use zess_git::{
+    Commit, CommitFile, CommitFileList, GitEntry, GitLineCountPhase, GitStatusRevision,
+    GitWorktreeSnapshot, GitWorktreeUpdate, LineStats, PagerCommand,
+};
 use zess_plugin::{
-    BufferId, HostRequest, ItemSourceRevision, ModeId, Navigation, OperationCompletion,
-    OperationResult, PageNavigationSource, PluginInput, PluginOutput, QueryWatch,
-    SnapshotPresentation, ViewId,
+    BufferId, GitFilePage, HostRequest, ItemFilterDomain, ItemSourceRevision, ModeId, Navigation,
+    OperationCompletion, OperationResult, PageCachePolicy, PageNavigationSource, PathFilter,
+    PluginInput, PluginOutput, QueryWatch, SnapshotPresentation, ViewId,
 };
 use zess_services::{QueryRequest, QueryResult};
 use zess_ui::{ColumnAlignment, Display, DisplayRow};
@@ -152,7 +155,7 @@ impl GitOptions {
         let tree_mode = if page == Page::History {
             ViewMode::Tree
         } else {
-            ViewMode::parse(page, options)?
+            tree::parse_view_mode(page, options)?
         };
         let column_alignment = match options.get("stats-alignment") {
             None => ColumnAlignment::All,
@@ -176,23 +179,18 @@ pub(super) struct Gutter;
 
 impl BufferPlugin for Gutter {
     fn update(&mut self, input: &PluginInput) -> Result<PluginOutput> {
-        let watches = if Event::parse(&input.event) == Event::ViewLeaving {
+        let event = Event::parse(&input.event);
+        let watches = if event == Event::ViewLeaving {
             Vec::new()
         } else {
-            vec![QueryWatch {
-                operation: "git.decorations".into(),
-                argument: json!({}),
-            }]
+            vec![QueryWatch::GitStatus]
         };
         let mut output = PluginOutput {
             watches: Some(watches),
             ..PluginOutput::default()
         };
-        if browser::changed(Event::parse(&input.event), input, "git.decorations", None) {
-            output.requests.push(HostRequest::Action {
-                name: "git.refresh-gutter".into(),
-                argument: Value::Null,
-            });
+        if browser::changed(event, input, |watch| *watch == QueryWatch::GitStatus) {
+            output.requests.push(HostRequest::RefreshGitGutter);
         }
         Ok(output)
     }
@@ -330,14 +328,14 @@ fn operation_failed(
 
 #[derive(Default)]
 struct Model {
-    entries: Vec<GitEntry>,
-    item_source_revision: Option<ItemSourceRevision>,
+    worktree: Option<Arc<GitWorktreeSnapshot>>,
     commits: Vec<Commit>,
     files: Vec<CommitFile>,
     commit: String,
     path_warning: Option<String>,
     result: LoadResult,
     revision: u64,
+    worktree_items_revision: u64,
     load_generation: u64,
     published_generation: u64,
     totals: ChangeTotals,
@@ -345,21 +343,53 @@ struct Model {
 }
 
 impl Model {
-    fn publish_entries(&mut self, entries: Vec<GitEntry>) {
-        if self.item_source_revision.is_none()
-            || self.entries.len() != entries.len()
-            || self
-                .entries
-                .iter()
-                .zip(&entries)
-                .any(|(previous, current)| !previous.same_worktree_change(current))
+    fn entries(&self) -> &[GitEntry] {
+        self.worktree
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.entries.as_slice())
+    }
+
+    fn item_source_revision(&self) -> Option<ItemSourceRevision> {
+        self.worktree
+            .as_ref()
+            .map(|snapshot| ItemSourceRevision(snapshot.scan.get()))
+    }
+
+    fn adopt_worktree(&mut self, services: &Services) -> bool {
+        let services = services.borrow();
+        let Some(snapshot) = services.git_worktree() else {
+            return false;
+        };
+        if self
+            .worktree
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, snapshot))
         {
-            static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
-            self.item_source_revision = Some(ItemSourceRevision(
-                NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
-            ));
+            return false;
         }
-        self.entries = entries;
+        self.result = match snapshot.line_counts {
+            GitLineCountPhase::Pending => LoadResult::Partial,
+            GitLineCountPhase::Complete | GitLineCountPhase::Failed => LoadResult::Ready,
+        };
+        self.totals = match snapshot.line_counts {
+            GitLineCountPhase::Complete => ChangeTotals::from_files(
+                snapshot
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.path.as_str(), entry.line_stats)),
+            ),
+            GitLineCountPhase::Pending | GitLineCountPhase::Failed => ChangeTotals::Unavailable,
+        };
+        if self
+            .worktree
+            .as_ref()
+            .is_none_or(|current| !current.same_ordered_items(snapshot))
+        {
+            self.worktree_items_revision += 1;
+        }
+        self.worktree = Some(snapshot.clone());
+        self.revision += 1;
+        true
     }
 
     fn publish_commit_files(&mut self, list: CommitFileList) {
@@ -374,8 +404,9 @@ impl Model {
 
 #[derive(Default)]
 struct GitView {
+    published_worktree: Option<Arc<GitWorktreeSnapshot>>,
     options: ViewOptions<GitOptions>,
-    filter: Filter,
+    filter: PathFilter,
     tree: GitTree,
     load: Option<GitLoad>,
     browser: Browser,
@@ -402,6 +433,32 @@ struct GitLoad {
     generation: u64,
     published_revision: u64,
     comparison_paths: Option<BTreeSet<String>>,
+    comparison_scan: Option<GitStatusRevision>,
+}
+
+impl GitLoad {
+    fn comparison_refresh(
+        &mut self,
+        scan: GitStatusRevision,
+        mutation: &MutationState,
+    ) -> Option<HostRequest> {
+        if self.comparison_scan.replace(scan) == Some(scan) {
+            return None;
+        }
+        let mut paths = self.comparison_paths.clone();
+        if let MutationState::RefreshingStatus {
+            paths: Some(mutation_paths),
+            ..
+        } = mutation
+        {
+            paths
+                .get_or_insert_default()
+                .extend(mutation_paths.iter().cloned());
+        }
+        Some(HostRequest::RefreshGitComparisons {
+            paths: paths.map(|paths| paths.into_iter().collect()),
+        })
+    }
 }
 
 enum DiffRefresh {
@@ -445,7 +502,13 @@ fn finish_output(model: &Model, view: &GitView, output: &mut PluginOutput) {
             display.status["git"]["write_command"] = command.into();
         }
     }
-    if view.load.is_some() || matches!(model.mutation, MutationState::Writing { .. }) {
+    if view.load.is_some()
+        || matches!(model.mutation, MutationState::Writing { .. })
+        || model
+            .worktree
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.line_counts == GitLineCountPhase::Pending)
+    {
         output.requests.push(HostRequest::Schedule { after_ms: 50 });
     }
 }
@@ -483,7 +546,7 @@ impl Git {
                 .filter_map(|model| model.mutation.poll(&self.services)),
         );
         self.detached_mutations.retain_mut(|mutation| {
-            if let Some(output) = mutation.poll(&self.services) {
+            if let Some((output, _)) = mutation.poll(&self.services) {
                 outputs.push(output);
                 false
             } else {
@@ -506,6 +569,21 @@ impl Git {
 }
 
 impl BufferPlugin for Git {
+    fn page_cache_policy(&self) -> PageCachePolicy {
+        match self.page {
+            Page::Changes => PageCachePolicy::GitFiles(GitFilePage::Changes),
+            Page::Sidebar => PageCachePolicy::GitFiles(GitFilePage::Sidebar),
+            Page::History | Page::CommitFiles => PageCachePolicy::Rows,
+        }
+    }
+
+    fn item_filter_domain(&self) -> ItemFilterDomain {
+        match self.page {
+            Page::Changes | Page::Sidebar => ItemFilterDomain::WorkspacePath,
+            Page::History | Page::CommitFiles => ItemFilterDomain::Text,
+        }
+    }
+
     fn rebuilds_page_projection(&self) -> bool {
         match self.page {
             Page::Changes | Page::History | Page::CommitFiles => true,
@@ -543,10 +621,26 @@ impl BufferPlugin for Git {
         let mut tree_mode = options.tree_mode;
         let model = self.models.entry(input.buffer_id).or_default();
         let mut output = PluginOutput::default();
+        let publishes_worktree = matches!(self.page, Page::Changes | Page::Sidebar);
         if let Some(completion) = model.mutation.poll(&self.services) {
             // View requests can fail independently of the completed write.
             self.completed_mutations.push(completion);
             output.changed = true;
+        }
+        let mut comparison_refresh = None;
+        if publishes_worktree {
+            output.changed |= model.adopt_worktree(&self.services);
+            if let MutationState::RefreshingStatus {
+                checkpoint: Some(_),
+                paths,
+                ..
+            } = &model.mutation
+            {
+                if sidebar && paths.is_none() {
+                    comparison_refresh = Some(HostRequest::RefreshGitComparisons { paths: None });
+                }
+                model.mutation.status_settled();
+            }
         }
         let epoch = model.mutation.epoch();
         if view.diff_refresh.epoch() != epoch {
@@ -566,7 +660,6 @@ impl BufferPlugin for Git {
             });
         }
         let mut received_files = false;
-        let mut sidebar_comparison_refresh = None;
         let request = match self.page {
             Page::Changes | Page::Sidebar => QueryRequest::Status {},
             Page::History => QueryRequest::Log {},
@@ -591,11 +684,16 @@ impl BufferPlugin for Git {
                 }
             }
         };
+        let watch = request
+            .watch()
+            .expect("the Git page load has an observable source");
         if event == Event::FilterChanged {
-            view.filter = Filter::compile(
-                input.query.as_ref().context("Filter query is required")?,
-                Case::Sensitive,
-            )?;
+            let query = input.query.as_ref().context("Filter query is required")?;
+            view.filter = if publishes_worktree {
+                PathFilter::compile(query, Case::Sensitive)?
+            } else {
+                PathFilter::unscoped(Filter::compile(query, Case::Sensitive)?)
+            };
         }
         if event == Event::ViewLeaving {
             self.operation_completions.extend(view.cancel_operations());
@@ -626,7 +724,7 @@ impl BufferPlugin for Git {
                 event,
                 Event::Refresh | Event::Init | Event::ViewEntered | Event::ViewCloned
             ) || (view.load.is_none()
-                && browser::changed(event, input, request.operation(), None))
+                && browser::changed(event, input, |changed| changed == &watch))
                 || (matches!(model.result, LoadResult::Unloaded) && view.load.is_none())
                 || (matches!(model.mutation, MutationState::RefreshingStatus { .. })
                     && view.load.is_none())
@@ -655,6 +753,7 @@ impl BufferPlugin for Git {
                             generation: model.load_generation,
                             published_revision: model.revision,
                             comparison_paths,
+                            comparison_scan: None,
                         });
                     }
                     Err(error) => {
@@ -662,7 +761,7 @@ impl BufferPlugin for Git {
                         model.published_generation = model.load_generation;
                         model.result = LoadResult::Failed(error.context(request.operation()));
                         model.totals = ChangeTotals::Unavailable;
-                        let _ = model.mutation.status_settled();
+                        model.mutation.status_settled();
                         model.revision += 1;
                         output.changed = true;
                     }
@@ -676,24 +775,27 @@ impl BufferPlugin for Git {
                             (
                                 Page::Changes | Page::Sidebar,
                                 QueryResult::Status {
-                                    entries,
-                                    path_warning,
+                                    snapshot,
                                     line_count_error,
                                 },
                             ) => {
-                                model.publish_entries(entries);
-                                model.path_warning = path_warning;
-                                model.totals = match line_count_error {
-                                    Some(error) => {
-                                        ChangeTotals::Failed(error.context(request.operation()))
+                                model.adopt_worktree(&self.services);
+                                if model
+                                    .worktree
+                                    .as_ref()
+                                    .is_some_and(|current| current.scan == snapshot.scan)
+                                {
+                                    if let Some(error) = line_count_error {
+                                        model.totals = ChangeTotals::Failed(
+                                            error.context(request.operation()),
+                                        );
                                     }
-                                    None => ChangeTotals::from_files(
-                                        model
-                                            .entries
-                                            .iter()
-                                            .map(|entry| (entry.path.as_str(), entry.line_stats)),
-                                    ),
-                                };
+                                    if sidebar {
+                                        comparison_refresh = load
+                                            .comparison_refresh(snapshot.scan, &model.mutation)
+                                            .or(comparison_refresh);
+                                    }
+                                }
                             }
                             (Page::History, QueryResult::Log { commits }) => {
                                 model.commits = commits;
@@ -705,25 +807,30 @@ impl BufferPlugin for Git {
                             _ => bail!("Git query returned another kind of result"),
                         }
                         model.published_generation = load.generation;
-                        let mut comparison_paths = load.comparison_paths.take();
                         view.load = None;
-                        model.result = LoadResult::Ready;
-                        if let Some(paths) = model.mutation.status_settled() {
-                            comparison_paths.get_or_insert_default().extend(paths);
+                        if !publishes_worktree {
+                            model.result = LoadResult::Ready;
                         }
+                        model.mutation.status_settled();
                         model.revision += 1;
                         output.changed = true;
-                        sidebar_comparison_refresh = sidebar.then(|| json!(comparison_paths));
                     }
                     Ok(None) => {
                         if matches!(self.page, Page::Changes | Page::Sidebar)
                             && let Some(progress) = load.task.status_progress()?
                         {
-                            model.publish_entries(progress.entries);
-                            model.path_warning = progress.path_warning;
+                            model.adopt_worktree(&self.services);
+                            if sidebar
+                                && model
+                                    .worktree
+                                    .as_ref()
+                                    .is_some_and(|current| current.scan == progress.scan)
+                            {
+                                comparison_refresh = load
+                                    .comparison_refresh(progress.scan, &model.mutation)
+                                    .or(comparison_refresh);
+                            }
                             model.published_generation = load.generation;
-                            model.result = LoadResult::Partial;
-                            model.revision += 1;
                             load.published_revision = model.revision;
                             output.changed = true;
                         }
@@ -733,7 +840,7 @@ impl BufferPlugin for Git {
                         view.load = None;
                         model.result = LoadResult::Failed(error.context(request.operation()));
                         model.totals = ChangeTotals::Unavailable;
-                        let _ = model.mutation.status_settled();
+                        model.mutation.status_settled();
                         model.revision += 1;
                         output.changed = true;
                     }
@@ -759,19 +866,31 @@ impl BufferPlugin for Git {
                 })
                 .collect()
         } else {
-            let files = match self.page {
-                Page::Changes => TreeFiles::Changes(&model.entries),
-                Page::Sidebar => TreeFiles::Sidebar(&model.entries),
-                Page::CommitFiles => TreeFiles::Commit(&model.files),
+            let (files, items_revision) = match self.page {
+                Page::Changes => (
+                    TreeFiles::Changes(model.entries()),
+                    model.worktree_items_revision,
+                ),
+                Page::Sidebar => (
+                    TreeFiles::Sidebar(model.entries()),
+                    model.worktree_items_revision,
+                ),
+                Page::CommitFiles => (TreeFiles::Commit(&model.files), model.revision),
                 Page::History => unreachable!(),
             };
-            view.tree.rebuild(
+            view.tree.update(
                 files,
                 tree_mode,
-                model.revision,
+                items_revision,
                 &view.filter,
                 match (&model.result, &model.totals) {
                     (_, ChangeTotals::Failed(_)) | (LoadResult::Failed(_), _) => {
+                        LineCountState::Failed
+                    }
+                    _ if model.worktree.as_ref().is_some_and(|snapshot| {
+                        snapshot.line_counts == GitLineCountPhase::Failed
+                    }) =>
+                    {
                         LineCountState::Failed
                     }
                     (LoadResult::Ready, _) => LineCountState::Ready,
@@ -781,44 +900,43 @@ impl BufferPlugin for Git {
             let primary = input.view_selection().primary.as_deref();
             if sidebar && let Some(primary) = primary {
                 if event == Event::Select {
-                    view.tree.projection.reveal(primary);
+                    view.tree.reveal(primary);
                 }
                 if event != Event::FilterChanged
-                    && view.tree.projection.item_path(primary).is_none()
+                    && view.tree.item_path(primary).is_none()
                     && let Some(ItemPath::File(path)) = ItemPath::parse(primary)
-                    && let Some(id) = view.tree.projection.sidebar_file_near(path)
+                    && let Some(id) = view.tree.sidebar_file_near(path)
                 {
-                    view.tree.projection.reveal(&id);
+                    view.tree.reveal(&id);
                     output.selection = Some(browser::single(Some(id)));
                 }
             }
             if output.selection.is_none() {
-                output.selection = view
-                    .tree
-                    .projection
-                    .navigate(event, input.selection.primary.as_deref());
+                output.selection =
+                    tree::navigate(&mut view.tree, event, input.selection.primary.as_deref());
             }
-            view.tree.projection.rows()
+            view.tree.rows()
         };
-        let header = match self.page {
+        let mut header = match self.page {
             Page::Changes | Page::Sidebar | Page::History => String::new(),
             Page::CommitFiles => format!("Commit › {}", &model.commit[..8.min(model.commit.len())]),
         };
-        let mut header = if view.filter.is_empty() || input.mode == ModeId::FILTER {
-            header
-        } else {
-            format!("{header}  /{}", view.filter.source())
-        };
+        if !view.filter.is_empty() && input.mode != ModeId::FILTER {
+            header.push_str("  /");
+            header.push_str(view.filter.source());
+        }
         let error = match (&model.result, &model.totals) {
             (LoadResult::Failed(error), _) | (_, ChangeTotals::Failed(error)) => {
                 Some(format!("{error:#}"))
             }
             _ => None,
         };
-        for diagnostic in [error.as_ref(), model.path_warning.as_ref()]
-            .into_iter()
-            .flatten()
-        {
+        let path_warning = model
+            .worktree
+            .as_ref()
+            .and_then(|snapshot| snapshot.path_warning.as_ref())
+            .or(model.path_warning.as_ref());
+        for diagnostic in [error.as_ref(), path_warning].into_iter().flatten() {
             if header.is_empty() {
                 header = diagnostic.clone();
             } else {
@@ -826,7 +944,11 @@ impl BufferPlugin for Git {
                 header.push_str(diagnostic);
             }
         }
-        let loading = view.load.is_some();
+        let loading = view.load.is_some()
+            || model
+                .worktree
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.line_counts == GitLineCountPhase::Pending);
         let mut status = model.totals.status(loading && !received_files);
         if let Some(error) = error {
             status["error"] = error.into();
@@ -845,15 +967,10 @@ impl BufferPlugin for Git {
                     })
                     .collect()
             },
-            status_data: if sidebar {
-                view.tree.sidebar_status(&model.entries)
-            } else {
-                Value::Null
-            },
             header,
             rows,
             rows_revision: matches!(self.page, Page::Changes | Page::CommitFiles)
-                .then_some(view.tree.projection.revision),
+                .then_some(view.tree.rows_revision()),
             column_alignment: if self.page == Page::History {
                 ColumnAlignment::All
             } else {
@@ -864,14 +981,26 @@ impl BufferPlugin for Git {
             loading,
             ..Display::default()
         });
-        output.item_source_revision = model.item_source_revision;
+        output.item_source_revision = model.item_source_revision();
+        if let Some(snapshot) = &model.worktree {
+            let previous = view.published_worktree.as_ref();
+            if previous.is_none_or(|base| !Arc::ptr_eq(snapshot, base)) {
+                output.git_worktree = Some(
+                    previous
+                        .and_then(|base| self.services.borrow().git_worktree_delta(snapshot, base))
+                        .map_or_else(
+                            || GitWorktreeUpdate::Snapshot((**snapshot).clone()),
+                            GitWorktreeUpdate::Delta,
+                        ),
+                );
+                view.published_worktree = Some(snapshot.clone());
+                output.changed = true;
+            }
+        }
         output.watches = Some(if event == Event::ViewLeaving {
             Vec::new()
         } else {
-            vec![QueryWatch {
-                operation: request.operation().into(),
-                argument: request.argument(),
-            }]
+            vec![watch]
         });
         let rows = &output.display.as_ref().unwrap().rows;
         let selection = if sidebar {
@@ -900,13 +1029,10 @@ impl BufferPlugin for Git {
             output.selection = Some(browser::single(Some(id)));
         }
         browser::reconcile(input, &mut output);
+        if let Some(request) = comparison_refresh {
+            output.requests.push(request);
+        }
         if sidebar {
-            if let Some(argument) = sidebar_comparison_refresh {
-                output.requests.push(HostRequest::Action {
-                    name: "git.refresh-comparison".into(),
-                    argument,
-                });
-            }
             finish_mutation_update(
                 view,
                 model,
@@ -937,7 +1063,6 @@ impl BufferPlugin for Git {
                 .map(|id| {
                     let item = view
                         .tree
-                        .projection
                         .item_path(id)
                         .with_context(|| format!("Selected path is unavailable: {id}"))?;
                     let (path, kind) = match item {
@@ -950,11 +1075,7 @@ impl BufferPlugin for Git {
                                 } else {
                                     Source::Worktree
                                 },
-                                original_path: view
-                                    .tree
-                                    .projection
-                                    .original_path(id)
-                                    .map(str::to_owned),
+                                original_path: view.tree.original_path(id).map(str::to_owned),
                             },
                         ),
                     };
@@ -981,7 +1102,7 @@ impl BufferPlugin for Git {
         {
             let available = match self.page {
                 Page::History => model.commits.iter().any(|commit| commit.oid == id),
-                Page::Changes | Page::CommitFiles => view.tree.projection.item_path(id).is_some(),
+                Page::Changes | Page::CommitFiles => view.tree.item_path(id).is_some(),
                 Page::Sidebar => unreachable!(),
             };
             if !available {
@@ -1006,7 +1127,7 @@ impl BufferPlugin for Git {
         .run(self.page, view_primary, command_primary)?;
         let edit = if matches!(event, Event::Edit | Event::EditLayer) {
             command_primary
-                .and_then(|id| view.tree.projection.item_path(id))
+                .and_then(|id| view.tree.item_path(id))
                 .and_then(|item| match item {
                     ItemPath::File(path) => Some(SourceEdit {
                         path,

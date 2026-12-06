@@ -6,7 +6,7 @@ use steel::{
 };
 use zess_plugin::{
     HostRequest, ItemSelection, PluginInput, PluginOutput, PreviewContent, PreviewLayout,
-    PreviewPane, QueryWatch,
+    PreviewPane, QueryChanges, QueryWatch,
 };
 use zess_ui::{ColumnAlignment, Display, DisplayRow};
 
@@ -57,6 +57,7 @@ impl Custom for Query {}
 struct CompiledFilter(zess_filter::Filter);
 impl Custom for CompiledFilter {}
 
+#[derive(Clone)]
 struct Symbol(zess_plugin::OutlineSymbol);
 impl Custom for Symbol {}
 struct TextContext(zess_plugin::TextContext);
@@ -133,7 +134,35 @@ pub(super) fn register(engine: &mut Engine) {
     });
     module.register_fn("%input-event", |input: &Input| input.0.event.clone());
     module.register_fn("%input-argument", |input: &Input| {
-        Json(input.0.argument.clone())
+        let argument = match &input.0.query_changes {
+            Some(QueryChanges::All) => serde_json::Value::Null,
+            Some(QueryChanges::Watched(watches)) => {
+                let queries = watches
+                    .iter()
+                    .filter_map(|watch| {
+                        let QueryWatch::Script {
+                            operation,
+                            argument,
+                        } = watch
+                        else {
+                            return None;
+                        };
+                        Some(serde_json::json!({"operation": operation, "argument": argument}))
+                    })
+                    .collect::<Vec<_>>();
+                serde_json::json!({"queries": queries})
+            }
+            None => match &input.0.resource_argument {
+                Some(zess_plugin::ResourceArgument::FileDirectories(paths)) => {
+                    serde_json::json!(paths)
+                }
+                Some(zess_plugin::ResourceArgument::SearchNextPage(start)) => {
+                    serde_json::json!({"start": start})
+                }
+                None => input.0.argument.clone(),
+            },
+        };
+        Json(argument)
     });
     module.register_fn("%input-query", |input: &Input| {
         input.0.query.clone().map(Query)
@@ -254,7 +283,7 @@ pub(super) fn register(engine: &mut Engine) {
         },
     );
     module.register_fn("watch-query", |operation: String, argument: Json| {
-        Watch(QueryWatch {
+        Watch(QueryWatch::Script {
             operation,
             argument: argument.0,
         })
@@ -382,6 +411,7 @@ pub(super) fn register(engine: &mut Engine) {
             Request(HostRequest::MiniBuffer {
                 purpose,
                 text,
+                mode: zess_plugin::MiniBufferMode::Text,
                 key_scope,
                 confirmation: None,
             })
@@ -418,6 +448,23 @@ pub(super) fn register(engine: &mut Engine) {
     );
     engine.register_module(module);
     let mut module = BuiltInModule::new("zess/filter");
+    module.register_fn(
+        "%outline-project",
+        |filter: &CompiledFilter, symbols: Vec<Symbol>, collapsed: Vec<String>| {
+            let collapsed = collapsed
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::HashSet<_>>();
+            zess_plugin::outline_rows(
+                symbols.iter().map(|symbol| &symbol.0),
+                |id| collapsed.contains(id),
+                &filter.0,
+            )
+            .into_iter()
+            .map(Row)
+            .collect::<Vec<_>>()
+        },
+    );
     module.register_fn(
         "query",
         |kind: String, text: String| -> steel::rvals::Result<Query> {

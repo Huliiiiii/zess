@@ -101,7 +101,8 @@ pub mod mutation;
 pub mod patch;
 mod renderer;
 pub use live_diff::{
-    IndexIdentity, IndexSnapshot, LineChange, UnsupportedIndexEntry, compare_lines,
+    GitIndexVersion, INDEX_STAGING_PREFIX, IndexIdentity, IndexSnapshot, LineChange,
+    UnsupportedIndexEntry, compare_lines,
 };
 pub use renderer::{DiffRenderOptions, DiffRenderer, PagerCommand};
 mod queries;
@@ -211,7 +212,7 @@ pub struct DiffColors {
     pub deleted: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineStats {
     pub additions: u64,
     pub deletions: u64,
@@ -245,11 +246,15 @@ pub struct GitDecoration {
     pub staging_status: StagingStatus,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitEntry {
     pub path: String,
     pub original_path: Option<String>,
-    #[serde(flatten, serialize_with = "WorktreeEntryStatus::serialize_porcelain")]
+    #[serde(
+        flatten,
+        serialize_with = "WorktreeEntryStatus::serialize_porcelain",
+        deserialize_with = "WorktreeEntryStatus::deserialize_porcelain"
+    )]
     pub status: WorktreeEntryStatus,
     pub line_stats: Option<LineStats>,
 }
@@ -274,9 +279,160 @@ impl GitEntry {
     }
 }
 
-pub struct WorktreeStatus {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GitStatusRevision(u64);
+
+impl GitStatusRevision {
+    /// Identifies a physical status scan and the publications it produces.
+    pub fn next() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_SCAN: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT_SCAN.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitLineCountPhase {
+    Pending,
+    Complete,
+    Failed,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct GitWorktreeScope<'a> {
+    worktree: &'a Path,
+    workspace: &'a Path,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitWorktreeSnapshot {
+    pub worktree: PathBuf,
+    pub workspace: PathBuf,
+    pub scan: GitStatusRevision,
+    pub line_counts: GitLineCountPhase,
     pub entries: Vec<GitEntry>,
     pub path_warning: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitWorktreeDelta {
+    pub worktree: PathBuf,
+    pub workspace: PathBuf,
+    pub base: GitStatusRevision,
+    pub base_line_counts: GitLineCountPhase,
+    pub scan: GitStatusRevision,
+    pub line_counts: GitLineCountPhase,
+    pub upserted: Vec<GitEntry>,
+    pub removed: Vec<String>,
+    pub changed_comparisons: Vec<String>,
+    pub path_warning: Option<String>,
+}
+
+impl GitWorktreeDelta {
+    pub fn scope(&self) -> GitWorktreeScope<'_> {
+        GitWorktreeScope {
+            worktree: &self.worktree,
+            workspace: &self.workspace,
+        }
+    }
+}
+
+impl GitWorktreeSnapshot {
+    pub fn scope(&self) -> GitWorktreeScope<'_> {
+        GitWorktreeScope {
+            worktree: &self.worktree,
+            workspace: &self.workspace,
+        }
+    }
+
+    /// Whether both publications contain the same scan and changes at every entry index.
+    pub fn same_ordered_items(&self, other: &Self) -> bool {
+        self.scope() == other.scope()
+            && self.scan == other.scan
+            && self.entries.len() == other.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(&other.entries)
+                .all(|(entry, other)| entry.same_worktree_change(other))
+    }
+
+    pub fn delta_from(&self, base: &Self) -> Option<GitWorktreeDelta> {
+        if self.scope() != base.scope() || self.scan < base.scan {
+            return None;
+        }
+        let mut previous = base
+            .entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let upserted = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                previous
+                    .remove(entry.path.as_str())
+                    .is_none_or(|old| old != *entry)
+            })
+            .cloned()
+            .collect();
+        Some(GitWorktreeDelta {
+            worktree: self.worktree.clone(),
+            workspace: self.workspace.clone(),
+            base: base.scan,
+            base_line_counts: base.line_counts,
+            scan: self.scan,
+            line_counts: self.line_counts,
+            upserted,
+            removed: previous.into_keys().map(str::to_owned).collect(),
+            changed_comparisons: Vec::new(),
+            path_warning: self.path_warning.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "status", rename_all = "snake_case")]
+pub enum GitWorktreeUpdate {
+    Snapshot(GitWorktreeSnapshot),
+    Delta(GitWorktreeDelta),
+}
+
+impl GitWorktreeUpdate {
+    pub const fn position(&self) -> (GitStatusRevision, GitLineCountPhase) {
+        match self {
+            Self::Snapshot(status) => (status.scan, status.line_counts),
+            Self::Delta(status) => (status.scan, status.line_counts),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStageUpdate {
+    pub worktree: PathBuf,
+    pub workspace: PathBuf,
+    pub scan: GitStatusRevision,
+    pub delta: Option<GitWorktreeDelta>,
+}
+
+impl GitStageUpdate {
+    pub fn scope(&self) -> GitWorktreeScope<'_> {
+        GitWorktreeScope {
+            worktree: &self.worktree,
+            workspace: &self.workspace,
+        }
+    }
+}
+
+pub struct WorktreeStatus {
+    pub snapshot: GitWorktreeSnapshot,
     pub line_count_error: Option<anyhow::Error>,
 }
 
@@ -773,11 +929,7 @@ impl Repository {
             .with_context(|| format!("run git {}", args.join(" ")))
     }
 
-    fn worktree_changes(
-        &self,
-        submodules: SubmoduleStatus,
-        cancellation: &impl Execution,
-    ) -> Result<(Vec<GitEntry>, Vec<SkippedGitEntry>)> {
+    fn worktree_root(&self, cancellation: &impl Execution) -> Result<PathBuf> {
         let top = self
             .git(&["rev-parse", "--show-toplevel"], cancellation)
             .context("locate Git working tree")?;
@@ -789,40 +941,74 @@ impl Repository {
             );
         }
 
-        let top = PathBuf::from(
+        Ok(PathBuf::from(
             String::from_utf8(top.stdout)?
                 .strip_suffix('\n')
                 .context("invalid git root output")?,
-        );
+        ))
+    }
+
+    fn worktree_changes(
+        &self,
+        submodules: SubmoduleStatus,
+        cancellation: &impl Execution,
+    ) -> Result<(Vec<GitEntry>, Vec<SkippedGitEntry>)> {
+        let top = self.worktree_root(cancellation)?;
         self.status_entries(&top, submodules, cancellation)
+    }
+
+    pub fn worktree_snapshot(&self, cancellation: &impl Execution) -> Result<GitWorktreeSnapshot> {
+        let scan = GitStatusRevision::next();
+        let worktree = self.worktree_root(cancellation)?;
+        let (entries, skipped) =
+            self.status_entries(&worktree, SubmoduleStatus::IgnoreAll, cancellation)?;
+        cancellation.check()?;
+        Ok(GitWorktreeSnapshot {
+            worktree,
+            workspace: self.root.clone(),
+            scan,
+            entries,
+            path_warning: path_warning(skipped.len()),
+            line_counts: GitLineCountPhase::Pending,
+        })
     }
 
     pub fn worktree_status(
         &self,
         cancellation: &impl Execution,
-        progress: impl FnOnce(&[GitEntry], Option<&str>),
+        progress: impl FnOnce(&GitWorktreeSnapshot),
     ) -> Result<WorktreeStatus> {
-        let (mut entries, skipped) =
-            self.worktree_changes(SubmoduleStatus::IgnoreAll, cancellation)?;
-        let path_warning = path_warning(skipped.len());
-        cancellation.check()?;
-        progress(&entries, path_warning.as_deref());
+        let snapshot = self.worktree_snapshot(cancellation)?;
+        progress(&snapshot);
+        self.count_worktree_snapshot(snapshot, cancellation)
+    }
+
+    pub fn count_worktree_snapshot(
+        &self,
+        mut snapshot: GitWorktreeSnapshot,
+        cancellation: &impl Execution,
+    ) -> Result<WorktreeStatus> {
+        anyhow::ensure!(
+            snapshot.workspace == self.root,
+            "Git status belongs to another workspace"
+        );
         let counts = self
             .queries
             .worktree_counts(&self.root, cancellation)
             .context("count changed lines in working tree");
         cancellation.check()?;
+        snapshot.line_counts = GitLineCountPhase::Complete;
         let mut counts = match counts {
             Ok(counts) => counts,
             Err(error) => {
+                snapshot.line_counts = GitLineCountPhase::Failed;
                 return Ok(WorktreeStatus {
-                    entries,
-                    path_warning,
+                    snapshot,
                     line_count_error: Some(error),
                 });
             }
         };
-        for entry in &mut entries {
+        for entry in &mut snapshot.entries {
             cancellation.check()?;
             entry.line_stats = counts.remove(&entry.path).unwrap_or_else(|| {
                 if entry.status == WorktreeEntryStatus::Untracked {
@@ -836,8 +1022,7 @@ impl Repository {
             });
         }
         Ok(WorktreeStatus {
-            entries,
-            path_warning,
+            snapshot,
             line_count_error: None,
         })
     }
@@ -848,13 +1033,12 @@ impl Repository {
         progress: impl FnOnce(&[GitEntry]),
     ) -> Result<Vec<GitEntry>> {
         let WorktreeStatus {
-            entries,
+            snapshot,
             line_count_error,
-            ..
-        } = self.worktree_status(cancellation, |entries, _| progress(entries))?;
+        } = self.worktree_status(cancellation, |snapshot| progress(&snapshot.entries))?;
         match line_count_error {
             Some(error) => Err(error),
-            None => Ok(entries),
+            None => Ok(snapshot.entries),
         }
     }
 

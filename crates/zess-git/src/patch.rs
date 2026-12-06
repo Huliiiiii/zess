@@ -405,7 +405,7 @@ impl IndexPatch {
 
     fn prepare(
         repository: &Repository,
-        request: PatchRequest,
+        request: &PatchRequest,
         cancellation: &impl Execution,
     ) -> Result<Self> {
         let text = repository.diff(
@@ -479,7 +479,7 @@ impl IndexPatch {
 }
 
 impl Repository {
-    pub fn apply_patch(&self, request: PatchRequest, cancellation: &impl Execution) -> Result<()> {
+    pub fn apply_patch(&self, request: &PatchRequest, cancellation: &impl Execution) -> Result<()> {
         IndexPatch::prepare(self, request, cancellation)?.apply(self, cancellation)
     }
 }

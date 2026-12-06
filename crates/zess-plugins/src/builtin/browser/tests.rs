@@ -13,7 +13,7 @@ use zess_ui::Display;
 
 fn services() -> Services {
     Rc::new(RefCell::new(
-        NativeServices::new(std::env::current_dir().unwrap()).unwrap(),
+        NativeServices::new(&std::env::current_dir().unwrap()).unwrap(),
     ))
 }
 
@@ -26,6 +26,8 @@ fn input() -> PluginInput {
         preview_area: None,
         event: "select".into(),
         argument: serde_json::Value::Null,
+        query_changes: None,
+        resource_argument: None,
         query: None,
         options: serde_json::Value::Null,
         mode: zess_plugin::ModeId::NORMAL,
@@ -71,7 +73,7 @@ impl Fixture {
     }
 
     fn services(&self) -> Services {
-        Rc::new(RefCell::new(NativeServices::new(self.0.clone()).unwrap()))
+        Rc::new(RefCell::new(NativeServices::new(&self.0).unwrap()))
     }
 }
 
@@ -94,7 +96,7 @@ fn file_query(path: &str) -> PreviewQuery {
 fn warm(services: &Services, query: &PreviewQuery) -> zess_services::Observation {
     let observation = services
         .borrow_mut()
-        .observe(query.request.operation(), &query.request.argument())
+        .observe_query(&query.request.watch().unwrap())
         .unwrap();
     let mut task = Task::start(services, query.request.clone()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -105,12 +107,20 @@ fn warm(services: &Services, query: &PreviewQuery) -> zess_services::Observation
     observation
 }
 
+fn service_stats(services: &Services) -> serde_json::Value {
+    services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &serde_json::Value::Null,
+    )
+}
+
 fn next_handle(services: &Services) -> u64 {
-    services
-        .borrow_mut()
-        .call("service.stats", serde_json::Value::Null)["next_handle"]
-        .as_u64()
-        .unwrap()
+    service_stats(services)["next_handle"].as_u64().unwrap()
+}
+
+fn published_content(browser: &Browser) -> Option<&PreviewContent> {
+    browser.preview.as_ref().map(|preview| &preview.content)
 }
 
 #[cfg(target_os = "linux")]
@@ -251,7 +261,7 @@ fn a_superseded_preview_is_reused_only_when_reselected() {
 
     let deadline = now + Duration::from_secs(5);
     while services
-        .borrow()
+        .borrow_mut()
         .cached_query(&first.request)
         .unwrap()
         .is_none()
@@ -272,7 +282,7 @@ fn a_superseded_preview_is_reused_only_when_reselected() {
         .unwrap();
     assert!(update.is_none());
     assert!(matches!(
-        &browser.content,
+        published_content(&browser),
         Some(PreviewContent::Text { text }) if text == "last"
     ));
 
@@ -436,7 +446,9 @@ fn uncached_files_keep_the_previous_preview_until_the_last_navigation_delay_expi
             )
             .unwrap();
         assert!(preview.is_none());
-        assert!(matches!(&browser.content, Some(PreviewContent::Text { text }) if text == "first"));
+        assert!(
+            matches!(published_content(&browser), Some(PreviewContent::Text { text }) if text == "first")
+        );
     }
     assert!(
         matches!(browser.state, QueryState::Waiting { ready_at, .. } if ready_at == now + Duration::from_millis(190))
@@ -482,11 +494,13 @@ fn navigation_cancels_an_unpublished_focus_request_at_the_same_selection() {
         state: QueryState::Idle {
             query: Some(query()),
         },
-        content: Some(PreviewContent::Directory {
-            rows: Vec::new(),
-            column_alignment: Default::default(),
+        preview: Some(PublishedPreview {
+            query: query(),
+            content: PreviewContent::Directory {
+                rows: Vec::new(),
+                column_alignment: ColumnAlignment::default(),
+            },
         }),
-        content_query: Some(query()),
         focus_on_ready: true,
         ..Browser::cloned()
     };
@@ -515,11 +529,13 @@ fn refreshing_cached_content_keeps_the_focus_request_until_publication() {
             query: query(),
             ready_at: now + input.preview_debounce,
         },
-        content: Some(PreviewContent::Directory {
-            rows: Vec::new(),
-            column_alignment: Default::default(),
+        preview: Some(PublishedPreview {
+            query: query(),
+            content: PreviewContent::Directory {
+                rows: Vec::new(),
+                column_alignment: ColumnAlignment::default(),
+            },
         }),
-        content_query: Some(query()),
         ..Browser::cloned()
     };
 
@@ -574,7 +590,7 @@ fn completed_source_changes_refresh_the_settled_directory_preview() {
                         text: text.into(),
                         ..DisplayRow::default()
                     }],
-                    column_alignment: Default::default(),
+                    column_alignment: ColumnAlignment::default(),
                 }
             })
             .unwrap();
@@ -604,7 +620,7 @@ fn loaded_directories_publish_immediately_when_the_selection_changes() {
                 builds += 1;
                 PreviewContent::Directory {
                     rows: Vec::new(),
-                    column_alignment: Default::default(),
+                    column_alignment: ColumnAlignment::default(),
                 }
             })
             .unwrap();
@@ -628,14 +644,16 @@ fn repeated_steps_at_the_same_item_cancel_the_unpublished_preview() {
     let services = fixture.services();
     let input = input();
     let task = Task::start(&services, file_query("first").request).unwrap();
-    let cancelled = task.handle.unwrap();
     let mut browser = Browser {
         state: QueryState::Running {
             query: file_query("first"),
             task,
         },
-        content: Some(PreviewContent::Text {
-            text: "previous".into(),
+        preview: Some(PublishedPreview {
+            query: file_query("previous"),
+            content: PreviewContent::Text {
+                text: "previous".into(),
+            },
         }),
         ..Browser::cloned()
     };
@@ -660,11 +678,12 @@ fn repeated_steps_at_the_same_item_cancel_the_unpublished_preview() {
         assert!(matches!(browser.state, QueryState::Waiting { ready_at, .. }
             if ready_at == now + Duration::from_secs(elapsed) + input.preview_debounce));
         assert!(
-            matches!(&browser.content, Some(PreviewContent::Text { text }) if text == "previous")
+            matches!(published_content(&browser), Some(PreviewContent::Text { text }) if text == "previous")
         );
     }
-    assert!(services.borrow_mut().poll_query(cancelled).is_err());
-    assert_eq!(next_handle(&services), before + 1);
+    let stats = service_stats(&services);
+    assert_eq!(stats["jobs"], 0);
+    assert_eq!(stats["next_handle"], before + 1);
     let deadline = Instant::now() + Duration::from_secs(5);
     let publication = loop {
         if let Some(publication) = browser
@@ -730,7 +749,9 @@ fn a_single_step_starts_immediately_without_a_duplicate_after_the_quiet_period()
         assert!(Instant::now() < deadline, "preview query did not finish");
         std::thread::yield_now();
     }
-    assert!(matches!(&browser.content, Some(PreviewContent::Text { text }) if text == "first"));
+    assert!(
+        matches!(published_content(&browser), Some(PreviewContent::Text { text }) if text == "first")
+    );
     assert_eq!(next_handle(&services), before + 3);
 }
 
@@ -810,8 +831,11 @@ fn navigation_input_restarts_the_preview_delay_even_when_the_query_is_unchanged(
     let services = services();
     let input = input();
     let mut browser = Browser {
-        content: Some(PreviewContent::Text {
-            text: "previous preview".into(),
+        preview: Some(PublishedPreview {
+            query: query(),
+            content: PreviewContent::Text {
+                text: "previous preview".into(),
+            },
         }),
         initialized: true,
         ..Browser::default()
@@ -842,7 +866,7 @@ fn navigation_input_restarts_the_preview_delay_even_when_the_query_is_unchanged(
             QueryState::Waiting { ready_at, .. } if ready_at == now + input.preview_debounce
         ));
         assert!(matches!(
-            browser.content.as_ref(),
+            published_content(&browser),
             Some(PreviewContent::Text { text }) if text == "previous preview"
         ));
         assert!(preview.is_none());
@@ -939,7 +963,7 @@ fn a_background_tick_starts_the_preview_when_the_delay_expires() {
 
     assert!(!matches!(browser.state, QueryState::Waiting { .. }));
     assert_eq!(browser.state.query(), Some(&query()));
-    assert!(matches!(browser.state, QueryState::Running { .. }) || browser.content.is_some());
+    assert!(matches!(browser.state, QueryState::Running { .. }) || browser.preview.is_some());
 }
 
 #[test]
@@ -1012,9 +1036,11 @@ fn filesystem_changes_reuse_the_running_query() {
         },
         ..Browser::cloned()
     };
-    let before = services
-        .borrow_mut()
-        .call("service.stats", serde_json::Value::Null)["next_handle"]
+    let before = services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &serde_json::Value::Null,
+    )["next_handle"]
         .as_u64()
         .unwrap();
     browser
@@ -1027,9 +1053,11 @@ fn filesystem_changes_reuse_the_running_query() {
             Instant::now(),
         )
         .unwrap();
-    let after = services
-        .borrow_mut()
-        .call("service.stats", serde_json::Value::Null)["next_handle"]
+    let after = services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &serde_json::Value::Null,
+    )["next_handle"]
         .as_u64()
         .unwrap();
 
@@ -1043,16 +1071,17 @@ fn changing_the_query_cancels_old_work_and_keeps_the_previous_content() {
     let services = services();
     let input = input();
     let task = Task::start(&services, query().request).unwrap();
-    let handle = task.handle.unwrap();
     let mut browser = Browser {
         state: QueryState::Running {
             query: query(),
             task,
         },
-        content: Some(PreviewContent::Text {
-            text: "previous preview".into(),
+        preview: Some(PublishedPreview {
+            query: query(),
+            content: PreviewContent::Text {
+                text: "previous preview".into(),
+            },
         }),
-        content_query: Some(query()),
         focus_on_ready: true,
         ..Browser::cloned()
     };
@@ -1079,17 +1108,20 @@ fn changing_the_query_cancels_old_work_and_keeps_the_previous_content() {
         )
         .unwrap();
 
-    assert!(services.borrow_mut().poll_query(handle).is_err());
+    assert_eq!(service_stats(&services)["jobs"], 0);
     assert!(matches!(
         browser.state,
         QueryState::Waiting { ready_at, .. } if ready_at == now + input.preview_debounce
     ));
     assert_eq!(browser.state.query(), Some(&next));
     assert!(matches!(
-        browser.content.as_ref(),
+        published_content(&browser),
         Some(PreviewContent::Text { text }) if text == "previous preview"
     ));
-    assert_eq!(browser.content_query, Some(query()));
+    assert_eq!(
+        browser.preview.as_ref().map(|preview| &preview.query),
+        Some(&query())
+    );
     assert!(!browser.focus_on_ready);
     assert!(preview.is_none());
 }
@@ -1099,7 +1131,6 @@ fn leaving_the_view_cancels_running_preview_work() {
     let services = services();
     let input = input();
     let task = Task::start(&services, query().request).unwrap();
-    let handle = task.handle.unwrap();
     let mut browser = Browser {
         state: QueryState::Running {
             query: query(),
@@ -1120,7 +1151,7 @@ fn leaving_the_view_cancels_running_preview_work() {
         )
         .unwrap();
 
-    assert!(services.borrow_mut().poll_query(handle).is_err());
+    assert_eq!(service_stats(&services)["jobs"], 0);
     assert!(matches!(browser.state, QueryState::Idle { .. }));
     assert!(!browser.focus_on_ready);
     assert!(
@@ -1184,7 +1215,7 @@ fn separate_previews_keep_independent_navigation_delays() {
 }
 
 #[test]
-fn batch_diff_notifications_match_the_complete_request() {
+fn a_batch_diff_notification_matches_the_source_and_targets() {
     use zess_git::{DiffSide, DiffSource, DiffTarget};
     let services = services();
     let mut input = input();
@@ -1208,10 +1239,15 @@ fn batch_diff_notifications_match_the_complete_request() {
         },
         ..Browser::cloned()
     };
-    input.argument = serde_json::json!({"queries":[{
-        "operation":"git.diff-files",
-        "argument":{"source":{"kind":"changes", "side":"staged"}, "files":[{"path":"first.txt", "original_path":null}]}
-    }]});
+    input.query_changes = Some(QueryChanges::Watched(vec![QueryWatch::GitDiffFiles {
+        source: DiffSource::Changes {
+            side: DiffSide::Staged,
+        },
+        files: vec![DiffTarget {
+            path: "first.txt".into(),
+            original_path: None,
+        }],
+    }]));
     browser
         .advance(
             &services,
@@ -1224,7 +1260,7 @@ fn batch_diff_notifications_match_the_complete_request() {
         .unwrap();
     assert!(matches!(browser.state, QueryState::Idle { .. }));
     let before = next_handle(&services);
-    input.argument = serde_json::json!({"queries":[{"operation":"git.diff-files", "argument":query.request.argument()}]});
+    input.query_changes = Some(QueryChanges::Watched(vec![query.request.watch().unwrap()]));
     browser
         .advance(
             &services,
@@ -1344,7 +1380,9 @@ fn filesystem_refreshes_of_the_leading_item_wait_for_navigation_to_settle() {
     assert!(matches!(browser.state, QueryState::Waiting { ready_at, .. }
         if ready_at == now + input.preview_debounce));
     assert_eq!(next_handle(&services), before + 1);
-    assert!(matches!(&browser.content, Some(PreviewContent::Text { text }) if text == "first"));
+    assert!(
+        matches!(published_content(&browser), Some(PreviewContent::Text { text }) if text == "first")
+    );
 }
 
 #[test]
@@ -1354,14 +1392,16 @@ fn returning_to_a_cancelled_item_publishes_only_its_final_request() {
     let mut input = input();
     input.preview_debounce = Duration::from_millis(150);
     let task = Task::start(&services, file_query("first").request).unwrap();
-    let cancelled = task.handle.unwrap();
     let mut browser = Browser {
         state: QueryState::Running {
             query: file_query("first"),
             task,
         },
-        content: Some(PreviewContent::Text {
-            text: "previous".into(),
+        preview: Some(PublishedPreview {
+            query: file_query("previous"),
+            content: PreviewContent::Text {
+                text: "previous".into(),
+            },
         }),
         ..Browser::cloned()
     };
@@ -1384,11 +1424,12 @@ fn returning_to_a_cancelled_item_publishes_only_its_final_request() {
             .unwrap();
         assert!(publication.is_none());
         assert!(
-            matches!(&browser.content, Some(PreviewContent::Text { text }) if text == "previous")
+            matches!(published_content(&browser), Some(PreviewContent::Text { text }) if text == "previous")
         );
     }
-    assert!(services.borrow_mut().poll_query(cancelled).is_err());
-    assert_eq!(next_handle(&services), before + 1);
+    let stats = service_stats(&services);
+    assert_eq!(stats["jobs"], 0);
+    assert_eq!(stats["next_handle"], before + 1);
     assert!(matches!(browser.state, QueryState::Waiting { ready_at, .. }
         if ready_at == now + Duration::from_millis(170)));
     let deadline = Instant::now() + Duration::from_secs(5);

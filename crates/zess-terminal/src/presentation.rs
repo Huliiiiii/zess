@@ -1,7 +1,7 @@
 use serde_json::Value;
 use zess_ui::{
     FrameRow, RowColumns, RowStyle, SELECTION_STYLE, Span, align_row, diff_width_inside_gutters,
-    fit, skip_columns, spans_width,
+    skip_columns, spans_width,
 };
 
 pub(crate) fn header_style(options: Option<&Value>) -> &str {
@@ -24,6 +24,12 @@ pub(crate) fn gutter_width(options: Option<&Value>, digits: usize, width: usize)
         .saturating_add(padding)
         .saturating_add(1)
         .min(width.saturating_sub(1))
+}
+
+pub(crate) fn line_number_text(number: usize, width: usize) -> String {
+    let mut text = format!("{number:>digits$} ", digits = width - 1);
+    text.truncate(width);
+    text
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +101,24 @@ pub(crate) fn change_gutter(change: Option<ChangedLine>) -> [Span; CHANGE_GUTTER
     [change.map_or_else(|| gap.clone(), ChangedLine::gutter), gap]
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HunkMarker {
+    Staged,
+    Unstaged,
+    Overlap,
+}
+
+impl HunkMarker {
+    pub(crate) fn gutter(self, change: Option<ChangedLine>) -> Span {
+        let glyph = match self {
+            Self::Staged => "○",
+            Self::Unstaged => "●",
+            Self::Overlap => "◐",
+        };
+        diff_line_number(glyph.into(), change)
+    }
+}
+
 pub(crate) struct DiffRowLayout {
     edge_gutters: bool,
     change_gutter: bool,
@@ -149,17 +173,11 @@ impl DiffRowLayout {
             &RowColumns::default().layout(0, self.body_width),
         );
         if self.number_width > 0 {
-            let number = number.map(|number| number.to_string()).unwrap_or_default();
-            spans.insert(
-                0,
-                diff_line_number(
-                    fit(
-                        &format!("{number:>digits$} ", digits = self.number_width - 1),
-                        self.number_width,
-                    ),
-                    change,
-                ),
+            let text = number.map_or_else(
+                || " ".repeat(self.number_width),
+                |number| line_number_text(number, self.number_width),
             );
+            spans.insert(0, diff_line_number(text, change));
         }
         if self.change_gutter {
             spans.splice(..0, change_gutter(change));

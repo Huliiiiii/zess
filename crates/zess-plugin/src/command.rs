@@ -123,6 +123,7 @@ pub struct CommandLineEntry {
 #[derive(Clone)]
 pub enum CommandImplementation<H> {
     Native,
+    OpenOutline,
     Request(HostRequest),
     External(H),
     BufferEvent { kind: String, event: String },

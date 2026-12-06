@@ -23,13 +23,18 @@ fn a_failed_watch_registration_keeps_its_io_cause_for_both_pollers() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("note.txt"), "text").unwrap();
     let mut services = NativeServices::with_backends(
-        fixture.0.clone(),
+        &fixture.0,
         Arc::new(NativeFileSystem),
         Arc::new(SystemProcessRunner),
         Arc::new(DeniedWatch),
     )
     .unwrap();
-    let handle = start(&mut services, "fs.preview", json!({"path": "note.txt"}));
+    let mut handle = services
+        .start_query(QueryRequest::Preview {
+            path: "note.txt".into(),
+            show_ignored: false,
+        })
+        .unwrap();
 
     let deadline = Instant::now() + TIMEOUT;
     let registration_error = loop {
@@ -39,7 +44,8 @@ fn a_failed_watch_registration_keeps_its_io_cause_for_both_pollers() {
         assert!(Instant::now() < deadline, "watch failure was not reported");
         thread::yield_now();
     };
-    let crate::QueryPoll::Ready(Err(query_error)) = services.poll_query(handle).unwrap() else {
+    let crate::QueryPoll::Ready(Err(query_error)) = services.poll_query(&mut handle).unwrap()
+    else {
         panic!("the preview query did not report the watch failure");
     };
     for error in [registration_error, query_error] {
@@ -86,11 +92,11 @@ fn linked_worktree_previews_follow_local_ignore_rules() {
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("local.txt"), "generated").unwrap();
     fs::write(directory.join("visible.txt"), "visible").unwrap();
-    let mut services = NativeServices::new(directory).unwrap();
+    let mut services = NativeServices::new(&directory).unwrap();
     let args = json!({"path":""});
     let mut preview = observe(&mut services, "fs.preview", &args);
     assert_eq!(
-        names(&services.call("fs.preview", args.clone())),
+        names(&services.call("fs.preview", &args)),
         ["local.txt", "visible.txt"]
     );
 
@@ -114,11 +120,8 @@ fn linked_worktree_previews_follow_local_ignore_rules() {
     }
 
     wait_for_change(&mut services, &mut preview);
-    assert_eq!(
-        names(&services.call("fs.preview", args.clone())),
-        ["visible.txt"]
-    );
-    let listing = services.call("fs.list", args);
+    assert_eq!(names(&services.call("fs.preview", &args)), ["visible.txt"]);
+    let listing = services.call("fs.list", &args);
     assert_eq!(names(&listing), ["local.txt", "visible.txt"]);
     assert_eq!(listing["entries"][0]["ignored"], true);
 }
@@ -179,11 +182,11 @@ fn external_ignore_rules_refresh_status_and_directory_previews() {
     ] {
         fs::write(nested.join(file), "contents").unwrap();
     }
-    let mut services = NativeServices::new(nested).unwrap();
+    let mut services = NativeServices::new(&nested).unwrap();
     let mut preview = observe(&mut services, "fs.preview", &json!({"path":""}));
     let mut status = observe(&mut services, "git.status", &json!({}));
     assert_eq!(
-        names(&services.call("fs.preview", json!({"path":""}))),
+        names(&services.call("fs.preview", &json!({"path":""}))),
         [
             ".gitignore",
             "directory-override.txt",
@@ -201,10 +204,10 @@ fn external_ignore_rules_refresh_status_and_directory_previews() {
     wait_for_change(&mut services, &mut status);
     let expected = [".gitignore", "directory-override.txt", "local-override.txt"];
     assert_eq!(
-        names(&services.call("fs.preview", json!({"path":""}))),
+        names(&services.call("fs.preview", &json!({"path":""}))),
         expected
     );
-    let result = services.call("git.status", json!({}));
+    let result = services.call("git.status", &json!({}));
     let paths = result["entries"]
         .as_array()
         .unwrap()
@@ -236,7 +239,7 @@ fn git_history_refreshes_on_commits_without_refreshing_on_index_only_changes() {
 
     git(&fixture.0, &["commit", "--quiet", "-m", "remove note"]);
     wait_for_change(&mut services, &mut log);
-    let result = services.call("git.log", json!({}));
+    let result = services.call("git.log", &json!({}));
     assert_eq!(result["commits"].as_array().unwrap().len(), 2, "{result}");
 }
 
@@ -251,14 +254,16 @@ fn a_live_preview_observation_recovers_from_a_broken_symbolic_link() {
     let mut services = fixture.services();
     let args = json!({"path":"note.txt"});
     let mut preview = observe(&mut services, "fs.preview", &args);
-    assert_eq!(
-        services.call("fs.preview", args.clone())["text"],
-        "original"
-    );
+    assert_eq!(services.call("fs.preview", &args)["text"], "original");
 
     fs::remove_file(&target).unwrap();
     wait_for_change(&mut services, &mut preview);
-    let failed = start(&mut services, "fs.preview", args.clone());
+    let mut failed = services
+        .start_query(QueryRequest::Preview {
+            path: "note.txt".into(),
+            show_ignored: false,
+        })
+        .unwrap();
     let deadline = Instant::now() + TIMEOUT;
     let error = loop {
         if let Err(error) = services.poll_changes() {
@@ -273,8 +278,8 @@ fn a_live_preview_observation_recovers_from_a_broken_symbolic_link() {
     fs::write(&replacement, "recovered").unwrap();
     fs::rename(&replacement, &path).unwrap();
     wait_for_change(&mut services, &mut preview);
-    assert_eq!(services.call("fs.preview", args)["text"], "recovered");
-    match services.poll_query(failed).unwrap() {
+    assert_eq!(services.call("fs.preview", &args)["text"], "recovered");
+    match services.poll_query(&mut failed).unwrap() {
         crate::QueryPoll::Ready(Err(failure)) => assert_eq!(failure.to_string(), error),
         _ => panic!("the original preview did not keep its broken-link error"),
     }

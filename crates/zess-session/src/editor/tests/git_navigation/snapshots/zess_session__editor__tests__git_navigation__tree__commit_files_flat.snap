@@ -4,8 +4,8 @@ expression: "session.views[&source].location.display.rows"
 ---
 [
   {
-    "id": "file:root.txt",
-    "text": "root.txt",
+    "id": "file:src/nested/b.rs",
+    "text": "src/nested/b.rs",
     "prefix": [
       {
         "text": "A",
@@ -72,8 +72,8 @@ expression: "session.views[&source].location.display.rows"
     "depth": 0
   },
   {
-    "id": "file:src/nested/b.rs",
-    "text": "src/nested/b.rs",
+    "id": "file:root.txt",
+    "text": "root.txt",
     "prefix": [
       {
         "text": "A",

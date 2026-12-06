@@ -3,12 +3,15 @@ use std::{ops::RangeInclusive, path::PathBuf};
 use anyhow::{Context, Result, anyhow};
 use zess_git::{IndexIdentity, IndexSnapshot, PatchRequest};
 
-use crate::jobs::{Cancellation, MutationCommand};
+use crate::{
+    GitWrite,
+    jobs::{Cancellation, MutationCommand},
+};
 
 /// A single index mutation runs away from the session's input/render thread.
 /// Once submitted it completes even if the preview is subsequently closed.
 pub struct PatchTask {
-    result: std::sync::mpsc::Receiver<Result<()>>,
+    result: std::sync::mpsc::Receiver<Result<GitWrite<()>>>,
     command: MutationCommand,
 }
 
@@ -17,7 +20,7 @@ impl PatchTask {
         self.command.current()
     }
 
-    pub fn poll(&self) -> Option<Result<()>> {
+    pub fn poll(&self) -> Option<Result<GitWrite<()>>> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -29,11 +32,11 @@ impl PatchTask {
 }
 
 pub struct DocumentStageTask {
-    result: std::sync::mpsc::Receiver<Result<IndexSnapshot>>,
+    result: std::sync::mpsc::Receiver<Result<GitWrite<IndexSnapshot>>>,
 }
 
 impl DocumentStageTask {
-    pub fn poll(&self) -> Option<Result<IndexSnapshot>> {
+    pub fn poll(&self) -> Option<Result<GitWrite<IndexSnapshot>>> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -47,7 +50,10 @@ impl DocumentStageTask {
 impl crate::NativeServices {
     fn start_patch_worker(
         &self,
-        run: impl FnOnce(&crate::Workspace, &Cancellation) -> Result<()> + Send + 'static,
+        affected: Option<Vec<String>>,
+        run: impl FnOnce(&crate::Workspace, &zess_git::Repository, &Cancellation) -> Result<()>
+        + Send
+        + 'static,
     ) -> Result<PatchTask> {
         let workspace = self.workspace.clone();
         let command = MutationCommand::default();
@@ -57,15 +63,21 @@ impl crate::NativeServices {
         std::thread::Builder::new()
             .name("zess-git-patch".into())
             .spawn(move || {
-                let _ = sender.send(run(&workspace, &execution));
+                let result = workspace.write_git(&execution, affected.as_deref(), |repository| {
+                    run(&workspace, repository, &execution)
+                });
+                let _ = sender.send(result);
             })
             .context("cannot start Git patch worker")?;
         Ok(PatchTask { result, command })
     }
 
     pub fn start_patch(&self, request: PatchRequest) -> Result<PatchTask> {
-        self.start_patch_worker(move |workspace, execution| {
-            workspace.repository()?.apply_patch(request, execution)
+        let affected = std::iter::once(request.path.clone())
+            .chain(request.original_path.clone())
+            .collect();
+        self.start_patch_worker(Some(affected), move |_, repository, execution| {
+            repository.apply_patch(&request, execution)
         })
     }
 
@@ -74,13 +86,15 @@ impl crate::NativeServices {
         relative: PathBuf,
         index: IndexIdentity,
     ) -> Result<PatchTask> {
-        self.start_patch_worker(move |workspace, execution| {
+        let relative_path = relative
+            .to_str()
+            .context("Git comparison path is not UTF-8")?;
+        let affected = vec![zess_platform::slash_separated_path(relative_path)];
+        self.start_patch_worker(Some(affected), move |workspace, repository, execution| {
             let path = workspace
                 .filesystem
                 .workspace_path(&workspace.root, &relative)?;
-            workspace
-                .repository()?
-                .stage_worktree_deletion(&path, index, execution)
+            repository.stage_worktree_deletion(&path, &index, execution)
         })
     }
 
@@ -89,13 +103,11 @@ impl crate::NativeServices {
         relative: PathBuf,
         index: IndexIdentity,
     ) -> Result<PatchTask> {
-        self.start_patch_worker(move |workspace, execution| {
+        self.start_patch_worker(None, move |workspace, repository, execution| {
             let path = workspace
                 .filesystem
                 .workspace_path(&workspace.root, &relative)?;
-            workspace
-                .repository()?
-                .restore_worktree_deletion(&path, index, execution)
+            repository.restore_worktree_deletion(&path, &index, execution)
         })
     }
 
@@ -112,12 +124,16 @@ impl crate::NativeServices {
         std::thread::Builder::new()
             .name("zess-git-stage-document".into())
             .spawn(move || {
-                let outcome = workspace
-                    .validate_index_document(&path)
-                    .and_then(|()| workspace.repository())
-                    .and_then(|repository| {
+                let outcome = workspace.validate_index_document(&path).and_then(|()| {
+                    let relative = path
+                        .strip_prefix(&workspace.root)?
+                        .to_str()
+                        .context("Git comparison path is not UTF-8")?;
+                    let affected = [zess_platform::slash_separated_path(relative)];
+                    workspace.write_git(&execution, Some(&affected), |repository| {
                         repository.stage_document_lines(&path, &contents, index, &lines, &execution)
-                    });
+                    })
+                });
                 let _ = sender.send(outcome);
             })
             .context("cannot start Git staging worker")?;

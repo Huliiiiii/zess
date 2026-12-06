@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::time::Instant;
 
 use crate::editor::KeyContext;
-use crate::presentation::{ChangedLine, gutter_width, header_style};
+use crate::presentation::{ChangedLine, gutter_width, header_style, line_number_text};
 use crate::statusline::{Target, loading_text};
 use anyhow::Result;
 use serde_json::Value;
@@ -54,10 +54,11 @@ pub(super) fn add_rows(frame: &mut Frame, area: PreviewArea, rows: Vec<FrameRow>
         };
         let used = spans_width(&out.spans);
         if area.x > used {
-            out.spans.push(span(
-                format!("{}│", " ".repeat(area.x - used - 1)),
-                "window",
-            ));
+            let padding = area.x - used - 1;
+            let mut text = String::with_capacity(padding + '│'.len_utf8());
+            text.extend(std::iter::repeat_n(' ', padding));
+            text.push('│');
+            out.spans.push(span(text, "window"));
         }
         out.spans.extend(clip_spans(row.spans, area.width));
     }
@@ -152,10 +153,7 @@ impl Workbench {
                     row.spans.insert(
                         0,
                         span(
-                            fit(
-                                &format!("{line:>digits$} ", digits = line_number_width - 1),
-                                line_number_width,
-                            ),
+                            line_number_text(line, line_number_width),
                             if focused && position.0 + 1 == line {
                                 "linenr.current"
                             } else {
@@ -166,9 +164,7 @@ impl Workbench {
                 }
                 if mark_width > 0 {
                     let marker = git_lines
-                        .and_then(|(changes, version)| {
-                            changes.line_mark(version, lines, render.scroll + i)
-                        })
+                        .and_then(|changes| changes.line_mark(lines, render.scroll + i))
                         .map_or_else(|| span(" ", "linenr"), ChangedLine::gutter);
                     row.spans.insert(0, marker);
                 }
@@ -342,7 +338,7 @@ impl Workbench {
             || rectangles.len() > 1
             || self.active_document(state).is_some()
             || self.active_git_comparison()
-            || self.pages.subscription().is_some()
+            || self.pages.scope().is_some()
         {
             frame.rows.resize_with(
                 usize::from(source_height.saturating_sub(1)),
@@ -392,7 +388,7 @@ impl Workbench {
                 } else {
                     self.other_pages.get_mut(&pane.view_id)
                 };
-                if let Some(pages) = pages.filter(|pages| pages.subscription().is_some()) {
+                if let Some(pages) = pages.filter(|pages| pages.scope().is_some()) {
                     let mut pane_frame = Frame {
                         width: u16::try_from(area.width).expect("the pane fits the terminal width"),
                         height: u16::try_from(area.height)

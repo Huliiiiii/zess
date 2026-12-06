@@ -97,6 +97,7 @@ enum Receipt {
     Staged {
         version: u64,
         snapshot: zess_git::IndexSnapshot,
+        git_worktree: Result<zess_git::GitStageUpdate, zess_error::ErrorReport>,
     },
     Conflict,
     Failed(anyhow::Error),
@@ -117,12 +118,17 @@ impl Receipt {
                 version: *version,
             },
             Self::Staging { .. } => unreachable!("staging has no receipt until it completes"),
-            Self::Staged { version, snapshot } => DocumentEvent::Staged {
+            Self::Staged {
+                version,
+                snapshot,
+                git_worktree,
+            } => DocumentEvent::Staged {
                 buffer_id,
                 sequence,
                 version: *version,
                 index: snapshot.index.clone(),
                 text: snapshot.text.clone(),
+                git_worktree: git_worktree.clone(),
             },
             Self::Conflict => match session.document_snapshot(buffer_id) {
                 Some(current) => DocumentEvent::Conflict {
@@ -184,9 +190,19 @@ impl DocumentOperations {
                     continue;
                 };
                 receipt.outcome = match result {
-                    Ok(snapshot) => Receipt::Staged {
+                    Ok(write) => Receipt::Staged {
                         version: *version,
-                        snapshot,
+                        git_worktree: write
+                            .git_worktree
+                            .and_then(|mut snapshot| {
+                                session.observe_git_write(&mut snapshot, &write.index_paths)
+                            })
+                            .map_err(|error| {
+                                zess_error::ErrorReport::capture(
+                                    &error.context("refresh Git status after staging"),
+                                )
+                            }),
+                        snapshot: write.value,
                     },
                     Err(error) => Receipt::Failed(error),
                 };

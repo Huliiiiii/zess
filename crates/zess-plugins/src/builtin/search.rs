@@ -4,30 +4,23 @@ use anyhow::Result;
 use zess_filter::{Case, Filter};
 use zess_plugin::{
     BufferId, BufferPlugin, BufferPluginHandle, HostRequest, ModeId, PluginInput, PluginOutput,
-    PluginRegistrar, ViewId,
+    PluginRegistrar, SearchCursor, SearchPage, SearchPageUpdate, ViewId,
 };
-use zess_services::{QueryRequest, QueryResult, SearchCursor, SearchMatch};
-use zess_ui::{Display, DisplayRow};
+use zess_services::{QueryRequest, QueryResult};
+use zess_ui::Display;
 
 use super::{Event, Services, browser};
 
 const KIND: &str = "workspace-search";
 
-#[derive(Default)]
 struct PagePosition {
     start: Option<SearchCursor>,
     selected: Option<String>,
 }
 
-struct Page {
-    position: PagePosition,
-    matches: Vec<SearchMatch>,
-    next: Option<SearchCursor>,
-}
-
 enum PageChange {
     First,
-    Next,
+    Next(SearchCursor),
     Previous,
 }
 
@@ -43,27 +36,31 @@ enum SearchState {
 struct SearchView {
     pattern: String,
     state: SearchState,
-    filter: Option<Filter>,
-    page: Option<Page>,
+    filter: Filter,
+    page: Option<SearchPage>,
     previous_pages: Vec<PagePosition>,
 }
 
 impl SearchView {
-    fn start(&mut self, services: &Services, change: PageChange) -> Result<()> {
-        let start = match change {
+    fn start(&mut self, services: &Services, change: PageChange) {
+        let start = match &change {
             PageChange::First => None,
-            PageChange::Next => self.page.as_ref().unwrap().next.clone(),
-            PageChange::Previous => self.previous_pages.last().unwrap().start.clone(),
+            PageChange::Next(start) => Some(start.clone()),
+            PageChange::Previous => self
+                .previous_pages
+                .last()
+                .and_then(|page| page.start.clone()),
         };
-        let task = browser::Task::start(
+        self.state = match browser::Task::start(
             services,
             QueryRequest::Search {
                 pattern: self.pattern.clone(),
                 start,
             },
-        )?;
-        self.state = SearchState::Running { task, change };
-        Ok(())
+        ) {
+            Ok(task) => SearchState::Running { task, change },
+            Err(error) => SearchState::Failed(error),
+        };
     }
 
     fn poll(&mut self, input: &PluginInput, output: &mut PluginOutput) -> Result<()> {
@@ -72,31 +69,30 @@ impl SearchView {
         };
         match task.poll() {
             Ok(Some(QueryResult::Search { matches, next })) => {
-                let position = match change {
+                let start = match change {
                     PageChange::First => {
                         self.previous_pages.clear();
-                        PagePosition::default()
+                        None
                     }
-                    PageChange::Next => {
-                        let mut previous = self.page.take().unwrap();
-                        previous
-                            .position
-                            .selected
-                            .clone_from(&input.view_selection().primary);
-                        self.previous_pages.push(previous.position);
-                        PagePosition {
-                            start: previous.next,
-                            selected: None,
-                        }
+                    PageChange::Next(start) => {
+                        let previous = self.page.take();
+                        self.previous_pages.push(PagePosition {
+                            start: previous.and_then(|page| page.start),
+                            selected: input.view_selection().primary.clone(),
+                        });
+                        Some(start.clone())
                     }
                     PageChange::Previous => {
-                        let mut position = self.previous_pages.pop().unwrap();
-                        output.selection = Some(browser::single(position.selected.take()));
-                        position
+                        let position = self
+                            .previous_pages
+                            .pop()
+                            .expect("a previous page is available");
+                        output.selection = Some(browser::single(position.selected));
+                        position.start
                     }
                 };
-                self.page = Some(Page {
-                    position,
+                self.page = Some(SearchPage {
+                    start,
                     matches,
                     next,
                 });
@@ -131,15 +127,16 @@ impl BufferPlugin for Search {
         if !self.views.contains_key(&key) {
             let (pattern, filter) = match event {
                 Event::Init | Event::ViewEntered | Event::Navigate => {
-                    (input.argument["pattern"].as_str(), None)
+                    (input.argument["pattern"].as_str(), Filter::default())
                 }
                 Event::ViewCloned => input.argument["source_view"]
                     .as_u64()
                     .and_then(|source| self.views.get(&(input.buffer_id, source)))
-                    .map_or((None, None), |view| {
-                        (Some(view.pattern.as_str()), view.filter.clone())
-                    }),
-                _ => (None, None),
+                    .map_or_else(
+                        || (None, Filter::default()),
+                        |view| (Some(view.pattern.as_str()), view.filter.clone()),
+                    ),
+                _ => (None, Filter::default()),
             };
             let Some(pattern) = pattern else {
                 return Ok(PluginOutput::default());
@@ -167,14 +164,25 @@ impl BufferPlugin for Search {
             ) && view.page.is_none()
                 && matches!(view.state, SearchState::Idle))
         {
-            view.start(&self.services, PageChange::First)?;
+            view.start(&self.services, PageChange::First);
         } else if !matches!(view.state, SearchState::Running { .. }) {
             match event {
-                Event::NextPage if view.page.as_ref().is_some_and(|page| page.next.is_some()) => {
-                    view.start(&self.services, PageChange::Next)?;
+                Event::NextPage => {
+                    let start = match &input.resource_argument {
+                        Some(zess_plugin::ResourceArgument::SearchNextPage(start)) => {
+                            Some(start.clone())
+                        }
+                        _ => match input.argument.get("start") {
+                            Some(start) => Some(serde_json::from_value(start.clone())?),
+                            None => view.page.as_ref().and_then(|page| page.next.clone()),
+                        },
+                    };
+                    if let Some(start) = start {
+                        view.start(&self.services, PageChange::Next(start));
+                    }
                 }
                 Event::PreviousPage if !view.previous_pages.is_empty() => {
-                    view.start(&self.services, PageChange::Previous)?;
+                    view.start(&self.services, PageChange::Previous);
                 }
                 _ => {}
             }
@@ -184,7 +192,8 @@ impl BufferPlugin for Search {
                 .query
                 .as_ref()
                 .map(|query| Filter::compile(query, Case::Sensitive))
-                .transpose()?;
+                .transpose()?
+                .unwrap_or_default();
         }
         let mut output = PluginOutput::default();
         if event != Event::Open {
@@ -192,65 +201,47 @@ impl BufferPlugin for Search {
         }
         let mut display = Display {
             title: "Workspace search".into(),
-            header: format!("workspace search:{}", view.pattern),
             ..Display::default()
         };
-        match &view.state {
-            SearchState::Idle => {}
-            SearchState::Running { .. } => {
-                display.loading = true;
-                output.requests.push(HostRequest::Schedule { after_ms: 50 });
-            }
-            SearchState::Failed(error) => {
-                display.header = format!("{error:#} · {}", display.header);
-            }
-        }
         if let Some(page) = &view.page {
-            let has_previous = !view.previous_pages.is_empty();
-            let has_next = page.next.is_some();
-            if has_previous || has_next {
-                display.header = format!(
-                    "Page {} · {} matches{}{} · {}",
-                    view.previous_pages.len() + 1,
-                    page.matches.len(),
-                    if has_previous {
-                        " · Previous page"
-                    } else {
-                        ""
-                    },
-                    if has_next { " · Next page" } else { "" },
-                    display.header,
-                );
-            } else if page.matches.is_empty() {
-                display.header.push_str(" · No matches");
-            }
             for found in &page.matches {
-                let text = format!(
-                    "{}:{}  {}",
-                    found.path.escape_debug(),
-                    found.line + 1,
-                    found.text
-                );
-                if view
-                    .filter
-                    .as_ref()
-                    .is_some_and(|filter| !filter.is_match(&text))
-                {
+                let Some(row) = found.row(&view.filter) else {
                     continue;
-                }
-                let id = format!("{}:{}", found.path, found.line);
-                if event == Event::Open && input.selection.primary.as_deref() == Some(id.as_str()) {
+                };
+                if event == Event::Open
+                    && input.selection.primary.as_deref() == Some(row.id.as_str())
+                {
                     output.requests.push(HostRequest::OpenFile {
                         path: found.path.clone(),
                         line: found.line,
                     });
                 }
-                display.rows.push(DisplayRow {
-                    id,
-                    text,
-                    ..DisplayRow::default()
-                });
+                display.rows.push(row);
             }
+        }
+        output.workspace_search = match &view.state {
+            SearchState::Idle => view.page.clone().map(SearchPageUpdate::Ready),
+            SearchState::Running { .. } => {
+                display.loading = true;
+                output.requests.push(HostRequest::Schedule { after_ms: 50 });
+                Some(SearchPageUpdate::Loading)
+            }
+            SearchState::Failed(error) => {
+                let failure = format!("{error:#}");
+                display.header.push_str(&failure);
+                display.header.push_str(" · ");
+                Some(SearchPageUpdate::Failed(failure))
+            }
+        };
+        if let Some(page) = &view.page {
+            page.append_header(
+                &mut display.header,
+                &view.pattern,
+                view.previous_pages.len(),
+            );
+        } else {
+            display.header.push_str("workspace search:");
+            display.header.push_str(&view.pattern);
         }
         if event == Event::FilterChanged {
             output.selection = Some(browser::single(

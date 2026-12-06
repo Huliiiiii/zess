@@ -13,6 +13,7 @@ pub const ITEM_FILTER_MODE: &str = "filter";
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum BindingCommand {
     Native,
+    OpenOutline,
     Request(HostRequest),
     BufferEvent { kind: String, event: String },
     Script,

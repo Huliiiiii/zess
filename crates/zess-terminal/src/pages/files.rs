@@ -1,21 +1,28 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    rc::Rc,
+};
 
+use zess_filter::Case;
+use zess_git::GitStatusRevision;
 use zess_plugin::{
-    FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, ItemNavigation, ItemSelection,
-    ModeId, PageCachePolicy, set_file_tree_expanded,
+    FileBadges, FileEdit, FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing,
+    ItemNavigation, ItemSelection, ModeId, PageCachePolicy, PathFilter, WorkspaceFileTree,
+    file_tree_parent, set_file_tree_expanded, workspace_file_row, write_workspace_file_row,
 };
 use zess_protocol::resource::{
-    CachedDirectory, PageCacheEntry, PageCacheKey, PageId, ResourceUpdate,
+    CachedDirectory, PageCacheEntry, PageCacheKey, PageId, ResourceEvent, ResourceUpdate,
 };
 use zess_ui::DisplayRow;
 
 use super::{
-    Page,
+    Page, PageRows, Pages,
     cache::{self, Cache},
+    filter::filter_query,
 };
 
 #[derive(Default)]
-pub(super) struct DirectoryCache(Cache<PageCacheEntry, FileTreeDirectory>);
+pub(super) struct DirectoryCache(Cache<PageCacheEntry, Rc<FileTreeDirectory>>);
 
 impl DirectoryCache {
     pub(super) fn entries(&self) -> Vec<PageCacheEntry> {
@@ -34,12 +41,29 @@ impl DirectoryCache {
         self.0.clear();
     }
 
-    fn directory(&mut self, page_id: PageId, key: FileTreeKey) -> Option<FileTreeDirectory> {
+    fn directory(
+        &mut self,
+        page_id: PageId,
+        key: FileTreeKey,
+    ) -> Option<(PageCacheEntry, Rc<FileTreeDirectory>)> {
         let key = PageCacheKey::FileTreeDirectory(key);
         let entry = self.0.iter().find_map(|(entry, _)| {
             (entry.page_id == page_id && entry.key == key).then(|| entry.clone())
         })?;
-        self.0.get(&entry).cloned()
+        let data = self.0.get(&entry).cloned()?;
+        Some((entry, data))
+    }
+
+    fn store(&mut self, entry: PageCacheEntry, data: FileTreeDirectory) -> Rc<FileTreeDirectory> {
+        self.0
+            .retain(|existing| existing.page_id != entry.page_id || existing.key != entry.key);
+        let data = Rc::new(data);
+        if let Some(bytes) =
+            cache::payload_size(|writer| serde_json::to_writer(writer, data.as_ref()))
+        {
+            self.0.insert(entry, Rc::clone(&data), bytes);
+        }
+        data
     }
 
     fn reconstruct(
@@ -65,7 +89,7 @@ impl DirectoryCache {
             let directory = transfer
                 .data
                 .as_ref()
-                .or_else(|| self.0.get(&transfer.entry))?;
+                .or_else(|| self.0.get(&transfer.entry).map(Rc::as_ref))?;
             closed.extend(
                 directory
                     .rows
@@ -78,14 +102,7 @@ impl DirectoryCache {
         tree.directories.extend(closed);
         for transfer in transfers {
             if let Some(data) = transfer.data {
-                self.0.retain(|entry| {
-                    entry.page_id != transfer.entry.page_id || entry.key != transfer.entry.key
-                });
-                if let Some(bytes) =
-                    cache::payload_size(|writer| serde_json::to_writer(writer, &data))
-                {
-                    self.0.insert(transfer.entry, data, bytes);
-                }
+                self.store(transfer.entry, data);
             }
         }
         reconstructed
@@ -112,67 +129,262 @@ pub(super) enum FileRows {
         tree: FileTree,
         entries: Vec<PageCacheEntry>,
     },
+    WorkspaceFind(Box<LocalFiles>),
 }
 
 pub(super) enum FileRowsUpdate {
     None,
     Missing,
     Selection(ItemNavigation),
+    Directories(Vec<String>),
+}
+
+#[derive(Default)]
+pub(super) struct LocalFiles {
+    expanded: BTreeSet<String>,
+    source: WorkspaceFileTree,
+    directories: BTreeMap<String, (Option<PageCacheEntry>, Rc<FileTreeDirectory>)>,
+    stale: BTreeSet<String>,
+    filter: PathFilter,
+    requested: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct LocalProjection {
+    rows: Vec<DisplayRow>,
+    open: BTreeSet<String>,
+    missing: BTreeSet<String>,
+    loading: bool,
+}
+
+impl LocalFiles {
+    fn visit(
+        &mut self,
+        path: &str,
+        depth: usize,
+        page_id: PageId,
+        cache: &mut DirectoryCache,
+        projection: &mut LocalProjection,
+    ) {
+        projection.open.insert(path.into());
+        let listing = self.source.directories.get(path);
+        if listing == Some(&FileTreeListing::Failed) {
+            return;
+        }
+        let data = self
+            .directories
+            .get(path)
+            .map(|(_, data)| Rc::clone(data))
+            .or_else(|| {
+                let (key, data) = cache.directory(
+                    page_id,
+                    FileTreeKey {
+                        path: path.into(),
+                        show_ignored: self.source.show_ignored,
+                    },
+                )?;
+                self.directories
+                    .insert(path.into(), (Some(key), Rc::clone(&data)));
+                Some(data)
+            });
+        let Some(directory) = data.filter(|_| !self.stale.contains(path)) else {
+            projection.loading = true;
+            if listing != Some(&FileTreeListing::Loading) {
+                projection.missing.insert(path.into());
+            }
+            return;
+        };
+        let Some(entries) = &directory.entries else {
+            return;
+        };
+        for entry in entries {
+            let reveals_scope = entry.directory && self.filter.contains_scope(&entry.path);
+            let expanded =
+                entry.directory && (reveals_scope || self.expanded.contains(&entry.path));
+            if reveals_scope || self.filter.is_match(&entry.path) {
+                let edit = self
+                    .source
+                    .pending
+                    .iter()
+                    .find_map(|(path, edit)| (path == &entry.path).then_some(edit));
+                projection.rows.push(workspace_file_row(
+                    entry,
+                    depth,
+                    expanded,
+                    &self.filter,
+                    edit,
+                    self.source
+                        .badges
+                        .as_ref()
+                        .and_then(|badges| badges.get(&entry.path, entry.directory)),
+                ));
+            }
+            if expanded && (reveals_scope || self.filter.is_in_scope(&entry.path)) {
+                self.visit(&entry.path, depth + 1, page_id, cache, projection);
+            }
+        }
+    }
+
+    fn project(
+        &mut self,
+        page_id: PageId,
+        cache: &mut DirectoryCache,
+    ) -> (Vec<DisplayRow>, bool, Option<Vec<String>>) {
+        let mut projection = LocalProjection::default();
+        self.visit("", 0, page_id, cache, &mut projection);
+        self.directories
+            .retain(|path, _| projection.open.contains(path));
+        for (path, edit) in &self.source.pending {
+            if let FileEdit::Create { directory } = edit
+                && self.filter.is_match(path)
+            {
+                let mut row = DisplayRow {
+                    id: path.clone(),
+                    ..DisplayRow::default()
+                };
+                write_workspace_file_row(
+                    &mut row,
+                    path,
+                    *directory,
+                    false,
+                    &self.filter.match_ranges(path),
+                    Some(edit),
+                );
+                projection.rows.push(row);
+            }
+        }
+        let request = if projection.missing.is_empty() {
+            self.requested.clear();
+            None
+        } else if self.requested != projection.missing {
+            self.requested = projection.missing;
+            Some(projection.open.into_iter().collect())
+        } else {
+            None
+        };
+        (projection.rows, projection.loading, request)
+    }
+
+    fn selection_stale(&self, selection: &ItemSelection) -> bool {
+        let is_stale = |path: &str| {
+            let mut parent = file_tree_parent(path);
+            loop {
+                if self.stale.contains(parent) {
+                    return true;
+                }
+                if parent.is_empty() {
+                    return false;
+                }
+                parent = file_tree_parent(parent);
+            }
+        };
+        selection.primary.as_deref().is_some_and(is_stale)
+            || selection.selected.iter().any(|path| is_stale(path))
+    }
 }
 
 impl Page {
     pub(super) fn verifying_file_rows(&self) -> bool {
-        matches!(self.file_rows, FileRows::Verifying(_))
+        match &self.rows {
+            PageRows::Plugin(FileRows::Verifying(_)) => true,
+            PageRows::WorkspaceFiles(files) => files.selection_stale(&self.position.selection),
+            _ => false,
+        }
+    }
+
+    pub(super) const fn has_local_file_rows(&self) -> bool {
+        matches!(self.rows, PageRows::WorkspaceFiles(_))
+    }
+
+    pub(super) fn local_file_filter(&self) -> Option<&PathFilter> {
+        match &self.rows {
+            PageRows::WorkspaceFiles(files) => Some(&files.filter),
+            _ => None,
+        }
+    }
+
+    pub(super) fn files_expansion(&self) -> Option<BTreeSet<String>> {
+        if let PageRows::WorkspaceFiles(files) | PageRows::Plugin(FileRows::WorkspaceFind(files)) =
+            &self.rows
+        {
+            Some(files.expanded.clone())
+        } else {
+            self.position.files_expanded.clone()
+        }
     }
 
     fn begin_file_validation(&mut self) -> &mut PendingFileRows {
-        if !self.verifying_file_rows() {
-            self.file_rows = FileRows::Verifying(PendingFileRows {
+        if !matches!(self.rows, PageRows::Plugin(FileRows::Verifying(_))) {
+            self.rows = PageRows::Plugin(FileRows::Verifying(PendingFileRows {
                 navigation: None,
                 published_selection: self.position.selection.clone(),
                 selection_change: None,
-            });
+            }));
             self.display.loading = true;
             self.jump = None;
             self.dragging = false;
         }
-        let FileRows::Verifying(pending) = &mut self.file_rows else {
+        let PageRows::Plugin(FileRows::Verifying(pending)) = &mut self.rows else {
             unreachable!()
         };
         pending
     }
 
     pub(super) fn revalidate_file_rows(&mut self) {
+        if let PageRows::WorkspaceFiles(files) | PageRows::Plugin(FileRows::WorkspaceFind(files)) =
+            &mut self.rows
+        {
+            files.stale.extend(files.directories.keys().cloned());
+            files.directories.clear();
+            files.requested.clear();
+            self.display.loading = true;
+            return;
+        }
         if self.cache_policy == PageCachePolicy::FileTree
-            && (!matches!(self.file_rows, FileRows::Untracked) || !self.display.rows.is_empty())
+            && (!matches!(self.rows, PageRows::Plugin(FileRows::Untracked))
+                || !self.display.rows.is_empty())
         {
             self.begin_file_validation().navigation = None;
         }
     }
 
-    pub(super) fn verified_file_selection(&self) -> &ItemSelection {
-        match &self.file_rows {
-            FileRows::Verifying(pending) => &pending.published_selection,
+    pub(super) const fn verified_file_selection(&self) -> &ItemSelection {
+        match &self.rows {
+            PageRows::Plugin(FileRows::Verifying(pending)) => &pending.published_selection,
             _ => &self.position.selection,
         }
     }
 
-    pub(super) fn defer_file_selection(&mut self, navigation: ItemNavigation) -> bool {
-        let FileRows::Verifying(pending) = &mut self.file_rows else {
+    pub(super) const fn defer_file_selection(&mut self, navigation: ItemNavigation) -> bool {
+        let PageRows::Plugin(FileRows::Verifying(pending)) = &mut self.rows else {
             return false;
         };
         pending.selection_change = Some(navigation);
         true
     }
 
-    pub(super) fn has_deferred_file_selection(&self) -> bool {
-        matches!(&self.file_rows, FileRows::Verifying(pending) if pending.selection_change.is_some())
+    pub(super) const fn has_deferred_file_selection(&self) -> bool {
+        matches!(&self.rows, PageRows::Plugin(FileRows::Verifying(pending)) if pending.selection_change.is_some())
     }
 
     pub(super) fn file_cache_invalidated(&mut self, entries: &[PageCacheEntry]) {
-        let FileRows::Confirmed {
+        if let PageRows::WorkspaceFiles(files) | PageRows::Plugin(FileRows::WorkspaceFind(files)) =
+            &mut self.rows
+        {
+            files.directories.retain(|path, (entry, _)| {
+                if entry.as_ref().is_some_and(|entry| entries.contains(entry)) {
+                    files.stale.insert(path.clone());
+                    files.requested.remove(path);
+                    false
+                } else {
+                    true
+                }
+            });
+            return;
+        }
+        let PageRows::Plugin(FileRows::Confirmed {
             entries: active, ..
-        } = &self.file_rows
+        }) = &self.rows
         else {
             return;
         };
@@ -186,6 +398,18 @@ impl Page {
         update: &mut ResourceUpdate,
         cache: &mut DirectoryCache,
     ) -> FileRowsUpdate {
+        if self.cache_policy == PageCachePolicy::WorkspaceFiles {
+            if let Some(source) = update.output.workspace_files.take() {
+                return self.receive_workspace_files(source, update, cache);
+            }
+            if update.output.display.is_some() && self.has_local_file_rows() {
+                let PageRows::WorkspaceFiles(files) = std::mem::take(&mut self.rows) else {
+                    unreachable!();
+                };
+                self.rows = PageRows::Plugin(FileRows::WorkspaceFind(files));
+            }
+            return FileRowsUpdate::None;
+        }
         if self.cache_policy != PageCachePolicy::FileTree {
             return FileRowsUpdate::None;
         }
@@ -227,10 +451,10 @@ impl Page {
             display.rows = rows;
             entries
         };
-        if let FileRows::Verifying(PendingFileRows {
+        if let PageRows::Plugin(FileRows::Verifying(PendingFileRows {
             navigation: Some(navigation),
             ..
-        }) = &self.file_rows
+        })) = &self.rows
             && tree.directories.contains_key(&navigation.path)
             && tree.expanded.contains(&navigation.path) != navigation.expanded
         {
@@ -242,16 +466,138 @@ impl Page {
         self.confirm_file_rows(update, FileRows::Confirmed { tree, entries })
     }
 
+    fn receive_workspace_files(
+        &mut self,
+        mut source: WorkspaceFileTree,
+        update: &mut ResourceUpdate,
+        cache: &mut DirectoryCache,
+    ) -> FileRowsUpdate {
+        if !self.has_local_file_rows()
+            && let PageRows::Plugin(FileRows::WorkspaceFind(files)) = std::mem::take(&mut self.rows)
+        {
+            self.rows = PageRows::WorkspaceFiles(files);
+        }
+        if !self.has_local_file_rows() {
+            let filter = self
+                .position
+                .filter
+                .as_ref()
+                .and_then(|filter| PathFilter::compile(&filter_query(filter), Case::Sensitive).ok())
+                .unwrap_or_default();
+            self.rows = PageRows::WorkspaceFiles(Box::new(LocalFiles {
+                expanded: self
+                    .position
+                    .files_expanded
+                    .take()
+                    .unwrap_or_else(|| source.expanded.clone()),
+                filter,
+                ..Default::default()
+            }));
+        }
+        let PageRows::WorkspaceFiles(files) = &mut self.rows else {
+            unreachable!();
+        };
+        if source.show_ignored != files.source.show_ignored {
+            files.directories.clear();
+            files.stale.clear();
+            files.requested.clear();
+        }
+        for (path, entries) in std::mem::take(&mut source.entries) {
+            files.stale.remove(&path);
+            files.directories.insert(
+                path,
+                (
+                    None,
+                    Rc::new(FileTreeDirectory {
+                        entries: Some(entries),
+                        ..Default::default()
+                    }),
+                ),
+            );
+        }
+        for transfer in std::mem::take(&mut update.cache.directories) {
+            let PageCacheKey::FileTreeDirectory(key) = &transfer.entry.key else {
+                continue;
+            };
+            let matches_page = transfer.entry.page_id == self.position.page_id;
+            if !matches_page || key.show_ignored != source.show_ignored {
+                continue;
+            }
+            let path = key.path.clone();
+            let data = if let Some(data) = transfer.data {
+                cache.store(transfer.entry.clone(), data)
+            } else if let Some((entry, data)) = files.directories.get(&path)
+                && entry.as_ref() == Some(&transfer.entry)
+            {
+                Rc::clone(data)
+            } else if let Some(data) = cache.0.get(&transfer.entry) {
+                Rc::clone(data)
+            } else {
+                continue;
+            };
+            files.stale.remove(&path);
+            files.directories.insert(path, (Some(transfer.entry), data));
+        }
+        files
+            .stale
+            .retain(|path| source.directories.get(path) != Some(&FileTreeListing::Failed));
+        if source.badges.is_some()
+            && files
+                .source
+                .git_scan
+                .is_some_and(|scan| source.git_scan.is_none_or(|incoming| incoming < scan))
+        {
+            source.badges = files.source.badges.take();
+            source.git_scan = files.source.git_scan;
+        }
+        files.source = source;
+        let (rows, loading, request) = files.project(self.position.page_id, cache);
+        let display = update
+            .output
+            .display
+            .as_mut()
+            .expect("a Files projection includes its display");
+        display.rows = rows;
+        display.loading = loading;
+        display.header = self.file_filter_header();
+        let selection_changed = if !loading || !display.rows.is_empty() {
+            let selection = update
+                .output
+                .selection
+                .get_or_insert_with(|| self.position.selection.clone());
+            let previous = selection.primary.clone();
+            selection.reconcile(&display.rows);
+            selection.primary != previous && selection.primary.is_some()
+        } else {
+            false
+        };
+        if let Some(paths) = request {
+            FileRowsUpdate::Directories(paths)
+        } else if selection_changed && self.filter_edit.is_none() {
+            FileRowsUpdate::Selection(ItemNavigation::Jump)
+        } else {
+            FileRowsUpdate::None
+        }
+    }
+
+    pub(super) fn file_filter_header(&self) -> String {
+        self.position
+            .filter
+            .as_ref()
+            .filter(|_| self.position.mode != ModeId::FILTER)
+            .map_or_else(String::new, |filter| format!("/{}", filter.text))
+    }
+
     fn confirm_file_rows(
         &mut self,
         update: &mut ResourceUpdate,
         state: FileRows,
     ) -> FileRowsUpdate {
-        let previous = std::mem::replace(&mut self.file_rows, state);
-        let FileRows::Verifying(PendingFileRows {
+        let previous = std::mem::replace(&mut self.rows, PageRows::Plugin(state));
+        let PageRows::Plugin(FileRows::Verifying(PendingFileRows {
             selection_change: Some(navigation),
             ..
-        }) = previous
+        })) = previous
         else {
             return FileRowsUpdate::None;
         };
@@ -262,7 +608,7 @@ impl Page {
     }
 
     pub(super) fn navigate_file_rows(&mut self, event: &str, cache: &mut DirectoryCache) -> bool {
-        let FileRows::Confirmed { tree, .. } = &self.file_rows else {
+        let PageRows::Plugin(FileRows::Confirmed { tree, .. }) = &self.rows else {
             return false;
         };
         if self.position.mode != ModeId::NORMAL || self.position.filter.is_some() {
@@ -288,13 +634,15 @@ impl Page {
         };
         let children = if open {
             tree.rows(path, |path| {
-                cache.directory(
-                    self.position.page_id,
-                    FileTreeKey {
-                        path: path.into(),
-                        show_ignored: tree.show_ignored,
-                    },
-                )
+                cache
+                    .directory(
+                        self.position.page_id,
+                        FileTreeKey {
+                            path: path.into(),
+                            show_ignored: tree.show_ignored,
+                        },
+                    )
+                    .map(|(_, data)| data.as_ref().clone())
             })
         } else {
             Some(Vec::new())
@@ -315,6 +663,171 @@ impl Page {
             self.measure_display();
         }
         self.begin_file_validation().navigation = Some(navigation);
+        true
+    }
+}
+
+impl Pages {
+    pub(super) fn apply_workspace_file_badges(
+        &mut self,
+        scan: GitStatusRevision,
+        badges: &FileBadges,
+    ) {
+        for page in self
+            .stack
+            .iter_mut()
+            .chain(&mut self.cached)
+            .chain(self.inactive_tabs.values_mut().flatten())
+        {
+            let active = page.has_local_file_rows();
+            let (PageRows::WorkspaceFiles(files)
+            | PageRows::Plugin(FileRows::WorkspaceFind(files))) = &mut page.rows
+            else {
+                continue;
+            };
+            let Some(previous) = &mut files.source.badges else {
+                continue;
+            };
+            if files.source.git_scan.is_some_and(|current| current >= scan) {
+                continue;
+            }
+            files.source.git_scan = Some(scan);
+            if previous == badges {
+                continue;
+            }
+            previous.clone_from(badges);
+            if !active {
+                continue;
+            }
+            let directories = files
+                .directories
+                .values()
+                .filter_map(|(_, data)| data.entries.as_deref())
+                .flatten()
+                .filter(|entry| entry.directory)
+                .map(|entry| entry.path.as_str())
+                .collect::<HashSet<_>>();
+            let pending = files
+                .source
+                .pending
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<HashSet<_>>();
+            for row in &mut page.display.rows {
+                if pending.contains(row.id.as_str()) {
+                    continue;
+                }
+                let directory = directories.contains(row.id.as_str());
+                row.style = if directory {
+                    "directory".into()
+                } else {
+                    String::new()
+                };
+                row.cells.clear();
+                if let Some(badge) = badges.get(&row.id, directory) {
+                    badge.decorate(row);
+                }
+            }
+            page.measure_display();
+        }
+    }
+
+    pub(super) fn apply_local_file_filter(&mut self, filter: &PathFilter) -> bool {
+        let Some(page) = self.stack.last_mut() else {
+            return false;
+        };
+        let PageRows::WorkspaceFiles(files) = &mut page.rows else {
+            return false;
+        };
+        files.filter = filter.clone();
+        self.project_local_files();
+        true
+    }
+
+    fn project_local_files(&mut self) {
+        let page = self
+            .stack
+            .last_mut()
+            .expect("projecting Files requires its page");
+        let anchors = page.item_anchors();
+        let PageRows::WorkspaceFiles(files) = &mut page.rows else {
+            unreachable!()
+        };
+        let (rows, loading, request) = files.project(
+            page.position.page_id,
+            &mut self.transport.file_cache.borrow_mut(),
+        );
+        page.display.rows = rows;
+        page.display.loading = loading;
+        page.display.header = page.file_filter_header();
+        page.display.rows_revision = None;
+        page.visible_rows = None;
+        page.measure_display();
+        page.restore_item_anchors(anchors, self.height);
+        page.jump = None;
+        if let Some(paths) = request {
+            self.update(ResourceEvent::FileDirectories { paths });
+        }
+    }
+
+    pub(super) fn navigate_local_file_rows(&mut self, event: &str) -> bool {
+        if !matches!(event, "left" | "right" | "toggle") {
+            return false;
+        }
+        let Some(page) = self.stack.last_mut() else {
+            return false;
+        };
+        let PageRows::WorkspaceFiles(files) = &mut page.rows else {
+            return false;
+        };
+        let Some(path) = page.position.selection.primary.as_deref() else {
+            return true;
+        };
+        let directory = files
+            .directories
+            .get(file_tree_parent(path))
+            .and_then(|(_, data)| data.entries.as_ref())
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.path == path && entry.directory)
+            });
+        let expanded = files.expanded.contains(path);
+        let forced = files.filter.contains_scope(path);
+        if directory && !forced && matches!((event, expanded), ("left" | "toggle", true)) {
+            files.expanded.remove(path);
+            let prefix = format!("{path}/");
+            files.expanded.retain(|child| !child.starts_with(&prefix));
+        } else if directory && !forced && matches!((event, expanded), ("right" | "toggle", false)) {
+            files.expanded.insert(path.into());
+        } else {
+            let parent = file_tree_parent(path);
+            if event == "left"
+                && !parent.is_empty()
+                && page.display.rows.iter().any(|row| row.id == parent)
+            {
+                page.position.selection = ItemSelection {
+                    primary: Some(parent.into()),
+                    selected: vec![parent.into()],
+                    anchor: Some(parent.into()),
+                };
+                self.update(ResourceEvent::Select {
+                    navigation: ItemNavigation::Jump,
+                });
+            }
+            return true;
+        }
+        let previous = page.position.selection.primary.clone();
+        self.project_local_files();
+        if self
+            .stack
+            .last()
+            .is_some_and(|page| page.position.selection.primary != previous)
+        {
+            self.update(ResourceEvent::Select {
+                navigation: ItemNavigation::Jump,
+            });
+        }
         true
     }
 }

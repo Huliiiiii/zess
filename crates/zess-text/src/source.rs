@@ -1,13 +1,51 @@
 use std::ops::Range;
 
-use helix_core::RopeSlice;
+use anyhow::{Context, Result};
+use helix_core::{RopeSlice, chars::char_is_word};
 use helix_stdx::rope::RopeSliceExt;
 use unicode_width::UnicodeWidthStr;
 
-use super::{PreviewViewport, TextBuffer};
+use super::{PreviewViewport, TextBuffer, TextEffect};
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy)]
+pub enum SourceCopyCommand {
+    SymbolName,
+    RelativePath,
+    RelativePathWithLocation,
+}
+
+impl SourceCopyCommand {
+    pub const ALL: [Self; 3] = [
+        Self::SymbolName,
+        Self::RelativePath,
+        Self::RelativePathWithLocation,
+    ];
+
+    pub fn from_command(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|command| command.command() == name)
+    }
+
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::SymbolName => "text.copy-symbol-name",
+            Self::RelativePath => "text.copy-relative-path",
+            Self::RelativePathWithLocation => "text.copy-relative-path-with-location",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::SymbolName => "Copy symbol name",
+            Self::RelativePath => "Copy relative path",
+            Self::RelativePathWithLocation => "Copy relative path with location",
+        }
+    }
+}
 
 /// Visible source on one logical line. Positions and highlights use document character offsets.
 pub struct SourceLine {
@@ -34,6 +72,46 @@ fn cell_width(grapheme: RopeSlice<'_>, column: usize, tab_width: usize) -> usize
 }
 
 impl TextBuffer {
+    pub fn copy_source(
+        &mut self,
+        view: u64,
+        command: SourceCopyCommand,
+        relative_path: Option<&str>,
+    ) -> Result<TextEffect> {
+        self.ensure_view(view);
+        self.cancel_pending_command(view);
+        let (line, column) = self.view(view).cursor();
+        let value = match command {
+            SourceCopyCommand::SymbolName => {
+                let line = self.rope.line(line);
+                let suffix = line
+                    .chars_at(column)
+                    .take_while(|&ch| char_is_word(ch))
+                    .count();
+                anyhow::ensure!(suffix != 0, "No symbol name under the cursor");
+                let prefix = line
+                    .chars_at(column)
+                    .reversed()
+                    .take_while(|&ch| char_is_word(ch))
+                    .count();
+                line.slice(column - prefix..column + suffix).to_string()
+            }
+            SourceCopyCommand::RelativePath => relative_path
+                .context("The focused source has no workspace-relative path")?
+                .to_owned(),
+            SourceCopyCommand::RelativePathWithLocation => {
+                let path =
+                    relative_path.context("The focused source has no workspace-relative path")?;
+                format!("{path}:{}:{}", line + 1, column + 1)
+            }
+        };
+        Ok(TextEffect {
+            clipboard: Some(value),
+            message: Some("Clipboard write requested".into()),
+            ..TextEffect::default()
+        })
+    }
+
     pub fn tab_width(&self) -> usize {
         self.indentation().1
     }

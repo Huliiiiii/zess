@@ -172,14 +172,14 @@ impl ClientConnection {
         page: &mut ConnectionPage,
         ui: &mut ClientUiState,
         wake: &Arc<WakeSignal>,
-        request: AttachRequest<'_>,
+        request: &AttachRequest<'_>,
     ) -> Result<Option<Self>> {
         let AttachRequest {
             client_id,
             files,
             session,
             size: (width, height),
-        } = request;
+        } = *request;
         let next = match self {
             Self::Connecting { mut task, attempts } => {
                 task.update(page);
@@ -236,10 +236,11 @@ impl ClientConnection {
             } if Instant::now() >= retry_at => {
                 page.reset();
                 let task = ConnectionTask::start(session.cloned(), wake.clone(), move |context| {
-                    let mut result = factory.connect(context);
-                    if let Err(error) = context.cancellation().check() {
-                        result = Err(ConnectionError::non_retryable(error));
-                    }
+                    let result = factory.connect(context);
+                    let result = match context.cancellation().check() {
+                        Ok(()) => result,
+                        Err(error) => Err(ConnectionError::non_retryable(error)),
+                    };
                     (factory, result)
                 })?;
                 ui.dirty = true;

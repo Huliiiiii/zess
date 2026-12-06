@@ -10,13 +10,9 @@ use super::*;
 fn exit_target(message: &ClientMessage) -> Option<&CommandTarget> {
     match message {
         ClientMessage::Command {
-            action:
-                CommandAction::Request {
-                    target,
-                    request: HostRequest::Action { name, .. },
-                },
+            action: CommandAction::StopSession { target },
             ..
-        } if name == "exit" => Some(target),
+        } => Some(target),
         _ => None,
     }
 }
@@ -184,6 +180,7 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
                 ..Default::default()
             },
             Some(PageMetadata {
+                item_filter_domain: zess_plugin::ItemFilterDomain::default(),
                 cache_policy: zess_plugin::PageCachePolicy::Rows,
                 view_id: 20,
                 buffer_id: 21,
@@ -232,6 +229,7 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
                     requests: vec![HostRequest::MiniBuffer {
                         purpose: "create".into(),
                         text: String::new(),
+                        mode: zess_plugin::MiniBufferMode::Text,
                         key_scope: None,
                         confirmation: None,
                     }],
@@ -445,6 +443,7 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
                 document: None,
                 patch_revision: None,
                 metadata: Some(PageMetadata {
+                    item_filter_domain: zess_plugin::ItemFilterDomain::default(),
                     cache_policy: zess_plugin::PageCachePolicy::Rows,
                     view_id: 20,
                     buffer_id: 21,

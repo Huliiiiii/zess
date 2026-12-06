@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use zess_plugin::HostRequest;
+use zess_plugin::{HostRequest, MiniBufferMode};
 use zess_services::{AppliedOperations, DirectoryEntryKind};
 
 use super::{Entry, Model, Operation, Services};
@@ -23,14 +23,15 @@ impl FilePrompt {
     }
 
     pub(super) fn request(self, text: String) -> HostRequest {
-        let (purpose, key_scope) = match self {
-            Self::Create => ("create", None),
-            Self::Rename => ("rename", None),
-            Self::Find => ("find", Some("files.find".into())),
+        let (purpose, key_scope, mode) = match self {
+            Self::Create => ("create", None, MiniBufferMode::Text),
+            Self::Rename => ("rename", None, MiniBufferMode::Text),
+            Self::Find => ("find", Some("files.find".into()), MiniBufferMode::Query),
         };
         HostRequest::MiniBuffer {
             purpose: purpose.into(),
             text,
+            mode,
             key_scope,
             confirmation: None,
         }

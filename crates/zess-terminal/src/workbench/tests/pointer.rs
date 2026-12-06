@@ -1,4 +1,7 @@
+mod outline;
 mod pages;
+
+use std::fmt::Write as _;
 
 use zess_plugin::{CommandImplementation, PluginRegistrar, Registry};
 use zess_protocol::{
@@ -226,9 +229,10 @@ fn pressing_or_double_clicking_text_starts_a_drag_that_ends_on_release() {
 
 #[test]
 fn wheel_scrolls_the_hovered_document_without_moving_focus() {
-    let text = (0..50)
-        .map(|line| format!("row {line:02}\n"))
-        .collect::<String>();
+    let mut text = String::new();
+    for line in 0..50 {
+        writeln!(text, "row {line:02}").unwrap();
+    }
     let mut terminal = Terminal::document(&text);
     let hovered = terminal.active_view();
     terminal.native("vsplit");
@@ -256,9 +260,10 @@ fn wheel_scrolls_the_hovered_document_without_moving_focus() {
 
 #[test]
 fn mouse_settings_from_the_host_update_the_existing_document_view() {
-    let text = (0..30)
-        .map(|line| format!("row {line:02}\n"))
-        .collect::<String>();
+    let mut text = String::new();
+    for line in 0..30 {
+        writeln!(text, "row {line:02}").unwrap();
+    }
     let mut terminal = Terminal::document(&text);
     let view = terminal.active_view();
     let default = terminal.render();

@@ -109,16 +109,12 @@ impl OfflineExit {
         workbench: &workbench::Workbench,
         state: &zess_protocol::SessionSnapshot,
     ) -> Option<Self> {
-        let CommandAction::Request {
-            target,
-            request: HostRequest::Action { name, .. },
-        } = action
-        else {
-            return None;
-        };
-        match name.as_str() {
-            "exit" => Some(Self::StopServer),
-            "quit" => match target {
+        match action {
+            CommandAction::StopSession { .. } => Some(Self::StopServer),
+            CommandAction::Request {
+                target,
+                request: HostRequest::Action { name, .. },
+            } if name == "quit" => match target {
                 CommandTarget::View { buffer_id, .. } | CommandTarget::Document { buffer_id }
                     if workbench.is_last_document_pane(*buffer_id, state) =>
                 {

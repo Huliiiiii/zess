@@ -1,7 +1,7 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ mod filesystem;
 mod fs_cache;
 mod git_colors;
 mod mutations;
-pub use mutations::FileMutationTask;
+pub use mutations::{FileMutationTask, GitWrite};
 mod patches;
 pub use patches::{DocumentStageTask, PatchTask};
 mod project_symbols;
@@ -23,12 +23,13 @@ pub use project_symbols::{
     ProjectSymbolSource, ProjectSymbolTask, ScannedSymbol, SymbolSourceText, SymbolValidationTask,
 };
 mod query;
-pub use query::{
-    ComparisonFile, FileRead, IndexDocument, QueryPoll, QueryRequest, QueryResult, SearchCursor,
-    SearchMatch, StatusProgress,
-};
+pub use query::{ComparisonFile, FileRead, IndexDocument, QueryPoll, QueryRequest, QueryResult};
+pub use zess_plugin::{SearchCursor, SearchMatch};
 mod jobs;
+mod script_jobs;
+mod script_query;
 mod search;
+pub use script_jobs::ScriptJobs;
 mod watcher;
 mod workspace;
 
@@ -42,17 +43,50 @@ use workspace::Workspace;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy, Debug)]
+enum QueryDrop {
+    Cancel,
+    CancelScriptJob,
+    ReleaseFilesystemRead,
+}
+
+type DroppedQueries = Mutex<Vec<(u64, QueryDrop)>>;
+
+/// A query consumer. Dropping it queues cleanup without borrowing the service.
+#[derive(Debug)]
+pub struct QueryTask {
+    id: Option<u64>,
+    drops: Weak<DroppedQueries>,
+    on_drop: QueryDrop,
+}
+
+impl Drop for QueryTask {
+    fn drop(&mut self) {
+        if let Some(id) = self.id
+            && let Some(drops) = self.drops.upgrade()
+        {
+            drops.lock().unwrap().push((id, self.on_drop));
+        }
+    }
+}
+
 pub struct NativeServices {
     workspace: Workspace,
+    git_worktree: Option<Arc<zess_git::GitWorktreeSnapshot>>,
+    git_comparison_changes: std::collections::BTreeMap<String, zess_git::GitStatusRevision>,
+    git_write_counts: Option<(QueryTask, zess_git::GitStatusRevision)>,
     filesystem: FsCache,
     queries: Queries,
     next_handle: u64,
     jobs: HashMap<u64, BackgroundJob>,
+    query_drops: Arc<DroppedQueries>,
     scheduler: Option<JobScheduler>,
+    #[cfg(test)]
+    script_jobs: ScriptJobs,
 }
 
 impl NativeServices {
-    pub fn new(root: PathBuf) -> Result<Self> {
+    pub fn new(root: &Path) -> Result<Self> {
         Self::with_backends(
             root,
             Arc::new(NativeFileSystem),
@@ -62,7 +96,7 @@ impl NativeServices {
     }
 
     pub fn with_backends(
-        root: PathBuf,
+        root: &Path,
         filesystem: Arc<dyn FileSystem>,
         processes: Arc<dyn ProcessRunner>,
         watches: Arc<dyn WatchBackend>,
@@ -72,14 +106,14 @@ impl NativeServices {
     }
 
     pub fn with_git_queries(
-        root: PathBuf,
+        root: &Path,
         filesystem: Arc<dyn FileSystem>,
         processes: Arc<dyn ProcessRunner>,
         watches: Arc<dyn WatchBackend>,
         git_queries: Arc<dyn zess_git::GitQueries>,
     ) -> Result<Self> {
         let root = filesystem
-            .canonicalize(&root)
+            .canonicalize(root)
             .with_context(|| format!("cannot open workspace {}", root.display()))?;
 
         if !filesystem.metadata(&root)?.is_dir() {
@@ -89,19 +123,26 @@ impl NativeServices {
         Ok(Self {
             workspace: Workspace {
                 root,
+                index_writes: watcher::IndexWrites::new(filesystem.clone()),
                 filesystem,
                 processes,
                 watches,
                 git_queries,
-                git_colors: Default::default(),
+                git_colors: Arc::default(),
                 #[cfg(test)]
                 read_hook: None,
             },
+            git_worktree: None,
+            git_comparison_changes: BTreeMap::default(),
+            git_write_counts: None,
             filesystem: FsCache::default(),
             queries: Queries::default(),
             next_handle: 1,
             jobs: HashMap::new(),
+            query_drops: Arc::default(),
             scheduler: None,
+            #[cfg(test)]
+            script_jobs: ScriptJobs::default(),
         })
     }
 
@@ -115,6 +156,95 @@ impl NativeServices {
 
     pub fn git_styles(&self) -> HashMap<String, zess_ui::TextStyle> {
         self.workspace.git_colors.lock().unwrap().palette()
+    }
+
+    pub const fn git_worktree(&self) -> Option<&Arc<zess_git::GitWorktreeSnapshot>> {
+        self.git_worktree.as_ref()
+    }
+
+    pub fn git_worktree_delta(
+        &self,
+        snapshot: &zess_git::GitWorktreeSnapshot,
+        base: &zess_git::GitWorktreeSnapshot,
+    ) -> Option<zess_git::GitWorktreeDelta> {
+        use std::ops::{Bound, RangeBounds};
+
+        let mut delta = snapshot.delta_from(base)?;
+        let revisions = (Bound::Excluded(delta.base), Bound::Included(delta.scan));
+        delta.changed_comparisons.extend(
+            self.git_comparison_changes
+                .iter()
+                .filter(|(_, scan)| revisions.contains(*scan))
+                .map(|(path, _)| path.clone()),
+        );
+        Some(delta)
+    }
+
+    pub fn observe_git_worktree(&mut self, snapshot: &zess_git::GitWorktreeSnapshot) {
+        use zess_git::GitLineCountPhase::Pending;
+
+        if self.git_worktree.as_ref().is_none_or(|current| {
+            current.scan < snapshot.scan
+                || (current.scan == snapshot.scan
+                    && current.line_counts == Pending
+                    && snapshot.line_counts != Pending)
+        }) {
+            self.git_worktree = Some(Arc::new(snapshot.clone()));
+        }
+    }
+
+    pub fn observe_git_write(
+        &mut self,
+        snapshot: &mut zess_git::GitWorktreeSnapshot,
+        affected: Option<&[String]>,
+    ) -> Result<Option<Arc<zess_git::GitWorktreeSnapshot>>> {
+        let previous = self.git_worktree.clone();
+        if let Some(affected) = affected {
+            for path in affected {
+                let revision = self
+                    .git_comparison_changes
+                    .entry(path.clone())
+                    .or_insert(snapshot.scan);
+                *revision = (*revision).max(snapshot.scan);
+            }
+        }
+        if let Some(previous) = &previous
+            && previous.scope() == snapshot.scope()
+        {
+            let entries = previous
+                .entries
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry))
+                .collect::<HashMap<_, _>>();
+            for entry in &mut snapshot.entries {
+                if !affected.is_some_and(|paths| paths.contains(&entry.path))
+                    && let Some(old) = entries.get(entry.path.as_str())
+                    && old.same_worktree_change(entry)
+                {
+                    entry.line_stats = old.line_stats;
+                }
+            }
+        }
+        self.observe_git_worktree(snapshot);
+        let Some(current) = self
+            .git_worktree
+            .as_ref()
+            .filter(|current| current.scan == snapshot.scan)
+            .cloned()
+        else {
+            return Ok(previous);
+        };
+        match self.start_query(QueryRequest::StatusCounts { snapshot: current }) {
+            Ok(handle) => {
+                self.git_write_counts = Some((handle, snapshot.scan));
+                Ok(previous)
+            }
+            Err(error) => {
+                snapshot.line_counts = zess_git::GitLineCountPhase::Failed;
+                self.observe_git_worktree(snapshot);
+                Err(error).context("queue Git line counts after writing")
+            }
+        }
     }
 
     pub fn root(&self) -> &std::path::Path {
@@ -132,11 +262,13 @@ impl NativeServices {
     /// Returns a current List/Preview snapshot without I/O or scheduling.
     /// Other requests and snapshots without live, current watches return None.
     /// Result conversion copies text and directory entries.
-    pub fn cached_query(&self, request: &QueryRequest) -> Result<Option<QueryResult>> {
+    pub fn cached_query(&mut self, request: &QueryRequest) -> Result<Option<QueryResult>> {
+        self.drain_query_drops();
         self.filesystem.cached_query(request)
     }
 
     pub fn poll_changes(&mut self) -> Result<()> {
+        self.drain_query_drops();
         let Some(scheduler) = &self.scheduler else {
             return Ok(());
         };
@@ -148,12 +280,54 @@ impl NativeServices {
         }
         self.filesystem.pump_completed();
         self.filesystem.remove_unused_entries();
-        result
+        result?;
+        if let Some((mut task, scan)) = self.git_write_counts.take() {
+            if self
+                .git_worktree
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.scan > scan)
+            {
+                return Ok(());
+            }
+            let result = match self.poll_query(&mut task) {
+                Ok(QueryPoll::Pending) => {
+                    self.git_write_counts = Some((task, scan));
+                    return Ok(());
+                }
+                Ok(QueryPoll::Ready(result)) => result,
+                Err(error) => Err(error),
+            };
+            if result.is_err()
+                && let Some(snapshot) = &mut self.git_worktree
+                && snapshot.scan == scan
+            {
+                Arc::make_mut(snapshot).line_counts = zess_git::GitLineCountPhase::Failed;
+            }
+            let QueryResult::Status {
+                line_count_error, ..
+            } = result?
+            else {
+                anyhow::bail!("Git line count query returned another kind of result");
+            };
+            if let Some(error) = line_count_error {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
-    pub fn observe(&mut self, operation: &str, args: &Value) -> Result<Observation> {
-        let key = QueryKey::from_call(operation, args)?;
-        Ok(Observation::new(self.acquire_key(key)?))
+    #[cfg(test)]
+    fn observe(&mut self, operation: &str, args: &Value) -> Result<Observation> {
+        self.observe_query(&zess_plugin::QueryWatch::Script {
+            operation: operation.into(),
+            argument: args.clone(),
+        })
+    }
+
+    pub fn observe_query(&mut self, watch: &zess_plugin::QueryWatch) -> Result<Observation> {
+        Ok(Observation::new(
+            self.acquire_key(QueryKey::from_watch(watch)?)?,
+        ))
     }
 
     fn acquire_query(&mut self, request: &QueryRequest) -> Result<Arc<Query>> {
@@ -162,12 +336,11 @@ impl NativeServices {
     }
 
     fn acquire_key(&mut self, key: QueryKey) -> Result<Arc<Query>> {
+        self.drain_query_drops();
         if self.scheduler.is_none() {
-            self.scheduler = Some(JobScheduler::new(self.workspace.clone())?);
+            self.scheduler = Some(JobScheduler::new(&self.workspace)?);
         }
-        let (query, fresh) = self
-            .queries
-            .acquire(key, self.scheduler.as_ref().unwrap())?;
+        let (query, fresh) = self.queries.acquire(key, self.scheduler.as_ref().unwrap());
         if fresh && let QueryKey::Filesystem(path) = &query.key {
             self.filesystem.invalidate_path(path);
         }
@@ -229,6 +402,8 @@ impl NativeServices {
     }
 
     pub fn cancel_jobs(&mut self) {
+        self.git_write_counts = None;
+        self.drain_query_drops();
         self.filesystem.cancel_all();
         for (_, job) in self.jobs.drain() {
             job.cancel();
@@ -264,16 +439,40 @@ impl NativeServices {
         })
     }
 
-    pub fn start_query(&mut self, request: QueryRequest) -> Result<u64> {
-        let handle = self.next_handle;
-        self.next_handle += 1;
-        self.start_query_with_handle(request, handle)?;
-        Ok(handle)
+    pub fn start_query(&mut self, request: QueryRequest) -> Result<QueryTask> {
+        self.drain_query_drops();
+        let id = self.allocate_handle();
+        self.start_query_with_handle(request, id, QueryDrop::Cancel)
     }
 
-    fn start_query_with_handle(&mut self, request: QueryRequest, handle: u64) -> Result<()> {
+    /// Releases the consumer of a filesystem read, allowing an enqueued read to fill the cache.
+    pub fn start_retained_filesystem_read(&mut self, request: QueryRequest) -> Result<QueryTask> {
+        anyhow::ensure!(
+            matches!(
+                request,
+                QueryRequest::List { .. } | QueryRequest::Preview { .. }
+            ),
+            "not a filesystem query"
+        );
+        self.drain_query_drops();
+        let id = self.allocate_handle();
+        self.start_query_with_handle(request, id, QueryDrop::ReleaseFilesystemRead)
+    }
+
+    const fn allocate_handle(&mut self) -> u64 {
+        let id = self.next_handle;
+        self.next_handle += 1;
+        id
+    }
+
+    fn start_query_with_handle(
+        &mut self,
+        request: QueryRequest,
+        handle: u64,
+        on_drop: QueryDrop,
+    ) -> Result<QueryTask> {
         if self.scheduler.is_none() {
-            self.scheduler = Some(JobScheduler::new(self.workspace.clone())?);
+            self.scheduler = Some(JobScheduler::new(&self.workspace)?);
         }
         let query = self.acquire_query(&request)?;
         self.refresh_query(&query);
@@ -294,10 +493,28 @@ impl NativeServices {
                 },
             );
         }
-        Ok(())
+        Ok(QueryTask {
+            id: Some(handle),
+            drops: Arc::downgrade(&self.query_drops),
+            on_drop,
+        })
     }
 
-    pub fn poll_query(&mut self, handle: u64) -> Result<QueryPoll> {
+    pub fn poll_query(&mut self, task: &mut QueryTask) -> Result<QueryPoll> {
+        self.drain_query_drops();
+        let handle = task.id.context("job was already consumed")?;
+        anyhow::ensure!(
+            task.drops.as_ptr() == Arc::as_ptr(&self.query_drops),
+            "query belongs to another service"
+        );
+        let result = self.poll_query_handle(handle);
+        if !matches!(result, Ok(QueryPoll::Pending)) {
+            task.id = None;
+        }
+        result
+    }
+
+    fn poll_query_handle(&mut self, handle: u64) -> Result<QueryPoll> {
         if let Some(query) = self.filesystem.query(handle) {
             self.refresh_query(&query);
             drop(query);
@@ -317,12 +534,26 @@ impl NativeServices {
             Ok(QueryPoll::Pending) => Ok(QueryPoll::Pending),
             result => {
                 self.jobs.remove(&handle);
+                if let Ok(QueryPoll::Ready(Ok(QueryResult::Status { snapshot, .. }))) = &result {
+                    self.observe_git_worktree(snapshot);
+                }
                 result
             }
         }
     }
 
-    pub fn status_progress(&mut self, handle: u64) -> Result<Option<StatusProgress>> {
+    pub fn status_progress(
+        &mut self,
+        task: &QueryTask,
+    ) -> Result<Option<zess_git::GitWorktreeSnapshot>> {
+        self.drain_query_drops();
+        let Some(handle) = task.id else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            task.drops.as_ptr() == Arc::as_ptr(&self.query_drops),
+            "query belongs to another service"
+        );
         let state = self
             .jobs
             .get_mut(&handle)
@@ -343,62 +574,61 @@ impl NativeServices {
             return Ok(None);
         };
         match progress.try_recv() {
-            Ok(progress) => Ok(Some(progress)),
+            Ok(progress) => {
+                self.observe_git_worktree(&progress);
+                Ok(Some(progress))
+            }
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => Ok(None),
         }
     }
 
-    pub fn cancel_query(&mut self, handle: u64) {
+    fn cancel_query_handle(&mut self, handle: u64) {
         self.filesystem.cancel(handle);
         if let Some(job) = self.jobs.remove(&handle) {
             job.cancel();
         }
     }
 
-    /// Releases the consumer of a filesystem read. An enqueued read can still populate the cache.
-    pub fn release_filesystem_query(&mut self, handle: u64) {
-        self.filesystem.release(handle);
+    fn drain_query_drops(&mut self) {
+        let dropped = std::mem::take(&mut *self.query_drops.lock().unwrap());
+        for (handle, action) in dropped {
+            match action {
+                QueryDrop::Cancel => self.cancel_query_handle(handle),
+                QueryDrop::CancelScriptJob => {
+                    self.allocate_handle();
+                    self.cancel_query_handle(handle);
+                }
+                QueryDrop::ReleaseFilesystemRead => self.filesystem.release(handle),
+            }
+        }
     }
 
-    pub fn call(&mut self, operation: &str, args: Value) -> Value {
-        match self.dispatch(operation, &args) {
+    pub fn call_script(&mut self, jobs: &mut ScriptJobs, operation: &str, args: &Value) -> Value {
+        self.drain_query_drops();
+        let result = match operation {
+            "job.start" => jobs.start(self, args),
+            "job.poll" => jobs.poll(self, args),
+            "job.cancel" => jobs.cancel(self, args),
+            _ => self.dispatch(operation, args),
+        };
+        match result {
             Ok(value) => value,
             Err(error) => json!({"error": format!("{error:#}")}),
         }
     }
 
+    #[cfg(test)]
+    fn call(&mut self, operation: &str, args: &Value) -> Value {
+        let mut jobs = std::mem::take(&mut self.script_jobs);
+        let result = self.call_script(&mut jobs, operation, args);
+        self.script_jobs = jobs;
+        result
+    }
+
     fn dispatch(&mut self, operation: &str, args: &Value) -> Result<Value> {
-        let handle = self.next_handle;
-        self.next_handle += 1;
+        let handle = self.allocate_handle();
 
         match operation {
-            "job.start" => {
-                let operation = string(args, "operation")?;
-                let argument = args.get("argument").cloned().unwrap_or_else(|| json!({}));
-                let request = QueryRequest::from_call(operation, &argument)?;
-                if matches!(
-                    request,
-                    QueryRequest::List { .. } | QueryRequest::Preview { .. }
-                ) && argument["refresh"] == true
-                {
-                    self.invalidate_fs();
-                }
-                self.start_query_with_handle(request, handle)?;
-                Ok(json!({"handle":handle}))
-            }
-            "job.poll" => {
-                let handle = args["handle"]
-                    .as_u64()
-                    .context("handle must be an integer")?;
-                Ok(self.poll_query(handle)?.into_value(handle))
-            }
-            "job.cancel" => {
-                let handle = args["handle"]
-                    .as_u64()
-                    .context("handle must be an integer")?;
-                self.cancel_query(handle);
-                Ok(json!({"status":"cancelled"}))
-            }
             "service.stats" => Ok(json!({
                 "calls": handle,
                 "next_handle": self.next_handle,
@@ -408,9 +638,9 @@ impl NativeServices {
                 "watched_paths": self.queries.watched_paths()
             })),
             "fs.list" | "fs.preview" => {
-                let request = QueryRequest::from_call(operation, args)?;
+                let request = script_query::read(operation, args)?;
                 self.read_filesystem(&request, args["refresh"] == true)
-                    .map(|result| result.into_value(handle))
+                    .and_then(|result| result.into_value(handle))
             }
             "fs.invalidate" => {
                 self.invalidate_fs();
@@ -447,7 +677,7 @@ impl NativeServices {
             }
             "git.status" | "git.decorations" | "git.diff" | "git.diff-files" | "git.log"
             | "git.commit-files" | "git.commit-diff" | "git.blob" => {
-                let request = QueryRequest::from_call(operation, args)?;
+                let request = script_query::read(operation, args)?;
                 let query = self.acquire_query(&request)?;
                 self.wait_for_registration(&query)?;
                 self.workspace
@@ -455,7 +685,7 @@ impl NativeServices {
                         &request,
                         &Cancellation::new(self.workspace.processes.clone()),
                     )
-                    .map(|result| result.into_value(handle))
+                    .and_then(|result| result.into_value(handle))
             }
             _ => bail!("unknown host operation: {operation}"),
         }
@@ -480,7 +710,7 @@ enum BackgroundState {
         registration: Arc<Registration>,
         revision: u64,
         job: Job<Result<QueryResult>>,
-        status_progress: Option<std::sync::mpsc::Receiver<StatusProgress>>,
+        status_progress: Option<std::sync::mpsc::Receiver<zess_git::GitWorktreeSnapshot>>,
     },
 }
 
@@ -511,6 +741,9 @@ impl BackgroundJob {
         let registration = self.query.registration();
         if !Arc::ptr_eq(&registration, self.state.registration()) {
             self.state.cancel();
+            if matches!(self.request, QueryRequest::StatusCounts { .. }) {
+                self.request = QueryRequest::Status {};
+            }
             self.state = BackgroundState::WaitingRegistration { registration };
         }
         if let BackgroundState::WaitingRegistration { registration } = &self.state {
@@ -540,6 +773,9 @@ impl BackgroundJob {
                 ..
             } if *revision != self.query.revision() => {
                 self.state.cancel();
+                if matches!(self.request, QueryRequest::StatusCounts { .. }) {
+                    self.request = QueryRequest::Status {};
+                }
                 self.state = BackgroundState::WaitingQueue {
                     registration: registration.clone(),
                     revision: self.query.revision(),

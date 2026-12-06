@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use zess_platform::{NativeFileSystem, SystemProcessRunner, WatchBackend, WatchEvent, WatchHandle};
 
-use super::{NativeServices, Observation, QueryRequest, QueryResult};
+use super::{NativeServices, Observation, QueryPoll, QueryRequest, QueryResult, QueryTask};
+use zess_git::GitStatusRevision;
 
 mod git_queries;
 mod observations;
@@ -34,6 +35,51 @@ impl WatchBackend for QuietWatch {
     }
 }
 
+struct WatchedPath {
+    path: PathBuf,
+    callback: Box<dyn Fn(anyhow::Result<WatchEvent>) + Send>,
+}
+
+#[derive(Default)]
+struct ManualWatches(Mutex<Vec<WatchedPath>>);
+
+impl ManualWatches {
+    fn git_event(
+        &self,
+        directory: &Path,
+        relative: &str,
+        kind: impl Fn() -> zess_platform::WatchEventKind,
+    ) {
+        let entries = self.0.lock().unwrap();
+        let mut delivered = false;
+        for watch in entries.iter().filter(|watch| watch.path == directory) {
+            delivered = true;
+            (watch.callback)(Ok(WatchEvent {
+                paths: vec![directory.join(relative)],
+                kind: kind(),
+                rescan: false,
+            }));
+        }
+        drop(entries);
+        assert!(delivered, "the index directory should have a watch");
+    }
+}
+
+impl WatchBackend for ManualWatches {
+    fn watch(
+        &self,
+        path: &Path,
+        _recursive: bool,
+        callback: Box<dyn Fn(anyhow::Result<WatchEvent>) + Send>,
+    ) -> anyhow::Result<Box<dyn WatchHandle>> {
+        self.0.lock().unwrap().push(WatchedPath {
+            path: path.to_owned(),
+            callback,
+        });
+        Ok(Box::new(QuietWatch))
+    }
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -49,12 +95,12 @@ impl Fixture {
     }
 
     fn services(&self) -> NativeServices {
-        NativeServices::new(self.0.clone()).unwrap()
+        NativeServices::new(&self.0).unwrap()
     }
 
     fn services_without_watch_events(&self) -> NativeServices {
         NativeServices::with_backends(
-            self.0.clone(),
+            &self.0,
             Arc::new(NativeFileSystem),
             Arc::new(SystemProcessRunner),
             Arc::new(QuietWatch),
@@ -121,6 +167,20 @@ impl ReadProbe {
     }
 
     fn wait_for_read(&self, services: &mut NativeServices, handle: u64) -> String {
+        self.wait_for_read_with(|| {
+            let result = services.call("job.poll", &json!({"handle": handle}));
+            assert_eq!(result["status"], "pending", "{result}");
+        })
+    }
+
+    fn wait_for_task(&self, services: &mut NativeServices, task: &mut QueryTask) -> String {
+        self.wait_for_read_with(|| match services.poll_query(task).unwrap() {
+            QueryPoll::Pending => {}
+            QueryPoll::Ready(result) => panic!("read did not block: {result:?}"),
+        })
+    }
+
+    fn wait_for_read_with(&self, mut poll: impl FnMut()) -> String {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             match self.entered.try_recv() {
@@ -128,10 +188,7 @@ impl ReadProbe {
                 Err(mpsc::TryRecvError::Disconnected) => panic!("read hook stopped"),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-            match services.poll_query(handle).unwrap() {
-                super::QueryPoll::Pending => {}
-                super::QueryPoll::Ready(result) => panic!("read did not block: {result:?}"),
-            }
+            poll();
             assert!(Instant::now() < deadline, "read did not start");
             thread::sleep(Duration::from_millis(1));
         }
@@ -156,10 +213,10 @@ impl Drop for ReadProbe {
     }
 }
 
-fn start(services: &mut NativeServices, operation: &str, argument: Value) -> u64 {
+fn start(services: &mut NativeServices, operation: &str, argument: &Value) -> u64 {
     let result = services.call(
         "job.start",
-        json!({"operation":operation, "argument":argument}),
+        &json!({"operation":operation, "argument":argument}),
     );
     result["handle"]
         .as_u64()
@@ -169,7 +226,7 @@ fn start(services: &mut NativeServices, operation: &str, argument: Value) -> u64
 fn ready(services: &mut NativeServices, handle: u64) -> Value {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let result = services.call("job.poll", json!({"handle":handle}));
+        let result = services.call("job.poll", &json!({"handle":handle}));
         match result["status"].as_str() {
             Some("ready") => {
                 assert!(result["result"]["error"].is_null(), "{result}");
@@ -182,10 +239,35 @@ fn ready(services: &mut NativeServices, handle: u64) -> Value {
     }
 }
 
+fn ready_query(services: &mut NativeServices, task: &mut QueryTask) -> QueryResult {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match services.poll_query(task).unwrap() {
+            QueryPoll::Ready(result) => return result.unwrap(),
+            QueryPoll::Pending => {
+                assert!(Instant::now() < deadline, "query timed out");
+            }
+        }
+        thread::yield_now();
+    }
+}
+
+fn ready_status(services: &mut NativeServices, mut task: QueryTask) -> (GitStatusRevision, Value) {
+    let result = ready_query(services, &mut task);
+    let QueryResult::Status { snapshot, .. } = &result else {
+        panic!("expected a Git status result, received {result:?}");
+    };
+    (snapshot.scan, serde_json::to_value(result).unwrap())
+}
+
+fn ready_native_value(services: &mut NativeServices, mut task: QueryTask) -> Value {
+    serde_json::to_value(ready_query(services, &mut task)).unwrap()
+}
+
 fn observe(services: &mut NativeServices, operation: &str, argument: &Value) -> Observation {
     let mut observation = services.observe(operation, argument).unwrap();
     let query = services
-        .acquire_key(super::watcher::QueryKey::from_call(operation, argument).unwrap())
+        .acquire_key(crate::script_query::watch(operation, argument).unwrap())
         .unwrap();
     let deadline = Instant::now() + TIMEOUT;
     while !matches!(query.registration().ready(), Ok(true)) {
@@ -266,11 +348,11 @@ fn git_decorations_are_empty_in_an_ordinary_directory() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("note"), "ordinary file\n").unwrap();
     let mut services = fixture.services();
-    let handle = start(&mut services, "git.decorations", json!({}));
+    let handle = start(&mut services, "git.decorations", &json!({}));
     let result = ready(&mut services, handle);
     assert_eq!(result["kind"], "git_decorations", "{result}");
     assert_eq!(result["entries"], json!([]), "{result}");
-    assert!(services.call("git.status", json!({}))["error"].is_string());
+    assert!(services.call("git.status", &json!({}))["error"].is_string());
 }
 
 #[test]
@@ -279,10 +361,12 @@ fn git_decorations_report_a_corrupt_index() {
     git(&fixture.0, &["init", "--quiet"]);
     fs::write(fixture.0.join(".git/index"), "corrupt index").unwrap();
     let mut services = fixture.services();
-    let handle = start(&mut services, "git.decorations", json!({}));
+    let mut handle = services
+        .start_query(QueryRequest::GitDecorations {})
+        .unwrap();
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        match services.poll_query(handle).unwrap() {
+        match services.poll_query(&mut handle).unwrap() {
             super::QueryPoll::Pending => {}
             super::QueryPoll::Ready(result) => {
                 let error = result.unwrap_err();
@@ -322,12 +406,12 @@ fn git_decorations_report_staging_from_a_background_query() {
     git(&fixture.0, &["mv", "old", "renamed"]);
 
     let mut services = fixture.services();
-    let handle = services
+    let mut handle = services
         .start_query(QueryRequest::GitDecorations {})
         .unwrap();
     let deadline = Instant::now() + TIMEOUT;
     let entries = loop {
-        match services.poll_query(handle).unwrap() {
+        match services.poll_query(&mut handle).unwrap() {
             QueryPoll::Pending => {}
             QueryPoll::Ready(result) => {
                 let QueryResult::GitDecorations { entries, .. } = result.unwrap() else {
@@ -362,7 +446,7 @@ fn git_decorations_report_staging_from_a_background_query() {
 }
 
 #[test]
-fn git_decorations_share_status_observations_in_a_linked_worktree() {
+fn git_status_and_decorations_observe_external_changes_in_a_linked_worktree() {
     let fixture = Fixture::new();
     let repository = fixture.0.join("repository");
     let linked = fixture.0.join("linked");
@@ -382,18 +466,13 @@ fn git_decorations_share_status_observations_in_a_linked_worktree() {
             linked.to_str().unwrap(),
         ],
     );
-    let mut services = NativeServices::new(linked.clone()).unwrap();
+    let mut services = NativeServices::new(&linked).unwrap();
     let mut decorations = observe(&mut services, "git.decorations", &json!({}));
     let mut status = observe(&mut services, "git.status", &json!({}));
-    let decorations_query = services
-        .acquire_query(&QueryRequest::GitDecorations {})
-        .unwrap();
-    let status_query = services.acquire_query(&QueryRequest::Status {}).unwrap();
-    assert!(Arc::ptr_eq(&decorations_query, &status_query));
     fs::write(linked.join("note"), "changed\n").unwrap();
     wait_for_change(&mut services, &mut decorations);
-    assert!(status.changed());
-    let result = services.call("git.decorations", json!({}));
+    wait_for_change(&mut services, &mut status);
+    let result = services.call("git.decorations", &json!({}));
     assert_eq!(result["kind"], "git_decorations", "{result}");
     assert_eq!(result["entries"][0]["path"], "note", "{result}");
     assert_eq!(
@@ -404,8 +483,13 @@ fn git_decorations_share_status_observations_in_a_linked_worktree() {
 
     git(&linked, &["add", "note"]);
     wait_for_change(&mut services, &mut decorations);
-    let result = services.call("git.decorations", json!({}));
+    wait_for_change(&mut services, &mut status);
+    let result = services.call("git.decorations", &json!({}));
     assert_eq!(result["entries"][0]["staging_status"], "staged", "{result}");
+    let result = services.call("git.status", &json!({}));
+    assert_eq!(result["entries"][0]["path"], "note", "{result}");
+    assert_eq!(result["entries"][0]["index"], "M", "{result}");
+    assert_eq!(result["entries"][0]["worktree"], " ", "{result}");
 }
 
 #[test]
@@ -417,7 +501,7 @@ fn git_decorations_retry_outdated_results_and_release_cancelled_queries() {
     git(&fixture.0, &["commit", "--quiet", "-m", "baseline"]);
     let mut services = fixture.services();
     let mut probe = ReadProbe::install(&mut services, 1);
-    let handle = start(&mut services, "git.decorations", json!({}));
+    let handle = start(&mut services, "git.decorations", &json!({}));
     assert_eq!(
         probe.wait_for_read(&mut services, handle),
         "git.decorations"
@@ -439,14 +523,13 @@ fn git_decorations_retry_outdated_results_and_release_cancelled_queries() {
     let cancelled = services
         .start_query(QueryRequest::GitDecorations {})
         .unwrap();
-    services.cancel_query(cancelled);
-    assert!(services.poll_query(cancelled).is_err());
+    drop(cancelled);
     assert_eq!(
-        services.call("service.stats", json!({}))["observed_queries"],
+        services.call("service.stats", &json!({}))["observed_queries"],
         0
     );
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         0
     );
 }
@@ -458,10 +541,10 @@ fn directory_listings_default_non_string_paths_to_the_workspace_root() {
     let mut services = fixture.services();
 
     for argument in [json!({}), json!({"path":null}), json!({"path":false})] {
-        let listing = services.call("fs.list", argument.clone());
+        let listing = services.call("fs.list", &argument);
         assert_eq!(listing["path"], "");
         assert_eq!(names(&listing), ["note.txt"]);
-        let handle = start(&mut services, "fs.list", argument);
+        let handle = start(&mut services, "fs.list", &argument);
         let listing = ready(&mut services, handle);
         assert_eq!(listing["path"], "");
         assert_eq!(names(&listing), ["note.txt"]);
@@ -480,9 +563,9 @@ fn directory_previews_default_non_boolean_ignore_options_to_false() {
         json!({"path":"", "show_ignored":null}),
         json!({"path":"", "show_ignored":"true"}),
     ] {
-        let preview = services.call("fs.preview", argument.clone());
+        let preview = services.call("fs.preview", &argument);
         assert_eq!(names(&preview), [".gitignore"]);
-        let handle = start(&mut services, "fs.preview", argument);
+        let handle = start(&mut services, "fs.preview", &argument);
         let preview = ready(&mut services, handle);
         assert_eq!(names(&preview), [".gitignore"]);
     }
@@ -522,14 +605,14 @@ fn git_status_lists_changes_when_the_palette_cannot_be_read() {
     git(&fixture.0, &["init", "--quiet"]);
     fs::write(fixture.0.join("note.txt"), "text\n").unwrap();
     let mut services = NativeServices::with_backends(
-        fixture.0.clone(),
+        &fixture.0,
         Arc::new(NativeFileSystem),
         Arc::new(UnavailablePalette),
         Arc::new(NativeWatchBackend),
     )
     .unwrap();
 
-    let handle = start(&mut services, "git.status", json!({}));
+    let handle = start(&mut services, "git.status", &json!({}));
     let status = ready(&mut services, handle);
     assert_eq!(status["entries"][0]["path"], "note.txt");
     assert_eq!(status["entries"][0]["untracked"], true);
@@ -550,7 +633,7 @@ fn git_status_ignores_arguments() {
         json!([]),
         json!({"unused":true}),
     ] {
-        let status = services.call("git.status", argument.clone());
+        let status = services.call("git.status", &argument);
         assert_eq!(status["entries"].as_array().unwrap().len(), 1);
         assert_eq!(status["entries"][0]["path"], "note.txt");
         assert_eq!(status["entries"][0]["untracked"], true);
@@ -558,7 +641,7 @@ fn git_status_ignores_arguments() {
             status["entries"][0]["line_stats"],
             json!({"additions":1,"deletions":0})
         );
-        let handle = start(&mut services, "git.status", argument);
+        let handle = start(&mut services, "git.status", &argument);
         let status = ready(&mut services, handle);
         assert_eq!(status["entries"].as_array().unwrap().len(), 1);
         assert_eq!(status["entries"][0]["path"], "note.txt");
@@ -590,7 +673,7 @@ fn untracked_line_counts_distinguish_text_binary_and_oversized_files() {
     }
     fs::write(fixture.0.join("large.txt"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
     let mut services = fixture.services();
-    let handle = start(&mut services, "git.status", json!({}));
+    let handle = start(&mut services, "git.status", &json!({}));
     let status = ready(&mut services, handle);
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 6, "{status}");
@@ -617,8 +700,8 @@ fn untracked_counts_use_nested_workspace_paths_and_symbolic_link_content() {
     fs::write(fixture.0.join("outside.txt"), "outside\n".repeat(4)).unwrap();
     fs::write(fixture.0.join("nested/deeper/new\tname\n.txt"), "one\ntwo").unwrap();
     std::os::unix::fs::symlink("../outside.txt", fixture.0.join("nested/link")).unwrap();
-    let mut services = NativeServices::new(fixture.0.join("nested")).unwrap();
-    let status = services.call("git.status", json!({}));
+    let mut services = NativeServices::new(&fixture.0.join("nested")).unwrap();
+    let status = services.call("git.status", &json!({}));
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{status}");
     assert_eq!(entries[0]["path"], "deeper/new\tname\n.txt");
@@ -640,7 +723,7 @@ fn external_edits_refresh_untracked_line_counts() {
     fs::write(fixture.0.join("new.txt"), "first\n").unwrap();
     let mut services = fixture.services();
     let mut observation = observe(&mut services, "git.status", &json!({}));
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(
         status["entries"][0]["line_stats"],
         json!({"additions":1,"deletions":0})
@@ -648,7 +731,7 @@ fn external_edits_refresh_untracked_line_counts() {
 
     fs::write(fixture.0.join("new.txt"), "first\nsecond").unwrap();
     wait_for_change(&mut services, &mut observation);
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(
         status["entries"][0]["line_stats"],
         json!({"additions":2,"deletions":0})
@@ -668,7 +751,7 @@ fn status_rename_settings_override_diff_rename_settings() {
     git(&fixture.0, &["config", "diff.renames", "false"]);
     git(&fixture.0, &["config", "status.renames", "true"]);
     let mut services = fixture.services();
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(status["entries"].as_array().unwrap().len(), 1);
     assert_eq!(status["entries"][0]["path"], "after.txt");
     assert_eq!(status["entries"][0]["original_path"], "before.txt");
@@ -677,7 +760,7 @@ fn status_rename_settings_override_diff_rename_settings() {
 
     git(&fixture.0, &["config", "diff.renames", "true"]);
     git(&fixture.0, &["config", "status.renames", "false"]);
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{status}");
     assert_eq!(entries[0]["path"], "after.txt");
@@ -701,7 +784,7 @@ fn status_copy_settings_override_disabled_diff_rewrites() {
     git(&fixture.0, &["config", "diff.renames", "false"]);
     git(&fixture.0, &["config", "status.renames", "copies"]);
     let mut services = fixture.services();
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{status}");
     assert_eq!(entries[0]["path"], "copy.txt");
@@ -733,7 +816,7 @@ fn conflicted_files_keep_their_unmerged_status() {
         .unwrap();
     assert_eq!(merge.status.code(), Some(1));
     let mut services = fixture.services();
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(status["entries"].as_array().unwrap().len(), 1, "{status}");
     assert_eq!(status["entries"][0]["path"], "conflict.txt");
     assert_eq!(status["entries"][0]["index"], "U");
@@ -755,7 +838,7 @@ fn changed_file_line_counts_compare_working_content_to_the_commit() {
     fs::write(fixture.0.join("mixed.txt"), "baseline\nkeep\nextra\n").unwrap();
     fs::write(fixture.0.join("cancelled.txt"), "baseline\n").unwrap();
     let mut services = fixture.services();
-    let handle = start(&mut services, "git.status", json!({}));
+    let handle = start(&mut services, "git.status", &json!({}));
     let status = ready(&mut services, handle);
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
@@ -783,7 +866,7 @@ fn unborn_file_line_counts_compare_working_content_to_an_empty_tree() {
     git(&fixture.0, &["add", "."]);
     fs::write(fixture.0.join("note.txt"), "first\nsecond").unwrap();
     let mut services = fixture.services();
-    let handle = start(&mut services, "git.status", json!({}));
+    let handle = start(&mut services, "git.status", &json!({}));
     let status = ready(&mut services, handle);
     assert_eq!(status["entries"][0]["path"], "note.txt");
     assert_eq!(status["entries"][0]["index"], "A");
@@ -802,7 +885,7 @@ fn sha256_repositories_report_working_and_committed_line_counts() {
     git(&fixture.0, &["add", "."]);
     fs::write(fixture.0.join("note.txt"), "first\nsecond\nthird\n").unwrap();
     let mut services = fixture.services();
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(
         status["entries"][0]["line_stats"],
         json!({"additions":3,"deletions":0})
@@ -810,21 +893,21 @@ fn sha256_repositories_report_working_and_committed_line_counts() {
 
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "root"]);
-    let root = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
-    let files = services.call("git.commit-files", json!({"commit":root}));
+    let root = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let files = services.call("git.commit-files", &json!({"commit":root}));
     assert_eq!(files["files"][0]["additions"], 3);
     assert_eq!(files["files"][0]["deletions"], 0);
 
     fs::write(fixture.0.join("note.txt"), "first\nthird\nfourth\n").unwrap();
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(
         status["entries"][0]["line_stats"],
         json!({"additions":1,"deletions":1})
     );
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "change"]);
-    let head = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
-    let files = services.call("git.commit-files", json!({"commit":head}));
+    let head = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let files = services.call("git.commit-files", &json!({"commit":head}));
     assert_eq!(files["files"][0]["additions"], 1);
     assert_eq!(files["files"][0]["deletions"], 1);
 }
@@ -838,7 +921,7 @@ fn binary_changes_have_no_numeric_line_counts() {
     git(&fixture.0, &["commit", "--quiet", "-m", "baseline"]);
     fs::write(fixture.0.join("binary.dat"), b"\0new").unwrap();
     let mut services = fixture.services();
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(status["entries"][0]["path"], "binary.dat");
     assert!(status["entries"][0]["line_stats"].is_null());
 }
@@ -862,8 +945,8 @@ fn renamed_and_deleted_file_line_counts_preserve_unusual_paths() {
     fs::write(fixture.0.join(path), "new\nkeep1\nkeep2\nkeep3\nkeep4\n").unwrap();
     fs::remove_file(fixture.0.join("dir/deleted.txt")).unwrap();
     git(&fixture.0, &["add", "--all"]);
-    let mut services = NativeServices::new(fixture.0.join("dir")).unwrap();
-    let status = services.call("git.status", json!({}));
+    let mut services = NativeServices::new(&fixture.0.join("dir")).unwrap();
+    let status = services.call("git.status", &json!({}));
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0]["path"], "deleted.txt");
@@ -889,7 +972,7 @@ fn renaming_a_file_without_changing_its_content_has_zero_line_counts() {
     fs::rename(fixture.0.join("before.txt"), fixture.0.join("after.txt")).unwrap();
     git(&fixture.0, &["add", "--all"]);
     let mut services = fixture.services();
-    let status = services.call("git.status", json!({}));
+    let status = services.call("git.status", &json!({}));
     assert_eq!(status["entries"].as_array().unwrap().len(), 1);
     assert_eq!(status["entries"][0]["path"], "after.txt");
     assert_eq!(
@@ -910,13 +993,13 @@ fn git_diffs_ignore_non_string_original_paths() {
 
     for original in [Value::Null, json!(false), json!({"path":"unused"})] {
         let argument = json!({"path":"note.txt", "original_path":original, "unused":true});
-        let diff = services.call("git.diff", argument.clone());
+        let diff = services.call("git.diff", &argument);
         assert_eq!(diff["path"], "note.txt");
         assert_eq!(
             hunk_lines(diff["text"].as_str().unwrap()),
             ["@@ -1 +1 @@", "-old", "+new"]
         );
-        let handle = start(&mut services, "git.diff", argument);
+        let handle = start(&mut services, "git.diff", &argument);
         let diff = ready(&mut services, handle);
         assert_eq!(diff["path"], "note.txt");
         assert_eq!(
@@ -927,22 +1010,50 @@ fn git_diffs_ignore_non_string_original_paths() {
 }
 
 #[test]
-fn git_diffs_reject_unknown_sides() {
+fn git_diff_reads_reject_unknown_sides_that_watches_ignore() {
     let fixture = Fixture::new();
     let mut services = fixture.services();
     let argument = json!({"path":"note.txt", "side":"both"});
     assert_eq!(
-        services.call("git.diff", argument.clone())["error"],
+        services.call("git.diff", &argument)["error"],
         "unknown variant `both`, expected `staged` or `unstaged`"
     );
     let background = services.call(
         "job.start",
-        json!({"operation":"git.diff", "argument":argument}),
+        &json!({"operation":"git.diff", "argument":argument}),
     );
     assert_eq!(
         background["error"],
         "unknown variant `both`, expected `staged` or `unstaged`"
     );
+    let _watch = observe(
+        &mut services,
+        "git.diff",
+        &json!({"path":"note.txt", "side":"both"}),
+    );
+}
+
+#[test]
+fn named_jobs_reject_native_only_document_reads() {
+    let fixture = Fixture::new();
+    let mut services = fixture.services();
+    for operation in [
+        "text.read-file",
+        "git.read-comparison-file",
+        "git.index-document",
+        "git.staged-document",
+    ] {
+        let result = services.call(
+            "job.start",
+            &json!({"operation":operation,"argument":{"path":"note.txt","target":{"path":"note.txt"}}}),
+        );
+        assert!(
+            result["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("native editor API")),
+            "{operation}: {result}"
+        );
+    }
 }
 
 #[test]
@@ -956,7 +1067,7 @@ fn observations_preserve_their_permissive_argument_defaults() {
         &json!({"path":".", "show_ignored":"true"}),
     );
     assert_eq!(
-        services.call("service.stats", json!({}))["observed_queries"],
+        services.call("service.stats", &json!({}))["observed_queries"],
         1
     );
 }
@@ -968,7 +1079,7 @@ fn git_object_observations_keep_commit_file_lists_and_blobs_distinct() {
     let _files = observe(&mut services, "git.commit-files", &json!({"commit":"HEAD"}));
     let _blob = observe(&mut services, "git.blob", &json!({"commit":"HEAD"}));
     assert_eq!(
-        services.call("service.stats", json!({}))["observed_queries"],
+        services.call("service.stats", &json!({}))["observed_queries"],
         2
     );
 }
@@ -980,7 +1091,7 @@ fn directory_listings_keep_directories_first_and_preserve_entry_kinds() {
     fs::create_dir(fixture.0.join("z-directory")).unwrap();
     fs::write(fixture.0.join("a-file"), "text").unwrap();
     std::os::unix::fs::symlink("a-file", fixture.0.join("m-link")).unwrap();
-    let listing = fixture.services().call("fs.list", json!({}));
+    let listing = fixture.services().call("fs.list", &json!({}));
 
     assert_eq!(names(&listing), ["z-directory", "a-file", "m-link"]);
     let kinds = listing["entries"]
@@ -996,29 +1107,29 @@ fn directory_listings_keep_directories_first_and_preserve_entry_kinds() {
 fn observations_share_query_watches_and_release_them_with_the_last_consumer() {
     let fixture = Fixture::new();
     let mut services = fixture.services();
-    let stats = services.call("service.stats", json!({}));
+    let stats = services.call("service.stats", &json!({}));
     assert_eq!(stats["observed_queries"], 0);
     assert_eq!(stats["watched_paths"], 0);
 
-    services.call("fs.preview", json!({"path":""}));
-    let stats = services.call("service.stats", json!({}));
+    services.call("fs.preview", &json!({"path":""}));
+    let stats = services.call("service.stats", &json!({}));
     assert_eq!(stats["observed_queries"], 0);
     assert_eq!(stats["watched_paths"], 0);
     let listing = observe(&mut services, "fs.list", &json!({"path":"."}));
-    let stats = services.call("service.stats", json!({}));
+    let stats = services.call("service.stats", &json!({}));
     assert_eq!(stats["observed_queries"], 1);
     assert!(stats["watched_paths"].as_u64().unwrap() > 0);
     let preview = observe(&mut services, "fs.preview", &json!({"path":"./"}));
-    let shared = services.call("service.stats", json!({}));
+    let shared = services.call("service.stats", &json!({}));
     assert_eq!(shared["observed_queries"], 1);
     assert_eq!(shared["watched_paths"], stats["watched_paths"]);
     drop(listing);
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         stats["watched_paths"]
     );
     drop(preview);
-    let stats = services.call("service.stats", json!({}));
+    let stats = services.call("service.stats", &json!({}));
     assert_eq!(stats["observed_queries"], 0);
     assert_eq!(stats["watched_paths"], 0);
 }
@@ -1071,28 +1182,31 @@ fn file_changes_invalidate_only_their_own_cached_previews() {
     let probe = ReadProbe::install(&mut services, 0);
     let mut first = observe(&mut services, "fs.preview", &json!({"path":"first.txt"}));
     let mut second = observe(&mut services, "fs.preview", &json!({"path":"second.txt"}));
-    services.call("fs.preview", json!({"path":"first.txt"}));
-    services.call("fs.preview", json!({"path":"second.txt"}));
+    services.call("fs.preview", &json!({"path":"first.txt"}));
+    services.call("fs.preview", &json!({"path":"second.txt"}));
     assert_eq!(probe.count(), 2);
-    let unpolled = start(&mut services, "fs.preview", json!({"path":"first.txt"}));
+    let unpolled = start(&mut services, "fs.preview", &json!({"path":"first.txt"}));
 
     fs::write(fixture.0.join("first.txt"), "new").unwrap();
     wait_for_change(&mut services, &mut first);
     assert!(!second.changed());
     assert_eq!(services.fs_revision(), 0);
-    assert_eq!(services.call("service.stats", json!({}))["cached_paths"], 1);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"second.txt"}))["text"],
+        services.call("service.stats", &json!({}))["cached_paths"],
+        1
+    );
+    assert_eq!(
+        services.call("fs.preview", &json!({"path":"second.txt"}))["text"],
         "retained"
     );
     assert_eq!(probe.count(), 2);
     assert_eq!(ready(&mut services, unpolled)["text"], "new");
     assert_eq!(
-        services.call("fs.preview", json!({"path":"first.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"first.txt"}))["text"],
         "new"
     );
     assert_eq!(
-        services.call("fs.preview", json!({"path":"second.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"second.txt"}))["text"],
         "retained"
     );
     assert_eq!(
@@ -1123,22 +1237,23 @@ fn cached_queries_reuse_live_snapshots_without_starting_work() {
     );
     assert!(services.scheduler.is_none());
     let probe = ReadProbe::install(&mut services, 0);
-    let _observation = observe(&mut services, "fs.preview", &request.argument());
+    let _observation = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     let handle = services.start_query(request.clone()).unwrap();
-    assert_eq!(ready(&mut services, handle)["text"], "cached");
-    let before = services.call("service.stats", json!({}));
+    assert_eq!(ready_native_value(&mut services, handle)["text"], "cached");
+    let before = services.call("service.stats", &json!({}));
 
     for _ in 0..3 {
         let result = services
             .cached_query(&request)
             .unwrap()
             .unwrap()
-            .into_value(0);
+            .into_value(0)
+            .unwrap();
         assert_eq!(result["text"], "cached");
         assert_eq!(result["path"], "note.txt");
     }
 
-    let after = services.call("service.stats", json!({}));
+    let after = services.call("service.stats", &json!({}));
     for key in ["jobs", "observed_queries", "watched_paths", "cached_paths"] {
         assert_eq!(after[key], before[key]);
     }
@@ -1155,18 +1270,18 @@ fn directory_entries_use_workspace_relative_paths() {
     fs::create_dir_all(fixture.0.join("nested/deeper")).unwrap();
     fs::write(fixture.0.join("nested/deeper/file"), "").unwrap();
     let mut services = fixture.services();
-    let result = services.call("fs.list", json!({"path": "nested/deeper"}));
+    let result = services.call("fs.list", &json!({"path": "nested/deeper"}));
     assert_eq!(result["entries"][0]["path"], "nested/deeper/file");
     for (path, expected) in [
         ("nested/deeper/", "nested/deeper/file"),
         ("./nested/deeper", "./nested/deeper/file"),
     ] {
-        let result = services.call("fs.list", json!({"path": path}));
+        let result = services.call("fs.list", &json!({"path": path}));
         assert_eq!(result["entries"][0]["path"], expected);
     }
     #[cfg(windows)]
     {
-        let result = services.call("fs.list", json!({"path": "nested\\deeper"}));
+        let result = services.call("fs.list", &json!({"path": "nested\\deeper"}));
         assert_eq!(result["entries"][0]["path"], "nested/deeper/file");
     }
 }
@@ -1179,7 +1294,7 @@ fn directory_listing_reports_omitted_non_utf8_filenames() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join(std::ffi::OsStr::from_bytes(b"\xff")), "").unwrap();
     fs::write(fixture.0.join("note.txt"), "").unwrap();
-    let result = fixture.services().call("fs.list", json!({}));
+    let result = fixture.services().call("fs.list", &json!({}));
     assert_eq!(result["entries"].as_array().unwrap().len(), 1);
     assert_eq!(result["entries"][0]["path"], "note.txt");
     assert_eq!(
@@ -1195,7 +1310,7 @@ fn directory_entry_paths_preserve_literal_backslashes() {
     fs::create_dir(fixture.0.join("nested")).unwrap();
     fs::write(fixture.0.join("nested/a\\b"), "").unwrap();
     let mut services = fixture.services();
-    let result = services.call("fs.list", json!({"path": "nested"}));
+    let result = services.call("fs.list", &json!({"path": "nested"}));
     assert_eq!(result["entries"][0]["path"], "nested/a\\b");
 }
 
@@ -1208,13 +1323,14 @@ fn cached_directory_queries_preserve_each_requests_filter_and_path() {
     let mut services = fixture.services();
     let _observation = observe(&mut services, "fs.list", &json!({"path":""}));
     let probe = ReadProbe::install(&mut services, 0);
-    assert_eq!(services.call("fs.list", json!({}))["kind"], "directory");
+    assert_eq!(services.call("fs.list", &json!({}))["kind"], "directory");
 
-    for (request, expected) in [
+    for (request, path, expected) in [
         (
             QueryRequest::List {
                 path: String::new(),
             },
+            "",
             vec![".gitignore", "hidden.tmp", "visible.txt"],
         ),
         (
@@ -1222,6 +1338,7 @@ fn cached_directory_queries_preserve_each_requests_filter_and_path() {
                 path: ".".into(),
                 show_ignored: false,
             },
+            ".",
             vec![".gitignore", "visible.txt"],
         ),
         (
@@ -1229,6 +1346,7 @@ fn cached_directory_queries_preserve_each_requests_filter_and_path() {
                 path: "./".into(),
                 show_ignored: true,
             },
+            "./",
             vec![".gitignore", "hidden.tmp", "visible.txt"],
         ),
     ] {
@@ -1236,9 +1354,10 @@ fn cached_directory_queries_preserve_each_requests_filter_and_path() {
             .cached_query(&request)
             .unwrap()
             .unwrap()
-            .into_value(0);
+            .into_value(0)
+            .unwrap();
         assert_eq!(names(&result), expected);
-        assert_eq!(result["path"], request.argument()["path"]);
+        assert_eq!(result["path"], path);
     }
     assert_eq!(probe.count(), 1);
 }
@@ -1252,14 +1371,14 @@ fn filesystem_reads_reject_stale_snapshots_before_changes_are_polled() {
         path: "note.txt".into(),
         show_ignored: false,
     };
-    let argument = request.argument();
+    let argument = json!({"path":"note.txt"});
     let _observation = observe(&mut services, "fs.preview", &argument);
     let probe = ReadProbe::install(&mut services, 0);
-    assert_eq!(services.call("fs.preview", argument.clone())["text"], "old");
+    assert_eq!(services.call("fs.preview", &argument)["text"], "old");
     assert!(services.cached_query(&request).unwrap().is_some());
     let ready_before_change = services.start_query(request.clone()).unwrap();
 
-    let change = |services: &NativeServices, text| {
+    let change = |services: &mut NativeServices, text| {
         fs::write(fixture.0.join("note.txt"), text).unwrap();
         let deadline = Instant::now() + TIMEOUT;
         while services.cached_query(&request).unwrap().is_some() {
@@ -1271,17 +1390,23 @@ fn filesystem_reads_reject_stale_snapshots_before_changes_are_polled() {
         }
     };
 
-    change(&services, "new");
+    change(&mut services, "new");
     assert_eq!(services.filesystem.len(), 1);
     assert_eq!(probe.count(), 1);
-    assert_eq!(ready(&mut services, ready_before_change)["text"], "new");
+    assert_eq!(
+        ready_native_value(&mut services, ready_before_change)["text"],
+        "new"
+    );
 
-    change(&services, "newer");
+    change(&mut services, "newer");
     let started_after_change = services.start_query(request.clone()).unwrap();
-    assert_eq!(ready(&mut services, started_after_change)["text"], "newer");
+    assert_eq!(
+        ready_native_value(&mut services, started_after_change)["text"],
+        "newer"
+    );
 
-    change(&services, "latest");
-    assert_eq!(services.call("fs.preview", argument)["text"], "latest");
+    change(&mut services, "latest");
+    assert_eq!(services.call("fs.preview", &argument)["text"], "latest");
 }
 
 #[test]
@@ -1293,12 +1418,10 @@ fn filesystem_poll_releases_cached_previews_after_the_last_observer_is_dropped()
         path: "note.txt".into(),
         show_ignored: false,
     };
-    let first = observe(&mut services, "fs.preview", &request.argument());
-    let last = observe(&mut services, "fs.preview", &request.argument());
-    assert_eq!(
-        services.call("fs.preview", request.argument())["text"],
-        "old"
-    );
+    let argument = json!({"path":"note.txt"});
+    let first = observe(&mut services, "fs.preview", &argument);
+    let last = observe(&mut services, "fs.preview", &argument);
+    assert_eq!(services.call("fs.preview", &argument)["text"], "old");
 
     drop(first);
     services.poll_changes().unwrap();
@@ -1321,17 +1444,23 @@ fn unobserved_previews_release_their_snapshots_after_completion() {
     }
     let mut services = fixture.services();
 
-    let result = services.call("fs.preview", json!({"path":"synchronous.txt"}));
+    let result = services.call("fs.preview", &json!({"path":"synchronous.txt"}));
     assert_eq!(result["text"], "synchronous.txt");
-    assert_eq!(services.call("service.stats", json!({}))["cached_paths"], 0);
+    assert_eq!(
+        services.call("service.stats", &json!({}))["cached_paths"],
+        0
+    );
 
     let handle = start(
         &mut services,
         "fs.preview",
-        json!({"path":"background.txt"}),
+        &json!({"path":"background.txt"}),
     );
     assert_eq!(ready(&mut services, handle)["text"], "background.txt");
-    assert_eq!(services.call("service.stats", json!({}))["cached_paths"], 0);
+    assert_eq!(
+        services.call("service.stats", &json!({}))["cached_paths"],
+        0
+    );
 }
 
 #[test]
@@ -1340,7 +1469,7 @@ fn cached_queries_preserve_filesystem_request_errors() {
     fs::write(fixture.0.join("note.txt"), "text").unwrap();
     let mut services = fixture.services();
     let _observation = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
-    services.call("fs.preview", json!({"path":"note.txt"}));
+    services.call("fs.preview", &json!({"path":"note.txt"}));
     for request in [
         QueryRequest::List {
             path: "note.txt".into(),
@@ -1373,24 +1502,26 @@ fn cached_queries_leave_pending_registrations_and_other_consumers_intact() {
     for index in 0..4 {
         let argument = json!({"path":format!("{index}.txt")});
         observations.push(observe(&mut services, "fs.preview", &argument));
-        let handle = start(&mut services, "fs.preview", argument);
+        let handle = start(&mut services, "fs.preview", &argument);
         probe.wait_for_read(&mut services, handle);
         handles.push(handle);
     }
 
-    let _observation = services.observe("fs.preview", &request.argument()).unwrap();
+    let _observation = services
+        .observe("fs.preview", &json!({"path":"note.txt"}))
+        .unwrap();
     let cancelled = services.start_query(request.clone()).unwrap();
     let retained = services.start_query(request.clone()).unwrap();
-    services.cancel_query(cancelled);
+    drop(cancelled);
     let query = services.acquire_query(&request).unwrap();
     let registration = query.registration();
     assert!(matches!(registration.ready(), Ok(false)));
-    let before = services.call("service.stats", json!({}));
+    let before = services.call("service.stats", &json!({}));
 
     assert!(services.cached_query(&request).unwrap().is_none());
     assert!(Arc::ptr_eq(&registration, &query.registration()));
     assert!(matches!(registration.ready(), Ok(false)));
-    let after = services.call("service.stats", json!({}));
+    let after = services.call("service.stats", &json!({}));
     for key in ["jobs", "observed_queries", "watched_paths", "cached_paths"] {
         assert_eq!(after[key], before[key]);
     }
@@ -1400,8 +1531,7 @@ fn cached_queries_leave_pending_registrations_and_other_consumers_intact() {
     for (index, handle) in handles.into_iter().enumerate() {
         assert_eq!(ready(&mut services, handle)["text"], index.to_string());
     }
-    assert_eq!(ready(&mut services, retained)["text"], "new");
-    assert!(services.poll_query(cancelled).is_err());
+    assert_eq!(ready_native_value(&mut services, retained)["text"], "new");
     assert_eq!(probe.count(), 5);
 }
 
@@ -1412,19 +1542,19 @@ fn resubscribing_refreshes_caches_changed_while_the_query_was_unobserved() {
     let mut services = fixture.services();
     let observation = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(
-        services.call("fs.preview", json!({"path":"note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"note.txt"}))["text"],
         "old"
     );
     drop(observation);
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         0
     );
     fs::write(fixture.0.join("note.txt"), "new").unwrap();
 
     let _observation = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(
-        services.call("fs.preview", json!({"path":"note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"note.txt"}))["text"],
         "new"
     );
 }
@@ -1438,18 +1568,18 @@ fn directory_observations_follow_recreated_directories() {
     let mut services = fixture.services();
     let mut observation = observe(&mut services, "fs.list", &json!({"path":"folder"}));
     assert_eq!(
-        names(&services.call("fs.list", json!({"path":"folder"}))),
+        names(&services.call("fs.list", &json!({"path":"folder"}))),
         ["old.txt"]
     );
 
     fs::remove_dir_all(&directory).unwrap();
     wait_for_change(&mut services, &mut observation);
-    assert!(services.call("fs.list", json!({"path":"folder"}))["error"].is_string());
+    assert!(services.call("fs.list", &json!({"path":"folder"}))["error"].is_string());
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("new.txt"), "new").unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        names(&services.call("fs.list", json!({"path":"folder"}))),
+        names(&services.call("fs.list", &json!({"path":"folder"}))),
         ["new.txt"]
     );
 
@@ -1457,7 +1587,7 @@ fn directory_observations_follow_recreated_directories() {
     wait_for_query_result(
         &mut services,
         &mut observation,
-        |services| services.call("fs.list", json!({"path":"folder"})),
+        |services| services.call("fs.list", &json!({"path":"folder"})),
         |listing| listing["entries"][0]["size"] == 7,
     );
 }
@@ -1469,10 +1599,15 @@ fn git_jobs_retry_if_their_snapshot_predates_an_observed_change() {
     git(&fixture.0, &["init", "--quiet"]);
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "baseline"]);
+    fs::write(fixture.0.join("note.txt"), "modified\n").unwrap();
     let mut services = fixture.services();
     let mut probe = ReadProbe::install(&mut services, 1);
-    let handle = start(&mut services, "git.status", json!({}));
-    assert_eq!(probe.wait_for_read(&mut services, handle), "git.status");
+    let mut handle = services.start_query(QueryRequest::Status {}).unwrap();
+    assert_eq!(
+        probe.wait_for_task(&mut services, &mut handle),
+        "git.status"
+    );
+    let original = services.status_progress(&handle).unwrap().unwrap();
     let mut observation = observe(&mut services, "git.status", &json!({}));
     let query = services.acquire_query(&QueryRequest::Status {}).unwrap();
     let registration = query.registration();
@@ -1487,10 +1622,12 @@ fn git_jobs_retry_if_their_snapshot_predates_an_observed_change() {
     }
     drop(query);
     assert!(!observation.changed());
-    assert!(services.status_progress(handle).unwrap().is_none());
+    assert!(services.status_progress(&handle).unwrap().is_none());
     probe.release();
 
-    let result = ready(&mut services, handle);
+    let (replacement, result) = ready_status(&mut services, handle);
+    assert_ne!(replacement, original.scan);
+    assert_eq!(original.entries[0].status.porcelain_codes().1, "M");
     assert!(observation.changed());
     assert_eq!(result["entries"].as_array().unwrap().len(), 1);
     assert_eq!(result["entries"][0]["path"], "note.txt");
@@ -1501,12 +1638,12 @@ fn git_jobs_retry_if_their_snapshot_predates_an_observed_change() {
     );
     assert!(probe.count() >= 2);
     assert_eq!(
-        services.call("service.stats", json!({}))["observed_queries"],
+        services.call("service.stats", &json!({}))["observed_queries"],
         1
     );
     drop(observation);
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         0
     );
 }
@@ -1526,9 +1663,12 @@ fn status_lists_changed_files_before_counting_their_lines() {
     }
     let mut services = fixture.services();
     let mut probe = ReadProbe::install(&mut services, 1);
-    let handle = start(&mut services, "git.status", json!({}));
-    assert_eq!(probe.wait_for_read(&mut services, handle), "git.status");
-    let progress = services.status_progress(handle).unwrap().unwrap();
+    let mut handle = services.start_query(QueryRequest::Status {}).unwrap();
+    assert_eq!(
+        probe.wait_for_task(&mut services, &mut handle),
+        "git.status"
+    );
+    let progress = services.status_progress(&handle).unwrap().unwrap();
     let entries = progress.entries;
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -1545,13 +1685,14 @@ fn status_lists_changed_files_before_counting_their_lines() {
         }
     );
     assert!(entries[0].line_stats.is_none());
-    assert!(services.status_progress(handle).unwrap().is_none());
+    assert!(services.status_progress(&handle).unwrap().is_none());
     assert!(matches!(
-        services.poll_query(handle).unwrap(),
+        services.poll_query(&mut handle).unwrap(),
         super::QueryPoll::Pending
     ));
     probe.release();
-    let result = ready(&mut services, handle);
+    let (scan, result) = ready_status(&mut services, handle);
+    assert_eq!(scan, progress.scan);
     assert_eq!(result["path_warning"], json!(progress.path_warning));
     assert_eq!(result["entries"].as_array().unwrap().len(), 1);
     assert_eq!(result["entries"][0]["path"], entries[0].path);
@@ -1564,17 +1705,104 @@ fn status_lists_changed_files_before_counting_their_lines() {
 }
 
 #[test]
+fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_status_write() {
+    let fixture = Fixture::new();
+    git(&fixture.0, &["init", "--quiet"]);
+    let path = fixture.0.join("note.txt");
+    fs::write(&path, "original\n").unwrap();
+    git(&fixture.0, &["add", "note.txt"]);
+    git(&fixture.0, &["commit", "--quiet", "-m", "baseline"]);
+    fs::write(&path, "internal change\n").unwrap();
+    let watches = Arc::new(ManualWatches::default());
+    let mut services = NativeServices::with_backends(
+        &fixture.0,
+        Arc::new(NativeFileSystem),
+        Arc::new(SystemProcessRunner),
+        watches.clone(),
+    )
+    .unwrap();
+    let mut observation = observe(&mut services, "git.status", &json!({}));
+    let mut decorations = observe(&mut services, "git.decorations", &json!({}));
+    let handle = services.start_query(QueryRequest::Status {}).unwrap();
+    ready_status(&mut services, handle);
+    let entries = services.git_worktree().unwrap().entries.clone();
+    let mut task = services
+        .start_file_mutation(zess_git::mutation::FileMutationRequest {
+            operation: zess_git::mutation::FileMutation::Stage,
+            entries,
+        })
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut written = loop {
+        if let Some(result) = task.poll() {
+            break result
+                .as_ref()
+                .unwrap()
+                .git_worktree
+                .as_ref()
+                .unwrap()
+                .clone();
+        }
+        assert!(Instant::now() < deadline, "staging should finish");
+        thread::yield_now();
+    };
+    assert_eq!(written.entries[0].status.porcelain_codes(), ("M", " "));
+    services
+        .observe_git_write(&mut written, Some(&["note.txt".into()]))
+        .unwrap();
+    use zess_platform::WatchEventKind::{Create, ModifyData, Remove};
+    let metadata = fixture.0.join(".git");
+    watches.git_event(&metadata, "objects/1a/tmp_obj_created", || Create);
+    watches.git_event(&metadata, "objects/1a/new_blob", || Create);
+    watches.git_event(&metadata, "zess-index-private/index", || Remove);
+    watches.git_event(&metadata, "index", || ModifyData);
+    wait_for_change(&mut services, &mut decorations);
+    let result = services.call("git.decorations", &json!({}));
+    assert_eq!(result["entries"][0]["staging_status"], "staged", "{result}");
+    loop {
+        services.poll_changes().unwrap();
+        let current = services.git_worktree().unwrap();
+        assert_eq!(current.scan, written.scan);
+        assert!(
+            !observation.changed(),
+            "the covered Index event should not rescan Git status"
+        );
+        if current.line_counts == zess_git::GitLineCountPhase::Complete {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "counts should finish for the written scan"
+        );
+        thread::yield_now();
+    }
+
+    fs::write(&path, "external change on the same path\n").unwrap();
+    git(&fixture.0, &["add", "note.txt"]);
+    watches.git_event(&metadata, "index", || ModifyData);
+    wait_for_change(&mut services, &mut observation);
+    let handle = services.start_query(QueryRequest::Status {}).unwrap();
+    let (scan, status) = ready_status(&mut services, handle);
+    assert!(scan > written.scan);
+    assert_eq!(status["entries"][0]["index"], "M");
+    assert_eq!(status["entries"][0]["worktree"], " ");
+    for relative in ["HEAD", "refs/heads/main", "objects/info/alternates"] {
+        watches.git_event(&metadata, relative, || ModifyData);
+        wait_for_change(&mut services, &mut observation);
+    }
+}
+
+#[test]
 fn cancelling_status_releases_its_unpublished_file_list() {
     let fixture = Fixture::new();
     git(&fixture.0, &["init", "--quiet"]);
     fs::write(fixture.0.join("new.txt"), "new\n").unwrap();
     let mut services = fixture.services();
     let mut probe = ReadProbe::install(&mut services, 1);
-    let handle = start(&mut services, "git.status", json!({}));
-    probe.wait_for_read(&mut services, handle);
-    services.cancel_query(handle);
-    assert_eq!(services.call("service.stats", json!({}))["jobs"], 0);
-    assert!(services.status_progress(handle).is_err());
+    let mut handle = services.start_query(QueryRequest::Status {}).unwrap();
+    probe.wait_for_task(&mut services, &mut handle);
+    drop(handle);
+    assert_eq!(services.call("service.stats", &json!({}))["jobs"], 0);
     probe.release();
 }
 
@@ -1592,7 +1820,7 @@ fn file_observations_follow_replaced_parent_directories() {
         &json!({"path":"folder/note.txt"}),
     );
     assert_eq!(
-        services.call("fs.preview", json!({"path":"folder/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"folder/note.txt"}))["text"],
         "old"
     );
 
@@ -1602,14 +1830,14 @@ fn file_observations_follow_replaced_parent_directories() {
     fs::rename(&replacement, &directory).unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"folder/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"folder/note.txt"}))["text"],
         "new"
     );
 
     fs::write(directory.join("note.txt"), "updated").unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"folder/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"folder/note.txt"}))["text"],
         "updated"
     );
 }
@@ -1630,7 +1858,7 @@ fn file_observations_follow_retargeted_symbolic_link_directories() {
         &json!({"path":"alias/note.txt"}),
     );
     assert_eq!(
-        services.call("fs.preview", json!({"path":"alias/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"alias/note.txt"}))["text"],
         "old"
     );
 
@@ -1638,14 +1866,14 @@ fn file_observations_follow_retargeted_symbolic_link_directories() {
     fs::rename(fixture.0.join("next-alias"), fixture.0.join("alias")).unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"alias/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"alias/note.txt"}))["text"],
         "new"
     );
 
     fs::write(fixture.0.join("second/note.txt"), "updated").unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"alias/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"alias/note.txt"}))["text"],
         "updated"
     );
 }
@@ -1663,7 +1891,7 @@ fn directory_observations_follow_retargeted_symbolic_links() {
     let mut services = fixture.services();
     let mut observation = observe(&mut services, "fs.list", &json!({"path":"alias"}));
     assert_eq!(
-        names(&services.call("fs.list", json!({"path":"alias"}))),
+        names(&services.call("fs.list", &json!({"path":"alias"}))),
         ["old.txt"]
     );
 
@@ -1671,14 +1899,14 @@ fn directory_observations_follow_retargeted_symbolic_links() {
     fs::rename(fixture.0.join("next-alias"), fixture.0.join("alias")).unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        names(&services.call("fs.list", json!({"path":"alias"}))),
+        names(&services.call("fs.list", &json!({"path":"alias"}))),
         ["new.txt"]
     );
 
     fs::write(fixture.0.join("second/later.txt"), "later").unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        names(&services.call("fs.list", json!({"path":"alias"}))),
+        names(&services.call("fs.list", &json!({"path":"alias"}))),
         ["later.txt", "new.txt"]
     );
 }
@@ -1701,7 +1929,7 @@ fn file_observations_follow_retargeted_intermediate_symbolic_links() {
         &json!({"path":"alias/note.txt"}),
     );
     assert_eq!(
-        services.call("fs.preview", json!({"path":"alias/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"alias/note.txt"}))["text"],
         "old"
     );
 
@@ -1713,7 +1941,7 @@ fn file_observations_follow_retargeted_intermediate_symbolic_links() {
     .unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"alias/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"alias/note.txt"}))["text"],
         "new"
     );
 }
@@ -1736,7 +1964,7 @@ fn diff_files_keep_requested_order_and_include_untracked_contents() {
     let handle = start(
         &mut services,
         "git.diff-files",
-        json!({"source":source, "files":files}),
+        &json!({"source":source, "files":files}),
     );
     let result = ready(&mut services, handle);
     assert_eq!(result["kind"], "git_diff");
@@ -1776,7 +2004,7 @@ fn changing_diff_attributes_refreshes_the_configured_rendering() {
     });
     let mut services = fixture.services();
     let mut observation = observe(&mut services, "git.diff-files", &argument);
-    let before = services.call("git.diff-files", argument.clone());
+    let before = services.call("git.diff-files", &argument);
     assert!(before["diff"]["files"][0]["rendered"].is_null());
     fs::write(
         fixture.0.join(".gitattributes"),
@@ -1784,7 +2012,7 @@ fn changing_diff_attributes_refreshes_the_configured_rendering() {
     )
     .unwrap();
     wait_for_change(&mut services, &mut observation);
-    let after = services.call("git.diff-files", argument);
+    let after = services.call("git.diff-files", &argument);
     assert_eq!(
         after["diff"]["files"][0]["raw"],
         before["diff"]["files"][0]["raw"]
@@ -1818,7 +2046,7 @@ fn commit_diff_files_preserve_rename_targets_without_filesystem_watches() {
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "rename and add"]);
     let mut services = fixture.services();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
     fs::write(fixture.0.join("renamed.txt"), "working tree\n").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("missing", fixture.0.join("old.txt")).unwrap();
@@ -1830,10 +2058,10 @@ fn commit_diff_files_preserve_rename_targets_without_filesystem_watches() {
     let request = json!({"source":source, "files":files});
     let _observation = observe(&mut services, "git.diff-files", &request);
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         0
     );
-    let handle = start(&mut services, "git.diff-files", request);
+    let handle = start(&mut services, "git.diff-files", &request);
     let result = ready(&mut services, handle);
     assert_eq!(result["diff"]["source"], source);
     let diffs = result["diff"]["files"].as_array().unwrap();
@@ -1877,7 +2105,7 @@ fn diff_files_observe_all_targets_original_paths_and_index_changes() {
     wait_for_change(&mut services, &mut observation);
     drop(observation);
     let deadline = Instant::now() + TIMEOUT;
-    while services.call("service.stats", json!({}))["watched_paths"] != 0 {
+    while services.call("service.stats", &json!({}))["watched_paths"] != 0 {
         services.poll_changes().unwrap();
         assert!(Instant::now() < deadline, "diff watches were not released");
         thread::sleep(Duration::from_millis(1));
@@ -2005,8 +2233,8 @@ fn asynchronous_diff_renderers_receive_the_requested_view_width() {
             "render":{"width":width},
         })
     };
-    let narrow = start(&mut services, "git.diff-files", request(44));
-    let wide = start(&mut services, "git.diff-files", request(120));
+    let narrow = start(&mut services, "git.diff-files", &request(44));
+    let wide = start(&mut services, "git.diff-files", &request(120));
     let narrow = ready(&mut services, narrow);
     let wide = ready(&mut services, wide);
     for (result, expected) in [(&narrow, "external:44:44\n"), (&wide, "external:120:120\n")] {
@@ -2030,7 +2258,7 @@ fn zero_diff_width_is_rejected() {
     let mut services = fixture.services();
     let result = services.call(
         "git.diff-files",
-        json!({
+        &json!({
             "source":{"kind":"changes", "side":"unstaged"},
             "files":[],
             "render":{"width":0},
@@ -2060,18 +2288,18 @@ fn an_explicit_diff_pager_replaces_the_configured_external_renderer() {
         "files":[{"path":"note.txt", "original_path":null}],
         "render":{"width":120, "pager":{"program":"sh", "args":["-c", "printf 'override:%s\\n' \"$COLUMNS\"; cat"]}},
     });
-    let rendered = services.call("git.diff-files", request.clone());
+    let rendered = services.call("git.diff-files", &request);
     let file = &rendered["diff"]["files"][0];
     let raw = file["raw"].as_str().unwrap();
     assert_eq!(file["rendered"]["text"], format!("override:120\n{raw}"));
     assert!(!fixture.0.join("external-started").exists());
     request["render"]["pager"] = json!({"program":"cat", "args":[]});
-    let plain = services.call("git.diff-files", request.clone());
+    let plain = services.call("git.diff-files", &request);
     assert_eq!(plain["diff"]["files"][0]["rendered"]["text"], raw);
     assert_eq!(plain["diff"]["files"][0]["raw"], raw);
     assert!(!fixture.0.join("external-started").exists());
     request["render"]["pager"] = serde_json::Value::Null;
-    let automatic = services.call("git.diff-files", request);
+    let automatic = services.call("git.diff-files", &request);
     assert_eq!(
         automatic["diff"]["files"][0]["rendered"]["text"],
         "external\n"
@@ -2087,7 +2315,7 @@ fn empty_diff_pager_commands_are_rejected() {
     for pager in ["", " \n "] {
         let result = services.call(
             "git.diff-files",
-            json!({
+            &json!({
                 "source":{"kind":"changes", "side":"unstaged"},
                 "files":[],
                 "render":{"pager":{"program":pager, "args":[]}},
@@ -2120,7 +2348,7 @@ fn diff_observations_ignore_other_files_and_keep_watching_after_status_is_releas
     )
     .unwrap();
     wait_for_change(&mut services, &mut diff);
-    let result = services.call("git.diff", json!({"path":"note.txt"}));
+    let result = services.call("git.diff", &json!({"path":"note.txt"}));
     assert_eq!(result["path"], "note.txt");
     assert_eq!(
         hunk_lines(result["text"].as_str().unwrap()),
@@ -2128,7 +2356,7 @@ fn diff_observations_ignore_other_files_and_keep_watching_after_status_is_releas
     );
     drop(diff);
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         0
     );
 }
@@ -2143,9 +2371,9 @@ fn external_changes_replace_inflight_previews_without_publishing_old_contents() 
         path: "note.txt".into(),
         show_ignored: false,
     };
-    let original = services.start_query(request.clone()).unwrap();
-    probe.wait_for_read(&mut services, original);
-    let mut observation = observe(&mut services, "fs.preview", &request.argument());
+    let mut original = services.start_query(request.clone()).unwrap();
+    probe.wait_for_task(&mut services, &mut original);
+    let mut observation = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     let query = services.acquire_query(&request).unwrap();
     let registration = query.registration();
 
@@ -2160,12 +2388,12 @@ fn external_changes_replace_inflight_previews_without_publishing_old_contents() 
     }
     assert!(!observation.changed());
     let fresh = services.start_query(request).unwrap();
-    assert_eq!(ready(&mut services, fresh)["text"], "new");
+    assert_eq!(ready_native_value(&mut services, fresh)["text"], "new");
     probe.release();
     probe.resumed.recv_timeout(TIMEOUT).unwrap();
-    assert_eq!(ready(&mut services, original)["text"], "new");
+    assert_eq!(ready_native_value(&mut services, original)["text"], "new");
     assert_eq!(
-        services.call("fs.preview", json!({"path":"note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"note.txt"}))["text"],
         "new"
     );
     assert!(probe.count() >= 2);
@@ -2180,7 +2408,7 @@ fn git_lock_files_notify_status_observers_only_when_published_to_metadata() {
     let mut observation = observe(&mut services, "git.status", &json!({}));
     let _preview = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(
-        services.call("fs.preview", json!({"path":"note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"note.txt"}))["text"],
         "old"
     );
 
@@ -2198,7 +2426,10 @@ fn git_lock_files_notify_status_observers_only_when_published_to_metadata() {
     )
     .unwrap();
     wait_for_change(&mut services, &mut observation);
-    assert_eq!(services.call("service.stats", json!({}))["cached_paths"], 1);
+    assert_eq!(
+        services.call("service.stats", &json!({}))["cached_paths"],
+        1
+    );
 }
 
 #[test]
@@ -2209,14 +2440,14 @@ fn external_changes_to_workspace_lock_files_refresh_cached_previews() {
     let mut services = fixture.services();
     let mut observation = observe(&mut services, "fs.preview", &json!({"path":"Cargo.lock"}));
     assert_eq!(
-        services.call("fs.preview", json!({"path":"Cargo.lock"}))["text"],
+        services.call("fs.preview", &json!({"path":"Cargo.lock"}))["text"],
         "old"
     );
 
     fs::write(fixture.0.join("Cargo.lock"), "new").unwrap();
     wait_for_change(&mut services, &mut observation);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"Cargo.lock"}))["text"],
+        services.call("fs.preview", &json!({"path":"Cargo.lock"}))["text"],
         "new"
     );
 }
@@ -2229,9 +2460,9 @@ fn ancestor_ignore_changes_refresh_directory_previews() {
     fs::write(directory.join("ignored-later.txt"), "generated").unwrap();
     fs::write(directory.join("visible.txt"), "visible").unwrap();
     git(&fixture.0, &["init", "--quiet"]);
-    let mut services = NativeServices::new(directory).unwrap();
+    let mut services = NativeServices::new(&directory).unwrap();
     let mut observation = observe(&mut services, "fs.preview", &json!({"path":""}));
-    let preview = |services: &mut NativeServices| services.call("fs.preview", json!({"path":""}));
+    let preview = |services: &mut NativeServices| services.call("fs.preview", &json!({"path":""}));
     assert_eq!(
         names(&preview(&mut services)),
         ["ignored-later.txt", "visible.txt"]
@@ -2276,11 +2507,11 @@ fn ignore_rules_above_the_repository_notify_directory_observers_but_not_git_stat
     fs::write(directory.join("ignored-later.txt"), "generated").unwrap();
     fs::write(directory.join("visible.txt"), "visible").unwrap();
     git(&repository, &["init", "--quiet"]);
-    let mut services = NativeServices::new(directory).unwrap();
+    let mut services = NativeServices::new(&directory).unwrap();
     let mut preview = observe(&mut services, "fs.preview", &json!({"path":""}));
     let mut status = observe(&mut services, "git.status", &json!({}));
     assert_eq!(
-        names(&services.call("fs.preview", json!({"path":""}))),
+        names(&services.call("fs.preview", &json!({"path":""}))),
         ["ignored-later.txt", "visible.txt"]
     );
 
@@ -2288,11 +2519,11 @@ fn ignore_rules_above_the_repository_notify_directory_observers_but_not_git_stat
     wait_for_change(&mut services, &mut preview);
     assert!(!status.changed());
     assert_eq!(
-        names(&services.call("fs.preview", json!({"path":""}))),
+        names(&services.call("fs.preview", &json!({"path":""}))),
         ["visible.txt"]
     );
     assert_eq!(
-        services.call("git.status", json!({}))["entries"]
+        services.call("git.status", &json!({}))["entries"]
             .as_array()
             .unwrap()
             .len(),
@@ -2302,8 +2533,8 @@ fn ignore_rules_above_the_repository_notify_directory_observers_but_not_git_stat
     fs::write(repository.join(".gitignore"), "visible.txt\n").unwrap();
     wait_for_change(&mut services, &mut status);
     wait_for_change(&mut services, &mut preview);
-    assert!(names(&services.call("fs.preview", json!({"path":""}))).is_empty());
-    let entries = services.call("git.status", json!({}));
+    assert!(names(&services.call("fs.preview", &json!({"path":""}))).is_empty());
+    let entries = services.call("git.status", &json!({}));
     assert_eq!(entries["entries"].as_array().unwrap().len(), 1);
     assert_eq!(entries["entries"][0]["path"], "ignored-later.txt");
 }
@@ -2329,11 +2560,11 @@ fn external_worktree_commits_notify_status_observers_opened_in_a_subdirectory() 
             linked.to_str().unwrap(),
         ],
     );
-    let mut services = NativeServices::new(linked.join("folder")).unwrap();
+    let mut services = NativeServices::new(&linked.join("folder")).unwrap();
     let mut observation = observe(&mut services, "git.status", &json!({}));
     let _preview = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(
-        services.call("fs.preview", json!({"path":"note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"note.txt"}))["text"],
         "text"
     );
 
@@ -2342,7 +2573,10 @@ fn external_worktree_commits_notify_status_observers_opened_in_a_subdirectory() 
         &["commit", "--quiet", "--allow-empty", "-m", "external"],
     );
     wait_for_change(&mut services, &mut observation);
-    assert_eq!(services.call("service.stats", json!({}))["cached_paths"], 1);
+    assert_eq!(
+        services.call("service.stats", &json!({}))["cached_paths"],
+        1
+    );
 }
 
 #[test]
@@ -2374,9 +2608,9 @@ fn reading_files_and_git_status_does_not_trigger_filesystem_invalidation() {
     let deadline = Instant::now() + Duration::from_millis(250);
 
     while Instant::now() < deadline {
-        assert!(services.call("git.status", json!({}))["error"].is_null());
+        assert!(services.call("git.status", &json!({}))["error"].is_null());
         assert_eq!(
-            services.call("fs.preview", json!({"path":"note.txt"}))["text"],
+            services.call("fs.preview", &json!({"path":"note.txt"}))["text"],
             "text"
         );
         services.poll_changes().unwrap();
@@ -2399,10 +2633,10 @@ fn directory_previews_do_not_remove_ignored_entries_from_listings() {
     fs::write(fixture.0.join("visible.txt"), "visible").unwrap();
     fs::write(fixture.0.join("hidden.tmp"), "ignored").unwrap();
     let mut services = fixture.services();
-    let preview = services.call("fs.preview", json!({"path":""}));
+    let preview = services.call("fs.preview", &json!({"path":""}));
     assert_eq!(preview["kind"], "directory");
     assert_eq!(names(&preview), ["folder", ".gitignore", "visible.txt"]);
-    let listing = services.call("fs.list", json!({"path":""}));
+    let listing = services.call("fs.list", &json!({"path":""}));
     assert_eq!(
         names(&listing),
         ["folder", ".gitignore", "hidden.tmp", "visible.txt"]
@@ -2414,7 +2648,7 @@ fn directory_previews_do_not_remove_ignored_entries_from_listings() {
         .find(|entry| entry["name"] == "visible.txt")
         .unwrap();
     assert_eq!(visible["size"], 7);
-    let preview = services.call("fs.preview", json!({"path":"", "show_ignored":true}));
+    let preview = services.call("fs.preview", &json!({"path":"", "show_ignored":true}));
     assert_eq!(preview["entries"], listing["entries"]);
 }
 
@@ -2427,12 +2661,12 @@ fn bounded_previews_preserve_utf8_and_report_unsupported_content() {
     fs::write(fixture.0.join("binary.bin"), b"a\0b").unwrap();
     fs::write(fixture.0.join("image.svg"), "<svg/>").unwrap();
     let mut services = fixture.services();
-    let result = services.call("fs.preview", json!({"path":"large.txt"}));
+    let result = services.call("fs.preview", &json!({"path":"large.txt"}));
     assert_eq!(result["kind"], "text");
     assert_eq!(result["text"].as_str().unwrap().len(), 1024 * 1024 - 1);
     assert_eq!(result["truncated"], true);
     for path in ["binary.bin", "image.svg"] {
-        let result = services.call("fs.preview", json!({"path":path}));
+        let result = services.call("fs.preview", &json!({"path":path}));
         assert_eq!(result["kind"], "unsupported");
     }
 }
@@ -2445,13 +2679,13 @@ fn concurrent_listings_and_previews_share_a_read_and_keep_their_own_display_opti
     fs::write(fixture.0.join("visible.txt"), "visible").unwrap();
     let mut services = fixture.services();
     let mut probe = ReadProbe::install(&mut services, 1);
-    let listing = start(&mut services, "fs.list", json!({"path":""}));
+    let listing = start(&mut services, "fs.list", &json!({"path":""}));
     assert_eq!(probe.wait_for_read(&mut services, listing), "");
-    let preview = start(&mut services, "fs.preview", json!({"path":"."}));
+    let preview = start(&mut services, "fs.preview", &json!({"path":"."}));
     let unfiltered = start(
         &mut services,
         "fs.preview",
-        json!({"path":"./", "show_ignored":true}),
+        &json!({"path":"./", "show_ignored":true}),
     );
     probe.release();
 
@@ -2481,11 +2715,11 @@ fn cancelling_one_subscriber_preserves_the_other_subscribers_read() {
     fs::write(fixture.0.join("note.txt"), "shared").unwrap();
     let mut services = fixture.services();
     let mut probe = ReadProbe::install(&mut services, 1);
-    let cancelled = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+    let cancelled = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(probe.wait_for_read(&mut services, cancelled), "note.txt");
-    let retained = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+    let retained = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(
-        services.call("job.cancel", json!({"handle":cancelled}))["status"],
+        services.call("job.cancel", &json!({"handle":cancelled}))["status"],
         "cancelled"
     );
     probe.release();
@@ -2493,27 +2727,31 @@ fn cancelling_one_subscriber_preserves_the_other_subscribers_read() {
     let result = ready(&mut services, retained);
     assert_eq!(result["text"], "shared");
     assert_eq!(result["handle"], retained);
-    assert!(services.call("job.poll", json!({"handle":cancelled}))["error"].is_string());
+    assert!(services.call("job.poll", &json!({"handle":cancelled}))["error"].is_string());
     assert_eq!(probe.count(), 1);
 }
 
 #[test]
-fn subscribing_after_the_last_cancellation_starts_a_fresh_read() {
+fn subscribing_after_the_last_query_is_dropped_starts_a_fresh_read() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("note.txt"), "old").unwrap();
     let mut services = fixture.services_without_watch_events();
     let mut probe = ReadProbe::install(&mut services, 1);
     let _observation = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
-    let cancelled = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
-    probe.wait_for_read(&mut services, cancelled);
-    services.call("job.cancel", json!({"handle":cancelled}));
+    let request = QueryRequest::Preview {
+        path: "note.txt".into(),
+        show_ignored: false,
+    };
+    let mut cancelled = services.start_query(request.clone()).unwrap();
+    probe.wait_for_task(&mut services, &mut cancelled);
+    drop(cancelled);
     fs::write(fixture.0.join("note.txt"), "new").unwrap();
 
-    let fresh = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
-    assert_eq!(ready(&mut services, fresh)["text"], "new");
+    let fresh = services.start_query(request).unwrap();
+    assert_eq!(ready_native_value(&mut services, fresh)["text"], "new");
     probe.release();
     probe.resumed.recv_timeout(TIMEOUT).unwrap();
-    let cached = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+    let cached = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(ready(&mut services, cached)["text"], "new");
     assert_eq!(probe.count(), 2);
 }
@@ -2529,13 +2767,14 @@ fn a_released_directory_read_fills_the_cache_without_a_subscriber() {
     let directory = QueryRequest::List {
         path: "folder".into(),
     };
-    let released = services.start_query(directory.clone()).unwrap();
-    assert_eq!(probe.wait_for_read(&mut services, released), "folder");
-    services.release_filesystem_query(released);
-    assert!(services.poll_query(released).is_err());
+    let mut released = services
+        .start_retained_filesystem_read(directory.clone())
+        .unwrap();
+    assert_eq!(probe.wait_for_task(&mut services, &mut released), "folder");
+    drop(released);
     assert!(services.cached_query(&directory).unwrap().is_none());
 
-    let selected = start(&mut services, "fs.preview", json!({"path":"selected.txt"}));
+    let selected = start(&mut services, "fs.preview", &json!({"path":"selected.txt"}));
     assert_eq!(ready(&mut services, selected)["text"], "selected");
     probe.release();
 
@@ -2569,12 +2808,12 @@ fn invalidation_keeps_subscribers_and_discards_a_late_old_snapshot() {
     let mut services = fixture.services_without_watch_events();
     let mut probe = ReadProbe::install(&mut services, 1);
     let _observation = observe(&mut services, "fs.preview", &json!({"path":"note.txt"}));
-    let original = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+    let original = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     probe.wait_for_read(&mut services, original);
     fs::write(fixture.0.join("note.txt"), "new").unwrap();
-    assert_eq!(services.call("fs.invalidate", json!({}))["revision"], 1);
+    assert_eq!(services.call("fs.invalidate", &json!({}))["revision"], 1);
 
-    let fresh = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+    let fresh = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(ready(&mut services, fresh)["text"], "new");
     probe.release();
     probe.resumed.recv_timeout(TIMEOUT).unwrap();
@@ -2582,7 +2821,7 @@ fn invalidation_keeps_subscribers_and_discards_a_late_old_snapshot() {
     assert_eq!(result["text"], "new");
     assert_eq!(result["handle"], original);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"note.txt"}))["text"],
         "new"
     );
     assert_eq!(probe.count(), 2);
@@ -2594,11 +2833,11 @@ fn invalidation_refreshes_a_completed_subscription_that_has_not_been_polled() {
     fs::write(fixture.0.join("note.txt"), "old").unwrap();
     let mut services = fixture.services_without_watch_events();
     let probe = ReadProbe::install(&mut services, 0);
-    let first = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
-    let unpolled = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+    let first = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
+    let unpolled = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(ready(&mut services, first)["text"], "old");
     fs::write(fixture.0.join("note.txt"), "new").unwrap();
-    services.call("fs.invalidate", json!({}));
+    services.call("fs.invalidate", &json!({}));
 
     let result = ready(&mut services, unpolled);
     assert_eq!(result["text"], "new");
@@ -2613,13 +2852,13 @@ fn synchronous_previews_wait_for_the_existing_background_read() {
     thread::scope(|scope| {
         let mut services = fixture.services();
         let mut probe = ReadProbe::install(&mut services, 1);
-        let handle = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+        let handle = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
         probe.wait_for_read(&mut services, handle);
         let (started_sender, started) = mpsc::channel();
         let (result_sender, result) = mpsc::channel();
         let reader = scope.spawn(move || {
             started_sender.send(()).unwrap();
-            let preview = services.call("fs.preview", json!({"path":"note.txt"}));
+            let preview = services.call("fs.preview", &json!({"path":"note.txt"}));
             let _ = result_sender.send(preview);
             services
         });
@@ -2652,12 +2891,12 @@ fn applying_a_queued_file_deletion_preserves_a_directory_that_replaced_it() {
         {"kind":"delete", "path":"other"},
         {"kind":"delete", "path":"selected", "directory":false},
     ]});
-    assert_eq!(services.call("fs.validate", request.clone())["valid"], true);
+    assert_eq!(services.call("fs.validate", &request)["valid"], true);
 
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     fs::write(path.join("unselected"), "keep").unwrap();
-    let result = services.call("fs.apply", request);
+    let result = services.call("fs.apply", &request);
 
     assert_eq!(result["error"], "path kind changed: selected");
     assert_eq!(fs::read_to_string(&other).unwrap(), "other file");
@@ -2665,7 +2904,7 @@ fn applying_a_queued_file_deletion_preserves_a_directory_that_replaced_it() {
 
     let applied = services.call(
         "fs.apply",
-        json!({"operations":[{"kind":"delete", "path":"selected", "directory":true}]}),
+        &json!({"operations":[{"kind":"delete", "path":"selected", "directory":true}]}),
     );
     assert_eq!(applied["remaining"], json!([]));
     assert!(!path.exists());
@@ -2680,12 +2919,12 @@ fn applying_a_queued_file_rename_preserves_a_directory_that_replaced_it() {
     let request = json!({"operations":[
         {"kind":"rename", "path":"selected", "to":"renamed", "directory":false},
     ]});
-    assert_eq!(services.call("fs.validate", request.clone())["valid"], true);
+    assert_eq!(services.call("fs.validate", &request)["valid"], true);
 
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     fs::write(path.join("unselected"), "keep").unwrap();
-    let result = services.call("fs.apply", request);
+    let result = services.call("fs.apply", &request);
 
     assert_eq!(result["error"], "path kind changed: selected");
     assert_eq!(fs::read_to_string(path.join("unselected")).unwrap(), "keep");
@@ -2699,36 +2938,36 @@ fn applying_a_directory_rename_refreshes_previews_and_listing_metadata() {
     fs::write(fixture.0.join("before/note.txt"), "old").unwrap();
     let mut services = fixture.services();
     assert_eq!(
-        names(&services.call("fs.list", json!({"path":""}))),
+        names(&services.call("fs.list", &json!({"path":""}))),
         ["before"]
     );
     assert_eq!(
-        services.call("fs.list", json!({"path":"before"}))["entries"][0]["size"],
+        services.call("fs.list", &json!({"path":"before"}))["entries"][0]["size"],
         3
     );
     assert_eq!(
-        services.call("fs.preview", json!({"path":"before/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"before/note.txt"}))["text"],
         "old"
     );
     fs::write(fixture.0.join("before/note.txt"), "updated text").unwrap();
     let applied = services.call(
         "fs.apply",
-        json!({"operations":[{"kind":"rename", "path":"before", "to":"after"}]}),
+        &json!({"operations":[{"kind":"rename", "path":"before", "to":"after"}]}),
     );
     assert_eq!(applied["remaining"], json!([]));
     assert_eq!(applied["applied"].as_array().unwrap().len(), 1);
 
-    let root = services.call("fs.list", json!({"path":""}));
+    let root = services.call("fs.list", &json!({"path":""}));
     assert_eq!(names(&root), ["after"]);
     assert_eq!(root["entries"][0]["kind"], "directory");
-    let directory = services.call("fs.preview", json!({"path":"after"}));
+    let directory = services.call("fs.preview", &json!({"path":"after"}));
     assert_eq!(directory["entries"][0]["path"], "after/note.txt");
     assert_eq!(directory["entries"][0]["size"], 12);
     assert_eq!(
-        services.call("fs.preview", json!({"path":"after/note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"after/note.txt"}))["text"],
         "updated text"
     );
-    assert!(services.call("fs.preview", json!({"path":"before/note.txt"}))["error"].is_string());
+    assert!(services.call("fs.preview", &json!({"path":"before/note.txt"}))["error"].is_string());
 }
 
 #[test]
@@ -2753,7 +2992,7 @@ fn filesystem_subscriptions_retry_when_the_worker_queue_is_full() {
         handles.push(start(
             &mut services,
             "fs.preview",
-            json!({"path":format!("{index}.txt")}),
+            &json!({"path":format!("{index}.txt")}),
         ));
         probe.wait_for_read(&mut services, *handles.last().unwrap());
     }
@@ -2761,11 +3000,11 @@ fn filesystem_subscriptions_retry_when_the_worker_queue_is_full() {
         handles.push(start(
             &mut services,
             "fs.preview",
-            json!({"path":format!("{index}.txt")}),
+            &json!({"path":format!("{index}.txt")}),
         ));
     }
     assert_eq!(
-        services.call("job.poll", json!({"handle":handles.last().unwrap()}))["status"],
+        services.call("job.poll", &json!({"handle":handles.last().unwrap()}))["status"],
         "pending"
     );
     probe.release();
@@ -2801,23 +3040,22 @@ fn git_queries_wait_for_worker_capacity_without_publishing_progress() {
         let handle = start(
             &mut services,
             "fs.preview",
-            json!({"path":format!("{index}.txt")}),
+            &json!({"path":format!("{index}.txt")}),
         );
         if index < 4 {
             probe.wait_for_read(&mut services, handle);
         }
     }
-    let handle = start(&mut services, "git.status", json!({}));
+    let mut handle = services.start_query(QueryRequest::Status {}).unwrap();
     assert!(matches!(
-        services.poll_query(handle).unwrap(),
+        services.poll_query(&mut handle).unwrap(),
         super::QueryPoll::Pending
     ));
-    assert!(services.status_progress(handle).unwrap().is_none());
+    assert!(services.status_progress(&handle).unwrap().is_none());
 
     probe.release();
-    let status = ready(&mut services, handle);
+    let status = ready_native_value(&mut services, handle);
     assert_eq!(status["entries"].as_array().unwrap().len(), 36);
-    assert!(services.status_progress(handle).is_err());
 }
 
 #[test]
@@ -2828,17 +3066,17 @@ fn cached_previews_preserve_directory_requirements_in_path_aliases() {
     fs::write(fixture.0.join("folder/child.txt"), "child").unwrap();
     let mut services = fixture.services();
     assert_eq!(
-        services.call("fs.preview", json!({"path":"note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"note.txt"}))["text"],
         "text"
     );
 
     for path in ["note.txt/", "note.txt/."] {
-        let synchronous = services.call("fs.preview", json!({"path":path}));
+        let synchronous = services.call("fs.preview", &json!({"path":path}));
         assert_eq!(synchronous["error"], format!("not a directory: {path}"));
-        let handle = start(&mut services, "fs.preview", json!({"path":path}));
+        let handle = start(&mut services, "fs.preview", &json!({"path":path}));
         let deadline = Instant::now() + TIMEOUT;
         let asynchronous = loop {
-            let result = services.call("job.poll", json!({"handle":handle}));
+            let result = services.call("job.poll", &json!({"handle":handle}));
             if result["status"] == "ready" {
                 break result["result"].clone();
             }
@@ -2850,16 +3088,16 @@ fn cached_previews_preserve_directory_requirements_in_path_aliases() {
     }
 
     assert_eq!(
-        services.call("fs.preview", json!({"path":"./note.txt"}))["text"],
+        services.call("fs.preview", &json!({"path":"./note.txt"}))["text"],
         "text"
     );
-    let file = start(&mut services, "fs.preview", json!({"path":"./note.txt"}));
+    let file = start(&mut services, "fs.preview", &json!({"path":"./note.txt"}));
     assert_eq!(ready(&mut services, file)["text"], "text");
     for path in ["folder/", "folder/."] {
-        let synchronous = services.call("fs.preview", json!({"path":path}));
+        let synchronous = services.call("fs.preview", &json!({"path":path}));
         assert_eq!(synchronous["kind"], "directory");
         assert_eq!(names(&synchronous), ["child.txt"]);
-        let handle = start(&mut services, "fs.preview", json!({"path":path}));
+        let handle = start(&mut services, "fs.preview", &json!({"path":path}));
         let asynchronous = ready(&mut services, handle);
         assert_eq!(asynchronous["kind"], "directory");
         assert_eq!(names(&asynchronous), ["child.txt"]);
@@ -2902,19 +3140,19 @@ fn live_and_historical_previews_distinguish_images_from_text() {
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "preview samples"]);
     let mut services = fixture.services();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
 
     for (path, contents) in text_files {
-        let live = services.call("fs.preview", json!({"path":path}));
+        let live = services.call("fs.preview", &json!({"path":path}));
         assert_eq!(live["kind"], "text", "{path}: {live}");
         assert_eq!(live["text"], contents);
-        let historical = services.call("git.blob", json!({"commit":oid,"path":path}));
+        let historical = services.call("git.blob", &json!({"commit":oid,"path":path}));
         assert_eq!(historical["kind"], "snapshot", "{path}: {historical}");
         assert_eq!(historical["snapshot"]["text"], contents);
     }
     for (path, _) in images {
-        let live = services.call("fs.preview", json!({"path":path}));
-        let historical = services.call("git.blob", json!({"commit":oid,"path":path}));
+        let live = services.call("fs.preview", &json!({"path":path}));
+        let historical = services.call("git.blob", &json!({"commit":oid,"path":path}));
         for result in [live, historical] {
             assert_eq!(result["kind"], "unsupported", "{path}: {result}");
             assert_eq!(result["message"], "Image preview is not implemented");
@@ -2931,25 +3169,25 @@ fn historical_previews_read_commit_objects_instead_of_working_files() {
     git(&fixture.0, &["add", "--", path]);
     git(&fixture.0, &["commit", "--quiet", "-m", "initial\n\nbody"]);
     let mut services = fixture.services();
-    let log = services.call("git.log", json!({}));
+    let log = services.call("git.log", &json!({}));
     let oid = log["commits"][0]["oid"].as_str().unwrap().to_owned();
     assert_eq!(log["commits"][0]["message"], "initial\n\nbody\n");
-    let files = services.call("git.commit-files", json!({"commit":oid}));
+    let files = services.call("git.commit-files", &json!({"commit":oid}));
     assert_eq!(files["files"][0]["path"], path);
     assert_eq!(files["files"][0]["status"], "A");
     fs::remove_file(fixture.0.join(path)).unwrap();
     git(&fixture.0, &["add", "--", path]);
     git(&fixture.0, &["commit", "--quiet", "-m", "delete"]);
-    let snapshot = services.call("git.blob", json!({"commit":oid,"path":path}));
+    let snapshot = services.call("git.blob", &json!({"commit":oid,"path":path}));
     assert_eq!(snapshot["kind"], "snapshot");
     assert_eq!(snapshot["snapshot"]["text"], "original snapshot\n");
     assert_eq!(snapshot["snapshot"]["id"]["commit"], oid);
-    let head = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
-    let files = services.call("git.commit-files", json!({"commit":head}));
+    let head = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let files = services.call("git.commit-files", &json!({"commit":head}));
     assert_eq!(files["files"][0]["status"], "D");
     assert_eq!(files["files"][0]["additions"], 0);
     assert_eq!(files["files"][0]["deletions"], 1);
-    let absent = services.call("git.blob", json!({"commit":head,"path":path}));
+    let absent = services.call("git.blob", &json!({"commit":head,"path":path}));
     assert_eq!(absent["kind"], "unsupported");
     assert!(!fixture.0.join(path).exists());
 }
@@ -2963,10 +3201,10 @@ fn historical_previews_resolve_paths_relative_to_a_nested_workspace() {
     fs::write(fixture.0.join("nested").join(path), "historical content\n").unwrap();
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "base"]);
-    let mut services = NativeServices::new(fixture.0.join("nested")).unwrap();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
+    let mut services = NativeServices::new(&fixture.0.join("nested")).unwrap();
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
     fs::remove_file(fixture.0.join("nested").join(path)).unwrap();
-    let snapshot = services.call("git.blob", json!({"commit":oid, "path":path}));
+    let snapshot = services.call("git.blob", &json!({"commit":oid, "path":path}));
     assert_eq!(snapshot["kind"], "snapshot", "{snapshot}");
     assert_eq!(snapshot["snapshot"]["text"], "historical content\n");
     assert_eq!(snapshot["snapshot"]["id"]["path"], path);
@@ -3005,17 +3243,17 @@ fn historical_previews_read_objects_from_a_linked_worktree() {
     fs::write(linked.join("note.txt"), "linked\n").unwrap();
     git(&linked, &["add", "."]);
     git(&linked, &["commit", "--quiet", "-m", "linked"]);
-    let mut services = NativeServices::new(linked.clone()).unwrap();
-    let log = services.call("git.log", json!({}));
+    let mut services = NativeServices::new(&linked).unwrap();
+    let log = services.call("git.log", &json!({}));
     let oid = log["commits"][0]["oid"].as_str().unwrap();
-    let snapshot = services.call("git.blob", json!({"commit":oid,"path":"note.txt"}));
+    let snapshot = services.call("git.blob", &json!({"commit":oid,"path":"note.txt"}));
     assert_eq!(snapshot["kind"], "snapshot", "{snapshot}");
     assert_eq!(snapshot["snapshot"]["text"], "linked\n");
     assert_eq!(
         snapshot["snapshot"]["id"]["repository"],
         linked.to_str().unwrap()
     );
-    let files = services.call("git.commit-files", json!({"commit":oid}));
+    let files = services.call("git.commit-files", &json!({"commit":oid}));
     assert_eq!(files["files"][0]["additions"], 1, "{files}");
     assert_eq!(files["files"][0]["deletions"], 1);
 }
@@ -3031,7 +3269,7 @@ fn historical_previews_reject_binary_large_and_symbolic_link_objects() {
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "objects"]);
     let mut services = fixture.services();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
     for (path, message) in [
         ("binary.dat", "Binary preview is not implemented"),
         (
@@ -3040,7 +3278,7 @@ fn historical_previews_reject_binary_large_and_symbolic_link_objects() {
         ),
         ("link", "Preview unavailable for this Git object"),
     ] {
-        let preview = services.call("git.blob", json!({"commit":oid,"path":path}));
+        let preview = services.call("git.blob", &json!({"commit":oid,"path":path}));
         assert_eq!(preview["kind"], "unsupported", "{preview}");
         assert_eq!(preview["message"], message);
     }
@@ -3055,8 +3293,8 @@ fn root_commit_files_distinguish_text_line_counts_from_binary_files() {
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "root"]);
     let mut services = fixture.services();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
-    let files = services.call("git.commit-files", json!({"commit":oid}));
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let files = services.call("git.commit-files", &json!({"commit":oid}));
     assert_eq!(files["files"].as_array().unwrap().len(), 2);
     assert_eq!(files["files"][0]["path"], "binary.dat");
     assert_eq!(files["files"][0]["status"], "A");
@@ -3078,8 +3316,8 @@ fn commit_files_remain_available_when_line_counts_fail() {
     git(&fixture.0, &["config", "core.repositoryformatversion", "1"]);
     git(&fixture.0, &["config", "extensions.partialClone", "origin"]);
     let mut services = fixture.services();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
-    let files = services.call("git.commit-files", json!({"commit":oid}));
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let files = services.call("git.commit-files", &json!({"commit":oid}));
     assert_eq!(files["files"][0]["path"], "note.txt", "{files}");
     assert_eq!(files["files"][0]["status"], "A");
     assert!(files["files"][0]["additions"].is_null());
@@ -3090,7 +3328,7 @@ fn commit_files_remain_available_when_line_counts_fail() {
             .contains("extensions.partialclone"),
         "{files}"
     );
-    let blob = services.call("git.blob", json!({"commit":oid, "path":"note.txt"}));
+    let blob = services.call("git.blob", &json!({"commit":oid, "path":"note.txt"}));
     assert_eq!(blob["snapshot"]["text"], "historical\n", "{blob}");
 }
 
@@ -3103,9 +3341,9 @@ fn commit_line_counts_are_relative_to_the_workspace() {
     fs::write(fixture.0.join("outside.txt"), "outside\n").unwrap();
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "root"]);
-    let mut services = NativeServices::new(fixture.0.join("nested")).unwrap();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
-    let files = services.call("git.commit-files", json!({"commit":oid}));
+    let mut services = NativeServices::new(&fixture.0.join("nested")).unwrap();
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let files = services.call("git.commit-files", &json!({"commit":oid}));
     assert_eq!(files["files"].as_array().unwrap().len(), 1);
     assert_eq!(files["files"][0]["path"], "note.txt");
     assert_eq!(files["files"][0]["additions"], 2);
@@ -3120,11 +3358,11 @@ fn root_commit_diffs_compare_against_an_empty_tree() {
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "root"]);
     let mut services = fixture.services();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
     let handle = start(
         &mut services,
         "git.commit-diff",
-        json!({"commit":oid, "path":"text.txt", "unused":true}),
+        &json!({"commit":oid, "path":"text.txt", "unused":true}),
     );
     let patch = ready(&mut services, handle);
     let text = patch["text"].as_str().unwrap();
@@ -3158,8 +3396,8 @@ fn renamed_commit_files_preserve_paths_and_line_counts() {
     git(&fixture.0, &["add", "--all"]);
     git(&fixture.0, &["commit", "--quiet", "-m", "rename"]);
     let mut services = fixture.services();
-    let oid = services.call("git.log", json!({}))["commits"][0]["oid"].clone();
-    let handle = start(&mut services, "git.commit-files", json!({"commit":oid}));
+    let oid = services.call("git.log", &json!({}))["commits"][0]["oid"].clone();
+    let handle = start(&mut services, "git.commit-files", &json!({"commit":oid}));
     let files = ready(&mut services, handle);
     assert_eq!(files["files"].as_array().unwrap().len(), 1);
     assert_eq!(files["files"][0]["path"], path);
@@ -3181,7 +3419,7 @@ fn renamed_commit_files_preserve_paths_and_line_counts() {
     assert_eq!(files["files"][0]["deletions"], 1);
     let patch = services.call(
         "git.commit-diff",
-        json!({"commit":oid, "path":path, "original_path":original}),
+        &json!({"commit":oid, "path":path, "original_path":original}),
     );
     let text = patch["text"].as_str().unwrap();
     assert_eq!(patch["path"], path);
@@ -3218,7 +3456,7 @@ fn cancelling_a_historical_diff_keeps_other_commit_results_independent() {
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "new"]);
     let mut services = fixture.services();
-    let log = services.call("git.log", json!({}));
+    let log = services.call("git.log", &json!({}));
     let older = log["commits"][1]["oid"].as_str().unwrap();
     let newer = log["commits"][0]["oid"].as_str().unwrap();
     let old = services
@@ -3228,7 +3466,7 @@ fn cancelling_a_historical_diff_keeps_other_commit_results_independent() {
             original_path: None,
         })
         .unwrap();
-    services.cancel_query(old);
+    drop(old);
     fs::remove_file(fixture.0.join("note.txt")).unwrap();
     let new = services
         .start_query(super::QueryRequest::CommitDiff {
@@ -3238,16 +3476,15 @@ fn cancelling_a_historical_diff_keeps_other_commit_results_independent() {
         })
         .unwrap();
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         0
     );
-    let patch = ready(&mut services, new);
+    let patch = ready_native_value(&mut services, new);
     assert_eq!(patch["path"], "note.txt");
     assert_eq!(
         hunk_lines(patch["text"].as_str().unwrap()),
         ["@@ -1 +1 @@", "-old", "+new"]
     );
-    assert!(services.poll_query(old).is_err());
 }
 
 #[test]
@@ -3270,15 +3507,18 @@ fn merge_changes_compare_against_the_first_parent() {
         &["merge", "--quiet", "--no-ff", "other", "-m", "merge"],
     );
     let mut services = fixture.services();
-    let log = services.call("git.log", json!({}));
+    let log = services.call("git.log", &json!({}));
     let oid = log["commits"][0]["oid"].as_str().unwrap();
-    let files = services.call("git.commit-files", json!({"commit":oid}));
+    let files = services.call("git.commit-files", &json!({"commit":oid}));
     assert_eq!(files["files"].as_array().unwrap().len(), 1, "{files}");
     assert_eq!(files["files"][0]["path"], "other.txt");
     assert_eq!(files["files"][0]["status"], "A");
     assert_eq!(files["files"][0]["additions"], 1);
     assert_eq!(files["files"][0]["deletions"], 0);
-    let patch = services.call("git.commit-diff", json!({"commit":oid, "path":"other.txt"}));
+    let patch = services.call(
+        "git.commit-diff",
+        &json!({"commit":oid, "path":"other.txt"}),
+    );
     let text = patch["text"].as_str().unwrap();
     assert_eq!(patch["path"], "other.txt");
     assert_eq!(
@@ -3295,7 +3535,7 @@ fn changes_during_watch_preparation_are_included_in_the_first_snapshot() {
     let _observation = services
         .observe("fs.preview", &json!({"path":"note.txt"}))
         .unwrap();
-    let handle = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+    let handle = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
     fs::write(fixture.0.join("note.txt"), "new").unwrap();
 
     assert_eq!(ready(&mut services, handle)["text"], "new");
@@ -3307,7 +3547,7 @@ fn failed_watch_registration_is_reported_once_and_explicit_retries_keep_the_orig
     fs::write(fixture.0.join(".git"), "invalid gitfile").unwrap();
     let mut services = fixture.services();
     let observation = services.observe("git.status", &json!({})).unwrap();
-    let failed = start(&mut services, "git.status", json!({}));
+    let mut failed = services.start_query(QueryRequest::Status {}).unwrap();
     let expected = format!(
         "invalid Git directory file: {}",
         fixture.0.join(".git").display()
@@ -3326,8 +3566,8 @@ fn failed_watch_registration_is_reported_once_and_explicit_retries_keep_the_orig
     fs::remove_file(fixture.0.join(".git")).unwrap();
     git(&fixture.0, &["init", "--quiet"]);
     fs::write(fixture.0.join("note.txt"), "new\n").unwrap();
-    let retry = start(&mut services, "git.status", json!({}));
-    match services.poll_query(failed).unwrap() {
+    let retry = start(&mut services, "git.status", &json!({}));
+    match services.poll_query(&mut failed).unwrap() {
         super::QueryPoll::Ready(Err(error)) => assert_eq!(error.to_string(), expected),
         _ => panic!("the failed registration was replaced by the retry"),
     }
@@ -3340,7 +3580,7 @@ fn failed_watch_registration_is_reported_once_and_explicit_retries_keep_the_orig
     services.poll_changes().unwrap();
     drop(observation);
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         0
     );
 }
@@ -3368,15 +3608,15 @@ fn released_subscriptions_do_not_install_queued_watches() {
         let handle = start(
             &mut services,
             "fs.preview",
-            json!({"path":format!("{index}.txt")}),
+            &json!({"path":format!("{index}.txt")}),
         );
         probe.wait_for_read(&mut services, handle);
         handles.push(handle);
     }
-    let watched = services.call("service.stats", json!({}))["watched_paths"].clone();
+    let watched = services.call("service.stats", &json!({}))["watched_paths"].clone();
     let pending = services.observe("git.status", &json!({})).unwrap();
-    let cancelled = start(&mut services, "git.status", json!({}));
-    services.cancel_query(cancelled);
+    let cancelled = start(&mut services, "git.status", &json!({}));
+    services.call("job.cancel", &json!({"handle": cancelled}));
     drop(pending);
     services.poll_changes().unwrap();
     probe.release();
@@ -3384,13 +3624,13 @@ fn released_subscriptions_do_not_install_queued_watches() {
         assert_eq!(ready(&mut services, handle)["text"], index.to_string());
     }
     services.poll_changes().unwrap();
-    let stats = services.call("service.stats", json!({}));
+    let stats = services.call("service.stats", &json!({}));
     assert_eq!(stats["observed_queries"], 4);
     assert_eq!(stats["watched_paths"], watched);
-    assert!(services.poll_query(cancelled).is_err());
+    assert!(services.call("job.poll", &json!({"handle": cancelled}))["error"].is_string());
     drop(observations);
     assert_eq!(
-        services.call("service.stats", json!({}))["watched_paths"],
+        services.call("service.stats", &json!({}))["watched_paths"],
         0
     );
 }
@@ -3402,7 +3642,12 @@ fn successful_preview_retries_preserve_the_original_registration_failure() {
     let path = fixture.0.join("note.txt");
     std::os::unix::fs::symlink("missing.txt", &path).unwrap();
     let mut services = fixture.services();
-    let failed = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
+    let mut failed = services
+        .start_query(QueryRequest::Preview {
+            path: "note.txt".into(),
+            show_ignored: false,
+        })
+        .unwrap();
     let deadline = Instant::now() + TIMEOUT;
     let error = loop {
         if let Err(error) = services.poll_changes() {
@@ -3415,9 +3660,9 @@ fn successful_preview_retries_preserve_the_original_registration_failure() {
 
     fs::remove_file(&path).unwrap();
     fs::write(&path, "recovered").unwrap();
-    let retried = services.call("fs.preview", json!({"path":"note.txt"}));
+    let retried = services.call("fs.preview", &json!({"path":"note.txt"}));
     assert_eq!(retried["text"], "recovered");
-    match services.poll_query(failed).unwrap() {
+    match services.poll_query(&mut failed).unwrap() {
         super::QueryPoll::Ready(Err(error)) => {
             assert_eq!(error.to_string(), "broken symbolic link in workspace path");
         }
@@ -3431,7 +3676,7 @@ fn initial_watch_registration_does_not_report_unchanged_directory_contents() {
     fs::write(fixture.0.join("note.txt"), "content").unwrap();
     let mut services = fixture.services();
     let mut observation = services.observe("fs.list", &json!({"path":""})).unwrap();
-    let handle = start(&mut services, "fs.list", json!({"path":""}));
+    let handle = start(&mut services, "fs.list", &json!({"path":""}));
 
     assert_eq!(names(&ready(&mut services, handle)), ["note.txt"]);
     assert!(!observation.changed());
@@ -3461,7 +3706,7 @@ fn file_changes_are_reported_while_background_workers_are_busy() {
         let handle = start(
             &mut services,
             "fs.preview",
-            json!({"path":format!("{index}.txt")}),
+            &json!({"path":format!("{index}.txt")}),
         );
         probe.wait_for_read(&mut services, handle);
         handles.push(handle);
@@ -3469,11 +3714,11 @@ fn file_changes_are_reported_while_background_workers_are_busy() {
 
     fs::write(fixture.0.join("note.txt"), "new").unwrap();
     wait_for_change(&mut services, &mut changed);
-    let refreshed = start(&mut services, "fs.preview", json!({"path":"note.txt"}));
-    assert!(matches!(
-        services.poll_query(refreshed).unwrap(),
-        super::QueryPoll::Pending
-    ));
+    let refreshed = start(&mut services, "fs.preview", &json!({"path":"note.txt"}));
+    assert_eq!(
+        services.call("job.poll", &json!({"handle": refreshed}))["status"],
+        "pending"
+    );
     assert_eq!(probe.count(), 4);
 
     probe.release();

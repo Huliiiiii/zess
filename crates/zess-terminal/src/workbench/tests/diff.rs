@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, fmt::Write as _, path::PathBuf};
 
 use unicode_width::UnicodeWidthStr;
 use zess_git::{
@@ -20,6 +20,14 @@ use zess_protocol::{
 use zess_ui::{Display, DisplayRow, Frame, MouseKind, Span, StyleColor, TextStyle};
 
 use super::*;
+
+fn numbered_lines(label: &str, lines: impl IntoIterator<Item = usize>) -> String {
+    let mut text = String::new();
+    for line in lines {
+        writeln!(text, "{label} {line:02}").unwrap();
+    }
+    text
+}
 
 fn command(workbench: &mut Workbench, state: &SessionSnapshot, name: &str) -> Vec<Effect> {
     let mut effects = Vec::new();
@@ -448,6 +456,13 @@ fn text_bindings(workbench: &mut Workbench) {
             ("text", &["m", "i"][..], "text.textobject-inside"),
             ("text", &["y"][..], "text.yank"),
             ("text", &["space", "y"][..], "text.yank-to-clipboard"),
+            ("text", &["ctrl-y", "s"][..], "text.copy-symbol-name"),
+            ("text", &["ctrl-y", "p"][..], "text.copy-relative-path"),
+            (
+                "text",
+                &["ctrl-y", "l"][..],
+                "text.copy-relative-path-with-location",
+            ),
             ("diff", &["space", "t"][..], "diff.toggle-text"),
             ("diff-text", &["space", "t"][..], "diff.toggle-text"),
             (
@@ -766,6 +781,30 @@ fn publish_sidebar(
     );
 }
 
+fn git_file_metadata(
+    workbench: &Workbench,
+    subscription_id: u64,
+) -> zess_protocol::resource::PageMetadata {
+    use zess_plugin::{GitFilePage, ItemFilterDomain, PageCachePolicy};
+
+    let git_sidebar = workbench
+        .git
+        .as_ref()
+        .is_some_and(|git| git.pages.subscription() == Some(subscription_id));
+    let file_page = if git_sidebar {
+        GitFilePage::Sidebar
+    } else {
+        GitFilePage::Changes
+    };
+    zess_protocol::resource::PageMetadata {
+        view_id: 1,
+        buffer_id: 1,
+        options: json!({}),
+        cache_policy: PageCachePolicy::GitFiles(file_page),
+        item_filter_domain: ItemFilterDomain::WorkspacePath,
+    }
+}
+
 fn publish_project_sidebar(
     workbench: &mut Workbench,
     state: &SessionSnapshot,
@@ -776,15 +815,6 @@ fn publish_project_sidebar(
     unstaged: &[&str],
     refreshed: &[&str],
 ) {
-    let targets = |paths: &[&str]| {
-        paths
-            .iter()
-            .map(|path| DiffTarget {
-                path: (*path).into(),
-                original_path: None,
-            })
-            .collect::<Vec<_>>()
-    };
     let rows: Vec<_> = files
         .iter()
         .map(|path| DisplayRow {
@@ -794,6 +824,7 @@ fn publish_project_sidebar(
         })
         .collect();
     let primary = rows.first().map(|row| row.id.clone());
+    let metadata = git_file_metadata(workbench, subscription_id);
     workbench
         .apply_resource(
             ResourceUpdate {
@@ -801,25 +832,22 @@ fn publish_project_sidebar(
                 generation,
                 kind: ResourceUpdateKind::Page,
                 document_scoped: false,
-                cache: Default::default(),
-                metadata: None,
+                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                metadata: Some(metadata),
                 patch_revision: None,
                 document: None,
                 output: PluginOutput {
+                    git_worktree: Some(zess_git::GitWorktreeUpdate::Snapshot(
+                        git_worktree_snapshot(state, files, staged, unstaged),
+                    )),
                     requests: if refreshed.is_empty() {
                         Vec::new()
                     } else {
-                        vec![HostRequest::Action {
-                            name: "git.refresh-comparison".into(),
-                            argument: json!(refreshed),
+                        vec![HostRequest::RefreshGitComparisons {
+                            paths: Some(refreshed.iter().map(|&path| path.to_owned()).collect()),
                         }]
                     },
                     display: Some(Display {
-                        status_data: json!({
-                            "targets": targets(files),
-                            "staged": targets(staged),
-                            "unstaged": targets(unstaged),
-                        }),
                         rows,
                         ..Display::default()
                     }),
@@ -834,6 +862,58 @@ fn publish_project_sidebar(
             state,
         )
         .unwrap();
+}
+
+fn git_worktree_snapshot(
+    state: &SessionSnapshot,
+    files: &[&str],
+    staged: &[&str],
+    unstaged: &[&str],
+) -> zess_git::GitWorktreeSnapshot {
+    use zess_git::{
+        GitEntry, GitLineCountPhase, GitStatusRevision, TrackedChange, WorktreeEntryStatus,
+    };
+
+    zess_git::GitWorktreeSnapshot {
+        worktree: state.workspace_root.clone().into(),
+        workspace: state.workspace_root.clone().into(),
+        scan: GitStatusRevision::next(),
+        entries: files
+            .iter()
+            .map(|path| GitEntry {
+                path: (*path).into(),
+                original_path: None,
+                status: WorktreeEntryStatus::Tracked {
+                    index: if staged.contains(path) {
+                        TrackedChange::Modified
+                    } else {
+                        TrackedChange::Unmodified
+                    },
+                    worktree: if unstaged.contains(path) {
+                        TrackedChange::Modified
+                    } else {
+                        TrackedChange::Unmodified
+                    },
+                },
+                line_stats: None,
+            })
+            .collect(),
+        path_warning: None,
+        line_counts: GitLineCountPhase::Complete,
+    }
+}
+
+fn git_stage_update(
+    snapshot: zess_git::GitWorktreeSnapshot,
+    base: Option<&zess_git::GitWorktreeSnapshot>,
+) -> zess_git::GitStageUpdate {
+    let delta = base.and_then(|base| snapshot.delta_from(base));
+    zess_git::GitStageUpdate {
+        worktree: snapshot.worktree,
+        workspace: snapshot.workspace,
+        scan: snapshot.scan,
+        delta,
+    }
 }
 
 #[test]
@@ -1227,9 +1307,7 @@ fn project_diff_prefetches_only_adjacent_offscreen_files_in_scroll_order() {
     let [middle] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(middle.3.path, "c.txt");
 
-    let additions: String = (0..13)
-        .map(|line| format!("added line {line:02}\n"))
-        .collect();
+    let additions = numbered_lines("added line", 0..13);
     publish_project_file(
         &mut workbench,
         &state,
@@ -1547,9 +1625,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
 fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {
     let (mut workbench, state) = open_project_diff_for(&["review.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
-    let context: String = (1..=18)
-        .map(|line| format!("context {line:02}\n"))
-        .collect();
+    let context = numbered_lines("context", 1..=18);
     publish_project_file(
         &mut workbench,
         &state,
@@ -1578,6 +1654,92 @@ fn assert_fold_marker(workbench: &Workbench, frame: &Frame) -> u16 {
         .collect();
     assert!(text.split_once('+').unwrap().1.trim().is_empty());
     row
+}
+
+#[test]
+fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_finishes() {
+    use crate::workbench::git::CursorHunk;
+
+    let (mut workbench, state) = show_folded_project_diff();
+    modal_diff_bindings(&mut workbench);
+    let before = workbench.render(&state, 100, 12).unwrap();
+    let fold = assert_fold_marker(&workbench, &before);
+    let original = hit(&before, "old opening").1;
+    let current = hit(&before, "new opening").1;
+    assert!(matches!(
+        workbench.git_cursor_hunk(&state),
+        Some(CursorHunk::Exact(DiffSide::Unstaged))
+    ));
+
+    for key in ["i", "#", "Esc"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let waiting = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&waiting, "old opening").1, original);
+    assert_eq!(hit(&waiting, "#new opening").1, current);
+    assert_eq!(assert_fold_marker(&workbench, &waiting), fold);
+    assert!(workbench.git_cursor_hunk(&state).is_none());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_git_comparison();
+        if matches!(
+            workbench.git_cursor_hunk(&state),
+            Some(CursorHunk::Exact(DiffSide::Unstaged))
+        ) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edited comparison should finish"
+        );
+        std::thread::yield_now();
+    }
+    let updated = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&updated, "old opening").1, original);
+    assert_eq!(hit(&updated, "#new opening").1, current);
+    assert_eq!(assert_fold_marker(&workbench, &updated), fold);
+}
+
+#[test]
+fn inserting_a_line_above_the_project_diff_viewport_keeps_its_source_anchor() {
+    let (mut workbench, mut state) = show_folded_project_diff();
+    state.editor_options.scroll_lines = 6;
+    let pane = workbench.active_pane().unwrap();
+    let before = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &before,
+        MouseKind::ScrollDown,
+        "old opening",
+    );
+    let scrolled = workbench.render(&state, 100, 12).unwrap();
+    let anchor = hit(&scrolled, "context 03").1;
+    assert_eq!(anchor, 0);
+    assert!(scrolled.cursor.is_none());
+
+    workbench
+        .documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.replace_line_range(pane.view_id, 1..2, "new line\ninserted line\n".into())
+        })
+        .unwrap();
+    let waiting = workbench.render(&state, 100, 12).unwrap();
+    assert!(waiting.cursor.is_none());
+    assert_eq!(
+        workbench
+            .documents
+            .position(pane.buffer_id, pane.view_id)
+            .unwrap()
+            .0,
+        0
+    );
+
+    let updated = project_frame_with_deletion(&mut workbench, &state, "old closing");
+    assert_eq!(hit(&updated, "context 03").1, anchor);
+    assert!(updated.cursor.is_none());
+    assert_fold_marker(&workbench, &updated);
 }
 
 #[test]
@@ -1734,8 +1896,8 @@ fn a_project_diff_fold_remains_clickable_when_the_gutter_has_no_line_numbers() {
 fn project_diff_fold_keys_act_on_the_focused_fold_and_preserve_its_source_position() {
     let (mut workbench, state) = open_project_diff_for(&["review.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
-    let first: String = (1..=18).map(|line| format!("first {line:02}\n")).collect();
-    let second: String = (1..=18).map(|line| format!("second {line:02}\n")).collect();
+    let first = numbered_lines("first", 1..=18);
+    let second = numbered_lines("second", 1..=18);
     publish_project_file(
         &mut workbench,
         &state,
@@ -1785,9 +1947,7 @@ fn project_diff_fold_keys_act_on_the_focused_fold_and_preserve_its_source_positi
 fn project_diff_fold_all_keys_apply_to_files_loaded_after_the_command() {
     let (mut workbench, state) = open_project_diff_for(&["first.txt", "second.txt", "third.txt"]);
     let [first] = comparison_reads(&workbench).try_into().unwrap();
-    let context: String = (1..=18)
-        .map(|line| format!("context {line:02}\n"))
-        .collect();
+    let context = numbered_lines("context", 1..=18);
     publish_project_file(
         &mut workbench,
         &state,
@@ -1804,7 +1964,7 @@ fn project_diff_fold_all_keys_apply_to_files_loaded_after_the_command() {
     for key in ["z", "R"] {
         workbench.key(key, &state, 100).unwrap();
     }
-    let later: String = (1..=18).map(|line| format!("later {line:02}\n")).collect();
+    let later = numbered_lines("later", 1..=18);
     publish_project_file(
         &mut workbench,
         &state,
@@ -1843,7 +2003,7 @@ fn project_diff_fold_all_keys_apply_to_files_loaded_after_the_command() {
 }
 
 #[test]
-fn filtering_the_git_sidebar_keeps_the_active_project_diff_file() {
+fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests() {
     let mut registry = Registry::<()>::default();
     registry.mode("git-sidebar", "filter");
     registry.register_action(
@@ -1860,10 +2020,16 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file() {
         CommandImplementation::Native,
     );
     registry.binding("global", "prompt", &["Esc"], "prompt.cancel");
+    registry.register_action(
+        "prompt.submit",
+        "Submit prompt",
+        zess_plugin::CommandScope::focused(&["global"]),
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "prompt", &["Enter"], "prompt.submit");
     let (mut workbench, state) = browser();
     let wire = serde_json::to_value(registry.binding_catalog()).unwrap();
     workbench.set_catalog(serde_json::from_value(wire).unwrap());
-    let browser = workbench.pages.subscription().unwrap();
     command(&mut workbench, &state, "git.sidebar");
     let sidebar = workbench
         .git
@@ -1872,7 +2038,11 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file() {
         .pages
         .subscription()
         .unwrap();
-    let files = ["alpha.txt", "beta.txt"];
+    let files = [
+        "aaa/alpha.txt",
+        "client/src/beta.txt",
+        "other/client/src/beta.txt",
+    ];
     let generation = sidebar_generation(&workbench);
     publish_sidebar(
         &mut workbench,
@@ -1883,86 +2053,231 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file() {
         &files,
     );
     let [initial] = comparison_reads(&workbench).try_into().unwrap();
-    assert_eq!(initial.3.path, "alpha.txt");
+    assert_eq!(initial.3.path, "aaa/alpha.txt");
 
+    workbench.render(&state, 100, 18).unwrap();
+    workbench.pages.take_requests();
     workbench.key("/", &state, 100).unwrap();
-    workbench.paste("beta", &state).unwrap();
-    let filter_request = workbench
-        .pages
-        .take_requests()
-        .into_iter()
-        .find_map(|message| match message {
-            ClientMessage::Resource {
-                request:
-                    ResourceRequest::Update {
-                        subscription_id,
-                        input,
-                        event: ResourceEvent::FilterChanged,
-                    },
-            } => Some((subscription_id, input)),
-            _ => None,
-        })
-        .unwrap();
-    assert_ne!(filter_request.0, browser);
-    assert_eq!(filter_request.0, sidebar);
-    assert_eq!(filter_request.1.mode, "filter");
-    assert_eq!(filter_request.1.filter.unwrap().text, "beta");
-    let targets = files.map(|path| json!({"path": path, "original_path": null}));
-    workbench
-        .apply_resource(
-            ResourceUpdate {
-                generation: filter_request.1.generation,
-                subscription_id: sidebar,
-                kind: ResourceUpdateKind::Page,
-                document_scoped: false,
-                cache: Default::default(),
-                metadata: None,
-                patch_revision: None,
-                document: None,
-                output: PluginOutput {
-                    display: Some(Display {
-                        status_data: json!({"targets": targets, "staged": [], "unstaged": targets}),
-                        rows: vec![DisplayRow {
-                            id: "file:beta.txt".into(),
-                            text: "beta.txt".into(),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    selection: Some(ItemSelection {
-                        primary: Some("file:beta.txt".into()),
-                        selected: vec!["file:beta.txt".into()],
-                        anchor: Some("file:beta.txt".into()),
-                    }),
-                    ..Default::default()
-                },
-            },
-            &state,
-        )
-        .unwrap();
+    workbench.paste("./client/src", &state).unwrap();
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
-        Some("file:beta.txt")
+        Some("file:client/src/beta.txt")
     );
-    assert!(comparison_reads(&workbench).is_empty());
+    assert!(workbench.pages.take_requests().is_empty());
     workbench.key("Esc", &state, 100).unwrap();
     assert!(!workbench.editor.prompt_active());
     let saved = workbench.git.as_ref().unwrap().pages.snapshot();
     assert_eq!(saved.stack.last().unwrap().mode, "normal");
-    let generation = sidebar_generation(&workbench);
-    publish_sidebar(
-        &mut workbench,
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:aaa/alpha.txt")
+    );
+    assert!(workbench.pages.take_requests().is_empty());
+
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste("./client/src", &state).unwrap();
+    workbench.key("Enter", &state, 100).unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:client/src/beta.txt")
+    );
+    assert!(workbench.pages.take_requests().is_empty());
+}
+
+#[test]
+fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
+    use zess_git::{GitLineCountPhase, GitWorktreeUpdate, LineStats};
+
+    let (mut workbench, state) = browser();
+    command(&mut workbench, &state, "git.sidebar");
+    let sidebar = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let sidebar_generation = sidebar_generation(&workbench);
+    let mut untracked = git_worktree_snapshot(
         &state,
+        &["new.txt", "other.txt"],
+        &[],
+        &["new.txt", "other.txt"],
+    );
+    untracked.entries[0].status = zess_git::WorktreeEntryStatus::Untracked;
+    untracked.line_counts = GitLineCountPhase::Pending;
+    let publish = |workbench: &mut Workbench, subscription_id, generation, snapshot| {
+        let metadata = git_file_metadata(workbench, subscription_id);
+        workbench
+            .apply_resource(
+                ResourceUpdate {
+                    subscription_id,
+                    generation,
+                    kind: ResourceUpdateKind::Page,
+                    document_scoped: false,
+                    cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                    metadata: Some(metadata),
+                    patch_revision: None,
+                    document: None,
+                    output: PluginOutput {
+                        display: Some(Display::default()),
+                        git_worktree: Some(snapshot),
+                        ..Default::default()
+                    },
+                },
+                &state,
+            )
+            .unwrap();
+    };
+    publish(
+        &mut workbench,
         sidebar,
-        generation,
-        DiffSide::Unstaged,
-        &files,
+        sidebar_generation,
+        GitWorktreeUpdate::Snapshot(untracked.clone()),
+    );
+
+    let mut added = git_worktree_snapshot(
+        &state,
+        &["new.txt", "other.txt"],
+        &["new.txt"],
+        &["other.txt"],
+    );
+    added.entries[0].status = zess_git::WorktreeEntryStatus::Tracked {
+        index: zess_git::TrackedChange::Added,
+        worktree: zess_git::TrackedChange::Unmodified,
+    };
+    added.line_counts = GitLineCountPhase::Pending;
+    let changes = workbench.pages.subscription().unwrap();
+    let stage_delta = added.delta_from(&untracked).unwrap();
+    assert_eq!(stage_delta.upserted.len(), 1);
+    publish(
+        &mut workbench,
+        changes,
+        0,
+        GitWorktreeUpdate::Delta(stage_delta.clone()),
+    );
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Delta(stage_delta),
+    );
+
+    let mut old_counts = untracked.clone();
+    old_counts.line_counts = GitLineCountPhase::Complete;
+    old_counts.entries[0].line_stats = Some(LineStats {
+        additions: 99,
+        deletions: 0,
+    });
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Delta(old_counts.delta_from(&untracked).unwrap()),
+    );
+    let git = workbench.git.as_ref().unwrap();
+    assert!(
+        git.pages
+            .git_sidebar_selection_has_changes(DiffSide::Staged)
+    );
+    assert!(
+        !git.pages
+            .git_sidebar_selection_has_changes(DiffSide::Unstaged)
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    let (_, row) = hit(&frame, "new.txt");
+    assert!(
+        frame.rows[usize::from(row)]
+            .spans
+            .iter()
+            .any(|span| span.text == "A")
+    );
+    assert!(
+        !frame.rows[usize::from(row)]
+            .spans
+            .iter()
+            .any(|span| span.text == "+99")
+    );
+    hit(&frame, "other.txt");
+    let recoveries = |workbench: &Workbench| {
+        workbench
+            .pages
+            .take_requests()
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::Resource {
+                    request: ResourceRequest::GitWorktree { subscription_id },
+                } => Some(subscription_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(recoveries(&workbench).is_empty());
+
+    let mut counted = added.clone();
+    counted.line_counts = GitLineCountPhase::Complete;
+    counted.entries[0].line_stats = Some(LineStats {
+        additions: 7,
+        deletions: 0,
+    });
+    publish(
+        &mut workbench,
+        changes,
+        0,
+        GitWorktreeUpdate::Delta(counted.delta_from(&added).unwrap()),
+    );
+
+    comparison_reads(&workbench);
+    let mut same_status = counted.clone();
+    same_status.scan = zess_git::GitStatusRevision::next();
+    let mut rewritten = same_status.delta_from(&counted).unwrap();
+    assert!(rewritten.upserted.is_empty());
+    rewritten.changed_comparisons.push("new.txt".into());
+    publish(
+        &mut workbench,
+        changes,
+        0,
+        GitWorktreeUpdate::Delta(rewritten.clone()),
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(read.3.path, "new.txt");
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Delta(rewritten),
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+
+    let predecessor = git_worktree_snapshot(&state, &["other.txt"], &[], &["other.txt"]);
+    let latest = git_worktree_snapshot(&state, &["other.txt"], &["other.txt"], &[]);
+    let gap = latest.delta_from(&predecessor).unwrap();
+    for _ in 0..2 {
+        publish(
+            &mut workbench,
+            sidebar,
+            sidebar_generation,
+            GitWorktreeUpdate::Delta(gap.clone()),
+        );
+    }
+    assert_eq!(recoveries(&workbench), [sidebar]);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:new.txt")
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    hit(&frame, "new.txt");
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Snapshot(latest),
     );
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
-        Some("file:alpha.txt")
+        Some("file:other.txt")
     );
-    assert!(comparison_reads(&workbench).is_empty());
+    assert!(recoveries(&workbench).is_empty());
 }
 
 #[test]
@@ -2671,9 +2986,10 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
         &["a.rs", "binary.dat", "z.rs"],
     );
     let [first] = comparison_reads(&workbench).try_into().unwrap();
-    let context = (1..=26)
-        .map(|line| format!("context {line}\n"))
-        .collect::<String>();
+    let mut context = String::new();
+    for line in 1..=26 {
+        writeln!(context, "context {line}").unwrap();
+    }
     publish_project_file(
         &mut workbench,
         &state,
@@ -2871,41 +3187,27 @@ fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
                 kind: ResourceUpdateKind::Page,
                 document_scoped: false,
                 cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                metadata: None,
+                metadata: Some(zess_protocol::resource::PageMetadata {
+                    view_id: 1,
+                    buffer_id: 1,
+                    options: json!({"git-view": "tree"}),
+                    cache_policy: zess_plugin::PageCachePolicy::GitFiles(
+                        zess_plugin::GitFilePage::Sidebar,
+                    ),
+                    item_filter_domain: zess_plugin::ItemFilterDomain::default(),
+                }),
                 patch_revision: None,
                 document: None,
                 output: PluginOutput {
-                    display: Some(Display {
-                        status_data: json!({
-                            "staged": [],
-                            "targets": [
-                                {"path": "a/alpha.txt", "original_path": null},
-                                {"path": "z/beta.txt", "original_path": null},
-                            ],
-                            "unstaged": [
-                                {"path": "a/alpha.txt", "original_path": null},
-                                {"path": "z/beta.txt", "original_path": null},
-                            ],
-                        }),
-                        rows: [
-                            ("directory:a", "▾ a", 0),
-                            ("file:a/alpha.txt", "alpha.txt", 1),
-                            ("directory:z", "▸ z", 0),
-                        ]
-                        .map(|(id, text, depth)| DisplayRow {
-                            id: id.into(),
-                            text: text.into(),
-                            depth,
-                            ..DisplayRow::default()
-                        })
-                        .into(),
-                        ..Display::default()
-                    }),
-                    selection: Some(ItemSelection {
-                        primary: Some("file:a/alpha.txt".into()),
-                        selected: vec!["file:a/alpha.txt".into()],
-                        anchor: Some("file:a/alpha.txt".into()),
-                    }),
+                    display: Some(Display::default()),
+                    git_worktree: Some(zess_git::GitWorktreeUpdate::Snapshot(
+                        git_worktree_snapshot(
+                            &state,
+                            &["a/alpha.txt", "z/beta.txt"],
+                            &[],
+                            &["a/alpha.txt", "z/beta.txt"],
+                        ),
+                    )),
                     ..PluginOutput::default()
                 },
             },
@@ -2935,6 +3237,14 @@ fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
     );
 
     command(&mut workbench, &state, "data.move-down");
+    assert!(
+        workbench
+            .git
+            .as_mut()
+            .unwrap()
+            .pages
+            .git_tree_command("git.sidebar.left")
+    );
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("directory:z")
@@ -2967,6 +3277,71 @@ fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
             request: ResourceRequest::Update { input, event: ResourceEvent::Select { .. }, .. },
         } if input.selection.primary.as_deref() == Some("file:z/beta.txt")
     )));
+}
+
+#[test]
+fn removing_the_top_project_diff_file_keeps_the_active_file_cursor() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "alpha old\n",
+        "alpha live\n",
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        8,
+        "heading\nbeta old\nending\n",
+        "heading\nbeta live\nending\n",
+    );
+    let before = project_frame_with_deletion(&mut workbench, &state, "beta old");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    mouse(
+        &mut workbench,
+        &state,
+        &before,
+        MouseKind::Press,
+        "beta live",
+    );
+    let pane = workbench.active_pane().unwrap();
+    assert_eq!(pane.buffer_id, 8);
+    let position = workbench
+        .documents
+        .position(pane.buffer_id, pane.view_id)
+        .unwrap();
+    assert_eq!(position.0, 1);
+
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["beta.txt"],
+    );
+    workbench.poll_git_comparison();
+    let after = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(workbench.active_pane(), Some(pane));
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some(position)
+    );
+    assert_eq!(hit(&after, "beta live").1, after.cursor.unwrap().1);
 }
 
 #[test]
@@ -3054,7 +3429,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     let unstaged_row = hit(&frame, "new unstaged line").1;
     let overlap_row = hit(&frame, "reverted line").1;
     assert!(staged_row < unstaged_row && unstaged_row < overlap_row);
-    for (row, marker) in [(staged_row, "S"), (unstaged_row, "U"), (overlap_row, "*")] {
+    for (row, marker) in [(staged_row, "○"), (unstaged_row, "●"), (overlap_row, "◐")] {
         assert!(
             frame.rows[usize::from(row)]
                 .spans
@@ -3225,6 +3600,66 @@ fn staging_the_active_file_preserves_its_caret_and_the_other_comparisons() {
 }
 
 #[test]
+fn an_updated_git_status_keeps_the_project_diffs_unsaved_worktree_text() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &unstaged, 7, "base\n", "on disk\n");
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "on disk");
+    command(&mut workbench, &state, "text.insert");
+    workbench.paste("unsaved ", &state).unwrap();
+    command(&mut workbench, &state, "text.escape");
+    assert_eq!(workbench.documents.modified(7), Some(true));
+
+    let generation = sidebar_generation(&workbench);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        unstaged.0,
+        generation,
+        &["note.txt"],
+        &["note.txt"],
+        &[],
+        &[],
+    );
+    let git = workbench.git.as_ref().unwrap();
+    assert!(
+        git.pages
+            .git_sidebar_selection_has_changes(DiffSide::Staged)
+    );
+    assert!(
+        !git.pages
+            .git_sidebar_selection_has_changes(DiffSide::Unstaged)
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    hit(&frame, "unsaved on disk");
+
+    let generation = sidebar_generation(&workbench);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        unstaged.0,
+        generation,
+        &[],
+        &[],
+        &[],
+        &[],
+    );
+    assert!(
+        workbench
+            .git
+            .as_ref()
+            .unwrap()
+            .pages
+            .primary_item()
+            .is_none()
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    hit(&frame, "unsaved on disk");
+}
+
+#[test]
 fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     let pane = DocumentPane {
         view_id: 1,
@@ -3297,7 +3732,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while workbench
         .git_gutter_lines(pane, &state)
-        .and_then(|(changes, version)| changes.line_mark(version, 2, 0))
+        .and_then(|changes| changes.line_mark(2, 0))
         .is_none()
     {
         assert!(
@@ -3314,10 +3749,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
             *subscription,
             generation,
             ResourceUpdateKind::Page,
-            vec![HostRequest::Action {
-                name: "git.refresh-gutter".into(),
-                argument: Value::Null,
-            }],
+            vec![HostRequest::RefreshGitGutter],
             None,
         );
     };
@@ -3399,6 +3831,14 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     );
     let [earlier] = comparison_reads(&workbench).try_into().unwrap();
     let written = index_snapshot(&target.path, "written", "staged\n");
+    let stage_base = git_worktree_snapshot(&state, &[&target.path], &[], &[&target.path]);
+    let stage_after = git_worktree_snapshot(&state, &[&target.path], &[&target.path], &[]);
+    assert!(
+        workbench
+            .pages
+            .publish_git_worktree(stage_after.clone())
+            .is_some()
+    );
     workbench
         .apply_document(
             DocumentEvent::Staged {
@@ -3407,6 +3847,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
                 version: *version,
                 index: written.index.clone(),
                 text: written.text.clone(),
+                git_worktree: Ok(git_stage_update(stage_after, Some(&stage_base))),
             },
             &state,
         )
@@ -3424,10 +3865,45 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
 
     command(&mut workbench, &state, "git-sidebar.focus-editor");
     command(&mut workbench, &state, "diff.apply-selection");
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            version,
+            sequence,
+            request,
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected a new stage request using the written Index baseline");
+    };
+    assert_eq!(
+        (*buffer_id, &request.index),
+        (pane.buffer_id, &written.index)
+    );
+
+    let replayed = git_worktree_snapshot(&state, &[&target.path], &[&target.path], &[]);
+    let latest = git_worktree_snapshot(&state, &[&target.path], &[&target.path], &[]);
+    assert!(workbench.pages.publish_git_worktree(latest).is_some());
+    let obsolete = index_snapshot(&target.path, "obsolete", "older stage\n");
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id: *buffer_id,
+                sequence: *sequence,
+                version: *version,
+                index: obsolete.index,
+                text: obsolete.text,
+                git_worktree: Ok(git_stage_update(replayed, None)),
+            },
+            &state,
+        )
+        .unwrap();
+
+    command(&mut workbench, &state, "diff.apply-selection");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
-        [DocumentRequest::Stage { buffer_id, request, .. }]
-            if *buffer_id == pane.buffer_id && request.index == written.index
+        [DocumentRequest::Stage { request, .. }] if request.index == written.index
     ));
 }
 
@@ -3517,10 +3993,7 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
         other.0,
         other.1,
         ResourceUpdateKind::Page,
-        vec![HostRequest::Action {
-            name: "git.refresh-gutter".into(),
-            argument: Value::Null,
-        }],
+        vec![HostRequest::RefreshGitGutter],
         None,
     );
     let [active] = comparison_reads(&workbench).try_into().unwrap();
@@ -3555,25 +4028,24 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
             _ => None,
         })
         .unwrap();
-    let action = |workbench: &mut Workbench, generation, name: &str, argument| {
+    let action = |workbench: &mut Workbench, generation, request| {
         publish_git_update(
             workbench,
             &state,
             subscription,
             generation,
             ResourceUpdateKind::Page,
-            vec![HostRequest::Action {
-                name: name.into(),
-                argument,
-            }],
+            vec![request],
             None,
         );
     };
     action(
         &mut workbench,
         generation,
-        "git.open-comparison",
-        json!({ "side": "unstaged", "path": "a" }),
+        HostRequest::Action {
+            name: "git.open-comparison".into(),
+            argument: json!({ "side": "unstaged", "path": "a" }),
+        },
     );
     let [initial] = comparison_reads(&workbench).try_into().unwrap();
     let first_comparison = || GitComparison::Unstaged {
@@ -3586,16 +4058,17 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
     action(
         &mut workbench,
         initial.1,
-        "git.refresh-comparison",
-        Value::Null,
+        HostRequest::RefreshGitComparisons { paths: None },
     );
     let [refresh] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(refresh.3, initial.3);
     action(
         &mut workbench,
         refresh.1,
-        "git.open-comparison",
-        json!({ "side": "staged", "path": "b", "original_path": "b-old" }),
+        HostRequest::Action {
+            name: "git.open-comparison".into(),
+            argument: json!({ "side": "staged", "path": "b", "original_path": "b-old" }),
+        },
     );
     let [selection] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(
@@ -3605,8 +4078,7 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
     action(
         &mut workbench,
         selection.1,
-        "git.refresh-comparison",
-        Value::Null,
+        HostRequest::RefreshGitComparisons { paths: None },
     );
     publish_comparison(&mut workbench, &state, &refresh, 9, first_comparison());
     assert!(comparison_reads(&workbench).is_empty());
@@ -3641,6 +4113,113 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
         }
     );
     assert!(workbench.active_git_comparison());
+}
+
+fn standalone_staged_comparison(text: &str) -> (Workbench, SessionSnapshot) {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    command(&mut workbench, &state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_git_update(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        ResourceUpdateKind::Page,
+        vec![HostRequest::Action {
+            name: "git.open-comparison".into(),
+            argument: json!({ "side": "staged", "path": "note.txt" }),
+        }],
+        None,
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &read, 8, "before\n", text);
+    (workbench, state)
+}
+
+#[test]
+fn a_staged_comparison_uses_hollow_gutter_marks_in_both_layouts() {
+    let (mut workbench, state) = standalone_staged_comparison("after\n");
+    let split = project_frame_with_deletion(&mut workbench, &state, "before");
+    let unified = workbench.render(&state, 20, 12).unwrap();
+    for frame in [&split, &unified] {
+        for (source, role) in [("before", "deleted"), ("after", "added")] {
+            let (_, row) = hit(frame, source);
+            assert!(
+                frame.rows[usize::from(row)]
+                    .spans
+                    .iter()
+                    .any(|span| { span.text == "○" && span.style == role })
+            );
+        }
+    }
+}
+
+#[test]
+fn refreshing_an_unrelated_file_does_not_accept_an_invalidated_comparison() {
+    let (mut workbench, state) = standalone_staged_comparison("initial contents\n");
+    workbench.refresh_git_comparison();
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    workbench.invalidate_git_sidebar_comparison(Some(&["note.txt".into()]));
+    workbench.invalidate_git_sidebar_comparison(Some(&["other.txt".into()]));
+
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &refresh,
+        9,
+        GitComparison::Staged {
+            target: refresh.3.clone(),
+            baseline: "before\n".into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    let [replacement] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(replacement.3, refresh.3);
+}
+
+#[test]
+fn refreshing_a_staged_comparison_restores_the_current_document_view() {
+    let text = "first long line\nsecond long line\nthird long line\n";
+    let (mut workbench, state) = standalone_staged_comparison(text);
+    let pane = workbench.active_pane().unwrap();
+    let position = zess_protocol::workspace_view::DocumentViewState {
+        ranges: vec![zess_protocol::TextRange {
+            anchor: 18,
+            head: 27,
+        }],
+        primary: 0,
+        mode: "select".into(),
+        scroll: 1,
+        horizontal_scroll: 4,
+    };
+    workbench
+        .documents
+        .restore_view(pane.buffer_id, pane.view_id, &position)
+        .unwrap();
+
+    workbench.refresh_git_comparison();
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &refresh, 9, "before\n", text);
+
+    let pane = workbench.active_pane().unwrap();
+    assert_eq!(pane.buffer_id, 9);
+    assert_eq!(
+        workbench.documents.view_state(pane.buffer_id, pane.view_id),
+        Some(position)
+    );
 }
 
 #[test]
@@ -3796,18 +4375,31 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
     ));
     assert!(workbench.documents.requests().is_empty());
     assert!(workbench.documents.text(7).unwrap().text().contains('Y'));
-    workbench
-        .apply_document(
-            DocumentEvent::Staged {
-                buffer_id: 7,
-                sequence: 3,
-                version: 20,
-                index,
-                text: "Xworking\n".into(),
-            },
-            &state,
-        )
-        .unwrap();
+    let stage_base = git_worktree_snapshot(&state, &["note.txt"], &[], &["note.txt"]);
+    assert!(
+        workbench
+            .pages
+            .publish_git_worktree(stage_base.clone())
+            .is_some()
+    );
+    let receipt = DocumentEvent::Staged {
+        buffer_id: 7,
+        sequence: 3,
+        version: 20,
+        index,
+        text: "Xworking\n".into(),
+        git_worktree: Ok(git_stage_update(
+            git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &[]),
+            Some(&stage_base),
+        )),
+    };
+    workbench.apply_document(receipt.clone(), &state).unwrap();
+    assert!(
+        workbench
+            .apply_document(receipt, &state)
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Edit { buffer_id: 7, sequence: 4, base_version: 20, changes, .. }]
@@ -3999,6 +4591,20 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     command(&mut workbench, &state, "git-diff.focus-other-side");
     let focused = workbench.render(&state, 100, 18).unwrap();
     assert_eq!(focused.cursor.map(|(_, row)| row), Some(before_row));
+    for (on_screen, key, copied) in [
+        ("moved only", "s", "removed"),
+        ("moved only", "l", "note.txt:4:3"),
+        ("after", "l", "note.txt:2:2"),
+        ("after", "p", "note.txt"),
+    ] {
+        mouse(&mut workbench, &state, &frame, MouseKind::Press, on_screen);
+        assert!(workbench.key("ctrl-y", &state, 100).unwrap().is_empty());
+        let effects = workbench.key(key, &state, 100).unwrap();
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ClipboardWrite { primary: false, text } if text == copied
+        )));
+    }
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "before");
     for key in ["v", "l", "l", "space"] {
         workbench.key(key, &state, 100).unwrap();
@@ -4465,9 +5071,11 @@ fn a_mapped_change_selects_the_original_patch_rows_in_block_and_line_modes() {
 fn clicking_a_scrolled_external_preview_focuses_the_clicked_file() {
     let (mut workbench, state) = browser();
     let output = |label| {
-        (0..8)
-            .map(|row| format!("\x1b[31m{label} rendered {row:02}\x1b[0m\n"))
-            .collect::<String>()
+        let mut text = String::new();
+        for row in 0..8 {
+            writeln!(text, "\x1b[31m{label} rendered {row:02}\x1b[0m").unwrap();
+        }
+        text
     };
     let first = output("first file");
     let second = output("second file");

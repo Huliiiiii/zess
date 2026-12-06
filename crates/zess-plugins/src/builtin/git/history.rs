@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{fmt::Write, time::Instant};
 
 use anyhow::{Context, Result, bail};
 use zess_git::{Commit, CommitFileList, LineStats};
@@ -171,9 +171,8 @@ impl HistoryPreview {
                             } else {
                                 "files"
                             };
-                            summary
-                                .text
-                                .push_str(&format!(", {} binary {label}", counts.unknown_files));
+                            write!(summary.text, ", {} binary {label}", counts.unknown_files)
+                                .expect("the binary file count should format into a String");
                         }
                     }
                     let mut summary_rows = vec![summary];

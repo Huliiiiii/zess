@@ -34,7 +34,7 @@ mod diagnostics;
 pub mod diff;
 mod source;
 pub use diagnostics::DiagnosticDirection;
-pub use source::SourceLine;
+pub use source::{SourceCopyCommand, SourceLine};
 pub use zess_protocol::editor_events::Cursor;
 
 mod document;

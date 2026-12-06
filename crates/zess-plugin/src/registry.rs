@@ -9,12 +9,28 @@ use serde_json::Value;
 use crate::{
     BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle,
     CommandCatalog, CommandImplementation, EditorOptions, HostRequest, IdentityRegistry, Keymap,
-    ModeId, PluginRegistrar,
+    ModeId, OUTLINE, OutlineAction, PluginRegistrar,
 };
+
+const OUTLINE_SYMBOLS: &str = "text.symbols";
+const OUTLINE_SYMBOL_EVENTS: &[&str] = &[
+    "init",
+    "refresh",
+    "render",
+    "open",
+    "view_cloned",
+    "view_entered",
+    "mode_changed",
+    "toggle",
+    "fold",
+    "unfold",
+    "filter_changed",
+];
 
 #[derive(Clone)]
 pub enum BufferBackend<H> {
     External(H),
+    Outline(H),
     Native(BufferPluginHandle),
 }
 
@@ -79,8 +95,35 @@ impl<H> Registry<H> {
     }
 
     pub fn register_buffer(&mut self, kind: &str, backend: BufferBackend<H>) {
+        self.catalog_revision += 1;
         self.buffers
             .insert(self.identities.intern_buffer_kind(kind), backend);
+    }
+
+    pub fn register_builtin_outline(&mut self, handler: H) {
+        self.register_buffer(OUTLINE, BufferBackend::Outline(handler));
+        self.register_context(
+            OUTLINE,
+            OUTLINE_SYMBOLS,
+            OUTLINE_SYMBOL_EVENTS
+                .iter()
+                .map(|event| (*event).to_owned())
+                .collect(),
+        );
+        self.register_command(
+            OUTLINE,
+            "Open outline buffer",
+            crate::CommandScope::Focused {
+                scopes: vec!["text".into()],
+                surface: Some(crate::CommandSurface::Workspace),
+            },
+            CommandImplementation::OpenOutline,
+        );
+    }
+
+    pub fn register_event(&mut self, name: String, handler: H) {
+        self.catalog_revision += 1;
+        self.events.insert(name, handler);
     }
 
     pub fn buffer_backend(&self, kind: &str) -> Option<&BufferBackend<H>> {
@@ -126,17 +169,57 @@ impl<H> Registry<H> {
             .any(|candidate| candidate == kind)
     }
 
+    fn client_outline(&self) -> bool {
+        let Some(kind) = self.identities.buffer_kind(OUTLINE) else {
+            return false;
+        };
+        matches!(self.buffers.get(&kind), Some(BufferBackend::Outline(_)))
+            && !self.events.contains_key("input")
+            && !self.events.contains_key("selection-changed")
+            && self
+                .contexts
+                .get(&kind)
+                .and_then(|fields| fields.iter().find(|field| field.field == OUTLINE_SYMBOLS))
+                .is_some_and(|field| {
+                    field.events.is_empty()
+                        || OUTLINE_SYMBOL_EVENTS
+                            .iter()
+                            .all(|event| field.events.iter().any(|candidate| candidate == event))
+                })
+            && !self.catalog.iter().any(|command| {
+                let scopes = match &command.scope {
+                    crate::CommandScope::Focused { scopes, .. }
+                    | crate::CommandScope::Buffer(scopes) => scopes,
+                    crate::CommandScope::Workspace => return false,
+                };
+                scopes.iter().any(|scope| scope == OUTLINE)
+                    && match self.commands.get(&command.id) {
+                        Some(CommandImplementation::External(_)) => true,
+                        Some(CommandImplementation::BufferEvent { kind, event }) => {
+                            kind != OUTLINE || OutlineAction::from_event(event).is_none()
+                        }
+                        _ => false,
+                    }
+            })
+    }
+
     pub fn binding_catalog(&self) -> BindingCatalog {
+        let client_outline = self.client_outline();
         let implementations = self
             .commands
             .iter()
             .map(|(name, command)| {
                 let implementation = match command {
                     CommandImplementation::Native => BindingCommand::Native,
+                    CommandImplementation::OpenOutline if client_outline => {
+                        BindingCommand::OpenOutline
+                    }
+                    CommandImplementation::OpenOutline | CommandImplementation::External(_) => {
+                        BindingCommand::Script
+                    }
                     CommandImplementation::Request(request) => {
                         BindingCommand::Request(request.clone())
                     }
-                    CommandImplementation::External(_) => BindingCommand::Script,
                     CommandImplementation::BufferEvent { kind, event } => {
                         BindingCommand::BufferEvent {
                             kind: kind.clone(),
@@ -208,6 +291,7 @@ impl<H> Registry<H> {
     }
 
     pub fn register_context(&mut self, kind: &str, field: &str, events: Vec<String>) {
+        self.catalog_revision += 1;
         let fields = self
             .contexts
             .entry(self.identities.intern_buffer_kind(kind))

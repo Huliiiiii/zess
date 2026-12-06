@@ -182,6 +182,7 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
     publish(&mut pages, id, 0, &a, Some(diff("a", "A")), Some(10), false);
     let mut initial = rows(id, 0, &["file:a", "file:b", "file:c"]);
     initial.metadata = Some(PageMetadata {
+        item_filter_domain: zess_plugin::ItemFilterDomain::default(),
         cache_policy: zess_plugin::PageCachePolicy::Rows,
         view_id: 12,
         buffer_id: 7,
@@ -629,4 +630,59 @@ fn invalidating_the_displayed_revision_revokes_its_patch() {
     assert!(pages.command("diff.apply-selection", 1));
     assert!(pages.take_actions().is_empty());
     assert!(rendered(&mut pages).contains("NEW-WORKTREE"));
+}
+
+#[test]
+fn a_focused_stale_preview_stops_receiving_text_operations() {
+    let mut pages = Pages::default();
+    pages.resize(100, 24);
+    pages.command("git", 1);
+    let subscription = pages.subscription().unwrap();
+    let original = preview_entry(&pages, "file:a", 1);
+    publish(
+        &mut pages,
+        subscription,
+        0,
+        &original,
+        Some(diff("a", "A")),
+        Some(10),
+        true,
+    );
+    assert!(pages.command("diff.toggle-text", 1));
+    assert_eq!(pages.scope(), Some("diff-text"));
+    assert!(pages.preview_text().is_some());
+    let original_slot = pages.event_slot().unwrap().to_owned();
+
+    let mut update = rows(subscription, 0, &["file:a", "file:b"]);
+    update.output.selection = Some(ItemSelection {
+        primary: Some("file:b".into()),
+        selected: vec!["file:b".into()],
+        anchor: Some("file:b".into()),
+    });
+    pages.apply(update);
+    let mut frame = Frame {
+        width: 100,
+        height: 24,
+        ..Frame::default()
+    };
+    let mut statuslines = Statuslines::default();
+    statuslines.begin_frame(Instant::now() + std::time::Duration::from_millis(250));
+    assert!(pages.render(&mut frame, None, &mut statuslines, true));
+    assert!(frame.cursor.is_none());
+    assert!(pages.event_slot().is_none());
+    assert!(pages.preview_text().is_none());
+    assert!(pages.text_command("text.yank-to-clipboard", 1).is_none());
+    assert!(pages.paste("discarded").is_none());
+
+    let next = preview_entry(&pages, "file:b", 2);
+    publish(
+        &mut pages,
+        subscription,
+        0,
+        &next,
+        Some(diff("b", "B")),
+        Some(11),
+        false,
+    );
+    assert_eq!(pages.event_slot(), Some(original_slot.as_str()));
 }

@@ -50,11 +50,13 @@ fn line_insertion_preserves_crlf_when_saved() {
     ] {
         let fixture = Fixture::new();
         let path = fixture.write("source.txt", "first\r\nsecond\r\n");
-        let mut session = fixture.session(&[path.clone()]);
+        let mut session = fixture.session(std::slice::from_ref(&path));
         for command in commands {
-            session.execute_command(command, Value::Null).unwrap();
+            session.execute_command(command, &Value::Null).unwrap();
         }
-        session.execute_command("text.escape", Value::Null).unwrap();
+        session
+            .execute_command("text.escape", &Value::Null)
+            .unwrap();
         session.command("w").unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), expected, "{commands:?}");
     }

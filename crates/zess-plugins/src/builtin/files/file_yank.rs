@@ -25,7 +25,7 @@ impl Fixture {
     }
 
     fn plugin(&self) -> (Files, PluginInput) {
-        let services = Rc::new(RefCell::new(NativeServices::new(self.0.clone()).unwrap()));
+        let services = Rc::new(RefCell::new(NativeServices::new(&self.0).unwrap()));
         let mut plugin = Files::new(services);
         let input = PluginInput {
             buffer_id: 1,
@@ -36,6 +36,8 @@ impl Fixture {
             event: "render".into(),
             argument: serde_json::Value::Null,
             query: None,
+            query_changes: None,
+            resource_argument: None,
             options: serde_json::Value::Null,
             mode: zess_plugin::ModeId::NORMAL,
             selection: ItemSelection::default(),
@@ -47,7 +49,7 @@ impl Fixture {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let output = plugin.update(&input).unwrap();
-            if !output.display.unwrap().rows.is_empty() {
+            if output.workspace_files.unwrap().entries.contains_key("") {
                 return (plugin, input);
             }
             assert!(Instant::now() < deadline);

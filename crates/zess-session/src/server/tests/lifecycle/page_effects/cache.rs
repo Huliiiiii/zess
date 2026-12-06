@@ -89,7 +89,7 @@ fn file_directory_command(name: &str, generation: u64, path: &str) -> CommandAct
 
 impl Client {
     fn cache_interest(&mut self, entries: Vec<PageCacheEntry>) {
-        self.send(ClientMessage::Resource {
+        self.send(&ClientMessage::Resource {
             request: ResourceRequest::CacheInterest { entries },
         });
     }
@@ -101,7 +101,7 @@ impl Client {
         primary: &str,
         argument: serde_json::Value,
     ) {
-        self.send(ClientMessage::Resource {
+        self.send(&ClientMessage::Resource {
             request: ResourceRequest::Subscribe {
                 subscription_id: 1,
                 page_id,
@@ -116,7 +116,7 @@ impl Client {
     }
 
     fn select_cached_page(&mut self, generation: u64, primary: &str) {
-        self.send(select(generation, primary));
+        self.send(&select(generation, primary));
     }
 
     fn cached_projection(
@@ -396,7 +396,7 @@ fn commit_projections_reuse_the_previously_selected_preview() {
             .unwrap();
         assert_eq!(selected.entry, reused.entry);
         assert!(reused.data.is_none());
-        client.send(ClientMessage::Resource {
+        client.send(&ClientMessage::Resource {
             request: ResourceRequest::Discard { page_id },
         });
     }
@@ -458,7 +458,7 @@ fn releasing_a_page_retains_only_observations_with_client_interest() {
         .unwrap()
         .entry;
 
-    client.send(ClientMessage::Resource {
+    client.send(&ClientMessage::Resource {
         request: ResourceRequest::Release { subscription_id: 1 },
     });
     loop {
@@ -511,9 +511,11 @@ fn files_directory_reuse_is_scoped_to_the_connection() {
             .data
             .as_ref()
             .unwrap()
-            .rows
+            .entries
+            .as_ref()
+            .unwrap()
             .iter()
-            .any(|row| row.row.id == "folder/original.txt")
+            .any(|entry| entry.path == "folder/original.txt")
     );
     client.cache_interest(vec![root.entry.clone(), child.entry.clone()]);
     client.command(2, file_directory_command("files.left", 2, "folder"));
@@ -550,14 +552,18 @@ fn files_directory_reuse_is_scoped_to_the_connection() {
                 .data
                 .as_ref()
                 .unwrap()
-                .rows
+                .entries
+                .as_ref()
+                .unwrap()
                 .iter()
-                .any(|row| row.row.id == "folder/offline.txt")
+                .any(|entry| entry.path == "folder/offline.txt")
     }));
 }
 
 #[test]
-fn a_worktree_edit_republishes_only_file_directories_with_changed_decorations() {
+fn a_worktree_edit_updates_file_badges_without_republishing_directory_contents() {
+    use zess_plugin::FileBadge;
+
     let server = Server::start("keep");
     git(&server, &["init", "--quiet"]);
     for name in ["folder", "other"] {
@@ -585,53 +591,32 @@ fn a_worktree_edit_republishes_only_file_directories_with_changed_decorations() 
                 .as_ref()
                 .is_some_and(|display| !display.loading)
     });
-    let sibling = baseline
+    let previous_entries = baseline
         .cache
         .directories
         .iter()
-        .find(|entry| directory(&entry.entry, "other"))
-        .unwrap()
-        .entry
-        .clone();
-    client.cache_interest(
-        baseline
-            .cache
-            .directories
-            .into_iter()
-            .map(|entry| entry.entry)
-            .collect(),
-    );
+        .map(|entry| entry.entry.clone())
+        .collect::<Vec<_>>();
+    client.cache_interest(previous_entries.clone());
 
     fs::write(server.root.join("folder/tracked.txt"), "edited\n").unwrap();
-    let modified = |entry: &zess_protocol::resource::CachedDirectory, path| {
-        entry.data.as_ref().is_some_and(|data| {
-            data.rows.iter().any(|row| {
-                row.row.id == path
-                    && row
-                        .row
-                        .cells
-                        .iter()
-                        .flat_map(|cell| &cell.spans)
-                        .any(|span| span.text == "M")
-            })
-        })
-    };
     let update = client.cached_projection(2, |update| {
         update
-            .cache
-            .directories
-            .iter()
-            .any(|entry| directory(&entry.entry, "") && modified(entry, "folder"))
+            .output
+            .workspace_files
+            .as_ref()
+            .and_then(|files| files.badges.as_ref())
+            .is_some_and(|badges| {
+                badges.get("folder/tracked.txt", false) == Some(FileBadge::Modified)
+            })
     });
-    assert!(update.cache.directories.iter().any(|entry| directory(&entry.entry, "folder") && modified(entry, "folder/tracked.txt")));
-    let unchanged = update
-        .cache
-        .directories
-        .iter()
-        .find(|entry| directory(&entry.entry, "other"))
-        .unwrap();
-    assert_eq!(unchanged.entry, sibling);
-    assert!(unchanged.data.is_none());
+    let badges = update.output.workspace_files.unwrap().badges.unwrap();
+    assert_eq!(badges.get("folder", true), Some(FileBadge::Modified));
+    assert_eq!(badges.get("other", true), None);
+    assert_eq!(update.cache.directories.len(), previous_entries.len());
+    assert!(update.cache.directories.iter().all(|directory| {
+        previous_entries.contains(&directory.entry) && directory.data.is_none()
+    }));
 }
 
 #[test]
@@ -661,16 +646,18 @@ fn an_unfocused_attachment_pauses_passive_projections_until_it_regains_focus() {
     let old_preview = open_files(&mut client);
     open_files(&mut other);
 
-    client.send(ClientMessage::TerminalFocus {
+    client.send(&ClientMessage::TerminalFocus {
         generation: 1,
         focused: false,
     });
-    client.send(ClientMessage::TerminalFocus {
+    client.send(&ClientMessage::TerminalFocus {
         generation: 1,
         focused: true,
     });
     let buffer_id = snapshot.buffers[0].id;
-    client.send(ClientMessage::Document(DocumentRequest::Read { buffer_id }));
+    client.send(&ClientMessage::Document(DocumentRequest::Read {
+        buffer_id,
+    }));
     loop {
         if let ServerMessage::Document(DocumentEvent::Snapshot(document)) =
             receive(&mut client.reader)
@@ -712,7 +699,7 @@ fn an_unfocused_attachment_pauses_passive_projections_until_it_regains_focus() {
         }
     }
 
-    client.send(ClientMessage::TerminalFocus {
+    client.send(&ClientMessage::TerminalFocus {
         generation: 2,
         focused: true,
     });
@@ -733,7 +720,9 @@ fn an_unfocused_attachment_pauses_passive_projections_until_it_regains_focus() {
 }
 
 #[test]
-fn an_index_change_invalidates_a_closed_file_directory() {
+fn an_index_change_keeps_a_closed_directory_listing_reusable() {
+    use zess_plugin::FileBadge;
+
     let server = Server::start("keep");
     git(&server, &["init", "--quiet"]);
     let folder = server.root.join("folder");
@@ -764,21 +753,26 @@ fn an_index_change_invalidates_a_closed_file_directory() {
         .find(|entry| directory(&entry.entry, "folder"))
         .unwrap();
     let entry = child.entry;
+    let data = child.data.unwrap();
     assert!(
-        child
-            .data
+        data.entries
             .unwrap()
-            .rows
             .iter()
-            .all(|row| row.row.cells.is_empty())
+            .any(|entry| entry.path == "folder/new.txt")
     );
     client.cache_interest(vec![entry.clone()]);
     client.command(2, file_directory_command("files.left", 2, "folder"));
     client.cached_projection(2, |update| update.cache.directories.len() == 1);
 
     git(&server, &["add", "folder/new.txt"]);
-    client.wait_for_cache_change(&entry);
-    client.cache_interest(Vec::new());
+    client.cached_projection(2, |update| {
+        update
+            .output
+            .workspace_files
+            .as_ref()
+            .and_then(|files| files.badges.as_ref())
+            .is_some_and(|badges| badges.get("folder/new.txt", false) == Some(FileBadge::Added))
+    });
     client.command(3, file_directory_command("files.right", 3, "folder"));
     let changed = client
         .cached_projection(3, settled_directories)
@@ -787,14 +781,6 @@ fn an_index_change_invalidates_a_closed_file_directory() {
         .into_iter()
         .find(|published| directory(&published.entry, "folder"))
         .unwrap();
-    assert_ne!(entry.revision, changed.entry.revision);
-    assert!(changed.data.unwrap().rows.iter().any(|row| {
-        row.row.id == "folder/new.txt"
-            && row
-                .row
-                .cells
-                .iter()
-                .flat_map(|cell| &cell.spans)
-                .any(|span| span.text == "A")
-    }));
+    assert_eq!(entry, changed.entry);
+    assert!(changed.data.is_none());
 }

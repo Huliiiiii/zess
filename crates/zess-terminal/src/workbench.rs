@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use zess_filter::QueryKind;
 use zess_git::DiffSide;
 use zess_plugin::{
-    BindingCatalog, CommandCount, HostRequest, KeyScopeId, ModeId, Navigation, PreviewArea,
+    BindingCatalog, CommandCount, HostRequest, KeyScopeId, ModeId, Navigation, OUTLINE, PreviewArea,
 };
 #[cfg(test)]
 use zess_protocol::resource::PageFilter;
@@ -21,13 +21,18 @@ use zess_protocol::{
         WorkspaceView,
     },
 };
-use zess_text::{ClipboardRead, DiagnosticDirection, TextCommand, TextEffect, TextPromptKind};
+use zess_text::{
+    ClipboardRead, DiagnosticDirection, SourceCopyCommand, TextCommand, TextEffect, TextPromptKind,
+};
 use zess_ui::{MouseEvent, MouseKind};
 
 use crate::{
     documents::{DocumentUpdate, Documents},
-    editor::{ClientEditor, ClientInput, KeyContext, PromptEvent, filter::FilterEdit},
-    pages::{PageMouseHit, Pages, live_diff::BASELINE_VIEW},
+    editor::{ClientEditor, ClientInput, KeyContext, PromptEvent, filter::FilterTarget},
+    pages::{
+        GitWorktreeChange, GitWorktreeChanges, PageMouseHit, Pages, StageWorktreePublication,
+        live_diff::BASELINE_VIEW,
+    },
 };
 
 mod events;
@@ -47,6 +52,9 @@ mod tests;
 
 pub(super) enum Effect {
     Command(CommandAction),
+    ReloadDocument {
+        buffer_id: u64,
+    },
     OpenDocument {
         view_id: u64,
         path: Option<String>,
@@ -91,8 +99,7 @@ impl From<DocumentPane> for TextTarget {
 enum PromptTarget {
     Text(TextTarget, TextPromptKind),
     Filter {
-        page: (PageId, u64),
-        edit: FilterEdit,
+        page: (PageId, Option<u64>),
     },
     WorkspaceSearch,
     Page {
@@ -186,6 +193,12 @@ pub(super) fn page_count_digit(name: &str) -> Option<u8> {
 
 impl Workbench {
     pub(super) fn set_catalog(&mut self, catalog: BindingCatalog) {
+        if self.pages.configure_outline(&catalog) {
+            self.pages.reconcile_outline_backend();
+            for pages in self.other_pages.values_mut() {
+                pages.reconcile_outline_backend();
+            }
+        }
         self.editor
             .set_catalog(catalog, self.pages.identities().clone());
     }
@@ -279,7 +292,7 @@ impl Workbench {
         }
     }
 
-    fn focused_filter_list(&self) -> Option<(PageId, u64)> {
+    fn focused_filter_list(&self) -> Option<(PageId, Option<u64>)> {
         if self.draft.is_some() || self.editor.help_focused() {
             return None;
         }
@@ -1058,6 +1071,7 @@ impl Workbench {
         self.documents.reconnect();
         self.pages.clear_cache();
         self.close_filter_prompt();
+        self.refresh_git_file_views();
         if matches!(
             self.prompt,
             Some(PromptTarget::Page {
@@ -1085,9 +1099,12 @@ impl Workbench {
     pub(super) fn poll_syntax(&mut self) -> bool {
         let mut changed = self.documents.poll_syntax()
             | self.pages.poll_syntax()
+            | self.pages.poll_outline(&mut self.documents)
             | self.pages.poll_live_diff(&self.documents);
         for pages in self.other_pages.values_mut() {
-            changed |= pages.poll_syntax() | pages.poll_live_diff(&self.documents);
+            changed |= pages.poll_syntax()
+                | pages.poll_outline(&mut self.documents)
+                | pages.poll_live_diff(&self.documents);
         }
         changed |= self.poll_git_comparison();
         changed |= self.poll_git_gutter();
@@ -1108,8 +1125,38 @@ impl Workbench {
         } = self.documents.receive(event);
         let mut effects = notice.map(Effect::Notice).into_iter().collect::<Vec<_>>();
         effects.extend(error.map(Effect::Error));
-        if let Some((buffer, baseline)) = staged {
-            self.update_git_comparison(buffer, baseline, state);
+        if let Some(staged) = staged {
+            let path = git_gutter::file_path(state, staged.buffer_id);
+            let publication = match staged.git_worktree {
+                Ok(update) => self.pages.receive_git_stage(update, path.as_deref()),
+                Err(error) => {
+                    effects.push(Effect::Error(error));
+                    StageWorktreePublication::Current {
+                        changes: GitWorktreeChanges::default(),
+                        comparison_already_invalidated: false,
+                    }
+                }
+            };
+            self.request_git_worktree_recovery();
+            match publication {
+                StageWorktreePublication::Current {
+                    changes,
+                    comparison_already_invalidated,
+                } => {
+                    self.apply_git_worktree_changes(&changes);
+                    self.update_git_comparison(
+                        staged.buffer_id,
+                        &staged.baseline,
+                        state,
+                        !comparison_already_invalidated,
+                    );
+                }
+                StageWorktreePublication::Revalidate(changes) => {
+                    self.apply_git_worktree_changes(&changes);
+                    self.revalidate_git_document_comparison(staged.buffer_id, state);
+                }
+            }
+            self.refresh_open_git_project(state);
         }
         if let Some(buffer) = stage_failed {
             for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
@@ -1123,6 +1170,7 @@ impl Workbench {
                 self.refresh_git_gutter();
             }
         }
+        self.prune_saved_git_worktree_comparisons(state);
         for ((buffer, view), position) in std::mem::take(&mut self.positions) {
             if self.documents.contains(buffer) {
                 if let Err(error) = self.documents.restore_deferred_view(buffer, view, position) {
@@ -1262,7 +1310,7 @@ impl Workbench {
             self.editor.open_prompt(
                 kind.prompt_label().into(),
                 String::new(),
-                vec!["global".into()],
+                &["global".into()],
                 None,
             );
         }
@@ -1298,12 +1346,12 @@ impl Workbench {
         event: PromptEvent,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
-    ) -> Result<()> {
+    ) {
         let Some(target) = &self.prompt else {
-            return Ok(());
+            return;
         };
         if self.submitted_prompt.is_some() {
-            return Ok(());
+            return;
         }
         let text = self.editor.prompt_text().to_owned();
         let query = self.editor.query_kind().unwrap_or_default();
@@ -1325,35 +1373,35 @@ impl Workbench {
                 match result {
                     None => {
                         self.reconcile_text_prompt(state);
-                        return Ok(());
+                        return;
                     }
                     Some(Ok(effect)) => self.text_effect(target, effect, effects),
                     Some(Err(error)) => {
                         self.editor.set_prompt_error(error.to_string());
-                        return Ok(());
+                        return;
                     }
                 }
             }
-            PromptTarget::Filter { page, ref edit } => {
+            PromptTarget::Filter { page } => {
                 if self.focused_filter_list() != Some(page) {
                     self.close_filter_prompt();
-                    return Ok(());
+                    return;
                 }
                 let pages = if self.git_sidebar_focused() {
                     &mut self.git.as_mut().unwrap().pages
                 } else {
                     &mut self.pages
                 };
-                if self.editor.filter_prompt_event(edit, pages, event) {
+                if self.editor.filter_prompt_event(pages, event) {
                     self.prompt = None;
                 }
-                return Ok(());
+                return;
             }
             PromptTarget::WorkspaceSearch => {
                 if matches!(event, PromptEvent::Submit) && !text.is_empty() {
                     if let Err(error) = zess_filter::Filter::compile_smart_regex(&text) {
                         self.editor.set_prompt_error(error.to_string());
-                        return Ok(());
+                        return;
                     }
                     self.pages.open("workspace-search", json!({"pattern":text}));
                 }
@@ -1385,13 +1433,13 @@ impl Workbench {
             self.editor.reset_input();
             self.prompt = None;
         }
-        Ok(())
     }
 
     fn plugin_prompt(
         &mut self,
         purpose: String,
         text: String,
+        mode: zess_plugin::MiniBufferMode,
         key_scope: Option<String>,
         confirmation: Option<String>,
     ) {
@@ -1401,7 +1449,7 @@ impl Workbench {
             scopes.push(scope);
         }
         self.pages.focus_changed();
-        let query = (purpose == "find").then_some(QueryKind::Plain);
+        let query = mode.initial_query();
         let label = if query.is_some() {
             purpose.clone()
         } else if purpose == "diff-search"
@@ -1411,7 +1459,7 @@ impl Workbench {
         } else {
             format!("{purpose}: ")
         };
-        self.editor.open_prompt(label, text, scopes, query);
+        self.editor.open_prompt(label, text, &scopes, query);
         self.prompt = Some(PromptTarget::Page {
             purpose,
             confirmation,
@@ -1431,6 +1479,49 @@ impl Workbench {
         Ok(effects)
     }
 
+    fn copy_source(
+        &mut self,
+        command: SourceCopyCommand,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<()> {
+        ensure!(
+            self.draft.is_none() && !self.git_sidebar_focused(),
+            "Copying source information requires a text buffer"
+        );
+        let git_path = if self.active_git_comparison() {
+            Some(
+                self.git_file_reference_path()
+                    .context("Wait for the Git comparison to finish")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        if let Some((text, pane)) = self.active_git_baseline_mut() {
+            let effect = text.copy_source(BASELINE_VIEW, command, git_path.as_deref())?;
+            self.text_effect(TextTarget::GitBaseline(pane), effect, effects);
+        } else {
+            let pane = self
+                .active_document(state)
+                .context("Copying source information requires a text buffer")?;
+            let effect = self.documents.edit(pane.buffer_id, pane.view_id, |text| {
+                let document_path = text.path().and_then(std::path::Path::to_str);
+                let relative_path = git_path.or_else(|| {
+                    let path = document_path?;
+                    let workspace = &state.workspace_root;
+                    if workspace.is_empty() {
+                        return None;
+                    }
+                    presentation::relative_title(path, workspace).map(str::to_owned)
+                });
+                text.copy_source(pane.view_id, command, relative_path.as_deref())
+            })?;
+            self.text_effect(pane, effect, effects);
+        }
+        Ok(())
+    }
+
     fn host_request(
         &mut self,
         request: HostRequest,
@@ -1445,10 +1536,11 @@ impl Workbench {
             HostRequest::MiniBuffer {
                 purpose,
                 text,
+                mode,
                 key_scope,
                 confirmation,
             } if self.pages.subscription().is_some() => {
-                self.plugin_prompt(purpose, text, key_scope, confirmation)
+                self.plugin_prompt(purpose, text, mode, key_scope, confirmation);
             }
             HostRequest::Layer {
                 purpose,
@@ -1484,8 +1576,10 @@ impl Workbench {
             request => {
                 if !self.pages.request(&request, 1) {
                     let mut target = self.target(state, register)?;
-                    if let HostRequest::BufferEvent { kind, event, .. } = &request {
-                        self.pages.prepare_files_command(&mut target, kind, event);
+                    if let HostRequest::BufferEvent { kind, event, .. } = &request
+                        && self.pages.prepare_files_command(&mut target, kind, event)
+                    {
+                        return Ok(());
                     }
                     effects.push(Effect::Command(CommandAction::Request { target, request }));
                 }
@@ -1583,6 +1677,7 @@ impl Workbench {
         if let Some(git) = &mut self.git {
             effects.extend(git.pages.take_actions().into_iter().map(Effect::Command));
         }
+        self.request_git_worktree_recovery();
         self.reconcile_filter_prompt();
         Ok(())
     }
@@ -1747,7 +1842,10 @@ impl Workbench {
         }
         let subscription_id = update.subscription_id;
         if self.git_gutter_subscription(subscription_id) {
-            self.apply_git_gutter_update(update, state);
+            let changes = self.apply_git_gutter_update(update, state);
+            if self.apply_git_worktree_changes(&changes) {
+                self.refresh_open_git_project(state);
+            }
             return Ok(effects);
         }
         if self.git_sidebar_subscription(subscription_id) {
@@ -1762,15 +1860,13 @@ impl Workbench {
                 };
                 self.complete_git_comparison(outcome, state, &mut effects);
             } else {
+                self.apply_git_worktree_changes(&publication.git_worktree_changes);
                 for request in publication.requests {
                     match request {
                         HostRequest::Action { name, argument } if name == "git.open-comparison" => {
                             self.git_open_from_sidebar(argument)?;
                         }
-                        HostRequest::Action { name, argument }
-                            if name == "git.refresh-comparison" =>
-                        {
-                            let paths = serde_json::from_value::<Vec<String>>(argument).ok();
+                        HostRequest::RefreshGitComparisons { paths } => {
                             self.invalidate_git_sidebar_comparison(paths.as_deref());
                         }
                         HostRequest::Message { text } => effects.push(Effect::Notice(text)),
@@ -1791,12 +1887,23 @@ impl Workbench {
             Some(view) => self.other_pages.get_mut(&view).unwrap().apply(update),
             None => self.pages.apply(update),
         };
+        let git_changed = self.apply_git_worktree_changes(&publication.git_worktree_changes);
         if searching_diff && self.pages.diff_search_kind().is_none() {
             self.prompt = None;
             self.editor.close_external_prompt();
         }
         for request in publication.requests {
-            self.page_publication_request(subscription_id, request, state, &mut effects)?;
+            match request {
+                HostRequest::RefreshGitComparisons { paths } => {
+                    self.invalidate_git_sidebar_comparison(paths.as_deref());
+                }
+                request => {
+                    self.page_publication_request(subscription_id, request, state, &mut effects)?;
+                }
+            }
+        }
+        if git_changed {
+            self.update_git_project(state);
         }
         if let Some(document) = publication.document
             && !self.page_document_opened(subscription_id, &document, state)?
@@ -1846,9 +1953,9 @@ impl Workbench {
             self.close_filter_prompt();
             self.cancel_git_project_hunk_jump();
             self.page_count.clear();
-            let edit = FilterEdit::begin(self.focused_pages_mut());
-            self.editor.open_filter_prompt(&edit);
-            self.prompt = Some(PromptTarget::Filter { page, edit });
+            let query = self.focused_pages_mut().begin_filter();
+            self.editor.open_filter_prompt(query);
+            self.prompt = Some(PromptTarget::Filter { page });
             return Ok(());
         }
         if name == "data.filter" && (self.pages.scope().is_some() || self.git_sidebar_focused()) {
@@ -1856,6 +1963,9 @@ impl Workbench {
         }
         if self.git_native_command(name, state, effects)? {
             return Ok(());
+        }
+        if let Some(command) = SourceCopyCommand::from_command(name) {
+            return self.copy_source(command, state, effects);
         }
         if matches!(name, "session.manager.open" | "session-manager") {
             effects.push(Effect::OpenSessionManager);
@@ -1867,7 +1977,7 @@ impl Workbench {
             self.editor.open_prompt(
                 "workspace search:".into(),
                 String::new(),
-                vec!["global".into(), "minibuffer".into()],
+                &["global".into(), "minibuffer".into()],
                 None,
             );
             return Ok(());
@@ -1963,11 +2073,6 @@ impl Workbench {
             .get("argument")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if name == "exit"
-            && let Some(notice) = self.leave_notice(state)
-        {
-            anyhow::bail!("{notice}");
-        }
         match name {
             "text.goto-file" => {
                 let source = self.active_pane().context("no active document pane")?;
@@ -2028,18 +2133,13 @@ impl Workbench {
                     path: (name == "open").then(|| arg.trim().to_owned()),
                 });
             }
-            "reload" if let Some(pane) = doc => {
+            "reload" => {
+                let pane = doc.context("reload requires a file buffer")?;
                 if !self.documents.is_reloading(pane.buffer_id) {
                     self.documents.queue_reload(pane.buffer_id)?;
-                    effects.push(Effect::Command(CommandAction::Request {
-                        target: CommandTarget::Document {
-                            buffer_id: pane.buffer_id,
-                        },
-                        request: HostRequest::Action {
-                            name: name.into(),
-                            argument,
-                        },
-                    }));
+                    effects.push(Effect::ReloadDocument {
+                        buffer_id: pane.buffer_id,
+                    });
                 }
             }
             "write" | "write-quit" if doc.is_some() => {
@@ -2121,8 +2221,22 @@ impl Workbench {
                 let pane = doc.context("no document is active")?;
                 self.documents.resolve(pane.buffer_id, keep_local)?;
             }
+            "exit" => {
+                if let Some(notice) = self.leave_notice(state) {
+                    anyhow::bail!("{notice}");
+                }
+                effects.push(Effect::Command(CommandAction::StopSession {
+                    target: self.view_target(state)?,
+                }));
+            }
+            "theme" if !arg.trim().is_empty() => {
+                effects.push(Effect::Command(CommandAction::SetTheme {
+                    target: self.view_target(state)?,
+                    name: arg.trim().into(),
+                }));
+            }
             _ => {
-                let target = if matches!(name, "exit" | "theme") {
+                let target = if name == "theme" {
                     self.view_target(state)?
                 } else {
                     self.target(state, None)?
@@ -2151,17 +2265,48 @@ impl Workbench {
         } else {
             name
         };
-        let binding = self
+        let catalog = self
             .editor
             .catalog()
-            .and_then(|catalog| catalog.implementation(&name))
+            .with_context(|| format!("unknown command: {name}"))?;
+        let binding = catalog
+            .implementation(&name)
             .cloned()
             .with_context(|| format!("unknown command: {name}"))?;
+        if matches!(binding, BindingCommand::OpenOutline)
+            && self.pages.can_open_client_outline()
+            && self.draft.is_none()
+            && self.page_document.is_none()
+            && self.pages.scope().is_none()
+            && let Some(pane) = self.active_document(state)
+            && is_document(state, pane.buffer_id)
+            && self
+                .documents
+                .text(pane.buffer_id)
+                .is_some_and(zess_text::TextBuffer::has_outline)
+        {
+            self.pages.set_source_buffer(Some(pane.buffer_id));
+            self.pages.open(OUTLINE, argument);
+            self.pages.poll_outline(&mut self.documents);
+            return Ok(());
+        }
+        self.pages.poll_outline(&mut self.documents);
         let native = match &binding {
             BindingCommand::Native => Some(name.as_str()),
             BindingCommand::Request(HostRequest::Action { name, .. }) => Some(name.as_str()),
             _ => None,
         };
+        let git_tree = if self.git_sidebar_focused() {
+            self.git.as_mut().unwrap().pages.git_tree_command(&name)
+        } else {
+            self.pages.git_tree_command(&name)
+        };
+        if git_tree {
+            if self.git_sidebar_focused() {
+                self.jump_git_project(state);
+            }
+            return Ok(());
+        }
         let register = match native {
             Some(name) if name == "data.select-register" || page_count_digit(name).is_some() => {
                 None
@@ -2193,12 +2338,16 @@ impl Workbench {
             {
                 Ok(())
             }
-            BindingCommand::BufferEvent { .. } | BindingCommand::Script => {
+            BindingCommand::BufferEvent { .. }
+            | BindingCommand::OpenOutline
+            | BindingCommand::Script => {
                 let mut target = self.target(state, register)?;
                 if matches!(target, CommandTarget::Page { .. })
                     && let BindingCommand::BufferEvent { kind, event } = &binding
                 {
-                    self.pages.prepare_files_command(&mut target, kind, event);
+                    if self.pages.prepare_files_command(&mut target, kind, event) {
+                        return Ok(());
+                    }
                     self.pages.allow_preview_focus(kind, event);
                 }
                 effects.push(Effect::Command(CommandAction::Invoke {
@@ -2303,7 +2452,7 @@ impl Workbench {
                 self.cancel_active_command(state);
             }
             ClientInput::Consumed | ClientInput::CancelledKeySequence => {}
-            ClientInput::Prompt(event) => self.notify_prompt(event, state, &mut effects)?,
+            ClientInput::Prompt(event) => self.notify_prompt(event, state, &mut effects),
             ClientInput::Command { name, argument } => {
                 let name = if !command_prompt_was_active
                     && name == "git"
@@ -2388,7 +2537,7 @@ impl Workbench {
         }
         if self.editor.paste(text) {
             if self.editor.external_prompt() {
-                self.notify_prompt(PromptEvent::Changed, state, &mut effects)?;
+                self.notify_prompt(PromptEvent::Changed, state, &mut effects);
             }
         } else if self.layer_paste(text, &mut effects)? {
             return Ok(effects);

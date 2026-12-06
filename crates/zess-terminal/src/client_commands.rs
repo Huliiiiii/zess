@@ -10,22 +10,6 @@ use zess_protocol::{
 
 use super::{ClientConnection, ClientUiState, Connection, RemoteStateCache, workbench};
 
-pub(super) fn requested_theme(action: &CommandAction) -> Option<&str> {
-    let CommandAction::Request {
-        request: HostRequest::Action { name, argument },
-        ..
-    } = action
-    else {
-        return None;
-    };
-    if name != "theme" {
-        return None;
-    }
-    argument["argument"]
-        .as_str()
-        .filter(|name| !name.is_empty())
-}
-
 pub(super) enum OperationCompletion {
     None,
     Theme,
@@ -56,7 +40,7 @@ pub(super) enum OperationCompletion {
 impl OperationCompletion {
     pub(super) fn for_action(action: &CommandAction) -> Self {
         match action {
-            action if requested_theme(action).is_some() => Self::Theme,
+            CommandAction::SetTheme { .. } => Self::Theme,
             CommandAction::PagePrompt {
                 subscription_id,
                 purpose,
@@ -77,12 +61,6 @@ impl OperationCompletion {
                 buffer_id: *buffer_id,
             },
             CommandAction::GotoDefinition { .. } => Self::Definition,
-            CommandAction::Request {
-                target: CommandTarget::Document { buffer_id },
-                request: HostRequest::Action { name, .. },
-            } if name == "reload" => Self::Reload {
-                buffer_id: *buffer_id,
-            },
             _ => Self::None,
         }
     }
@@ -121,8 +99,12 @@ impl OperationCompletion {
 
 struct QueuedCommand {
     interaction: u64,
-    action: CommandAction,
-    completion: OperationCompletion,
+    action: QueuedAction,
+}
+
+enum QueuedAction {
+    Command(CommandAction, OperationCompletion),
+    Reload(u64),
 }
 
 enum CommandScope {
@@ -133,28 +115,28 @@ enum CommandScope {
 
 impl QueuedCommand {
     fn scope(&self) -> CommandScope {
-        match &self.action {
-            CommandAction::ClientExit { .. }
-            | CommandAction::Command { .. }
-            | CommandAction::CommandLine { .. }
-            | CommandAction::Paste { .. } => CommandScope::Workspace,
-            CommandAction::Request {
-                request: HostRequest::Action { name, .. },
-                ..
-            } if name == "exit" => CommandScope::Workspace,
+        let action = match &self.action {
+            QueuedAction::Command(action, _) => action,
+            QueuedAction::Reload(buffer_id) => return CommandScope::Document(*buffer_id),
+        };
+        match action {
+            CommandAction::ClientExit { .. } | CommandAction::StopSession { .. } => {
+                CommandScope::Workspace
+            }
             CommandAction::Request {
                 request: HostRequest::Action { name, .. },
                 ..
             } if matches!(name.as_str(), "open" | "new" | "config-reload" | "buffers") => {
                 CommandScope::Independent
             }
-            CommandAction::Invoke { target, .. } | CommandAction::Request { target, .. } => {
-                match target {
-                    CommandTarget::View { buffer_id, .. }
-                    | CommandTarget::Document { buffer_id } => CommandScope::Document(*buffer_id),
-                    CommandTarget::Page { .. } => CommandScope::Independent,
+            CommandAction::Invoke { target, .. }
+            | CommandAction::Request { target, .. }
+            | CommandAction::SetTheme { target, .. } => match target {
+                CommandTarget::View { buffer_id, .. } | CommandTarget::Document { buffer_id } => {
+                    CommandScope::Document(*buffer_id)
                 }
-            }
+                CommandTarget::Page { .. } => CommandScope::Independent,
+            },
             CommandAction::Observe {
                 source: EventSource::View { buffer_id, .. },
                 ..
@@ -162,8 +144,8 @@ impl QueuedCommand {
             | CommandAction::CloseBuffer { buffer_id, .. }
             | CommandAction::ClosePageDocument { buffer_id, .. }
             | CommandAction::DiscardScratch { buffer_id, .. }
-            | CommandAction::GotoDefinition { buffer_id, .. }
-            | CommandAction::Save { buffer_id, .. } => CommandScope::Document(*buffer_id),
+            | CommandAction::ReloadDocument { buffer_id, .. }
+            | CommandAction::GotoDefinition { buffer_id, .. } => CommandScope::Document(*buffer_id),
             CommandAction::OpenComparisonSource {
                 source_buffer_id, ..
             } => CommandScope::Document(*source_buffer_id),
@@ -234,8 +216,14 @@ impl ClientCommands {
     pub(super) fn enqueue(&mut self, action: CommandAction, completion: OperationCompletion) {
         self.queued.push_back(QueuedCommand {
             interaction: self.interaction,
-            action,
-            completion,
+            action: QueuedAction::Command(action, completion),
+        });
+    }
+
+    pub(super) fn enqueue_reload(&mut self, buffer_id: u64) {
+        self.queued.push_back(QueuedCommand {
+            interaction: self.interaction,
+            action: QueuedAction::Reload(buffer_id),
         });
     }
 
@@ -332,8 +320,15 @@ impl ClientCommands {
                 {
                     waiting_for_workspace = true;
                 }
-                CommandScope::Document(buffer)
-                    if waiting_for_workspace || !workbench.documents.command_ready(buffer) => {}
+                CommandScope::Document(buffer) => {
+                    let ready = match &command.action {
+                        QueuedAction::Reload(_) => workbench.documents.reload_ready(buffer),
+                        QueuedAction::Command(..) => workbench.documents.command_ready(buffer),
+                    };
+                    if !waiting_for_workspace && ready {
+                        return self.queued.remove(index);
+                    }
+                }
                 _ => return self.queued.remove(index),
             }
         }
@@ -348,6 +343,19 @@ impl ClientCommands {
         ui: &mut ClientUiState,
     ) -> Result<()> {
         while let Some(command) = self.ready_command(workbench) {
+            let (action, completion) = match command.action {
+                QueuedAction::Command(action, completion) => (action, completion),
+                QueuedAction::Reload(buffer_id) => {
+                    match workbench.documents.reload_action(buffer_id) {
+                        Ok(action) => (action, OperationCompletion::Reload { buffer_id }),
+                        Err(error) => {
+                            workbench.documents.cancel_queued_reload(buffer_id);
+                            ui.show_error(zess_error::ErrorReport::capture(&error));
+                            continue;
+                        }
+                    }
+                }
+            };
             let sequence = self.next_request_id;
             self.next_request_id = sequence
                 .checked_add(1)
@@ -356,23 +364,21 @@ impl ClientCommands {
             let message = ClientMessage::Command {
                 request_id,
                 server_instance: server.clone(),
-                action: command.action,
+                action,
             };
             if framing::encode(&message)?.len() > MAX_INPUT_BYTES {
                 let reason = "Command exceeds the input byte limit";
-                command
-                    .completion
-                    .not_submitted(workbench, command.interaction, reason);
+                completion.not_submitted(workbench, command.interaction, reason);
                 ui.show_notice(reason);
                 continue;
             }
-            if let OperationCompletion::Reload { buffer_id } = &command.completion {
+            if let OperationCompletion::Reload { buffer_id } = &completion {
                 workbench.documents.reload_submitted(*buffer_id);
             }
             self.operations.insert(
                 request_id,
                 PendingOperation {
-                    completion: command.completion,
+                    completion,
                     interaction: command.interaction,
                 },
             );
@@ -385,7 +391,7 @@ impl ClientCommands {
         &self,
         active: &mut Connection,
         server: &ServerInstanceId,
-        after: ReplayAfter,
+        after: &ReplayAfter,
     ) -> Result<()> {
         for (request_id, operation) in &self.operations {
             if matches!(after, ReplayAfter::Attach)
@@ -397,6 +403,7 @@ impl ClientCommands {
                         | OperationCompletion::PageCommand
                         | OperationCompletion::Definition
                         | OperationCompletion::PagePrompt { .. }
+                        | OperationCompletion::Reload { .. }
                 )
             {
                 active.send(&ClientMessage::QueryOperation {
@@ -458,7 +465,11 @@ impl ClientCommands {
                 workbench.scratch_discard_result(buffer_id);
             }
             OperationCompletion::Reload { buffer_id } => {
-                workbench.documents.reload_result(buffer_id);
+                let version = match &outcome {
+                    CommandOutcome::DocumentReloaded { version, .. } => Some(*version),
+                    _ => None,
+                };
+                workbench.documents.reload_result(buffer_id, version);
             }
             OperationCompletion::PagePrompt {
                 subscription_id,
@@ -553,7 +564,9 @@ impl ClientCommands {
             zess_protocol::CommandOutcome::Message { message } => {
                 ui.show_notice(message);
             }
-            CommandOutcome::Status { status } => ui.show_status(status),
+            CommandOutcome::Status { status } | CommandOutcome::DocumentReloaded { status, .. } => {
+                ui.show_status(status);
+            }
             zess_protocol::CommandOutcome::Yanked { values, register } => {
                 effects.extend(workbench.yank(register, values)?);
                 ui.dirty = true;
@@ -601,7 +614,7 @@ impl ClientCommands {
                 workbench.scratch_discard_result(buffer_id);
             }
             OperationCompletion::Reload { buffer_id } => {
-                workbench.documents.reload_result(buffer_id);
+                workbench.documents.reload_result(buffer_id, None);
             }
             OperationCompletion::PagePrompt {
                 subscription_id,

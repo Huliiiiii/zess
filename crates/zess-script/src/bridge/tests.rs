@@ -82,6 +82,8 @@ fn script_queries_keep_the_kind_separate_from_literal_text() {
             preview_area: None,
             event: "filter_changed".into(),
             argument: serde_json::Value::Null,
+            query_changes: None,
+            resource_argument: None,
             query: Some(query),
             options: serde_json::Value::Null,
             mode: zess_plugin::ModeId::FILTER,

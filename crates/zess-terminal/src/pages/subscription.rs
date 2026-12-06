@@ -1,0 +1,368 @@
+use super::*;
+
+enum SourceNavigationTarget {
+    SelectedItem(Option<String>),
+    ExplicitComparison,
+}
+
+struct PendingSourceNavigation {
+    generation: u64,
+    fullscreen: bool,
+    target: SourceNavigationTarget,
+}
+
+pub(super) struct PageSubscription {
+    pub(super) id: u64,
+    // An active page gets a new transport ID after reconnect.
+    pub(super) first_id: u64,
+    pub(super) item_source_revision: Option<ItemSourceRevision>,
+    pub(super) patch_revision: Option<u64>,
+    generation: u64,
+    source_navigation: Option<PendingSourceNavigation>,
+    pub(super) filter_pending: bool,
+}
+
+pub(super) enum PageReply {
+    SourceNavigation,
+    Projection,
+    Effects,
+}
+
+impl PageSubscription {
+    const fn new(id: u64, first_id: u64) -> Self {
+        Self {
+            id,
+            first_id,
+            item_source_revision: None,
+            patch_revision: None,
+            generation: 0,
+            source_navigation: None,
+            filter_pending: false,
+        }
+    }
+
+    pub(super) const fn advance(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    fn record_update(
+        &mut self,
+        event: &ResourceEvent,
+        primary: Option<&str>,
+        preserve_source_navigation: bool,
+    ) {
+        if !matches!(event, ResourceEvent::Register) {
+            self.advance();
+        }
+        if matches!(event, ResourceEvent::FilterChanged) {
+            self.filter_pending = true;
+        }
+        let selected_item = || SourceNavigationTarget::SelectedItem(primary.map(str::to_owned));
+        let (fullscreen, target) = match event {
+            ResourceEvent::OpenSource { fullscreen, .. }
+            | ResourceEvent::CommitSource { fullscreen, .. } => (*fullscreen, selected_item()),
+            ResourceEvent::OpenLiveDiff { .. } => (false, selected_item()),
+            ResourceEvent::OpenGitComparison { .. } | ResourceEvent::OpenGitSymbol { .. } => {
+                (false, SourceNavigationTarget::ExplicitComparison)
+            }
+            _ => {
+                self.reconcile_source_navigation(primary);
+                if event.supersedes_source_navigation() && !preserve_source_navigation {
+                    self.cancel_source_navigation();
+                }
+                return;
+            }
+        };
+        self.source_navigation = Some(PendingSourceNavigation {
+            generation: self.generation,
+            fullscreen,
+            target,
+        });
+    }
+
+    pub(super) fn accept(
+        &mut self,
+        update: &ResourceUpdate,
+        primary: Option<&str>,
+    ) -> Option<PageReply> {
+        if self.id != update.subscription_id {
+            return None;
+        }
+        if matches!(
+            update.kind,
+            ResourceUpdateKind::SourceNavigation | ResourceUpdateKind::GitComparison(_)
+        ) {
+            let pending = self.source_navigation.as_ref()?;
+            if pending.generation != update.generation {
+                return None;
+            }
+            let pending = self.source_navigation.take()?;
+            return match pending.target {
+                SourceNavigationTarget::SelectedItem(item) if item.as_deref() != primary => None,
+                _ => Some(PageReply::SourceNavigation),
+            };
+        }
+        match update.generation.cmp(&self.generation) {
+            std::cmp::Ordering::Greater => None,
+            std::cmp::Ordering::Equal => Some(PageReply::Projection),
+            std::cmp::Ordering::Less => Some(PageReply::Effects),
+        }
+    }
+
+    pub(super) fn cancel_source_navigation(&mut self) {
+        self.source_navigation = None;
+    }
+
+    pub(super) fn reconcile_source_navigation(&mut self, primary: Option<&str>) {
+        if self.source_navigation.as_ref().is_some_and(|pending| {
+            matches!(&pending.target, SourceNavigationTarget::SelectedItem(item) if item.as_deref() != primary)
+        }) {
+            self.cancel_source_navigation();
+        }
+    }
+
+    pub(super) fn cancel_fullscreen_navigation(&mut self) {
+        if self
+            .source_navigation
+            .as_ref()
+            .is_some_and(|pending| pending.fullscreen)
+        {
+            self.source_navigation = None;
+        }
+    }
+}
+
+impl Page {
+    pub(super) fn generation(&self) -> u64 {
+        self.subscription
+            .as_ref()
+            .map_or(0, |subscription| subscription.generation)
+    }
+
+    pub(super) fn subscription_id(&self) -> Option<u64> {
+        self.subscription
+            .as_ref()
+            .map(|subscription| subscription.id)
+    }
+
+    pub(super) fn command_input(&self, register: Option<char>) -> PageCommandInput {
+        PageCommandInput {
+            generation: self.generation(),
+            selection: self.position.selection.clone(),
+            item_source_revision: self
+                .subscription
+                .as_ref()
+                .and_then(|subscription| subscription.item_source_revision),
+            register,
+        }
+    }
+
+    pub(super) fn command_target(&self, register: Option<char>) -> Option<CommandTarget> {
+        Some(CommandTarget::Page {
+            subscription_id: self.subscription_id()?,
+            input: self.command_input(register),
+        })
+    }
+
+    pub(super) fn input(&self, width: u16, height: u16, focused: bool) -> PageInput {
+        PageInput {
+            generation: self.generation(),
+            selection: self.verified_file_selection().clone(),
+            register: self.register,
+            mode: self.identities.mode_name(self.position.mode).to_string(),
+            filter: self.position.filter.clone(),
+            source_buffer: self.position.source_buffer,
+            width: if self.previews.snapshot().is_some() {
+                usize::from(width.saturating_sub(1)) / 2
+            } else {
+                usize::from(width)
+            },
+            active: focused && self.previews.scope().is_none(),
+            preview_width: usize::from(width) / 2,
+            preview_height: usize::from(height.saturating_sub(1)),
+        }
+    }
+
+    pub(super) fn update(
+        &mut self,
+        event: ResourceEvent,
+        width: u16,
+        height: u16,
+        focused: bool,
+    ) -> Option<ClientMessage> {
+        if let ResourceEvent::Select { navigation } = &event {
+            self.pending_filter_anchors = None;
+            self.preview_selection_pending();
+            if self.defer_file_selection(*navigation) {
+                if let Some(subscription) = &mut self.subscription {
+                    subscription.cancel_source_navigation();
+                }
+                return None;
+            }
+        }
+        let subscription = self.subscription.as_mut()?;
+        let subscription_id = subscription.id;
+        subscription.record_update(
+            &event,
+            self.position.selection.primary.as_deref(),
+            self.position.source.kind.as_str() == "git-sidebar",
+        );
+        if matches!(event, ResourceEvent::Resize)
+            && let PreviewFocus::Local(generation) | PreviewFocus::Requested(generation) =
+                &mut self.preview_focus
+            && *generation + 1 == subscription.generation
+        {
+            *generation = subscription.generation;
+        }
+        Some(ClientMessage::Resource {
+            request: ResourceRequest::Update {
+                subscription_id,
+                input: self.input(width, height, focused),
+                event,
+            },
+        })
+    }
+}
+
+impl Pages {
+    pub(super) fn subscribe(&mut self) {
+        if self.suspended {
+            return;
+        }
+        let Some(page) = self.stack.last_mut() else {
+            return;
+        };
+        page.prepare_outline(&self.transport.outline_backend.borrow());
+        if page.has_local_outline() || matches!(page.rows, PageRows::LocalItems) {
+            return;
+        }
+        page.live_diff_request = None;
+        page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
+        let subscription_id = allocate_id(&self.transport.subscription);
+        let first_id = page
+            .subscription
+            .as_ref()
+            .map_or(subscription_id, |previous| previous.first_id);
+        if let Some(previous) = &page.subscription {
+            self.transport
+                .git_worktree
+                .borrow_mut()
+                .release_recovery(previous.id);
+        }
+        page.subscription = Some(PageSubscription::new(subscription_id, first_id));
+        page.preview_focus = PreviewFocus::Automatic;
+        page.identity = None;
+        page.revalidate_file_rows();
+        page.preview_pending();
+        if let PageRows::WorkspaceSearch(search) = &mut page.rows {
+            search.resubscribe();
+        }
+        let request = if let PageRows::ProjectSymbols(project) = &page.rows {
+            page.display.loading = true;
+            project.request(subscription_id)
+        } else {
+            ResourceRequest::Subscribe {
+                subscription_id,
+                page_id: page.position.page_id,
+                clone_from: page.position.clone_from,
+                source: page.position.source.clone(),
+                input: page.input(self.width, self.height, !self.inactive),
+            }
+        };
+        self.transport
+            .requests
+            .borrow_mut()
+            .push(ClientMessage::Resource { request });
+    }
+
+    pub(crate) fn command_origin(&self) -> Option<(PageId, u64)> {
+        let page = self.stack.last()?;
+        Some((page.position.page_id, page.subscription.as_ref()?.first_id))
+    }
+
+    pub(crate) fn command_result_subscription(&self, page_id: PageId, origin: u64) -> Option<u64> {
+        let page = self.stack.last()?;
+        let subscription = page.subscription.as_ref()?;
+        (page.position.page_id == page_id
+            && (subscription.first_id..=subscription.id).contains(&origin))
+        .then_some(subscription.id)
+    }
+
+    pub(crate) fn reconnect(&mut self) {
+        self.abort_filter();
+        self.subscribe();
+    }
+
+    pub(super) fn release(&mut self, discard: bool) {
+        self.abort_filter();
+        if let Some(page) = self.stack.last_mut() {
+            if page.has_local_outline() {
+                return;
+            }
+            page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
+            let subscription = page.subscription.take();
+            if let Some(subscription) = &subscription {
+                self.transport
+                    .git_worktree
+                    .borrow_mut()
+                    .release_recovery(subscription.id);
+            }
+            if matches!(page.rows, PageRows::ProjectSymbols(_))
+                && let Some(subscription) = &subscription
+            {
+                self.transport.cancel_project_symbols(subscription.id);
+            }
+            let request = if discard && !matches!(page.rows, PageRows::ProjectSymbols(_)) {
+                self.transport
+                    .file_cache
+                    .borrow_mut()
+                    .forget_page(page.position.page_id);
+                ResourceRequest::Discard {
+                    page_id: page.position.page_id,
+                }
+            } else if let Some(subscription) = subscription {
+                ResourceRequest::Release {
+                    subscription_id: subscription.id,
+                }
+            } else {
+                return;
+            };
+            self.transport
+                .requests
+                .borrow_mut()
+                .push(ClientMessage::Resource { request });
+        }
+    }
+
+    pub(crate) fn discard(self) {
+        let mut cache = self.transport.file_cache.borrow_mut();
+        let requests = self
+            .stack
+            .iter()
+            .chain(&self.cached)
+            .chain(self.inactive_tabs.values().flatten())
+            .filter(|page| !page.has_local_outline())
+            .map(|page| {
+                let page_id = page.position.page_id;
+                cache.forget_page(page_id);
+                if let Some(subscription) = page.subscription_id() {
+                    self.transport
+                        .git_worktree
+                        .borrow_mut()
+                        .release_recovery(subscription);
+                }
+                let request = if matches!(page.rows, PageRows::ProjectSymbols(_))
+                    && let Some(subscription_id) = page.subscription_id()
+                {
+                    self.transport.cancel_project_symbols(subscription_id);
+                    ResourceRequest::Release { subscription_id }
+                } else {
+                    ResourceRequest::Discard { page_id }
+                };
+                ClientMessage::Resource { request }
+            })
+            .collect::<Vec<_>>();
+        self.transport.requests.borrow_mut().extend(requests);
+    }
+}

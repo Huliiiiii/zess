@@ -47,7 +47,7 @@ mod workspace_view;
 #[cfg(test)]
 mod tests;
 
-use client_commands::{ClientCommands, OperationCompletion, ReplayAfter, requested_theme};
+use client_commands::{ClientCommands, OperationCompletion, ReplayAfter};
 use client_connection::{
     AttachMetadata, AttachRequest, ClientConnection, ClientSnapshot, SnapshotSource, StateUpdate,
 };
@@ -326,8 +326,8 @@ fn run_sessions(
     let mut files = files;
     while let Some(next) = run_client(
         factory,
-        client_id(platform)?,
-        std::mem::take(&mut files),
+        &client_id(platform)?,
+        &std::mem::take(&mut files),
         terminal,
         clipboard,
         launcher,
@@ -856,8 +856,8 @@ impl EmbeddedSessionMenu {
 
 fn run_client<C: Clipboard>(
     factory: Box<dyn ConnectionFactory>,
-    client_id: String,
-    files: Vec<String>,
+    client_id: &str,
+    files: &[String],
     terminal: &mut impl TerminalIo,
     provider: &mut C,
     launcher: Option<&dyn SessionMenuLauncher>,
@@ -907,9 +907,9 @@ fn run_client<C: Clipboard>(
             &mut page,
             &mut ui,
             &wake,
-            AttachRequest {
-                client_id: &client_id,
-                files: &files,
+            &AttachRequest {
+                client_id,
+                files,
                 session: remote_state.as_ref().map(|state| &state.session_id),
                 size: (width, height),
             },
@@ -1002,7 +1002,7 @@ fn run_client<C: Clipboard>(
                             && let Some(active) = connection.attached_mut()
                         {
                             let server = &remote_state.as_ref().unwrap().server_instance;
-                            commands.query_outstanding(active, server, ReplayAfter::Resync)?;
+                            commands.query_outstanding(active, server, &ReplayAfter::Resync)?;
                         }
                         if ui
                             .notice
@@ -1014,7 +1014,8 @@ fn run_client<C: Clipboard>(
                         ui.dirty = true;
                         continue;
                     };
-                    let previous_epoch = workbench.pages.attach(epoch);
+                    let server = &remote_state.as_ref().unwrap().server_instance;
+                    let previous_epoch = workbench.pages.attach(epoch, server);
                     if reconnecting {
                         workbench.reconnect();
                     }
@@ -1056,7 +1057,7 @@ fn run_client<C: Clipboard>(
                     commands.query_outstanding(
                         active,
                         &remote.server_instance,
-                        ReplayAfter::Attach,
+                        &ReplayAfter::Attach,
                     )?;
                     active.send(&ClientMessage::Resize { width, height })?;
                     workbench.resize_pages(width, height);
@@ -1172,7 +1173,7 @@ fn run_client<C: Clipboard>(
                 workbench::Effect::Command(action) => {
                     let completion = OperationCompletion::for_action(&action);
                     if synchronized {
-                        if let Some(name) = requested_theme(&action) {
+                        if let CommandAction::SetTheme { name, .. } = &action {
                             workbench
                                 .editor
                                 .hold_theme_preview(commands.interaction(), name);
@@ -1182,6 +1183,14 @@ fn run_client<C: Clipboard>(
                         let reason = "Workspace unavailable; command was not submitted";
                         completion.not_submitted(&mut workbench, commands.interaction(), reason);
                         ui.show_notice(reason);
+                    }
+                }
+                workbench::Effect::ReloadDocument { buffer_id } => {
+                    if synchronized {
+                        commands.enqueue_reload(buffer_id);
+                    } else {
+                        workbench.documents.cancel_queued_reload(buffer_id);
+                        ui.show_notice("Workspace unavailable; command was not submitted");
                     }
                 }
                 workbench::Effect::OpenDocument { .. }
@@ -1221,10 +1230,10 @@ fn run_client<C: Clipboard>(
                     );
                 }
                 workbench::Effect::ClipboardRead { id, primary } => {
-                    clipboard.read_for_editor(id, primary)
+                    clipboard.read_for_editor(id, primary);
                 }
                 workbench::Effect::ClipboardWrite { primary, text } => {
-                    clipboard.copy(primary, text)
+                    clipboard.copy(primary, text);
                 }
                 workbench::Effect::Notice(message) => ui.show_notice(message),
                 workbench::Effect::Error(error) => ui.show_error(error),
@@ -1267,10 +1276,7 @@ fn run_client<C: Clipboard>(
             if let Some(interest) = workbench.pages.cache_interest() {
                 active.send(&interest)?;
             }
-            for message in workbench
-                .pages
-                .take_ready_requests(workbench.documents.workspace_command_ready())
-            {
+            for message in workbench.pages.take_ready_requests(&workbench.documents) {
                 active.send(&message)?;
             }
             let saved = workbench.workspace_view_ready()

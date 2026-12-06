@@ -79,10 +79,11 @@ fn single_item_navigation_restarts_the_delay_at_the_boundary() {
         assert!(matches!(&session.buffers[&previous],
             Buffer::PreviewText { text, .. } if text.text() == "b"));
         assert_eq!(
-            session
-                .services
-                .borrow_mut()
-                .call("service.stats", Value::Null)["jobs"],
+            session.services.borrow_mut().call_script(
+                &mut zess_services::ScriptJobs::default(),
+                "service.stats",
+                &Value::Null
+            )["jobs"],
             0
         );
     }
@@ -96,7 +97,7 @@ fn a_cached_preview_is_shown_immediately_on_a_single_item_step() {
     let _observation = session
         .services
         .borrow_mut()
-        .observe("fs.preview", &json!({"path": "a"}))
+        .observe_query(&zess_plugin::QueryWatch::FilePreview { path: "a".into() })
         .unwrap();
     wait_until(&mut session, |session| {
         matches!(&session.buffers[&preview_buffer(session, source)],
@@ -183,6 +184,16 @@ fn preview_debounce_configuration_survives_failed_reload() {
     );
 }
 
+fn reload_request(buffer_id: u64) -> zess_protocol::CommandAction {
+    zess_protocol::CommandAction::Request {
+        target: zess_protocol::CommandTarget::Document { buffer_id },
+        request: HostRequest::Action {
+            name: "config-reload".into(),
+            argument: Value::Null,
+        },
+    }
+}
+
 #[test]
 fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     use zess_protocol::{CommandAction, CommandOutcome, CommandTarget};
@@ -199,6 +210,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     let mut session = Session::new(fixture.0.clone(), &[path], Some(config.clone())).unwrap();
     let id = session.client_state.focus;
     let mut client = session.snapshot();
+    let buffer_id = client.workspace.current.unwrap();
     assert_eq!(client.workspace_root, fixture.0.to_string_lossy());
     assert!(!client.editor_options.mouse);
     fs::write(
@@ -206,12 +218,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
         "set-editor-options! : obj 'mouse #t 'scroll-lines 5\nset-view-options! 'text : obj 'header-style \"keyword\"\n",
     )
     .unwrap();
-    let outcome = session.begin_operation(
-        "valid-config",
-        &CommandAction::CommandLine {
-            text: "config-reload".into(),
-        },
-    );
+    let outcome = session.begin_operation("valid-config", &reload_request(buffer_id));
     assert_eq!(
         outcome,
         Some(CommandOutcome::Message {
@@ -230,26 +237,10 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
         "set-editor-options! : obj 'scroll-lines 6\nset-editor-options! : obj 'mouse 3\n",
     )
     .unwrap();
-    let target = CommandTarget::Document {
-        buffer_id: client.workspace.current.unwrap(),
-    };
     let actions = [
-        CommandAction::Request {
-            target: target.clone(),
-            request: HostRequest::Action {
-                name: "config-reload".into(),
-                argument: Value::Null,
-            },
-        },
-        CommandAction::CommandLine {
-            text: "config-reload".into(),
-        },
-        CommandAction::Command {
-            name: "config-reload".into(),
-            argument: Value::Null,
-        },
+        reload_request(buffer_id),
         CommandAction::Invoke {
-            target,
+            target: CommandTarget::Document { buffer_id },
             name: "config-reload".into(),
             argument: Value::Null,
         },
@@ -274,18 +265,19 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
 
 #[test]
 fn reload_reports_hook_failure_after_installing_the_configuration() {
-    use zess_protocol::{CommandAction, CommandOutcome};
+    use zess_protocol::CommandOutcome;
 
     let fixture = Fixture::new();
     let config = fixture.write("config.w", "");
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
+    let buffer_id = session.snapshot().workspace.current.unwrap();
     fs::write(
         &config,
         "set-editor-options! : obj 'mouse #f\nregister-event \"reload\"\n  lambda : argument\n    error \"hook rejected configuration\"\n",
     )
     .unwrap();
     assert!(matches!(
-        session.begin_operation("failed-hook", &CommandAction::CommandLine { text: "config-reload".into() }),
+        session.begin_operation("failed-hook", &reload_request(buffer_id)),
         Some(CommandOutcome::Failed { error }) if error.message.starts_with("reload hook failed after installing the configuration")
             && format!("{error:#}").contains("hook rejected configuration")
     ));

@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use zess_git::{
-    DiffSide, DiffTarget, GitEntry, SelectedPath, StagingStatus, WorktreeEntryStatus,
+    DiffSide, DiffTarget, GitEntry, GitStatusRevision, SelectedPath, StagingStatus,
+    WorktreeEntryStatus,
     ignore::{IgnoreDestination, IgnoreRequest},
     mutation::{FileMutation, FileMutationRequest},
 };
@@ -79,7 +80,10 @@ pub(super) struct RunningMutation {
 }
 
 impl RunningMutation {
-    pub(super) fn poll(&mut self, services: &Services) -> Option<PluginOutput> {
+    pub(super) fn poll(
+        &mut self,
+        services: &Services,
+    ) -> Option<(PluginOutput, Option<GitStatusRevision>)> {
         let result = self.task.poll()?;
         let operation_id = self.operation_id.take();
         if matches!(
@@ -96,9 +100,31 @@ impl RunningMutation {
             changed: true,
             ..PluginOutput::default()
         };
+        let mut checkpoint = None;
         match result {
-            Ok(()) => {
+            Ok(write) => {
                 complete_operation(operation_id, OperationResult::Completed, &mut output);
+                match &write.git_worktree {
+                    Ok(snapshot) => {
+                        let mut snapshot = snapshot.clone();
+                        let affected = match &self.operation {
+                            MutationOperation::Files { paths, .. } => Some(paths.as_slice()),
+                            MutationOperation::Ignore(_) => None,
+                        };
+                        if let Err(error) = services
+                            .borrow_mut()
+                            .observe_git_write(&mut snapshot, affected)
+                        {
+                            output.requests.push(HostRequest::Error {
+                                error: zess_error::ErrorReport::capture(&error),
+                            });
+                        }
+                        checkpoint = Some(snapshot.scan);
+                    }
+                    Err(error) => output.requests.push(HostRequest::Error {
+                        error: zess_error::ErrorReport::capture(error),
+                    }),
+                }
                 if let MutationOperation::Ignore(destination) = &self.operation {
                     let text = match destination {
                         IgnoreDestination::Repository => "Ignore rules added to .gitignore",
@@ -117,7 +143,7 @@ impl RunningMutation {
                 &mut output,
             ),
         }
-        Some(output)
+        Some((output, checkpoint))
     }
 }
 
@@ -132,6 +158,7 @@ pub(super) enum MutationState {
     RefreshingStatus {
         epoch: u64,
         paths: Option<Vec<String>>,
+        checkpoint: Option<GitStatusRevision>,
     },
 }
 
@@ -212,7 +239,7 @@ impl MutationState {
         let Self::Writing { epoch, mutation } = self else {
             return None;
         };
-        let output = mutation.poll(services)?;
+        let (output, checkpoint) = mutation.poll(services)?;
         let paths = match &mut mutation.operation {
             MutationOperation::Files { paths, .. } => Some(std::mem::take(paths)),
             MutationOperation::Ignore(_) => None,
@@ -220,17 +247,14 @@ impl MutationState {
         *self = Self::RefreshingStatus {
             epoch: *epoch + 1,
             paths,
+            checkpoint,
         };
         Some(output)
     }
 
-    pub(super) fn status_settled(&mut self) -> Option<Vec<String>> {
-        if let Self::RefreshingStatus { epoch, paths } = self {
-            let paths = paths.take();
+    pub(super) fn status_settled(&mut self) {
+        if let Self::RefreshingStatus { epoch, .. } = self {
             *self = Self::Idle { epoch: *epoch };
-            paths
-        } else {
-            None
         }
     }
 }
@@ -278,7 +302,7 @@ impl MutationAction {
     fn select(self, page: Page, model: &Model, input: &PluginInput) -> Result<SelectedMutation> {
         if let ItemSelectionSource::PageCommand(revision) = input.item_selection_source {
             ensure!(
-                revision.is_some() && revision == model.item_source_revision,
+                revision.is_some() && revision == model.item_source_revision(),
                 "Git status changed; select the files again"
             );
         }
@@ -287,7 +311,7 @@ impl MutationAction {
             "Cannot change files while Git status is unavailable"
         );
         let paths = selected_paths(&input.selection, page == Page::Sidebar)?;
-        ensure_paths_available(&paths, &model.entries)?;
+        ensure_paths_available(&paths, model.entries())?;
         let action = match self {
             Self::Files(action) => action,
             Self::Ignore(destination) => {
@@ -299,7 +323,7 @@ impl MutationAction {
         };
 
         let mut entries = model
-            .entries
+            .entries()
             .iter()
             .filter(|entry| paths.iter().any(|path| entry_matches_path(entry, path)))
             .collect::<Vec<_>>();
@@ -514,7 +538,7 @@ impl MutationIntent {
                 return;
             }
         };
-        if !matches!(model.result, LoadResult::Ready) {
+        if !matches!(model.result, LoadResult::Ready | LoadResult::Partial) {
             operation_failed(
                 operation_id,
                 zess_error::ErrorReport::message(
@@ -531,6 +555,7 @@ impl MutationIntent {
                 output.requests.push(HostRequest::MiniBuffer {
                     purpose: pending.purpose.clone(),
                     text: String::new(),
+                    mode: zess_plugin::MiniBufferMode::Text,
                     key_scope: None,
                     confirmation: Some(pending.token.clone()),
                 });
@@ -542,7 +567,7 @@ impl MutationIntent {
                     .start_files(services, request, operation_id, output);
             }
             SelectedMutation::AfterWrite { operation, targets } => {
-                match files_after_write(operation, targets, &model.entries) {
+                match files_after_write(operation, targets, model.entries()) {
                     Ok(request) => {
                         model
                             .mutation
@@ -556,7 +581,7 @@ impl MutationIntent {
                 }
             }
             SelectedMutation::Ignore(request) => {
-                if let Err(error) = ensure_paths_available(&request.paths, &model.entries) {
+                if let Err(error) = ensure_paths_available(&request.paths, model.entries()) {
                     operation_failed(
                         operation_id,
                         zess_error::ErrorReport::capture(&error),

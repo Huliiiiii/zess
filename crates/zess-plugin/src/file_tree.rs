@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::LazyLock,
 };
 
@@ -12,6 +13,15 @@ use icu_collator::{
 
 use serde::{Deserialize, Serialize};
 use zess_ui::{DisplayRow, tree_disclosure};
+
+mod filter;
+pub use filter::PathFilter;
+
+mod workspace;
+pub use workspace::{
+    FileBadge, FileBadges, FileEdit, WorkspaceFileEntry, WorkspaceFileTree, workspace_file_row,
+    write_workspace_file_row,
+};
 
 /// Orders displayed names and relative paths consistently across locales.
 pub fn compare_file_paths(left: &str, right: &str) -> Ordering {
@@ -31,6 +41,25 @@ pub fn compare_file_paths(left: &str, right: &str) -> Ordering {
 
 pub fn file_tree_parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+/// Clips match byte ranges to `source` and offsets them into displayed text.
+pub fn project_match_ranges(
+    matches: &[Range<usize>],
+    source: Range<usize>,
+    destination_start: usize,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    matches.iter().filter_map(move |matched| {
+        let start = matched.start.max(source.start);
+        let end = matched.end.min(source.end);
+        if start >= end {
+            return None;
+        }
+
+        let relative_start = start - source.start;
+        let relative_end = end - source.start;
+        Some(destination_start + relative_start..destination_start + relative_end)
+    })
 }
 
 pub fn set_file_tree_expanded(row: &mut DisplayRow, expanded: bool) {
@@ -56,6 +85,8 @@ pub struct FileTreeRow {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FileTreeDirectory {
     pub rows: Vec<FileTreeRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<WorkspaceFileEntry>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

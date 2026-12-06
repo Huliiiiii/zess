@@ -168,7 +168,11 @@ fn reload_waits_for_earlier_edits_and_pauses_input_until_the_reloaded_document_a
                     request_id: RequestId(2),
                     server_instance: ServerInstanceId("server".into()),
                     result: OperationResult::Completed {
-                        outcome: CommandOutcome::Applied,
+                        outcome: CommandOutcome::DocumentReloaded {
+                            buffer_id: 7,
+                            version: 3,
+                            status: "File reloaded".into(),
+                        },
                         state_revision: 1,
                     },
                 }],
@@ -190,7 +194,7 @@ fn reload_waits_for_earlier_edits_and_pauses_input_until_the_reloaded_document_a
             ..
         }) => Some(applied(buffer_id, sequence, base_version)),
         ClientMessage::Command {
-            action: CommandAction::Request { .. },
+            action: CommandAction::ReloadDocument { .. },
             ..
         } => {
             assert!(server_phase.load(Ordering::SeqCst) >= 14);
@@ -273,10 +277,10 @@ fn reload_waits_for_earlier_edits_and_pauses_input_until_the_reloaded_document_a
                 ClientMessage::Document(DocumentRequest::Edit { buffer_id: 7, base_version: 1, changes: before, .. }),
                 ClientMessage::Command { action: CommandAction::Invoke { target: CommandTarget::Document { buffer_id: 8 }, name: other, .. }, .. },
                 ClientMessage::Document(DocumentRequest::History { buffer_id: 7, base_version: 2, .. }),
-                ClientMessage::Command { action: CommandAction::Request { target: CommandTarget::Document { buffer_id: 7 }, request: HostRequest::Action { name: reload, .. } }, .. },
+                ClientMessage::Command { action: CommandAction::ReloadDocument { buffer_id: 7, path, version: 2 }, .. },
                 ClientMessage::Document(DocumentRequest::Edit { buffer_id: 7, base_version: 3, changes: after, .. }),
             ] if before.len() == 1 && before[0].insert == "A" && other == "fixture.other"
-                && reload == "reload" && after.len() == 1 && after[0].insert == "C"
+                && path == "7.txt" && after.len() == 1 && after[0].insert == "C"
         ),
         "{}",
         serde_json::to_string_pretty(&ordered).unwrap()
@@ -378,9 +382,9 @@ fn an_interrupted_reload_resumes_editing_after_its_failure_and_a_fresh_read() {
         sent.iter()
             .any(|message| matches!(message, ClientMessage::Command {
         request_id: RequestId(1),
-        action: CommandAction::Request { request: HostRequest::Action { name, .. }, .. },
+        action: CommandAction::ReloadDocument { buffer_id: 7, path, version: 1 },
         ..
-    } if name == "reload"))
+    } if path == "7.txt"))
     );
     let resumed = messages(&second_output);
     let ordered: Vec<_> = resumed
@@ -440,7 +444,11 @@ fn an_exit_is_dispatched_between_earlier_and_later_reloads() {
                     request_id: RequestId(1),
                     server_instance: ServerInstanceId("server".into()),
                     result: OperationResult::Completed {
-                        outcome: CommandOutcome::Applied,
+                        outcome: CommandOutcome::DocumentReloaded {
+                            buffer_id: 7,
+                            version: 3,
+                            status: "File reloaded".into(),
+                        },
                         state_revision: 1,
                     },
                 }],
@@ -462,11 +470,11 @@ fn an_exit_is_dispatched_between_earlier_and_later_reloads() {
             ..
         }) => Some(applied(buffer_id, sequence, base_version)),
         ClientMessage::Command {
-            action: CommandAction::Request { target, .. },
+            action: CommandAction::ReloadDocument { buffer_id, .. },
             ..
         } => {
             let phase = server_phase.load(Ordering::SeqCst);
-            if target == (CommandTarget::Document { buffer_id: 7 }) {
+            if buffer_id == 7 {
                 assert!((9..13).contains(&phase));
             } else {
                 assert!(phase >= 14);
@@ -513,29 +521,16 @@ fn an_exit_is_dispatched_between_earlier_and_later_reloads() {
     let commands = messages
         .iter()
         .filter_map(|message| match message {
-            ClientMessage::Command {
-                action:
-                    CommandAction::Request {
-                        target,
-                        request: HostRequest::Action { name, .. },
-                    },
-                ..
-            } => Some((target, name.as_str())),
+            ClientMessage::Command { action, .. } => Some(action),
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        commands,
-        [
-            (&CommandTarget::Document { buffer_id: 7 }, "reload"),
-            (
-                &CommandTarget::View {
-                    view_id: 3,
-                    buffer_id: 7
-                },
-                "exit"
-            ),
-            (&CommandTarget::Document { buffer_id: 8 }, "reload"),
-        ]
+    assert!(
+        matches!(commands.as_slice(), [
+        CommandAction::ReloadDocument { buffer_id: 7, path: first, version: 2 },
+        CommandAction::StopSession { target: CommandTarget::View { view_id: 3, buffer_id: 7 } },
+        CommandAction::ReloadDocument { buffer_id: 8, path: second, version: 1 },
+    ] if first == "7.txt" && second == "8.txt"),
+        "{commands:?}"
     );
 }

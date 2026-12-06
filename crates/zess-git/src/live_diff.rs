@@ -1,4 +1,6 @@
 use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
     io::ErrorKind,
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
@@ -36,6 +38,40 @@ pub struct IndexIdentity {
     path: String,
     entry: Option<IndexEntry>,
 }
+
+pub struct GitIndexVersion {
+    pub path: PathBuf,
+    contents: Option<(u64, std::time::SystemTime)>,
+}
+
+impl GitIndexVersion {
+    fn read(path: PathBuf, filesystem: &dyn zess_platform::FileSystem) -> std::io::Result<Self> {
+        let contents = match filesystem.metadata(&path) {
+            Ok(metadata) => {
+                let mut hash = DefaultHasher::new();
+                filesystem.read(&path)?.hash(&mut hash);
+                Some((hash.finish(), metadata.modified()?))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { path, contents })
+    }
+
+    pub fn matches(&self, filesystem: &dyn zess_platform::FileSystem) -> bool {
+        Self::read(self.path.clone(), filesystem)
+            .is_ok_and(|current| current.contents == self.contents)
+    }
+}
+
+pub struct GitIndexInventory {
+    root: PathBuf,
+    version: GitIndexVersion,
+    entries: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+/// Directory prefix for private copies used while replacing the public Index.
+pub const INDEX_STAGING_PREFIX: &str = "zess-index-";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct IndexSnapshot {
@@ -200,23 +236,7 @@ impl Repository {
                 .context("invalid Git worktree path")?,
         );
         let root = self.file_system.canonicalize(&root)?;
-        let index = self.git_checked(
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-            execution,
-        )?;
-        let index = PathBuf::from(
-            std::str::from_utf8(&index)?
-                .strip_suffix('\n')
-                .context("invalid Git index path")?,
-        );
-        let index = match self.file_system.canonicalize(&index) {
-            Ok(index) => index,
-            Err(error) if error.kind() == ErrorKind::NotFound => self
-                .file_system
-                .canonicalize(index.parent().context("Git index has no parent")?)?
-                .join(index.file_name().context("Git index has no file name")?),
-            Err(error) => return Err(error).context("resolve Git index"),
-        };
+        let index = self.index_path(execution)?;
         let path = document
             .strip_prefix(&root)
             .context("document is outside the Git worktree")?;
@@ -231,6 +251,112 @@ impl Repository {
             .context("Git document path is not UTF-8")?
             .replace(std::path::MAIN_SEPARATOR, "/");
         Ok((root, index, path))
+    }
+
+    fn index_path(&self, execution: &impl Execution) -> Result<PathBuf> {
+        let index = self.git_checked(
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            execution,
+        )?;
+        let index = PathBuf::from(
+            std::str::from_utf8(&index)?
+                .strip_suffix('\n')
+                .context("invalid Git index path")?,
+        );
+        Ok(match self.file_system.canonicalize(&index) {
+            Ok(index) => index,
+            Err(error) if error.kind() == ErrorKind::NotFound => self
+                .file_system
+                .canonicalize(index.parent().context("Git index has no parent")?)?
+                .join(index.file_name().context("Git index has no file name")?),
+            Err(error) => return Err(error).context("resolve Git index"),
+        })
+    }
+
+    fn git_index_inventory_at(
+        &self,
+        root: PathBuf,
+        index: PathBuf,
+        execution: &impl Execution,
+    ) -> Result<GitIndexInventory> {
+        let version = GitIndexVersion::read(index, self.file_system.as_ref())?;
+        let command = self.live_diff_command(&root, &version.path, &["ls-files", "--stage", "-z"]);
+        let output = execution.output(&command)?;
+        ensure!(
+            output.status.success(),
+            "could not verify Git index contents"
+        );
+        let mut entries = BTreeMap::<_, Vec<_>>::new();
+        for item in output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|item| !item.is_empty())
+        {
+            let split = item
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .context("invalid Git index entry")?;
+            let path = item[split + 1..].to_vec();
+            entries
+                .entry(path)
+                .or_default()
+                .push(item[..split].to_vec());
+        }
+        ensure!(
+            version.matches(self.file_system.as_ref()),
+            "Git index changed during verification"
+        );
+        Ok(GitIndexInventory {
+            root,
+            version,
+            entries,
+        })
+    }
+
+    pub fn git_index_inventory(&self, execution: &impl Execution) -> Result<GitIndexInventory> {
+        self.git_index_inventory_at(
+            self.worktree_root(execution)?,
+            self.index_path(execution)?,
+            execution,
+        )
+    }
+
+    pub fn verify_written_index(
+        &self,
+        before: GitIndexInventory,
+        affected: &[String],
+        execution: &impl Execution,
+    ) -> Result<GitIndexVersion> {
+        let after = self.git_index_inventory_at(before.root, before.version.path, execution)?;
+        let worktree = self.file_system.canonicalize(&after.root)?;
+        let prefix = self.root.strip_prefix(worktree)?;
+        let prefix = zess_platform::slash_separated_path(
+            prefix.to_str().context("invalid Git workspace path")?,
+        );
+        let covered = |path: &[u8]| {
+            let Ok(path) = std::str::from_utf8(path) else {
+                return false;
+            };
+            let path = if prefix.is_empty() {
+                Some(path)
+            } else {
+                path.strip_prefix(prefix.as_str())
+                    .and_then(|path| path.strip_prefix('/'))
+            };
+            path.is_some_and(|path| affected.iter().any(|known| known == path))
+        };
+        ensure!(
+            before
+                .entries
+                .iter()
+                .all(|(path, value)| after.entries.get(path) == Some(value) || covered(path))
+                && after
+                    .entries
+                    .keys()
+                    .all(|path| before.entries.contains_key(path) || covered(path)),
+            "Git index changed outside the written paths"
+        );
+        Ok(after.version)
     }
 
     fn live_diff_command(
@@ -425,8 +551,9 @@ impl Repository {
 
         // Hold Git's public lock while updating the alternate index.
         // Start with the current on-disk index to preserve unrelated entries.
-        let temporary =
-            tempfile::tempdir_in(expected.index.parent().context("Git index has no parent")?)?;
+        let temporary = tempfile::Builder::new()
+            .prefix(INDEX_STAGING_PREFIX)
+            .tempdir_in(expected.index.parent().context("Git index has no parent")?)?;
         let index = temporary.path().join("index");
         match self.file_system.copy(&expected.index, &index) {
             Ok(_) => {}
@@ -566,7 +693,7 @@ impl Repository {
     pub fn stage_worktree_deletion(
         &self,
         document: &Path,
-        expected: IndexIdentity,
+        expected: &IndexIdentity,
         execution: &impl Execution,
     ) -> Result<()> {
         self.ensure_worktree_file_deleted(document)?;
@@ -575,13 +702,13 @@ impl Repository {
             index == expected.index && path == expected.path && expected.entry.is_some(),
             "Git comparison belongs to a different document"
         );
-        self.write_stage_zero(&root, &expected, None, execution)
+        self.write_stage_zero(&root, expected, None, execution)
     }
 
     pub fn restore_worktree_deletion(
         &self,
         document: &Path,
-        expected: IndexIdentity,
+        expected: &IndexIdentity,
         execution: &impl Execution,
     ) -> Result<()> {
         self.ensure_worktree_file_deleted(document)?;

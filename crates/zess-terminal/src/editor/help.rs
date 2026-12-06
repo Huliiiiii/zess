@@ -11,7 +11,7 @@ use zess_ui::{
     scroll_with_margin, skip_columns,
 };
 
-use super::filter::{FilterEdit, FilterTarget};
+use super::filter::{FilterExit, FilterTarget};
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +29,7 @@ enum Presentation {
 }
 
 struct FilterCheckpoint {
+    filter: Filter,
     selection: ItemSelection,
     first: usize,
     first_item: Option<(String, usize)>,
@@ -119,16 +120,16 @@ impl Help {
         self.project_rows();
     }
 
-    pub(super) fn query(&self) -> &Query {
+    pub(super) const fn query(&self) -> &Query {
         self.filter.query()
     }
 
-    pub(super) fn start_filter(&mut self, height: u16) -> FilterEdit {
+    pub(super) fn start_filter(&mut self, height: u16) -> Query {
         self.scroll = self.first_row(height);
-        FilterEdit::begin(self)
+        self.begin_filter()
     }
 
-    pub(super) fn focused(&self) -> bool {
+    pub(super) const fn focused(&self) -> bool {
         match self.presentation {
             Presentation::Overlay => true,
             Presentation::Pinned { focused } => focused,
@@ -465,10 +466,6 @@ impl Help {
 }
 
 impl FilterTarget for Help {
-    fn filter_case(&self) -> Case {
-        Case::Insensitive
-    }
-
     fn begin_filter(&mut self) -> Query {
         let first_item = self
             .rows
@@ -477,6 +474,7 @@ impl FilterTarget for Help {
             .position(|row| !row.id.is_empty())
             .map(|offset| (self.rows[self.scroll + offset].id.clone(), offset));
         self.filter_checkpoint = Some(FilterCheckpoint {
+            filter: self.filter.clone(),
             selection: self.selection.clone(),
             first: self.scroll,
             first_item,
@@ -485,21 +483,22 @@ impl FilterTarget for Help {
         self.query().clone()
     }
 
-    fn set_filter(&mut self, filter: Filter) {
-        if filter.query() == self.query() {
-            return;
+    fn set_filter(&mut self, query: &Query) -> anyhow::Result<()> {
+        if query == self.query() {
+            return Ok(());
         }
-        self.filter = filter;
+        self.filter = Filter::compile(query, Case::Insensitive)?;
         self.selection = ItemSelection::default();
         self.scroll = 0;
         self.scroll_mode = ScrollMode::FollowSelection;
         self.project_rows();
+        Ok(())
     }
 
-    fn finish_filter(&mut self, restore: Option<Filter>) {
+    fn finish_filter(&mut self, exit: FilterExit) {
         let checkpoint = self.filter_checkpoint.take();
-        if let (Some(filter), Some(checkpoint)) = (restore, checkpoint) {
-            self.filter = filter;
+        if let (FilterExit::Cancel, Some(checkpoint)) = (exit, checkpoint) {
+            self.filter = checkpoint.filter;
             self.selection = checkpoint.selection;
             self.project_rows();
             self.scroll_mode = checkpoint.scroll_mode;

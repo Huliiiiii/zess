@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zess_plugin::{
-    BufferKindName, FileTreeDirectory, FileTreeKey, ItemNavigation, ItemSelection,
-    ItemSourceRevision, PageCachePolicy, PluginOutput, PreviewLayout, PreviewPane,
+    BufferKindName, FileTreeDirectory, FileTreeKey, ItemFilterDomain, ItemNavigation,
+    ItemSelection, ItemSourceRevision, PageCachePolicy, PluginOutput, PreviewLayout, PreviewPane,
 };
 use zess_ui::DisplayRow;
 
@@ -156,7 +156,13 @@ pub enum ResourceEvent {
     Select {
         navigation: ItemNavigation,
     },
+    FileDirectories {
+        paths: Vec<String>,
+    },
     FilterChanged,
+    SearchNextPage {
+        start: zess_plugin::SearchCursor,
+    },
     Register,
     OpenSource {
         path: String,
@@ -211,6 +217,9 @@ impl ResourceEvent {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResourceRequest {
+    GitWorktree {
+        subscription_id: u64,
+    },
     /// The inventory of this connection's retained page projections.
     CacheInterest {
         entries: Vec<PageCacheEntry>,
@@ -312,6 +321,8 @@ pub struct PageMetadata {
     pub view_id: u64,
     pub buffer_id: u64,
     pub options: serde_json::Value,
+    #[serde(default)]
+    pub item_filter_domain: ItemFilterDomain,
     #[serde(default)]
     pub cache_policy: PageCachePolicy,
 }

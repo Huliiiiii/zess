@@ -114,7 +114,7 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
                         registry.plugins.apis.insert(name, handler);
                     }
                     HandlerKind::Event => {
-                        registry.plugins.events.insert(name, handler);
+                        registry.plugins.register_event(name, handler);
                     }
                     HandlerKind::Statusline { builtin } => {
                         if builtin {
@@ -144,6 +144,23 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             },
         );
     }
+
+    engine.register_fn(
+        "%register-builtin-outline",
+        move |function: SteelVal| -> steel::rvals::Result<()> {
+            if !function.is_function() {
+                return Err(SteelErr::new(
+                    ErrorKind::TypeMismatch,
+                    "registration requires a function".into(),
+                ));
+            }
+            registry_for(id)?
+                .borrow_mut()
+                .plugins
+                .register_builtin_outline(Handler { function });
+            Ok(())
+        },
+    );
 
     engine.register_fn(
         "%make-statusline-region",

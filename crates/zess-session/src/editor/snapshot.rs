@@ -1,6 +1,6 @@
 use super::*;
 use zess_protocol::{
-    CommandAction, CommandOutcome,
+    CommandAction, CommandOutcome, CommandTarget,
     editor_events::{EditorEvent, EventSource},
 };
 
@@ -65,6 +65,8 @@ impl Session {
             action,
             CommandAction::Invoke { .. }
                 | CommandAction::Request { .. }
+                | CommandAction::StopSession { .. }
+                | CommandAction::SetTheme { .. }
                 | CommandAction::Observe { .. }
         ) {
             self.cancel_clipboard_read("clipboard read cancelled by a later command");
@@ -94,12 +96,7 @@ impl Session {
         std::mem::take(&mut self.client_state.operation_completions)
     }
 
-    fn target_command(
-        &mut self,
-        target: &zess_protocol::CommandTarget,
-        invocation: TargetedCommand<'_>,
-    ) -> Result<CommandOutcome> {
-        use zess_protocol::CommandTarget;
+    fn validate_command_target(&self, target: &CommandTarget) -> Result<()> {
         match target {
             CommandTarget::View { view_id, buffer_id } => anyhow::ensure!(
                 self.client_state
@@ -119,6 +116,26 @@ impl Session {
                 "document {buffer_id} no longer exists"
             ),
         }
+        Ok(())
+    }
+
+    fn cancel_view_clipboard_read(&mut self, view_id: ViewId) {
+        if self
+            .client_state
+            .clipboard_read
+            .as_ref()
+            .is_some_and(|read| read.view == view_id)
+        {
+            self.cancel_clipboard_read("clipboard read cancelled by a later command");
+        }
+    }
+
+    fn target_command(
+        &mut self,
+        target: &CommandTarget,
+        invocation: &TargetedCommand<'_>,
+    ) -> Result<CommandOutcome> {
+        self.validate_command_target(target)?;
         if let TargetedCommand::Registered(name, _) = invocation {
             let scripts = self
                 .scripts
@@ -139,7 +156,7 @@ impl Session {
             })?;
         }
         let request = match invocation {
-            TargetedCommand::Request(request) => request.clone(),
+            TargetedCommand::Request(request) => (*request).clone(),
             TargetedCommand::Registered(name, argument) => match self
                 .resolve_command(name, argument)?
             {
@@ -175,7 +192,7 @@ impl Session {
             ) = NativeAction::resolve(name)?
         {
             let previous = std::mem::take(&mut self.client_state.status);
-            let result = self.native_command(self.first_layout_view(), action, argument.clone());
+            let result = self.native_command(self.first_layout_view(), action, argument);
             let status = std::mem::replace(&mut self.client_state.status, previous);
             result?;
             return Ok(CommandOutcome::from_status(status));
@@ -183,14 +200,7 @@ impl Session {
         match target {
             CommandTarget::View { view_id, .. } => {
                 let view_id = *view_id;
-                if self
-                    .client_state
-                    .clipboard_read
-                    .as_ref()
-                    .is_some_and(|read| read.view == view_id)
-                {
-                    self.cancel_clipboard_read("clipboard read cancelled by a later command");
-                }
+                self.cancel_view_clipboard_read(view_id);
                 let previous = std::mem::take(&mut self.client_state.status);
                 let result =
                     self.execute_view_command(view_id, Ok(CommandOutput::Request(request)));
@@ -252,10 +262,6 @@ impl Session {
                         self.set_document_language(buffer_id, argument)?;
                         Ok(CommandOutcome::Applied)
                     }
-                    NativeAction::Editor(commands::EditorCommand::Reload) => {
-                        self.reload_document(buffer_id)?;
-                        Ok(CommandOutcome::Applied)
-                    }
                     NativeAction::Editor(commands::EditorCommand::Write) => {
                         let version = self.document(buffer_id).unwrap().document_version();
                         let version = self.save_document(
@@ -281,6 +287,30 @@ impl Session {
                 }
             }
         }
+    }
+
+    fn target_session_command(
+        &mut self,
+        target: &CommandTarget,
+        execute: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<CommandOutcome> {
+        self.validate_command_target(target)?;
+        let previous = std::mem::take(&mut self.client_state.status);
+        let result = match target {
+            CommandTarget::View { view_id, .. } => {
+                let view_id = *view_id;
+                self.cancel_view_clipboard_read(view_id);
+                self.with_view_command(view_id, |session| {
+                    session.cancel_text_command(view_id);
+                    execute(session)?;
+                    Ok(false)
+                })
+            }
+            CommandTarget::Document { .. } | CommandTarget::Page { .. } => execute(self),
+        };
+        let status = std::mem::replace(&mut self.client_state.status, previous);
+        result?;
+        Ok(CommandOutcome::from_status(status))
     }
 
     fn observe(&mut self, source: &EventSource, event: &EditorEvent) -> Result<CommandOutcome> {
@@ -315,11 +345,15 @@ impl Session {
         if let Some(slot) = slot {
             argument["slot_id"] = json!(slot);
         }
-        let value = self.scripts.as_mut().unwrap().event(name, &argument)?;
-        Ok(match serde_json::from_value(value) {
-            Ok(HostRequest::Message { text }) => CommandOutcome::Message { message: text },
-            Ok(request) => CommandOutcome::ClientRequest { request },
-            Err(_) => CommandOutcome::Applied,
+        let effect = self
+            .scripts
+            .as_mut()
+            .unwrap()
+            .event_effect(name, &argument)?;
+        Ok(match effect {
+            Some(HostRequest::Message { text }) => CommandOutcome::Message { message: text },
+            Some(request) => CommandOutcome::ClientRequest { request },
+            None => CommandOutcome::Applied,
         })
     }
 
@@ -403,19 +437,19 @@ impl Session {
             } => self
                 .client_exit(*action_id, *buffer_id, exit_policy)
                 .map(|()| CommandOutcome::Applied),
-            CommandAction::CommandLine { text } => {
-                self.command(text).map(|()| CommandOutcome::Applied)
+            CommandAction::StopSession { target } => {
+                self.target_session_command(target, |session| session.request_stop(false))
             }
-            CommandAction::Command { name, argument } => self
-                .execute_command(name, argument.clone())
-                .map(|()| CommandOutcome::Applied),
+            CommandAction::SetTheme { target, name } => {
+                self.target_session_command(target, |session| session.set_theme(name))
+            }
             CommandAction::Invoke {
                 target,
                 name,
                 argument,
-            } => self.target_command(target, TargetedCommand::Registered(name, argument)),
+            } => self.target_command(target, &TargetedCommand::Registered(name, argument)),
             CommandAction::Request { target, request } => {
-                self.target_command(target, TargetedCommand::Request(request))
+                self.target_command(target, &TargetedCommand::Request(request))
             }
             CommandAction::OpenDocument { path } => self
                 .open_workspace_document(path.as_deref().map(Path::new))
@@ -459,44 +493,23 @@ impl Session {
                     replacement: *replacement,
                 }
             }),
-            CommandAction::Save { buffer_id, version } => (|| {
-                let version = self.save_document(*buffer_id, *version, None)?;
-                Ok(CommandOutcome::Saved {
+            CommandAction::ReloadDocument {
+                buffer_id,
+                path,
+                version,
+            } => self
+                .reload_document(*buffer_id, Path::new(path), *version)
+                .map(|(version, status)| CommandOutcome::DocumentReloaded {
                     buffer_id: *buffer_id,
                     version,
-                })
-            })(),
-            CommandAction::Paste { text } => {
-                self.paste_text(text).map(|()| CommandOutcome::Applied)
-            }
+                    status,
+                }),
         };
         match result {
             Ok(outcome) => outcome,
             Err(error) => CommandOutcome::Failed {
                 error: zess_error::ErrorReport::capture(&error),
             },
-        }
-    }
-
-    fn paste_text(&mut self, text: &str) -> Result<()> {
-        self.invalidate_prompt()?;
-        self.cancel_clipboard_read("clipboard read cancelled by paste");
-        self.client_state.key_sequence.clear();
-        if let Some(prompt) = self.client_state.prompt.as_mut() {
-            prompt.insert_text(text);
-            self.update_prompt()
-        } else {
-            let effect = self
-                .buffers
-                .get_mut(
-                    &self.client_state.views[&self.client_state.focus]
-                        .location
-                        .buffer,
-                )
-                .and_then(Buffer::text)
-                .context("paste requires an editable text buffer")?
-                .paste_text(self.client_state.focus, text)?;
-            self.text_effect(effect)
         }
     }
 }

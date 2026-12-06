@@ -103,7 +103,7 @@ pub(super) fn ignore_files(
 }
 
 impl Repository {
-    pub fn ignore_paths(&self, request: IgnoreRequest, execution: &impl Execution) -> Result<()> {
+    pub fn ignore_paths(&self, request: &IgnoreRequest, execution: &impl Execution) -> Result<()> {
         let git = self
             .queries
             .discover(&self.root)?
@@ -117,7 +117,7 @@ impl Repository {
             IgnoreDestination::Repository => root.join(".gitignore"),
             IgnoreDestination::Local => git.common_dir.join("info/exclude"),
         };
-        self.write_ignore_paths(&destination, prefix, request.paths, execution)
+        self.write_ignore_paths(&destination, prefix, &request.paths, execution)
             .with_context(|| format!("update ignore file {}", destination.display()))
     }
 
@@ -125,12 +125,12 @@ impl Repository {
         &self,
         destination: &Path,
         prefix: &Path,
-        paths: Vec<SelectedPath>,
+        paths: &[SelectedPath],
         execution: &impl Execution,
     ) -> Result<()> {
         ensure!(!paths.is_empty(), "No paths selected to ignore");
         let mut patterns = Vec::new();
-        for selected in &paths {
+        for selected in paths {
             let pattern = self
                 .ignore_pattern(selected, prefix, execution)
                 .with_context(|| format!("cannot ignore path {:?}", selected.path))?;
@@ -182,7 +182,7 @@ impl Repository {
             )?;
             self.file_system.append(destination, &append)?;
         }
-        for selected in &paths {
+        for selected in paths {
             ensure!(
                 self.is_ignored(&self.root, &selected.path, execution)?,
                 "Git still does not ignore path {:?}; a higher-precedence rule may override it (the ignore file may have been updated)",

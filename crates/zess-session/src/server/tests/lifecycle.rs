@@ -595,7 +595,7 @@ fn normal_quit_reports_whether_the_session_will_stop() {
             &ClientMessage::Command {
                 request_id: RequestId(1),
                 server_instance: server_instance.clone(),
-                action: CommandAction::CommandLine { text: "q".into() },
+                action: focused_invocation(&state, "quit"),
             },
         )
         .unwrap();
@@ -714,10 +714,7 @@ fn file_page_updates_follow_the_subscribed_selection() {
         };
         if update.subscription_id == 8
             && update.generation == 1
-            && update
-                .output
-                .display
-                .is_some_and(|display| display.rows.iter().any(|row| row.id == "second.txt"))
+            && workspace_files_contains(&update, "second.txt")
         {
             break;
         }
@@ -818,9 +815,7 @@ fn each_terminal_keeps_its_own_layout_revision_and_focus() {
         &ClientMessage::Command {
             request_id: RequestId(1),
             server_instance: instance,
-            action: CommandAction::CommandLine {
-                text: "vsplit".into(),
-            },
+            action: focused_invocation(&first_state, "vsplit"),
         },
     )
     .unwrap();

@@ -6,8 +6,8 @@ use std::{
 
 use serde::Serialize;
 use zess_plugin::{
-    FileTree, FileTreeKey, FileTreeListing, HostRequest, PageCachePolicy, PreviewContent,
-    PreviewLayout, PreviewPane,
+    FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, HostRequest, PageCachePolicy,
+    PreviewContent, PreviewLayout, PreviewPane, QueryWatch,
 };
 use zess_protocol::resource::{
     CachedDirectory, CachedPreview, CachedRows, PageCacheEntry, PageCacheKey, PageId,
@@ -142,7 +142,7 @@ impl CachePublications {
         key: PageCacheKey,
         data: T,
         mut watches: Vec<Observation>,
-        publication: Publication,
+        publication: &Publication,
     ) -> (PageCacheEntry, Option<T>) {
         let mut fingerprint = Fingerprint(self.revisions.build_hasher());
         serde_json::to_writer(&mut fingerprint, &data).expect("page projection is serializable");
@@ -285,11 +285,13 @@ impl CachePublications {
             .iter()
             .filter_map(|(query, observation)| {
                 let observes_content = matches!(
-                    query.operation.as_str(),
-                    "fs.preview" | "git.diff-files" | "git.commit-files"
+                    query,
+                    QueryWatch::FilePreview { .. }
+                        | QueryWatch::GitDiffFiles { .. }
+                        | QueryWatch::GitCommitFiles { .. }
                 );
                 let observes_directory_members =
-                    git_changes_directory && query.operation == "git.status";
+                    git_changes_directory && *query == QueryWatch::GitStatus;
                 (observes_content || observes_directory_members).then(|| observation.clone())
             })
             .collect();
@@ -302,7 +304,7 @@ impl CachePublications {
             },
             PreviewProjection { panes, layout },
             watches,
-            Publication::Projection,
+            &Publication::Projection,
         );
         Some(CachedPreview {
             entry,
@@ -320,6 +322,7 @@ impl CachePublications {
             update.output.display = None;
             update.output.item_source_revision = None;
             update.output.file_tree = None;
+            update.output.workspace_files = None;
             update.output.selection = None;
             update.output.requests.retain(|request| {
                 !matches!(
@@ -336,6 +339,42 @@ impl CachePublications {
         let Some(display) = &mut update.output.display else {
             return;
         };
+        if let Some(files) = &mut update.output.workspace_files {
+            let tree = FileTree {
+                show_ignored: files.show_ignored,
+                directories: files.directories.clone(),
+                ..FileTree::default()
+            };
+            self.update_visible_directories(page.page_id, Some(&tree));
+            for (path, entries) in std::mem::take(&mut files.entries) {
+                let watches = page
+                    .watches
+                    .iter()
+                    .filter(|(query, _)| {
+                        matches!(query, QueryWatch::Directory { path: observed } if observed == &path)
+                    })
+                    .map(|(_, observation)| observation.clone())
+                    .collect();
+                let (entry, data) = self.publish(
+                    page.page_id,
+                    PageCacheKey::FileTreeDirectory(FileTreeKey {
+                        path,
+                        show_ignored: files.show_ignored,
+                    }),
+                    FileTreeDirectory {
+                        entries: Some(entries),
+                        ..Default::default()
+                    },
+                    watches,
+                    &Publication::Directory { refreshing: false },
+                );
+                update
+                    .cache
+                    .directories
+                    .push(CachedDirectory { entry, data });
+            }
+            return;
+        }
         let file_tree_cache = update
             .metadata
             .as_ref()
@@ -372,9 +411,8 @@ impl CachePublications {
                         .watches
                         .iter()
                         .filter_map(|(query, observation)| {
-                            let observes_directory = query.operation == "fs.list"
-                                && query.argument["path"].as_str() == Some(&key.path);
-                            (observes_directory || query.operation == "git.decorations")
+                            let observes_directory = matches!(query, QueryWatch::Directory { path } if path == &key.path);
+                            (observes_directory || *query == QueryWatch::GitDecorations)
                                 .then(|| observation.clone())
                         })
                         .collect();
@@ -383,7 +421,7 @@ impl CachePublications {
                         PageCacheKey::FileTreeDirectory(key),
                         directory,
                         watches,
-                        Publication::Directory {
+                        &Publication::Directory {
                             refreshing: display.loading,
                         },
                     );
@@ -403,7 +441,7 @@ impl CachePublications {
             PageCacheKey::Rows,
             std::mem::take(&mut display.rows),
             Vec::new(),
-            Publication::Projection,
+            &Publication::Projection,
         );
         update.cache.rows = Some(CachedRows { entry, data });
     }

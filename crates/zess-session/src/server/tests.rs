@@ -10,9 +10,49 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use zess_ipc::Listener;
-use zess_protocol::{CommandAction, RequestId};
+use zess_protocol::{CommandAction, CommandTarget, RequestId};
 
 use super::*;
+
+fn focused_invocation(state: &SessionSnapshot, name: &str) -> CommandAction {
+    let view = state
+        .views
+        .iter()
+        .find(|view| Some(view.view_id) == state.focused_view)
+        .expect("the test command requires a focused view");
+    CommandAction::Invoke {
+        target: CommandTarget::View {
+            view_id: view.view_id,
+            buffer_id: view.buffer_id,
+        },
+        name: name.into(),
+        argument: serde_json::Value::Null,
+    }
+}
+
+fn workspace_files_contains(update: &zess_protocol::resource::ResourceUpdate, path: &str) -> bool {
+    use zess_plugin::{FileTreeListing, WorkspaceFileEntry, file_tree_parent};
+    use zess_protocol::resource::PageCacheKey;
+
+    let Some(files) = &update.output.workspace_files else {
+        return false;
+    };
+    let parent = file_tree_parent(path);
+    if files.directories.get(parent) != Some(&FileTreeListing::Ready) {
+        return false;
+    }
+    let contains_file = |entries: &[WorkspaceFileEntry]| {
+        entries
+            .iter()
+            .any(|entry| entry.path == path && !entry.directory)
+    };
+    files.entries.get(parent).is_some_and(|entries| contains_file(entries))
+        || update.cache.directories.iter().any(|directory| {
+            matches!(&directory.entry.key, PageCacheKey::FileTreeDirectory(key) if key.path == parent)
+                && directory.data.as_ref().and_then(|data| data.entries.as_deref())
+                    .is_some_and(contains_file)
+        })
+}
 
 fn stop_test_server(socket: &Path) -> Result<()> {
     let stream = UnixStream::connect(socket)?;
@@ -73,27 +113,27 @@ pub(super) fn stream_pair() -> (Stream, Stream) {
     (server, client)
 }
 
+fn message_command(text: String) -> ClientMessage {
+    ClientMessage::Command {
+        request_id: RequestId(1),
+        server_instance: ServerInstanceId("instance".into()),
+        action: CommandAction::Request {
+            target: CommandTarget::Document { buffer_id: 2 },
+            request: zess_plugin::HostRequest::Message { text },
+        },
+    }
+}
+
 #[test]
 fn a_limit_sized_input_and_the_next_message_can_share_a_socket_read() {
     for eof in [false, true] {
         let (server, mut client) = stream_pair();
         let mut connection = Connection::new(server, &Readiness::default()).unwrap();
-        let envelope = framing::encode(&ClientMessage::Command {
-            request_id: RequestId(1),
-            server_instance: ServerInstanceId("instance".into()),
-            action: CommandAction::Paste {
-                text: String::new(),
-            },
-        })
-        .unwrap()
-        .len();
+        let envelope = framing::encode(&message_command(String::new()))
+            .unwrap()
+            .len();
         let text = "x".repeat(MAX_INPUT_BYTES - envelope);
-        let message = framing::encode(&ClientMessage::Command {
-            request_id: RequestId(1),
-            server_instance: ServerInstanceId("instance".into()),
-            action: CommandAction::Paste { text: text.clone() },
-        })
-        .unwrap();
+        let message = framing::encode(&message_command(text.clone())).unwrap();
         assert_eq!(message.len(), MAX_INPUT_BYTES);
         // Earlier reads retained the prefix; the tail and the next frame arrive together.
         let split = message.len() - 100;
@@ -117,7 +157,10 @@ fn a_limit_sized_input_and_the_next_message_can_share_a_socket_read() {
         let messages = connection.receive().unwrap();
         assert_eq!(messages.len(), 2);
         assert!(matches!(&messages[0], ClientMessage::Command {
-            request_id, server_instance, action: CommandAction::Paste { text: actual },
+            request_id, server_instance, action: CommandAction::Request {
+                target: CommandTarget::Document { buffer_id: 2 },
+                request: zess_plugin::HostRequest::Message { text: actual },
+            },
         } if *request_id == RequestId(1) && server_instance.0 == "instance" && actual == &text));
         assert!(matches!(
             &messages[1],
@@ -134,14 +177,7 @@ fn a_limit_sized_input_and_the_next_message_can_share_a_socket_read() {
 fn an_input_message_over_the_limit_is_rejected() {
     let (server, mut client) = stream_pair();
     let mut connection = Connection::new(server, &Readiness::default()).unwrap();
-    let message = framing::encode(&ClientMessage::Command {
-        request_id: RequestId(1),
-        server_instance: ServerInstanceId("instance".into()),
-        action: CommandAction::Paste {
-            text: "x".repeat(MAX_INPUT_BYTES),
-        },
-    })
-    .unwrap();
+    let message = framing::encode(&message_command("x".repeat(MAX_INPUT_BYTES))).unwrap();
     connection
         .input
         .push(&message[..MAX_INPUT_BYTES], MAX_INPUT_BYTES)
@@ -456,14 +492,21 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
             message
         }
     }
-    fn receive_result(reader: &mut BufReader<UnixStream>, expected: RequestId) -> OperationResult {
+    fn receive_result(
+        reader: &mut BufReader<UnixStream>,
+        expected: RequestId,
+        state: &mut SessionSnapshot,
+    ) -> OperationResult {
         loop {
-            if let ServerMessage::CommandResult {
-                request_id, result, ..
-            } = receive(reader)
-            {
-                assert_eq!(request_id, expected);
-                return result;
+            match receive(reader) {
+                ServerMessage::CommandResult {
+                    request_id, result, ..
+                } => {
+                    assert_eq!(request_id, expected);
+                    return result;
+                }
+                ServerMessage::Delta { delta, .. } => delta.apply(state),
+                _ => {}
             }
         }
     }
@@ -549,25 +592,14 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
     let (mut stream, mut reader, instance, session_id, before) = attach(&server.socket);
     assert_eq!(instance.0, "4242-9000");
     let request_id = RequestId(3);
-    let target = before
-        .views
-        .iter()
-        .find(|view| Some(view.view_id) == before.focused_view)
-        .unwrap();
     let command = ClientMessage::Command {
         request_id,
         server_instance: instance.clone(),
-        action: CommandAction::Invoke {
-            target: zess_protocol::CommandTarget::View {
-                view_id: target.view_id,
-                buffer_id: target.buffer_id,
-            },
-            name: "new".into(),
-            argument: serde_json::json!({}),
-        },
+        action: focused_invocation(&before, "new"),
     };
+    let mut current = before.clone();
     send(&mut stream, &command);
-    let original_result = receive_result(&mut reader, request_id);
+    let original_result = receive_result(&mut reader, request_id, &mut current);
     assert!(matches!(
         original_result,
         OperationResult::Completed {
@@ -582,11 +614,11 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
         &ClientMessage::Command {
             request_id: newer,
             server_instance: instance.clone(),
-            action: CommandAction::CommandLine { text: "new".into() },
+            action: focused_invocation(&current, "new"),
         },
     );
     assert!(matches!(
-        receive_result(&mut reader, newer),
+        receive_result(&mut reader, newer, &mut current),
         OperationResult::Completed {
             outcome: CommandOutcome::Applied,
             ..
@@ -621,6 +653,22 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
     assert!(
         matches!(receive(&mut reader), ServerMessage::CommandResult { request_id: received, result, .. }
         if received == request_id && result == original_result)
+    );
+
+    send(
+        &mut stream,
+        &ClientMessage::Command {
+            request_id,
+            server_instance: instance.clone(),
+            action: focused_invocation(&after, "new"),
+        },
+    );
+    assert!(
+        matches!(receive(&mut reader), ServerMessage::CommandResult {
+        request_id: received,
+        result: OperationResult::Completed { outcome: CommandOutcome::Failed { error }, .. },
+        ..
+    } if received == request_id && error.message == "request ID already belongs to another command")
     );
     send(&mut stream, &command);
     assert!(
@@ -657,7 +705,7 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
         &ClientMessage::Command {
             request_id: skipped,
             server_instance: instance.clone(),
-            action: CommandAction::CommandLine { text: "new".into() },
+            action: focused_invocation(&after, "new"),
         },
     );
     for retired in [request_id, skipped] {
@@ -674,7 +722,7 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
             state_revision: 0,
         },
     );
-    let ServerMessage::Snapshot { state, .. } = receive(&mut reader) else {
+    let ServerMessage::Snapshot { mut state, .. } = receive(&mut reader) else {
         panic!("expected resync snapshot")
     };
     assert_eq!(
@@ -686,11 +734,11 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
         &ClientMessage::Command {
             request_id: RequestId(6),
             server_instance: instance,
-            action: CommandAction::CommandLine { text: "new".into() },
+            action: focused_invocation(&state, "new"),
         },
     );
     assert!(matches!(
-        receive_result(&mut reader, RequestId(6)),
+        receive_result(&mut reader, RequestId(6), &mut state),
         OperationResult::Completed {
             outcome: CommandOutcome::Applied,
             ..

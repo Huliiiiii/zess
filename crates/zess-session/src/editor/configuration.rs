@@ -1,50 +1,22 @@
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 use zess_script::ScriptRuntime;
-use zess_services::NativeServices;
+use zess_services::{NativeServices, ScriptJobs};
 
 use super::{Buffer, Session, Theme, commands};
 
 struct RuntimeHost {
     services: Rc<RefCell<NativeServices>>,
-    jobs: RefCell<HashSet<u64>>,
+    jobs: RefCell<ScriptJobs>,
 }
 
 impl RuntimeHost {
-    fn call(&self, operation: &str, argument: Value) -> Value {
-        let handle = argument.get("handle").and_then(Value::as_u64);
-        let result = self.services.borrow_mut().call(operation, argument);
-        match operation {
-            "job.start" => {
-                if let Some(handle) = result["handle"].as_u64() {
-                    self.jobs.borrow_mut().insert(handle);
-                }
-            }
-            "job.poll" if result["status"] != "pending" => {
-                if let Some(handle) = handle {
-                    self.jobs.borrow_mut().remove(&handle);
-                }
-            }
-            "job.cancel" => {
-                if let Some(handle) = handle {
-                    self.jobs.borrow_mut().remove(&handle);
-                }
-            }
-            _ => {}
-        }
-        result
-    }
-}
-
-impl Drop for RuntimeHost {
-    fn drop(&mut self) {
-        for handle in self.jobs.get_mut().drain() {
-            self.services
-                .borrow_mut()
-                .call("job.cancel", json!({"handle":handle}));
-        }
+    fn call(&self, operation: &str, argument: &Value) -> Value {
+        self.services
+            .borrow_mut()
+            .call_script(&mut self.jobs.borrow_mut(), operation, argument)
     }
 }
 
@@ -67,10 +39,10 @@ impl Session {
     pub(super) fn build_runtime(&self, with_config: bool) -> Result<ScriptRuntime> {
         let host = RuntimeHost {
             services: self.services.clone(),
-            jobs: RefCell::new(HashSet::new()),
+            jobs: RefCell::new(ScriptJobs::default()),
         };
         let mut runtime = ScriptRuntime::with_identities_and_filesystem(
-            move |operation, argument| host.call(&operation, argument),
+            move |operation, argument| host.call(&operation, &argument),
             self.identities.clone(),
             self.services.borrow().file_system(),
         )?;

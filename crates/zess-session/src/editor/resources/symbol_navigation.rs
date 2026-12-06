@@ -6,36 +6,19 @@ use zess_services::SymbolValidationTask;
 
 use super::*;
 
-pub(super) struct SymbolNavigation {
+pub(super) struct SymbolValidation {
     generation: u64,
-    state: Validation,
+    task: SymbolValidationTask,
+    document: GitComparisonDocument,
+    version: u64,
 }
 
-enum Validation {
-    Requested(SymbolSourceFingerprint),
-    Running {
-        task: SymbolValidationTask,
-        document: GitComparisonDocument,
-        version: u64,
-    },
-}
-
-impl SymbolNavigation {
-    pub(super) fn request(generation: u64, source: SymbolSourceFingerprint) -> Self {
-        Self {
-            generation,
-            state: Validation::Requested(source),
-        }
-    }
-
+impl SymbolValidation {
     pub(super) fn temporary_document(&self) -> Option<u64> {
-        let Validation::Running { document, .. } = &self.state else {
-            return None;
-        };
-        document
+        self.document
             .comparison
             .is_temporary()
-            .then_some(document.buffer_id)
+            .then_some(self.document.buffer_id)
     }
 }
 
@@ -48,18 +31,10 @@ impl Session {
         &mut self,
         subscription: u64,
         generation: u64,
+        source: SymbolSourceFingerprint,
         outcome: GitComparisonOutcome,
     ) -> Option<GitComparisonOutcome> {
-        let pending = self.client_state.resources.active.get_mut(&subscription)?;
-        let Some(SymbolNavigation {
-            state: Validation::Requested(source),
-            ..
-        }) = pending
-            .pending_symbol
-            .take_if(|pending| pending.generation == generation)
-        else {
-            return Some(outcome);
-        };
+        self.client_state.resources.active.get(&subscription)?;
         let GitComparisonOutcome::Document(document) = outcome else {
             return Some(outcome);
         };
@@ -84,14 +59,13 @@ impl Session {
                     .active
                     .get_mut(&subscription)
                     .unwrap()
-                    .pending_symbol = Some(SymbolNavigation {
-                    generation,
-                    state: Validation::Running {
+                    .source_navigation =
+                    Some(SourceNavigation::ValidatingSymbol(SymbolValidation {
+                        generation,
                         task,
                         document,
                         version,
-                    },
-                });
+                    }));
                 None
             }
             Err(error) => {
@@ -106,25 +80,21 @@ impl Session {
     pub(super) fn poll_symbol_validations(&mut self) {
         let mut completed = Vec::new();
         for (&subscription, page) in &mut self.client_state.resources.active {
-            let Some(SymbolNavigation {
-                state: Validation::Running { task, .. },
-                ..
-            }) = &page.pending_symbol
+            let Some(SourceNavigation::ValidatingSymbol(validation)) = &page.source_navigation
             else {
                 continue;
             };
-            let result = match task.poll() {
+            let result = match validation.task.poll() {
                 Ok(None) => continue,
                 Ok(Some(valid)) => Ok(valid),
                 Err(error) => Err(error),
             };
-            let Some(SymbolNavigation {
+            let Some(SourceNavigation::ValidatingSymbol(SymbolValidation {
                 generation,
-                state:
-                    Validation::Running {
-                        document, version, ..
-                    },
-            }) = page.pending_symbol.take()
+                document,
+                version,
+                ..
+            })) = page.source_navigation.take()
             else {
                 unreachable!("the running validation was polled")
             };

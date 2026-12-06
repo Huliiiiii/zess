@@ -4,8 +4,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::query::{QueryRequest, QueryResult, StatusProgress};
+use crate::query::{QueryRequest, QueryResult};
 use anyhow::{Context, Result, bail};
+use zess_git::GitWorktreeSnapshot;
 use zess_platform::{ProcessRunner, ProcessSpec, SystemProcessRunner};
 
 use crate::filesystem::Snapshot;
@@ -110,7 +111,7 @@ enum TaskKind {
     Background {
         request: QueryRequest,
         result: mpsc::Sender<Result<QueryResult>>,
-        status_progress: Option<mpsc::Sender<StatusProgress>>,
+        status_progress: Option<mpsc::Sender<GitWorktreeSnapshot>>,
     },
     Filesystem {
         path: String,
@@ -124,7 +125,7 @@ pub(crate) struct JobScheduler {
 }
 
 impl JobScheduler {
-    pub(crate) fn new(workspace: Workspace) -> Result<Self> {
+    pub(crate) fn new(workspace: &Workspace) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Task>(QUEUED_JOBS);
         let receiver = Arc::new(Mutex::new(receiver));
 
@@ -210,7 +211,7 @@ impl JobScheduler {
     pub(crate) fn try_start(
         &self,
         request: QueryRequest,
-        status_progress: Option<mpsc::Sender<StatusProgress>>,
+        status_progress: Option<mpsc::Sender<GitWorktreeSnapshot>>,
     ) -> Result<Option<Job<Result<QueryResult>>>> {
         self.enqueue(|result| TaskKind::Background {
             request,

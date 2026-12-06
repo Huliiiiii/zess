@@ -3,7 +3,8 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome};
 
-use super::{presentation::relative_title, *};
+use super::*;
+use crate::documents::workspace_relative_document_path;
 use crate::pages::live_diff::{ComparisonLines, stage_worktree_selection};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -39,18 +40,11 @@ pub(super) struct Gutter {
 }
 
 pub(super) fn file_path(state: &SessionSnapshot, id: u64) -> Option<Cow<'_, str>> {
-    if state.workspace_root.is_empty() {
-        return None;
-    }
     let buffer = state.buffers.iter().find(|buffer| buffer.id == id)?;
     let BufferKind::Text { path: Some(path) } = &buffer.kind else {
         return None;
     };
-    let relative = relative_title(path, &state.workspace_root)?;
-    if path[..path.len() - relative.len()].ends_with('\\') && relative.contains('\\') {
-        return Some(relative.replace('\\', "/").into());
-    }
-    Some(relative.into())
+    workspace_relative_document_path(&state.workspace_root, path)
 }
 
 impl Gutter {
@@ -229,9 +223,27 @@ impl Workbench {
     }
 
     pub(super) fn refresh_git_gutter(&mut self) {
+        self.invalidate_git_gutter(None);
+        self.read_git_gutter();
+    }
+
+    pub(super) fn invalidate_git_gutter(&mut self, paths: Option<&[String]>) {
         if let Some(gutter) = &mut self.git_gutter {
+            let previous = gutter.revision;
             gutter.revision += 1;
-            self.read_git_gutter();
+            if let Some(paths) = paths {
+                for cached in gutter.cache.values_mut() {
+                    if cached.revision == previous && !paths.contains(&cached.path) {
+                        cached.revision = gutter.revision;
+                    }
+                }
+                if let Some(reading) = &mut gutter.reading
+                    && reading.revision == previous
+                    && !paths.contains(&reading.file.path)
+                {
+                    reading.revision = gutter.revision;
+                }
+            }
         }
     }
 
@@ -244,22 +256,23 @@ impl Workbench {
     }
 
     pub(super) fn git_gutter_subscription(&self, id: u64) -> bool {
-        self.git_gutter
-            .as_ref()
-            .and_then(|gutter| gutter.pages.subscription())
-            == Some(id)
+        self.git_gutter_subscription_id() == Some(id)
+    }
+
+    pub(super) fn git_gutter_subscription_id(&self) -> Option<u64> {
+        self.git_gutter.as_ref()?.pages.subscription()
     }
 
     pub(super) fn apply_git_gutter_update(
         &mut self,
         update: ResourceUpdate,
         state: &SessionSnapshot,
-    ) {
+    ) -> GitWorktreeChanges {
         let gutter = self.git_gutter.as_mut().unwrap();
         let publication = gutter.pages.apply(update);
         if let Some(outcome) = publication.git_comparison {
             let Some(read) = gutter.reading.take() else {
-                return;
+                return publication.git_worktree_changes;
             };
             if read.revision == gutter.revision
                 && file_path(state, read.file.buffer).as_deref() == Some(read.file.path.as_str())
@@ -276,19 +289,24 @@ impl Workbench {
                         &baseline,
                     );
                 } else {
-                    gutter.cache.insert(read.file.buffer, CachedComparison {
-                        path: read.file.path,
-                        revision: read.revision,
-                        comparison: None,
-                    });
+                    gutter.cache.insert(
+                        read.file.buffer,
+                        CachedComparison {
+                            path: read.file.path,
+                            revision: read.revision,
+                            comparison: None,
+                        },
+                    );
                 }
             }
             self.read_git_gutter();
-        } else if publication.requests.into_iter().any(|request| {
-            matches!(request, HostRequest::Action { name, .. } if name == "git.refresh-gutter")
-        }) {
+        } else if publication
+            .requests
+            .contains(&HostRequest::RefreshGitGutter)
+        {
             self.refresh_git_gutter();
         }
+        publication.git_worktree_changes
     }
 
     pub(super) fn poll_git_gutter(&self) -> bool {
@@ -342,10 +360,9 @@ impl Workbench {
         &self,
         pane: DocumentPane,
         state: &SessionSnapshot,
-    ) -> Option<(&ComparisonLines, u64)> {
+    ) -> Option<&ComparisonLines> {
         let comparison = self.git_gutter_comparison(pane, state)?;
-        let version = self.documents.text(pane.buffer_id)?.version();
-        Some((&comparison.lines, version))
+        Some(&comparison.lines)
     }
 
     pub(super) fn git_gutter_has_hunk(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {

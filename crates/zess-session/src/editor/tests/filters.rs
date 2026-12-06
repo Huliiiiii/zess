@@ -83,6 +83,89 @@ fn file_filters_support_globs_and_regexes_without_changing_literal_case() {
 }
 
 #[test]
+fn rooted_file_filter_reveals_the_path_to_a_collapsed_directory() {
+    let fixture = Fixture::new();
+    for directory in ["client[ work/src", "client[ work/src2", "server/src"] {
+        fs::create_dir_all(fixture.0.join(directory)).unwrap();
+        fs::write(fixture.0.join(directory).join("codec.rs"), "text").unwrap();
+        fs::write(fixture.0.join(directory).join("notes.txt"), "text").unwrap();
+    }
+    let mut session = fixture.session(&[]);
+    session.command("files").unwrap();
+    settle(&mut session);
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus].item_ids(),
+        ["client[ work", "server"]
+    );
+
+    session.input("/");
+    query(&mut session, Regex, r#""./client[ work/src" \.rs$"#);
+    settle(&mut session);
+    assert!(
+        session
+            .client_state
+            .prompt
+            .as_ref()
+            .unwrap()
+            .error
+            .is_none(),
+        "{}",
+        session.client_state.status
+    );
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus].item_ids(),
+        [
+            "client[ work",
+            "client[ work/src",
+            "client[ work/src/codec.rs"
+        ]
+    );
+
+    session.input("Esc");
+    settle(&mut session);
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus].item_ids(),
+        ["client[ work", "server"]
+    );
+}
+
+#[test]
+fn changing_the_rooted_find_scope_searches_the_new_directory_recursively() {
+    let fixture = Fixture::new();
+    for directory in ["client/src/deep", "client/src2/deep", "server/src/deep"] {
+        fs::create_dir_all(fixture.0.join(directory)).unwrap();
+        fs::write(fixture.0.join(directory).join("codec.rs"), "text").unwrap();
+        fs::write(fixture.0.join(directory).join("notes.txt"), "text").unwrap();
+    }
+    let mut session = fixture.session(&[]);
+    session.command("files").unwrap();
+    settle(&mut session);
+    session.input("f");
+    for (scope, expected) in [
+        ("./client/src **/*.rs", "client/src/deep/codec.rs"),
+        ("./server/src **/*.rs", "server/src/deep/codec.rs"),
+    ] {
+        query(&mut session, Glob, scope);
+        settle(&mut session);
+        assert!(
+            session
+                .client_state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none(),
+            "{}",
+            session.client_state.status
+        );
+        assert_eq!(
+            session.client_state.views[&session.client_state.focus].item_ids(),
+            [expected]
+        );
+    }
+}
+
+#[test]
 fn invalid_filter_submission_keeps_the_last_results_and_view_position_until_corrected() {
     let fixture = Fixture::new();
     for index in 0..30 {
@@ -220,7 +303,7 @@ fn escaping_a_file_filter_restores_the_applied_query_and_position_after_refresh(
     let view = session.client_state.focus;
     view_snapshot(&mut session, view);
     session
-        .execute_command("data.goto-last", json!({}))
+        .execute_command("data.goto-last", &json!({}))
         .unwrap();
     let before = view_snapshot(&mut session, view);
     assert!(before.scroll > 0);
@@ -425,13 +508,15 @@ fn configuration_reload_restores_the_outline_filter_and_selection_when_returning
     );
     let mut session = fixture.session(&[path]);
     session.command("outline").unwrap();
-    session.execute_command("data.filter", json!({})).unwrap();
+    session.execute_command("data.filter", &json!({})).unwrap();
     session
-        .execute_command("prompt.insert-text", json!({"text":"brav"}))
+        .execute_command("prompt.insert-text", &json!({"text":"brav"}))
         .unwrap();
-    session.execute_command("prompt.submit", json!({})).unwrap();
     session
-        .execute_command("data.move-down", json!({}))
+        .execute_command("prompt.submit", &json!({}))
+        .unwrap();
+    session
+        .execute_command("data.move-down", &json!({}))
         .unwrap();
     let view = session.client_state.focus;
     let before = view_snapshot(&mut session, view);
@@ -499,6 +584,8 @@ fn git_filters_keep_status_paths_and_commit_rows_as_their_matching_fields() {
     }
     fs::write(fixture.0.join("src/École.rs"), "second\n").unwrap();
     fs::write(fixture.0.join("other.txt"), "changed\n").unwrap();
+    fs::create_dir(fixture.0.join("src2")).unwrap();
+    fs::write(fixture.0.join("src2/École.rs"), "untracked\n").unwrap();
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
@@ -515,11 +602,16 @@ fn git_filters_keep_status_paths_and_commit_rows_as_their_matching_fields() {
         assert!(ids.iter().any(|id| id == "file:src/École.rs"), "{value}");
         assert!(!ids.iter().any(|id| id == "file:other.txt"), "{value}");
     }
+    for value in [r"./src \.rs$", r"./src ^ M src/École\.rs$"] {
+        query(&mut session, Regex, value);
+        let ids = session.client_state.views[&session.client_state.focus].item_ids();
+        assert!(ids.iter().any(|id| id == "file:src/École.rs"), "{value}");
+        assert!(!ids.iter().any(|id| id == "file:src2/École.rs"), "{value}");
+    }
     query(&mut session, Plain, "école");
-    assert!(
-        session.client_state.views[&session.client_state.focus]
-            .item_ids()
-            .is_empty()
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus].item_ids(),
+        [] as [std::string::String; 0]
     );
     session.input("Enter");
     session.command("git.page-history").unwrap();
@@ -543,6 +635,11 @@ fn git_filters_keep_status_paths_and_commit_rows_as_their_matching_fields() {
     session.input("Enter");
     settle(&mut session);
     session.input("/");
+    query(&mut session, Plain, "./src");
+    assert_eq!(
+        session.client_state.views[&session.client_state.focus].item_ids(),
+        [] as [std::string::String; 0]
+    );
     for (kind, value) in [
         (Plain, "A src/École"),
         (Glob, "**/École.rs"),
@@ -584,7 +681,7 @@ fn closing_help_restores_the_filter_draft_and_allows_input_to_continue() {
     query(&mut session, Plain, "Alpha");
     query(&mut session, Regex, "[");
     session.command("help").unwrap();
-    session.execute_command("help.close", json!({})).unwrap();
+    session.execute_command("help.close", &json!({})).unwrap();
     assert_eq!(session.client_state.focus, source);
     let prompt = session.active_prompt().unwrap();
     assert!(matches!(prompt.query(), Some((Regex, "["))));

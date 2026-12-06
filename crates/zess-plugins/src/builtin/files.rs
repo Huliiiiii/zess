@@ -1,16 +1,15 @@
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet, VecDeque},
-};
-use zess_filter::{Case, Filter};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use zess_filter::Case;
+use zess_plugin::PathFilter;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use zess_plugin::{
-    BufferId, FileTree, FileTreeListing, HostRequest, ItemSelection, ModeId, OperationCompletion,
-    PageCachePolicy, PluginInput, PluginOutput, QueryWatch, ViewId, file_tree_parent,
+    BufferId, FileEdit, FileTreeListing, HostRequest, ItemFilterDomain, ItemSelection, ModeId,
+    OperationCompletion, PageCachePolicy, PluginInput, PluginOutput, QueryWatch, ViewId,
+    WorkspaceFileEntry, WorkspaceFileTree, file_tree_parent,
 };
-use zess_ui::{Display, DisplayRow, tree_disclosure};
+use zess_ui::{ColumnAlignment, Display, DisplayRow};
 
 use super::{
     Event, Services, ViewOptions,
@@ -37,6 +36,15 @@ struct Model {
     directories: BTreeMap<String, Vec<Entry>>,
 }
 
+impl Model {
+    fn entry(&self, path: &str) -> Option<&Entry> {
+        self.directories
+            .get(file_tree_parent(path))?
+            .iter()
+            .find(|entry| entry.path == path)
+    }
+}
+
 struct FilesOptions {
     git_status: bool,
 }
@@ -61,10 +69,11 @@ impl FilesOptions {
 struct FileView {
     options: ViewOptions<FilesOptions>,
     expanded: BTreeSet<String>,
-    filter: Filter,
+    filter: PathFilter,
     show_ignored: bool,
     target: Option<String>,
     directories: BTreeMap<String, DirectoryRequest>,
+    requested_directories: BTreeSet<String>,
     rename: Option<RenameSession>,
     browser: Browser,
     find: Option<FindSession>,
@@ -109,51 +118,31 @@ fn settle_directory(
     })
 }
 
-fn tree<'a>(
-    directories: &'a BTreeMap<String, Vec<Entry>>,
-    view: &FileView,
-) -> Vec<(Cow<'a, Entry>, usize)> {
-    fn visit<'a>(
-        directories: &'a BTreeMap<String, Vec<Entry>>,
-        view: &FileView,
-        path: &str,
-        depth: usize,
-        out: &mut Vec<(Cow<'a, Entry>, usize)>,
-    ) {
-        if let Some(entries) = directories.get(path) {
+fn expanded_directories(model: &Model, view: &FileView) -> BTreeSet<String> {
+    fn visit(model: &Model, view: &FileView, path: &str, paths: &mut BTreeSet<String>) {
+        if let Some(entries) = model.directories.get(path) {
             for entry in entries {
-                if entry.ignored && !view.show_ignored {
-                    continue;
-                }
-                out.push((Cow::Borrowed(entry), depth));
                 if entry.kind == DirectoryEntryKind::Directory
-                    && view.expanded.contains(&entry.path)
+                    && (view.show_ignored || !entry.ignored)
+                    && view.is_expanded(&entry.path)
                 {
-                    visit(directories, view, &entry.path, depth + 1, out);
+                    paths.insert(entry.path.clone());
+                    visit(model, view, &entry.path, paths);
                 }
             }
         }
     }
-    let mut entries = Vec::new();
-    visit(directories, view, "", 0, &mut entries);
-    entries
-}
-
-fn expanded_directories(model: &Model, view: &FileView) -> BTreeSet<String> {
     let mut paths = BTreeSet::from([String::new()]);
-    for (entry, _) in tree(&model.directories, view) {
-        if entry.kind == DirectoryEntryKind::Directory && view.expanded.contains(&entry.path) {
-            paths.insert(entry.path.clone());
-        }
-    }
+    visit(model, view, "", &mut paths);
     paths
 }
 
 impl FileView {
-    fn listing(&self, path: &str) -> FileTreeListing {
-        if !path.is_empty() && !self.expanded.contains(path) {
-            return FileTreeListing::Closed;
-        }
+    fn is_expanded(&self, path: &str) -> bool {
+        self.expanded.contains(path) || self.filter.contains_scope(path)
+    }
+
+    fn directory_listing(&self, path: &str) -> FileTreeListing {
         match self.directories.get(path) {
             Some(DirectoryRequest::Settled) => FileTreeListing::Ready,
             Some(DirectoryRequest::Failed) => FileTreeListing::Failed,
@@ -175,23 +164,16 @@ impl FileView {
         if event == Event::ViewLeaving {
             return Ok(());
         }
+        let mut paths = expanded_directories(model, self);
+        paths.extend(self.requested_directories.iter().cloned());
         let visible = (event == Event::ToggleIgnored && !self.show_ignored)
             .then(|| expanded_directories(model, self));
-        let expanded = &self.expanded;
         self.directories.retain(|path, _| {
-            if browser::changed(event, input, "fs.list", Some(path))
-                || visible.as_ref().is_some_and(|paths| !paths.contains(path))
-            {
-                return false;
-            }
-            let mut path = path.as_str();
-            while !path.is_empty() {
-                if !expanded.contains(path) {
-                    return false;
-                }
-                path = file_tree_parent(path);
-            }
-            true
+            paths.contains(path)
+                && !browser::changed(event, input, |watch| {
+                    matches!(watch, QueryWatch::Directory { path: watched } if watched == path)
+                })
+                && visible.as_ref().is_none_or(|paths| paths.contains(path))
         });
         for (path, job) in &mut self.directories {
             let DirectoryRequest::Running(task) = job else {
@@ -201,7 +183,8 @@ impl FileView {
                 *job = settle_directory(model, path, result, output)?;
             }
         }
-        let paths = expanded_directories(model, self);
+        let mut paths = expanded_directories(model, self);
+        paths.extend(self.requested_directories.iter().cloned());
         self.directories.retain(|path, _| paths.contains(path));
         let mut running = self
             .directories
@@ -213,7 +196,7 @@ impl FileView {
                 continue;
             }
             let query = QueryRequest::List { path: path.clone() };
-            let cached = services.borrow().cached_query(&query);
+            let cached = services.borrow_mut().cached_query(&query);
             let request = match cached.transpose() {
                 Some(result) => settle_directory(model, &path, result, output)?,
                 None if running < 4 => {
@@ -233,7 +216,7 @@ fn parent(path: &str) -> String {
 }
 
 struct FindSession {
-    query: Filter,
+    query: PathFilter,
     original_selection: ItemSelection,
     traversal: FindTraversal,
 }
@@ -245,24 +228,30 @@ struct FindTraversal {
     entries: Vec<Entry>,
 }
 
+impl FindTraversal {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::from([String::new()]),
+            tasks: BTreeMap::new(),
+            visited: BTreeSet::new(),
+            entries: Vec::new(),
+        }
+    }
+}
+
 impl FindSession {
     fn new(original_selection: ItemSelection) -> Self {
         Self {
-            query: Filter::default(),
+            query: PathFilter::default(),
             original_selection,
-            traversal: FindTraversal {
-                pending: VecDeque::from([String::new()]),
-                tasks: BTreeMap::new(),
-                visited: BTreeSet::new(),
-                entries: Vec::new(),
-            },
+            traversal: FindTraversal::new(),
         }
     }
 
     fn restart(self) -> Self {
         Self {
-            query: self.query,
-            ..Self::new(self.original_selection)
+            traversal: FindTraversal::new(),
+            ..self
         }
     }
 
@@ -290,8 +279,12 @@ impl FindSession {
                             continue;
                         }
                         if entry.kind == DirectoryEntryKind::Directory {
-                            self.traversal.pending.push_back(entry.path.clone());
-                        } else {
+                            if self.query.is_in_scope(&entry.path)
+                                || self.query.contains_scope(&entry.path)
+                            {
+                                self.traversal.pending.push_back(entry.path.clone());
+                            }
+                        } else if self.query.is_in_scope(&entry.path) {
                             self.traversal.entries.push(entry.clone());
                         }
                     }
@@ -349,8 +342,12 @@ impl Files {
 }
 
 impl BufferPlugin for Files {
+    fn item_filter_domain(&self) -> ItemFilterDomain {
+        ItemFilterDomain::WorkspacePath
+    }
+
     fn page_cache_policy(&self) -> PageCachePolicy {
-        PageCachePolicy::FileTree
+        PageCachePolicy::WorkspaceFiles
     }
 
     fn validate_view_options(&self, options: &Value) -> Result<()> {
@@ -387,25 +384,20 @@ impl BufferPlugin for Files {
             options.git_status,
             &mut output,
         )?;
-        let entries = tree(&model.directories, view);
         let primary = input.selection.primary.as_deref();
-        let current = entries
-            .iter()
-            .find(|(entry, _)| Some(entry.path.as_str()) == primary);
         let selected = &input.selection.selected;
         let operation_entry = |path: &str| {
-            if let Some(find) = &view.find {
-                find.traversal
-                    .entries
-                    .iter()
-                    .find(|entry| entry.path == path)
-            } else {
-                entries
-                    .iter()
-                    .map(|(entry, _)| entry.as_ref())
-                    .find(|entry| entry.path == path)
-            }
+            view.find.as_ref().map_or_else(
+                || model.entry(path),
+                |find| {
+                    find.traversal
+                        .entries
+                        .iter()
+                        .find(|entry| entry.path == path)
+                },
+            )
         };
+        let current = primary.and_then(operation_entry);
         match event {
             Event::Init | Event::Navigate => {
                 if let Some(path) = input.argument["path"].as_str() {
@@ -417,9 +409,19 @@ impl BufferPlugin for Files {
                     view.target = Some(path.into());
                 }
             }
+            Event::FileDirectories => {
+                view.requested_directories = match &input.resource_argument {
+                    Some(zess_plugin::ResourceArgument::FileDirectories(paths)) => {
+                        paths.iter().cloned().collect()
+                    }
+                    _ => serde_json::from_value(input.argument.clone())
+                        .context("Files directory request requires paths")?,
+                };
+            }
             Event::Left => {
-                if let Some((entry, _)) = current {
-                    if !view.expanded.remove(&entry.path) {
+                if let Some(entry) = current {
+                    if view.filter.contains_scope(&entry.path) || !view.expanded.remove(&entry.path)
+                    {
                         let parent = parent(&entry.path);
                         if !parent.is_empty() {
                             output.selection = Some(browser::single(Some(parent)));
@@ -431,15 +433,17 @@ impl BufferPlugin for Files {
                 }
             }
             Event::Right => {
-                if let Some((entry, _)) = current
+                if let Some(entry) = current
                     && entry.kind == DirectoryEntryKind::Directory
+                    && !view.filter.contains_scope(&entry.path)
                 {
                     view.expanded.insert(entry.path.clone());
                 }
             }
             Event::Toggle => {
-                if let Some((entry, _)) = current
+                if let Some(entry) = current
                     && entry.kind == DirectoryEntryKind::Directory
+                    && !view.filter.contains_scope(&entry.path)
                     && !view.expanded.remove(&entry.path)
                 {
                     view.expanded.insert(entry.path.clone());
@@ -453,11 +457,7 @@ impl BufferPlugin for Files {
                 let selected = selected
                     .iter()
                     .map(|path| {
-                        entries
-                            .iter()
-                            .map(|(entry, _)| entry.as_ref())
-                            .chain(view.find.iter().flat_map(|find| &find.traversal.entries))
-                            .find(|entry| &entry.path == path)
+                        operation_entry(path)
                             .ok_or_else(|| anyhow::anyhow!("Selected path is unavailable: {path}"))
                             .map(|entry| Target {
                                 path: entry.path.clone(),
@@ -493,10 +493,14 @@ impl BufferPlugin for Files {
                     == Some(FilePrompt::Find) =>
             {
                 if let Some(find) = &mut view.find {
-                    find.query = Filter::compile(
+                    let query = PathFilter::compile(
                         input.query.as_ref().context("Find query is required")?,
                         Case::Sensitive,
                     )?;
+                    if find.query.scope().unwrap_or("") != query.scope().unwrap_or("") {
+                        find.traversal = FindTraversal::new();
+                    }
+                    find.query = query;
                     output.selection = Some(ItemSelection::default());
                 }
             }
@@ -536,12 +540,13 @@ impl BufferPlugin for Files {
             },
             Event::ToggleIgnored => {
                 view.show_ignored = !view.show_ignored;
+                view.requested_directories.clear();
                 if let Some(find) = view.find.take() {
                     view.find = Some(find.restart());
                 }
             }
             Event::FilterChanged => {
-                view.filter = Filter::compile(
+                view.filter = PathFilter::compile(
                     input.query.as_ref().context("Filter query is required")?,
                     Case::Sensitive,
                 )?;
@@ -549,14 +554,14 @@ impl BufferPlugin for Files {
             }
             Event::Select => view.target = None,
             Event::Open => {
-                if let Some((entry, _)) = current
+                if let Some(entry) = current
                     && entry.kind != DirectoryEntryKind::Directory
                 {
                     open(&mut output, &entry.path, false);
                 }
             }
             Event::Edit | Event::EditLayer => {
-                if let Some((entry, _)) = current
+                if let Some(entry) = current
                     && entry.kind != DirectoryEntryKind::Directory
                 {
                     open(&mut output, &entry.path, event == Event::EditLayer);
@@ -573,10 +578,10 @@ impl BufferPlugin for Files {
                     bail!("Selected path is unavailable: {path}");
                 }
                 let mut directory = match current {
-                    Some((entry, _)) if entry.kind == DirectoryEntryKind::Directory => {
+                    Some(entry) if entry.kind == DirectoryEntryKind::Directory => {
                         entry.path.clone()
                     }
-                    Some((entry, _)) => parent(&entry.path),
+                    Some(entry) => parent(&entry.path),
                     None => String::new(),
                 };
                 if !directory.is_empty() {
@@ -607,9 +612,11 @@ impl BufferPlugin for Files {
             }
             _ => {}
         }
-        if matches!(event, Event::FsChanged | Event::Refresh)
-            && let Some(find) = view.find.take()
-        {
+        let find_changed = event == Event::Refresh
+            || browser::changed(event, input, |watch| {
+                matches!(watch, QueryWatch::Directory { .. })
+            });
+        if find_changed && let Some(find) = view.find.take() {
             view.find = Some(find.restart());
         }
         if event == Event::Refresh {
@@ -620,42 +627,61 @@ impl BufferPlugin for Files {
             view.rename = None;
         }
         view.update_directories(&self.services, model, event, input, &mut output)?;
-        let mut entries = tree(&model.directories, view);
+        let workspace_tree = view.find.is_none();
         let tree_loading = event != Event::ViewLeaving
-            && (view.listing("") == FileTreeListing::Loading
-                || entries.iter().any(|(entry, _)| {
-                    entry.kind == DirectoryEntryKind::Directory
-                        && view.listing(&entry.path) == FileTreeListing::Loading
-                }));
-        for operation in &model.pending {
-            if let Operation::Create { path, directory } = operation {
-                entries.push((
-                    Cow::Owned(Entry {
-                        path: path.clone(),
-                        name: path.clone(),
-                        kind: if *directory {
-                            DirectoryEntryKind::Directory
-                        } else {
-                            DirectoryEntryKind::File
-                        },
-                        ignored: false,
-                        size: 0,
-                    }),
-                    0,
-                ));
-            }
-        }
-        if view.find.is_none() && view.filter.is_empty() && model.pending.is_empty() {
-            let directories = std::iter::once("")
-                .chain(entries.iter().filter_map(|(entry, _)| {
-                    (entry.kind == DirectoryEntryKind::Directory).then_some(entry.path.as_str())
-                }))
-                .map(|path| (path.to_owned(), view.listing(path)))
+            && expanded_directories(model, view)
+                .iter()
+                .any(|path| view.directory_listing(path) == FileTreeListing::Loading);
+        if workspace_tree {
+            let directories = view
+                .directories
+                .keys()
+                .map(|path| (path.clone(), view.directory_listing(path)))
                 .collect();
-            output.file_tree = Some(FileTree {
+            output.workspace_files = Some(WorkspaceFileTree {
                 expanded: view.expanded.clone(),
-                directories,
                 show_ignored: view.show_ignored,
+                directories,
+                entries: view
+                    .directories
+                    .iter()
+                    .filter_map(|(path, state)| {
+                        let DirectoryRequest::Settled = state else {
+                            return None;
+                        };
+                        let entries = model.directories.get(path)?;
+                        Some((
+                            path.clone(),
+                            entries
+                                .iter()
+                                .filter(|entry| view.show_ignored || !entry.ignored)
+                                .map(|entry| WorkspaceFileEntry {
+                                    path: entry.path.clone(),
+                                    name: entry.name.clone(),
+                                    directory: entry.kind == DirectoryEntryKind::Directory,
+                                })
+                                .collect(),
+                        ))
+                    })
+                    .collect(),
+                pending: model
+                    .pending
+                    .iter()
+                    .map(|op| {
+                        let edit = match op {
+                            Operation::Create { directory, .. } => FileEdit::Create {
+                                directory: *directory,
+                            },
+                            Operation::Rename { to, .. } => FileEdit::Rename {
+                                destination: to.clone(),
+                            },
+                            Operation::Delete { .. } => FileEdit::Delete,
+                        };
+                        (op.path().into(), edit)
+                    })
+                    .collect(),
+                badges: options.git_status.then(|| view.git_status.badges().clone()),
+                git_scan: view.git_status.shared_scan(),
             });
         }
         let rows = if let Some(find) = &mut view.find {
@@ -675,24 +701,19 @@ impl BufferPlugin for Files {
                 })
                 .collect()
         } else {
-            entries
-                .into_iter()
-                .filter(|(entry, _)| view.filter.is_match(&entry.path))
-                .map(|(entry, depth)| row(entry, depth, model, view))
-                .collect::<Vec<_>>()
+            Vec::new()
         };
         if let Some(target) = &view.target
-            && rows.iter().any(|row| &row.id == target)
+            && ((workspace_tree && model.entry(target).is_some())
+                || rows.iter().any(|row| &row.id == target))
         {
             output.selection = Some(browser::single(view.target.take()));
         }
-        let loading = tree_loading
-            || view.find.as_ref().is_some_and(FindSession::loading)
-            || view.git_status.loading();
+        let loading = tree_loading || view.find.as_ref().is_some_and(FindSession::loading);
         output.changed |= old_pending != model.pending;
         output.modified = Some(!model.pending.is_empty());
         output.display = Some(Display {
-            column_alignment: Default::default(),
+            column_alignment: ColumnAlignment::default(),
             right_inset: 1,
             rows_revision: None,
             tabs: Vec::new(),
@@ -724,24 +745,40 @@ impl BufferPlugin for Files {
             .chain(view.find.iter().flat_map(|find| &find.traversal.visited))
             .collect::<BTreeSet<_>>();
         let watches = output.watches.get_or_insert_default();
-        watches.extend(paths.into_iter().map(|path| QueryWatch {
-            operation: "fs.list".into(),
-            argument: json!({"path":path}),
-        }));
-        browser::reconcile(input, &mut output);
-        let view_primary = output
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.primary.as_deref());
+        watches.extend(
+            paths
+                .into_iter()
+                .map(|path| QueryWatch::Directory { path: path.clone() }),
+        );
+        if !workspace_tree {
+            browser::reconcile(input, &mut output);
+        }
+        let selection = if workspace_tree {
+            output
+                .selection
+                .as_ref()
+                .or_else(|| Some(input.view_selection()))
+        } else {
+            output.selection.as_ref()
+        };
+        let view_primary = selection.and_then(|selection| selection.primary.as_deref());
         let (preview_event, path) = match (event, primary) {
             (Event::Preview, Some(path)) => {
                 let rows = &output.display.as_ref().unwrap().rows;
-                if !rows.iter().any(|row| row.id == path) {
+                if !(if workspace_tree {
+                    model.entry(path).is_some()
+                } else {
+                    rows.iter().any(|row| row.id == path)
+                }) {
                     bail!("Selected path is unavailable: {path}");
                 }
                 (event, Some(path))
             }
             (Event::Preview, None) => (Event::Unknown, view_primary),
+            _ if workspace_tree => (
+                event,
+                view_primary.filter(|path| model.entry(path).is_some()),
+            ),
             _ => (event, view_primary),
         };
         let query = path.map(|path| PreviewQuery {
@@ -751,10 +788,27 @@ impl BufferPlugin for Files {
             },
             path: path.into(),
         });
-        view.browser
-            .update_surface(&self.services, preview_event, input, &mut output, query)?;
+        if workspace_tree
+            && (event == Event::FileDirectories
+                || (input.mode == ModeId::FILTER && event != Event::Select))
+        {
+            view.browser
+                .keep_surface(&self.services, preview_event, input, &mut output)?;
+        } else {
+            view.browser.update_surface(
+                &self.services,
+                preview_event,
+                input,
+                &mut output,
+                query,
+            )?;
+        }
         view.yanks.advance(&self.services, event, &mut output);
-        if loading {
+        let listing_pending = view
+            .directories
+            .values()
+            .any(|request| matches!(request, DirectoryRequest::Running(_)));
+        if loading || listing_pending || view.git_status.loading() {
             output.requests.push(HostRequest::Schedule { after_ms: 50 });
         }
         Ok(output)
@@ -804,68 +858,6 @@ impl BufferPlugin for Files {
     }
 }
 
-fn row(entry: Cow<'_, Entry>, depth: usize, model: &Model, view: &FileView) -> DisplayRow {
-    const DELETE_PREFIX: &str = "− ";
-    const CREATE_PREFIX: &str = "+ ";
-
-    let directory = entry.kind == DirectoryEntryKind::Directory;
-    let operation = model.pending.iter().find(|op| op.path() == entry.path);
-    let prefix = if directory {
-        tree_disclosure(view.expanded.contains(&entry.path))
-    } else {
-        "  "
-    };
-    let mut text = String::from(prefix);
-    let matches;
-    let path_matches = view.filter.match_ranges(&entry.path);
-    let mut append_path = |marker: &str, path_suffix: &str| {
-        text.push_str(marker);
-        let path_offset = text.len();
-        text.push_str(path_suffix);
-        let source_start = entry.path.len() - path_suffix.len();
-        browser::project_match_ranges(&path_matches, source_start..entry.path.len(), path_offset)
-            .collect()
-    };
-    let style = match operation {
-        Some(Operation::Delete { .. }) => {
-            matches = append_path(DELETE_PREFIX, &entry.path);
-            text.push_str(" [delete]");
-            "error"
-        }
-        Some(Operation::Rename { to, .. }) => {
-            matches = append_path("", &entry.path);
-            text.push_str(" → ");
-            text.push_str(to);
-            "warning"
-        }
-        Some(Operation::Create { .. }) => {
-            matches = append_path(CREATE_PREFIX, &entry.path);
-            text.push_str(" [new, unsaved]");
-            "warning"
-        }
-        None => {
-            matches = append_path("", &entry.name);
-            if directory { "directory" } else { "" }
-        }
-    };
-    let id = match entry {
-        Cow::Borrowed(entry) => entry.path.clone(),
-        Cow::Owned(entry) => entry.path,
-    };
-    let mut row = DisplayRow {
-        id,
-        text,
-        matches,
-        style: style.into(),
-        depth,
-        ..DisplayRow::default()
-    };
-    if operation.is_none() {
-        view.git_status.decorate(&mut row, directory);
-    }
-    row
-}
-
 fn open(output: &mut PluginOutput, path: &str, layer: bool) {
     output.requests.push(if layer {
         HostRequest::FileLayer {
@@ -873,9 +865,9 @@ fn open(output: &mut PluginOutput, path: &str, layer: bool) {
             line: 0,
         }
     } else {
-        HostRequest::Action {
-            name: "browser.open-source".into(),
-            argument: json!({"path":path,"line":0}),
+        HostRequest::OpenBrowserSource {
+            path: path.into(),
+            line: 0,
         }
     });
 }

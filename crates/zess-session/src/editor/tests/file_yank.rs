@@ -74,7 +74,7 @@ fn path_yanks_use_the_system_clipboard_by_default() {
         ),
         ("files.yank-name", "note.txt".to_owned()),
     ] {
-        session.execute_command(command, json!({})).unwrap();
+        session.execute_command(command, &json!({})).unwrap();
         let mut clipboard = Vec::new();
         session.flush_clipboard_writes(|text| {
             clipboard.push(text);
@@ -292,7 +292,7 @@ fn content_yanks_copy_all_selected_files_to_the_system_clipboard() {
         anchor: Some("a.txt".into()),
     };
     session
-        .execute_command("files.yank-content", json!({}))
+        .execute_command("files.yank-content", &json!({}))
         .unwrap();
     settle(&mut session);
     let mut clipboard = Vec::new();
@@ -359,7 +359,7 @@ fn diff_yanks_copy_the_working_changes_from_head() {
         anchor: Some("note.txt".into()),
     };
     session
-        .execute_command("files.yank-diff", json!({}))
+        .execute_command("files.yank-diff", &json!({}))
         .unwrap();
     settle(&mut session);
     let mut clipboard = Vec::new();

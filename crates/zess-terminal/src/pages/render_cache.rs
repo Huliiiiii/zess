@@ -1,4 +1,3 @@
-use zess_plugin::PageCachePolicy;
 use zess_protocol::resource::{
     CachedPreview, CachedRows, PageCacheEntry, PageCacheKey, PageId, PreviewProjection,
 };
@@ -121,7 +120,7 @@ impl RenderCache {
             }
             display.rows = data;
         } else if page.visible_rows.as_ref() == Some(&rows.entry) {
-            if page.cache_policy != PageCachePolicy::FileTree {
+            if !page.cache_policy.uses_file_tree() {
                 return RowsProjection::Unchanged;
             }
             display.rows.clone_from(&page.display.rows);

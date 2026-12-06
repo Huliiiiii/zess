@@ -358,7 +358,7 @@ fn configured_git_colors_are_shared_by_counts_and_diff_lines() {
     let target = session.preview_target(source).unwrap();
     session.focus_preview(session.client_state.focus).unwrap();
     session
-        .execute_command("diff.select-hunk", serde_json::json!({}))
+        .execute_command("diff.select-hunk", &serde_json::json!({}))
         .unwrap();
     let view = view_snapshot(&mut session, target);
     let rows = item_rows(&view.content);

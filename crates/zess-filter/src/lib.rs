@@ -132,7 +132,7 @@ impl Filter {
         })
     }
 
-    pub fn query(&self) -> &Query {
+    pub const fn query(&self) -> &Query {
         &self.query
     }
 

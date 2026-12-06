@@ -154,9 +154,9 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
         language: None,
         path: None,
         text: current.into(),
-        history: Default::default(),
+        history: zess_protocol::document::DocumentHistory::default(),
     }));
-    editor.compared_version = Some(documents.text(pane.buffer_id).unwrap().version());
+    editor.compared_document = documents.text(pane.buffer_id).map(ComparedDocument::new);
     editor.changes = AlignedChange::project(compare_lines(baseline, current)).into();
     editor.baseline_focused = true;
     let area = PreviewArea {
@@ -248,9 +248,9 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
         language: None,
         path: None,
         text: current.into(),
-        history: Default::default(),
+        history: zess_protocol::document::DocumentHistory::default(),
     }));
-    editor.compared_version = Some(documents.text(pane.buffer_id).unwrap().version());
+    editor.compared_document = documents.text(pane.buffer_id).map(ComparedDocument::new);
     editor.changes = AlignedChange::project(compare_lines(baseline, current)).into();
     let area = PreviewArea {
         x: 0,
@@ -272,7 +272,7 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
         Layout::Unified,
         0,
         false,
-        Some((SectionSource::Baseline, 1..10)),
+        Some(&(SectionSource::Baseline, 1..10)),
         None,
     );
 

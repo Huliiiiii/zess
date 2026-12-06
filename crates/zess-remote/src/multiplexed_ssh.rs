@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zess_ipc::framing;
 use zess_platform::{Cancellation, OwnedProcess, ProcessRunner};
-use zess_protocol::{ClientMessage, ConnectionError, VersionInfo};
+use zess_protocol::{ClientMessage, ConnectionError, ServerMessage, VersionInfo};
 
 use crate::{
-    Mux, MuxRole, ProxyHello, RemoteProgress, RemoteStage, ServerBootstrap, SshTarget,
+    Mux, MuxRole, RemoteProgress, RemoteStage, ServerBootstrap, SshTarget,
     bootstrap::{BootstrapCache, CachedProxyStatus, ProxyMode, launch_proxy},
     ssh::{Deadline, classify_process_error},
 };
@@ -133,7 +133,7 @@ impl MuxHello {
 enum BootstrapReply {
     Hello(MuxHello),
     Status(CachedProxyStatus),
-    Legacy(ProxyHello),
+    Legacy(ServerMessage),
 }
 
 pub fn open_server_mux(
@@ -291,10 +291,7 @@ impl SshMux {
             let hello = match reply {
                 BootstrapReply::Hello(hello) => hello,
                 BootstrapReply::Status(CachedProxyStatus::StaleBootstrap) => return Ok(None),
-                BootstrapReply::Legacy(ProxyHello {
-                    message: zess_protocol::ServerMessage::Hello { version },
-                    ..
-                }) => {
+                BootstrapReply::Legacy(ServerMessage::Hello { version }) => {
                     return Err(ConnectionError::non_retryable(anyhow!(
                         "remote Zess build {} does not support SSH multiplexing",
                         version.build_id

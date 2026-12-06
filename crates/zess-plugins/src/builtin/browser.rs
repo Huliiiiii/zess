@@ -1,39 +1,32 @@
 use anyhow::{Context, Result, bail};
-use std::{ops::Range, time::Instant};
+use std::time::Instant;
 use zess_plugin::{
     HostRequest, ItemSelection, PluginInput, PluginOutput, PreviewContent, PreviewLayout,
-    PreviewPane, QueryWatch,
+    PreviewPane, QueryChanges, QueryWatch,
 };
-use zess_ui::DisplayRow;
+use zess_ui::{ColumnAlignment, DisplayRow};
 
 use super::{
     Event, Services,
     schedule::{NavigationDebounce, QueryState},
 };
 use zess_plugin::PluginRegistrar;
-use zess_services::{DirectoryEntryKind, QueryPoll, QueryRequest, QueryResult, StatusProgress};
+use zess_services::{DirectoryEntryKind, QueryPoll, QueryRequest, QueryResult, QueryTask};
 
 #[cfg(test)]
 mod tests;
 
-enum OnDrop {
-    Cancel,
-    CacheFilesystemRead,
-}
-
 pub(super) struct Task {
     services: Services,
-    handle: Option<u64>,
-    on_drop: OnDrop,
+    query: QueryTask,
 }
 
 impl Task {
     pub(super) fn start(services: &Services, request: QueryRequest) -> Result<Self> {
-        let handle = services.borrow_mut().start_query(request)?;
+        let query = services.borrow_mut().start_query(request)?;
         Ok(Self {
             services: services.clone(),
-            handle: Some(handle),
-            on_drop: OnDrop::Cancel,
+            query,
         })
     }
 
@@ -41,57 +34,39 @@ impl Task {
         services: &Services,
         request: QueryRequest,
     ) -> Result<Self> {
-        let mut task = Self::start(services, request)?;
-        task.on_drop = OnDrop::CacheFilesystemRead;
-        Ok(task)
+        let query = services
+            .borrow_mut()
+            .start_retained_filesystem_read(request)?;
+        Ok(Self {
+            services: services.clone(),
+            query,
+        })
     }
 
     pub(super) fn poll(&mut self) -> Result<Option<QueryResult>> {
-        let handle = self.handle.context("job was already consumed")?;
-        match self.services.borrow_mut().poll_query(handle)? {
+        match self.services.borrow_mut().poll_query(&mut self.query)? {
             QueryPoll::Pending => Ok(None),
-            QueryPoll::Ready(result) => {
-                self.handle = None;
-                result.map(Some)
-            }
+            QueryPoll::Ready(result) => result.map(Some),
         }
     }
 
-    pub(super) fn status_progress(&mut self) -> Result<Option<StatusProgress>> {
-        let Some(handle) = self.handle else {
-            return Ok(None);
-        };
-        self.services.borrow_mut().status_progress(handle)
-    }
-}
-
-impl Drop for Task {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle {
-            let mut services = self.services.borrow_mut();
-            match self.on_drop {
-                OnDrop::Cancel => services.cancel_query(handle),
-                OnDrop::CacheFilesystemRead => services.release_filesystem_query(handle),
-            }
-        }
+    pub(super) fn status_progress(&self) -> Result<Option<zess_git::GitWorktreeSnapshot>> {
+        self.services.borrow_mut().status_progress(&self.query)
     }
 }
 
 pub(super) fn changed(
     event: Event,
     input: &PluginInput,
-    operation: &str,
-    path: Option<&str>,
+    matches: impl Fn(&QueryWatch) -> bool,
 ) -> bool {
     if event != Event::FsChanged {
         return false;
     }
-    let Some(queries) = input.argument["queries"].as_array() else {
-        return true;
-    };
-    queries.iter().any(|query| {
-        query["operation"] == operation && path.is_none_or(|path| query["argument"]["path"] == path)
-    })
+    match &input.query_changes {
+        Some(QueryChanges::Watched(watches)) => watches.iter().any(matches),
+        Some(QueryChanges::All) | None => true,
+    }
 }
 
 pub(super) fn single(id: Option<String>) -> ItemSelection {
@@ -100,24 +75,6 @@ pub(super) fn single(id: Option<String>) -> ItemSelection {
         selected: id.iter().cloned().collect(),
         anchor: id,
     }
-}
-
-pub(super) fn project_match_ranges(
-    matches: &[Range<usize>],
-    source: Range<usize>,
-    destination_start: usize,
-) -> impl Iterator<Item = Range<usize>> + '_ {
-    matches.iter().filter_map(move |matched| {
-        let start = matched.start.max(source.start);
-        let end = matched.end.min(source.end);
-        if start >= end {
-            return None;
-        }
-
-        let relative_start = start - source.start;
-        let relative_end = end - source.start;
-        Some(destination_start + relative_start..destination_start + relative_end)
-    })
 }
 
 pub(super) fn reconcile(input: &PluginInput, output: &mut PluginOutput) {
@@ -157,13 +114,17 @@ struct PreviewUpdate {
     focus: bool,
 }
 
+struct PublishedPreview {
+    query: PreviewQuery,
+    content: PreviewContent,
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
     state: QueryState<PreviewQuery>,
     navigation: NavigationDebounce,
     static_preview: Option<String>,
-    content: Option<PreviewContent>,
-    content_query: Option<PreviewQuery>,
+    preview: Option<PublishedPreview>,
     initialized: bool,
     focus_on_ready: bool,
 }
@@ -317,6 +278,16 @@ impl Browser {
         Ok(())
     }
 
+    pub(super) fn keep_surface(
+        &mut self,
+        services: &Services,
+        event: Event,
+        input: &PluginInput,
+        output: &mut PluginOutput,
+    ) -> Result<()> {
+        self.update_surface(services, event, input, output, self.state.query().cloned())
+    }
+
     pub(super) fn pane(
         &mut self,
         services: &Services,
@@ -340,14 +311,13 @@ impl Browser {
         else {
             anyhow::bail!("interactive preview requires a view pane");
         };
-        if let Some(value) = &self.content {
-            *content = value.clone();
+        if let Some(published) = &self.preview {
+            *content = published.content.clone();
         }
         *path = self
-            .content_query
+            .preview
             .as_ref()
-            .map(|query| query.path.clone())
-            .unwrap_or_default();
+            .map_or_else(Default::default, |published| published.query.path.clone());
         *loading = !matches!(self.state, QueryState::Idle { .. })
             || (self.state.query().is_none()
                 && output
@@ -389,19 +359,11 @@ impl Browser {
             self.initialized = true;
         }
         let invalidated = event == Event::Refresh
-            || (matches!(self.state, QueryState::Idle { .. })
+            || (event == Event::FsChanged
+                && matches!(self.state, QueryState::Idle { .. })
                 && query.as_ref().is_some_and(|query| {
-                    if matches!(query.request, QueryRequest::DiffFiles { .. }) {
-                        event == Event::FsChanged
-                            && input.argument["queries"].as_array().is_none_or(|queries| {
-                                queries.iter().any(|changed| {
-                                    changed["operation"] == query.request.operation()
-                                        && changed["argument"] == query.request.argument()
-                                })
-                            })
-                    } else {
-                        changed(event, input, query.request.operation(), Some(&query.path))
-                    }
+                    let watch = query.request.watch();
+                    changed(event, input, |changed| Some(changed) == watch.as_ref())
                 }));
         if query.as_ref() != self.state.query() || invalidated {
             let initial_selection =
@@ -433,14 +395,13 @@ impl Browser {
                 .display
                 .as_ref()
                 .is_some_and(|display| display.loading)
-            && self.content_query.take().is_some()
+            && self.preview.take().is_some()
         {
-            self.content = None;
             preview = Some(PreviewUpdate {
                 path: String::new(),
                 content: PreviewContent::Directory {
                     rows: Vec::new(),
-                    column_alignment: Default::default(),
+                    column_alignment: ColumnAlignment::default(),
                 },
                 focus: false,
             });
@@ -458,7 +419,7 @@ impl Browser {
             *deadline = ready_at;
         }
         let cached = if let QueryState::Waiting { query, .. } = &self.state {
-            services.borrow().cached_query(&query.request)?
+            services.borrow_mut().cached_query(&query.request)?
         } else {
             None
         };
@@ -488,32 +449,28 @@ impl Browser {
             self.state = QueryState::Idle {
                 query: Some(query.clone()),
             };
-            self.content = Some(match result {
+            let content = match result {
                 Ok(value) => decode_preview(value)?,
                 Err(error) => PreviewContent::Unsupported {
                     message: format!("{error:#}"),
                 },
-            });
-            self.content_query = Some(query.clone());
+            };
             preview = Some(PreviewUpdate {
-                path: query.path,
-                content: self.content.clone().unwrap(),
+                path: query.path.clone(),
+                content: content.clone(),
                 focus: self.focus_on_ready,
             });
+            self.preview = Some(PublishedPreview { query, content });
         }
         if event == Event::Preview {
             self.focus_on_ready = true;
             if matches!(self.state, QueryState::Idle { .. })
-                && let Some(content) = &self.content
-                && self.content_query.as_ref() == self.state.query()
+                && let Some(published) = &self.preview
+                && Some(&published.query) == self.state.query()
             {
                 preview = Some(PreviewUpdate {
-                    path: self
-                        .state
-                        .query()
-                        .map(|query| query.path.clone())
-                        .unwrap_or_default(),
-                    content: content.clone(),
+                    path: published.query.path.clone(),
+                    content: published.content.clone(),
                     focus: true,
                 });
             }
@@ -530,14 +487,15 @@ impl Browser {
             output.requests.push(HostRequest::Schedule { after_ms });
         }
         if let Some(query) = if matches!(self.state, QueryState::Waiting { .. }) {
-            self.content_query.as_ref()
+            self.preview.as_ref().map(|preview| &preview.query)
         } else {
             self.state.query()
         } {
-            output.watches.get_or_insert_default().push(QueryWatch {
-                operation: query.request.operation().into(),
-                argument: query.request.argument(),
-            });
+            let watch = query
+                .request
+                .watch()
+                .expect("the preview read has an observable source");
+            output.watches.get_or_insert_default().push(watch);
         }
         Ok(preview)
     }
@@ -571,7 +529,7 @@ fn decode_preview(value: QueryResult) -> Result<PreviewContent> {
             }));
             PreviewContent::Directory {
                 rows,
-                column_alignment: Default::default(),
+                column_alignment: ColumnAlignment::default(),
             }
         }
         QueryResult::Snapshot { snapshot } => PreviewContent::Snapshot { snapshot },

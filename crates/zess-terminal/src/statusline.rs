@@ -22,6 +22,7 @@ pub(crate) fn loading_text<'a>(
 pub(crate) enum Target {
     Document(u64),
     Page(u64),
+    LocalPage(zess_protocol::resource::PageId),
     PreviewGroup(u64),
     Preview { subscription: u64, slot: String },
     Surface { page: u64, slot: String },
@@ -163,6 +164,9 @@ impl Statuslines {
         let (width, inset, active) = (context.width, context.right_inset, context.active);
         if let Some(line) = config.and_then(|config| config.format_local(name, &context)) {
             return line.render(width, inset, active);
+        }
+        if matches!(target, Target::LocalPage(_)) {
+            return Vec::new();
         }
         if config.is_none() {
             return previous.map_or_else(Vec::new, |line| line.render(width, inset, active));

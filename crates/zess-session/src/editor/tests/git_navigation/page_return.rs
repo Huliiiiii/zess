@@ -593,7 +593,7 @@ fn closing_git_in_a_split_preserves_its_files_browser_state() {
     input_command(&mut session, "q");
     settle(&mut session);
     session
-        .execute_command("data.refresh", serde_json::json!({}))
+        .execute_command("data.refresh", &serde_json::json!({}))
         .unwrap();
     settle(&mut session);
 

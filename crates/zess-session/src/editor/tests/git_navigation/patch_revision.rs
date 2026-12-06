@@ -38,7 +38,7 @@ fn staging_rows_requires_the_published_diff_revision() {
     fs::write(&path, "historical\nfirst addition\nsecond addition\n").unwrap();
     let (release, pause) = mpsc::channel();
     let services = NativeServices::with_backends(
-        fixture.0.clone(),
+        &fixture.0,
         Arc::new(NativeFileSystem),
         Arc::new(PauseGitApply(Mutex::new(pause))),
         Arc::new(NativeWatchBackend),

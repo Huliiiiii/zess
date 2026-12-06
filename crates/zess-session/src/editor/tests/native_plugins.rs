@@ -1,5 +1,123 @@
 use super::*;
 
+#[test]
+fn a_script_cannot_poll_or_cancel_a_native_job() {
+    use zess_services::{FileRead, QueryPoll, QueryRequest, QueryResult};
+
+    let fixture = Fixture::new();
+    let path = fixture.write("note.txt", "native contents");
+    let config = fixture.write(
+        "jobs.scm",
+        r#"
+(register-event "poll-job" (lambda (handle) (host-call "job.poll" (hash 'handle handle))))
+(register-event "cancel-job" (lambda (handle) (host-call "job.cancel" (hash 'handle handle))))
+"#,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    let handle = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &Value::Null,
+    )["next_handle"]
+        .as_u64()
+        .unwrap();
+    let mut task = session
+        .services
+        .borrow_mut()
+        .start_query(QueryRequest::ReadFile { path })
+        .unwrap();
+    let runtime = session.scripts.as_mut().unwrap();
+    assert_eq!(
+        runtime.event("poll-job", &json!(handle)).unwrap()["error"],
+        "unknown or completed job handle",
+    );
+    assert_eq!(
+        runtime.event("cancel-job", &json!(handle)).unwrap()["status"],
+        "cancelled"
+    );
+
+    wait_until(&mut session, |session| {
+        let QueryPoll::Ready(result) = session.services.borrow_mut().poll_query(&mut task).unwrap()
+        else {
+            return false;
+        };
+        let QueryResult::FileRead {
+            file: FileRead::Present { text, .. },
+        } = result.unwrap()
+        else {
+            panic!("the native file job should return its file contents");
+        };
+        assert_eq!(text, "native contents");
+        true
+    });
+}
+
+#[test]
+fn editor_hooks_deliver_typed_and_legacy_requests() {
+    use zess_protocol::{
+        CommandAction, CommandOutcome,
+        editor_events::{EditorEvent, EditorSelection, EventSource},
+    };
+
+    let fixture = Fixture::new();
+    let file = fixture.write("note.txt", "note\n");
+    let config = fixture.write(
+        "hooks.w",
+        r#"
+require "zess/ui"
+register-event "input"
+  lambda : argument
+    request-message "typed input hook"
+register-event "selection-changed"
+  lambda : argument
+    obj 'type "message" 'text "legacy selection hook"
+"#,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[file], Some(config)).unwrap();
+    session.input_result("h").unwrap();
+    assert_eq!(session.client_state.status.to_string(), "typed input hook");
+    session.input_result("l").unwrap();
+    assert_eq!(
+        session.client_state.status.to_string(),
+        "legacy selection hook"
+    );
+
+    let view_id = session.client_state.focus;
+    let source = EventSource::View {
+        view_id,
+        buffer_id: session.client_state.views[&view_id].location.buffer,
+    };
+    for (id, event, message) in [
+        (
+            "typed-input",
+            EditorEvent::Input { key: "l".into() },
+            "typed input hook",
+        ),
+        (
+            "legacy-selection",
+            EditorEvent::SelectionChanged {
+                selection: EditorSelection::Text {
+                    cursors: Vec::new(),
+                },
+            },
+            "legacy selection hook",
+        ),
+    ] {
+        assert_eq!(
+            session.begin_operation(
+                id,
+                &CommandAction::Observe {
+                    source: source.clone(),
+                    event
+                }
+            ),
+            Some(CommandOutcome::Message {
+                message: message.into()
+            }),
+        );
+    }
+}
+
 fn git(fixture: &Fixture, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args([
@@ -311,18 +429,25 @@ fn files_save_reports_partial_failure_and_retries_pending_page_operations() {
         assert_eq!(update.output.modified, Some(true));
         let display = update.output.display.as_ref().unwrap();
         assert_eq!(display.status_data["files"]["pending_count"], 1);
-        assert!(
-            display
-                .rows
-                .iter()
-                .any(|row| row.id == "alias/dir/first" && row.text.ends_with("[new, unsaved]"))
+        let files = update.output.workspace_files.as_ref().unwrap();
+        let [(path, edit @ zess_plugin::FileEdit::Create { directory })] = files.pending.as_slice()
+        else {
+            panic!("only the failed create should remain pending");
+        };
+        assert_eq!(path, "alias/dir/first");
+        let mut pending_row = zess_ui::DisplayRow {
+            id: path.clone(),
+            ..Default::default()
+        };
+        zess_plugin::write_workspace_file_row(
+            &mut pending_row,
+            path,
+            *directory,
+            false,
+            &[],
+            Some(edit),
         );
-        assert!(
-            !display
-                .rows
-                .iter()
-                .any(|row| row.id == "dir/first" && row.text.ends_with("[new, unsaved]"))
-        );
+        assert_eq!(pending_row.text, "  + alias/dir/first [new, unsaved]");
         assert!(!update.output.requests.iter().any(|request| {
             matches!(
                 request,
@@ -364,13 +489,13 @@ fn stage_legacy_files_save(fixture: &Fixture) -> Session {
     for path in ["dir/first", "alias/dir/first"] {
         session.command("files.create").unwrap();
         session
-            .execute_command("prompt.clear", Value::Null)
+            .execute_command("prompt.clear", &Value::Null)
             .unwrap();
         session
-            .execute_command("prompt.insert-text", json!({"text": path}))
+            .execute_command("prompt.insert-text", &json!({"text": path}))
             .unwrap();
         session
-            .execute_command("prompt.submit", Value::Null)
+            .execute_command("prompt.submit", &Value::Null)
             .unwrap();
     }
     session
@@ -378,17 +503,21 @@ fn stage_legacy_files_save(fixture: &Fixture) -> Session {
 
 #[cfg(unix)]
 #[test]
-fn legacy_files_save_reports_the_filesystem_error_and_preserves_pending_operations() {
-    use zess_protocol::{CommandAction, CommandOutcome};
+fn view_targeted_files_save_reports_the_filesystem_error_and_preserves_pending_operations() {
+    use zess_protocol::{CommandAction, CommandOutcome, CommandTarget};
 
-    for command in ["w", "wq"] {
+    for command in ["write", "write-quit"] {
         let fixture = files_save_fixture();
         let mut session = stage_legacy_files_save(&fixture);
-        let files = session.client_state.views[&session.client_state.focus]
-            .location
-            .buffer;
-        let save = CommandAction::CommandLine {
-            text: command.into(),
+        let view_id = session.client_state.focus;
+        let files = session.client_state.views[&view_id].location.buffer;
+        let save = CommandAction::Invoke {
+            target: CommandTarget::View {
+                view_id,
+                buffer_id: files,
+            },
+            name: command.into(),
+            argument: Value::Null,
         };
         let outcome = session.begin_operation("save", &save);
         assert_eq!(
@@ -408,7 +537,9 @@ fn legacy_files_save_reports_the_filesystem_error_and_preserves_pending_operatio
         redirect_files_save_alias(&fixture);
         assert_eq!(
             session.begin_operation("retry", &save),
-            Some(CommandOutcome::Applied)
+            Some(CommandOutcome::Message {
+                message: "Saved file operations".into(),
+            })
         );
         assert_eq!(fs::read(fixture.0.join("alias/dir/first")).unwrap(), b"");
         assert_eq!(
@@ -416,7 +547,7 @@ fn legacy_files_save_reports_the_filesystem_error_and_preserves_pending_operatio
                 .location
                 .buffer
                 == files,
-            command == "w"
+            command == "write"
         );
     }
 }
@@ -644,10 +775,11 @@ fn removing_the_focused_diff_returns_focus_to_changes() {
             retained_buffer
         );
         assert_eq!(panes(&session).len(), 2);
-        let stats = session
-            .services
-            .borrow_mut()
-            .call("service.stats", json!({}));
+        let stats = session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &json!({}),
+        );
         assert_eq!(stats["observed_queries"], 2);
         session.input("Enter");
         assert_eq!(session.client_state.focus, retained);
@@ -1098,7 +1230,7 @@ fn directory_preview_keeps_the_first_entry_when_the_contents_fit_after_resize() 
         .unwrap();
     session.snapshot();
     session
-        .execute_command("preview.move-down", serde_json::json!({}))
+        .execute_command("preview.move-down", &serde_json::json!({}))
         .unwrap();
     let target = session.preview_target(source).unwrap();
     assert_eq!(session.client_state.views[&target].location.scroll, 1);
@@ -1108,7 +1240,7 @@ fn directory_preview_keeps_the_first_entry_when_the_contents_fit_after_resize() 
     assert_eq!(item_rows(&view.content)[0].text, "child-0");
     for _ in 0..10 {
         session
-            .execute_command("preview.move-down", serde_json::json!({}))
+            .execute_command("preview.move-down", &serde_json::json!({}))
             .unwrap();
     }
     assert_eq!(session.client_state.views[&target].location.scroll, 0);
@@ -1147,20 +1279,22 @@ fn rapid_file_navigation_keeps_the_previous_preview_until_the_latest_selection_l
     let target = session.active_preview(source).unwrap();
     session.snapshot();
     session
-        .execute_command("preview.move-down", serde_json::json!({}))
+        .execute_command("preview.move-down", &serde_json::json!({}))
         .unwrap();
-    let before = session
-        .services
-        .borrow_mut()
-        .call("service.stats", Value::Null)["next_handle"]
+    let before = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &Value::Null,
+    )["next_handle"]
         .as_u64()
         .unwrap();
     session.input("j");
     assert_eq!(selected_row(&session, source).id, "b.txt");
-    let leading = session
-        .services
-        .borrow_mut()
-        .call("service.stats", Value::Null);
+    let leading = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &Value::Null,
+    );
     // Stats itself consumes one handle; the other belongs to the leading preview.
     assert_eq!(leading["next_handle"].as_u64().unwrap(), before + 2);
     let previous = preview_text(&session, source);
@@ -1176,10 +1310,11 @@ fn rapid_file_navigation_keeps_the_previous_preview_until_the_latest_selection_l
         session.client_state.views[&source].observations.len(),
         old_observations
     );
-    let trailing = session
-        .services
-        .borrow_mut()
-        .call("service.stats", Value::Null);
+    let trailing = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &Value::Null,
+    );
     assert_eq!(trailing["jobs"], 0);
     assert_eq!(
         trailing["next_handle"].as_u64().unwrap(),
@@ -1205,10 +1340,11 @@ fn leaving_files_cancels_its_pending_file_selection() {
     settle(&mut session);
     assert!(session.active_preview(source).is_none());
     assert_eq!(
-        session
-            .services
-            .borrow_mut()
-            .call("service.stats", Value::Null)["jobs"],
+        session.services.borrow_mut().call_script(
+            &mut zess_services::ScriptJobs::default(),
+            "service.stats",
+            &Value::Null
+        )["jobs"],
         0
     );
     session.command("files").unwrap();

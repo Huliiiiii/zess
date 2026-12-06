@@ -75,6 +75,12 @@ pub enum ItemSelectionSource {
 }
 
 #[derive(Clone)]
+pub enum ResourceArgument {
+    FileDirectories(Vec<String>),
+    SearchNextPage(crate::SearchCursor),
+}
+
+#[derive(Clone)]
 pub struct PluginInput {
     pub buffer_id: BufferId,
     pub view_id: ViewId,
@@ -83,6 +89,8 @@ pub struct PluginInput {
     pub preview_area: Option<crate::PreviewArea>,
     pub event: String,
     pub argument: Value,
+    pub query_changes: Option<QueryChanges>,
+    pub resource_argument: Option<ResourceArgument>,
     pub query: Option<zess_filter::Query>,
     pub options: Value,
     pub mode: ModeId,
@@ -130,6 +138,15 @@ pub struct OutlineSymbol {
     pub depth: usize,
 }
 
+/// Determines whether an item filter accepts a workspace-rooted path operand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemFilterDomain {
+    #[default]
+    Text,
+    WorkspacePath,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageCachePolicy {
@@ -137,13 +154,28 @@ pub enum PageCachePolicy {
     Rows,
     /// The page can publish directory listings and can also publish plain rows, such as filter matches.
     FileTree,
+    WorkspaceFiles,
+    GitFiles(GitFilePage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitFilePage {
+    Changes,
+    Sidebar,
+}
+
+impl PageCachePolicy {
+    pub const fn uses_file_tree(self) -> bool {
+        matches!(self, Self::FileTree | Self::WorkspaceFiles)
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct PluginOutput {
     #[serde(default)]
     pub changed: bool,
-    #[serde(default)]
+    #[serde(skip)]
     pub watches: Option<Vec<QueryWatch>>,
     #[serde(default)]
     pub selection: Option<ItemSelection>,
@@ -156,6 +188,12 @@ pub struct PluginOutput {
     pub item_source_revision: Option<ItemSourceRevision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_tree: Option<FileTree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_files: Option<crate::WorkspaceFileTree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_worktree: Option<zess_git::GitWorktreeUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_search: Option<crate::SearchPageUpdate>,
     #[serde(default)]
     pub requests: Vec<HostRequest>,
     #[serde(default)]
@@ -190,9 +228,32 @@ pub enum OperationResult {
     Cancelled,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct QueryWatch {
-    pub operation: String,
-    #[serde(default)]
-    pub argument: Value,
+#[derive(Clone, Debug, PartialEq)]
+pub enum QueryWatch {
+    Directory {
+        path: String,
+    },
+    FilePreview {
+        path: String,
+    },
+    GitStatus,
+    GitDecorations,
+    GitLog,
+    GitCommitFiles {
+        commit: String,
+    },
+    GitDiffFiles {
+        source: zess_git::DiffSource,
+        files: Vec<zess_git::DiffTarget>,
+    },
+    Script {
+        operation: String,
+        argument: Value,
+    },
+}
+
+#[derive(Clone)]
+pub enum QueryChanges {
+    All,
+    Watched(Vec<QueryWatch>),
 }
