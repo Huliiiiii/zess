@@ -200,9 +200,12 @@ fn completion_candidates(
         .argument_completions
         .iter()
         .filter_map(|name| {
-            let mut matches = Vec::new();
-            let score =
-                pattern.indices(Utf32Str::new(name, &mut buffer), &mut matcher, &mut matches)?;
+            let mut match_indices = Vec::new();
+            let score = pattern.indices(
+                Utf32Str::new(name, &mut buffer),
+                &mut matcher,
+                &mut match_indices,
+            )?;
             Some((
                 (
                     name != argument,
@@ -213,7 +216,10 @@ fn completion_candidates(
                     name: name.clone(),
                     description: command.description.clone(),
                     aliases: entry.aliases.clone(),
-                    matches: matches.into_iter().map(|index| index as usize).collect(),
+                    matches: match_indices
+                        .into_iter()
+                        .map(|index| index as usize)
+                        .collect(),
                     replace_from,
                 },
             ))

@@ -128,6 +128,10 @@ impl MuxHello {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One reply passes from the SSH greeting worker to the handshake, which matches the legacy message directly."
+)]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum BootstrapReply {
@@ -203,6 +207,10 @@ impl SshMux {
         &self.mux
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The SSH launch owns the child and its pipes until the bootstrap worker returns them after the handshake or the deadline path kills the child and joins the worker."
+    )]
     fn launch(
         target: &SshTarget,
         command: &str,

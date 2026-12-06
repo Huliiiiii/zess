@@ -3,5 +3,8 @@ name = "zess-build"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 sha2 = "0.11.1"

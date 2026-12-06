@@ -156,12 +156,12 @@ fn diff_counts(
                 continue;
             }
         }
-        let patch = Patch::from_diff(diff, index)
+        let file_patch = Patch::from_diff(diff, index)
             .with_context(|| format!("read line changes in {path}"))?;
         let stats = if delta.flags().contains(DiffFlags::BINARY) {
             None
         } else {
-            let (_, additions, deletions) = patch
+            let (_, additions, deletions) = file_patch
                 .map(|patch| patch.line_stats())
                 .transpose()
                 .with_context(|| format!("count changed lines in {path}"))?

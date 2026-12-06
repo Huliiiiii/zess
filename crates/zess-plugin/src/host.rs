@@ -13,6 +13,10 @@ pub enum MiniBufferMode {
 }
 
 impl MiniBufferMode {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde's skip_serializing_if predicate receives a reference to the field"
+    )]
     fn is_text(&self) -> bool {
         *self == Self::Text
     }

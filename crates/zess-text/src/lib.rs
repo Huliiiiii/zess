@@ -1206,6 +1206,10 @@ impl TextBuffer {
         self.registers = registers;
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "completing the pending clipboard read consumes its one-use request"
+    )]
     pub fn complete_clipboard_read(
         &mut self,
         id: u64,

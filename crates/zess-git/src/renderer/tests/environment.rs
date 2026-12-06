@@ -1,3 +1,8 @@
+#![expect(
+    clippy::similar_names,
+    reason = "renderer names the configured renderer and rendered names its output under test"
+)]
+
 use std::ffi::{OsStr, OsString};
 
 use super::*;

@@ -384,7 +384,7 @@ fn confirm_remote_replacement(
 }
 
 impl ConnectionFactory for RemoteConnectionFactory {
-    fn display_target(&self) -> &str {
+    fn display_target(&'_ self) -> &'_ str {
         &self.display
     }
 
@@ -977,6 +977,10 @@ fn open_proxy_stream(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The proxy dispatch keeps each operation with its workspace resolution, session target, and the reply or stream it must produce."
+)]
 fn prepare_proxy(
     request: ProxyRequest,
     manager: &SessionManager,

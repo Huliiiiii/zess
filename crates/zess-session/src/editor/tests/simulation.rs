@@ -10,6 +10,10 @@ struct ScratchEditor<'a, 'session> {
 }
 
 #[hegel::state_machine]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Hegel's state machine macro passes the TestCase to each rule by value"
+)]
 impl ScratchEditor<'_, '_> {
     #[rule]
     fn key(&mut self, tc: TestCase) {

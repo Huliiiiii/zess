@@ -369,6 +369,8 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
 
 #[test]
 fn cancelling_a_page_minibuffer_preserves_the_filter() {
+    use zess_plugin::MiniBufferMode::{Query, Text};
+
     let state = state();
     let mut registry = Registry::<()>::default();
     registry.mode("git", "filter");
@@ -386,7 +388,6 @@ fn cancelling_a_page_minibuffer_preserves_the_filter() {
             .map("global", "prompt", vec![key.into()], Some(command.into()));
     }
 
-    use zess_plugin::MiniBufferMode::{Query, Text};
     for (kind, purpose, draft, mode, query_kind) in [
         ("git", "Type yes to confirm", "no", Text, FilterKind::Plain),
         ("files", "rename", "new-name", Text, FilterKind::Plain),
@@ -541,6 +542,10 @@ fn a_background_page_reports_its_notice_and_cancels_its_prompt() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The split's initial frame, subscription identities, and saved selections flow into one restored workspace so both copies can be checked together."
+)]
 fn split_pages_show_the_same_rows_immediately_and_restore_independent_selections() {
     let state = state();
     let (mut workbench, source, target) = split_page(&state);

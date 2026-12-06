@@ -83,6 +83,10 @@ struct OpenDocument {
     diagnostics: Vec<Range<usize>>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each server has one phase. The ready phase stores its negotiated capabilities inline until shutdown starts."
+)]
 enum Phase {
     Initializing(Instant),
     Ready(ServerCapabilities),

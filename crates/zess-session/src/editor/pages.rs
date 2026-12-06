@@ -24,6 +24,10 @@ pub(super) struct PreviewSurface {
     pub viewport: zess_text::PreviewViewport,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The preview layout stores the interactive view inline in its slot, borrowing it for input and moving it out on retirement."
+)]
 pub(super) enum SlotContent {
     Surface(PreviewSurface),
     View { view: View },
@@ -364,6 +368,10 @@ impl Store {
         page
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "page view lookups follow the map's borrowed-key interface"
+    )]
     pub(super) fn get(&self, id: &ViewId) -> Option<&View> {
         let page = self
             .locations
@@ -373,6 +381,10 @@ impl Store {
             .find_map(|(current, view)| (current == id).then_some(view))
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "page view lookups follow the map's borrowed-key interface"
+    )]
     pub(super) fn get_mut(&mut self, id: &ViewId) -> Option<&mut View> {
         let page = self
             .locations
@@ -398,6 +410,10 @@ impl Store {
         self.iter_mut().map(|(_, view)| view)
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "page view lookups follow the map's borrowed-key interface"
+    )]
     pub(super) fn contains_key(&self, view: &ViewId) -> bool {
         self.locations.contains_key(view)
     }
@@ -470,6 +486,10 @@ impl Session {
         self.client_state.views.reparent_layer(child, parent);
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "retiring a removed view gives this operation ownership of its teardown"
+    )]
     pub(super) fn retire_view(&mut self, id: ViewId, view: View) {
         self.client_state.views.detach_layer(id);
         if let Err(error) = self.cancel_prompt_for_view(id) {

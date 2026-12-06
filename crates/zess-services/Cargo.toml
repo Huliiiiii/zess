@@ -3,6 +3,9 @@ name = "zess-services"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 zess-error.workspace = true
 zess-platform.workspace = true

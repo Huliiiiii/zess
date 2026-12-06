@@ -842,7 +842,7 @@ impl Workbench {
                 .collect(),
             pages,
             page_watermarks: self.pages.page_watermarks(),
-            page_document: self.page_document.clone(),
+            page_document: self.page_document,
             draft: self.draft.as_ref().map(Draft::snapshot),
         }
     }

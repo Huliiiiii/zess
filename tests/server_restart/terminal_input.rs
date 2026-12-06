@@ -130,6 +130,10 @@ struct SocketRelay {
 }
 
 impl SocketRelay {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Keep the selected route stable until the peer connection has opened."
+    )]
     fn start(server: &Server) -> Self {
         let endpoint = server.root.join("custom.sock");
         let listener = UnixListener::bind(&endpoint).unwrap();

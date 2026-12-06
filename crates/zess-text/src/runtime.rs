@@ -182,6 +182,10 @@ pub fn default_directory() -> Result<PathBuf> {
 }
 
 /// Selects the process-wide resource directory for the native Helix provider.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "the directory lock serializes Helix initialization and publication of the chosen directory"
+)]
 pub fn initialize_with_platform(
     directory: Option<&Path>,
     platform: &dyn Platform,

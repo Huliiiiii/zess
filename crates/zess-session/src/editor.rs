@@ -447,6 +447,10 @@ impl FilterCheckpoint {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each client has one active prompt, which can own the filter checkpoint inline until the edit is accepted or cancelled."
+)]
 enum PromptKind {
     Command,
     WorkspaceSearch,
@@ -621,6 +625,10 @@ impl Session {
         Ok(session)
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "preserves the constructor's owned path interface while resolving it through the injected filesystem"
+    )]
     pub fn with_capabilities(
         workspace: PathBuf,
         files: &[PathBuf],
@@ -2847,6 +2855,10 @@ impl Session {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Plugin output applies view changes, watches, and host requests in order while preserving completions and refreshing sibling views of the same buffer."
+    )]
     fn dispatch_inner(
         &mut self,
         id: ViewId,
@@ -3116,6 +3128,10 @@ impl Session {
         self.dispatch(id, "view_entered", argument)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The request dispatch keeps each plugin operation next to the owning page, view, or buffer it can change, including preview and prompt focus."
+    )]
     fn request(&mut self, view: ViewId, request: HostRequest) -> Result<()> {
         let page = self.client_state.views.page_id(view);
         let request = match request {

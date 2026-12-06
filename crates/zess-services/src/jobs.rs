@@ -257,6 +257,10 @@ impl zess_git::Execution for Cancellation {
         Cancellation::output_with_input(self, spec, input)
     }
 
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "command diagnostics retain escaped and non-Unicode OS arguments"
+    )]
     fn output_mutation(&self, spec: &ProcessSpec, input: &[u8]) -> Result<Output> {
         let Some(command) = &self.mutation_command else {
             return self.output_with_input(spec, input);

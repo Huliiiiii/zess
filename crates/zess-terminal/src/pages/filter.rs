@@ -302,6 +302,10 @@ impl FilterTarget for Pages {
         Ok(())
     }
 
+    #[expect(
+        clippy::similar_names,
+        reason = "exit is the requested outcome and edit is the active filter edit"
+    )]
     fn finish_filter(&mut self, exit: FilterExit) {
         let Some(page) = self.stack.last_mut() else {
             return;

@@ -3,6 +3,9 @@ name = "zess-plugins"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 zess-filter.workspace = true
 zess-git.workspace = true

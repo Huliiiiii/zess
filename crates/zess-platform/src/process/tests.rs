@@ -9,6 +9,10 @@ fn shell(script: &str) -> ProcessSpec {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "All progress assertions inspect the same sequence under one guard."
+)]
 fn process_input_and_both_output_streams_can_exceed_pipe_capacity() {
     struct Progress(std::sync::Mutex<Vec<(u64, u64)>>);
     impl InputProgress for Progress {

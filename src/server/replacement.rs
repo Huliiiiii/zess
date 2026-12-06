@@ -425,6 +425,10 @@ impl SessionManager {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Replacement keeps the protected-session decision and instance checks in view through stop confirmation and startup of the next session."
+    )]
     pub(crate) fn connect_or_replace_selected(
         &self,
         target: &SessionTarget,

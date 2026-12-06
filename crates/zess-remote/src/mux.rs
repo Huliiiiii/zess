@@ -327,6 +327,10 @@ struct Shared {
 }
 
 impl Shared {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the existing end-update/notification/unlock order instead of changing wake-up scheduling in a lint cleanup."
+    )]
     fn end(&self, result: io::Result<()>) {
         let mut state = self.state.lock().unwrap();
         if state.end.is_none() {
@@ -338,6 +342,10 @@ impl Shared {
         }
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the existing frame-update/notification/unlock order instead of changing wake-up scheduling in a lint cleanup."
+    )]
     fn read_frames(&self, mut reader: impl Read) -> io::Result<()> {
         let mut buffer = [0; MAX_CHUNK];
         while let Some((id, frame)) = Frame::read(&mut reader, &mut buffer)? {
@@ -570,6 +578,10 @@ impl Mux {
     }
 
     /// Opens a channel. A full set of live channels returns `WouldBlock`.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "Preserve the existing channel-publication/notification/unlock order instead of changing wake-up scheduling in a lint cleanup."
+    )]
     pub fn open(&self) -> io::Result<MuxStream> {
         let mut state = self.shared.state.lock().unwrap();
         if let Some(end) = &state.end {

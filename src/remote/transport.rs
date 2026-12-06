@@ -686,6 +686,10 @@ impl Lifecycle {
 struct ChannelLease<'a>(Option<&'a Mutex<Lifecycle>>);
 
 impl<'a> ChannelLease<'a> {
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "The lifecycle reservation keeps the guard until it has constructed the corresponding lease."
+    )]
     fn reserve(lifecycle: &'a Mutex<Lifecycle>, keep_alive: bool) -> Option<Self> {
         let mut state = lifecycle.lock().unwrap();
         let Lifecycle::Accepting { channels } = &mut *state else {

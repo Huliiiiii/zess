@@ -216,7 +216,8 @@ impl CommandCatalog {
         let aliases = self
             .aliases
             .iter()
-            .filter_map(|(alias, target)| (target == id).then(|| alias.clone()))
+            .filter(|(_, target)| *target == id)
+            .map(|(alias, _)| alias.clone())
             .collect();
         if let Some(command) = self.commands.get_mut(id) {
             command.command_line = Some(CommandLineEntry {

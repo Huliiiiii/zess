@@ -109,6 +109,10 @@ impl WorktreeEntryStatus {
         }
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde's serialize_with attribute passes a reference to the field"
+    )]
     pub(crate) fn serialize_porcelain<S: Serializer>(
         &self,
         serializer: S,

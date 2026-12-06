@@ -319,6 +319,10 @@ pub struct SshConnector<R> {
     pub request: ProxyRequest,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The cached proxy probe passes its decoded greeting directly to the handshake without a separate allocation."
+)]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum CachedProxyHello {

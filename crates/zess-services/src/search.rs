@@ -14,6 +14,10 @@ const PAGE_SIZE: usize = 1000;
 const SNIPPET_LIMIT: usize = 512;
 
 impl Workspace {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The scan validates each file through EOF so invalid UTF-8 or a NUL later in the file can invalidate earlier matches and the pagination cursor."
+    )]
     pub(crate) fn search(
         &self,
         pattern: &str,

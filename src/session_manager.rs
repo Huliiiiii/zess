@@ -105,6 +105,10 @@ pub(crate) fn remember_remote(target: &SshTarget, sessions: Vec<SessionInfo>) {
     let _ = result;
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each session-manager source owns one target and passes its remote options directly to discovery and attachment."
+)]
 #[derive(Clone)]
 enum Target {
     Local {
@@ -614,6 +618,10 @@ impl SessionMenu for SessionList {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The state dispatch keeps the workspace and name prompts next to the create transition and the selected session next to its confirmation rules."
+    )]
     fn command(
         &mut self,
         command: SessionMenuCommand<'_>,

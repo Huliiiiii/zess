@@ -524,6 +524,10 @@ impl GitFilterDriver {
 }
 
 impl Repository {
+    #[expect(
+        clippy::similar_names,
+        reason = "renderer is the configured process and rendered is the optional output of each file"
+    )]
     pub fn diff_files(
         &self,
         source: &DiffSource,
