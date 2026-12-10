@@ -61,6 +61,13 @@ fn non_style_terminal_sequences_are_rejected() {
 }
 
 #[test]
+fn malformed_extended_colors_are_rejected() {
+    for sequence in ["\x1b[38;2;170;187m", "\x1b[48;5;256m", "\x1b[38;3;42m"] {
+        assert!(parse_style(sequence.as_bytes()).is_err(), "{sequence:?}");
+    }
+}
+
+#[test]
 fn omitted_colors_inherit_but_explicit_color_resets_override_the_base() {
     let green = parse_style(b"\x1b[32m").unwrap();
     assert_eq!(green.background, None);

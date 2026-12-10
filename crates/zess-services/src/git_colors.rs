@@ -138,16 +138,7 @@ fn parse_style(bytes: &[u8]) -> Result<TextStyle> {
                 continue;
             }
             38 | 48 => {
-                let mut next = || parameters.next().context("incomplete Git color")?;
-                let color = match next()? {
-                    5 => StyleColor::Indexed(next()?),
-                    2 => StyleColor::Rgb {
-                        red: next()?,
-                        green: next()?,
-                        blue: next()?,
-                    },
-                    _ => bail!("unsupported Git color mode"),
-                };
+                let color = parse_extended_color(&mut parameters)?;
                 if parameter == 38 {
                     style.foreground = Some(color);
                 } else {
@@ -167,4 +158,17 @@ fn parse_style(bytes: &[u8]) -> Result<TextStyle> {
         }
     }
     Ok(style)
+}
+
+fn parse_extended_color(parameters: &mut impl Iterator<Item = Result<u8>>) -> Result<StyleColor> {
+    let mut next = || parameters.next().context("incomplete Git color")?;
+    Ok(match next()? {
+        5 => StyleColor::Indexed(next()?),
+        2 => StyleColor::Rgb {
+            red: next()?,
+            green: next()?,
+            blue: next()?,
+        },
+        _ => bail!("unsupported Git color mode"),
+    })
 }
