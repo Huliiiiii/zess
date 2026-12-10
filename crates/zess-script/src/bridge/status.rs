@@ -120,6 +120,10 @@ fn hash<const N: usize>(fields: [(&str, SteelVal); N]) -> SteelVal {
     )
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Steel's typed registration takes a runtime SteelVal through its owning conversion"
+)]
 pub(super) fn spans(value: SteelVal) -> steel::rvals::Result<SteelVal> {
     let spans = if matches!(value, SteelVal::HashMapV(_)) {
         span(&value).map(|span| vec![span])

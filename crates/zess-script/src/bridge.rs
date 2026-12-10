@@ -65,37 +65,7 @@ impl Custom for TextContext {}
 struct Context(zess_plugin::PluginContext);
 impl Custom for Context {}
 
-pub(super) fn register(engine: &mut Engine) {
-    let mut module = BuiltInModule::new("zess/native");
-    module.register_fn("%tree-disclosure", zess_ui::tree_disclosure);
-    module.register_fn("%status-spans", status::spans);
-    module.register_fn(
-        "%format-mode-label",
-        |label: String, width: Option<usize>, active: bool| {
-            zess_plugin::format_mode_label(&label, width.unwrap_or(usize::MAX), active)
-        },
-    );
-    module.register_fn("%status-format-defaults", || {
-        Json(
-            zess_plugin::DEFAULT_STATUS_FORMATS
-                .iter()
-                .map(|(name, template)| ((*name).to_owned(), serde_json::json!(template)))
-                .collect::<serde_json::Map<_, _>>()
-                .into(),
-        )
-    });
-    module.register_fn(
-        "%validate-status-formats",
-        |formats: Json| -> steel::rvals::Result<Json> {
-            zess_plugin::validate_status_formats(&formats.0).map_err(|error| {
-                steel::rerrs::SteelErr::new(
-                    steel::rerrs::ErrorKind::TypeMismatch,
-                    error.to_string(),
-                )
-            })?;
-            Ok(formats)
-        },
-    );
+fn register_context(module: &mut BuiltInModule) {
     module.register_fn("%input-text", |input: &Input| {
         TextContext(input.0.context.text.clone().unwrap_or_default())
     });
@@ -132,6 +102,9 @@ pub(super) fn register(engine: &mut Engine) {
     module.register_fn("context-filesystem-revision", |context: &Context| {
         context.0.filesystem_revision
     });
+}
+
+fn register_input_and_selection(module: &mut BuiltInModule) {
     module.register_fn("%input-event", |input: &Input| input.0.event.clone());
     module.register_fn("%input-argument", |input: &Input| {
         let argument = match &input.0.query_changes {
@@ -200,6 +173,9 @@ pub(super) fn register(engine: &mut Engine) {
     module.register_fn("selection-anchor", |selection: &Selection| {
         selection.0.anchor.clone()
     });
+}
+
+fn register_display_and_output(module: &mut BuiltInModule) {
     module.register_fn(
         "display-row",
         |id: String, text: String, style: String, depth: usize| {
@@ -288,6 +264,9 @@ pub(super) fn register(engine: &mut Engine) {
             argument: argument.0,
         })
     });
+}
+
+fn register_previews(module: &mut BuiltInModule) {
     module.register_fn("preview-text", |text: String| {
         Preview(PreviewContent::Text { text })
     });
@@ -370,10 +349,9 @@ pub(super) fn register(engine: &mut Engine) {
             })
         },
     );
-    module.register_fn("output-modified", |mut output: Output, modified: bool| {
-        output.0.modified = Some(modified);
-        output
-    });
+}
+
+fn register_requests(module: &mut BuiltInModule) {
     module.register_fn("%request-action", |name: String, argument: Json| {
         Request(HostRequest::Action {
             name,
@@ -446,7 +424,9 @@ pub(super) fn register(engine: &mut Engine) {
             })
         },
     );
-    engine.register_module(module);
+}
+
+fn register_filter(engine: &mut Engine) {
     let mut module = BuiltInModule::new("zess/filter");
     module.register_fn(
         "%outline-project",
@@ -506,6 +486,51 @@ pub(super) fn register(engine: &mut Engine) {
         filter.0.source().to_owned()
     });
     engine.register_module(module);
+}
+
+pub(super) fn register(engine: &mut Engine) {
+    let mut module = BuiltInModule::new("zess/native");
+    module.register_fn("%tree-disclosure", zess_ui::tree_disclosure);
+    module.register_fn("%status-spans", status::spans);
+    module.register_fn(
+        "%format-mode-label",
+        |label: String, width: Option<usize>, active: bool| {
+            zess_plugin::format_mode_label(&label, width.unwrap_or(usize::MAX), active)
+        },
+    );
+    module.register_fn("%status-format-defaults", || {
+        Json(
+            zess_plugin::DEFAULT_STATUS_FORMATS
+                .iter()
+                .map(|(name, template)| ((*name).to_owned(), serde_json::json!(template)))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+        )
+    });
+    module.register_fn(
+        "%validate-status-formats",
+        |formats: Json| -> steel::rvals::Result<Json> {
+            zess_plugin::validate_status_formats(&formats.0).map_err(|error| {
+                steel::rerrs::SteelErr::new(
+                    steel::rerrs::ErrorKind::TypeMismatch,
+                    error.to_string(),
+                )
+            })?;
+            Ok(formats)
+        },
+    );
+    register_context(&mut module);
+    register_input_and_selection(&mut module);
+    register_display_and_output(&mut module);
+    register_previews(&mut module);
+    module.register_fn("output-modified", |mut output: Output, modified: bool| {
+        output.0.modified = Some(modified);
+        output
+    });
+    register_requests(&mut module);
+    engine.register_module(module);
+
+    register_filter(engine);
 }
 
 pub(super) fn output(value: &SteelVal) -> steel::rvals::Result<PluginOutput> {

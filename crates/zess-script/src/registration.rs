@@ -68,6 +68,19 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
 
     REGISTRIES.with_borrow_mut(|registries| registries.insert(id, Rc::downgrade(registry)));
 
+    register_handlers(engine, id);
+    register_statusline(engine, id);
+    register_editor_options(engine, id);
+    register_theme_colors(engine, id);
+    register_session_options(engine, id);
+    register_view_options(engine, id);
+    register_commands(engine, id);
+    register_keymap(engine, id);
+    register_host_bindings(engine, id);
+    id
+}
+
+fn register_handlers(engine: &mut Engine, id: usize) {
     for (function, kind) in [
         ("register-buffer", HandlerKind::Buffer),
         ("%register-api", HandlerKind::Api),
@@ -161,7 +174,9 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             Ok(())
         },
     );
+}
 
+fn register_statusline(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "%make-statusline-region",
         |function: SteelVal,
@@ -242,7 +257,9 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
                 })
         },
     );
+}
 
+fn register_editor_options(engine: &mut Engine, id: usize) {
     engine.register_fn(
             "set-editor-options!",
             move |options: SteelVal| -> steel::rvals::Result<()> {
@@ -280,7 +297,9 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
                 Ok(())
             },
         );
+}
 
+fn register_theme_colors(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "%set-theme-colors!",
         move |theme: SteelVal, colors: Vec<Vec<SteelVal>>| -> steel::rvals::Result<()> {
@@ -337,7 +356,9 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             Ok(())
         },
     );
+}
 
+fn register_session_options(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "set-session-options!",
         move |options: SteelVal| -> steel::rvals::Result<()> {
@@ -377,7 +398,9 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             Ok(())
         },
     );
+}
 
+fn register_view_options(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "set-view-options!",
         move |kind: SteelVal, options: SteelVal| -> steel::rvals::Result<()> {
@@ -409,7 +432,9 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             Ok(())
         },
     );
+}
 
+fn register_commands(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "register-command-alias",
         move |alias: SteelVal, name: SteelVal| -> steel::rvals::Result<()> {
@@ -488,7 +513,9 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             Ok(())
         },
     );
+}
 
+fn register_keymap(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "%register-key-scope",
         move |scope: SteelVal, label: String| -> steel::rvals::Result<()> {
@@ -544,7 +571,9 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             Ok(())
         },
     );
+}
 
+fn register_host_bindings(engine: &mut Engine, id: usize) {
     engine.register_fn(
         "%register-context",
         move |kind: SteelVal, field: SteelVal, events: Vec<String>| -> steel::rvals::Result<()> {
@@ -569,8 +598,6 @@ pub(super) fn register(engine: &mut Engine, registry: &Rc<RefCell<ScriptRegistry
             Json((registry.host)(operation, argument)).into_steelval()
         },
     );
-
-    id
 }
 
 pub(super) fn remove(id: usize) {

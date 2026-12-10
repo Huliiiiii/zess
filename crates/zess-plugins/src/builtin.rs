@@ -219,6 +219,17 @@ impl BuiltinPlugins {
 
     pub fn register(&self, registry: &mut dyn PluginRegistrar) {
         search::register(registry, &self.search);
+        self.register_browsers(registry);
+        Self::register_git_sidebar(registry);
+        Self::register_project_diff(registry);
+        Self::register_browser_commands(registry);
+        Self::register_git_pages(registry);
+        Self::register_git_diff(registry);
+        Self::register_git_mutation_keys(registry);
+        Self::register_diff_navigation(registry);
+    }
+
+    fn register_browsers(&self, registry: &mut dyn PluginRegistrar) {
         registry.view_defaults(
             "files",
             [
@@ -292,6 +303,9 @@ impl BuiltinPlugins {
             "Open historical file",
             "Read historical file in a temporary fullscreen layer",
         );
+    }
+
+    fn register_git_sidebar(registry: &mut dyn PluginRegistrar) {
         registry.command(
             "git.sidebar",
             "Toggle Git sidebar",
@@ -361,6 +375,9 @@ impl BuiltinPlugins {
             "Focus editor",
             CommandScope::focused(&["git-sidebar"]),
         );
+    }
+
+    fn register_project_diff(registry: &mut dyn PluginRegistrar) {
         for (command, action, description, scope) in [
             (
                 "git.project-diff.symbols",
@@ -440,6 +457,9 @@ impl BuiltinPlugins {
             "Focus Git sidebar",
             CommandScope::Workspace,
         );
+    }
+
+    fn register_browser_commands(registry: &mut dyn PluginRegistrar) {
         registry.command(
             "files",
             "Open file tree",
@@ -494,6 +514,9 @@ impl BuiltinPlugins {
             "files",
             "toggle_ignored",
         );
+    }
+
+    fn register_git_pages(registry: &mut dyn PluginRegistrar) {
         for (source, description) in [
             (git::Page::Changes, "Read diff"),
             (git::Page::History, "Browse commit files"),
@@ -581,6 +604,9 @@ impl BuiltinPlugins {
             );
             browser::bind_event(registry, kind, "right", "Expand / child directory", &["l"]);
         }
+    }
+
+    fn register_git_diff(registry: &mut dyn PluginRegistrar) {
         for mode in ["normal", "select"] {
             for (keys, command) in [
                 (vec!["a"], "diff.toggle-selection"),
@@ -660,6 +686,9 @@ impl BuiltinPlugins {
             "Toggle working comparison for the current file",
             CommandScope::focused(&["git-project-diff", "git-sidebar"]),
         );
+    }
+
+    fn register_git_mutation_keys(registry: &mut dyn PluginRegistrar) {
         for (scope, label, bindings) in [
             (
                 "git-sidebar-unstaged",
@@ -705,6 +734,9 @@ impl BuiltinPlugins {
                 }
             }
         }
+    }
+
+    fn register_diff_navigation(registry: &mut dyn PluginRegistrar) {
         for mode in ["normal", "select"] {
             registry.binding(
                 "git-diff-editor",
