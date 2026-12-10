@@ -239,35 +239,7 @@ fn collect_output(
             Some(
                 thread::Builder::new()
                     .name("zess-process-stdin".into())
-                    .spawn_scoped(scope, move || {
-                        let total = input.len() as u64;
-                        let mut completed = 0;
-                        if let Some(progress) = progress {
-                            progress.written(completed, total);
-                        }
-                        for mut chunk in input.chunks(64 * 1024) {
-                            while !chunk.is_empty() {
-                                match stdin.write(chunk) {
-                                    Ok(0) => {
-                                        return Err(io::Error::new(
-                                            io::ErrorKind::WriteZero,
-                                            "process input closed before all bytes were written",
-                                        ));
-                                    }
-                                    Ok(count) => {
-                                        chunk = &chunk[count..];
-                                        completed += count as u64;
-                                        if let Some(progress) = progress {
-                                            progress.written(completed, total);
-                                        }
-                                    }
-                                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                                    Err(error) => return Err(error),
-                                }
-                            }
-                        }
-                        Ok(())
-                    })?,
+                    .spawn_scoped(scope, move || write_input(&mut stdin, input, progress))?,
             )
         } else {
             drop(child.take_stdin());
@@ -345,6 +317,40 @@ fn collect_output(
             stderr: stderr_bytes.unwrap(),
         })
     })
+}
+
+fn write_input(
+    stdin: &mut ChildStdin,
+    input: &[u8],
+    progress: Option<&dyn InputProgress>,
+) -> io::Result<()> {
+    let total = input.len() as u64;
+    let mut completed = 0;
+    if let Some(progress) = progress {
+        progress.written(completed, total);
+    }
+    for mut chunk in input.chunks(64 * 1024) {
+        while !chunk.is_empty() {
+            match stdin.write(chunk) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "process input closed before all bytes were written",
+                    ));
+                }
+                Ok(count) => {
+                    chunk = &chunk[count..];
+                    completed += count as u64;
+                    if let Some(progress) = progress {
+                        progress.written(completed, total);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_pipe(mut pipe: impl Read, limit: Option<usize>) -> Result<Vec<u8>> {
