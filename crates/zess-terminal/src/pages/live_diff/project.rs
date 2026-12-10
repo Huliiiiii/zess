@@ -894,19 +894,29 @@ impl Editor {
     }
 
     pub(crate) fn at_section_source_edge(&self, documents: &Documents, down: bool) -> bool {
-        let (row, lines) = if self.baseline_focused {
+        let (row, text) = if self.baseline_focused {
             let view = self.index.view(BASELINE_VIEW);
-            (view.cursor().0, self.index.line_count())
+            (view.cursor().0, &self.index)
         } else {
             let pane = self.pane;
             let Some((row, _)) = documents.position(pane.buffer_id, pane.view_id) else {
                 return false;
             };
-            let Some(lines) = documents.line_count(pane.buffer_id) else {
+            let Some(text) = documents.text(pane.buffer_id) else {
                 return false;
             };
-            (row, lines)
+            (row, text)
         };
+        let mut lines = text.line_count();
+        // Helix's vertical selection cannot extend into an empty final line.
+        if down
+            && lines > 1
+            && self.section_mode(documents) == "select"
+            && text.rope().line(lines - 1).len_chars() == 0
+        {
+            lines -= 1;
+        }
+
         if self.section_geometry_available(documents) {
             self.section_folds
                 .source_distance(self.baseline_focused, row, 1, lines, down)

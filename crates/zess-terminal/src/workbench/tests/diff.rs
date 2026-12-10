@@ -1537,7 +1537,14 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
     state.styles = diff_styles();
     let [alpha] = comparison_reads(&workbench).try_into().unwrap();
-    show_project_file(&mut workbench, &state, &alpha, 7, "before A", "alpha\tΩ");
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "before A\n",
+        "alpha\tΩ\n",
+    );
     let [beta] = comparison_reads(&workbench).try_into().unwrap();
     show_project_file(&mut workbench, &state, &beta, 8, "before B", "beta live");
     let frame = workbench.render(&state, 100, 12).unwrap();
