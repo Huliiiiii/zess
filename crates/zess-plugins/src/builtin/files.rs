@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use zess_filter::Case;
 use zess_plugin::PathFilter;
 
 use anyhow::{Context, Result, bail};
@@ -14,7 +13,7 @@ use zess_ui::{ColumnAlignment, Display, DisplayRow};
 use super::{
     Event, Services, ViewOptions,
     browser::{self, Browser, PreviewQuery, Task},
-    file_actions::{Source, Target, TargetKind, Yanks},
+    file_actions::Yanks,
 };
 use zess_plugin::BufferPlugin;
 
@@ -22,10 +21,11 @@ use zess_services::{DirectoryEntry as Entry, DirectoryEntryKind, QueryRequest, Q
 
 use zess_services::FileOperation as Operation;
 
+mod events;
 mod git_status;
 mod operations;
 
-use operations::{FilePrompt, FilePromptResult, RenameSession};
+use operations::RenameSession;
 
 #[cfg(test)]
 mod file_yank;
@@ -138,6 +138,59 @@ fn expanded_directories(model: &Model, view: &FileView) -> BTreeSet<String> {
 }
 
 impl FileView {
+    fn workspace_tree(&self, model: &Model, git_status: bool) -> WorkspaceFileTree {
+        let directories = self
+            .directories
+            .keys()
+            .map(|path| (path.clone(), self.directory_listing(path)))
+            .collect();
+        WorkspaceFileTree {
+            expanded: self.expanded.clone(),
+            show_ignored: self.show_ignored,
+            directories,
+            entries: self
+                .directories
+                .iter()
+                .filter_map(|(path, state)| {
+                    let DirectoryRequest::Settled = state else {
+                        return None;
+                    };
+                    let entries = model.directories.get(path)?;
+                    Some((
+                        path.clone(),
+                        entries
+                            .iter()
+                            .filter(|entry| self.show_ignored || !entry.ignored)
+                            .map(|entry| WorkspaceFileEntry {
+                                path: entry.path.clone(),
+                                name: entry.name.clone(),
+                                directory: entry.kind == DirectoryEntryKind::Directory,
+                            })
+                            .collect(),
+                    ))
+                })
+                .collect(),
+            pending: model
+                .pending
+                .iter()
+                .map(|op| {
+                    let edit = match op {
+                        Operation::Create { directory, .. } => FileEdit::Create {
+                            directory: *directory,
+                        },
+                        Operation::Rename { to, .. } => FileEdit::Rename {
+                            destination: to.clone(),
+                        },
+                        Operation::Delete { .. } => FileEdit::Delete,
+                    };
+                    (op.path().into(), edit)
+                })
+                .collect(),
+            badges: git_status.then(|| self.git_status.badges().clone()),
+            git_scan: self.git_status.shared_scan(),
+        }
+    }
+
     fn is_expanded(&self, path: &str) -> bool {
         self.expanded.contains(path) || self.filter.contains_scope(path)
     }
@@ -209,6 +262,99 @@ impl FileView {
         }
         Ok(())
     }
+
+    fn display(
+        &self,
+        model: &Model,
+        mode: ModeId,
+        loading: bool,
+        rows: Vec<DisplayRow>,
+    ) -> Result<Display> {
+        Ok(Display {
+            column_alignment: ColumnAlignment::default(),
+            right_inset: 1,
+            rows_revision: None,
+            tabs: Vec::new(),
+            title: "Files".into(),
+            loading,
+            header: if self.filter.is_empty() || mode == ModeId::FILTER || self.find.is_some() {
+                String::new()
+            } else {
+                format!("/{}", self.filter.source())
+            },
+            rows,
+            status: if model.pending.is_empty() {
+                String::new()
+            } else {
+                zess_plugin::default_status_text(
+                    "pending",
+                    &[("count", model.pending.len().to_string())],
+                )?
+            }
+            .into(),
+            status_data: json!({"files": {
+                "pending_count": model.pending.len(),
+            }}),
+        })
+    }
+
+    fn update_preview(
+        &mut self,
+        services: &Services,
+        model: &Model,
+        event: Event,
+        input: &PluginInput,
+        output: &mut PluginOutput,
+    ) -> Result<()> {
+        let workspace_tree = self.find.is_none();
+        let primary = input.selection.primary.as_deref();
+        let selection = if workspace_tree {
+            output
+                .selection
+                .as_ref()
+                .or_else(|| Some(input.view_selection()))
+        } else {
+            output.selection.as_ref()
+        };
+        let view_primary = selection.and_then(|selection| selection.primary.as_deref());
+        let (preview_event, path) = match (event, primary) {
+            (Event::Preview, Some(path)) => {
+                let rows = &output.display.as_ref().unwrap().rows;
+                if !(if workspace_tree {
+                    model.entry(path).is_some()
+                } else {
+                    rows.iter().any(|row| row.id == path)
+                }) {
+                    bail!("Selected path is unavailable: {path}");
+                }
+                (event, Some(path))
+            }
+            (Event::Preview, None) => (Event::Unknown, view_primary),
+            _ if workspace_tree => (
+                event,
+                view_primary.filter(|path| model.entry(path).is_some()),
+            ),
+            _ => (event, view_primary),
+        };
+        let query = path.map(|path| PreviewQuery {
+            request: QueryRequest::Preview {
+                path: path.into(),
+                show_ignored: self.show_ignored,
+            },
+            path: path.into(),
+        });
+        if workspace_tree
+            && (event == Event::FileDirectories
+                || (input.mode == ModeId::FILTER && event != Event::Select))
+        {
+            self.browser
+                .keep_surface(services, preview_event, input, output)?;
+        } else {
+            self.browser
+                .update_surface(services, preview_event, input, output, query)?;
+        }
+        Ok(())
+    }
 }
 
 fn parent(path: &str) -> String {
@@ -248,11 +394,32 @@ impl FindSession {
         }
     }
 
-    fn restart(self) -> Self {
-        Self {
-            traversal: FindTraversal::new(),
-            ..self
+    fn rows(&self, git_status: &git_status::GitStatus) -> Vec<DisplayRow> {
+        self.traversal
+            .entries
+            .iter()
+            .filter(|entry| self.query.is_match(&entry.path))
+            .map(|entry| {
+                let mut row = DisplayRow {
+                    id: entry.path.clone(),
+                    text: entry.path.clone(),
+                    ..DisplayRow::default()
+                };
+                git_status.decorate(&mut row, false);
+                row
+            })
+            .collect()
+    }
+
+    fn set_query(&mut self, query: PathFilter) {
+        if self.query.scope().unwrap_or("") != query.scope().unwrap_or("") {
+            self.restart();
         }
+        self.query = query;
+    }
+
+    fn restart(&mut self) {
+        self.traversal = FindTraversal::new();
     }
 
     fn advance(
@@ -384,240 +551,14 @@ impl BufferPlugin for Files {
             options.git_status,
             &mut output,
         )?;
-        let primary = input.selection.primary.as_deref();
-        let selected = &input.selection.selected;
-        let operation_entry = |path: &str| {
-            view.find.as_ref().map_or_else(
-                || model.entry(path),
-                |find| {
-                    find.traversal
-                        .entries
-                        .iter()
-                        .find(|entry| entry.path == path)
-                },
-            )
-        };
-        let current = primary.and_then(operation_entry);
-        match event {
-            Event::Init | Event::Navigate => {
-                if let Some(path) = input.argument["path"].as_str() {
-                    let mut directory = parent(path);
-                    while !directory.is_empty() {
-                        view.expanded.insert(directory.clone());
-                        directory = parent(&directory);
-                    }
-                    view.target = Some(path.into());
-                }
-            }
-            Event::FileDirectories => {
-                view.requested_directories = match &input.resource_argument {
-                    Some(zess_plugin::ResourceArgument::FileDirectories(paths)) => {
-                        paths.iter().cloned().collect()
-                    }
-                    _ => serde_json::from_value(input.argument.clone())
-                        .context("Files directory request requires paths")?,
-                };
-            }
-            Event::Left => {
-                if let Some(entry) = current {
-                    if view.filter.contains_scope(&entry.path) || !view.expanded.remove(&entry.path)
-                    {
-                        let parent = parent(&entry.path);
-                        if !parent.is_empty() {
-                            output.selection = Some(browser::single(Some(parent)));
-                        }
-                    } else {
-                        view.expanded
-                            .retain(|path| !path.starts_with(&format!("{}/", entry.path)));
-                    }
-                }
-            }
-            Event::Right => {
-                if let Some(entry) = current
-                    && entry.kind == DirectoryEntryKind::Directory
-                    && !view.filter.contains_scope(&entry.path)
-                {
-                    view.expanded.insert(entry.path.clone());
-                }
-            }
-            Event::Toggle => {
-                if let Some(entry) = current
-                    && entry.kind == DirectoryEntryKind::Directory
-                    && !view.filter.contains_scope(&entry.path)
-                    && !view.expanded.remove(&entry.path)
-                {
-                    view.expanded.insert(entry.path.clone());
-                }
-            }
-            Event::YankPath
-            | Event::YankAbsolutePath
-            | Event::YankName
-            | Event::YankContent
-            | Event::YankDiff => {
-                let selected = selected
-                    .iter()
-                    .map(|path| {
-                        operation_entry(path)
-                            .ok_or_else(|| anyhow::anyhow!("Selected path is unavailable: {path}"))
-                            .map(|entry| Target {
-                                path: entry.path.clone(),
-                                name: entry.name.clone(),
-                                kind: if entry.kind == DirectoryEntryKind::Directory {
-                                    TargetKind::Directory
-                                } else {
-                                    TargetKind::File {
-                                        source: Source::Worktree,
-                                        original_path: None,
-                                    }
-                                },
-                            })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                view.yanks
-                    .queue(&self.services, event, input, selected, &mut output)?;
-            }
-            Event::Find => {
-                view.target = None;
-                view.find = Some(FindSession::new(input.view_selection().clone()));
-                output.requests.push(HostRequest::SetMode {
-                    mode: "find".into(),
-                });
-                output
-                    .requests
-                    .push(FilePrompt::Find.request(String::new()));
-            }
-            Event::MiniBufferChanged
-                if input.argument["purpose"]
-                    .as_str()
-                    .and_then(FilePrompt::from_purpose)
-                    == Some(FilePrompt::Find) =>
-            {
-                if let Some(find) = &mut view.find {
-                    let query = PathFilter::compile(
-                        input.query.as_ref().context("Find query is required")?,
-                        Case::Sensitive,
-                    )?;
-                    if find.query.scope().unwrap_or("") != query.scope().unwrap_or("") {
-                        find.traversal = FindTraversal::new();
-                    }
-                    find.query = query;
-                    output.selection = Some(ItemSelection::default());
-                }
-            }
-            Event::LayerResult => match FilePromptResult::parse(&input.argument)? {
-                Some(FilePromptResult::FindCancelled) => {
-                    if let Some(find) = view.find.take() {
-                        output.selection = Some(find.original_selection);
-                    }
-                    output.requests.push(HostRequest::SetMode {
-                        mode: "normal".into(),
-                    });
-                }
-                Some(FilePromptResult::FindAccepted) => {
-                    if let Some(find) = &view.find {
-                        let path = primary.filter(|path| {
-                            find.traversal.entries.iter().any(|entry| {
-                                entry.path == *path && find.query.is_match(&entry.path)
-                            })
-                        });
-                        let Some(path) = path else {
-                            bail!("No file selected");
-                        };
-                        open(&mut output, path, false);
-                    }
-                }
-                Some(FilePromptResult::Create(text)) => model.plan_create(&self.services, text)?,
-                Some(FilePromptResult::Rename(Some(text)))
-                    if let Some(rename) = &mut view.rename =>
-                {
-                    match rename.submit(text, model, &self.services)? {
-                        Some(request) => output.requests.push(request),
-                        None => view.rename = None,
-                    }
-                }
-                Some(FilePromptResult::Rename(None)) => view.rename = None,
-                Some(FilePromptResult::Rename(Some(_))) | None => {}
-            },
-            Event::ToggleIgnored => {
-                view.show_ignored = !view.show_ignored;
-                view.requested_directories.clear();
-                if let Some(find) = view.find.take() {
-                    view.find = Some(find.restart());
-                }
-            }
-            Event::FilterChanged => {
-                view.filter = PathFilter::compile(
-                    input.query.as_ref().context("Filter query is required")?,
-                    Case::Sensitive,
-                )?;
-                view.target = None;
-            }
-            Event::Select => view.target = None,
-            Event::Open => {
-                if let Some(entry) = current
-                    && entry.kind != DirectoryEntryKind::Directory
-                {
-                    open(&mut output, &entry.path, false);
-                }
-            }
-            Event::Edit | Event::EditLayer => {
-                if let Some(entry) = current
-                    && entry.kind != DirectoryEntryKind::Directory
-                {
-                    open(&mut output, &entry.path, event == Event::EditLayer);
-                }
-            }
-            Event::Create => {
-                if let Some(path) = primary
-                    && current.is_none()
-                    && !model
-                        .pending
-                        .iter()
-                        .any(|operation| operation.path() == path)
-                {
-                    bail!("Selected path is unavailable: {path}");
-                }
-                let mut directory = match current {
-                    Some(entry) if entry.kind == DirectoryEntryKind::Directory => {
-                        entry.path.clone()
-                    }
-                    Some(entry) => parent(&entry.path),
-                    None => String::new(),
-                };
-                if !directory.is_empty() {
-                    directory.push('/');
-                }
-                view.rename = None;
-                output.requests.push(FilePrompt::Create.request(directory));
-            }
-            Event::Rename => {
-                let targets = model.edit_targets(selected, operation_entry)?;
-                if let Some(rename) = RenameSession::start(targets) {
-                    output.requests.push(rename.prompt(model));
-                    view.rename = Some(rename);
-                } else {
-                    output.requests.push(message("Select a path to rename"));
-                }
-            }
-            Event::Delete => {
-                let targets = model.edit_targets(selected, operation_entry)?;
-                model.plan_delete(&self.services, targets)?;
-            }
-            Event::UndoPending => model.undo_pending(selected),
-            Event::Save => {
-                output.command_error = model.save(&self.services)?;
-                if output.command_error.is_none() {
-                    output.requests.push(message("Saved file operations"));
-                }
-            }
-            _ => {}
-        }
+        view.handle_event(&self.services, model, event, input, &mut output)?;
+
         let find_changed = event == Event::Refresh
             || browser::changed(event, input, |watch| {
                 matches!(watch, QueryWatch::Directory { .. })
             });
-        if find_changed && let Some(find) = view.find.take() {
-            view.find = Some(find.restart());
+        if find_changed && let Some(find) = &mut view.find {
+            find.restart();
         }
         if event == Event::Refresh {
             self.services.borrow_mut().invalidate_fs();
@@ -633,73 +574,11 @@ impl BufferPlugin for Files {
                 .iter()
                 .any(|path| view.directory_listing(path) == FileTreeListing::Loading);
         if workspace_tree {
-            let directories = view
-                .directories
-                .keys()
-                .map(|path| (path.clone(), view.directory_listing(path)))
-                .collect();
-            output.workspace_files = Some(WorkspaceFileTree {
-                expanded: view.expanded.clone(),
-                show_ignored: view.show_ignored,
-                directories,
-                entries: view
-                    .directories
-                    .iter()
-                    .filter_map(|(path, state)| {
-                        let DirectoryRequest::Settled = state else {
-                            return None;
-                        };
-                        let entries = model.directories.get(path)?;
-                        Some((
-                            path.clone(),
-                            entries
-                                .iter()
-                                .filter(|entry| view.show_ignored || !entry.ignored)
-                                .map(|entry| WorkspaceFileEntry {
-                                    path: entry.path.clone(),
-                                    name: entry.name.clone(),
-                                    directory: entry.kind == DirectoryEntryKind::Directory,
-                                })
-                                .collect(),
-                        ))
-                    })
-                    .collect(),
-                pending: model
-                    .pending
-                    .iter()
-                    .map(|op| {
-                        let edit = match op {
-                            Operation::Create { directory, .. } => FileEdit::Create {
-                                directory: *directory,
-                            },
-                            Operation::Rename { to, .. } => FileEdit::Rename {
-                                destination: to.clone(),
-                            },
-                            Operation::Delete { .. } => FileEdit::Delete,
-                        };
-                        (op.path().into(), edit)
-                    })
-                    .collect(),
-                badges: options.git_status.then(|| view.git_status.badges().clone()),
-                git_scan: view.git_status.shared_scan(),
-            });
+            output.workspace_files = Some(view.workspace_tree(model, options.git_status));
         }
         let rows = if let Some(find) = &mut view.find {
             find.advance(&self.services, model, view.show_ignored, &mut output)?;
-            find.traversal
-                .entries
-                .iter()
-                .filter(|entry| find.query.is_match(&entry.path))
-                .map(|entry| {
-                    let mut row = DisplayRow {
-                        id: entry.path.clone(),
-                        text: entry.path.clone(),
-                        ..DisplayRow::default()
-                    };
-                    view.git_status.decorate(&mut row, false);
-                    row
-                })
-                .collect()
+            find.rows(&view.git_status)
         } else {
             Vec::new()
         };
@@ -712,33 +591,7 @@ impl BufferPlugin for Files {
         let loading = tree_loading || view.find.as_ref().is_some_and(FindSession::loading);
         output.changed |= old_pending != model.pending;
         output.modified = Some(!model.pending.is_empty());
-        output.display = Some(Display {
-            column_alignment: ColumnAlignment::default(),
-            right_inset: 1,
-            rows_revision: None,
-            tabs: Vec::new(),
-            title: "Files".into(),
-            loading,
-            header: if view.filter.is_empty() || input.mode == ModeId::FILTER || view.find.is_some()
-            {
-                String::new()
-            } else {
-                format!("/{}", view.filter.source())
-            },
-            rows,
-            status: if model.pending.is_empty() {
-                String::new()
-            } else {
-                zess_plugin::default_status_text(
-                    "pending",
-                    &[("count", model.pending.len().to_string())],
-                )?
-            }
-            .into(),
-            status_data: json!({"files": {
-                "pending_count": model.pending.len(),
-            }}),
-        });
+        output.display = Some(view.display(model, input.mode, loading, rows)?);
         let paths = view
             .directories
             .keys()
@@ -753,56 +606,7 @@ impl BufferPlugin for Files {
         if !workspace_tree {
             browser::reconcile(input, &mut output);
         }
-        let selection = if workspace_tree {
-            output
-                .selection
-                .as_ref()
-                .or_else(|| Some(input.view_selection()))
-        } else {
-            output.selection.as_ref()
-        };
-        let view_primary = selection.and_then(|selection| selection.primary.as_deref());
-        let (preview_event, path) = match (event, primary) {
-            (Event::Preview, Some(path)) => {
-                let rows = &output.display.as_ref().unwrap().rows;
-                if !(if workspace_tree {
-                    model.entry(path).is_some()
-                } else {
-                    rows.iter().any(|row| row.id == path)
-                }) {
-                    bail!("Selected path is unavailable: {path}");
-                }
-                (event, Some(path))
-            }
-            (Event::Preview, None) => (Event::Unknown, view_primary),
-            _ if workspace_tree => (
-                event,
-                view_primary.filter(|path| model.entry(path).is_some()),
-            ),
-            _ => (event, view_primary),
-        };
-        let query = path.map(|path| PreviewQuery {
-            request: QueryRequest::Preview {
-                path: path.into(),
-                show_ignored: view.show_ignored,
-            },
-            path: path.into(),
-        });
-        if workspace_tree
-            && (event == Event::FileDirectories
-                || (input.mode == ModeId::FILTER && event != Event::Select))
-        {
-            view.browser
-                .keep_surface(&self.services, preview_event, input, &mut output)?;
-        } else {
-            view.browser.update_surface(
-                &self.services,
-                preview_event,
-                input,
-                &mut output,
-                query,
-            )?;
-        }
+        view.update_preview(&self.services, model, event, input, &mut output)?;
         view.yanks.advance(&self.services, event, &mut output);
         let listing_pending = view
             .directories
@@ -856,18 +660,4 @@ impl BufferPlugin for Files {
             }
         });
     }
-}
-
-fn open(output: &mut PluginOutput, path: &str, layer: bool) {
-    output.requests.push(if layer {
-        HostRequest::FileLayer {
-            path: path.into(),
-            line: 0,
-        }
-    } else {
-        HostRequest::OpenBrowserSource {
-            path: path.into(),
-            line: 0,
-        }
-    });
 }

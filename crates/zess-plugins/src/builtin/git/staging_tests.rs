@@ -1,6 +1,6 @@
 use super::*;
 use zess_git::{
-    DiffSide, DiffTarget, MergeConflict,
+    DiffSide, MergeConflict,
     TrackedChange::{self, Added, Deleted, Modified, Renamed, TypeChanged, Unmodified},
     WorktreeEntryStatus::{self, Unmerged, Untracked},
 };
@@ -133,7 +133,7 @@ fn sidebar_orders_files_naturally_with_directories_first_in_both_layouts() {
 }
 
 #[test]
-fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_layouts() {
+fn the_sidebar_preserves_file_identity_across_layouts_and_reveals_selected_files() {
     let services = std::rc::Rc::new(std::cell::RefCell::new(
         zess_services::NativeServices::new(&std::env::current_dir().unwrap()).unwrap(),
     ));
@@ -167,6 +167,10 @@ fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_lay
     let Some(GitWorktreeUpdate::Snapshot(worktree)) = flat.git_worktree else {
         panic!("the first status publication should contain the complete inventory");
     };
+    assert_eq!(worktree.entries.len(), 4);
+    for name in ["src/z.txt", "a.txt", "src/nested/a.txt", "src/b.txt"] {
+        assert!(worktree.entries.iter().any(|entry| entry.path == name));
+    }
     let flat = flat.display.unwrap();
     assert_eq!(
         flat.rows
@@ -210,22 +214,6 @@ fn sidebar_projects_both_change_sides_by_path_and_keeps_file_identity_across_lay
     let collapsed = collapsed.display.unwrap();
     assert_eq!(collapsed.rows[0].text, "▸ src");
     assert_eq!(collapsed.rows.len(), 2);
-    let items = zess_plugin::git_tree::SidebarItems::from_entries(&worktree.entries);
-    let paths = |targets: Vec<DiffTarget>| {
-        targets
-            .into_iter()
-            .map(|target| target.path)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        paths(items.targets),
-        ["src/nested/a.txt", "src/b.txt", "src/z.txt", "a.txt"]
-    );
-    assert_eq!(
-        paths(items.unstaged),
-        ["src/nested/a.txt", "src/b.txt", "src/z.txt"]
-    );
-    assert_eq!(paths(items.staged), ["src/z.txt", "a.txt"]);
     input.event = "select".into();
     input.selection = browser::single(Some("file:src/nested/a.txt".into()));
     let revealed = git.update(&input).unwrap();

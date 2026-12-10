@@ -42,6 +42,45 @@ struct SearchView {
 }
 
 impl SearchView {
+    fn request_page(
+        &mut self,
+        services: &Services,
+        event: Event,
+        input: &PluginInput,
+    ) -> Result<()> {
+        if matches!(event, Event::Init | Event::Refresh)
+            || (matches!(
+                event,
+                Event::ViewEntered | Event::ViewCloned | Event::Navigate
+            ) && self.page.is_none()
+                && matches!(self.state, SearchState::Idle))
+        {
+            self.start(services, PageChange::First);
+        } else if !matches!(self.state, SearchState::Running { .. }) {
+            match event {
+                Event::NextPage => {
+                    let start = match &input.resource_argument {
+                        Some(zess_plugin::ResourceArgument::SearchNextPage(start)) => {
+                            Some(start.clone())
+                        }
+                        _ => match input.argument.get("start") {
+                            Some(start) => Some(serde_json::from_value(start.clone())?),
+                            None => self.page.as_ref().and_then(|page| page.next.clone()),
+                        },
+                    };
+                    if let Some(start) = start {
+                        self.start(services, PageChange::Next(start));
+                    }
+                }
+                Event::PreviousPage if !self.previous_pages.is_empty() => {
+                    self.start(services, PageChange::Previous);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn start(&mut self, services: &Services, change: PageChange) {
         let start = match &change {
             PageChange::First => None,
@@ -104,6 +143,54 @@ impl SearchView {
         }
         Ok(())
     }
+
+    fn display(&self, event: Event, input: &PluginInput, output: &mut PluginOutput) -> Display {
+        let mut display = Display {
+            title: "Workspace search".into(),
+            ..Display::default()
+        };
+        if let Some(page) = &self.page {
+            for found in &page.matches {
+                let Some(row) = found.row(&self.filter) else {
+                    continue;
+                };
+                if event == Event::Open
+                    && input.selection.primary.as_deref() == Some(row.id.as_str())
+                {
+                    output.requests.push(HostRequest::OpenFile {
+                        path: found.path.clone(),
+                        line: found.line,
+                    });
+                }
+                display.rows.push(row);
+            }
+        }
+        output.workspace_search = match &self.state {
+            SearchState::Idle => self.page.clone().map(SearchPageUpdate::Ready),
+            SearchState::Running { .. } => {
+                display.loading = true;
+                output.requests.push(HostRequest::Schedule { after_ms: 50 });
+                Some(SearchPageUpdate::Loading)
+            }
+            SearchState::Failed(error) => {
+                let failure = format!("{error:#}");
+                display.header.push_str(&failure);
+                display.header.push_str(" · ");
+                Some(SearchPageUpdate::Failed(failure))
+            }
+        };
+        if let Some(page) = &self.page {
+            page.append_header(
+                &mut display.header,
+                &self.pattern,
+                self.previous_pages.len(),
+            );
+        } else {
+            display.header.push_str("workspace search:");
+            display.header.push_str(&self.pattern);
+        }
+        display
+    }
 }
 
 pub(super) struct Search {
@@ -157,36 +244,7 @@ impl BufferPlugin for Search {
             view.state = SearchState::Idle;
             return Ok(PluginOutput::default());
         }
-        if matches!(event, Event::Init | Event::Refresh)
-            || (matches!(
-                event,
-                Event::ViewEntered | Event::ViewCloned | Event::Navigate
-            ) && view.page.is_none()
-                && matches!(view.state, SearchState::Idle))
-        {
-            view.start(&self.services, PageChange::First);
-        } else if !matches!(view.state, SearchState::Running { .. }) {
-            match event {
-                Event::NextPage => {
-                    let start = match &input.resource_argument {
-                        Some(zess_plugin::ResourceArgument::SearchNextPage(start)) => {
-                            Some(start.clone())
-                        }
-                        _ => match input.argument.get("start") {
-                            Some(start) => Some(serde_json::from_value(start.clone())?),
-                            None => view.page.as_ref().and_then(|page| page.next.clone()),
-                        },
-                    };
-                    if let Some(start) = start {
-                        view.start(&self.services, PageChange::Next(start));
-                    }
-                }
-                Event::PreviousPage if !view.previous_pages.is_empty() => {
-                    view.start(&self.services, PageChange::Previous);
-                }
-                _ => {}
-            }
-        }
+        view.request_page(&self.services, event, input)?;
         if event == Event::FilterChanged {
             view.filter = input
                 .query
@@ -199,50 +257,7 @@ impl BufferPlugin for Search {
         if event != Event::Open {
             view.poll(input, &mut output)?;
         }
-        let mut display = Display {
-            title: "Workspace search".into(),
-            ..Display::default()
-        };
-        if let Some(page) = &view.page {
-            for found in &page.matches {
-                let Some(row) = found.row(&view.filter) else {
-                    continue;
-                };
-                if event == Event::Open
-                    && input.selection.primary.as_deref() == Some(row.id.as_str())
-                {
-                    output.requests.push(HostRequest::OpenFile {
-                        path: found.path.clone(),
-                        line: found.line,
-                    });
-                }
-                display.rows.push(row);
-            }
-        }
-        output.workspace_search = match &view.state {
-            SearchState::Idle => view.page.clone().map(SearchPageUpdate::Ready),
-            SearchState::Running { .. } => {
-                display.loading = true;
-                output.requests.push(HostRequest::Schedule { after_ms: 50 });
-                Some(SearchPageUpdate::Loading)
-            }
-            SearchState::Failed(error) => {
-                let failure = format!("{error:#}");
-                display.header.push_str(&failure);
-                display.header.push_str(" · ");
-                Some(SearchPageUpdate::Failed(failure))
-            }
-        };
-        if let Some(page) = &view.page {
-            page.append_header(
-                &mut display.header,
-                &view.pattern,
-                view.previous_pages.len(),
-            );
-        } else {
-            display.header.push_str("workspace search:");
-            display.header.push_str(&view.pattern);
-        }
+        let display = view.display(event, input, &mut output);
         if event == Event::FilterChanged {
             output.selection = Some(browser::single(
                 display.rows.first().map(|row| row.id.clone()),

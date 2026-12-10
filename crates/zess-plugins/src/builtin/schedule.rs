@@ -75,6 +75,17 @@ impl<Q> QueryState<Q> {
         };
     }
 
+    pub(super) fn next_poll_delay(&self, now: Instant) -> Option<u64> {
+        match self {
+            Self::Waiting { ready_at, .. } => Some(
+                u64::try_from(ready_at.saturating_duration_since(now).as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
+            Self::Running { .. } => Some(50),
+            Self::Idle { .. } => None,
+        }
+    }
+
     pub(super) const fn query(&self) -> Option<&Q> {
         match self {
             Self::Idle { query } => query.as_ref(),

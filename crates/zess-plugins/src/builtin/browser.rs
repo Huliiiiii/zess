@@ -344,7 +344,6 @@ impl Browser {
         }
         let ready_at = self.navigation.update(event, input, now)?;
         let navigation = ready_at.is_some() && event != Event::Preview;
-        let immediate = ready_at == Some(now);
         if navigation {
             self.focus_on_ready = false;
         }
@@ -358,38 +357,7 @@ impl Browser {
             });
             self.initialized = true;
         }
-        let invalidated = event == Event::Refresh
-            || (event == Event::FsChanged
-                && matches!(self.state, QueryState::Idle { .. })
-                && query.as_ref().is_some_and(|query| {
-                    let watch = query.request.watch();
-                    changed(event, input, |changed| Some(changed) == watch.as_ref())
-                }));
-        if query.as_ref() != self.state.query() || invalidated {
-            let initial_selection =
-                self.state.query().is_none() && input.view_selection().primary.is_none();
-            let changed = query.as_ref() != self.state.query();
-            if changed {
-                self.focus_on_ready = false;
-            }
-            self.state = if let Some(query) = query {
-                QueryState::Waiting {
-                    query,
-                    ready_at: if event == Event::Refresh || immediate {
-                        now
-                    } else if let Some(ready_at) = ready_at {
-                        ready_at
-                    } else if invalidated || initial_selection {
-                        self.navigation.quiet_until(now)
-                    } else {
-                        now.checked_add(input.preview_debounce)
-                            .context("preview debounce exceeds the supported time range")?
-                    },
-                }
-            } else {
-                QueryState::default()
-            };
-        }
+        self.select_query(event, input, query, now, ready_at)?;
         if self.state.query().is_none()
             && !output
                 .display
@@ -418,6 +386,83 @@ impl Browser {
         {
             *deadline = ready_at;
         }
+        if let Some(update) = self.poll_preview(services, now)? {
+            preview = Some(update);
+        }
+        if event == Event::Preview {
+            self.focus_on_ready = true;
+            if matches!(self.state, QueryState::Idle { .. })
+                && let Some(published) = &self.preview
+                && Some(&published.query) == self.state.query()
+            {
+                preview = Some(PreviewUpdate {
+                    path: published.query.path.clone(),
+                    content: published.content.clone(),
+                    focus: true,
+                });
+            }
+        }
+        if let Some(after_ms) = self.state.next_poll_delay(now) {
+            output.requests.push(HostRequest::Schedule { after_ms });
+        }
+        if let Some(query) = if matches!(self.state, QueryState::Waiting { .. }) {
+            self.preview.as_ref().map(|preview| &preview.query)
+        } else {
+            self.state.query()
+        } {
+            let watch = query
+                .request
+                .watch()
+                .expect("the preview read has an observable source");
+            output.watches.get_or_insert_default().push(watch);
+        }
+        Ok(preview)
+    }
+    fn select_query(
+        &mut self,
+        event: Event,
+        input: &PluginInput,
+        query: Option<PreviewQuery>,
+        now: Instant,
+        ready_at: Option<Instant>,
+    ) -> Result<()> {
+        let immediate = ready_at == Some(now);
+        let invalidated = event == Event::Refresh
+            || (event == Event::FsChanged
+                && matches!(self.state, QueryState::Idle { .. })
+                && query.as_ref().is_some_and(|query| {
+                    let watch = query.request.watch();
+                    changed(event, input, |changed| Some(changed) == watch.as_ref())
+                }));
+        let changed = query.as_ref() != self.state.query();
+        if changed || invalidated {
+            let initial_selection =
+                self.state.query().is_none() && input.view_selection().primary.is_none();
+            if changed {
+                self.focus_on_ready = false;
+            }
+            self.state = if let Some(query) = query {
+                QueryState::Waiting {
+                    query,
+                    ready_at: if event == Event::Refresh || immediate {
+                        now
+                    } else if let Some(ready_at) = ready_at {
+                        ready_at
+                    } else if invalidated || initial_selection {
+                        self.navigation.quiet_until(now)
+                    } else {
+                        now.checked_add(input.preview_debounce)
+                            .context("preview debounce exceeds the supported time range")?
+                    },
+                }
+            } else {
+                QueryState::default()
+            };
+        }
+        Ok(())
+    }
+
+    fn poll_preview(&mut self, services: &Services, now: Instant) -> Result<Option<PreviewUpdate>> {
         let cached = if let QueryState::Waiting { query, .. } = &self.state {
             services.borrow_mut().cached_query(&query.request)?
         } else {
@@ -444,60 +489,30 @@ impl Browser {
         } else {
             None
         };
-        if let Some(result) = result {
-            let query = self.state.query().unwrap().clone();
-            self.state = QueryState::Idle {
-                query: Some(query.clone()),
-            };
-            let content = match result {
-                Ok(value) => decode_preview(value)?,
-                Err(error) => PreviewContent::Unsupported {
-                    message: format!("{error:#}"),
-                },
-            };
-            preview = Some(PreviewUpdate {
-                path: query.path.clone(),
-                content: content.clone(),
-                focus: self.focus_on_ready,
-            });
-            self.preview = Some(PublishedPreview { query, content });
-        }
-        if event == Event::Preview {
-            self.focus_on_ready = true;
-            if matches!(self.state, QueryState::Idle { .. })
-                && let Some(published) = &self.preview
-                && Some(&published.query) == self.state.query()
-            {
-                preview = Some(PreviewUpdate {
-                    path: published.query.path.clone(),
-                    content: published.content.clone(),
-                    focus: true,
-                });
-            }
-        }
-        let after_ms = match &self.state {
-            QueryState::Waiting { ready_at, .. } => Some(
-                u64::try_from(ready_at.saturating_duration_since(now).as_millis())
-                    .unwrap_or(u64::MAX),
-            ),
-            QueryState::Running { .. } => Some(50),
-            QueryState::Idle { .. } => None,
+        let Some(result) = result else {
+            return Ok(None);
         };
-        if let Some(after_ms) = after_ms {
-            output.requests.push(HostRequest::Schedule { after_ms });
-        }
-        if let Some(query) = if matches!(self.state, QueryState::Waiting { .. }) {
-            self.preview.as_ref().map(|preview| &preview.query)
-        } else {
-            self.state.query()
-        } {
-            let watch = query
-                .request
-                .watch()
-                .expect("the preview read has an observable source");
-            output.watches.get_or_insert_default().push(watch);
-        }
-        Ok(preview)
+        let query = self
+            .state
+            .query()
+            .expect("a preview result belongs to the current query")
+            .clone();
+        self.state = QueryState::Idle {
+            query: Some(query.clone()),
+        };
+        let content = match result {
+            Ok(value) => decode_preview(value)?,
+            Err(error) => PreviewContent::Unsupported {
+                message: format!("{error:#}"),
+            },
+        };
+        let preview = PreviewUpdate {
+            path: query.path.clone(),
+            content: content.clone(),
+            focus: self.focus_on_ready,
+        };
+        self.preview = Some(PublishedPreview { query, content });
+        Ok(Some(preview))
     }
 }
 

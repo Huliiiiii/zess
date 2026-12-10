@@ -472,7 +472,7 @@ impl MutationIntent {
             Self::WaitingForStatus(pending) => pending.operation_id,
             Self::ConfirmingDiscard(pending) => pending.operation_id,
         };
-        cancelled_operation(operation_id)
+        operation_id.map(cancelled_operation)
     }
 
     pub(super) fn capture<'a>(
@@ -625,7 +625,7 @@ impl MutationIntent {
                 .as_str()
                 .is_some_and(|text| text.trim() == "yes");
         if !confirmed {
-            return Ok(cancelled_operation(pending.operation_id));
+            return Ok(pending.operation_id.map(cancelled_operation));
         }
         if matches!(state, MutationState::Idle { epoch } if *epoch == pending.epoch) {
             state.start_files(services, pending.request, pending.operation_id, output);

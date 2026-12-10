@@ -74,6 +74,10 @@ impl PreviewUpdate<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The staged and unstaged panes share their layout calculation and are published together once both sides are ready."
+    )]
     fn changes(
         &mut self,
         primary: Option<&str>,

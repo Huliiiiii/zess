@@ -25,6 +25,130 @@ struct HistorySummary {
     totals: ChangeTotals,
 }
 
+impl HistorySummary {
+    fn from_files(oid: String, commit: Option<&Commit>, list: CommitFileList) -> Self {
+        let totals = if list.line_count_error.is_some() {
+            ChangeTotals::Unavailable
+        } else {
+            ChangeTotals::from_commit_files(&list.files)
+        };
+        let files = &list.files;
+        let label = if files.len() == 1 { "file" } else { "files" };
+        let mut summary = DisplayRow {
+            text: format!("{} {label}", files.len()),
+            ..DisplayRow::default()
+        };
+        if let ChangeTotals::Ready(counts) = &totals {
+            summary.cells.extend(line_stats_cells(LineStats {
+                additions: counts.additions,
+                deletions: counts.deletions,
+            }));
+            if counts.unknown_files > 0 {
+                let label = if counts.unknown_files == 1 {
+                    "file"
+                } else {
+                    "files"
+                };
+                write!(summary.text, ", {} binary {label}", counts.unknown_files)
+                    .expect("the binary file count should format into a String");
+            }
+        }
+        let mut summary_rows = vec![summary];
+        if let Some(warning) = &list.path_warning {
+            summary_rows.push(DisplayRow {
+                text: warning.clone(),
+                style: "warning".into(),
+                ..DisplayRow::default()
+            });
+        }
+        if let Some(error) = &list.line_count_error {
+            summary_rows.push(DisplayRow {
+                text: format!("{error:#}"),
+                style: "error".into(),
+                ..DisplayRow::default()
+            });
+        }
+        summary_rows.push(DisplayRow::default());
+        for file in files {
+            let file = TreeFile::Committed(file);
+            let path = file.original_path().map_or_else(
+                || file.path().to_owned(),
+                |original| format!("{original} → {}", file.path()),
+            );
+            let cells = match file.line_stats() {
+                Some(stats) => line_stats_cells(stats),
+                None => vec![zess_ui::DisplayCell {
+                    spans: vec![zess_ui::Span {
+                        base_style: None,
+                        text: if list.line_count_error.is_some() {
+                            "count failed"
+                        } else {
+                            "binary"
+                        }
+                        .into(),
+                        style: "comment".into(),
+                    }],
+                }],
+            };
+            summary_rows.push(DisplayRow {
+                id: file.path().to_owned(),
+                text: path,
+                prefix: file.status_prefix(false),
+                cells,
+                style: file.style().into(),
+                ..DisplayRow::default()
+            });
+        }
+        Self {
+            commit: oid,
+            info: Self::commit_info(commit),
+            summary: summary_rows,
+            files: Some(list),
+            totals,
+        }
+    }
+
+    fn failed(oid: String, commit: Option<&Commit>, error: &anyhow::Error) -> Self {
+        Self {
+            commit: oid,
+            info: Self::commit_info(commit),
+            summary: vec![DisplayRow {
+                text: format!("{error:#}"),
+                style: "error".into(),
+                ..DisplayRow::default()
+            }],
+            files: None,
+            totals: ChangeTotals::Unavailable,
+        }
+    }
+
+    fn commit_info(commit: Option<&Commit>) -> Vec<DisplayRow> {
+        commit.map_or_else(Default::default, |commit| {
+            let mut rows = vec![
+                DisplayRow {
+                    text: commit.oid.clone(),
+                    style: "constant".into(),
+                    ..DisplayRow::default()
+                },
+                DisplayRow {
+                    text: format!("Author: {}", commit.author),
+                    ..DisplayRow::default()
+                },
+                DisplayRow {
+                    text: format!("Date:   {}", commit.date),
+                    ..DisplayRow::default()
+                },
+                DisplayRow::default(),
+            ];
+            rows.extend(commit.message.lines().map(|line| DisplayRow {
+                text: line.to_owned(),
+                ..DisplayRow::default()
+            }));
+            rows
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct HistoryPreview {
     pub(super) column_alignment: ColumnAlignment,
@@ -82,26 +206,25 @@ impl HistoryPreview {
             self.focus_on_ready = false;
             return Ok(());
         }
-        let ready_at = self.navigation.update(event, input, now)?;
+        let navigation_deadline = self.navigation.update(event, input, now)?;
+        let preview_deadline = match event {
+            Event::Preview | Event::ViewEntered | Event::Refresh => Some(now),
+            _ => navigation_deadline,
+        };
         let selected = commit.map(|commit| commit.oid.as_str());
         let loading = output
             .display
             .as_ref()
             .is_some_and(|display| display.loading);
         let mut changed = self.state.query().map(String::as_str) != selected;
-        if changed || (ready_at.is_some() && event != Event::Preview) {
+        if changed || (navigation_deadline.is_some() && event != Event::Preview) {
             self.focus_on_ready = false;
         }
         if changed || event == Event::Refresh {
             self.state = if let Some(commit) = selected {
                 QueryState::Waiting {
                     query: commit.to_owned(),
-                    ready_at: if matches!(
-                        event,
-                        Event::Preview | Event::ViewEntered | Event::Refresh
-                    ) {
-                        now
-                    } else if let Some(ready_at) = ready_at {
+                    ready_at: if let Some(ready_at) = preview_deadline {
                         ready_at
                     } else {
                         now.checked_add(input.preview_debounce)
@@ -115,20 +238,15 @@ impl HistoryPreview {
         if selected.is_none() && !loading && self.published.take().is_some() {
             changed = true;
         }
-        if let Some(ready_at) = ready_at
+        if let Some(ready_at) = navigation_deadline
             && ready_at > now
         {
             self.state.defer(ready_at);
         }
-        if let QueryState::Waiting {
-            ready_at: deadline, ..
-        } = &mut self.state
+        if let QueryState::Waiting { ready_at, .. } = &mut self.state
+            && let Some(deadline) = preview_deadline
         {
-            if matches!(event, Event::Preview | Event::ViewEntered | Event::Refresh) {
-                *deadline = now;
-            } else if let Some(ready_at) = ready_at {
-                *deadline = ready_at;
-            }
+            *ready_at = deadline;
         }
         changed |= self.source_loading != loading;
         self.source_loading = loading;
@@ -149,122 +267,14 @@ impl HistoryPreview {
         if let QueryState::Running { query, task } = &mut self.state {
             let summary = match task.poll() {
                 Ok(Some(QueryResult::CommitFiles(list))) => {
-                    let totals = if list.line_count_error.is_some() {
-                        ChangeTotals::Unavailable
-                    } else {
-                        ChangeTotals::from_commit_files(&list.files)
-                    };
-                    let files = &list.files;
-                    let label = if files.len() == 1 { "file" } else { "files" };
-                    let mut summary = DisplayRow {
-                        text: format!("{} {label}", files.len()),
-                        ..DisplayRow::default()
-                    };
-                    if let ChangeTotals::Ready(counts) = &totals {
-                        summary.cells.extend(line_stats_cells(LineStats {
-                            additions: counts.additions,
-                            deletions: counts.deletions,
-                        }));
-                        if counts.unknown_files > 0 {
-                            let label = if counts.unknown_files == 1 {
-                                "file"
-                            } else {
-                                "files"
-                            };
-                            write!(summary.text, ", {} binary {label}", counts.unknown_files)
-                                .expect("the binary file count should format into a String");
-                        }
-                    }
-                    let mut summary_rows = vec![summary];
-                    if let Some(warning) = &list.path_warning {
-                        summary_rows.push(DisplayRow {
-                            text: warning.clone(),
-                            style: "warning".into(),
-                            ..DisplayRow::default()
-                        });
-                    }
-                    if let Some(error) = &list.line_count_error {
-                        summary_rows.push(DisplayRow {
-                            text: format!("{error:#}"),
-                            style: "error".into(),
-                            ..DisplayRow::default()
-                        });
-                    }
-                    summary_rows.push(DisplayRow::default());
-                    for file in files {
-                        let file = TreeFile::Committed(file);
-                        let path = file.original_path().map_or_else(
-                            || file.path().to_owned(),
-                            |original| format!("{original} → {}", file.path()),
-                        );
-                        let cells = match file.line_stats() {
-                            Some(stats) => line_stats_cells(stats),
-                            None => vec![zess_ui::DisplayCell {
-                                spans: vec![zess_ui::Span {
-                                    base_style: None,
-                                    text: if list.line_count_error.is_some() {
-                                        "count failed"
-                                    } else {
-                                        "binary"
-                                    }
-                                    .into(),
-                                    style: "comment".into(),
-                                }],
-                            }],
-                        };
-                        summary_rows.push(DisplayRow {
-                            id: file.path().to_owned(),
-                            text: path,
-                            prefix: file.status_prefix(false),
-                            cells,
-                            style: file.style().into(),
-                            ..DisplayRow::default()
-                        });
-                    }
-                    Some((summary_rows, Some(list), totals))
+                    Some(HistorySummary::from_files(query.clone(), commit, list))
                 }
                 Ok(Some(_)) => bail!("commit summary query returned another kind of result"),
                 Ok(None) => None,
-                Err(error) => {
-                    let summary = vec![DisplayRow {
-                        text: format!("{error:#}"),
-                        style: "error".into(),
-                        ..DisplayRow::default()
-                    }];
-                    Some((summary, None, ChangeTotals::Unavailable))
-                }
+                Err(error) => Some(HistorySummary::failed(query.clone(), commit, &error)),
             };
-            if let Some((summary, files, totals)) = summary {
-                let info = commit.map_or_else(Default::default, |commit| {
-                    let mut rows = vec![
-                        DisplayRow {
-                            text: commit.oid.clone(),
-                            style: "constant".into(),
-                            ..DisplayRow::default()
-                        },
-                        DisplayRow {
-                            text: format!("Author: {}", commit.author),
-                            ..DisplayRow::default()
-                        },
-                        DisplayRow {
-                            text: format!("Date:   {}", commit.date),
-                            ..DisplayRow::default()
-                        },
-                        DisplayRow::default(),
-                    ];
-                    rows.extend(commit.message.lines().map(|line| DisplayRow {
-                        text: line.to_owned(),
-                        ..DisplayRow::default()
-                    }));
-                    rows
-                });
-                self.published = Some(HistorySummary {
-                    commit: query.clone(),
-                    info,
-                    summary,
-                    files,
-                    totals,
-                });
+            if let Some(summary) = summary {
+                self.published = Some(summary);
                 self.state = QueryState::Idle {
                     query: Some(query.clone()),
                 };
@@ -284,56 +294,52 @@ impl HistoryPreview {
                 self.focus_on_ready = true;
             }
             let focus_on_ready = !loading && std::mem::take(&mut self.focus_on_ready);
-            let path = self
-                .published
-                .as_ref()
-                .map_or_else(Default::default, |summary| summary.commit.clone());
-            output.requests.push(HostRequest::PreviewGroup {
-                panes: vec![
-                    PreviewPane::View {
-                        id: "commit-info".into(),
-                        path: path.clone(),
-                        header: "Commit".into(),
-                        key_scope: Some("git-history-preview".into()),
-                        loading: false,
-                        content: PreviewContent::Rows {
-                            rows: self
-                                .published
-                                .as_ref()
-                                .map_or_else(Default::default, |summary| summary.info.clone()),
-                            column_alignment: ColumnAlignment::None,
-                        },
-                    },
-                    PreviewPane::View {
-                        id: "commit-summary".into(),
-                        path,
-                        header: "Files changed".into(),
-                        key_scope: Some("git-history-preview".into()),
-                        loading,
-                        content: PreviewContent::Items {
-                            rows: self
-                                .published
-                                .as_ref()
-                                .map_or_else(Default::default, |summary| summary.summary.clone()),
-                            column_alignment: self.column_alignment,
-                        },
-                    },
-                ],
-                layout: PreviewLayout::Rows,
-                focus: event == Event::Preview || focus_on_ready,
-            });
+            self.publish(output, loading, event == Event::Preview || focus_on_ready);
         }
-        let after_ms = match &self.state {
-            QueryState::Waiting { ready_at, .. } => Some(
-                u64::try_from(ready_at.saturating_duration_since(now).as_millis())
-                    .unwrap_or(u64::MAX),
-            ),
-            QueryState::Running { .. } => Some(50),
-            QueryState::Idle { .. } => None,
-        };
-        if let Some(after_ms) = after_ms {
+        if let Some(after_ms) = self.state.next_poll_delay(now) {
             output.requests.push(HostRequest::Schedule { after_ms });
         }
         Ok(())
+    }
+
+    fn publish(&self, output: &mut PluginOutput, loading: bool, focus: bool) {
+        let path = self
+            .published
+            .as_ref()
+            .map_or_else(Default::default, |summary| summary.commit.clone());
+        output.requests.push(HostRequest::PreviewGroup {
+            panes: vec![
+                PreviewPane::View {
+                    id: "commit-info".into(),
+                    path: path.clone(),
+                    header: "Commit".into(),
+                    key_scope: Some("git-history-preview".into()),
+                    loading: false,
+                    content: PreviewContent::Rows {
+                        rows: self
+                            .published
+                            .as_ref()
+                            .map_or_else(Default::default, |summary| summary.info.clone()),
+                        column_alignment: ColumnAlignment::None,
+                    },
+                },
+                PreviewPane::View {
+                    id: "commit-summary".into(),
+                    path,
+                    header: "Files changed".into(),
+                    key_scope: Some("git-history-preview".into()),
+                    loading,
+                    content: PreviewContent::Items {
+                        rows: self
+                            .published
+                            .as_ref()
+                            .map_or_else(Default::default, |summary| summary.summary.clone()),
+                        column_alignment: self.column_alignment,
+                    },
+                },
+            ],
+            layout: PreviewLayout::Rows,
+            focus,
+        });
     }
 }

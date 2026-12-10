@@ -228,7 +228,7 @@ fn filesystem_notifications_reuse_the_running_file_list_query() {
             load: Some(GitLoad {
                 epoch: 0,
                 task: Task::start(&services, QueryRequest::Status {}).unwrap(),
-                generation: 0,
+                generation: LoadGeneration::default(),
                 published_revision: 0,
                 comparison_paths: None,
                 comparison_scan: None,

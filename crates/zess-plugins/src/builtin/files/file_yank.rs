@@ -1,4 +1,5 @@
 use super::*;
+use crate::builtin::file_actions::{Source, Target, TargetKind};
 use std::{
     cell::RefCell,
     fs,

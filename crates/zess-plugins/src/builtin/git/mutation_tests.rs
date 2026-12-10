@@ -97,7 +97,7 @@ fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_com
     let mut refreshes = Vec::new();
     input.event = "tick".into();
     let deadline = Instant::now() + Duration::from_secs(10);
-    let refreshed = loop {
+    let final_output = loop {
         let output = git.update(&input).unwrap();
         if let Some(GitWorktreeUpdate::Delta(delta)) = &output.git_worktree {
             refreshes.extend(delta.changed_comparisons.iter().cloned());
@@ -119,7 +119,7 @@ fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_com
         );
         std::thread::sleep(Duration::from_millis(1));
     };
-    let selected = refreshed.selection.unwrap();
+    let selected = final_output.selection.unwrap();
     assert_eq!(selected.primary, input.selection.primary);
     assert_eq!(selected.selected, input.selection.selected);
     assert_eq!(git.services.borrow().fs_revision(), fs_revision);

@@ -132,13 +132,7 @@ fn changed_paths_decorate_existing_files_and_their_directories() {
     );
     assert_eq!(badges.get("replaced", true), Some(FileBadge::Modified));
     assert_eq!(badges.get("new.txt", false), Some(FileBadge::Untracked));
-    assert!(
-        output
-            .watches
-            .unwrap()
-            .iter()
-            .any(|watch| *watch == QueryWatch::GitStatus)
-    );
+    assert!(output.watches.unwrap().contains(&QueryWatch::GitStatus));
 }
 
 #[test]

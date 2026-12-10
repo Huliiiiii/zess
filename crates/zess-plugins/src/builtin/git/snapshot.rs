@@ -23,7 +23,8 @@ impl PendingSnapshot {
     pub(super) fn cancel(pending: &mut Option<Self>) -> Option<OperationCompletion> {
         pending
             .take()
-            .and_then(|pending| cancelled_operation(pending.operation_id))
+            .and_then(|pending| pending.operation_id)
+            .map(cancelled_operation)
     }
 }
 
