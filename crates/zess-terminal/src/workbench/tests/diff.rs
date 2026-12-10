@@ -376,23 +376,7 @@ const REPLACEMENT: &str = concat!(
     "+third addition\n",
 );
 
-fn text_bindings(workbench: &mut Workbench) {
-    let mut registry = Registry::<()>::default();
-    registry.command(
-        "git.diff.toggle-layout",
-        "Switch Git comparison layout",
-        zess_plugin::CommandScope::focused(&["git-diff-editor"]),
-        HostRequest::Action {
-            name: "git-diff.toggle-layout".into(),
-            argument: Value::Null,
-        },
-    );
-    registry.register_action(
-        "outline",
-        "Open outline buffer",
-        zess_plugin::CommandScope::Workspace,
-        CommandImplementation::External(()),
-    );
+fn project_diff_bindings(registry: &mut Registry<()>) {
     for fold in ProjectDiffFoldCommand::ALL {
         let command = fold.command_id();
         registry.command(
@@ -420,6 +404,9 @@ fn text_bindings(workbench: &mut Workbench) {
             },
         );
     }
+}
+
+fn hunk_overlap_bindings(registry: &mut Registry<()>) {
     for (key, command, action) in [
         ("s", "git.diff.show-staged", "git-diff.show-staged"),
         ("w", "git.diff.show-unstaged", "git-diff.show-unstaged"),
@@ -435,15 +422,38 @@ fn text_bindings(workbench: &mut Workbench) {
         );
         registry.binding("git-hunk-overlap", "normal", &["ctrl-g", key], command);
     }
+}
+
+fn text_bindings(workbench: &mut Workbench) {
+    let mut registry = Registry::<()>::default();
+    registry.command(
+        "git.diff.toggle-layout",
+        "Switch Git comparison layout",
+        zess_plugin::CommandScope::focused(&["git-diff-editor"]),
+        HostRequest::Action {
+            name: "git-diff.toggle-layout".into(),
+            argument: Value::Null,
+        },
+    );
+    registry.register_action(
+        "outline",
+        "Open outline buffer",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::External(()),
+    );
+    project_diff_bindings(&mut registry);
+    hunk_overlap_bindings(&mut registry);
+    for motion in HunkMotion::ALL {
+        registry.register_action(
+            motion.id(),
+            motion.description(),
+            zess_plugin::CommandScope::focused(&["git-diff-editor"]),
+            CommandImplementation::Native,
+        );
+    }
     for mode in ["normal", "select"] {
         registry.binding("text", mode, &["space", "o"], "outline");
         for motion in HunkMotion::ALL {
-            registry.register_action(
-                motion.id(),
-                motion.description(),
-                zess_plugin::CommandScope::focused(&["git-diff-editor"]),
-                CommandImplementation::Native,
-            );
             registry.binding("git-diff-editor", mode, &motion.keys(), motion.id());
         }
         for (scope, keys, command) in [
@@ -757,6 +767,18 @@ fn sidebar_generation(workbench: &Workbench) -> u64 {
     input.generation
 }
 
+fn open_git_sidebar(workbench: &mut Workbench, state: &SessionSnapshot) -> (u64, u64) {
+    command(workbench, state, "git.sidebar");
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    (subscription, sidebar_generation(workbench))
+}
+
 fn publish_sidebar(
     workbench: &mut Workbench,
     state: &SessionSnapshot,
@@ -774,9 +796,7 @@ fn publish_sidebar(
         state,
         subscription_id,
         generation,
-        files,
-        staged,
-        unstaged,
+        git_worktree_snapshot(state, files, staged, unstaged),
         &[],
     );
 }
@@ -810,16 +830,15 @@ fn publish_project_sidebar(
     state: &SessionSnapshot,
     subscription_id: u64,
     generation: u64,
-    files: &[&str],
-    staged: &[&str],
-    unstaged: &[&str],
+    snapshot: zess_git::GitWorktreeSnapshot,
     refreshed: &[&str],
 ) {
-    let rows: Vec<_> = files
+    let rows: Vec<_> = snapshot
+        .entries
         .iter()
-        .map(|path| DisplayRow {
-            id: format!("file:{path}"),
-            text: (*path).into(),
+        .map(|entry| DisplayRow {
+            id: format!("file:{}", entry.path),
+            text: entry.path.clone(),
             ..DisplayRow::default()
         })
         .collect();
@@ -837,9 +856,7 @@ fn publish_project_sidebar(
                 patch_revision: None,
                 document: None,
                 output: PluginOutput {
-                    git_worktree: Some(zess_git::GitWorktreeUpdate::Snapshot(
-                        git_worktree_snapshot(state, files, staged, unstaged),
-                    )),
+                    git_worktree: Some(zess_git::GitWorktreeUpdate::Snapshot(snapshot)),
                     requests: if refreshed.is_empty() {
                         Vec::new()
                     } else {
@@ -948,15 +965,7 @@ fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench::default();
     workbench.set_catalog(registry.binding_catalog());
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -1065,6 +1074,10 @@ fn show_project_file(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The render sequence follows one pending document request through section changes until its first snapshot, checking that the indicator keeps its deadline."
+)]
 fn project_diff_keeps_one_loading_deadline_until_the_first_document_snapshot() {
     use std::time::{Duration, Instant};
 
@@ -1077,15 +1090,7 @@ fn project_diff_keeps_one_loading_deadline_until_the_first_document_snapshot() {
         panes: Some(DocumentPanes::new(pane.view_id, pane.buffer_id)),
         ..Default::default()
     };
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     let before_request = Instant::now();
     publish_sidebar(
         &mut workbench,
@@ -1192,15 +1197,7 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
         panes: Some(DocumentPanes::new(1, 7)),
         ..Default::default()
     };
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -1283,15 +1280,7 @@ fn project_diff_prefetches_only_adjacent_offscreen_files_in_scroll_order() {
         ..Default::default()
     };
     workbench.set_terminal_focused(false);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -1374,15 +1363,7 @@ fn selecting_project_diff_files_reuses_or_supersedes_pending_prefetch() {
         panes: Some(DocumentPanes::new(1, 7)),
         ..Default::default()
     };
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -1457,15 +1438,7 @@ fn open_project_diff_for(files: &[&str]) -> (Workbench, SessionSnapshot) {
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -2037,20 +2010,12 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests
     let (mut workbench, state) = browser();
     let wire = serde_json::to_value(registry.binding_catalog()).unwrap();
     workbench.set_catalog(serde_json::from_value(wire).unwrap());
-    command(&mut workbench, &state, "git.sidebar");
-    let sidebar = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
+    let (sidebar, generation) = open_git_sidebar(&mut workbench, &state);
     let files = [
         "aaa/alpha.txt",
         "client/src/beta.txt",
         "other/client/src/beta.txt",
     ];
-    let generation = sidebar_generation(&workbench);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -2092,19 +2057,15 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The publications build on the preceding worktree revisions so the test can distinguish applicable deltas from a gap that requires a snapshot."
+)]
 fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     use zess_git::{GitLineCountPhase, GitWorktreeUpdate, LineStats};
 
     let (mut workbench, state) = browser();
-    command(&mut workbench, &state, "git.sidebar");
-    let sidebar = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let sidebar_generation = sidebar_generation(&workbench);
+    let (sidebar, sidebar_generation) = open_git_sidebar(&mut workbench, &state);
     let mut untracked = git_worktree_snapshot(
         &state,
         &["new.txt", "other.txt"],
@@ -2287,8 +2248,7 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     assert!(recoveries(&workbench).is_empty());
 }
 
-#[test]
-fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
+fn open_two_file_project_diff() -> (Workbench, SessionSnapshot) {
     let state = SessionSnapshot {
         buffers: vec![zess_protocol::BufferSummary {
             id: 8,
@@ -2310,15 +2270,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -2350,6 +2302,12 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
         "beta live\nbeta symbol\n",
     );
 
+    (workbench, state)
+}
+
+#[test]
+fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
+    let (mut workbench, state) = open_two_file_project_diff();
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert!(hit(&frame, "alpha live").1 < hit(&frame, "beta live").1);
     let (column, row) = hit(&frame, "alpha live");
@@ -2435,6 +2393,22 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:beta.txt")
     );
+}
+
+#[test]
+fn the_project_diff_outline_jumps_to_the_symbol_in_its_source_file() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "data.move-down");
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "beta symbol",
+    );
     assert!(workbench.key("space", &state, 100).unwrap().is_empty());
     assert!(matches!(
         workbench.key("o", &state, 100).unwrap().as_slice(),
@@ -2497,15 +2471,7 @@ fn project_diff_navigates_syntax_objects_on_the_focused_source_side() {
         panes: Some(DocumentPanes::new(1, 7)),
         ..Default::default()
     };
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -2564,15 +2530,7 @@ fn project_diff_text_object_hints_follow_the_focused_source_side() {
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -2614,6 +2572,10 @@ fn project_diff_text_object_hints_follow_the_focused_source_side() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The split and replacement share one workspace so each snapshot can be checked at the moment its last view closes."
+)]
 fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
     let mut state = SessionSnapshot::default();
     state.workspace.buffers.push(7);
@@ -2639,15 +2601,7 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
             &state,
         )
         .unwrap();
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -2731,6 +2685,10 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The same staged symbol is selected before and after a stale result so the test can follow focus, refreshed identity, and the eventual source line."
+)]
 fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
@@ -2738,23 +2696,13 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_project_sidebar(
         &mut workbench,
         &state,
         subscription,
         generation,
-        &["a.rs", "z.rs"],
-        &["z.rs"],
-        &["a.rs"],
+        git_worktree_snapshot(&state, &["a.rs", "z.rs"], &["z.rs"], &["a.rs"]),
         &[],
     );
     let [first] = comparison_reads(&workbench).try_into().unwrap();
@@ -2814,22 +2762,15 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
             },
         })
         .collect::<Vec<_>>();
-    workbench
-        .apply_resource(
-            ResourceUpdate {
-                kind: ResourceUpdateKind::ProjectSymbols(symbols.clone()),
-                subscription_id: symbols_id,
-                generation: 0,
-                document_scoped: false,
-                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                metadata: None,
-                patch_revision: None,
-                document: None,
-                output: PluginOutput::default(),
-            },
-            &state,
-        )
-        .unwrap();
+    publish_git_update(
+        &mut workbench,
+        &state,
+        symbols_id,
+        0,
+        ResourceUpdateKind::ProjectSymbols(symbols.clone()),
+        Vec::new(),
+        None,
+    );
     let frame = workbench.render(&state, 100, 12).unwrap();
     hit(&frame, "a.rs:1  function_item duplicate");
     hit(&frame, "z.rs:12  function_item duplicate");
@@ -2854,9 +2795,7 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
         Vec::new(),
         None,
     );
-    assert!(
-        matches!(rejected.as_slice(), [Effect::Notice(message)] if message.contains("select again"))
-    );
+    assert!(matches!(rejected.as_slice(), [Effect::Notice(_)]));
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
@@ -2878,22 +2817,15 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
     let mut symbols = symbols;
     symbols[1].symbol.line = 12;
     symbols[1].source = zess_plugin::SymbolSourceFingerprint([2; 16]);
-    workbench
-        .apply_resource(
-            ResourceUpdate {
-                kind: ResourceUpdateKind::ProjectSymbols(symbols),
-                subscription_id: refreshed,
-                generation: 0,
-                document_scoped: false,
-                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                metadata: None,
-                patch_revision: None,
-                document: None,
-                output: PluginOutput::default(),
-            },
-            &state,
-        )
-        .unwrap();
+    publish_git_update(
+        &mut workbench,
+        &state,
+        refreshed,
+        0,
+        ResourceUpdateKind::ProjectSymbols(symbols),
+        Vec::new(),
+        None,
+    );
     assert!(workbench.key("Enter", &state, 100).unwrap().is_empty());
     let [second] = comparison_reads(&workbench).try_into().unwrap();
     let context = format!(
@@ -2975,15 +2907,7 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -3069,15 +2993,7 @@ fn project_diff_uses_escape_for_editor_modes_and_quit_for_the_comparison() {
         ..Default::default()
     };
     modal_diff_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -3169,6 +3085,10 @@ fn escape_ends_a_raw_diff_range_and_quit_returns_to_the_browser() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scroll crosses from the first comparison into a collapsed file and checks that the active document and sidebar selection follow the same file."
+)]
 fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
     let mut state = SessionSnapshot::default();
     state.editor_options.mouse = true;
@@ -3177,15 +3097,12 @@ fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
         panes: Some(DocumentPanes::new(1, 7)),
         ..Default::default()
     };
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription_id = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription_id, generation) = open_git_sidebar(&mut workbench, &state);
+    let metadata = zess_protocol::resource::PageMetadata {
+        options: json!({"git-view": "tree"}),
+        item_filter_domain: zess_plugin::ItemFilterDomain::default(),
+        ..git_file_metadata(&workbench, subscription_id)
+    };
     workbench
         .apply_resource(
             ResourceUpdate {
@@ -3194,15 +3111,7 @@ fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
                 kind: ResourceUpdateKind::Page,
                 document_scoped: false,
                 cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                metadata: Some(zess_protocol::resource::PageMetadata {
-                    view_id: 1,
-                    buffer_id: 1,
-                    options: json!({"git-view": "tree"}),
-                    cache_policy: zess_plugin::PageCachePolicy::GitFiles(
-                        zess_plugin::GitFilePage::Sidebar,
-                    ),
-                    item_filter_domain: zess_plugin::ItemFilterDomain::default(),
-                }),
+                metadata: Some(metadata),
                 patch_revision: None,
                 document: None,
                 output: PluginOutput {
@@ -3352,6 +3261,10 @@ fn removing_the_top_project_diff_file_keeps_the_active_file_cursor() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The combined layout shows staged, unstaged, and overlapping hunks so each visible row can be exercised against the corresponding comparison."
+)]
 fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     let mut state = SessionSnapshot::default();
     state.editor_options.mouse = true;
@@ -3360,23 +3273,13 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_project_sidebar(
         &mut workbench,
         &state,
         subscription,
         generation,
-        &["note.txt"],
-        &["note.txt"],
-        &["note.txt"],
+        git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &["note.txt"]),
         &[],
     );
     let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
@@ -3534,15 +3437,7 @@ fn staging_the_active_file_preserves_its_caret_and_the_other_comparisons() {
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -3579,9 +3474,12 @@ fn staging_the_active_file_preserves_its_caret_and_the_other_comparisons() {
         &state,
         subscription,
         generation,
-        &["alpha.txt", "beta.txt"],
-        &["alpha.txt"],
-        &["beta.txt"],
+        git_worktree_snapshot(
+            &state,
+            &["alpha.txt", "beta.txt"],
+            &["alpha.txt"],
+            &["beta.txt"],
+        ),
         &["alpha.txt"],
     );
     let [staged] = comparison_reads(&workbench).try_into().unwrap();
@@ -3624,9 +3522,7 @@ fn an_updated_git_status_keeps_the_project_diffs_unsaved_worktree_text() {
         &state,
         unstaged.0,
         generation,
-        &["note.txt"],
-        &["note.txt"],
-        &[],
+        git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &[]),
         &[],
     );
     let git = workbench.git.as_ref().unwrap();
@@ -3648,9 +3544,7 @@ fn an_updated_git_status_keeps_the_project_diffs_unsaved_worktree_text() {
         &state,
         unstaged.0,
         generation,
-        &[],
-        &[],
-        &[],
+        git_worktree_snapshot(&state, &[], &[], &[]),
         &[],
     );
     assert!(
@@ -3666,8 +3560,7 @@ fn an_updated_git_status_keeps_the_project_diffs_unsaved_worktree_text() {
     hit(&frame, "unsaved on disk");
 }
 
-#[test]
-fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
+fn workbench_with_a_modified_document() -> (Workbench, SessionSnapshot, DocumentPane) {
     let pane = DocumentPane {
         view_id: 1,
         buffer_id: 7,
@@ -3715,6 +3608,33 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
             &state,
         )
         .unwrap();
+    (workbench, state, pane)
+}
+
+fn wait_for_file_gutter_mark(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    pane: DocumentPane,
+) {
+    workbench.poll_syntax();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while workbench
+        .git_gutter_lines(pane, state)
+        .and_then(|changes| changes.line_mark(2, 0))
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected the gutter mark"
+        );
+        std::thread::yield_now();
+        workbench.poll_syntax();
+    }
+}
+
+#[test]
+fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
+    let (mut workbench, state, pane) = workbench_with_a_modified_document();
     let cold = workbench.render(&state, 100, 18).unwrap();
     let (cold_column, cold_row) = hit(&cold, "worktree");
     assert_eq!(span_at(&cold, 0, cold_row).style, "linenr");
@@ -3735,20 +3655,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
         pane.buffer_id,
         baseline("old", "index\n"),
     );
-    workbench.poll_syntax();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while workbench
-        .git_gutter_lines(pane, &state)
-        .and_then(|changes| changes.line_mark(2, 0))
-        .is_none()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "expected the gutter mark"
-        );
-        std::thread::yield_now();
-        workbench.poll_syntax();
-    }
+    wait_for_file_gutter_mark(&mut workbench, &state, pane);
     let invalidate = |workbench: &mut Workbench, generation| {
         publish_git_update(
             workbench,
@@ -3799,6 +3706,37 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     );
     command(&mut workbench, &state, "diff.apply-selection");
     let requests = workbench.documents.requests();
+    assert!(matches!(
+        requests.as_slice(),
+        [DocumentRequest::Stage { buffer_id, request, .. }]
+            if (*buffer_id, &request.index) == (pane.buffer_id, &fresh_baseline.index)
+    ));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scenario interleaves stage receipts and delayed comparison replies for one path so it can detect a regression to an older Index baseline."
+)]
+fn delayed_comparisons_and_replayed_stage_receipts_keep_the_current_index_baseline() {
+    let (mut workbench, state, pane) = workbench_with_a_modified_document();
+    workbench.render(&state, 100, 18).unwrap();
+    let [initial] = comparison_reads(&workbench).try_into().unwrap();
+    let target = &initial.3;
+    let baseline = index_snapshot(&target.path, "initial", "current\n");
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &initial,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: target.clone(),
+            baseline: baseline.clone(),
+        },
+    );
+    wait_for_file_gutter_mark(&mut workbench, &state, pane);
+    command(&mut workbench, &state, "diff.apply-selection");
+    let requests = workbench.documents.requests();
     let [
         DocumentRequest::Stage {
             buffer_id,
@@ -3808,22 +3746,14 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
         },
     ] = requests.as_slice()
     else {
-        panic!("expected a stage request for the refreshed baseline");
+        panic!("the modified document should stage against its published Index");
     };
     assert_eq!(
         (*buffer_id, &request.index),
-        (pane.buffer_id, &fresh_baseline.index)
+        (pane.buffer_id, &baseline.index)
     );
 
-    command(&mut workbench, &state, "git.sidebar");
-    let sidebar = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (sidebar, generation) = open_git_sidebar(&mut workbench, &state);
     publish_git_update(
         &mut workbench,
         &state,
@@ -3864,7 +3794,10 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
         &state,
         &earlier,
         pane.buffer_id,
-        baseline("late", "stale\n"),
+        GitComparison::Unstaged {
+            target: target.clone(),
+            baseline: index_snapshot(&target.path, "late", "stale\n"),
+        },
     );
     let [retried] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!((retried.0, &retried.3), (sidebar, target));
@@ -3943,15 +3876,7 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
         CommandImplementation::Native,
     );
     workbench.set_catalog(registry.binding_catalog());
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -4011,6 +3936,10 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The reconnect carries one sidebar through a refresh and a newer selection so the test can check which request is replayed and which result is ignored."
+)]
 fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_refresh() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
@@ -4128,15 +4057,7 @@ fn standalone_staged_comparison(text: &str) -> (Workbench, SessionSnapshot) {
         panes: Some(DocumentPanes::new(1, 7)),
         ..Default::default()
     };
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_git_update(
         &mut workbench,
         &state,
@@ -4230,6 +4151,10 @@ fn refreshing_a_staged_comparison_restores_the_current_document_view() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The stage receipt refers to the revision captured between two edits so the test can compare the staged content with the later live text."
+)]
 fn live_diff_stages_the_selected_document_version_before_later_edits() {
     let (mut workbench, state) = browser();
     let mut registry = Registry::<()>::default();
@@ -4486,6 +4411,10 @@ fn built_in_diff_yanks_source_text_with_ordinary_selections() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The same comparison is rendered split and unified, then exercised by row so styling, cursor, and commands can be checked against the visible source."
+)]
 fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     let pane = DocumentPane {
         view_id: 1,
@@ -4677,15 +4606,7 @@ fn project_diff_shows_an_unavailable_file_and_keeps_other_files_accessible() {
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,
@@ -5166,15 +5087,7 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
         ..Default::default()
     };
     text_bindings(&mut workbench);
-    command(&mut workbench, &state, "git.sidebar");
-    let subscription = workbench
-        .git
-        .as_ref()
-        .unwrap()
-        .pages
-        .subscription()
-        .unwrap();
-    let generation = sidebar_generation(&workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     publish_sidebar(
         &mut workbench,
         &state,

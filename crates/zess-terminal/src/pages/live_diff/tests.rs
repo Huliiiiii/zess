@@ -511,6 +511,11 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
     };
 
     for layout in [Layout::Split, Layout::Unified] {
+        let viewport = SectionViewport {
+            body: area,
+            first_display_row: 2,
+            layout,
+        };
         // Scrolling the section leaves the original-side cursor below the visible rows.
         editor.index.goto_line(BASELINE_VIEW, 3);
         let mut frame = Frame {
@@ -519,31 +524,13 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
             rows: vec![FrameRow::default(); area.height],
             ..Frame::default()
         };
-        editor.render_section(
-            &mut frame,
-            area,
-            &mut documents,
-            layout,
-            2,
-            true,
-            None,
-            None,
-        );
+        editor.render_section(&mut frame, &mut documents, viewport, true, None);
         editor
             .index
             .execute_command(BASELINE_VIEW, "text.goto-word")
             .unwrap();
         frame.rows.fill(FrameRow::default());
-        editor.render_section(
-            &mut frame,
-            area,
-            &mut documents,
-            layout,
-            2,
-            true,
-            None,
-            None,
-        );
+        editor.render_section(&mut frame, &mut documents, viewport, true, None);
 
         assert!(
             frame.rows[0]
@@ -611,13 +598,14 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
     let local = editor.index.view(BASELINE_VIEW).selection().primary();
     editor.render_section(
         &mut frame,
-        area,
         &mut documents,
-        Layout::Unified,
-        0,
+        SectionViewport {
+            body: area,
+            first_display_row: 0,
+            layout: Layout::Unified,
+        },
         false,
         Some(&(SectionSource::Baseline, 1..10)),
-        None,
     );
 
     let selected_text = |row: usize| {

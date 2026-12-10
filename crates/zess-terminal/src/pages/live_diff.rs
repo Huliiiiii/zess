@@ -25,7 +25,7 @@ use crate::presentation::{
 use super::presentation::{put_row, put_rows};
 
 mod project;
-pub(crate) use project::{CombinedSection, ProjectHunk};
+pub(crate) use project::{CombinedSection, ProjectHunk, SectionViewport};
 #[cfg(test)]
 mod tests;
 

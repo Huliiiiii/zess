@@ -11,7 +11,7 @@ use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 
 use super::*;
 use crate::{
-    pages::live_diff::{CombinedSection, Layout, ProjectHunk, SectionSource},
+    pages::live_diff::{CombinedSection, Layout, ProjectHunk, SectionSource, SectionViewport},
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
 };
@@ -884,12 +884,11 @@ impl ProjectDiff {
         self.drag = None;
     }
 
-    fn update_files(
-        &mut self,
+    fn files_from_sidebar(
+        &self,
         items: zess_plugin::git_tree::SidebarItems,
-        primary: Option<&str>,
         documents: &Documents,
-    ) {
+    ) -> Vec<ProjectFile> {
         let mut staged: HashMap<_, _> = items
             .staged
             .into_iter()
@@ -925,7 +924,7 @@ impl ProjectDiff {
         for (position, target) in retained {
             targets.insert(position.min(targets.len()), target);
         }
-        let files = targets
+        targets
             .into_iter()
             .map(|target| {
                 let path = target.path;
@@ -936,7 +935,16 @@ impl ProjectDiff {
                     path,
                 }
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn update_files(
+        &mut self,
+        items: zess_plugin::git_tree::SidebarItems,
+        primary: Option<&str>,
+        documents: &Documents,
+    ) {
+        let files = self.files_from_sidebar(items, documents);
         if self.files == files {
             if let Some(file) = primary.and_then(|id| self.find(id))
                 && file != self.active
@@ -1494,35 +1502,12 @@ impl ProjectDiff {
         changed | self.enter_selection_head(documents) | self.enter(documents)
     }
 
-    fn render(
-        &mut self,
-        frame: &mut Frame,
-        area: PreviewArea,
-        documents: &mut Documents,
-        focused: bool,
-        loading: &SectionLoading<'_>,
-        statuslines: &mut Statuslines,
-    ) {
-        self.area = Some(area);
-        if self.files.is_empty() {
-            return;
-        }
-        self.update_selection_sources(documents);
-        for cache in self.sections.values_mut() {
-            if let Ok(editor) = &mut cache.content {
-                editor.clear_section_hit();
-            }
-        }
-        for combined in self.combined.values_mut() {
-            combined.editor.clear_section_hit();
-        }
-        let layout = self.effective_layout();
+    fn reveal_cursor_in_viewport(&mut self, documents: &Documents, layout: Layout, height: usize) {
         if self.enter_row.is_none()
             && let Some(editor) = self.active_editor_mut()
         {
             editor.reveal_section_cursor(documents, layout);
         }
-        let height = area.height.saturating_sub(1);
         if let Some(line) = self.top_line
             && let Some(editor) = self.editor(self.top.file)
         {
@@ -1551,6 +1536,37 @@ impl ProjectDiff {
         {
             self.top_line = editor.section_top_line(documents, layout, row);
         }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The project walks visible sections in screen order so file headers, comparison content, and loading rows use the same remaining viewport."
+    )]
+    fn render(
+        &mut self,
+        frame: &mut Frame,
+        area: PreviewArea,
+        documents: &mut Documents,
+        focused: bool,
+        loading: &SectionLoading<'_>,
+        statuslines: &mut Statuslines,
+    ) {
+        self.area = Some(area);
+        if self.files.is_empty() {
+            return;
+        }
+        self.update_selection_sources(documents);
+        for cache in self.sections.values_mut() {
+            if let Ok(editor) = &mut cache.content {
+                editor.clear_section_hit();
+            }
+        }
+        for combined in self.combined.values_mut() {
+            combined.editor.clear_section_hit();
+        }
+        let layout = self.effective_layout();
+        let height = area.height.saturating_sub(1);
+        self.reveal_cursor_in_viewport(documents, layout, height);
 
         let mut y = 0;
         let mut row = self.top.row;
@@ -1586,6 +1602,11 @@ impl ProjectDiff {
                 height: body_height,
                 ..area
             };
+            let viewport = SectionViewport {
+                body,
+                first_display_row: row - 1,
+                layout,
+            };
             let Some(key) = self.key(file) else {
                 return;
             };
@@ -1595,17 +1616,16 @@ impl ProjectDiff {
                 let text = self.editor(file)?.section_source(documents, source)?;
                 Some((source, selection.range(file, text)?))
             });
+            let section_focused = self.active == file && focused;
             if let Some(path) = self.combined_path(file).map(str::to_owned)
                 && let Some(combined) = self.combined.get_mut(&path)
                 && documents.contains(combined.editor.pane.buffer_id)
             {
                 combined.render(
                     frame,
-                    body,
                     documents,
-                    layout,
-                    row - 1,
-                    self.active == file && focused,
+                    viewport,
+                    section_focused,
                     selected.as_ref(),
                 );
                 y += body_height;
@@ -1618,16 +1638,12 @@ impl ProjectDiff {
                     content: Ok(editor),
                     ..
                 }) if documents.contains(editor.pane.buffer_id) => {
-                    let active = self.active == file && focused;
                     editor.render_section(
                         frame,
-                        body,
                         documents,
-                        layout,
-                        row - 1,
-                        active,
+                        viewport,
+                        section_focused,
                         selected.as_ref(),
-                        None,
                     );
                 }
                 cache if row == 1 && body_height > 0 && body.width > 0 => {
@@ -1671,12 +1687,33 @@ impl ProjectDiff {
         }
     }
 
+    fn section_at_screen_row(
+        &self,
+        area: PreviewArea,
+        row: u16,
+        documents: &Documents,
+    ) -> Option<SectionPosition> {
+        let y = usize::from(row) - area.y;
+        if y >= area.height.saturating_sub(1) {
+            return None;
+        }
+        let offset = isize::try_from(y).unwrap_or(isize::MAX);
+        Some(self.shifted(self.top, offset, documents))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The mouse handler uses the rendered row mapping and checks the dragged source revision before extending a selection across files."
+    )]
     fn mouse(
         &mut self,
         event: &MouseEvent,
         scroll_lines: usize,
         documents: &mut Documents,
     ) -> Result<bool> {
+        let area = self
+            .area
+            .filter(|area| area.contains(event.column.into(), event.row.into()));
         if matches!(event.kind, MouseKind::Drag | MouseKind::Release)
             && let Some(anchor) = self.drag
         {
@@ -1687,62 +1724,48 @@ impl ProjectDiff {
                 }
                 return Ok(true);
             }
-            if let Some(area) = self.area
-                && area.contains(event.column.into(), event.row.into())
+            if let Some(position) =
+                area.and_then(|area| self.section_at_screen_row(area, event.row, documents))
             {
-                let y = usize::from(event.row) - area.y;
-                if y < area.height.saturating_sub(1) {
-                    let position = self.shifted(
-                        self.top,
-                        isize::try_from(y).unwrap_or(isize::MAX),
-                        documents,
-                    );
-                    let file = position.file;
-                    if file == anchor.point.file && !self.has_text_selection() {
-                        if let Some(editor) = self.editor_mut(file) {
-                            editor.mouse(event, scroll_lines, documents)?;
-                        }
-                    } else if self.needed(file).is_none() {
-                        let hit = self
-                            .editor(file)
-                            .and_then(|editor| editor.section_hit(event, Some(anchor.source)));
-                        if let Some((_, offset)) = hit {
-                            if !self.has_text_selection() {
-                                if self.source_revision(anchor.point.file, anchor.source, documents)
-                                    != Some(anchor.revision)
-                                {
-                                    self.drag = None;
-                                    return Ok(true);
-                                }
-                                let head = anchor.point;
-                                self.text_selection = Some(ProjectSelection::new(anchor, head));
-                                self.move_selection_head(documents, head);
-                                self.execute_at_head(documents, TextCommand::Escape)?;
-                            }
-                            self.update_selection_sources(documents);
-                            if self
-                                .text_selection
-                                .as_ref()
-                                .is_some_and(|selection| !selection.stale)
+                let file = position.file;
+                if file == anchor.point.file && !self.has_text_selection() {
+                    if let Some(editor) = self.editor_mut(file) {
+                        editor.mouse(event, scroll_lines, documents)?;
+                    }
+                } else if self.needed(file).is_none() {
+                    let hit = self
+                        .editor(file)
+                        .and_then(|editor| editor.section_hit(event, Some(anchor.source)));
+                    if let Some((_, offset)) = hit {
+                        if !self.has_text_selection() {
+                            if self.source_revision(anchor.point.file, anchor.source, documents)
+                                != Some(anchor.revision)
                             {
-                                self.move_selection_head(
-                                    documents,
-                                    SelectionPoint { file, offset },
-                                );
-                                self.execute_at_head(documents, TextCommand::Escape)?;
+                                self.drag = None;
+                                return Ok(true);
                             }
+                            let head = anchor.point;
+                            self.text_selection = Some(ProjectSelection::new(anchor, head));
+                            self.move_selection_head(documents, head);
+                            self.execute_at_head(documents, TextCommand::Escape)?;
+                        }
+                        self.update_selection_sources(documents);
+                        if self
+                            .text_selection
+                            .as_ref()
+                            .is_some_and(|selection| !selection.stale)
+                        {
+                            self.move_selection_head(documents, SelectionPoint { file, offset });
+                            self.execute_at_head(documents, TextCommand::Escape)?;
                         }
                     }
                 }
             }
             return Ok(true);
         }
-        let Some(area) = self.area else {
+        let Some(area) = area else {
             return Ok(false);
         };
-        if !area.contains(event.column.into(), event.row.into()) {
-            return Ok(false);
-        }
         let distance = isize::try_from(scroll_lines).unwrap_or(isize::MAX);
         match event.kind {
             MouseKind::ScrollUp => self.scroll(-distance, documents),
@@ -1751,13 +1774,7 @@ impl ProjectDiff {
                 self.hunk_jump = None;
                 self.clear_text_selection(documents)?;
                 self.drag = None;
-                let y = usize::from(event.row) - area.y;
-                if y < area.height.saturating_sub(1) {
-                    let position = self.shifted(
-                        self.top,
-                        isize::try_from(y).unwrap_or(isize::MAX),
-                        documents,
-                    );
+                if let Some(position) = self.section_at_screen_row(area, event.row, documents) {
                     let changed_file = self.active != position.file;
                     self.active = position.file;
                     let layout = self.effective_layout();
@@ -1823,6 +1840,10 @@ impl Workbench {
             .is_some_and(|project| project.drag.is_some())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The command dispatch reconciles the project selection sources before routing motions, yanks, and errors for the current selection."
+    )]
     pub(super) fn git_project_selection_command(
         &mut self,
         name: &str,
@@ -2473,6 +2494,14 @@ impl Workbench {
         Ok(true)
     }
 
+    #[expect(
+        clippy::similar_names,
+        reason = "content is the StatusContent field of the StatusContext being built"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The project frame uses the active section and its revision for the loading indicator, statusline, and prefetch decision."
+    )]
     pub(super) fn render_git_project(
         &mut self,
         frame: &mut Frame,

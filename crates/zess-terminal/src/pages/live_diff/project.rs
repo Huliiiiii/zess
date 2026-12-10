@@ -4,6 +4,7 @@ use zess_ui::SELECTION_STYLE;
 
 #[derive(Clone, Copy)]
 struct SectionRow {
+    unfolded_row: usize,
     original: Option<usize>,
     current: Option<usize>,
     changed: bool,
@@ -12,12 +13,13 @@ struct SectionRow {
 impl SectionRow {
     fn at(changes: &[AlignedChange], row: usize, layout: Layout) -> Self {
         if matches!(layout, Layout::Unified) {
-            let row = UnifiedRow::at(changes, row);
+            let unified = UnifiedRow::at(changes, row);
             return Self {
-                original: row.original(),
-                current: row.current(),
+                unfolded_row: row,
+                original: unified.original(),
+                current: unified.current(),
                 changed: !matches!(
-                    row,
+                    unified,
                     UnifiedRow::Current {
                         original: Some(_),
                         ..
@@ -31,6 +33,7 @@ impl SectionRow {
         {
             let offset = row - change.split.start;
             return Self {
+                unfolded_row: row,
                 original: change.lines.original.clone().nth(offset),
                 current: change.lines.modified.clone().nth(offset),
                 changed: true,
@@ -46,6 +49,7 @@ impl SectionRow {
         });
         let offset = row - end;
         Self {
+            unfolded_row: row,
             original: Some(original + offset),
             current: Some(current + offset),
             changed: false,
@@ -265,6 +269,84 @@ impl SectionFolds {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SectionViewport {
+    pub(crate) body: PreviewArea,
+    pub(crate) first_display_row: usize,
+    pub(crate) layout: Layout,
+}
+
+impl SectionViewport {
+    const fn display_rows(self) -> Range<usize> {
+        self.first_display_row..self.first_display_row + self.body.height
+    }
+
+    fn source_areas(self) -> (PreviewArea, PreviewArea) {
+        match self.layout {
+            Layout::Split => self.body.split_preview(),
+            Layout::Unified => (self.body, self.body),
+        }
+    }
+
+    const fn screen_y(self, offset: usize) -> usize {
+        self.body.y + offset
+    }
+
+    fn project_rows(
+        self,
+        changes: &[AlignedChange],
+        folds: Option<&SectionFolds>,
+        old_lines: usize,
+        current_lines: usize,
+    ) -> Vec<Result<SectionRow, usize>> {
+        self.display_rows()
+            .map(|display_row| {
+                let unfolded_row = if let Some(folds) = folds {
+                    folds.raw_row(self.layout, display_row)?
+                } else {
+                    display_row
+                };
+                let mut row = SectionRow::at(changes, unfolded_row, self.layout);
+                row.original = row.original.filter(|&line| line < old_lines);
+                row.current = row.current.filter(|&line| line < current_lines);
+                Ok(row)
+            })
+            .collect()
+    }
+
+    fn source_cursor(
+        self,
+        rendered: &RenderResult,
+        text_x: usize,
+        rows: &[Result<SectionRow, usize>],
+        source: impl Fn(&SectionRow) -> Option<usize>,
+    ) -> Option<(u16, u16)> {
+        let (x, y) = rendered.cursor?;
+        let (offset, _) = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.as_ref().ok().and_then(&source).is_some())
+            .nth(usize::from(y))?;
+        Some((
+            u16::try_from(text_x + usize::from(x)).ok()?,
+            u16::try_from(self.screen_y(offset)).ok()?,
+        ))
+    }
+
+    fn folded_cursor(
+        self,
+        display_row: usize,
+        rows: &[Result<SectionRow, usize>],
+    ) -> Option<(u16, u16)> {
+        let offset = display_row.checked_sub(self.first_display_row)?;
+        rows.get(offset)?.as_ref().err()?;
+        Some((
+            u16::try_from(self.body.x).ok()?,
+            u16::try_from(self.screen_y(offset)).ok()?,
+        ))
+    }
+}
+
 impl Layout {
     pub(crate) const fn toggle(&mut self) {
         *self = match self {
@@ -366,26 +448,6 @@ fn selects_fold(text: &TextBuffer, selection: &Range<usize>, lines: Range<usize>
     start.max(selection.start) < end.min(selection.end)
 }
 
-fn section_cursor(
-    rendered: &RenderResult,
-    area: PreviewArea,
-    gutter: usize,
-    rows: &[Result<SectionRow, usize>],
-    source: impl Fn(&SectionRow) -> Option<usize>,
-) -> Option<(u16, u16)> {
-    let (x, y) = rendered.cursor?;
-    let row = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.as_ref().ok().and_then(&source).is_some())
-        .nth(usize::from(y))?
-        .0;
-    Some((
-        u16::try_from(area.x + gutter + usize::from(x)).ok()?,
-        u16::try_from(area.y + row).ok()?,
-    ))
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum ProjectHunk {
     Staged { baseline: bool, line: usize },
@@ -460,20 +522,16 @@ impl CombinedSection {
     pub(crate) fn render(
         &mut self,
         frame: &mut Frame,
-        area: PreviewArea,
         documents: &mut Documents,
-        layout: Layout,
-        start: usize,
-        focused: bool,
+        viewport: SectionViewport,
+        section_focused: bool,
         selection: Option<&(SectionSource, Range<usize>)>,
     ) {
-        self.editor.render_section(
+        self.editor.render_project_section(
             frame,
-            area,
             documents,
-            layout,
-            start,
-            focused,
+            viewport,
+            section_focused,
             selection,
             Some(&self.hunks),
         );
@@ -870,25 +928,6 @@ impl Editor {
         self.expand_section_row(documents, layout, row);
     }
 
-    fn folded_cursor(
-        &self,
-        documents: &Documents,
-        layout: Layout,
-        start: usize,
-        area: PreviewArea,
-    ) -> Option<(u16, u16)> {
-        let row = self.section_cursor(documents, layout);
-        let offset = row.checked_sub(start).filter(|&row| row < area.height)?;
-        self.section_raw_row(documents, layout, row)
-            .err()
-            .and_then(|_| {
-                Some((
-                    u16::try_from(area.x).ok()?,
-                    u16::try_from(area.y + offset).ok()?,
-                ))
-            })
-    }
-
     pub(crate) fn at_section_edge(&self, documents: &Documents, down: bool) -> bool {
         self.section_mode(documents) == "normal" && self.at_section_source_edge(documents, down)
     }
@@ -1240,11 +1279,24 @@ impl Editor {
     pub(crate) fn render_section(
         &mut self,
         frame: &mut Frame,
-        area: PreviewArea,
         documents: &mut Documents,
-        layout: Layout,
-        start: usize,
-        focused: bool,
+        viewport: SectionViewport,
+        section_focused: bool,
+        selection: Option<&(SectionSource, Range<usize>)>,
+    ) {
+        self.render_project_section(frame, documents, viewport, section_focused, selection, None);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The section projects one sequence of comparison rows into both panes so folds, selection overlays, gutter markers, and pointer hits use the same row mapping."
+    )]
+    fn render_project_section(
+        &mut self,
+        frame: &mut Frame,
+        documents: &mut Documents,
+        viewport: SectionViewport,
+        section_focused: bool,
         selection: Option<&(SectionSource, Range<usize>)>,
         project_hunks: Option<&[ProjectHunk]>,
     ) {
@@ -1252,29 +1304,22 @@ impl Editor {
         let Some(current_lines) = documents.line_count(pane.buffer_id) else {
             return;
         };
-        let split = matches!(layout, Layout::Split);
-        let (old_area, current_area) = if split {
-            area.split_preview()
-        } else {
-            (area, area)
-        };
+        let (old_area, current_area) = viewport.source_areas();
+        let split = matches!(viewport.layout, Layout::Split);
         let comparison_ready = self.section_layout_ready(documents);
-        let changes = if self.can_render_comparison(current_lines) {
+        let geometry_available = self.can_render_comparison(current_lines);
+        let changes = if geometry_available {
             self.changes.as_ref()
         } else {
             &[]
         };
         let old_lines = self.index.line_count();
-        let rows: Vec<_> = (start..start + area.height)
-            .map(|row| {
-                self.section_raw_row(documents, layout, row).map(|row| {
-                    let mut row = SectionRow::at(changes, row, layout);
-                    row.original = row.original.filter(|&line| line < old_lines);
-                    row.current = row.current.filter(|&line| line < current_lines);
-                    row
-                })
-            })
-            .collect();
+        let rows = viewport.project_rows(
+            changes,
+            geometry_available.then_some(&self.section_folds),
+            old_lines,
+            current_lines,
+        );
         let unified_rows = (!split).then(|| {
             rows.iter()
                 .map(|row| {
@@ -1335,7 +1380,7 @@ impl Editor {
             BASELINE_VIEW,
             old_area.width - old_gutter,
             original,
-            focused && self.baseline_focused,
+            section_focused && self.baseline_focused,
             old_selection,
         );
         let current = documents
@@ -1343,25 +1388,28 @@ impl Editor {
                 pane,
                 current_area.width - current_gutter,
                 modified,
-                focused && !self.baseline_focused,
+                section_focused && !self.baseline_focused,
                 current_selection,
             )
             .expect("the project section has a document");
-        if focused {
+        if section_focused {
             let (text, view_id) = if self.baseline_focused {
                 frame.cursor =
-                    section_cursor(&old, old_area, old_gutter, &rows, |row| row.original);
+                    viewport
+                        .source_cursor(&old, old_area.x + old_gutter, &rows, |row| row.original);
                 (&self.index, BASELINE_VIEW)
             } else {
-                frame.cursor =
-                    section_cursor(&current, current_area, current_gutter, &rows, |row| {
-                        row.current
-                    });
+                frame.cursor = viewport.source_cursor(
+                    &current,
+                    current_area.x + current_gutter,
+                    &rows,
+                    |row| row.current,
+                );
                 (documents.text(pane.buffer_id).unwrap(), pane.view_id)
             };
-            frame.cursor = frame
-                .cursor
-                .or_else(|| self.folded_cursor(documents, layout, start, area));
+            frame.cursor = frame.cursor.or_else(|| {
+                viewport.folded_cursor(self.section_cursor(documents, viewport.layout), &rows)
+            });
             frame.cursor_shape = CursorShape::for_mode(text.view(view_id).mode());
             frame.prompt = text.pending_input(view_id);
         }
@@ -1374,10 +1422,14 @@ impl Editor {
         self.worktree.header_rows = 0;
         self.worktree.positions.clear();
         self.unified = unified_rows.map(|rows| UnifiedViewport {
-            scroll: self.section_unfolded_row(documents, layout, start),
+            scroll: self.section_unfolded_row(
+                documents,
+                viewport.layout,
+                viewport.first_display_row,
+            ),
             cursor: Some((
                 self.baseline_focused,
-                self.section_cursor_raw(documents, layout),
+                self.section_cursor_raw(documents, viewport.layout),
             )),
             rows,
             ..UnifiedViewport::default()
@@ -1387,7 +1439,7 @@ impl Editor {
         let mut old = old.rows.into_iter().zip(old.hit_positions);
         let mut current = current.rows.into_iter().zip(current.hit_positions);
         for (offset, row) in rows.into_iter().enumerate() {
-            let y = area.y + offset;
+            let y = viewport.screen_y(offset);
             let row = match row {
                 Ok(row) => row,
                 Err(index) => {
@@ -1407,7 +1459,7 @@ impl Editor {
                             marker.spans[0].style = SELECTION_STYLE.into();
                         }
                     }
-                    put_row(frame, PreviewArea { y, ..area }, marker);
+                    put_row(frame, PreviewArea { y, ..viewport.body }, marker);
                     self.baseline_hit.positions.push(None);
                     self.worktree.positions.push(None);
                     continue;
@@ -1418,8 +1470,8 @@ impl Editor {
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
             let marker = if let Some(hunks) = project_hunks {
-                let raw = self.section_unfolded_row(documents, layout, start + offset);
-                project_hunk_at(changes, hunks, raw, layout).map(ProjectHunk::marker)
+                project_hunk_at(changes, hunks, row.unfolded_row, viewport.layout)
+                    .map(ProjectHunk::marker)
             } else if row.changed {
                 staged_marker
             } else {
@@ -1475,7 +1527,7 @@ impl Editor {
                 } else {
                     after
                 };
-                put_row(frame, PreviewArea { y, ..area }, row);
+                put_row(frame, PreviewArea { y, ..viewport.body }, row);
             }
         }
     }
