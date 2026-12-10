@@ -210,14 +210,7 @@ fn display_line(raw: &str) -> String {
             text.extend(std::iter::repeat_n(' ', width));
             column += width;
         } else {
-            for ch in grapheme.chars() {
-                text.push(match ch {
-                    '\0'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).unwrap(),
-                    '\u{7f}' => '\u{2421}',
-                    ch if ch.is_control() => '\u{fffd}',
-                    ch => ch,
-                });
-            }
+            text.extend(grapheme.chars().map(super::printable_character));
             column += UnicodeWidthStr::width(grapheme).max(1);
         }
     }

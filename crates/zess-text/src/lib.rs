@@ -2775,7 +2775,10 @@ impl TextBuffer {
             language.highlights(&self.rope, start_byte..end_byte)
         });
         let scopes = self.language.as_ref().map(LanguageAttachment::scopes);
-        let mut highlight_index = 0;
+        let mut syntax_styles = SyntaxStyles {
+            ranges: &highlights,
+            scopes: scopes.as_deref().map_or(&[], Vec::as_slice),
+        };
         let mut rows = Vec::<FrameRow>::new();
         for grapheme in wrap_preview_graphemes(
             DocumentFormatter::new_at_prev_checkpoint(
@@ -2806,17 +2809,7 @@ impl TextBuffer {
             viewport.hit_positions[row][first..end].fill(source);
             viewport.hit_positions[row][end..].fill(source + grapheme.doc_chars());
             let position = slice.char_to_byte(start_char + grapheme.char_idx);
-            while highlights
-                .get(highlight_index)
-                .is_some_and(|(range, _)| range.end <= position)
-            {
-                highlight_index += 1;
-            }
-            let style = highlights
-                .get(highlight_index)
-                .filter(|(range, _)| range.contains(&position))
-                .and_then(|(_, index)| scopes.as_ref().and_then(|scopes| scopes.get(*index)))
-                .map_or("", String::as_str);
+            let style = syntax_styles.style_at(position);
             let used = rows[row]
                 .spans
                 .iter()
@@ -2834,15 +2827,7 @@ impl TextBuffer {
             } else {
                 grapheme.raw.to_string()
             };
-            let text = value
-                .chars()
-                .map(|ch| match ch {
-                    '\0'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).unwrap(),
-                    '\u{7f}' => '\u{2421}',
-                    ch if ch.is_control() => '\u{fffd}',
-                    ch => ch,
-                })
-                .collect::<String>();
+            let text = value.chars().map(printable_character).collect::<String>();
             if let Some(last) = rows[row]
                 .spans
                 .last_mut()
@@ -3103,6 +3088,37 @@ fn wrap_preview_graphemes(
     })
 }
 
+const fn printable_character(ch: char) -> char {
+    match ch {
+        '\0'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).unwrap(),
+        '\u{7f}' => '\u{2421}',
+        ch if ch.is_control() => '\u{fffd}',
+        ch => ch,
+    }
+}
+
+/// Resolves syntax styles as a renderer advances through document byte offsets.
+struct SyntaxStyles<'a> {
+    ranges: &'a [(ops::Range<usize>, usize)],
+    scopes: &'a [String],
+}
+
+impl<'a> SyntaxStyles<'a> {
+    fn style_at(&mut self, byte: usize) -> &'a str {
+        while let Some(((range, scope), rest)) = self.ranges.split_first() {
+            if range.end > byte {
+                return if range.contains(&byte) {
+                    self.scopes.get(*scope).map_or("", String::as_str)
+                } else {
+                    ""
+                };
+            }
+            self.ranges = rest;
+        }
+        ""
+    }
+}
+
 struct TextPaint<'a> {
     viewport: PreviewViewport,
     selection: Option<&'a Selection>,
@@ -3111,6 +3127,10 @@ struct TextPaint<'a> {
     jump_labels: &'a HashMap<usize, char>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The grapheme loop uses the same byte, character, and column offsets for syntax, selection, jump labels, and pointer hits."
+)]
 fn paint_text(
     rope: &Rope,
     language: &mut Option<LanguageAttachment>,
@@ -3138,7 +3158,10 @@ fn paint_text(
         language.highlights(rope, start_byte..end_byte)
     });
     let scopes = language.as_ref().map(LanguageAttachment::scopes);
-    let mut highlight_index = 0;
+    let mut syntax_styles = SyntaxStyles {
+        ranges: &highlights,
+        scopes: scopes.as_deref().map_or(&[], Vec::as_slice),
+    };
 
     let start_char = slice.byte_to_char(start_byte);
     let end_char = slice.byte_to_char(end_byte);
@@ -3220,17 +3243,7 @@ fn paint_text(
                 (JUMP_LABEL_STYLE, None)
             } else {
                 let position = start_byte + byte;
-                while highlights
-                    .get(highlight_index)
-                    .is_some_and(|(range, _)| range.end <= position)
-                {
-                    highlight_index += 1;
-                }
-                let syntax = highlights
-                    .get(highlight_index)
-                    .filter(|(range, _)| range.contains(&position))
-                    .and_then(|(_, index)| scopes.as_ref().and_then(|scopes| scopes.get(*index)))
-                    .map_or("", String::as_str);
+                let syntax = syntax_styles.style_at(position);
                 if overlay_style.is_empty() {
                     (syntax, None)
                 } else {
@@ -3252,15 +3265,7 @@ fn paint_text(
                 } else if display_width == 0 {
                     " ".into()
                 } else if grapheme.chars().any(char::is_control) {
-                    grapheme
-                        .chars()
-                        .map(|ch| match ch {
-                            '\0'..='\u{1f}' => char::from_u32(0x2400 + ch as u32).unwrap(),
-                            '\u{7f}' => '\u{2421}',
-                            ch if ch.is_control() => '\u{fffd}',
-                            ch => ch,
-                        })
-                        .collect()
+                    grapheme.chars().map(printable_character).collect()
                 } else {
                     grapheme.into()
                 };

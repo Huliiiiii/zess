@@ -483,6 +483,26 @@ fn preview_highlights_follow_the_latest_contents_after_background_parsing() {
 }
 
 #[test]
+fn preview_highlighting_remains_aligned_after_multibyte_text() {
+    let mut buffer =
+        TextBuffer::new_preview_with_path("/*界*/ fn example() {}\n", Path::new("test.rs"));
+    wait_for_highlight_refresh(&mut buffer);
+
+    for (width, soft_wrap) in [(40, false), (4, true)] {
+        let rows = buffer.render_preview(&mut PreviewViewport::default(), width, 8, soft_wrap);
+        let styled = |style: &str| {
+            rows.iter()
+                .flat_map(|row| &row.spans)
+                .filter(|span| span.style == style)
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(styled("comment.block"), "/*界*/");
+        assert_eq!(styled("keyword.function"), "fn");
+    }
+}
+
+#[test]
 fn surround_and_comment_operations_use_the_current_selection() {
     let mut buffer = TextBuffer::new_with_path("one\ntwo\n", Path::new("test.rs"));
     buffer.execute_command(1, "text.select-lines").unwrap();
