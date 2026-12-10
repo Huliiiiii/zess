@@ -1359,7 +1359,7 @@ impl Workbench {
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
                 comparison.move_hunk(motion, &mut self.documents)?;
             }
-            "git-diff.focus-other-side" => comparison.focus_other_side(),
+            "git-diff.focus-other-side" => comparison.focus_other_side(&mut self.documents),
             "write" | "write-quit" | "reload" if comparison.active_baseline().is_some() => {
                 anyhow::bail!("buffer is read-only");
             }

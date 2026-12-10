@@ -2556,6 +2556,13 @@ impl TextBuffer {
         self.refresh_cursors();
     }
 
+    /// Sets the first source line for the next layout, preserving the selection and scroll mode.
+    pub fn set_view_top_line(&mut self, id: u64, line: usize) {
+        self.ensure_view(id);
+        let view = self.views.get_mut(&id).unwrap();
+        view.scroll = line.min(self.rope.len_lines().saturating_sub(1));
+    }
+
     pub fn scroll_view(&mut self, id: u64, horizontal: isize, vertical: isize) {
         self.ensure_view(id);
         let line_count = self.rope.len_lines();

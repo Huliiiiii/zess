@@ -14,7 +14,7 @@ use zess_protocol::{
     resource::{DocumentStage, GitComparison, PagePatch, StagedHunk},
     workspace_view::DocumentPane,
 };
-use zess_text::{PreviewViewport, RenderResult, TextBuffer, TextEffect};
+use zess_text::{RenderResult, TextBuffer, TextEffect};
 use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
 
 use crate::documents::Documents;
@@ -74,6 +74,15 @@ pub(crate) enum Layout {
 pub(crate) enum SectionSource {
     Baseline,
     Current,
+}
+
+impl SectionSource {
+    const fn comparison_ranges(self, change: &LineChange) -> (&Range<usize>, &Range<usize>) {
+        match self {
+            Self::Baseline => (&change.original, &change.modified),
+            Self::Current => (&change.modified, &change.original),
+        }
+    }
 }
 
 struct AlignedChange {
@@ -499,6 +508,62 @@ struct UnifiedViewport {
     rows: Vec<Option<UnifiedRow>>,
 }
 
+impl UnifiedViewport {
+    fn layout(
+        &mut self,
+        changes: &[AlignedChange],
+        baseline_lines: usize,
+        current_lines: usize,
+        height: usize,
+        (baseline, cursor_line): (bool, usize),
+    ) {
+        let cursor_row = display_row(changes, cursor_line, baseline);
+        let line_count = current_lines
+            + changes
+                .last()
+                .map_or(0, |change| change.display.end - change.lines.modified.end);
+
+        if let Some((baseline, line)) = self.top_line {
+            let lines = if baseline {
+                baseline_lines
+            } else {
+                current_lines
+            };
+            self.scroll = display_row(changes, line.min(lines.saturating_sub(1)), baseline);
+        }
+        if self.source_cursor != Some((baseline, cursor_line)) {
+            if cursor_row < self.scroll {
+                self.scroll = cursor_row;
+                self.top_line = None;
+            } else if cursor_row >= self.scroll + height.max(1) {
+                self.scroll = cursor_row + 1 - height.max(1);
+                self.top_line = None;
+            }
+            self.source_cursor = Some((baseline, cursor_line));
+        }
+        self.cursor = Some((baseline, cursor_row));
+        self.scroll = self.scroll.min(line_count.saturating_sub(height.max(1)));
+        self.rows = (self.scroll..(self.scroll + height).min(line_count))
+            .map(|row| Some(UnifiedRow::at(changes, row)))
+            .collect();
+        if self.top_line.is_none()
+            && let Some(row) = self.rows.first().and_then(Option::as_ref)
+        {
+            self.top_line = row
+                .original()
+                .filter(|&line| line < baseline_lines)
+                .map(|line| (true, line))
+                .or_else(|| row.current().map(|line| (false, line)));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SplitScroll {
+    baseline: usize,
+    current: usize,
+}
+
 pub(crate) struct Editor {
     pub(crate) pane: DocumentPane,
     pub(super) primary: String,
@@ -509,10 +574,9 @@ pub(crate) struct Editor {
     index: TextBuffer,
     baseline_focused: bool,
     baseline_hit: TextHit,
-    viewport: PreviewViewport,
     worktree: TextHit,
     unified: Option<UnifiedViewport>,
-    split_scroll: usize,
+    split_scroll: SplitScroll,
     changes: Rc<[AlignedChange]>,
     section_folds: project::SectionFolds,
     compared_document: Option<ComparedDocument>,
@@ -569,20 +633,21 @@ fn gutter_width(lines: usize, width: usize) -> usize {
     if gutter < width { gutter } else { 0 }
 }
 
-fn original_line(changes: &[AlignedChange], line: usize) -> usize {
-    let i = changes.partition_point(|AlignedChange { lines: change, .. }| {
-        change.modified.end < line || (!change.modified.is_empty() && change.modified.end == line)
+fn corresponding_line(changes: &[AlignedChange], source: SectionSource, line: usize) -> usize {
+    let i = changes.partition_point(|change| {
+        let (from, _) = source.comparison_ranges(&change.lines);
+        from.end < line || (!from.is_empty() && from.end == line)
     });
-    if let Some(AlignedChange { lines: change, .. }) = changes.get(i)
-        && (change.modified.contains(&line) || change.modified.start == line)
-    {
-        return change.original.start
-            + (line - change.modified.start).min(change.original.len().saturating_sub(1));
+    if let Some(change) = changes.get(i) {
+        let (from, to) = source.comparison_ranges(&change.lines);
+        if from.contains(&line) || from.start == line {
+            return to.start + (line - from.start).min(to.len().saturating_sub(1));
+        }
     }
     i.checked_sub(1).map_or(line, |i| {
-        let change = &changes[i].lines;
-        let offset = line - change.modified.end;
-        change.original.end + offset
+        let (from, to) = source.comparison_ranges(&changes[i].lines);
+        let offset = line - from.end;
+        to.end + offset
     })
 }
 
@@ -665,10 +730,9 @@ impl Editor {
             index,
             baseline_focused,
             baseline_hit: TextHit::default(),
-            viewport: PreviewViewport::default(),
             worktree: TextHit::default(),
             unified: None,
-            split_scroll: 0,
+            split_scroll: SplitScroll::default(),
             changes: Rc::default(),
             section_folds: project::SectionFolds::default(),
             compared_document: None,
@@ -791,13 +855,27 @@ impl Editor {
         self.baseline_focused.then_some(&mut self.index)
     }
 
-    pub(crate) fn focus_other_side(&mut self) {
+    pub(crate) fn focus_other_side(&mut self, documents: &mut Documents) {
         if self.is_worktree_deleted() {
             return;
         }
         if self.baseline_focused {
             self.index.cancel_pending_command(BASELINE_VIEW);
             self.baseline_focused = false;
+            if self.unified.is_none()
+                && let Some(area) = self.worktree.area.filter(|area| area.height > 1)
+            {
+                let pane = self.pane;
+                let height = area.height - 1;
+                documents.edit_existing_view(pane.buffer_id, pane.view_id, |text| {
+                    let row = text.view(pane.view_id).cursor().0;
+                    let first = self
+                        .split_scroll
+                        .current
+                        .clamp((row + 1).saturating_sub(height), row);
+                    text.set_view_top_line(pane.view_id, first);
+                });
+            }
         } else if let Some(viewport) = &self.unified {
             let display_cursor = viewport.cursor.map_or(viewport.scroll, |(_, row)| row);
             let line = self
@@ -817,12 +895,13 @@ impl Editor {
                 self.index.goto_line(BASELINE_VIEW, line);
                 self.baseline_focused = true;
             }
-        } else if let Some(area) = self.baseline_hit.area.filter(|area| area.height > 1) {
-            let view = self.index.view(BASELINE_VIEW);
-            let scroll = view.scroll();
-            if !(scroll..scroll + area.height.saturating_sub(1)).contains(&view.cursor().0) {
-                self.index.goto_line(BASELINE_VIEW, scroll);
+        } else if self.baseline_hit.area.is_some_and(|area| area.height > 1) {
+            let first = self.split_scroll.baseline;
+            let rows = self.baseline_hit.positions.len();
+            if !(first..first + rows).contains(&self.index.view(BASELINE_VIEW).cursor().0) {
+                self.index.goto_line(BASELINE_VIEW, first);
             }
+            self.index.set_view_top_line(BASELINE_VIEW, first);
             self.baseline_focused = true;
         }
     }
@@ -1227,6 +1306,10 @@ impl Editor {
             .is_some_and(|compared| compared.lines == lines)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The unified viewport selects the source of each visible row and uses that choice for its text, gutter, cursor, and pointer hits."
+    )]
     fn render_unified(
         &mut self,
         frame: &mut Frame,
@@ -1254,10 +1337,6 @@ impl Editor {
             &[]
         };
         let baseline_lines = self.index.line_count();
-        let line_count = current_lines
-            + changes
-                .last()
-                .map_or(0, |change| change.display.end - change.lines.modified.end);
         let height = area.height.saturating_sub(1);
         let gutter = gutter_width(baseline_lines.max(current_lines), area.width);
         let width = area.width - gutter;
@@ -1271,46 +1350,23 @@ impl Editor {
                 .unwrap_or_default()
                 .0
         };
-        let cursor_row = display_row(changes, cursor_line, baseline);
         let staged_marker = self.staged_marker();
+        let split_scroll = if baseline {
+            self.split_scroll.baseline
+        } else {
+            self.split_scroll.current
+        };
         let viewport = self.unified.get_or_insert_with(|| UnifiedViewport {
-            scroll: display_row(changes, self.split_scroll, baseline),
+            scroll: display_row(changes, split_scroll, baseline),
             ..UnifiedViewport::default()
         });
-        if let Some((baseline, line)) = viewport.top_line {
-            let lines = if baseline {
-                baseline_lines
-            } else {
-                current_lines
-            };
-            viewport.scroll = display_row(changes, line.min(lines.saturating_sub(1)), baseline);
-        }
-        if viewport.source_cursor != Some((baseline, cursor_line)) {
-            if cursor_row < viewport.scroll {
-                viewport.scroll = cursor_row;
-                viewport.top_line = None;
-            } else if cursor_row >= viewport.scroll + height.max(1) {
-                viewport.scroll = cursor_row + 1 - height.max(1);
-                viewport.top_line = None;
-            }
-            viewport.source_cursor = Some((baseline, cursor_line));
-        }
-        viewport.cursor = Some((baseline, cursor_row));
-        viewport.scroll = viewport
-            .scroll
-            .min(line_count.saturating_sub(height.max(1)));
-        viewport.rows = (viewport.scroll..(viewport.scroll + height).min(line_count))
-            .map(|row| Some(UnifiedRow::at(changes, row)))
-            .collect();
-        if viewport.top_line.is_none()
-            && let Some(row) = viewport.rows.first().and_then(Option::as_ref)
-        {
-            viewport.top_line = row
-                .original()
-                .filter(|&line| line < baseline_lines)
-                .map(|line| (true, line))
-                .or_else(|| row.current().map(|line| (false, line)));
-        }
+        viewport.layout(
+            changes,
+            baseline_lines,
+            current_lines,
+            height,
+            (baseline, cursor_line),
+        );
 
         let old_lines = visible_source_lines(
             viewport
@@ -1412,6 +1468,10 @@ impl Editor {
         put_rows(frame, area, rows);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The focused side establishes the scroll position for both panes, and each pane uses the corresponding source lines for its markers and pointer hits."
+    )]
     fn render_split(
         &mut self,
         frame: &mut Frame,
@@ -1443,16 +1503,33 @@ impl Editor {
         };
         let gutter = gutter_width(lines, worktree_area.width);
         let height = worktree_area.height - 1;
+        let index_gutter = gutter_width(self.index.line_count(), index_area.width);
+        let index_width = index_area.width - index_gutter;
+        let baseline = self.baseline_focused.then(|| {
+            self.index
+                .render(BASELINE_VIEW, index_width, height, baseline_focused)
+        });
+        let worktree = if let Some(baseline) = &baseline {
+            let first = corresponding_line(changes, SectionSource::Baseline, baseline.scroll);
+            documents.render_at(
+                self.pane,
+                worktree_area.width - gutter,
+                height,
+                first,
+                false,
+            )
+        } else {
+            documents.render(
+                buffer_id,
+                view_id,
+                worktree_area.width - gutter,
+                height,
+                worktree_focused,
+            )
+        };
         let mut rows = vec![header(after, worktree_area.width)];
-        let mut scroll = 0;
-        if let Some(render) = documents.render(
-            buffer_id,
-            view_id,
-            worktree_area.width - gutter,
-            height,
-            worktree_focused,
-        ) {
-            scroll = render.scroll;
+        let scroll = worktree.as_ref().map_or(0, |render| render.scroll);
+        if let Some(render) = worktree {
             for (offset, mut row) in render.rows.into_iter().enumerate() {
                 let line = scroll + offset;
                 let i = changes.partition_point(|change| change.lines.modified.end <= line);
@@ -1502,29 +1579,19 @@ impl Editor {
         if index_area.width > 0 {
             self.baseline_hit.area = Some(index_area);
             self.baseline_hit.header_rows = 1;
-            let gutter = gutter_width(self.index.line_count(), index_area.width);
             let mut index_rows = vec![header(before, index_area.width)];
-            let (first_line, rendered) = if self.target.is_some() {
-                if !self.baseline_focused {
-                    let scroll = original_line(changes, scroll);
-                    let current = self.index.view(BASELINE_VIEW).scroll();
-                    let delta = scroll
-                        .checked_signed_diff(current)
-                        .expect("the text scroll delta fits an isize");
-                    self.index.scroll_view(BASELINE_VIEW, 0, delta);
-                }
-                let render = self.index.render(
-                    BASELINE_VIEW,
-                    index_area.width - gutter,
-                    index_area.height - 1,
-                    baseline_focused,
-                );
-                self.baseline_hit.gutter = gutter;
+            let render = baseline.unwrap_or_else(|| {
+                let first = corresponding_line(changes, SectionSource::Current, scroll);
+                self.index
+                    .render_at(BASELINE_VIEW, index_width, height, first, false)
+            });
+            if self.target.is_some() {
+                self.baseline_hit.gutter = index_gutter;
                 self.baseline_hit.positions = render.hit_positions.into_iter().map(Some).collect();
                 if baseline_focused {
                     frame.cursor = render.cursor.and_then(|(x, y)| {
                         Some((
-                            u16::try_from(index_area.x + gutter + usize::from(x)).ok()?,
+                            u16::try_from(index_area.x + index_gutter + usize::from(x)).ok()?,
                             u16::try_from(index_area.y + 1 + usize::from(y)).ok()?,
                         ))
                     });
@@ -1532,36 +1599,30 @@ impl Editor {
                         CursorShape::for_mode(self.index.view(BASELINE_VIEW).mode());
                     frame.prompt = self.index.pending_input(BASELINE_VIEW);
                 }
-                (render.scroll, render.rows)
-            } else {
-                self.viewport.scroll = original_line(changes, scroll);
-                let rendered = self.index.render_preview(
-                    &mut self.viewport,
-                    index_area.width - gutter,
-                    index_area.height - 1,
-                    false,
-                );
-                (self.viewport.scroll, rendered)
-            };
-            for (offset, mut row) in rendered.into_iter().enumerate() {
-                let line = first_line + offset;
+            }
+            self.split_scroll.baseline = render.scroll;
+            for (offset, mut row) in render.rows.into_iter().enumerate() {
+                let line = render.scroll + offset;
                 let i = changes.partition_point(|change| change.lines.original.end <= line);
                 let change = changes
                     .get(i)
                     .filter(|change| change.lines.original.contains(&line))
                     .map(|_| ChangedLine::Deleted);
                 let marker = change.and(staged_marker);
-                render_line(&mut row, line, index_area.width, gutter, change, marker);
+                render_line(
+                    &mut row,
+                    line,
+                    index_area.width,
+                    index_gutter,
+                    change,
+                    marker,
+                );
                 index_rows.push(row);
             }
             put_rows(frame, index_area, index_rows);
         }
         put_rows(frame, worktree_area, rows);
-        self.split_scroll = if self.baseline_focused {
-            self.index.view(BASELINE_VIEW).scroll()
-        } else {
-            scroll
-        };
+        self.split_scroll.current = scroll;
     }
 
     pub(crate) fn render(
@@ -1670,15 +1731,22 @@ impl Editor {
         } else {
             None
         };
-        let baseline = unified_baseline
-            .unwrap_or_else(|| self.target.is_some() && self.baseline_hit.contains(event));
-        if baseline && (self.baseline_focused || !scrolling) {
+        let baseline = unified_baseline.unwrap_or_else(|| {
+            (scrolling || self.target.is_some()) && self.baseline_hit.contains(event)
+        });
+        let worktree = self.worktree.contains(event);
+        let to_baseline = if scrolling {
+            self.baseline_focused && (baseline || worktree)
+        } else {
+            baseline
+        };
+        if to_baseline {
             if scrolling {
                 self.baseline_hit.dragging = false;
                 self.index.scroll_view(BASELINE_VIEW, 0, delta);
             } else if !extend || self.baseline_hit.dragging {
                 if !self.baseline_focused {
-                    self.focus_other_side();
+                    self.focus_other_side(documents);
                 }
                 if let Some(position) = self.baseline_hit.position(event) {
                     self.index.select_at(BASELINE_VIEW, position, extend);
@@ -1687,7 +1755,6 @@ impl Editor {
             }
             return Ok(true);
         }
-        let worktree = self.worktree.contains(event);
         let is_comparison_hit = worktree || (baseline && self.worktree.area.is_some());
         if !is_comparison_hit {
             return Ok(extend && (self.baseline_hit.dragging || self.worktree.dragging));
@@ -1703,15 +1770,15 @@ impl Editor {
             && (!extend || self.worktree.dragging)
             && !documents.is_reloading(buffer_id)
         {
-            if self.baseline_focused {
-                self.focus_other_side();
-            }
             if let Some(position) = self.worktree.position(event) {
                 documents.edit(buffer_id, view_id, |text| {
                     text.select_at(view_id, position, extend);
                     Ok(TextEffect::default())
                 })?;
                 self.worktree.dragging = true;
+            }
+            if self.baseline_focused {
+                self.focus_other_side(documents);
             }
         }
         Ok(true)

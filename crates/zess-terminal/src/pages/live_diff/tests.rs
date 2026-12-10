@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use unicode_width::UnicodeWidthStr;
 use zess_git::patch::PatchRow;
 use zess_protocol::{
@@ -8,7 +10,349 @@ use zess_protocol::{
 
 use super::*;
 
+fn legacy_preview_with_matching_context() -> (Editor, Documents) {
+    let pane = DocumentPane {
+        buffer_id: 7,
+        view_id: 1,
+    };
+    let mut context = String::new();
+    for line in 2..=41 {
+        writeln!(context, "context {line:02}")
+            .expect("writing a line number to a String should succeed");
+    }
+    let mut editor = Editor::new(
+        pane,
+        "note.txt".into(),
+        IndexSnapshot {
+            index: serde_json::from_value(serde_json::json!({
+                "index": "/repo/.git/index",
+                "path": "note.txt",
+                "entry": null,
+            }))
+            .unwrap(),
+            text: format!("old opening\n{context}"),
+        },
+    );
+    let mut documents = Documents::default();
+    documents.open(pane.buffer_id);
+    documents.receive(DocumentEvent::Snapshot(DocumentSnapshot {
+        buffer_id: pane.buffer_id,
+        version: 1,
+        modified: false,
+        readonly: false,
+        language: None,
+        path: None,
+        text: format!("new opening\n{context}"),
+        history: zess_protocol::document::DocumentHistory::default(),
+    }));
+    documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.goto_line(pane.view_id, 27);
+            Ok(TextEffect::default())
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !editor.poll_comparison(&documents) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Git comparison did not finish"
+        );
+        std::thread::yield_now();
+    }
+    (editor, documents)
+}
+
 #[test]
+fn resizing_the_git_preview_keeps_both_sides_at_the_same_comparison_line() {
+    let (mut editor, mut documents) = legacy_preview_with_matching_context();
+    for (width, height) in [(82, 24), (124, 40)] {
+        let area = PreviewArea {
+            x: 0,
+            y: 0,
+            width: usize::from(width),
+            height: usize::from(height),
+        };
+        let mut frame = Frame {
+            width,
+            height,
+            rows: vec![FrameRow::default(); area.height],
+            ..Frame::default()
+        };
+        editor.render(&mut frame, area, true, &mut documents, "");
+        let first_row: String = frame.rows[1]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(
+            first_row.matches("context 06").count(),
+            2,
+            "{width}x{height}: {first_row}"
+        );
+        let (column, row) = frame
+            .cursor
+            .expect("the worktree cursor should stay visible");
+        assert!(usize::from(column) >= area.split_preview().1.x);
+        assert_eq!(row, 23);
+    }
+}
+
+fn split_diff_with_inserted_lines() -> (Editor, Documents, PreviewArea) {
+    let pane = DocumentPane {
+        buffer_id: 7,
+        view_id: 1,
+    };
+    let mut context = String::new();
+    for line in 2..=12 {
+        writeln!(context, "context {line:02}")
+            .expect("writing a line number to a String should succeed");
+    }
+    let mut editor = Editor::comparison(
+        pane,
+        GitComparison::Staged {
+            target: DiffTarget {
+                path: "note.txt".into(),
+                original_path: None,
+            },
+            baseline: format!("context 01\n{context}"),
+            patch_revision: Some(1),
+            hunks: vec![StagedHunk {
+                change: LineChange {
+                    original: 1..1,
+                    modified: 1..4,
+                },
+                rows: PatchRow(4)..=PatchRow(6),
+            }],
+        },
+    );
+    let mut documents = Documents::default();
+    documents.open(pane.buffer_id);
+    documents.receive(DocumentEvent::Snapshot(DocumentSnapshot {
+        buffer_id: pane.buffer_id,
+        version: 1,
+        modified: false,
+        readonly: true,
+        language: None,
+        path: None,
+        text: format!("context 01\nadded A\nadded B\nadded C\n{context}"),
+        history: zess_protocol::document::DocumentHistory::default(),
+    }));
+    documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.goto_line(pane.view_id, 9);
+            Ok(TextEffect::default())
+        })
+        .unwrap();
+    assert!(editor.poll_comparison(&documents));
+
+    (
+        editor,
+        documents,
+        PreviewArea {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 7,
+        },
+    )
+}
+
+fn assert_split_origin_and_focus(
+    editor: &mut Editor,
+    documents: &mut Documents,
+    area: PreviewArea,
+    first: &str,
+    focus: SectionSource,
+) {
+    let mut frame = Frame {
+        width: u16::try_from(area.width).expect("the fixture area fits the terminal width"),
+        height: u16::try_from(area.height).expect("the fixture area fits the terminal height"),
+        rows: vec![FrameRow::default(); area.height],
+        ..Frame::default()
+    };
+    editor.render(&mut frame, area, true, documents, "");
+    let first_row: String = frame.rows[1]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect();
+    assert_eq!(first_row.matches(first).count(), 2, "{first_row}");
+    let (column, _) = frame.cursor.expect("the focused cursor should be visible");
+    let cursor_side = if usize::from(column) < area.split_preview().1.x {
+        SectionSource::Baseline
+    } else {
+        SectionSource::Current
+    };
+    assert_eq!(cursor_side, focus);
+}
+
+fn scroll_over_split_pane(editor: &mut Editor, documents: &mut Documents, pane: PreviewArea) {
+    let event = MouseEvent {
+        kind: MouseKind::ScrollDown,
+        column: u16::try_from(pane.x + 8).expect("the fixture column fits the terminal width"),
+        row: 2,
+    };
+    assert!(editor.mouse(&event, 1, documents).unwrap());
+}
+
+#[test]
+fn scrolling_over_either_side_of_the_git_preview_moves_both_sides() {
+    let (mut editor, mut documents) = legacy_preview_with_matching_context();
+    let area = PreviewArea {
+        x: 0,
+        y: 0,
+        width: 82,
+        height: 24,
+    };
+    let (left, right) = area.split_preview();
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 06",
+        SectionSource::Current,
+    );
+    for (hovered, first) in [(left, "context 07"), (right, "context 08")] {
+        scroll_over_split_pane(&mut editor, &mut documents, hovered);
+        assert_split_origin_and_focus(
+            &mut editor,
+            &mut documents,
+            area,
+            first,
+            SectionSource::Current,
+        );
+    }
+}
+
+#[test]
+fn focusing_either_side_keeps_the_split_diff_on_corresponding_source_lines() {
+    let (mut editor, mut documents, area) = split_diff_with_inserted_lines();
+    let pane = editor.pane;
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 03",
+        SectionSource::Current,
+    );
+    editor.focus_other_side(&mut documents);
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 03",
+        SectionSource::Baseline,
+    );
+    editor
+        .active_baseline_mut()
+        .unwrap()
+        .goto_line(BASELINE_VIEW, 8);
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 05",
+        SectionSource::Baseline,
+    );
+
+    editor.focus_other_side(&mut documents);
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 05",
+        SectionSource::Current,
+    );
+    assert_eq!(
+        documents.position(pane.buffer_id, pane.view_id),
+        Some((9, 0))
+    );
+}
+
+#[test]
+fn scrolling_over_either_side_of_the_split_diff_preserves_focus_and_selection() {
+    let (mut editor, mut documents, area) = split_diff_with_inserted_lines();
+    let pane = editor.pane;
+    let (left, right) = area.split_preview();
+    let select = |text: &mut TextBuffer, view, row| {
+        let start = text.line_to_char(row);
+        text.select_at(view, start, false);
+        text.select_at(view, start + 4, true);
+        text.view(view).selection().clone()
+    };
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 03",
+        SectionSource::Current,
+    );
+    let current = documents
+        .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
+            select(text, pane.view_id, 7)
+        })
+        .unwrap();
+    for (hovered, first) in [(left, "context 04"), (right, "context 05")] {
+        scroll_over_split_pane(&mut editor, &mut documents, hovered);
+        assert_split_origin_and_focus(
+            &mut editor,
+            &mut documents,
+            area,
+            first,
+            SectionSource::Current,
+        );
+        assert_eq!(
+            documents
+                .text(pane.buffer_id)
+                .unwrap()
+                .view(pane.view_id)
+                .selection(),
+            &current
+        );
+    }
+
+    editor.focus_other_side(&mut documents);
+    let baseline = select(editor.active_baseline_mut().unwrap(), BASELINE_VIEW, 6);
+    assert_split_origin_and_focus(
+        &mut editor,
+        &mut documents,
+        area,
+        "context 05",
+        SectionSource::Baseline,
+    );
+    for (hovered, first) in [(right, "context 06"), (left, "context 07")] {
+        scroll_over_split_pane(&mut editor, &mut documents, hovered);
+        assert_split_origin_and_focus(
+            &mut editor,
+            &mut documents,
+            area,
+            first,
+            SectionSource::Baseline,
+        );
+        assert_eq!(
+            editor
+                .active_baseline()
+                .unwrap()
+                .view(BASELINE_VIEW)
+                .selection(),
+            &baseline
+        );
+        assert_eq!(
+            documents
+                .text(pane.buffer_id)
+                .unwrap()
+                .view(pane.view_id)
+                .selection(),
+            &current
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Both layouts use the same changed lines so pointer selection, the staged range, and the restored live text can be compared across layouts."
+)]
 fn a_hunk_under_the_old_side_cursor_can_be_staged_and_restored_in_either_layout() {
     let pane = DocumentPane {
         buffer_id: 7,
@@ -367,7 +711,7 @@ fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
         .unwrap();
     assert_eq!(
         editor.staged_hunk_patch(&documents).unwrap().rows,
-        [rows.clone()]
+        std::slice::from_ref(&rows)
     );
     assert!(
         editor
@@ -383,7 +727,7 @@ fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
         .unwrap();
     assert_eq!(
         editor.staged_patch(&documents).unwrap().rows,
-        [rows.clone()]
+        std::slice::from_ref(&rows)
     );
 
     editor.baseline_focused = true;
