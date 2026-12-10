@@ -1,61 +1,20 @@
 use super::*;
 use zess_protocol::{CommandTarget, ViewContent};
 
-struct Server {
-    root: std::path::PathBuf,
-    socket: std::path::PathBuf,
-    thread: Option<thread::JoinHandle<Result<()>>>,
-}
-
-impl Server {
-    fn start() -> Self {
-        Self::start_with_workspace(|_| {})
-    }
-
-    fn start_with_workspace(prepare: impl FnOnce(&std::path::Path)) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "zess-clipboard-owner-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        fs::create_dir(&root).unwrap();
-        let file = root.join("note.txt");
-        fs::write(&file, "original\n").unwrap();
-        prepare(&root);
-        let socket = root.join("server.sock");
-        let (workspace, endpoint) = (root.clone(), socket.clone());
-        let thread = thread::spawn(move || {
-            let mut session = Session::new(workspace, &[file], None)?;
-            session.input("\"");
-            session.input("+");
-            serve(
-                &zess_ipc::NativeLocalIpc,
-                &SocketPath::from(endpoint),
-                session,
-            )
-        });
-        let server = Self {
-            root,
-            socket,
-            thread: Some(thread),
-        };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !server.socket.exists() {
-            assert!(!server.thread.as_ref().unwrap().is_finished());
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
-        }
-        server
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        finish_test_server(&self.root, &self.socket, self.thread.take());
-    }
+fn start_clipboard_server(prepare: impl FnOnce(&Path) + Send + 'static) -> Server {
+    Server::spawn("clipboard-owner", move |workspace, endpoint| {
+        let file = workspace.join("note.txt");
+        fs::write(&file, "original\n")?;
+        prepare(&workspace);
+        let mut session = Session::new(workspace, &[file], None)?;
+        session.input("\"");
+        session.input("+");
+        serve(
+            &zess_ipc::NativeLocalIpc,
+            &SocketPath::from(endpoint),
+            session,
+        )
+    })
 }
 
 struct Client {
@@ -77,54 +36,21 @@ impl Client {
         client_id: &str,
         expected_session: Option<SessionId>,
     ) -> (Self, SessionSnapshot) {
-        let mut stream = UnixStream::connect(&server.socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        framing::write(
-            &mut stream,
-            &ClientMessage::Hello {
-                version: VersionInfo::new(zess_build::version()),
-            },
-        )
-        .unwrap();
-        let mut hello = String::new();
-        reader.read_line(&mut hello).unwrap();
-        assert!(matches!(
-            serde_json::from_str::<ServerMessage>(&hello).unwrap(),
-            ServerMessage::Hello { .. }
-        ));
-        framing::write(
-            &mut stream,
-            &ClientMessage::Attach {
-                expected_session,
-                client_id: client_id.into(),
-                width: 80,
-                height: 24,
-                initial_documents: false,
-                files: Vec::new(),
-            },
-        )
-        .unwrap();
-        let mut line = String::new();
-        assert!(reader.read_line(&mut line).unwrap() > 0);
-        let ServerMessage::Attached {
+        let AttachedClient {
+            stream,
+            reader,
             server_instance,
             context_epoch,
+            session_id,
+            state,
             ..
-        } = serde_json::from_str(&line).unwrap()
-        else {
-            panic!("client did not attach")
-        };
-        line.clear();
-        assert!(reader.read_line(&mut line).unwrap() > 0);
-        let ServerMessage::Snapshot {
-            session_id, state, ..
-        } = serde_json::from_str(&line).unwrap()
-        else {
-            panic!("client did not receive a semantic snapshot")
-        };
+        } = server.attach(
+            client_id,
+            AttachOptions {
+                expected_session,
+                ..AttachOptions::default()
+            },
+        );
         let view = state
             .views
             .iter()
@@ -223,7 +149,7 @@ fn document(state: &SessionSnapshot) -> &ViewContent {
 
 #[test]
 fn a_second_terminal_cannot_take_over_a_pending_clipboard_read() {
-    let server = Server::start();
+    let server = start_clipboard_server(|_| {});
     let (mut first, original) = Client::attach(&server, "A");
     first.send(&first.command(RequestId(1), "text.paste-after"));
     let read_id = loop {
@@ -275,7 +201,7 @@ fn a_second_terminal_cannot_take_over_a_pending_clipboard_read() {
 
 #[test]
 fn reconnecting_while_the_old_transport_is_open_preserves_the_pending_clipboard_command() {
-    let server = Server::start();
+    let server = start_clipboard_server(|_| {});
     let (mut old, state) = Client::attach(&server, "clipboard-reconnect");
     let request_id = RequestId(1);
     old.send(&old.command(request_id, "text.paste-after"));
@@ -343,7 +269,7 @@ fn reconnecting_while_the_old_transport_is_open_preserves_the_pending_clipboard_
 
 #[test]
 fn a_pending_clipboard_command_survives_early_acknowledgment_and_replay() {
-    let server = Server::start();
+    let server = start_clipboard_server(|_| {});
     let client_id = "clipboard:resume";
     let (mut client, _) = Client::attach(&server, client_id);
     let request_id = RequestId(1);
@@ -385,7 +311,7 @@ fn clipboard_effects_arrive_before_the_command_result() {
         ("text.paste-after", true),
         ("text.yank-to-clipboard", false),
     ] {
-        let server = Server::start();
+        let server = start_clipboard_server(|_| {});
         let (mut client, _) = Client::attach(&server, "device-order");
         client.send(&client.command(RequestId(1), command));
         let mut effect_received = false;
@@ -410,13 +336,17 @@ fn clipboard_effects_arrive_before_the_command_result() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scenario sends file and Git yanks through the same client and verifies each copied value, destination register, and replayed result."
+)]
 fn files_and_git_yanks_deliver_the_copied_values_to_the_requesting_client() {
     use zess_plugin::{HostRequest, ItemNavigation, ItemSelection};
     use zess_protocol::resource::{
         PageCommandInput, PageInput, PageSource, ResourceEvent, ResourceRequest,
     };
 
-    let server = Server::start_with_workspace(|root| {
+    let server = start_clipboard_server(|root| {
         for arguments in [
             &["init", "--quiet"][..],
             &["add", "note.txt"],

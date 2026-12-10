@@ -114,7 +114,7 @@ impl FileSystem for ComparisonReadGate {
 
 #[test]
 fn a_pending_worktree_read_allows_edits_and_reuses_the_edited_document() {
-    use super::super::documents::event;
+    use super::super::documents::{event, read_document};
     use cache::{git, page_input};
 
     let filesystem = Arc::new(ComparisonReadGate::default());
@@ -180,12 +180,7 @@ fn a_pending_worktree_read_allows_edits_and_reuses_the_edited_document() {
     else {
         panic!("ordinary open should complete during the comparison read");
     };
-    client.send(&ClientMessage::Document(DocumentRequest::Read {
-        buffer_id,
-    }));
-    let DocumentEvent::Snapshot(opened) = event(&mut client.reader) else {
-        panic!("expected the open document");
-    };
+    let opened = read_document(&mut client.stream, &mut client.reader, buffer_id);
     assert_eq!(opened.text, "worktree\n");
     client.send(&ClientMessage::Document(DocumentRequest::Edit {
         buffer_id,
@@ -215,12 +210,7 @@ fn a_pending_worktree_read_allows_edits_and_reuses_the_edited_document() {
             break;
         }
     }
-    client.send(&ClientMessage::Document(DocumentRequest::Read {
-        buffer_id,
-    }));
-    let DocumentEvent::Snapshot(reused) = event(&mut client.reader) else {
-        panic!("expected the same document after comparison publication");
-    };
+    let reused = read_document(&mut client.stream, &mut client.reader, buffer_id);
     assert_eq!(reused.version, version);
     assert_eq!(reused.text, "live edit\n");
     client.detach();

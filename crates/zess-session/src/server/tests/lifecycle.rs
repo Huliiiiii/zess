@@ -4,37 +4,15 @@ mod page_effects;
 use super::*;
 use zess_protocol::ClientExitDisposition;
 
-struct Server {
-    root: std::path::PathBuf,
-    socket: std::path::PathBuf,
-    thread: Option<thread::JoinHandle<Result<()>>>,
-}
-
 impl Server {
     fn start_with(
         policy: &str,
-        create_session: impl FnOnce(std::path::PathBuf, std::path::PathBuf) -> Result<Session>
-        + Send
-        + 'static,
+        create_session: impl FnOnce(PathBuf, PathBuf) -> Result<Session> + Send + 'static,
     ) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "zess-lifecycle-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        let config = root.join("init.w");
-        fs::write(
-            &config,
-            format!("set-session-options! : obj 'on-client-exit '{policy}\n"),
-        )
-        .unwrap();
-        let socket = root.join("server.sock");
-        let (workspace, endpoint) = (root.clone(), socket.clone());
-        let thread = thread::spawn(move || {
+        let options = format!("set-session-options! : obj 'on-client-exit '{policy}\n");
+        Self::spawn("lifecycle", move |workspace, endpoint| {
+            let config = workspace.join("init.w");
+            fs::write(&config, options)?;
             let mut session = create_session(workspace, config)?;
             session.set_name("work".into());
             serve(
@@ -42,47 +20,13 @@ impl Server {
                 &SocketPath::from(endpoint),
                 session,
             )
-        });
-        let server = Self {
-            root,
-            socket,
-            thread: Some(thread),
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !server.socket.exists() {
-            assert!(!server.thread.as_ref().unwrap().is_finished());
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
-        }
-        server
+        })
     }
 
     fn start(policy: &str) -> Self {
         Self::start_with(policy, |workspace, config| {
             Session::new(workspace, &[], Some(config))
         })
-    }
-
-    fn connect(&self) -> (UnixStream, BufReader<UnixStream>) {
-        let stream = UnixStream::connect(&self.socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let reader = BufReader::new(stream.try_clone().unwrap());
-        (stream, reader)
-    }
-
-    fn status(&self) -> ServerMessage {
-        let (mut stream, mut reader) = self.connect();
-        hello(&mut stream, &mut reader);
-        framing::write(&mut stream, &ClientMessage::Status).unwrap();
-        receive(&mut reader)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        finish_test_server(&self.root, &self.socket, self.thread.take());
     }
 }
 
@@ -103,25 +47,6 @@ fn session_status_is_available_before_the_protocol_handshake() {
     assert_eq!(version, VersionInfo::new(zess_build::version()));
     assert_eq!(name.as_deref(), Some("work"));
     assert_eq!(workspace, server.root.to_string_lossy());
-}
-
-fn receive(reader: &mut BufReader<UnixStream>) -> ServerMessage {
-    let mut line = String::new();
-    assert!(reader.read_line(&mut line).unwrap() > 0);
-    serde_json::from_str(&line).unwrap()
-}
-
-fn hello(stream: &mut UnixStream, reader: &mut BufReader<UnixStream>) {
-    framing::write(
-        stream,
-        &ClientMessage::Hello {
-            version: VersionInfo::new(zess_build::version()),
-        },
-    )
-    .unwrap();
-    assert!(
-        matches!(receive(reader), ServerMessage::Hello { version } if version == VersionInfo::new(zess_build::version()))
-    );
 }
 
 fn assert_incompatible_hello_closes_connection(server: &Server, request: &ClientMessage) {
@@ -542,54 +467,24 @@ fn normal_quit_reports_whether_the_session_will_stop() {
         let mut server = Server::start(policy);
         let path = server.root.join("note.txt");
         fs::write(&path, "clean document").unwrap();
-        let (mut stream, mut reader) = server.connect();
-        hello(&mut stream, &mut reader);
-        framing::write(
-            &mut stream,
-            &ClientMessage::Attach {
-                expected_session: None,
-                client_id: "client".into(),
-                width: 80,
-                height: 24,
-                initial_documents: false,
+        let AttachedClient {
+            mut stream,
+            mut reader,
+            server_instance,
+            mut state,
+            ..
+        } = server.attach(
+            "client",
+            AttachOptions {
                 files: vec![path.to_string_lossy().into_owned()],
+                ..AttachOptions::default()
             },
-        )
-        .unwrap();
-        let ServerMessage::Attached {
-            server_instance, ..
-        } = receive(&mut reader)
-        else {
-            panic!("attachment expected")
+        );
+        let other = if concurrent {
+            Some(server.attach("other-terminal", AttachOptions::default()))
+        } else {
+            None
         };
-        let ServerMessage::Snapshot { mut state, .. } = receive(&mut reader) else {
-            panic!("snapshot expected")
-        };
-        let other = concurrent.then(|| {
-            let (mut stream, mut reader) = server.connect();
-            hello(&mut stream, &mut reader);
-            framing::write(
-                &mut stream,
-                &ClientMessage::Attach {
-                    expected_session: None,
-                    client_id: "other-terminal".into(),
-                    width: 80,
-                    height: 24,
-                    initial_documents: false,
-                    files: vec![],
-                },
-            )
-            .unwrap();
-            assert!(matches!(
-                receive(&mut reader),
-                ServerMessage::Attached { .. }
-            ));
-            assert!(matches!(
-                receive(&mut reader),
-                ServerMessage::Snapshot { .. }
-            ));
-            (stream, reader)
-        });
         framing::write(
             &mut stream,
             &ClientMessage::Command {
@@ -759,50 +654,41 @@ fn file_page_updates_follow_the_subscribed_selection() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The two terminals share a session so their revision streams can show whether splitting one layout affected the other's dimensions or focus."
+)]
 fn each_terminal_keeps_its_own_layout_revision_and_focus() {
     let server = Server::start("keep");
-    let attach = |client, width, height| {
-        let (mut stream, mut reader) = server.connect();
-        hello(&mut stream, &mut reader);
-        framing::write(
-            &mut stream,
-            &ClientMessage::Attach {
-                expected_session: None,
-                client_id: client,
-                width,
-                height,
-                initial_documents: false,
-                files: vec![],
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            receive(&mut reader),
-            ServerMessage::Attached { .. }
-        ));
-        let ServerMessage::Snapshot {
-            session_id,
-            server_instance,
-            state_revision,
-            state,
-            ..
-        } = receive(&mut reader)
-        else {
-            panic!("expected first terminal snapshot");
-        };
-        (
-            stream,
-            reader,
-            session_id,
-            server_instance,
-            state_revision,
-            state,
-        )
-    };
-    let (mut first, mut first_reader, session, instance, first_revision, mut first_state) =
-        attach("first".into(), 100, 30);
-    let (mut second, mut second_reader, second_session, _, second_revision, mut second_state) =
-        attach("second".into(), 60, 20);
+    let AttachedClient {
+        stream: mut first,
+        reader: mut first_reader,
+        session_id: session,
+        server_instance: instance,
+        state_revision: first_revision,
+        state: mut first_state,
+        ..
+    } = server.attach(
+        "first",
+        AttachOptions {
+            size: (100, 30),
+            ..AttachOptions::default()
+        },
+    );
+    let AttachedClient {
+        stream: mut second,
+        reader: mut second_reader,
+        session_id: second_session,
+        state_revision: second_revision,
+        state: mut second_state,
+        ..
+    } = server.attach(
+        "second",
+        AttachOptions {
+            size: (60, 20),
+            ..AttachOptions::default()
+        },
+    );
     assert_eq!(session, second_session);
     assert_eq!(first_state.layout[0].width, 100);
     assert_eq!(second_state.layout[0].width, 60);

@@ -72,6 +72,10 @@ impl Terminals {
         })
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "disconnect takes ownership of the removed connection and drops its transport after detaching"
+    )]
     pub(super) fn disconnect(
         &mut self,
         connection: Connection,

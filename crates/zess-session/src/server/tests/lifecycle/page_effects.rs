@@ -23,34 +23,15 @@ struct Client {
 
 impl Client {
     fn attach(server: &Server, client_id: &str) -> (Self, SessionSnapshot) {
-        let (mut stream, mut reader) = server.connect();
-        hello(&mut stream, &mut reader);
-        framing::write(
-            &mut stream,
-            &ClientMessage::Attach {
-                expected_session: None,
-                client_id: client_id.into(),
-                width: 80,
-                height: 24,
-                initial_documents: false,
-                files: Vec::new(),
-            },
-        )
-        .unwrap();
-        let ServerMessage::Attached {
+        let AttachedClient {
+            stream,
+            reader,
             server_instance,
             context_epoch,
+            session_id,
+            state,
             ..
-        } = receive(&mut reader)
-        else {
-            panic!("attachment expected");
-        };
-        let ServerMessage::Snapshot {
-            session_id, state, ..
-        } = receive(&mut reader)
-        else {
-            panic!("initial workspace expected");
-        };
+        } = server.attach(client_id, AttachOptions::default());
         (
             Self {
                 stream,
@@ -170,6 +151,10 @@ impl Client {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scenario opens a comparison, resolves a symbol from its outline, and checks that the jump targets that comparison document."
+)]
 fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
     use cache::{git, page_input};
     use zess_git::{DiffSide, DiffTarget};
@@ -323,6 +308,10 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The stage request and its replay share one edited document revision so the receipt, Index, and untouched worktree can be checked against it."
+)]
 fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     use super::documents::event;
     use cache::{git, page_input};
@@ -460,6 +449,10 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The same sidebar selection drives staging, a stale unstage, and the current unstage so each transition can be checked against the Index and disk."
+)]
 fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
     use cache::git;
 
@@ -802,6 +795,10 @@ fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The two terminals are observed in one sequence so releasing successive comparison snapshots can be checked against the other terminal and its source document."
+)]
 fn comparison_snapshots_are_released_without_closing_another_terminals_comparison_or_source() {
     use super::documents::event;
     use cache::{git, page_input};
@@ -951,15 +948,17 @@ fn comparison_snapshots_are_released_without_closing_another_terminals_compariso
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The test opens two staged documents and verifies that unstaging one hunk updates only its comparison and preserves the other Index and disk changes."
+)]
 fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_disk_changes() {
-    use super::documents::event;
+    use super::documents::read_document;
     use cache::{git, page_input};
     use zess_git::{DiffSide, DiffTarget};
-    use zess_protocol::{
-        document::{DocumentEvent, DocumentRequest},
-        resource::{
-            GitComparison, GitComparisonOutcome, PagePatch, ResourceEvent, ResourceUpdateKind,
-        },
+    use zess_protocol::resource::{
+        GitComparison, GitComparisonDocument, GitComparisonOutcome, PagePatch, ResourceEvent,
+        ResourceUpdateKind,
     };
 
     let server = Server::start("keep");
@@ -992,24 +991,28 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
         path: "note.txt".into(),
         original_path: None,
     };
-    client.send(&ClientMessage::Resource {
-        request: ResourceRequest::Update {
-            subscription_id: 1,
-            input: page_input(1, "file:note.txt"),
-            event: ResourceEvent::OpenGitComparison {
-                side: DiffSide::Staged,
-                target: target.clone(),
+    let open_staged = |client: &mut Client, generation, row, target| -> GitComparisonDocument {
+        client.send(&ClientMessage::Resource {
+            request: ResourceRequest::Update {
+                subscription_id: 1,
+                input: page_input(generation, row),
+                event: ResourceEvent::OpenGitComparison {
+                    side: DiffSide::Staged,
+                    target,
+                },
             },
-        },
-    });
-    let document = loop {
-        if let ServerMessage::Resource { update } = receive(&mut client.reader)
-            && let ResourceUpdateKind::GitComparison(GitComparisonOutcome::Document(document)) =
-                update.kind
-        {
-            break document;
+        });
+        loop {
+            if let ServerMessage::Resource { update } = receive(&mut client.reader)
+                && update.subscription_id == 1
+                && let ResourceUpdateKind::GitComparison(GitComparisonOutcome::Document(document)) =
+                    update.kind
+            {
+                break document;
+            }
         }
     };
+    let document = open_staged(&mut client, 1, "file:note.txt", target.clone());
     let GitComparison::Staged {
         baseline,
         patch_revision: Some(revision),
@@ -1028,12 +1031,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
             modified: 0..1,
         }
     );
-    client.send(&ClientMessage::Document(DocumentRequest::Read {
-        buffer_id: document.buffer_id,
-    }));
-    let DocumentEvent::Snapshot(index) = event(&mut client.reader) else {
-        panic!("expected the staged snapshot");
-    };
+    let index = read_document(&mut client.stream, &mut client.reader, document.buffer_id);
     assert!(index.readonly);
     assert_eq!(index.text, staged);
 
@@ -1041,24 +1039,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
         path: "other.txt".into(),
         original_path: None,
     };
-    client.send(&ClientMessage::Resource {
-        request: ResourceRequest::Update {
-            subscription_id: 1,
-            input: page_input(2, "file:other.txt"),
-            event: ResourceEvent::OpenGitComparison {
-                side: DiffSide::Staged,
-                target: other.clone(),
-            },
-        },
-    });
-    let other_document = loop {
-        if let ServerMessage::Resource { update } = receive(&mut client.reader)
-            && let ResourceUpdateKind::GitComparison(GitComparisonOutcome::Document(document)) =
-                update.kind
-        {
-            break document;
-        }
-    };
+    let other_document = open_staged(&mut client, 2, "file:other.txt", other.clone());
     assert!(matches!(
         other_document.comparison,
         GitComparison::Staged { target, patch_revision: Some(other_revision), .. }
@@ -1218,34 +1199,14 @@ fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
 
 #[test]
 fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
+    use cache::git;
+
     let server = Server::start("keep");
     let path = server.root.join("note.txt");
     fs::write(&path, "tracked\n").unwrap();
-    for arguments in [
-        &["init", "--quiet"][..],
-        &["add", "note.txt"],
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--quiet",
-            "-m",
-            "baseline",
-        ],
-    ] {
-        let output = std::process::Command::new("git")
-            .args(arguments)
-            .current_dir(&server.root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    git(&server, &["init", "--quiet"]);
+    git(&server, &["add", "note.txt"]);
+    git(&server, &["commit", "--quiet", "-m", "baseline"]);
     fs::write(&path, "working\n").unwrap();
     let (mut first, _) = Client::attach(&server, "client");
     let page_id = PageId {

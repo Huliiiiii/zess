@@ -274,6 +274,10 @@ fn a_cached_git_directory_preview_tracks_new_members() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The selection round trip compares the original preview cache entry with the later publication after moving to a different commit."
+)]
 fn commit_projections_reuse_the_previously_selected_preview() {
     let server = Server::start("keep");
     git(&server, &["init", "--quiet"]);

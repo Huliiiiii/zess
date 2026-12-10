@@ -18,26 +18,20 @@ fn attach_with_documents(
     SessionSnapshot,
     Vec<DocumentSnapshot>,
 ) {
-    let (mut stream, mut reader) = server.connect();
-    hello(&mut stream, &mut reader);
-    framing::write(
-        &mut stream,
-        &ClientMessage::Attach {
-            expected_session: None,
-            client_id: client.to_owned(),
-            width: 80,
-            height: 24,
-            initial_documents,
+    let AttachedClient {
+        stream,
+        reader,
+        state,
+        documents,
+        ..
+    } = server.attach(
+        client,
+        AttachOptions {
             files,
+            initial_documents,
+            ..AttachOptions::default()
         },
-    )
-    .unwrap();
-    let ServerMessage::Attached { documents, .. } = receive(&mut reader) else {
-        panic!("expected attachment")
-    };
-    let ServerMessage::Snapshot { state, .. } = receive(&mut reader) else {
-        panic!("expected initial session snapshot")
-    };
+    );
     (stream, reader, state, documents)
 }
 
@@ -80,6 +74,19 @@ pub(super) fn event(reader: &mut BufReader<UnixStream>) -> DocumentEvent {
     }
 }
 
+pub(super) fn read_document(
+    stream: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    buffer_id: u64,
+) -> DocumentSnapshot {
+    send(stream, DocumentRequest::Read { buffer_id });
+    let DocumentEvent::Snapshot(snapshot) = event(reader) else {
+        panic!("reading document {buffer_id} should return a snapshot");
+    };
+    assert_eq!(snapshot.buffer_id, buffer_id);
+    snapshot
+}
+
 fn detach(mut stream: UnixStream, mut reader: BufReader<UnixStream>) {
     framing::write(&mut stream, &ClientMessage::Detach).unwrap();
     let mut trailing = String::new();
@@ -87,16 +94,17 @@ fn detach(mut stream: UnixStream, mut reader: BufReader<UnixStream>) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The reconnect sequence carries the same document and edit group through its save revision, the later edit, and undo and redo in the reattached replica."
+)]
 fn reconnecting_preserves_user_undo_groups_and_saves_only_the_requested_revision() {
     let server = Server::start("keep");
     let path = server.root.join("notes");
     fs::write(&path, "猫").unwrap();
     let (mut stream, mut reader, buffer_id) =
         attach(&server, "editor", vec![path.to_string_lossy().into_owned()]);
-    send(&mut stream, DocumentRequest::Read { buffer_id });
-    let DocumentEvent::Snapshot(initial) = event(&mut reader) else {
-        panic!("expected document")
-    };
+    let initial = read_document(&mut stream, &mut reader, buffer_id);
     assert_eq!(initial.text, "猫");
     let insert = |sequence, base_version, start, value: &str| DocumentRequest::Edit {
         buffer_id,
@@ -197,10 +205,7 @@ fn reconnecting_preserves_user_undo_groups_and_saves_only_the_requested_revision
 
     let (mut stream, mut reader, id) = attach(&server, "new terminal", vec![]);
     assert_eq!(id, buffer_id);
-    send(&mut stream, DocumentRequest::Read { buffer_id });
-    let DocumentEvent::Snapshot(snapshot) = event(&mut reader) else {
-        panic!("expected document")
-    };
+    let snapshot = read_document(&mut stream, &mut reader, buffer_id);
     let mut replica = TextBuffer::new(&snapshot.text);
     replica.restore_history(&snapshot.history).unwrap();
     replica.execute(1, TextCommand::Undo).unwrap();
@@ -219,10 +224,7 @@ fn replaying_an_edit_preserves_its_receipt_after_another_client_saves() {
     fs::write(&path, "a").unwrap();
     let (mut stream, mut reader, buffer_id) =
         attach(&server, "editor", vec![path.to_string_lossy().into_owned()]);
-    send(&mut stream, DocumentRequest::Read { buffer_id });
-    let DocumentEvent::Snapshot(initial) = event(&mut reader) else {
-        panic!("expected document")
-    };
+    let initial = read_document(&mut stream, &mut reader, buffer_id);
     let edit = DocumentRequest::Edit {
         buffer_id,
         sequence: 1,
@@ -380,10 +382,7 @@ fn reattaching_includes_the_documents_of_a_saved_split() {
 fn saving_a_scratch_document_as_a_workspace_file_updates_its_path() {
     let server = Server::start("keep");
     let (mut stream, mut reader, buffer_id) = attach(&server, "writer", Vec::new());
-    send(&mut stream, DocumentRequest::Read { buffer_id });
-    let DocumentEvent::Snapshot(before) = event(&mut reader) else {
-        panic!("missing initial document")
-    };
+    let before = read_document(&mut stream, &mut reader, buffer_id);
     assert_eq!(before.path, None);
     send(
         &mut stream,

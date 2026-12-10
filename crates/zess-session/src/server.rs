@@ -8,9 +8,10 @@ use anyhow::{Context, Result, bail};
 use zess_ipc::{Interest, Listener, LocalIpc, ReadEvents, Readiness, SocketPath, Stream, framing};
 use zess_platform::{NativePlatform, Platform};
 use zess_protocol::{
-    ClientMessage, CommandOutcome, MAX_INPUT_BYTES, MAX_MESSAGE_BYTES, OperationResult,
-    ServerInstanceId, ServerMessage, SessionDelta, SessionId, SessionSnapshot, VersionInfo,
-    resource::ResourceCacheInvalidation, workspace_view::WorkspaceView,
+    ClientMessage, CommandAction, CommandOutcome, MAX_INPUT_BYTES, MAX_MESSAGE_BYTES,
+    OperationResult, RequestId, ServerInstanceId, ServerMessage, SessionDelta, SessionId,
+    SessionSnapshot, VersionInfo, resource::ResourceCacheInvalidation,
+    workspace_view::WorkspaceView,
 };
 
 use crate::Session;
@@ -179,6 +180,14 @@ impl Connection {
 
     fn close_after_flush(&mut self) {
         self.role = ConnectionRole::closing(self.role.client().cloned());
+    }
+
+    fn reject(&mut self, reason: &str) -> Result<()> {
+        self.send(&ServerMessage::Rejected {
+            reason: reason.into(),
+        })?;
+        self.close_after_flush();
+        Ok(())
     }
 
     fn send(&mut self, message: &ServerMessage) -> Result<()> {
@@ -381,29 +390,6 @@ impl PublishedState {
         }
     }
 
-    fn status(
-        &self,
-        session: &Session,
-        version: &VersionInfo,
-        pid: u32,
-        attached: bool,
-        pending: bool,
-    ) -> ServerMessage {
-        ServerMessage::Status {
-            version: version.clone(),
-            session_id: self.session_id.clone(),
-            name: session.name().map(str::to_owned),
-            server_instance: self.server_instance.clone(),
-            state_revision: self.revision,
-            pid,
-            workspace: session.workspace().to_string_lossy().into_owned(),
-            attached,
-            modified: session.modified(),
-            pending,
-            stop_for_replacement: true,
-        }
-    }
-
     fn refresh(&mut self, session: &mut Session) -> Option<ServerMessage> {
         let semantic = session.snapshot();
         if self.semantic == semantic {
@@ -430,6 +416,7 @@ impl PublishedState {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum SessionLifetime {
     Retained,
     Pending,
@@ -440,11 +427,793 @@ struct PendingSession {
     claimed: bool,
 }
 
+enum MessageOutcome {
+    Handled,
+    Ignored,
+    EndBatch,
+    Disconnect,
+}
+
+fn has_attached_connection(earlier: &[Connection], later: &[Connection]) -> bool {
+    earlier
+        .iter()
+        .chain(later.iter())
+        .any(|connection| connection.role.attached())
+}
+
+struct SessionServer {
+    terminals: Terminals,
+    document_operations: documents::DocumentOperations,
+    operations: OperationTable,
+    published: PublishedState,
+    version: VersionInfo,
+    process_id: u32,
+    state: ServerState,
+    pending: Option<PendingSession>,
+    readiness: Readiness,
+    listener: Listener,
+    session: Session,
+}
+
+impl SessionServer {
+    fn new(
+        mut session: Session,
+        listener: Listener,
+        readiness: Readiness,
+        platform: &dyn Platform,
+        lifetime: SessionLifetime,
+    ) -> Result<Self> {
+        let pending = match lifetime {
+            SessionLifetime::Retained => None,
+            SessionLifetime::Pending => Some(PendingSession {
+                deadline: Instant::now() + FIRST_ATTACH_TIMEOUT,
+                claimed: false,
+            }),
+        };
+        let version = VersionInfo::new(zess_build::version());
+        let process_id = platform.process_id();
+        let server_instance = ServerInstanceId(format!(
+            "{}-{}",
+            process_id,
+            platform
+                .system_time()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let published = PublishedState::new(&mut session, server_instance);
+        let context_epoch = u64::try_from(
+            platform
+                .system_time()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+        )
+        .context("session context epoch exceeds the protocol range")?;
+        let terminals = Terminals::new(&session, context_epoch);
+        Ok(Self {
+            terminals,
+            document_operations: documents::DocumentOperations::default(),
+            operations: OperationTable::default(),
+            published,
+            version,
+            process_id,
+            state: ServerState::Running,
+            pending,
+            readiness,
+            listener,
+            session,
+        })
+    }
+
+    fn status(&self, attached: bool) -> ServerMessage {
+        ServerMessage::Status {
+            version: self.version.clone(),
+            session_id: self.published.session_id.clone(),
+            name: self.session.name().map(str::to_owned),
+            server_instance: self.published.server_instance.clone(),
+            state_revision: self.published.revision,
+            pid: self.process_id,
+            workspace: self.session.workspace().to_string_lossy().into_owned(),
+            attached,
+            modified: self.session.modified(),
+            pending: self.pending.is_some(),
+            stop_for_replacement: true,
+        }
+    }
+
+    fn run(&mut self) -> Result<()> {
+        let mut connections = Vec::<Connection>::new();
+        loop {
+            match self.state {
+                ServerState::Running => {}
+                ServerState::Draining { .. } => {
+                    self.state.drain(&mut connections);
+                    if !connections.is_empty() {
+                        wait_for_io(&self.readiness, None, &connections)?;
+                    }
+                    continue;
+                }
+                ServerState::Stopped => break,
+            }
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| Instant::now() >= pending.deadline)
+            {
+                break;
+            }
+
+            let mut wait_for_connection = connections.is_empty();
+            loop {
+                let accepted = if std::mem::take(&mut wait_for_connection) {
+                    self.listener.accept_timeout(SESSION_POLL_INTERVAL)
+                } else {
+                    self.listener.accept()
+                };
+                match accepted {
+                    Ok(stream) => connections.push(Connection::new(stream, &self.readiness)?),
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        break;
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+
+            let mut refresh_documents = false;
+            let mut index = 0;
+            while index < connections.len() {
+                let (earlier, remaining) = connections.split_at_mut(index);
+                let (connection, later) = remaining
+                    .split_first_mut()
+                    .expect("the current index should identify an active connection");
+                let disconnected =
+                    self.process_connection(connection, earlier, later, &mut refresh_documents)?;
+                if disconnected {
+                    if self.pending.is_some() && connection.claimed_pending_session {
+                        return Ok(());
+                    }
+                    let connection = connections.remove(index);
+                    refresh_documents |= self.terminals.disconnect(
+                        connection,
+                        &mut self.session,
+                        &self.operations,
+                        &connections,
+                    );
+                } else {
+                    index += 1;
+                }
+                if matches!(self.state, ServerState::Draining { .. }) {
+                    break;
+                }
+            }
+
+            if self.session.exiting() || matches!(self.state, ServerState::Draining { .. }) {
+                for connection in &mut connections {
+                    if matches!(
+                        connection.role,
+                        ConnectionRole::Attached { .. } | ConnectionRole::Unidentified { .. }
+                    ) {
+                        let _ = connection.send(&ServerMessage::Exited);
+                    }
+                    connection.close_after_flush();
+                }
+                self.start_draining();
+                continue;
+            }
+            if self.pending.is_none() {
+                self.terminals.publish_updates(
+                    &mut self.session,
+                    &mut connections,
+                    &mut self.operations,
+                    refresh_documents,
+                )?;
+                self.document_operations
+                    .poll_stages(&mut self.session, &mut connections)?;
+            }
+            if !connections.is_empty() {
+                wait_for_io(&self.readiness, Some(&self.listener), &connections)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_draining(&mut self) {
+        self.state = ServerState::Draining {
+            deadline: Instant::now() + DRAIN_TIMEOUT,
+        };
+    }
+
+    fn process_connection(
+        &mut self,
+        connection: &mut Connection,
+        earlier: &mut [Connection],
+        later: &mut [Connection],
+        refresh_documents: &mut bool,
+    ) -> Result<bool> {
+        let messages = if connection.role.receives_messages() {
+            connection.receive()
+        } else {
+            Ok(Vec::new())
+        };
+        let mut disconnected = messages.is_err();
+        if let Ok(messages) = messages {
+            for message in messages {
+                let message = match message {
+                    ClientMessage::Chunk { json, last }
+                        if matches!(connection.role, ConnectionRole::Attached { .. }) =>
+                    {
+                        match connection.message_stream.client(json, last) {
+                            Ok(Some(message)) => message,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    message => message,
+                };
+                match self.handle_message(connection, earlier, later, message, refresh_documents)? {
+                    MessageOutcome::Handled => {}
+                    MessageOutcome::Ignored => continue,
+                    MessageOutcome::EndBatch => break,
+                    MessageOutcome::Disconnect => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+                if self.pending.is_none()
+                    && matches!(connection.role, ConnectionRole::Attached { .. })
+                {
+                    connection.send_clipboard_effects(&mut self.session)?;
+                    connection.publish_documents(&mut self.session)?;
+                }
+                if self.session.exiting() || matches!(self.state, ServerState::Draining { .. }) {
+                    break;
+                }
+            }
+        }
+
+        match connection.flush() {
+            Ok(advanced) => {
+                if advanced
+                    && connection.claimed_pending_session
+                    && matches!(connection.role, ConnectionRole::Attached { .. })
+                    && let Some(pending) = &mut self.pending
+                {
+                    pending.deadline = Instant::now() + FIRST_ATTACH_TIMEOUT;
+                }
+            }
+            Err(_) => disconnected = true,
+        }
+        if connection.eof {
+            disconnected = true;
+        }
+        // The session becomes retained once the confirmation has been flushed.
+        if !disconnected
+            && connection.output.is_empty()
+            && let ConnectionRole::ConfirmingAttach { client } = &connection.role
+        {
+            self.pending = None;
+            connection.claimed_pending_session = false;
+            connection.role = ConnectionRole::Attached {
+                client: client.clone(),
+            };
+            self.session.select_client(
+                connection
+                    .role
+                    .client()
+                    .expect("the confirmed connection should retain its client identity"),
+                None,
+            );
+            connection.send_clipboard_effects(&mut self.session)?;
+        }
+
+        Ok(disconnected
+            || match connection.role {
+                ConnectionRole::Unidentified { accepted }
+                | ConnectionRole::AwaitHello { accepted } => {
+                    accepted.elapsed() > Duration::from_secs(5)
+                }
+                ConnectionRole::Closing { deadline, .. } => {
+                    connection.output.is_empty() || Instant::now() >= deadline
+                }
+                ConnectionRole::Attached { .. } | ConnectionRole::ConfirmingAttach { .. } => false,
+            })
+    }
+
+    fn handle_message(
+        &mut self,
+        connection: &mut Connection,
+        earlier: &mut [Connection],
+        later: &mut [Connection],
+        message: ClientMessage,
+        refresh_documents: &mut bool,
+    ) -> Result<MessageOutcome> {
+        if matches!(connection.role, ConnectionRole::AwaitHello { .. })
+            && !matches!(
+                message,
+                ClientMessage::Hello { .. }
+                    | ClientMessage::Status
+                    | ClientMessage::ClaimPendingSession { .. }
+                    | ClientMessage::StopForReplacement { .. }
+            )
+        {
+            connection.reject("session requests require Hello with a matching protocol version")?;
+            return Ok(MessageOutcome::EndBatch);
+        }
+
+        if self.pending.is_some() {
+            let allowed = match &message {
+                ClientMessage::Hello { .. }
+                | ClientMessage::Status
+                | ClientMessage::ClaimPendingSession { .. }
+                | ClientMessage::Detach => true,
+                ClientMessage::Attach { .. }
+                | ClientMessage::Resync { .. }
+                | ClientMessage::ConfirmAttach => connection.claimed_pending_session,
+                _ => false,
+            };
+            if !allowed {
+                connection.reject("session is awaiting its first terminal attachment")?;
+                return Ok(MessageOutcome::EndBatch);
+            }
+        }
+
+        match &connection.role {
+            ConnectionRole::AwaitHello { .. } => {
+                self.handle_initial_message(connection, earlier, later, &message)
+            }
+            ConnectionRole::Unidentified { .. } => self.handle_unidentified_message(
+                connection,
+                earlier,
+                later,
+                &message,
+                refresh_documents,
+            ),
+            ConnectionRole::Attached { client } => {
+                let client = client.clone();
+                self.session.select_client(&client, None);
+                match message {
+                    ClientMessage::Command {
+                        request_id,
+                        server_instance: expected,
+                        action,
+                    } => {
+                        *refresh_documents = true;
+                        self.execute_command(
+                            connection,
+                            &client,
+                            has_attached_connection(earlier, later),
+                            request_id,
+                            &expected,
+                            action,
+                        )
+                    }
+                    message => self.handle_terminal_message(
+                        connection,
+                        &client,
+                        message,
+                        refresh_documents,
+                    ),
+                }
+            }
+            ConnectionRole::ConfirmingAttach { .. } | ConnectionRole::Closing { .. } => {
+                Ok(MessageOutcome::Disconnect)
+            }
+        }
+    }
+
+    fn handle_initial_message(
+        &mut self,
+        connection: &mut Connection,
+        earlier: &[Connection],
+        later: &[Connection],
+        message: &ClientMessage,
+    ) -> Result<MessageOutcome> {
+        match message {
+            ClientMessage::Hello { version: peer } => {
+                connection.send(&ServerMessage::Hello {
+                    version: self.version.clone(),
+                })?;
+                if self.version.check_compatible(peer).is_err() {
+                    connection.close_after_flush();
+                    return Ok(MessageOutcome::EndBatch);
+                }
+                connection.role = ConnectionRole::Unidentified {
+                    accepted: Instant::now(),
+                };
+            }
+            ClientMessage::Status => {
+                connection.send(&self.status(has_attached_connection(earlier, later)))?;
+                connection.close_after_flush();
+                return Ok(MessageOutcome::EndBatch);
+            }
+            ClientMessage::ClaimPendingSession { pid } => {
+                let Some(pending) = &mut self.pending else {
+                    connection.reject("session is unavailable for first attachment")?;
+                    return Ok(MessageOutcome::EndBatch);
+                };
+                if pending.claimed || *pid != self.process_id {
+                    connection.reject("session is unavailable for first attachment")?;
+                    return Ok(MessageOutcome::EndBatch);
+                }
+                pending.claimed = true;
+                connection.claimed_pending_session = true;
+                connection.send(&self.status(has_attached_connection(earlier, later)))?;
+            }
+            ClientMessage::StopForReplacement {
+                expected_session,
+                expected_instance,
+                force,
+            } => {
+                let attached = has_attached_connection(earlier, later);
+                if expected_session != &self.published.session_id
+                    || expected_instance != &self.published.server_instance
+                {
+                    connection.reject("session identity changed before replacement")?;
+                } else if !*force && (attached || self.session.modified()) {
+                    connection.reject("session has attached terminals or unsaved changes")?;
+                } else {
+                    self.start_draining();
+                    connection.send(&ServerMessage::Exited)?;
+                }
+                return Ok(MessageOutcome::EndBatch);
+            }
+            _ => return Ok(MessageOutcome::Disconnect),
+        }
+        Ok(MessageOutcome::Handled)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The initial message handler keeps attach checks, terminal identity, and snapshot publication together before accepting that connection as an attached terminal."
+    )]
+    fn handle_unidentified_message(
+        &mut self,
+        connection: &mut Connection,
+        earlier: &mut [Connection],
+        later: &mut [Connection],
+        message: &ClientMessage,
+        refresh_documents: &mut bool,
+    ) -> Result<MessageOutcome> {
+        match message {
+            ClientMessage::Status => {
+                connection.send(&self.status(has_attached_connection(earlier, later)))?;
+                connection.close_after_flush();
+                return Ok(MessageOutcome::EndBatch);
+            }
+            ClientMessage::ClaimPendingSession { .. } => {
+                connection.reject("session is unavailable for first attachment")?;
+                return Ok(MessageOutcome::EndBatch);
+            }
+            ClientMessage::Stop { force } => {
+                if !*force && self.session.modified() {
+                    connection.reject(
+                        "unsaved buffers; save them first or use --force to discard them",
+                    )?;
+                } else {
+                    self.start_draining();
+                }
+                return Ok(MessageOutcome::EndBatch);
+            }
+            ClientMessage::Attach {
+                expected_session,
+                client_id,
+                width,
+                height,
+                files,
+                initial_documents,
+            } => {
+                let another_attached = has_attached_connection(earlier, later);
+                let attachment = earlier
+                    .iter_mut()
+                    .chain(later.iter_mut())
+                    .find(|other| other.role.client() == Some(client_id));
+                if expected_session
+                    .as_ref()
+                    .is_some_and(|expected| expected != &self.published.session_id)
+                {
+                    connection.reject(
+                        "session identity changed; the original session is no longer available",
+                    )?;
+                    return Ok(MessageOutcome::Handled);
+                }
+                if attachment.is_some() && (self.pending.is_some() || expected_session.is_none()) {
+                    connection.reject(
+                        "the terminal is already attached; reconnect with its session identity",
+                    )?;
+                    return Ok(MessageOutcome::Handled);
+                }
+                if client_id.is_empty() || client_id.len() > 128 {
+                    return Ok(MessageOutcome::Disconnect);
+                }
+
+                let server_instance = &self.published.server_instance;
+                let terminal = self.terminals.attach(
+                    &mut self.session,
+                    client_id,
+                    server_instance,
+                    another_attached,
+                );
+                self.session.select_client(client_id, None);
+                if let Some(attached) = attachment {
+                    attached.detach_resources(
+                        &mut self.session,
+                        terminal.workspace_view.as_ref(),
+                        |id| self.operations.retains_page_document(id),
+                    );
+                    attached.supersede()?;
+                }
+                connection.role = ConnectionRole::Attached {
+                    client: client_id.clone(),
+                };
+                self.session.resize(*width, *height);
+                if !files.is_empty() && !terminal.opened_paths {
+                    terminal.opened_paths = true;
+                    self.session.open_paths(files);
+                    *refresh_documents = true;
+                }
+                if self.pending.is_some() {
+                    connection.send(&ServerMessage::AttachPending)?;
+                }
+                let published = &mut terminal.published;
+                published.refresh(&mut self.session);
+                let documents = if *initial_documents {
+                    self.document_operations.subscribe_initial_documents(
+                        &mut self.session,
+                        connection,
+                        &published.semantic,
+                        terminal.workspace_view.as_ref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                connection.send(&ServerMessage::Attached {
+                    server_instance: server_instance.clone(),
+                    context_epoch: terminal.context_epoch,
+                    workspace_view: terminal.workspace_view.clone(),
+                    documents,
+                })?;
+                connection.send(&published.snapshot(&self.session))?;
+                self.operations
+                    .resend(client_id, server_instance, connection)?;
+                if self.pending.is_none() {
+                    connection.send_clipboard_effects(&mut self.session)?;
+                }
+            }
+            _ => return Ok(MessageOutcome::Disconnect),
+        }
+        Ok(MessageOutcome::Handled)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The attached message dispatch shares one terminal and server instance across command completion, resynchronization, and detach handling."
+    )]
+    fn handle_terminal_message(
+        &mut self,
+        connection: &mut Connection,
+        client: &str,
+        message: ClientMessage,
+        refresh_documents: &mut bool,
+    ) -> Result<MessageOutcome> {
+        let terminal = self
+            .terminals
+            .get_mut(client)
+            .expect("an attached client should have terminal state");
+        let server_instance = &self.published.server_instance;
+        match message {
+            ClientMessage::ConfirmAttach
+                if connection.claimed_pending_session
+                    && !connection.eof
+                    && self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| Instant::now() < pending.deadline) =>
+            {
+                connection.send(&ServerMessage::AttachConfirmed)?;
+                connection.role = ConnectionRole::ConfirmingAttach {
+                    client: client.to_owned(),
+                };
+                return Ok(MessageOutcome::EndBatch);
+            }
+            ClientMessage::Document(request) => {
+                self.document_operations
+                    .request(&mut self.session, connection, request)?;
+                terminal.published.publish(&mut self.session, connection)?;
+                *refresh_documents = true;
+            }
+            ClientMessage::FormatStatusline { id, name, context } => {
+                let result = self
+                    .session
+                    .format_client_statusline(&name, &context)
+                    .map_err(|error| zess_error::ErrorReport::capture(&error));
+                connection.send(&ServerMessage::FormattedStatusline { id, result })?;
+            }
+            ClientMessage::SaveWorkspaceView { view } => {
+                terminal.workspace_view = Some(view);
+                connection.send(&ServerMessage::WorkspaceViewSaved)?;
+            }
+            ClientMessage::Resize { width, height } => {
+                self.session.resize(width, height);
+                terminal.published.publish(&mut self.session, connection)?;
+            }
+            ClientMessage::TerminalFocus {
+                generation,
+                focused,
+            } => {
+                if connection
+                    .terminal_focus
+                    .generation()
+                    .is_some_and(|current| generation <= current)
+                {
+                    return Ok(MessageOutcome::Ignored);
+                }
+                connection.terminal_focus = if focused {
+                    TerminalFocus::Focused {
+                        generation,
+                        refresh: generation != 0,
+                    }
+                } else {
+                    TerminalFocus::Unfocused { generation }
+                };
+            }
+            ClientMessage::ClipboardResponse { id, text, error } => {
+                self.session.complete_clipboard_read(id, text, error);
+                connection.send_clipboard_effects(&mut self.session)?;
+                terminal.published.publish(&mut self.session, connection)?;
+                *refresh_documents = true;
+            }
+            ClientMessage::Resync { session_id, .. } => {
+                if session_id == self.published.session_id {
+                    terminal.published.refresh(&mut self.session);
+                    connection.send(&terminal.published.snapshot(&self.session))?;
+                    self.operations
+                        .resend(client, server_instance, connection)?;
+                } else {
+                    connection.send(&ServerMessage::Rejected {
+                        reason: "session identity changed".into(),
+                    })?;
+                    if self.pending.is_some() {
+                        connection.close_after_flush();
+                        return Ok(MessageOutcome::EndBatch);
+                    }
+                }
+            }
+            ClientMessage::Resource { request } => {
+                self.session.handle_resource(request);
+            }
+            ClientMessage::QueryOperation {
+                request_id,
+                server_instance: expected,
+            } => {
+                let result = if &expected == server_instance {
+                    self.operations.result(client, request_id)
+                } else {
+                    OperationResult::Unknown
+                };
+                connection.send(&ServerMessage::CommandResult {
+                    request_id,
+                    server_instance: server_instance.clone(),
+                    result,
+                })?;
+            }
+            ClientMessage::ResultAck {
+                request_id,
+                server_instance: expected,
+            } => {
+                if &expected == server_instance
+                    && let Some(id) = self.operations.acknowledge(client, request_id)
+                    && !connection.owns_page_document(id, terminal.workspace_view.as_ref())
+                    && !self.operations.retains_page_document(id)
+                {
+                    let _ = self.session.close_page_document(id, false);
+                    terminal.published.publish(&mut self.session, connection)?;
+                }
+            }
+            ClientMessage::Detach if self.pending.is_none() => {
+                connection.send(&ServerMessage::Detached {
+                    disposition: zess_protocol::ClientExitDisposition::Retained,
+                })?;
+                connection.close_after_flush();
+                return Ok(MessageOutcome::EndBatch);
+            }
+            _ => return Ok(MessageOutcome::Disconnect),
+        }
+        Ok(MessageOutcome::Handled)
+    }
+
+    fn execute_command(
+        &mut self,
+        connection: &mut Connection,
+        client: &str,
+        another_attached: bool,
+        request_id: RequestId,
+        expected: &ServerInstanceId,
+        action: CommandAction,
+    ) -> Result<MessageOutcome> {
+        let terminal = self
+            .terminals
+            .get_mut(client)
+            .expect("an attached client should have terminal state");
+        let published = &mut terminal.published;
+        let server_instance = &self.published.server_instance;
+        let client_exit = matches!(&action, CommandAction::ClientExit { .. });
+        let exit_policy = if another_attached {
+            zess_plugin::OnClientExit::Keep
+        } else {
+            self.session.on_client_exit()
+        };
+        let result = if expected == server_instance {
+            let (result, delta) = self.operations.execute(
+                client,
+                request_id,
+                action,
+                &mut self.session,
+                published,
+                exit_policy,
+            );
+            if let Some(delta) = delta {
+                connection.send(&delta)?;
+            }
+            result
+        } else {
+            OperationResult::Unknown
+        };
+        if matches!(&result, OperationResult::Pending) {
+            connection.last_clipboard_read = None;
+        }
+        connection.send_clipboard_effects(&mut self.session)?;
+        published.publish(&mut self.session, connection)?;
+        if matches!(
+            &result,
+            OperationResult::Completed {
+                outcome: CommandOutcome::PageApplied { .. },
+                ..
+            }
+        ) {
+            publish_resources(&mut self.session, Some(connection))?;
+        }
+        let exited = client_exit
+            && matches!(
+                &result,
+                OperationResult::Completed {
+                    outcome: CommandOutcome::Applied,
+                    ..
+                }
+            );
+        connection.send(&ServerMessage::CommandResult {
+            request_id,
+            server_instance: server_instance.clone(),
+            result,
+        })?;
+        if !exited {
+            return Ok(MessageOutcome::Handled);
+        }
+
+        let disposition =
+            if exit_policy == zess_plugin::OnClientExit::StopIfUnused && !self.session.modified() {
+                zess_protocol::ClientExitDisposition::Stopping
+            } else {
+                zess_protocol::ClientExitDisposition::Retained
+            };
+        connection.send(&ServerMessage::Detached { disposition })?;
+        connection.close_after_flush();
+        if disposition == zess_protocol::ClientExitDisposition::Stopping {
+            self.start_draining();
+        }
+        Ok(MessageOutcome::EndBatch)
+    }
+}
+
 /// Serves a session and optionally reports its initial status after initialization.
 pub fn serve_with_platform_on_ready(
     ipc: &dyn LocalIpc,
     socket: &SocketPath,
-    mut session: Session,
+    session: Session,
     platform: &dyn Platform,
     lifetime: SessionLifetime,
     on_ready: Option<&mut dyn FnMut(ServerMessage) -> Result<()>>,
@@ -452,667 +1221,11 @@ pub fn serve_with_platform_on_ready(
     let listener = ipc.bind(socket)?;
     listener.set_nonblocking(true)?;
     let readiness = Readiness::default();
-    let mut pending = match lifetime {
-        SessionLifetime::Retained => None,
-        SessionLifetime::Pending => Some(PendingSession {
-            deadline: Instant::now() + FIRST_ATTACH_TIMEOUT,
-            claimed: false,
-        }),
-    };
-    let mut connections = Vec::<Connection>::new();
-    let mut state = ServerState::Running;
-    let version = VersionInfo::new(zess_build::version());
-    let hello = ServerMessage::Hello {
-        version: version.clone(),
-    };
-    let process_id = platform.process_id();
-    let server_instance = ServerInstanceId(format!(
-        "{}-{}",
-        process_id,
-        platform
-            .system_time()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    ));
-    let published = PublishedState::new(&mut session, server_instance.clone());
-    let mut operations = OperationTable::default();
-    let mut document_operations = documents::DocumentOperations::default();
-    let context_epoch = u64::try_from(
-        platform
-            .system_time()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos(),
-    )
-    .context("session context epoch exceeds the protocol range")?;
-    let mut terminals = Terminals::new(&session, context_epoch);
-
+    let mut server = SessionServer::new(session, listener, readiness, platform, lifetime)?;
     if let Some(on_ready) = on_ready {
-        on_ready(published.status(&session, &version, process_id, false, pending.is_some()))?;
+        on_ready(server.status(false))?;
     }
-
-    loop {
-        if matches!(state, ServerState::Draining { .. }) {
-            state.drain(&mut connections);
-            if !connections.is_empty() {
-                wait_for_io(&readiness, None, &connections)?;
-            }
-            continue;
-        }
-        if matches!(state, ServerState::Stopped) {
-            break;
-        }
-        if pending
-            .as_ref()
-            .is_some_and(|pending| Instant::now() >= pending.deadline)
-        {
-            break;
-        }
-        let mut wait_for_connection = connections.is_empty();
-        loop {
-            let accepted = if std::mem::take(&mut wait_for_connection) {
-                listener.accept_timeout(SESSION_POLL_INTERVAL)
-            } else {
-                listener.accept()
-            };
-            match accepted {
-                Ok(stream) => connections.push(Connection::new(stream, &readiness)?),
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
-                    break;
-                }
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let mut refresh_documents = false;
-        let mut index = 0;
-        while index < connections.len() {
-            let (earlier, remaining) = connections.split_at_mut(index);
-            let (connection, later) = remaining.split_first_mut().unwrap();
-            let messages = if connection.role.receives_messages() {
-                connection.receive()
-            } else {
-                Ok(Vec::new())
-            };
-            let mut disconnected = messages.is_err();
-            if let Ok(messages) = messages {
-                for message in messages {
-                    let message = match message {
-                        ClientMessage::Chunk { json, last }
-                            if matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            match connection.message_stream.client(json, last) {
-                                Ok(Some(message)) => message,
-                                Ok(None) => continue,
-                                Err(_) => {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                        }
-                        message => message,
-                    };
-                    if matches!(connection.role, ConnectionRole::AwaitHello { .. })
-                        && !matches!(
-                            message,
-                            ClientMessage::Hello { .. }
-                                | ClientMessage::Status
-                                | ClientMessage::ClaimPendingSession { .. }
-                                | ClientMessage::StopForReplacement { .. }
-                        )
-                    {
-                        connection.send(&ServerMessage::Rejected {
-                            reason:
-                                "session requests require Hello with a matching protocol version"
-                                    .into(),
-                        })?;
-                        connection.close_after_flush();
-                        break;
-                    }
-                    if pending.is_some() {
-                        let allowed = match &message {
-                            ClientMessage::Hello { .. }
-                            | ClientMessage::Status
-                            | ClientMessage::ClaimPendingSession { .. }
-                            | ClientMessage::Detach => true,
-                            ClientMessage::Attach { .. }
-                            | ClientMessage::Resync { .. }
-                            | ClientMessage::ConfirmAttach => connection.claimed_pending_session,
-                            _ => false,
-                        };
-                        if !allowed {
-                            connection.send(&ServerMessage::Rejected {
-                                reason: "session is awaiting its first terminal attachment".into(),
-                            })?;
-                            connection.close_after_flush();
-                            break;
-                        }
-                    }
-                    let owner = connection.role.client().cloned();
-                    if let Some(owner) = &owner {
-                        session.select_client(owner, None);
-                    }
-                    let terminal = owner.as_ref().and_then(|owner| terminals.get_mut(owner));
-                    match message {
-                        ClientMessage::Hello { version: peer }
-                            if matches!(connection.role, ConnectionRole::AwaitHello { .. }) =>
-                        {
-                            connection.send(&hello)?;
-                            if version.check_compatible(&peer).is_err() {
-                                connection.close_after_flush();
-                                break;
-                            }
-                            connection.role = ConnectionRole::Unidentified {
-                                accepted: Instant::now(),
-                            };
-                        }
-                        message @ (ClientMessage::Status
-                        | ClientMessage::ClaimPendingSession { .. })
-                            if matches!(
-                                connection.role,
-                                ConnectionRole::Unidentified { .. }
-                                    | ConnectionRole::AwaitHello { .. }
-                            ) =>
-                        {
-                            let claim = if let ClientMessage::ClaimPendingSession { pid } = message
-                            {
-                                if let Some(pending) = pending.as_mut()
-                                    && !pending.claimed
-                                    && pid == process_id
-                                    && matches!(connection.role, ConnectionRole::AwaitHello { .. })
-                                {
-                                    pending.claimed = true;
-                                    connection.claimed_pending_session = true;
-                                    true
-                                } else {
-                                    connection.send(&ServerMessage::Rejected {
-                                        reason: "session is unavailable for first attachment"
-                                            .into(),
-                                    })?;
-                                    connection.close_after_flush();
-                                    break;
-                                }
-                            } else {
-                                false
-                            };
-                            let attached = earlier
-                                .iter()
-                                .chain(later.iter())
-                                .any(|other| other.role.attached());
-                            connection.send(&published.status(
-                                &session,
-                                &version,
-                                process_id,
-                                attached,
-                                pending.is_some(),
-                            ))?;
-                            if !claim {
-                                connection.close_after_flush();
-                                break;
-                            }
-                        }
-                        ClientMessage::Stop { force }
-                            if matches!(connection.role, ConnectionRole::Unidentified { .. }) =>
-                        {
-                            if !force && session.modified() {
-                                connection.send(&ServerMessage::Rejected {
-                                    reason: "unsaved buffers; save them first or use --force to discard them".into(),
-                                })?;
-                                connection.close_after_flush();
-                            } else {
-                                state = ServerState::Draining {
-                                    deadline: Instant::now() + DRAIN_TIMEOUT,
-                                };
-                            }
-                            break;
-                        }
-                        ClientMessage::StopForReplacement {
-                            expected_session,
-                            expected_instance,
-                            force,
-                        } if matches!(connection.role, ConnectionRole::AwaitHello { .. }) => {
-                            let attached = earlier
-                                .iter()
-                                .chain(later.iter())
-                                .any(|other| other.role.attached());
-                            let reason = if expected_session != published.session_id
-                                || expected_instance != server_instance
-                            {
-                                Some("session identity changed before replacement")
-                            } else if !force && (attached || session.modified()) {
-                                Some("session has attached terminals or unsaved changes")
-                            } else {
-                                None
-                            };
-                            if let Some(reason) = reason {
-                                connection.send(&ServerMessage::Rejected {
-                                    reason: reason.into(),
-                                })?;
-                                connection.close_after_flush();
-                            } else {
-                                state = ServerState::Draining {
-                                    deadline: Instant::now() + DRAIN_TIMEOUT,
-                                };
-                                connection.send(&ServerMessage::Exited)?;
-                            }
-                            break;
-                        }
-                        ClientMessage::Attach {
-                            expected_session,
-                            client_id,
-                            width,
-                            height,
-                            files,
-                            initial_documents,
-                        } if matches!(connection.role, ConnectionRole::Unidentified { .. }) => {
-                            let another_attached = earlier
-                                .iter()
-                                .chain(later.iter())
-                                .any(|other| other.role.attached());
-                            let attachment = earlier
-                                .iter_mut()
-                                .chain(later.iter_mut())
-                                .find(|other| other.role.client() == Some(&client_id));
-                            if expected_session
-                                .as_ref()
-                                .is_some_and(|expected| expected != &published.session_id)
-                            {
-                                connection.send(&ServerMessage::Rejected { reason: "session identity changed; the original session is no longer available".into() })?;
-                                connection.close_after_flush();
-                            } else if attachment.is_some()
-                                && (pending.is_some() || expected_session.is_none())
-                            {
-                                connection.send(&ServerMessage::Rejected {
-                                    reason: "the terminal is already attached; reconnect with its session identity".into(),
-                                })?;
-                                connection.close_after_flush();
-                            } else if client_id.is_empty() || client_id.len() > 128 {
-                                disconnected = true;
-                            } else {
-                                let terminal = terminals.attach(
-                                    &mut session,
-                                    &client_id,
-                                    &server_instance,
-                                    another_attached,
-                                );
-                                session.select_client(&client_id, None);
-                                if let Some(attached) = attachment {
-                                    attached.detach_resources(
-                                        &mut session,
-                                        terminal.workspace_view.as_ref(),
-                                        |id| operations.retains_page_document(id),
-                                    );
-                                    attached.supersede()?;
-                                }
-                                connection.role = ConnectionRole::Attached {
-                                    client: client_id.clone(),
-                                };
-                                session.resize(width, height);
-                                if !files.is_empty() && !terminal.opened_paths {
-                                    terminal.opened_paths = true;
-                                    session.open_paths(&files);
-                                    refresh_documents = true;
-                                }
-                                if pending.is_some() {
-                                    connection.send(&ServerMessage::AttachPending)?;
-                                }
-                                let published = &mut terminal.published;
-                                published.refresh(&mut session);
-                                let documents = if initial_documents {
-                                    document_operations.subscribe_initial_documents(
-                                        &mut session,
-                                        connection,
-                                        &published.semantic,
-                                        terminal.workspace_view.as_ref(),
-                                    )
-                                } else {
-                                    Vec::new()
-                                };
-                                connection.send(&ServerMessage::Attached {
-                                    server_instance: server_instance.clone(),
-                                    context_epoch: terminal.context_epoch,
-                                    workspace_view: terminal.workspace_view.clone(),
-                                    documents,
-                                })?;
-                                connection.send(&published.snapshot(&session))?;
-                                operations.resend(&client_id, &server_instance, connection)?;
-                                if pending.is_none() {
-                                    connection.send_clipboard_effects(&mut session)?;
-                                }
-                            }
-                        }
-                        ClientMessage::ConfirmAttach
-                            if connection.claimed_pending_session
-                                && matches!(connection.role, ConnectionRole::Attached { .. })
-                                && !connection.eof
-                                && pending
-                                    .as_ref()
-                                    .is_some_and(|pending| Instant::now() < pending.deadline) =>
-                        {
-                            connection.send(&ServerMessage::AttachConfirmed)?;
-                            connection.role = ConnectionRole::ConfirmingAttach {
-                                client: connection.role.client().unwrap().clone(),
-                            };
-                            break;
-                        }
-                        ClientMessage::Document(request)
-                            if matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            document_operations.request(&mut session, connection, request)?;
-                            terminal
-                                .unwrap()
-                                .published
-                                .publish(&mut session, connection)?;
-                            refresh_documents = true;
-                        }
-                        ClientMessage::FormatStatusline { id, name, context }
-                            if matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            let result = session
-                                .format_client_statusline(&name, &context)
-                                .map_err(|error| zess_error::ErrorReport::capture(&error));
-                            connection.send(&ServerMessage::FormattedStatusline { id, result })?;
-                        }
-                        ClientMessage::SaveWorkspaceView { view }
-                            if matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            terminal.unwrap().workspace_view = Some(view);
-                            connection.send(&ServerMessage::WorkspaceViewSaved)?;
-                        }
-                        ClientMessage::Resize { width, height }
-                            if matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            session.resize(width, height);
-                            terminal
-                                .unwrap()
-                                .published
-                                .publish(&mut session, connection)?;
-                        }
-                        ClientMessage::TerminalFocus {
-                            generation,
-                            focused,
-                        } if matches!(connection.role, ConnectionRole::Attached { .. }) => {
-                            if connection
-                                .terminal_focus
-                                .generation()
-                                .is_some_and(|current| generation <= current)
-                            {
-                                continue;
-                            }
-                            connection.terminal_focus = if focused {
-                                TerminalFocus::Focused {
-                                    generation,
-                                    refresh: generation != 0,
-                                }
-                            } else {
-                                TerminalFocus::Unfocused { generation }
-                            };
-                        }
-                        ClientMessage::ClipboardResponse { id, text, error }
-                            if matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            session.complete_clipboard_read(id, text, error);
-                            connection.send_clipboard_effects(&mut session)?;
-                            terminal
-                                .unwrap()
-                                .published
-                                .publish(&mut session, connection)?;
-                            refresh_documents = true;
-                        }
-                        ClientMessage::Resync { session_id, .. }
-                            if matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            if session_id == published.session_id {
-                                let published = &mut terminal.unwrap().published;
-                                published.refresh(&mut session);
-                                connection.send(&published.snapshot(&session))?;
-                                let client = connection.role.client().unwrap().clone();
-                                operations.resend(&client, &server_instance, connection)?;
-                            } else {
-                                connection.send(&ServerMessage::Rejected {
-                                    reason: "session identity changed".into(),
-                                })?;
-                                if pending.is_some() {
-                                    connection.close_after_flush();
-                                    break;
-                                }
-                            }
-                        }
-                        ClientMessage::Resource { request }
-                            if matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            session.handle_resource(request);
-                        }
-                        ClientMessage::Command {
-                            request_id,
-                            server_instance: expected,
-                            action,
-                        } if matches!(connection.role, ConnectionRole::Attached { .. }) => {
-                            let published = &mut terminal.unwrap().published;
-                            let client_exit =
-                                matches!(&action, zess_protocol::CommandAction::ClientExit { .. });
-                            let exit_policy = if earlier
-                                .iter()
-                                .chain(later.iter())
-                                .any(|other| other.role.attached())
-                            {
-                                zess_plugin::OnClientExit::Keep
-                            } else {
-                                session.on_client_exit()
-                            };
-                            refresh_documents = true;
-                            let result = if expected == server_instance {
-                                let client = connection.role.client().unwrap().clone();
-                                let (result, delta) = operations.execute(
-                                    &client,
-                                    request_id,
-                                    action,
-                                    &mut session,
-                                    published,
-                                    exit_policy,
-                                );
-                                if let Some(delta) = delta {
-                                    connection.send(&delta)?;
-                                }
-                                result
-                            } else {
-                                OperationResult::Unknown
-                            };
-                            if matches!(&result, OperationResult::Pending) {
-                                connection.last_clipboard_read = None;
-                            }
-                            connection.send_clipboard_effects(&mut session)?;
-                            published.publish(&mut session, connection)?;
-                            if matches!(
-                                &result,
-                                OperationResult::Completed {
-                                    outcome: CommandOutcome::PageApplied { .. },
-                                    ..
-                                }
-                            ) {
-                                publish_resources(&mut session, Some(connection))?;
-                            }
-                            let exited = client_exit
-                                && matches!(
-                                    &result,
-                                    OperationResult::Completed {
-                                        outcome: zess_protocol::CommandOutcome::Applied,
-                                        ..
-                                    }
-                                );
-                            connection.send(&ServerMessage::CommandResult {
-                                request_id,
-                                server_instance: server_instance.clone(),
-                                result,
-                            })?;
-                            if exited {
-                                let disposition = if exit_policy
-                                    == zess_plugin::OnClientExit::StopIfUnused
-                                    && !session.modified()
-                                {
-                                    zess_protocol::ClientExitDisposition::Stopping
-                                } else {
-                                    zess_protocol::ClientExitDisposition::Retained
-                                };
-                                connection.send(&ServerMessage::Detached { disposition })?;
-                                connection.close_after_flush();
-                                if disposition == zess_protocol::ClientExitDisposition::Stopping {
-                                    state = ServerState::Draining {
-                                        deadline: Instant::now() + DRAIN_TIMEOUT,
-                                    };
-                                }
-                                break;
-                            }
-                        }
-                        ClientMessage::QueryOperation {
-                            request_id,
-                            server_instance: expected,
-                        } if matches!(connection.role, ConnectionRole::Attached { .. }) => {
-                            let result = if expected == server_instance {
-                                operations.result(connection.role.client().unwrap(), request_id)
-                            } else {
-                                OperationResult::Unknown
-                            };
-                            connection.send(&ServerMessage::CommandResult {
-                                request_id,
-                                server_instance: server_instance.clone(),
-                                result,
-                            })?;
-                        }
-                        ClientMessage::ResultAck {
-                            request_id,
-                            server_instance: expected,
-                        } if matches!(connection.role, ConnectionRole::Attached { .. }) => {
-                            let terminal = terminal.unwrap();
-                            if expected == server_instance
-                                && let Some(id) = operations
-                                    .acknowledge(connection.role.client().unwrap(), request_id)
-                                && !connection
-                                    .owns_page_document(id, terminal.workspace_view.as_ref())
-                                && !operations.retains_page_document(id)
-                            {
-                                let _ = session.close_page_document(id, false);
-                                terminal.published.publish(&mut session, connection)?;
-                            }
-                        }
-                        ClientMessage::Detach
-                            if pending.is_none()
-                                && matches!(connection.role, ConnectionRole::Attached { .. }) =>
-                        {
-                            connection.send(&ServerMessage::Detached {
-                                disposition: zess_protocol::ClientExitDisposition::Retained,
-                            })?;
-                            connection.close_after_flush();
-                            break;
-                        }
-                        _ => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                    if pending.is_none()
-                        && matches!(connection.role, ConnectionRole::Attached { .. })
-                    {
-                        connection.send_clipboard_effects(&mut session)?;
-                        connection.publish_documents(&mut session)?;
-                    }
-                    if session.exiting() || matches!(state, ServerState::Draining { .. }) {
-                        break;
-                    }
-                }
-            }
-            match connection.flush() {
-                Ok(advanced) => {
-                    if advanced
-                        && connection.claimed_pending_session
-                        && matches!(connection.role, ConnectionRole::Attached { .. })
-                        && let Some(pending) = &mut pending
-                    {
-                        pending.deadline = Instant::now() + FIRST_ATTACH_TIMEOUT;
-                    }
-                }
-                Err(_) => disconnected = true,
-            }
-            if connection.eof {
-                disconnected = true;
-            }
-            if !disconnected
-                && connection.output.is_empty()
-                && let ConnectionRole::ConfirmingAttach { client } = &connection.role
-            {
-                pending = None;
-                connection.claimed_pending_session = false;
-                connection.role = ConnectionRole::Attached {
-                    client: client.clone(),
-                };
-                session.select_client(connection.role.client().unwrap(), None);
-                connection.send_clipboard_effects(&mut session)?;
-            }
-            if matches!(connection.role, ConnectionRole::Closing { .. })
-                && connection.output.is_empty()
-            {
-                disconnected = true;
-            }
-            match connection.role {
-                ConnectionRole::Unidentified { accepted }
-                | ConnectionRole::AwaitHello { accepted }
-                    if accepted.elapsed() > Duration::from_secs(5) =>
-                {
-                    disconnected = true;
-                }
-                ConnectionRole::Closing { deadline, .. } if Instant::now() >= deadline => {
-                    disconnected = true;
-                }
-                _ => {}
-            }
-            if disconnected {
-                if pending.is_some() && connection.claimed_pending_session {
-                    return Ok(());
-                }
-                let connection = connections.remove(index);
-                refresh_documents |=
-                    terminals.disconnect(connection, &mut session, &operations, &connections);
-            } else {
-                index += 1;
-            }
-            if matches!(state, ServerState::Draining { .. }) {
-                break;
-            }
-        }
-        if session.exiting() || matches!(state, ServerState::Draining { .. }) {
-            for connection in &mut connections {
-                if matches!(
-                    connection.role,
-                    ConnectionRole::Attached { .. } | ConnectionRole::Unidentified { .. }
-                ) {
-                    let _ = connection.send(&ServerMessage::Exited);
-                }
-                connection.close_after_flush();
-            }
-            state = ServerState::Draining {
-                deadline: Instant::now() + DRAIN_TIMEOUT,
-            };
-            continue;
-        }
-        if pending.is_some() {
-            if !connections.is_empty() {
-                wait_for_io(&readiness, Some(&listener), &connections)?;
-            }
-            continue;
-        }
-        terminals.publish_updates(
-            &mut session,
-            &mut connections,
-            &mut operations,
-            refresh_documents,
-        )?;
-        document_operations.poll_stages(&mut session, &mut connections)?;
-        if !connections.is_empty() {
-            wait_for_io(&readiness, Some(&listener), &connections)?;
-        }
-    }
-    Ok(())
+    server.run()
 }
 
 /// Serves with caller-supplied IPC, host identity facts, and initial session lifetime.

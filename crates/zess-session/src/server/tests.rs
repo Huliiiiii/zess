@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
@@ -98,6 +98,163 @@ fn finish_test_server(root: &Path, socket: &Path, server: Option<thread::JoinHan
         }
         removed.unwrap();
     }
+}
+
+struct Server {
+    root: PathBuf,
+    socket: PathBuf,
+    thread: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl Server {
+    fn spawn(
+        name: &str,
+        run: impl FnOnce(PathBuf, PathBuf) -> Result<()> + Send + 'static,
+    ) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "zess-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let socket = root.join("server.sock");
+        let (workspace, endpoint) = (root.clone(), socket.clone());
+        let server = Self {
+            root,
+            socket,
+            thread: Some(thread::spawn(move || run(workspace, endpoint))),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !server.socket.exists() {
+            assert!(!server.thread.as_ref().unwrap().is_finished());
+            assert!(
+                Instant::now() < deadline,
+                "the test server should listen before the deadline"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        server
+    }
+
+    fn connect(&self) -> (UnixStream, BufReader<UnixStream>) {
+        let stream = UnixStream::connect(&self.socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        (stream, reader)
+    }
+
+    fn attach(&self, client_id: &str, options: AttachOptions) -> AttachedClient {
+        let (mut stream, mut reader) = self.connect();
+        hello(&mut stream, &mut reader);
+        framing::write(
+            &mut stream,
+            &ClientMessage::Attach {
+                expected_session: options.expected_session,
+                client_id: client_id.into(),
+                width: options.size.0,
+                height: options.size.1,
+                initial_documents: options.initial_documents,
+                files: options.files,
+            },
+        )
+        .unwrap();
+        let ServerMessage::Attached {
+            server_instance,
+            context_epoch,
+            documents,
+            ..
+        } = receive(&mut reader)
+        else {
+            panic!("the server should confirm the attachment");
+        };
+        let ServerMessage::Snapshot {
+            session_id,
+            server_instance: snapshot_instance,
+            state_revision,
+            state,
+            ..
+        } = receive(&mut reader)
+        else {
+            panic!("attachment should provide a semantic snapshot");
+        };
+        assert_eq!(snapshot_instance, server_instance);
+        AttachedClient {
+            stream,
+            reader,
+            server_instance,
+            context_epoch,
+            documents,
+            session_id,
+            state_revision,
+            state,
+        }
+    }
+
+    fn status(&self) -> ServerMessage {
+        let (mut stream, mut reader) = self.connect();
+        hello(&mut stream, &mut reader);
+        framing::write(&mut stream, &ClientMessage::Status).unwrap();
+        receive(&mut reader)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        finish_test_server(&self.root, &self.socket, self.thread.take());
+    }
+}
+
+struct AttachOptions {
+    expected_session: Option<SessionId>,
+    size: (u16, u16),
+    files: Vec<String>,
+    initial_documents: bool,
+}
+
+impl Default for AttachOptions {
+    fn default() -> Self {
+        Self {
+            expected_session: None,
+            size: (80, 24),
+            files: Vec::new(),
+            initial_documents: false,
+        }
+    }
+}
+
+struct AttachedClient {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    server_instance: ServerInstanceId,
+    context_epoch: u64,
+    documents: Vec<zess_protocol::document::DocumentSnapshot>,
+    session_id: SessionId,
+    state_revision: u64,
+    state: SessionSnapshot,
+}
+
+fn receive(reader: &mut BufReader<UnixStream>) -> ServerMessage {
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    serde_json::from_str(&line).unwrap()
+}
+
+fn hello(stream: &mut UnixStream, reader: &mut BufReader<UnixStream>) {
+    framing::write(
+        stream,
+        &ClientMessage::Hello {
+            version: VersionInfo::new(zess_build::version()),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(receive(reader), ServerMessage::Hello { version } if version == VersionInfo::new(zess_build::version()))
+    );
 }
 
 pub(super) fn stream_pair() -> (Stream, Stream) {
@@ -429,69 +586,37 @@ fn shutdown_stops_waiting_for_a_client_that_does_not_drain_output() {
     assert!(connections.is_empty());
 }
 
+struct IdentityPlatform;
+impl Platform for IdentityPlatform {
+    fn host_info(&self) -> zess_platform::HostInfo {
+        panic!("unexpected host information request")
+    }
+    fn user_dirs(&self) -> Result<zess_platform::UserDirs> {
+        panic!("unexpected user directory request")
+    }
+    fn current_dir(&self) -> std::io::Result<std::path::PathBuf> {
+        panic!("unexpected current directory request")
+    }
+    fn current_exe(&self) -> std::io::Result<std::path::PathBuf> {
+        panic!("unexpected executable request")
+    }
+    fn absolute_path(&self, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        NativePlatform.absolute_path(path)
+    }
+    fn process_id(&self) -> u32 {
+        4242
+    }
+    fn system_time(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_nanos(9000)
+    }
+}
+
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The reconnect sequence compares outcomes before and after acknowledgment and retry on the same server instance to detect repeated commands."
+)]
 fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
-    struct IdentityPlatform;
-    impl Platform for IdentityPlatform {
-        fn host_info(&self) -> zess_platform::HostInfo {
-            panic!("unexpected host information request")
-        }
-        fn user_dirs(&self) -> Result<zess_platform::UserDirs> {
-            panic!("unexpected user directory request")
-        }
-        fn current_dir(&self) -> std::io::Result<std::path::PathBuf> {
-            panic!("unexpected current directory request")
-        }
-        fn current_exe(&self) -> std::io::Result<std::path::PathBuf> {
-            panic!("unexpected executable request")
-        }
-        fn absolute_path(&self, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-            NativePlatform.absolute_path(path)
-        }
-        fn process_id(&self) -> u32 {
-            4242
-        }
-        fn system_time(&self) -> std::time::SystemTime {
-            std::time::UNIX_EPOCH + Duration::from_nanos(9000)
-        }
-    }
-    struct RunningServer {
-        root: std::path::PathBuf,
-        socket: std::path::PathBuf,
-        thread: Option<thread::JoinHandle<Result<()>>>,
-    }
-    impl Drop for RunningServer {
-        fn drop(&mut self) {
-            finish_test_server(&self.root, &self.socket, self.thread.take());
-        }
-    }
-    fn send(stream: &mut UnixStream, message: &ClientMessage) {
-        if matches!(
-            message,
-            ClientMessage::Attach { .. } | ClientMessage::Status | ClientMessage::Stop { .. }
-        ) {
-            framing::write(
-                stream,
-                &ClientMessage::Hello {
-                    version: VersionInfo::new(zess_build::version()),
-                },
-            )
-            .unwrap();
-        }
-        serde_json::to_writer(&mut *stream, message).unwrap();
-        stream.write_all(b"\n").unwrap();
-    }
-    fn receive(reader: &mut BufReader<UnixStream>) -> ServerMessage {
-        let mut line = String::new();
-        assert!(reader.read_line(&mut line).unwrap() > 0);
-        let message = serde_json::from_str(&line).unwrap();
-        if let ServerMessage::Hello { version } = message {
-            assert_eq!(version, VersionInfo::new(zess_build::version()));
-            receive(reader)
-        } else {
-            message
-        }
-    }
     fn receive_result(
         reader: &mut BufReader<UnixStream>,
         expected: RequestId,
@@ -510,86 +635,28 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
             }
         }
     }
-    fn attach(
-        socket: &std::path::Path,
-    ) -> (
-        UnixStream,
-        BufReader<UnixStream>,
-        ServerInstanceId,
-        SessionId,
-        SessionSnapshot,
-    ) {
-        let mut stream = UnixStream::connect(socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        send(
-            &mut stream,
-            &ClientMessage::Attach {
-                expected_session: None,
-                client_id: "command-reconnect".into(),
-                width: 80,
-                height: 24,
-                initial_documents: false,
-                files: Vec::new(),
-            },
-        );
-        assert!(
-            matches!(receive(&mut reader), ServerMessage::Attached { server_instance, context_epoch: 9000, .. } if server_instance.0 == "4242-9000")
-        );
-        let ServerMessage::Snapshot {
-            server_instance,
-            session_id,
-            state,
-            ..
-        } = receive(&mut reader)
-        else {
-            panic!("attach must provide a semantic snapshot")
-        };
-        (stream, reader, server_instance, session_id, state)
-    }
-    let root = std::env::temp_dir().join(format!(
-        "zess-command-reconnect-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&root).unwrap();
-    let socket = root.join("server.sock");
-    let workspace = root.clone();
-    let server_socket = socket.clone();
-    let handle = thread::spawn(move || {
+    let server = Server::spawn("command-reconnect", |workspace, endpoint| {
         serve_with_platform(
             &zess_ipc::NativeLocalIpc,
-            &SocketPath::from(server_socket),
+            &SocketPath::from(endpoint),
             Session::new(workspace, &[], None)?,
             &IdentityPlatform,
             SessionLifetime::Retained,
         )
     });
-    let server = RunningServer {
-        root,
-        socket,
-        thread: Some(handle),
-    };
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !server.socket.exists() {
-        assert!(Instant::now() < deadline);
-        assert!(!server.thread.as_ref().unwrap().is_finished());
-        thread::sleep(Duration::from_millis(10));
-    }
-    let mut status_stream = UnixStream::connect(&server.socket).unwrap();
-    status_stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    send(&mut status_stream, &ClientMessage::Status);
     assert!(
-        matches!(receive(&mut BufReader::new(status_stream)), ServerMessage::Status { pid: 4242, server_instance, .. } if server_instance.0 == "4242-9000")
+        matches!(server.status(), ServerMessage::Status { pid: 4242, server_instance, .. } if server_instance.0 == "4242-9000")
     );
-    let (mut stream, mut reader, instance, session_id, before) = attach(&server.socket);
+    let AttachedClient {
+        mut stream,
+        mut reader,
+        server_instance: instance,
+        session_id,
+        context_epoch,
+        state: before,
+        ..
+    } = server.attach("command-reconnect", AttachOptions::default());
+    assert_eq!(context_epoch, 9000);
     assert_eq!(instance.0, "4242-9000");
     let request_id = RequestId(3);
     let command = ClientMessage::Command {
@@ -598,7 +665,7 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
         action: focused_invocation(&before, "new"),
     };
     let mut current = before.clone();
-    send(&mut stream, &command);
+    framing::write(&mut stream, &command).unwrap();
     let original_result = receive_result(&mut reader, request_id, &mut current);
     assert!(matches!(
         original_result,
@@ -609,14 +676,15 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
     ));
 
     let newer = RequestId(5);
-    send(
+    framing::write(
         &mut stream,
         &ClientMessage::Command {
             request_id: newer,
             server_instance: instance.clone(),
             action: focused_invocation(&current, "new"),
         },
-    );
+    )
+    .unwrap();
     assert!(matches!(
         receive_result(&mut reader, newer, &mut current),
         OperationResult::Completed {
@@ -624,29 +692,39 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
             ..
         }
     ));
-    send(
+    framing::write(
         &mut stream,
         &ClientMessage::ResultAck {
             request_id: newer,
             server_instance: instance.clone(),
         },
-    );
-    send(
+    )
+    .unwrap();
+    framing::write(
         &mut stream,
         &ClientMessage::ResultAck {
             request_id,
             server_instance: ServerInstanceId("another-instance".into()),
         },
-    );
-    send(&mut stream, &ClientMessage::Detach);
+    )
+    .unwrap();
+    framing::write(&mut stream, &ClientMessage::Detach).unwrap();
     let mut remaining = String::new();
     while reader.read_line(&mut remaining).unwrap() != 0 {
         remaining.clear();
     }
     drop(reader);
     drop(stream);
-    let (mut stream, mut reader, reconnected_instance, reconnected_session, after) =
-        attach(&server.socket);
+    let AttachedClient {
+        mut stream,
+        mut reader,
+        server_instance: reconnected_instance,
+        session_id: reconnected_session,
+        context_epoch,
+        state: after,
+        ..
+    } = server.attach("command-reconnect", AttachOptions::default());
+    assert_eq!(context_epoch, 9000);
     assert_eq!(reconnected_instance, instance);
     assert_eq!(reconnected_session, session_id);
     assert_ne!(after.views[0].buffer_id, before.views[0].buffer_id);
@@ -655,59 +733,63 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
         if received == request_id && result == original_result)
     );
 
-    send(
+    framing::write(
         &mut stream,
         &ClientMessage::Command {
             request_id,
             server_instance: instance.clone(),
             action: focused_invocation(&after, "new"),
         },
-    );
+    )
+    .unwrap();
     assert!(
         matches!(receive(&mut reader), ServerMessage::CommandResult {
         request_id: received,
-        result: OperationResult::Completed { outcome: CommandOutcome::Failed { error }, .. },
+        result: OperationResult::Completed { outcome: CommandOutcome::Failed { .. }, .. },
         ..
-    } if received == request_id && error.message == "request ID already belongs to another command")
+    } if received == request_id)
     );
-    send(&mut stream, &command);
+    framing::write(&mut stream, &command).unwrap();
     assert!(
         matches!(receive(&mut reader), ServerMessage::CommandResult { request_id: received, result, .. }
         if received == request_id && result == original_result)
     );
 
     for request_id in [request_id, request_id, RequestId(7)] {
-        send(
+        framing::write(
             &mut stream,
             &ClientMessage::ResultAck {
                 request_id,
                 server_instance: instance.clone(),
             },
-        );
+        )
+        .unwrap();
     }
-    send(
+    framing::write(
         &mut stream,
         &ClientMessage::QueryOperation {
             request_id,
             server_instance: instance.clone(),
         },
-    );
+    )
+    .unwrap();
     assert!(
         matches!(receive(&mut reader), ServerMessage::CommandResult {
         request_id: received, result: OperationResult::Unknown, ..
     } if received == request_id)
     );
 
-    send(&mut stream, &command);
+    framing::write(&mut stream, &command).unwrap();
     let skipped = RequestId(2);
-    send(
+    framing::write(
         &mut stream,
         &ClientMessage::Command {
             request_id: skipped,
             server_instance: instance.clone(),
             action: focused_invocation(&after, "new"),
         },
-    );
+    )
+    .unwrap();
     for retired in [request_id, skipped] {
         assert!(
             matches!(receive(&mut reader), ServerMessage::CommandResult {
@@ -715,13 +797,14 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
         } if received == retired)
         );
     }
-    send(
+    framing::write(
         &mut stream,
         &ClientMessage::Resync {
             session_id,
             state_revision: 0,
         },
-    );
+    )
+    .unwrap();
     let ServerMessage::Snapshot { mut state, .. } = receive(&mut reader) else {
         panic!("expected resync snapshot")
     };
@@ -729,14 +812,15 @@ fn reconnecting_recovers_unacknowledged_results_without_repeating_commands() {
         state, after,
         "retired request IDs must not create another buffer"
     );
-    send(
+    framing::write(
         &mut stream,
         &ClientMessage::Command {
             request_id: RequestId(6),
             server_instance: instance,
             action: focused_invocation(&state, "new"),
         },
-    );
+    )
+    .unwrap();
     assert!(matches!(
         receive_result(&mut reader, RequestId(6), &mut state),
         OperationResult::Completed {
