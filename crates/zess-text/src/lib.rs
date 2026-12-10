@@ -2007,6 +2007,10 @@ impl TextBuffer {
         };
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The motion dispatch applies each command to the same selection while preserving its mode-specific extension and half-page scroll rules."
+    )]
     fn move_selection(
         &mut self,
         id: u64,
@@ -2043,61 +2047,61 @@ impl TextBuffer {
             let row = slice.char_to_line(cursor);
             let mut annotations = TextAnnotations::default();
             let format = TextFormat::default();
+            let move_word = |motion: fn(RopeSlice<'_>, Range, usize) -> Range| {
+                let moved = motion(slice, range, count);
+                if extend {
+                    Range::new(range.anchor, moved.head)
+                } else {
+                    moved
+                }
+            };
             let moved = match command {
-                TextCommand::MoveLeft => movement::move_horizontally(
-                    slice,
-                    range,
-                    Direction::Backward,
-                    count,
-                    behaviour,
-                    &format,
-                    &mut annotations,
-                ),
-                TextCommand::MoveRight => movement::move_horizontally(
-                    slice,
-                    range,
-                    Direction::Forward,
-                    count,
-                    behaviour,
-                    &format,
-                    &mut annotations,
-                ),
-                TextCommand::MoveDown | TextCommand::PageHalfDown => movement::move_vertically(
-                    slice,
-                    range,
-                    Direction::Forward,
-                    source_distance(row, vertical_count),
-                    behaviour,
-                    &format,
-                    &mut annotations,
-                ),
-                TextCommand::MoveUp | TextCommand::PageHalfUp => movement::move_vertically(
-                    slice,
-                    range,
-                    Direction::Backward,
-                    source_distance(row, vertical_count),
-                    behaviour,
-                    &format,
-                    &mut annotations,
-                ),
-                TextCommand::MoveWordStartForward => {
-                    movement::move_next_word_start(slice, range, count)
+                TextCommand::MoveLeft | TextCommand::MoveRight => {
+                    let direction = if command == TextCommand::MoveLeft {
+                        Direction::Backward
+                    } else {
+                        Direction::Forward
+                    };
+                    movement::move_horizontally(
+                        slice,
+                        range,
+                        direction,
+                        count,
+                        behaviour,
+                        &format,
+                        &mut annotations,
+                    )
                 }
-                TextCommand::MoveWordStartBackward => {
-                    movement::move_prev_word_start(slice, range, count)
+                TextCommand::MoveDown
+                | TextCommand::PageHalfDown
+                | TextCommand::MoveUp
+                | TextCommand::PageHalfUp => {
+                    let direction =
+                        if matches!(command, TextCommand::MoveUp | TextCommand::PageHalfUp) {
+                            Direction::Backward
+                        } else {
+                            Direction::Forward
+                        };
+                    movement::move_vertically(
+                        slice,
+                        range,
+                        direction,
+                        source_distance(row, vertical_count),
+                        behaviour,
+                        &format,
+                        &mut annotations,
+                    )
                 }
-                TextCommand::MoveWordEndForward => {
-                    movement::move_next_word_end(slice, range, count)
-                }
+                TextCommand::MoveWordStartForward => move_word(movement::move_next_word_start),
+                TextCommand::MoveWordStartBackward => move_word(movement::move_prev_word_start),
+                TextCommand::MoveWordEndForward => move_word(movement::move_next_word_end),
                 TextCommand::MoveLongWordStartForward => {
-                    movement::move_next_long_word_start(slice, range, count)
+                    move_word(movement::move_next_long_word_start)
                 }
                 TextCommand::MoveLongWordStartBackward => {
-                    movement::move_prev_long_word_start(slice, range, count)
+                    move_word(movement::move_prev_long_word_start)
                 }
-                TextCommand::MoveLongWordEndForward => {
-                    movement::move_next_long_word_end(slice, range, count)
-                }
+                TextCommand::MoveLongWordEndForward => move_word(movement::move_next_long_word_end),
                 TextCommand::GotoNextParagraph => {
                     movement::move_next_paragraph(slice, range, count, behaviour)
                 }
@@ -2128,20 +2132,6 @@ impl TextBuffer {
                     range.put_cursor(slice, end, extend)
                 }
                 _ => range,
-            };
-            let moved = if extend
-                && matches!(
-                    command,
-                    TextCommand::MoveWordStartForward
-                        | TextCommand::MoveWordStartBackward
-                        | TextCommand::MoveWordEndForward
-                        | TextCommand::MoveLongWordStartForward
-                        | TextCommand::MoveLongWordStartBackward
-                        | TextCommand::MoveLongWordEndForward
-                ) {
-                Range::new(range.anchor, moved.head)
-            } else {
-                moved
             };
 
             if insert {
