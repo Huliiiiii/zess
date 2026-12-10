@@ -119,12 +119,12 @@ fn live_document_stages_selected_text_into_the_index_only() {
     command
         .args(["update-index", "--index-info"])
         .current_dir(&repo.0);
-    let stages = format!(
+    let index_info = format!(
         "100644 {oid} 1\tother\n100644 {oid} 2\tother\n100755 {oid} 3\tother\n",
         oid = oid.trim()
     );
     let output = Execute
-        .output_with_input(&command, stages.as_bytes())
+        .output_with_input(&command, index_info.as_bytes())
         .unwrap();
     assert!(output.status.success());
     repo.git(&["update-index", "--split-index"]);

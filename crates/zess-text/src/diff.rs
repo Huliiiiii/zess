@@ -31,6 +31,60 @@ pub struct Rendered {
     mapping: RenderedMapping,
 }
 
+impl Rendered {
+    fn append_file(&mut self, file: FileIndex, patch: &zess_git::FileDiff) -> bool {
+        let text = zess_ui::AnsiText::parse(
+            patch
+                .rendered
+                .as_ref()
+                .map_or(patch.raw.as_str(), |rendered| rendered.text.as_str()),
+        );
+        if patch
+            .rendered
+            .as_ref()
+            .is_some_and(|rendered| rendered.file_header)
+        {
+            let title = patch.target.original_path.as_ref().map_or_else(
+                || patch.target.path.clone(),
+                |original| format!("{original} → {}", patch.target.path),
+            );
+            let title = display_line(&title);
+            self.width = self.width.max(UnicodeWidthStr::width(title.as_str()));
+            self.text.push_str(&title);
+            self.text.push('\n');
+            self.rows.push(FrameRow {
+                spans: vec![zess_ui::Span {
+                    text: title,
+                    style: "ui.heading".into(),
+                    base_style: None,
+                }],
+            });
+            self.files.push(file);
+            self.metadata.push(Vec::new());
+        }
+        for row in &text.rows {
+            for span in &row.spans {
+                self.text.push_str(&span.text);
+            }
+            self.text.push('\n');
+        }
+        self.metadata.extend(text.diff_metadata);
+        self.files
+            .extend(std::iter::repeat_n(file, text.rows.len()));
+        self.width = self.width.max(
+            text.rows
+                .iter()
+                .map(|row| spans_width(&row.spans))
+                .max()
+                .unwrap_or(0),
+        );
+        self.rows.extend(text.rows);
+        self.styles.extend(text.styles);
+
+        !text.invalid_diff_metadata
+    }
+}
+
 enum RenderedMapping {
     DisplayOnly,
     SourceMapped {
@@ -179,6 +233,10 @@ fn display_width(raw: &str) -> usize {
 }
 
 impl Diff {
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "selects a DiffIndex for a presentation, with a raw fallback when no mapping exists"
+    )]
     pub fn index(&self, presentation: Presentation) -> &DiffIndex {
         if presentation == Presentation::Rendered
             && let Some(index) = self
@@ -228,6 +286,10 @@ impl Diff {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The row mapping groups every raw block represented on a display line so selection and hunk operations treat that line as indivisible."
+    )]
     fn rendered_index(
         &self,
         rendered: &Rendered,
@@ -445,95 +507,15 @@ impl Diff {
     }
 
     pub fn new(raw: String) -> Self {
-        let mut offset = 0;
-        let mut rows = raw
-            .split_inclusive('\n')
-            .enumerate()
-            .map(|(index, line)| {
-                let bytes = offset..offset + line.len();
-                offset += line.len();
-                Row {
-                    bytes,
-                    file: None,
-                    patch_row: Some(PatchRow(index)),
-                    old_line: None,
-                    new_line: None,
-                    patch_new_line: None,
-                    source_line: None,
-                    kind: None,
-                    hunk: None,
-                    block: None,
-                    mapping_failed: false,
-                }
-            })
-            .collect::<Vec<_>>();
-        let mut blocks: Vec<RangeInclusive<usize>> = Vec::new();
-        let mut hunks = Vec::new();
-        if let Ok(patch) = RawPatch::parse(&raw) {
-            for (index, hunk) in patch.hunks().enumerate() {
-                let (mut old, mut new) = (hunk.old_start, hunk.new_start);
-                rows[hunk.row.0].hunk = Some(index);
-                let mut block = None;
-                for line in &hunk.lines {
-                    let row = &mut rows[line.row.0];
-                    row.kind = Some(line.kind);
-                    row.hunk = Some(index);
-                    let (old_line, new_line) = match line.kind {
-                        LineKind::Context => {
-                            block = None;
-                            (Some(old), Some(new))
-                        }
-                        LineKind::Deletion => (Some(old), None),
-                        LineKind::Addition => (None, Some(new)),
-                        LineKind::NoNewline => continue,
-                    };
-                    row.old_line = old_line;
-                    row.new_line = new_line;
-                    row.patch_new_line = Some(new);
-                    row.source_line = Some(new.saturating_sub(1));
-                    if matches!(line.kind, LineKind::Addition | LineKind::Deletion) {
-                        let index = *block.get_or_insert_with(|| {
-                            blocks.push(line.row.0..=line.row.0);
-                            blocks.len() - 1
-                        });
-                        row.block = Some(index);
-                        let start = *blocks[index].start();
-                        blocks[index] = start..=line.row.0;
-                    }
-                    old += usize::from(old_line.is_some());
-                    new += usize::from(new_line.is_some());
-                }
-                let old_len = old - hunk.old_start;
-                let new_len = new - hunk.new_start;
-                hunks.push(Hunk {
-                    file: None,
-                    old_start: if old_len == 0 {
-                        hunk.old_start
-                    } else {
-                        hunk.old_start.saturating_sub(1)
-                    },
-                    old_len,
-                    new_start: if new_len == 0 {
-                        hunk.new_start
-                    } else {
-                        hunk.new_start.saturating_sub(1)
-                    },
-                    new_len,
-                });
-            }
-        }
-        let selectable = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.is_selectable())
-            .map(|(row, _)| SelectableRow(row))
-            .collect();
-        let width = rows
+        let (index, hunks) = DiffIndex::from_raw(&raw);
+        let width = index
+            .rows
             .iter()
             .map(|row| display_width(&raw[row.bytes.clone()]))
             .max()
             .unwrap_or(0);
-        let line_number_width = rows
+        let line_number_width = index
+            .rows
             .iter()
             .filter_map(|row| row.new_line.or(row.old_line))
             .max()
@@ -544,12 +526,7 @@ impl Diff {
             source: None,
             files: Vec::new(),
             raw,
-            index: DiffIndex {
-                rows,
-                selectable,
-                blocks,
-                block_raw_rows: Vec::new(),
-            },
+            index,
             hunks,
             width,
             line_number_width,
@@ -562,7 +539,7 @@ impl Diff {
         result.source = Some(diff.source);
         result.files = diff.files;
         let external = result.files.iter().any(|file| file.rendered.is_some());
-        let mut rendered = Rendered {
+        let mut rendered = external.then(|| Rendered {
             rows: Vec::new(),
             styles: std::collections::HashMap::new(),
             width: 0,
@@ -570,60 +547,12 @@ impl Diff {
             text: String::new(),
             metadata: Vec::new(),
             mapping: RenderedMapping::DisplayOnly,
-        };
+        });
         let mut valid_metadata = true;
         for (file, patch) in result.files.iter().enumerate() {
             let parsed = Self::new(patch.raw.clone());
-            if external {
-                let text = zess_ui::AnsiText::parse(
-                    patch
-                        .rendered
-                        .as_ref()
-                        .map_or(patch.raw.as_str(), |rendered| rendered.text.as_str()),
-                );
-                if patch
-                    .rendered
-                    .as_ref()
-                    .is_some_and(|rendered| rendered.file_header)
-                {
-                    let title = patch.target.original_path.as_ref().map_or_else(
-                        || patch.target.path.clone(),
-                        |original| format!("{original} → {}", patch.target.path),
-                    );
-                    let title = display_line(&title);
-                    rendered.width = rendered.width.max(UnicodeWidthStr::width(title.as_str()));
-                    rendered.text.push_str(&title);
-                    rendered.text.push('\n');
-                    rendered.rows.push(FrameRow {
-                        spans: vec![zess_ui::Span {
-                            text: title,
-                            style: "ui.heading".into(),
-                            base_style: None,
-                        }],
-                    });
-                    rendered.files.push(FileIndex(file));
-                    rendered.metadata.push(Vec::new());
-                }
-                valid_metadata &= !text.invalid_diff_metadata;
-                for row in &text.rows {
-                    for span in &row.spans {
-                        rendered.text.push_str(&span.text);
-                    }
-                    rendered.text.push('\n');
-                }
-                rendered.metadata.extend(text.diff_metadata);
-                rendered
-                    .files
-                    .extend(std::iter::repeat_n(FileIndex(file), text.rows.len()));
-                rendered.width = rendered.width.max(
-                    text.rows
-                        .iter()
-                        .map(|row| spans_width(&row.spans))
-                        .max()
-                        .unwrap_or(0),
-                );
-                rendered.rows.extend(text.rows);
-                rendered.styles.extend(text.styles);
+            if let Some(rendered) = &mut rendered {
+                valid_metadata &= rendered.append_file(FileIndex(file), patch);
             }
             let row_offset = result.index.rows.len();
             let byte_offset = result.raw.len();
@@ -661,7 +590,7 @@ impl Diff {
             result.width = result.width.max(parsed.width);
             result.line_number_width = result.line_number_width.max(parsed.line_number_width);
         }
-        if external {
+        if let Some(mut rendered) = rendered {
             if valid_metadata
                 && let Some((index, raw_rows)) = result.rendered_index(&rendered, workspace)
             {
@@ -909,6 +838,104 @@ impl Diff {
 }
 
 impl DiffIndex {
+    fn from_raw(raw: &str) -> (Self, Vec<Hunk>) {
+        let mut offset = 0;
+        let rows = raw
+            .split_inclusive('\n')
+            .enumerate()
+            .map(|(index, line)| {
+                let bytes = offset..offset + line.len();
+                offset += line.len();
+                Row {
+                    bytes,
+                    file: None,
+                    patch_row: Some(PatchRow(index)),
+                    old_line: None,
+                    new_line: None,
+                    patch_new_line: None,
+                    source_line: None,
+                    kind: None,
+                    hunk: None,
+                    block: None,
+                    mapping_failed: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut index = Self {
+            rows,
+            selectable: Vec::new(),
+            blocks: Vec::new(),
+            block_raw_rows: Vec::new(),
+        };
+        let mut hunks = Vec::new();
+        if let Ok(patch) = RawPatch::parse(raw) {
+            for (id, hunk) in patch.hunks().enumerate() {
+                hunks.push(index.index_hunk(id, hunk));
+            }
+        }
+        index.selectable = index
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.is_selectable())
+            .map(|(row, _)| SelectableRow(row))
+            .collect();
+
+        (index, hunks)
+    }
+
+    fn index_hunk(&mut self, index: usize, hunk: &zess_git::patch::Hunk<'_>) -> Hunk {
+        let (mut old, mut new) = (hunk.old_start, hunk.new_start);
+        self.rows[hunk.row.0].hunk = Some(index);
+        let mut block = None;
+        for line in &hunk.lines {
+            let row = &mut self.rows[line.row.0];
+            row.kind = Some(line.kind);
+            row.hunk = Some(index);
+            let (old_line, new_line) = match line.kind {
+                LineKind::Context => {
+                    block = None;
+                    (Some(old), Some(new))
+                }
+                LineKind::Deletion => (Some(old), None),
+                LineKind::Addition => (None, Some(new)),
+                LineKind::NoNewline => continue,
+            };
+            row.old_line = old_line;
+            row.new_line = new_line;
+            row.patch_new_line = Some(new);
+            row.source_line = Some(new.saturating_sub(1));
+            if matches!(line.kind, LineKind::Addition | LineKind::Deletion) {
+                let index = *block.get_or_insert_with(|| {
+                    self.blocks.push(line.row.0..=line.row.0);
+                    self.blocks.len() - 1
+                });
+                row.block = Some(index);
+                let start = *self.blocks[index].start();
+                self.blocks[index] = start..=line.row.0;
+            }
+            old += usize::from(old_line.is_some());
+            new += usize::from(new_line.is_some());
+        }
+        let old_len = old - hunk.old_start;
+        let new_len = new - hunk.new_start;
+        Hunk {
+            file: None,
+            old_start: if old_len == 0 {
+                hunk.old_start
+            } else {
+                hunk.old_start.saturating_sub(1)
+            },
+            old_len,
+            new_start: if new_len == 0 {
+                hunk.new_start
+            } else {
+                hunk.new_start.saturating_sub(1)
+            },
+            new_len,
+        }
+    }
+
     pub fn initial_selection(&self) -> Selection {
         let head = self
             .blocks
@@ -1281,6 +1308,10 @@ impl Selection {
             .then_some(candidate)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Reconciliation tries the exact raw selection before projecting endpoints or downgrading the selection shape."
+    )]
     pub fn reconcile(
         &mut self,
         old: &Diff,

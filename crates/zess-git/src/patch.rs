@@ -35,6 +35,80 @@ impl Hunk<'_> {
     pub fn rows(&self) -> RangeInclusive<PatchRow> {
         self.row..=self.lines.last().map_or(self.row, |line| line.row)
     }
+
+    fn selected_changes(
+        &self,
+        reverse: bool,
+        selected: impl Fn(PatchRow) -> bool,
+    ) -> Option<SelectedHunk> {
+        if !self.lines.iter().any(|line| {
+            selected(line.row) && matches!(line.kind, LineKind::Addition | LineKind::Deletion)
+        }) {
+            return None;
+        }
+        let mut body = String::new();
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        let mut deferred_context = String::new();
+        let mut skipped_new = false;
+        let mut lines = self.lines.iter().peekable();
+        while let Some(line) = lines.next() {
+            let newline = if lines
+                .peek()
+                .is_some_and(|line| line.kind == LineKind::NoNewline)
+            {
+                lines.next().map_or_else(Default::default, |line| line.raw)
+            } else {
+                ""
+            };
+            let old_side = matches!(
+                (line.kind, reverse),
+                (LineKind::Deletion, false) | (LineKind::Addition, true)
+            );
+            let selected = selected(line.row);
+            let kind = if selected || line.kind == LineKind::Context {
+                line.kind
+            } else if old_side {
+                LineKind::Context
+            } else {
+                skipped_new = true;
+                continue;
+            };
+            old_count += usize::from(matches!(kind, LineKind::Context | LineKind::Deletion));
+            new_count += usize::from(matches!(kind, LineKind::Context | LineKind::Addition));
+            if !selected && old_side {
+                deferred_context.push(' ');
+                deferred_context.push_str(&line.raw[1..]);
+                deferred_context.push_str(newline);
+                continue;
+            }
+            // Retained old lines follow selected insertions in a replacement
+            // block. A skipped insertion splits that block, fixing the next
+            // selected insertion after those retained lines instead.
+            if line.kind == LineKind::Context || old_side || skipped_new {
+                body.push_str(&deferred_context);
+                deferred_context.clear();
+            }
+            if line.kind == LineKind::Context {
+                skipped_new = false;
+            }
+            body.push_str(line.raw);
+            body.push_str(newline);
+        }
+        body.push_str(&deferred_context);
+
+        Some(SelectedHunk {
+            body,
+            old_count,
+            new_count,
+        })
+    }
+}
+
+struct SelectedHunk {
+    body: String,
+    old_count: usize,
+    new_count: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -242,65 +316,14 @@ impl<'a> RawPatch<'a> {
             let mut offset = 0isize;
             let mut output_ended = false;
             for hunk in &file.hunks {
-                if !hunk.lines.iter().any(|line| {
-                    selected(line.row)
-                        && matches!(line.kind, LineKind::Addition | LineKind::Deletion)
-                }) {
+                let Some(SelectedHunk {
+                    body,
+                    old_count,
+                    new_count,
+                }) = hunk.selected_changes(reverse, selected)
+                else {
                     continue;
-                }
-                let mut body = String::new();
-                let mut old_count = 0usize;
-                let mut new_count = 0usize;
-                let mut deferred_context = String::new();
-                let mut skipped_new = false;
-                let mut lines = hunk.lines.iter().peekable();
-                while let Some(line) = lines.next() {
-                    let newline = if lines
-                        .peek()
-                        .is_some_and(|line| line.kind == LineKind::NoNewline)
-                    {
-                        lines.next().map_or_else(Default::default, |line| line.raw)
-                    } else {
-                        ""
-                    };
-                    let old_side = matches!(
-                        (line.kind, reverse),
-                        (LineKind::Deletion, false) | (LineKind::Addition, true)
-                    );
-                    let selected = selected(line.row);
-                    let kind = if selected || line.kind == LineKind::Context {
-                        line.kind
-                    } else if old_side {
-                        LineKind::Context
-                    } else {
-                        skipped_new = true;
-                        continue;
-                    };
-                    old_count +=
-                        usize::from(matches!(kind, LineKind::Context | LineKind::Deletion));
-                    new_count +=
-                        usize::from(matches!(kind, LineKind::Context | LineKind::Addition));
-                    if !selected && old_side {
-                        deferred_context.push(' ');
-                        deferred_context.push_str(&line.raw[1..]);
-                        deferred_context.push_str(newline);
-                        continue;
-                    }
-                    // Retained old lines follow selected insertions in a replacement
-                    // block. A skipped insertion splits that block, fixing the next
-                    // selected insertion after those retained lines instead.
-                    if line.kind == LineKind::Context || old_side || skipped_new {
-                        body.push_str(&deferred_context);
-                        deferred_context.clear();
-                    }
-                    if line.kind == LineKind::Context {
-                        skipped_new = false;
-                    }
-                    body.push_str(line.raw);
-                    body.push_str(newline);
-                }
-                body.push_str(&deferred_context);
-
+                };
                 let mut output_line = false;
                 for line in body.lines() {
                     if line.starts_with('\\') {

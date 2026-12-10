@@ -1222,87 +1222,89 @@ impl Repository {
             diff_args.push(original);
         }
 
-        let text = if tracked.stdout.is_empty()
+        if tracked.stdout.is_empty()
             && committed.stdout.is_empty()
             && side != Some(DiffSide::Staged)
         {
-            let output = self.git_worktree(
-                &[
-                    "diff",
-                    "--no-index",
-                    "--no-color",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "--unified=3",
-                    "--output-indicator-new=+",
-                    "--output-indicator-old=-",
-                    "--output-indicator-context= ",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--",
-                    "/dev/null",
-                    relative,
-                ],
-                cancellation,
-            )?;
+            return self.untracked_diff(relative, cancellation);
+        }
 
-            if !output.status.success() && output.status.code() != Some(1) {
-                bail!(
-                    "cannot read untracked diff: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
+        let output = self.git_worktree(&diff_args, cancellation)?;
+        if output.status.success() {
+            return String::from_utf8(output.stdout)
+                .context("partial staging requires a UTF-8 patch");
+        }
 
-            String::from_utf8(output.stdout).context("partial staging requires a UTF-8 patch")?
-        } else {
-            let output = self.git_worktree(&diff_args, cancellation)?;
+        let staged = self.git_worktree(
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--ignore-submodules=all",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                relative,
+            ],
+            cancellation,
+        )?;
+        let unstaged = self.git_worktree(
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--ignore-submodules=all",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                relative,
+            ],
+            cancellation,
+        )?;
 
-            if output.status.success() {
-                String::from_utf8(output.stdout)
-                    .context("partial staging requires a UTF-8 patch")?
-            } else {
-                let staged = self.git_worktree(
-                    &[
-                        "--literal-pathspecs",
-                        "diff",
-                        "--cached",
-                        "--ignore-submodules=all",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--",
-                        relative,
-                    ],
-                    cancellation,
-                )?;
-                let unstaged = self.git_worktree(
-                    &[
-                        "--literal-pathspecs",
-                        "diff",
-                        "--ignore-submodules=all",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--",
-                        relative,
-                    ],
-                    cancellation,
-                )?;
+        if !staged.status.success() || !unstaged.status.success() {
+            bail!(
+                "cannot read git diff: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
 
-                if !staged.status.success() || !unstaged.status.success() {
-                    bail!(
-                        "cannot read git diff: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                }
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&staged.stdout),
+            String::from_utf8_lossy(&unstaged.stdout)
+        ))
+    }
 
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&staged.stdout),
-                    String::from_utf8_lossy(&unstaged.stdout)
-                )
-            }
-        };
+    fn untracked_diff(&self, relative: &str, cancellation: &impl Execution) -> Result<String> {
+        let output = self.git_worktree(
+            &[
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=3",
+                "--output-indicator-new=+",
+                "--output-indicator-old=-",
+                "--output-indicator-context= ",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                "/dev/null",
+                relative,
+            ],
+            cancellation,
+        )?;
 
-        Ok(text)
+        // --no-index exits with 1 when the paths differ.
+        if !output.status.success() && output.status.code() != Some(1) {
+            bail!(
+                "cannot read untracked diff: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+
+        String::from_utf8(output.stdout).context("partial staging requires a UTF-8 patch")
     }
 
     pub fn diff_colors(&self, cancellation: &impl Execution) -> Result<DiffColors> {
