@@ -276,7 +276,7 @@ impl zess_git::Execution for Cancellation {
             };
         }
         let omission = (args.len() != spec.args.len()).then(|| "…".into());
-        let argv = std::iter::once(&spec.program)
+        let command_line = std::iter::once(&spec.program)
             .chain(&omission)
             .chain(args)
             .map(|arg| {
@@ -293,7 +293,7 @@ impl zess_git::Execution for Cancellation {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        *command.0.lock().unwrap() = Some(argv);
+        *command.0.lock().unwrap() = Some(command_line);
         let result = self.output_with_input(spec, input);
         *command.0.lock().unwrap() = None;
         result

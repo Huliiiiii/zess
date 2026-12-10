@@ -1533,6 +1533,7 @@ fn cached_queries_leave_pending_registrations_and_other_consumers_intact() {
     }
     assert_eq!(ready_native_value(&mut services, retained)["text"], "new");
     assert_eq!(probe.count(), 5);
+    drop(observations);
 }
 
 #[test]
@@ -1706,6 +1707,8 @@ fn status_lists_changed_files_before_counting_their_lines() {
 
 #[test]
 fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_status_write() {
+    use zess_platform::WatchEventKind::{Create, ModifyData, Remove};
+
     let fixture = Fixture::new();
     git(&fixture.0, &["init", "--quiet"]);
     let path = fixture.0.join("note.txt");
@@ -1750,7 +1753,6 @@ fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_st
     services
         .observe_git_write(&mut written, Some(&["note.txt".into()]))
         .unwrap();
-    use zess_platform::WatchEventKind::{Create, ModifyData, Remove};
     let metadata = fixture.0.join(".git");
     watches.git_event(&metadata, "objects/1a/tmp_obj_created", || Create);
     watches.git_event(&metadata, "objects/1a/new_blob", || Create);
@@ -3417,12 +3419,12 @@ fn renamed_commit_files_preserve_paths_and_line_counts() {
     );
     assert_eq!(files["files"][0]["additions"], 1);
     assert_eq!(files["files"][0]["deletions"], 1);
-    let patch = services.call(
+    let commit_patch = services.call(
         "git.commit-diff",
         &json!({"commit":oid, "path":path, "original_path":original}),
     );
-    let text = patch["text"].as_str().unwrap();
-    assert_eq!(patch["path"], path);
+    let text = commit_patch["text"].as_str().unwrap();
+    assert_eq!(commit_patch["path"], path);
     assert_eq!(
         text.lines()
             .filter(|line| line.starts_with("rename "))

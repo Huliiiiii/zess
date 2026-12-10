@@ -97,6 +97,43 @@ impl Workspace {
         Ok(())
     }
 
+    fn read_index_document(
+        &self,
+        path: &Path,
+        cancellation: &Cancellation,
+    ) -> Result<IndexDocument> {
+        match self.index_document(path) {
+            Ok(true) => Ok(IndexDocument::Present(
+                self.repository()?.index_snapshot(path, cancellation)?,
+            )),
+            Ok(false) => bail!("Git comparison requires a regular file in the workspace"),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(IndexDocument::Deleted(
+                    self.repository()?
+                        .deleted_worktree_snapshot(path, cancellation)?,
+                ))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_file(&self, path: &Path, cancellation: &Cancellation) -> Result<FileRead> {
+        anyhow::ensure!(path.is_absolute(), "file read requires an absolute path");
+        let file = match self.filesystem.read_text_file(path) {
+            Ok((target, text)) => FileRead::Present { target, text },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => FileRead::Missing {
+                error: anyhow::Error::new(error).context(format!("read {}", path.display())),
+            },
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        cancellation.check()?;
+        Ok(file)
+    }
+
     fn read_comparison_file(
         &self,
         path: &Path,
@@ -143,6 +180,73 @@ impl Workspace {
         )
     }
 
+    fn read_historical_snapshot(
+        &self,
+        commit: &str,
+        path: &str,
+        cancellation: &Cancellation,
+    ) -> Result<QueryResult> {
+        let blob = match self.repository()?.blob(commit, path, cancellation)? {
+            zess_git::BlobRead::File(blob) => blob,
+            zess_git::BlobRead::Missing => {
+                return Ok(QueryResult::Unsupported {
+                    message: "This file does not exist in this commit".into(),
+                });
+            }
+            zess_git::BlobRead::UnsupportedObject => {
+                return Ok(QueryResult::Unsupported {
+                    message: "Preview unavailable for this Git object".into(),
+                });
+            }
+            zess_git::BlobRead::TooLarge => {
+                return Ok(QueryResult::Unsupported {
+                    message: "Historical file exceeds the preview size limit".into(),
+                });
+            }
+        };
+        let text = match preview_file_text(path, &blob.bytes, false) {
+            Ok(text) => text,
+            Err(message) => {
+                return Ok(QueryResult::Unsupported {
+                    message: message.into(),
+                });
+            }
+        };
+        let snapshot = zess_plugin::FileSnapshot {
+            id: zess_plugin::SnapshotId {
+                repository: blob.repository,
+                commit: blob.commit,
+                path: blob.path,
+                blob: blob.oid,
+            },
+            text: text.to_owned(),
+        };
+        cancellation.check()?;
+        Ok(QueryResult::Snapshot { snapshot })
+    }
+
+    fn worktree_status(
+        &self,
+        cancellation: &Cancellation,
+        progress: Option<&std::sync::mpsc::Sender<GitWorktreeSnapshot>>,
+    ) -> Result<QueryResult> {
+        let status = self
+            .repository()?
+            .worktree_status(cancellation, |snapshot| {
+                if let Some(progress) = progress {
+                    let _ = progress.send(snapshot.clone());
+                }
+                #[cfg(test)]
+                if let Some(hook) = &self.read_hook {
+                    hook("git.status");
+                }
+            })?;
+        Ok(QueryResult::Status {
+            snapshot: status.snapshot,
+            line_count_error: status.line_count_error,
+        })
+    }
+
     pub(crate) fn query(
         &self,
         request: &QueryRequest,
@@ -159,46 +263,15 @@ impl Workspace {
     ) -> Result<QueryResult> {
         cancellation.check()?;
         let result: Result<_> = match request {
-            QueryRequest::ReadFile { path } => {
-                anyhow::ensure!(path.is_absolute(), "file read requires an absolute path");
-                let file = match self.filesystem.read_text_file(path) {
-                    Ok((target, text)) => FileRead::Present { target, text },
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        FileRead::Missing {
-                            error: anyhow::Error::new(error)
-                                .context(format!("read {}", path.display())),
-                        }
-                    }
-                    Err(error) => {
-                        return Err(error).with_context(|| format!("read {}", path.display()));
-                    }
-                };
-                cancellation.check()?;
-                Ok(QueryResult::FileRead { file })
-            }
+            QueryRequest::ReadFile { path } => Ok(QueryResult::FileRead {
+                file: self.read_file(path, cancellation)?,
+            }),
             QueryRequest::ReadComparisonFile { path } => Ok(QueryResult::ComparisonFile(
                 self.read_comparison_file(path, cancellation)?,
             )),
-            QueryRequest::IndexDocument { path } => {
-                let document = match self.index_document(path) {
-                    Ok(true) => IndexDocument::Present(
-                        self.repository()?.index_snapshot(path, cancellation)?,
-                    ),
-                    Ok(false) => bail!("Git comparison requires a regular file in the workspace"),
-                    Err(error)
-                        if error
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-                    {
-                        IndexDocument::Deleted(
-                            self.repository()?
-                                .deleted_worktree_snapshot(path, cancellation)?,
-                        )
-                    }
-                    Err(error) => return Err(error),
-                };
-                Ok(QueryResult::IndexDocument(document))
-            }
+            QueryRequest::IndexDocument { path } => Ok(QueryResult::IndexDocument(
+                self.read_index_document(path, cancellation)?,
+            )),
             QueryRequest::StagedDocument { target } => Ok(QueryResult::StagedDocument(
                 self.repository()?.staged_diff(target, cancellation)?,
             )),
@@ -209,23 +282,7 @@ impl Workspace {
             QueryRequest::Search { pattern, start } => {
                 self.search(pattern, start.as_ref(), cancellation)
             }
-            QueryRequest::Status {} => {
-                let status = self
-                    .repository()?
-                    .worktree_status(cancellation, |snapshot| {
-                        if let Some(progress) = status_progress {
-                            let _ = progress.send(snapshot.clone());
-                        }
-                        #[cfg(test)]
-                        if let Some(hook) = &self.read_hook {
-                            hook("git.status");
-                        }
-                    })?;
-                Ok(QueryResult::Status {
-                    snapshot: status.snapshot,
-                    line_count_error: status.line_count_error,
-                })
-            }
+            QueryRequest::Status {} => self.worktree_status(cancellation, status_progress),
             QueryRequest::StatusCounts { snapshot } => {
                 let status = self
                     .repository()?
@@ -288,42 +345,7 @@ impl Workspace {
                 )?,
             }),
             QueryRequest::Blob { commit, path } => {
-                let blob = match self.repository()?.blob(commit, path, cancellation)? {
-                    zess_git::BlobRead::File(blob) => blob,
-                    zess_git::BlobRead::Missing => {
-                        return Ok(QueryResult::Unsupported {
-                            message: "This file does not exist in this commit".into(),
-                        });
-                    }
-                    zess_git::BlobRead::UnsupportedObject => {
-                        return Ok(QueryResult::Unsupported {
-                            message: "Preview unavailable for this Git object".into(),
-                        });
-                    }
-                    zess_git::BlobRead::TooLarge => {
-                        return Ok(QueryResult::Unsupported {
-                            message: "Historical file exceeds the preview size limit".into(),
-                        });
-                    }
-                };
-                let text = match preview_file_text(path, &blob.bytes, false) {
-                    Ok(text) => text,
-                    Err(message) => {
-                        return Ok(QueryResult::Unsupported {
-                            message: message.into(),
-                        });
-                    }
-                };
-                let snapshot = zess_plugin::FileSnapshot {
-                    id: zess_plugin::SnapshotId {
-                        repository: blob.repository,
-                        commit: blob.commit,
-                        path: blob.path,
-                        blob: blob.oid,
-                    },
-                    text: text.to_owned(),
-                };
-                Ok(QueryResult::Snapshot { snapshot })
+                return self.read_historical_snapshot(commit, path, cancellation);
             }
         };
         let result = result?;

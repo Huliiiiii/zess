@@ -921,37 +921,7 @@ impl<'a> Plan<'a> {
                 }
             }
             QueryKey::Filesystem(relative) => {
-                let path = if workspace.filesystem.try_exists(&workspace.root)? {
-                    workspace.path(relative.to_str().context("filesystem path is not UTF-8")?)?
-                } else {
-                    workspace.root.join(relative)
-                };
-                plan.exact(&path)?;
-                if plan
-                    .filesystem
-                    .metadata(&path)
-                    .is_ok_and(|metadata| metadata.is_dir())
-                {
-                    plan.directory(&path, false)?;
-                    let directory = plan
-                        .filesystem
-                        .canonicalize(&path)
-                        .with_context(|| format!("cannot resolve {}", path.display()))?;
-                    // require_git(false) also applies rules above the repository.
-                    let ignores = workspace.git_queries.ignore_files(&directory);
-                    for ancestor in directory.ancestors() {
-                        plan.exact(&ancestor.join(".git"))?;
-                        if Some(ancestor) == ignores.worktree.as_deref() {
-                            break;
-                        }
-                    }
-                    plan.ignore_rules(&directory, None, &ignores)?;
-                } else if let Ok(target) = plan.filesystem.canonicalize(&path)
-                    && target != path
-                    && target.starts_with(&workspace.root)
-                {
-                    plan.exact(&target)?;
-                }
+                plan.watch_filesystem(workspace, relative)?;
             }
             QueryKey::WorkspaceSearch
             | QueryKey::GitIndexDocument(_)
@@ -971,40 +941,10 @@ impl<'a> Plan<'a> {
                 source: DiffSource::Changes { .. },
                 ..
             } => {
-                let metadata = zess_git::metadata_directories_with_file_system(
-                    &workspace.root,
-                    workspace.filesystem.as_ref(),
-                )?;
-                for directory in &metadata {
-                    plan.exact(directory)?;
-                    if plan
-                        .filesystem
-                        .metadata(directory)
-                        .is_ok_and(|metadata| metadata.is_dir())
-                    {
-                        plan.directory(directory, true)?;
-                    }
-                }
-                plan.metadata = metadata;
-                let mut repository = None;
-                for ancestor in workspace.root.ancestors() {
-                    let marker = ancestor.join(".git");
-                    plan.exact(&marker)?;
-                    if plan.filesystem.metadata(&marker).is_ok() {
-                        repository = Some(ancestor);
-                        break;
-                    }
-                }
+                let repository = plan.watch_git_repository(&workspace.root)?;
                 match key {
                     QueryKey::GitStatus | QueryKey::GitDecorations => {
-                        plan.exact(&workspace.root)?;
-                        if workspace
-                            .filesystem
-                            .metadata(&workspace.root)
-                            .is_ok_and(|metadata| metadata.is_dir())
-                        {
-                            plan.directory(&workspace.root, true)?;
-                        }
+                        plan.exact_and_tree(&workspace.root)?;
                         if let Some(repository) = repository {
                             let ignores = workspace.git_queries.ignore_files(&workspace.root);
                             plan.ignore_rules(&workspace.root, Some(repository), &ignores)?;
@@ -1013,25 +953,11 @@ impl<'a> Plan<'a> {
                     QueryKey::GitDiff { path, original } => {
                         let path =
                             workspace.path(path.to_str().context("Git path is not UTF-8")?)?;
-                        plan.exact(&path)?;
-                        if plan
-                            .filesystem
-                            .metadata(&path)
-                            .is_ok_and(|metadata| metadata.is_dir())
-                        {
-                            plan.directory(&path, true)?;
-                        }
+                        plan.exact_and_tree(&path)?;
                         if let Some(original) = original {
                             let original = workspace
                                 .path(original.to_str().context("Git path is not UTF-8")?)?;
-                            plan.exact(&original)?;
-                            if plan
-                                .filesystem
-                                .metadata(&original)
-                                .is_ok_and(|metadata| metadata.is_dir())
-                            {
-                                plan.directory(&original, true)?;
-                            }
+                            plan.exact_and_tree(&original)?;
                         }
                     }
                     QueryKey::GitDiffFiles { files, .. } => {
@@ -1066,6 +992,69 @@ impl<'a> Plan<'a> {
             }
         }
         Ok(plan)
+    }
+
+    fn watch_filesystem(&mut self, workspace: &Workspace, relative: &Path) -> Result<()> {
+        let path = if self.filesystem.try_exists(&workspace.root)? {
+            workspace.path(relative.to_str().context("filesystem path is not UTF-8")?)?
+        } else {
+            workspace.root.join(relative)
+        };
+        self.exact(&path)?;
+        if self
+            .filesystem
+            .metadata(&path)
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            self.directory(&path, false)?;
+            let directory = self
+                .filesystem
+                .canonicalize(&path)
+                .with_context(|| format!("cannot resolve {}", path.display()))?;
+            // require_git(false) also applies rules above the repository.
+            let ignores = workspace.git_queries.ignore_files(&directory);
+            for ancestor in directory.ancestors() {
+                self.exact(&ancestor.join(".git"))?;
+                if Some(ancestor) == ignores.worktree.as_deref() {
+                    break;
+                }
+            }
+            self.ignore_rules(&directory, None, &ignores)?;
+        } else if let Ok(target) = self.filesystem.canonicalize(&path)
+            && target != path
+            && target.starts_with(&workspace.root)
+        {
+            self.exact(&target)?;
+        }
+        Ok(())
+    }
+
+    fn watch_git_repository<'root>(&mut self, root: &'root Path) -> Result<Option<&'root Path>> {
+        let metadata = zess_git::metadata_directories_with_file_system(root, self.filesystem)?;
+        for directory in &metadata {
+            self.exact_and_tree(directory)?;
+        }
+        self.metadata = metadata;
+        for ancestor in root.ancestors() {
+            let marker = ancestor.join(".git");
+            self.exact(&marker)?;
+            if self.filesystem.metadata(&marker).is_ok() {
+                return Ok(Some(ancestor));
+            }
+        }
+        Ok(None)
+    }
+
+    fn exact_and_tree(&mut self, path: &Path) -> Result<()> {
+        self.exact(path)?;
+        if self
+            .filesystem
+            .metadata(path)
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            self.directory(path, true)?;
+        }
+        Ok(())
     }
 
     fn directory(&mut self, path: &Path, recursive: bool) -> Result<()> {
