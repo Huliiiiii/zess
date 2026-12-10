@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
+    process::ChildStdin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -44,6 +45,34 @@ fn signal_activity(wake: &Mutex<Option<Arc<WakeSignal>>>) {
     }
 }
 
+fn write_ssh_input(
+    stdin: &mut ChildStdin,
+    outgoing_rx: Receiver<Outgoing>,
+    wake: &Mutex<Option<Arc<WakeSignal>>>,
+) {
+    while let Ok(message) = outgoing_rx.recv() {
+        signal_activity(wake);
+        let result = match message {
+            Outgoing::Bytes(bytes) => stdin.write_all(&bytes),
+            Outgoing::Flush(response) => {
+                let result = stdin.flush();
+                let failed = result.is_err();
+                let _ = response.send(result);
+                signal_activity(wake);
+                if failed {
+                    break;
+                }
+                continue;
+            }
+        };
+        if result.is_err() {
+            break;
+        }
+    }
+    drop(outgoing_rx);
+    signal_activity(wake);
+}
+
 impl SshConnection {
     pub fn new(process: OwnedProcess) -> anyhow::Result<Self> {
         Self::with_cancellation(process, None, None)
@@ -63,29 +92,7 @@ impl SshConnection {
         let writer_wake = wake.clone();
         let writer = thread::Builder::new()
             .name("zess-ssh-writer".into())
-            .spawn(move || {
-                while let Ok(message) = outgoing_rx.recv() {
-                    signal_activity(&writer_wake);
-                    let result = match message {
-                        Outgoing::Bytes(bytes) => stdin.write_all(&bytes),
-                        Outgoing::Flush(response) => {
-                            let result = stdin.flush();
-                            let failed = result.is_err();
-                            let _ = response.send(result);
-                            signal_activity(&writer_wake);
-                            if failed {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    if result.is_err() {
-                        break;
-                    }
-                }
-                drop(outgoing_rx);
-                signal_activity(&writer_wake);
-            })?;
+            .spawn(move || write_ssh_input(&mut stdin, outgoing_rx, &writer_wake))?;
         let reader_wake = wake.clone();
         let reader = match thread::Builder::new()
             .name("zess-ssh-reader".into())

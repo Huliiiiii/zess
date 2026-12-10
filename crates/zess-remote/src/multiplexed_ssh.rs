@@ -140,6 +140,22 @@ enum BootstrapReply {
     Legacy(ServerMessage),
 }
 
+fn exchange_bootstrap_hello(
+    reader: &mut BufReader<impl Read>,
+    writer: &mut impl Write,
+) -> Result<BootstrapReply> {
+    framing::write(
+        writer,
+        &ClientMessage::Hello {
+            version: VersionInfo::new(zess_build::version()),
+        },
+    )?;
+    writer.flush()?;
+    let frame = framing::read(reader, HELLO_LIMIT)?
+        .context("SSH closed before the remote multiplexing proxy was ready")?;
+    framing::decode(&frame).context("invalid SSH multiplexing proxy greeting")
+}
+
 pub fn open_server_mux(
     reader: impl Read + Send + 'static,
     mut writer: impl Write + Send + 'static,
@@ -262,21 +278,9 @@ impl SshMux {
             let hello_worker = thread::Builder::new()
                 .name("zess-ssh-mux-hello".into())
                 .spawn(move || {
-                    let result = (|| -> Result<_> {
-                        let mut reader = BufReader::new(reader);
-                        framing::write(
-                            &mut writer,
-                            &ClientMessage::Hello {
-                                version: VersionInfo::new(zess_build::version()),
-                            },
-                        )?;
-                        writer.flush()?;
-                        let frame = framing::read(&mut reader, HELLO_LIMIT)?
-                            .context("SSH closed before the remote multiplexing proxy was ready")?;
-                        let reply: BootstrapReply = framing::decode(&frame)
-                            .context("invalid SSH multiplexing proxy greeting")?;
-                        Ok((reader, writer, reply))
-                    })();
+                    let mut reader = BufReader::new(reader);
+                    let result = exchange_bootstrap_hello(&mut reader, &mut writer)
+                        .map(|reply| (reader, writer, reply));
                     let _ = send.send(result);
                 })
                 .map_err(ConnectionError::retryable)?;

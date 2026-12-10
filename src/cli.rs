@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use zess_ipc::SocketPath;
@@ -222,6 +222,47 @@ pub(super) enum Command {
     Editor(EditorArgs),
 }
 
+fn merge_ssh_address(
+    address: &str,
+    workspace: Option<&Path>,
+    ssh_host: &mut Option<String>,
+    ssh_options: &mut SshOptions,
+    remote_workspace: &mut Option<String>,
+) -> Result<()> {
+    let address = remote::SshAddress::parse(address)?;
+    if ssh_host.as_deref().is_some_and(|host| host != address.host)
+        || ssh_options
+            .user
+            .as_deref()
+            .zip(address.user)
+            .is_some_and(|(explicit, parsed)| explicit != parsed)
+        || ssh_options
+            .port
+            .zip(address.port)
+            .is_some_and(|(explicit, parsed)| explicit != parsed)
+    {
+        bail!("SSH address conflicts with explicit SSH options");
+    }
+    if remote_workspace
+        .as_deref()
+        .is_some_and(|path| path != address.workspace)
+        || workspace.is_some_and(|path| path.to_str() != Some(address.workspace))
+    {
+        bail!("SSH address conflicts with the specified workspace");
+    }
+    *ssh_host = Some(address.host.to_owned());
+    if ssh_options.user.is_none() {
+        ssh_options.user = address.user.map(str::to_owned);
+    }
+    ssh_options.port = ssh_options.port.or(address.port);
+    *remote_workspace = Some(address.workspace.to_owned());
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The parser consumes mode switches and their arguments from one token stream before validating the options for the resulting command."
+)]
 pub(super) fn parse(initial: Vec<String>) -> Result<Command> {
     match initial.first().map(String::as_str) {
         Some(zess_terminal::CLIPBOARD_HELPER_ARG) => {
@@ -392,33 +433,13 @@ pub(super) fn parse(initial: Vec<String>) -> Result<Command> {
     }
 
     if let Some(address) = ssh_address.as_deref() {
-        let address = remote::SshAddress::parse(address)?;
-        if ssh_host.as_deref().is_some_and(|host| host != address.host)
-            || ssh_options
-                .user
-                .as_deref()
-                .zip(address.user)
-                .is_some_and(|(explicit, parsed)| explicit != parsed)
-            || ssh_options
-                .port
-                .zip(address.port)
-                .is_some_and(|(explicit, parsed)| explicit != parsed)
-        {
-            bail!("SSH address conflicts with explicit SSH options");
-        }
-        if remote_workspace
-            .as_deref()
-            .is_some_and(|path| path != address.workspace)
-            || workspace
-                .as_ref()
-                .is_some_and(|path| path.to_str() != Some(address.workspace))
-        {
-            bail!("SSH address conflicts with the specified workspace");
-        }
-        ssh_host = Some(address.host.to_owned());
-        ssh_options.user = ssh_options.user.or_else(|| address.user.map(str::to_owned));
-        ssh_options.port = ssh_options.port.or(address.port);
-        remote_workspace = Some(address.workspace.to_owned());
+        merge_ssh_address(
+            address,
+            workspace.as_deref(),
+            &mut ssh_host,
+            &mut ssh_options,
+            &mut remote_workspace,
+        )?;
     }
     if connect_by_id && session_id.is_none() && !files.is_empty() {
         session_id = Some(remote::path_string(&files.remove(0))?);

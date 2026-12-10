@@ -10,6 +10,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde::{Deserialize, Serialize};
 use zess_error::{ErrorReport, SharedError};
 use zess_ipc::{
@@ -329,6 +331,15 @@ impl Read for CancellableInput<'_> {
 
 struct ConsolePrompt;
 
+struct RawMode;
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        eprintln!();
+    }
+}
+
 impl SshPromptHandler for ConsolePrompt {
     fn authenticate(
         &self,
@@ -378,17 +389,6 @@ impl SshPromptHandler for ConsolePrompt {
         if !can_prompt {
             eprintln!("{}", prompt.message);
             return Ok(None);
-        }
-
-        use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-        use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-
-        struct RawMode;
-        impl Drop for RawMode {
-            fn drop(&mut self) {
-                let _ = disable_raw_mode();
-                eprintln!();
-            }
         }
 
         eprint!("{}", prompt.message);
