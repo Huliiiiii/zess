@@ -134,9 +134,10 @@ impl TextBuffer {
                 u32::try_from(token_start).ok()?,
                 u32::try_from(token_end).ok()?,
             );
-            let starts_comment = std::iter::successors(node, |node| node.parent()).any(|node| {
-                node.start_byte() as usize == token_start && node.kind().contains("comment")
-            });
+            let starts_comment = std::iter::successors(node, helix_core::tree_sitter::Node::parent)
+                .any(|node| {
+                    node.start_byte() as usize == token_start && node.kind().contains("comment")
+                });
             if !starts_comment {
                 return None;
             }
@@ -662,6 +663,10 @@ impl TextBuffer {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The dispatch keeps each command next to the count, register, and text effect it consumes or produces."
+    )]
     fn apply_command(
         &mut self,
         id: u64,
@@ -852,6 +857,10 @@ impl TextBuffer {
         Ok(effect)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The command shares one view state while it records insert events, consumes counts and registers, and updates the mode and revision after execution."
+    )]
     pub fn execute_with_vertical_distance(
         &mut self,
         id: u64,
@@ -1051,6 +1060,44 @@ impl TextBuffer {
         self.execute(id, command)
     }
 
+    fn insert_surround(&mut self, id: u64, open: &str, close: &str) {
+        let selection = &self.views[&id].selection;
+        let mut changes = Vec::new();
+        let mut ranges = SmallVec::new();
+        let mut offset = 0;
+        let inserted = open.chars().count() + close.chars().count();
+        for range in selection {
+            changes.push((range.from(), range.from(), Some(open.into())));
+            changes.push((range.to(), range.to(), Some(close.into())));
+            ranges.push(
+                Range::new(range.from() + offset, range.to() + offset + inserted)
+                    .with_direction(range.direction()),
+            );
+            offset += inserted;
+        }
+        let transaction = Transaction::change(&self.rope, changes.into_iter());
+        let selection = Selection::new(ranges, selection.primary_index());
+        self.apply(id, transaction, Some(selection));
+    }
+
+    fn replace_surround(&mut self, id: u64, positions: &[usize], delimiter: char) {
+        let (open, close) = helix_core::match_brackets::get_pair(delimiter);
+        let mut changes = positions
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|pair| [(pair[0], open), (pair[1], close)])
+            .collect::<Vec<_>>();
+        changes.sort_unstable_by_key(|(pos, _)| *pos);
+        let transaction = Transaction::change(
+            &self.rope,
+            changes
+                .into_iter()
+                .map(|(pos, ch)| (pos, pos + 1, Some(ch.to_string().into()))),
+        );
+        self.apply(id, transaction, None);
+    }
+
     fn apply_pending_input(
         &mut self,
         id: u64,
@@ -1074,26 +1121,7 @@ impl TextBuffer {
                     let (open, close) = helix_core::match_brackets::get_pair(character.unwrap());
                     (open.to_string(), close.to_string())
                 };
-                let selection = self.views[&id].selection.clone();
-                let mut changes = Vec::new();
-                let mut ranges = SmallVec::new();
-                let mut offset = 0;
-                let inserted = open.chars().count() + close.chars().count();
-                for range in &selection {
-                    changes.push((range.from(), range.from(), Some(open.as_str().into())));
-                    changes.push((range.to(), range.to(), Some(close.as_str().into())));
-                    ranges.push(
-                        Range::new(range.from() + offset, range.to() + offset + inserted)
-                            .with_direction(range.direction()),
-                    );
-                    offset += inserted;
-                }
-                let transaction = Transaction::change(&self.rope, changes.into_iter());
-                self.apply(
-                    id,
-                    transaction,
-                    Some(Selection::new(ranges, selection.primary_index())),
-                );
+                self.insert_surround(id, &open, &close);
                 self.views.get_mut(&id).unwrap().mode = TextMode::Normal;
             }
             PendingInput::SurroundReplace | PendingInput::SurroundDelete if character.is_some() => {
@@ -1122,21 +1150,7 @@ impl TextBuffer {
                 }
             }
             PendingInput::SurroundReplaceWith(positions) if character.is_some() => {
-                let (open, close) = helix_core::match_brackets::get_pair(character.unwrap());
-                let mut changes = positions
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .flat_map(|pair| [(pair[0], open), (pair[1], close)])
-                    .collect::<Vec<_>>();
-                changes.sort_unstable_by_key(|(pos, _)| *pos);
-                let transaction = Transaction::change(
-                    &self.rope,
-                    changes
-                        .into_iter()
-                        .map(|(pos, ch)| (pos, pos + 1, Some(ch.to_string().into()))),
-                );
-                self.apply(id, transaction, None);
+                self.replace_surround(id, &positions, character.unwrap());
                 self.views.get_mut(&id).unwrap().mode = TextMode::Normal;
             }
             PendingInput::TextObject(object) => {
