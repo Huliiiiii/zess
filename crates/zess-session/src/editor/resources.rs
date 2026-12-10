@@ -34,6 +34,10 @@ enum WorktreeSource {
     },
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The pending file read owns the index baseline and file watch until they can be passed directly to the document-opening path."
+)]
 enum WorktreeRead {
     Index,
     File {
@@ -42,6 +46,10 @@ enum WorktreeRead {
     },
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each page has one pending source navigation, which carries its worktree read state inline between the index and file queries."
+)]
 enum PendingSourceTarget {
     Commit {
         fullscreen: bool,
@@ -102,9 +110,62 @@ struct FileGitPublication {
     previous: Option<Arc<zess_git::GitWorktreeSnapshot>>,
 }
 
+impl FileGitPublication {
+    fn update(
+        &mut self,
+        services: &NativeServices,
+        snapshot: &Arc<zess_git::GitWorktreeSnapshot>,
+    ) -> Option<zess_git::GitWorktreeUpdate> {
+        if self.previous.as_ref().is_some_and(|previous| {
+            (previous.scan, previous.line_counts) == (snapshot.scan, snapshot.line_counts)
+        }) {
+            return None;
+        }
+        let update = self
+            .previous
+            .as_ref()
+            .and_then(|previous| services.git_worktree_delta(snapshot, previous))
+            .map_or_else(
+                || zess_git::GitWorktreeUpdate::Snapshot((**snapshot).clone()),
+                zess_git::GitWorktreeUpdate::Delta,
+            );
+        self.previous = Some(Arc::clone(snapshot));
+        Some(update)
+    }
+}
+
 impl Subscription {
     fn effective_options(&self, runtime: &ScriptRuntime) -> Value {
         runtime.view_options_with_overrides(self.source.kind.as_str(), Some(&self.options))
+    }
+
+    fn reconcile_output_selection(&mut self, input: &PluginInput, output: &mut PluginOutput) {
+        let waiting_for_rows = output.workspace_files.is_none()
+            && output
+                .display
+                .as_ref()
+                .is_some_and(|display| display.loading && display.rows.is_empty());
+        if !waiting_for_rows || self.input.selection.primary.is_none() {
+            if let Some(selection) = &output.selection {
+                self.input.selection.clone_from(selection);
+            }
+            if let Some(display) = &output.display
+                && output.workspace_files.is_none()
+            {
+                self.input.selection.reconcile(&display.rows);
+                if self.input.selection != *input.view_selection() || output.selection.is_some() {
+                    output.selection = Some(self.input.selection.clone());
+                }
+            }
+        } else {
+            output.selection = None;
+        }
+        if self.input.selection.primary != input.view_selection().primary
+            && self.source.kind.as_str() != "git-sidebar"
+        {
+            self.source_navigation
+                .take_if(|pending| matches!(pending, SourceNavigation::Reading(_)));
+        }
     }
 
     fn metadata(&self, runtime: &ScriptRuntime, options: Value) -> PageMetadata {
@@ -129,6 +190,27 @@ impl ResourcePublication {
             update,
             replaceable: false,
         }
+    }
+
+    fn git_worktree(
+        subscription_id: u64,
+        generation: u64,
+        update: zess_git::GitWorktreeUpdate,
+    ) -> Self {
+        Self::ordered(ResourceUpdate {
+            subscription_id,
+            generation,
+            kind: ResourceUpdateKind::Page,
+            document_scoped: false,
+            cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+            metadata: None,
+            patch_revision: None,
+            document: None,
+            output: PluginOutput {
+                git_worktree: Some(update),
+                ..PluginOutput::default()
+            },
+        })
     }
 }
 
@@ -502,6 +584,10 @@ impl Session {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Opening a resource preserves the model identity across restoration and cloning, then registers the active subscription with the corresponding selection."
+    )]
     fn open_resource(
         &mut self,
         id: u64,
@@ -654,32 +740,7 @@ impl Session {
                     .contains(&page.buffer),
             );
         }
-        let waiting_for_rows = output.workspace_files.is_none()
-            && output
-                .display
-                .as_ref()
-                .is_some_and(|display| display.loading && display.rows.is_empty());
-        if !waiting_for_rows || page.input.selection.primary.is_none() {
-            if let Some(selection) = &output.selection {
-                page.input.selection.clone_from(selection);
-            }
-            if let Some(display) = &output.display
-                && output.workspace_files.is_none()
-            {
-                page.input.selection.reconcile(&display.rows);
-                if page.input.selection != *input.view_selection() || output.selection.is_some() {
-                    output.selection = Some(page.input.selection.clone());
-                }
-            }
-        } else {
-            output.selection = None;
-        }
-        if page.input.selection.primary != input.view_selection().primary
-            && page.source.kind.as_str() != "git-sidebar"
-        {
-            page.source_navigation
-                .take_if(|pending| matches!(pending, SourceNavigation::Reading(_)));
-        }
+        page.reconcile_output_selection(&input, &mut output);
         if let Some(watches) = output.watches.take() {
             Self::observe_queries(&mut self.services.borrow_mut(), &mut page.watches, watches)?;
         }
@@ -754,6 +815,10 @@ impl Session {
         self.dispatch_page_event(id, event, argument, None, None, ResourceDispatch::Ordered)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The dispatch ties plugin output to its initiating page and command, retaining operation completions even if applying the page output fails."
+    )]
     fn dispatch_page_event(
         &mut self,
         id: u64,
@@ -884,12 +949,7 @@ impl Session {
         let mut update = match self.page_output(id, input, output) {
             Ok(update) => update,
             Err(error) => {
-                for completion in &mut completed {
-                    completion.result = zess_plugin::OperationResult::Failed {
-                        error: zess_error::ErrorReport::capture(&error),
-                    };
-                }
-                self.complete_operations(completed);
+                self.fail_completed_operations(completed, &error);
                 return Err(error);
             }
         };
@@ -982,38 +1042,7 @@ impl Session {
                     page.source.kind.as_str() == kind,
                     "command requires a {kind} buffer"
                 );
-                if matches!(event.as_str(), "left" | "right" | "toggle")
-                    && self.scripts.as_ref().is_some_and(|runtime| {
-                        runtime.page_cache_policy(kind.as_str()).uses_file_tree()
-                    })
-                {
-                    let page = self
-                        .client_state
-                        .resources
-                        .active
-                        .get_mut(&subscription_id)
-                        .unwrap();
-                    page.input.generation = page.input.generation.max(input.generation);
-                }
-                let result = self.dispatch_page_event(
-                    subscription_id,
-                    &event,
-                    argument,
-                    Some(input),
-                    None,
-                    ResourceDispatch::Ordered,
-                );
-                let current = &mut self
-                    .client_state
-                    .resources
-                    .active
-                    .get_mut(&subscription_id)
-                    .unwrap()
-                    .input;
-                if current.generation == input.generation {
-                    current.register = None;
-                }
-                result
+                self.dispatch_page_buffer_event(subscription_id, input, &kind, &event, argument)
             }
             HostRequest::Action { name, .. } if matches!(name.as_str(), "write" | "write-quit") => {
                 self.dispatch_page(subscription_id, "save", Value::Null)?;
@@ -1098,6 +1127,225 @@ impl Session {
         }
     }
 
+    fn dispatch_page_buffer_event(
+        &mut self,
+        subscription_id: u64,
+        input: &PageCommandInput,
+        kind: &str,
+        event: &str,
+        argument: Value,
+    ) -> Result<()> {
+        if matches!(event, "left" | "right" | "toggle")
+            && self
+                .scripts
+                .as_ref()
+                .is_some_and(|runtime| runtime.page_cache_policy(kind).uses_file_tree())
+        {
+            let page = self
+                .client_state
+                .resources
+                .active
+                .get_mut(&subscription_id)
+                .unwrap();
+            page.input.generation = page.input.generation.max(input.generation);
+        }
+        let result = self.dispatch_page_event(
+            subscription_id,
+            event,
+            argument,
+            Some(input),
+            None,
+            ResourceDispatch::Ordered,
+        );
+        let current = &mut self
+            .client_state
+            .resources
+            .active
+            .get_mut(&subscription_id)
+            .unwrap()
+            .input;
+        if current.generation == input.generation {
+            current.register = None;
+        }
+        result
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The event router applies generation and navigation supersession before opening a source or dispatching the event to its registered page."
+    )]
+    fn update_resource(&mut self, subscription_id: u64, input: PageInput, event: ResourceEvent) {
+        let Some(page) = self.client_state.resources.active.get_mut(&subscription_id) else {
+            return;
+        };
+        if input.generation < page.input.generation {
+            return;
+        }
+        let generation = input.generation;
+        let symbol = match &event {
+            ResourceEvent::OpenGitSymbol { source, .. } => Some(*source),
+            _ => None,
+        };
+        let discarded_symbol = if event.supersedes_source_navigation()
+            && (page.source.kind.as_str() != "git-sidebar"
+                || matches!(
+                    event,
+                    ResourceEvent::OpenGitComparison { .. } | ResourceEvent::OpenGitSymbol { .. }
+                )) {
+            page.source_navigation
+                .take()
+                .and_then(SourceNavigation::temporary_document)
+        } else {
+            None
+        };
+        if matches!(event, ResourceEvent::Register) {
+            page.input.generation = generation;
+            page.input.register = input.register;
+        } else {
+            page.input = input.map_mode(|name| self.identities.intern_mode(&name));
+        }
+        if let Some(buffer_id) = discarded_symbol {
+            let _ = self.close_page_document(buffer_id, false);
+        }
+        let (name, argument, prompt_query) = match event {
+            ResourceEvent::Register => return,
+            ResourceEvent::OpenSource {
+                path,
+                line,
+                fullscreen,
+            } => {
+                let result = self.open_page_worktree_source(
+                    &path,
+                    line,
+                    if fullscreen {
+                        SnapshotPresentation::Fullscreen
+                    } else {
+                        SnapshotPresentation::Editor
+                    },
+                );
+                self.publish_source_navigation(subscription_id, generation, result);
+                return;
+            }
+            ResourceEvent::CommitSource {
+                commit,
+                path,
+                line,
+                fullscreen,
+            } => {
+                let result = self
+                    .services
+                    .borrow_mut()
+                    .start_query(zess_services::QueryRequest::Blob { commit, path })
+                    .map(|task| PendingSource {
+                        task,
+                        generation,
+                        line,
+                        target: PendingSourceTarget::Commit { fullscreen },
+                    });
+                self.queue_page_source_read(subscription_id, generation, result);
+                return;
+            }
+            ResourceEvent::OpenLiveDiff { path, line } => {
+                let result = self.start_page_live_diff(&path, line, generation);
+                self.queue_page_source_read(subscription_id, generation, result);
+                return;
+            }
+            ResourceEvent::OpenGitComparison { side, target }
+            | ResourceEvent::OpenGitSymbol { side, target, .. } => {
+                self.queue_page_comparison(subscription_id, generation, side, target, symbol);
+                return;
+            }
+
+            ResourceEvent::Select { navigation } => (
+                "select",
+                json!(SelectionChange {
+                    navigation: Some(navigation)
+                })
+                .into(),
+                None,
+            ),
+            ResourceEvent::FileDirectories { paths } => (
+                "file_directories",
+                PluginArgument::Resource(zess_plugin::ResourceArgument::FileDirectories(paths)),
+                None,
+            ),
+            ResourceEvent::MiniBufferChanged {
+                purpose,
+                text,
+                query_kind,
+            } => (
+                "minibuffer_changed",
+                json!({"purpose": purpose, "text": text}).into(),
+                Some(page_query(query_kind, text)),
+            ),
+            ResourceEvent::FilterChanged => ("filter_changed", Value::Null.into(), None),
+            ResourceEvent::SearchNextPage { start } => (
+                "next-page",
+                PluginArgument::Resource(zess_plugin::ResourceArgument::SearchNextPage(start)),
+                None,
+            ),
+            ResourceEvent::ModeChanged => ("mode_changed", Value::Null.into(), None),
+            ResourceEvent::Resize => ("render", Value::Null.into(), None),
+            ResourceEvent::Refresh => ("refresh", Value::Null.into(), None),
+        };
+        if let Err(error) = self.dispatch_page_event(
+            subscription_id,
+            name,
+            argument,
+            None,
+            prompt_query,
+            ResourceDispatch::Ordered,
+        ) {
+            self.client_state
+                .resources
+                .publish_error(subscription_id, generation, &error);
+        }
+    }
+
+    fn queue_page_source_read(
+        &mut self,
+        subscription_id: u64,
+        generation: u64,
+        result: Result<PendingSource>,
+    ) {
+        match result {
+            Ok(pending) => {
+                self.client_state
+                    .resources
+                    .active
+                    .get_mut(&subscription_id)
+                    .unwrap()
+                    .source_navigation = Some(SourceNavigation::Reading(pending));
+            }
+            Err(error) => self.publish_source_navigation(subscription_id, generation, Err(error)),
+        }
+    }
+
+    fn queue_page_comparison(
+        &mut self,
+        subscription_id: u64,
+        generation: u64,
+        side: zess_git::DiffSide,
+        target: zess_git::DiffTarget,
+        symbol: Option<SymbolSourceFingerprint>,
+    ) {
+        let result = self.start_git_comparison(side, target, generation, symbol);
+        match result {
+            Ok(pending) => {
+                let page = self
+                    .client_state
+                    .resources
+                    .active
+                    .get_mut(&subscription_id)
+                    .unwrap();
+                page.source_navigation = Some(SourceNavigation::Reading(pending));
+            }
+            Err(error) => {
+                self.publish_git_comparison(subscription_id, generation, None, Err(error));
+            }
+        }
+    }
+
     pub(crate) fn handle_resource(&mut self, request: ResourceRequest) {
         let (id, generation, result) = match request {
             ResourceRequest::GitWorktree { subscription_id } => {
@@ -1107,22 +1355,11 @@ impl Session {
                     self.client_state
                         .resources
                         .updates
-                        .push(ResourcePublication::ordered(ResourceUpdate {
+                        .push(ResourcePublication::git_worktree(
                             subscription_id,
-                            generation: page.input.generation,
-                            kind: ResourceUpdateKind::Page,
-                            document_scoped: false,
-                            cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                            metadata: None,
-                            patch_revision: None,
-                            document: None,
-                            output: PluginOutput {
-                                git_worktree: Some(zess_git::GitWorktreeUpdate::Snapshot(
-                                    (**snapshot).clone(),
-                                )),
-                                ..PluginOutput::default()
-                            },
-                        }));
+                            page.input.generation,
+                            zess_git::GitWorktreeUpdate::Snapshot((**snapshot).clone()),
+                        ));
                 }
                 return;
             }
@@ -1154,182 +1391,8 @@ impl Session {
                 event,
                 input,
             } => {
-                let Some(page) = self.client_state.resources.active.get_mut(&subscription_id)
-                else {
-                    return;
-                };
-                if input.generation < page.input.generation {
-                    return;
-                }
-                let generation = input.generation;
-                let symbol = match &event {
-                    ResourceEvent::OpenGitSymbol { source, .. } => Some(*source),
-                    _ => None,
-                };
-                let discarded_symbol = if event.supersedes_source_navigation()
-                    && (page.source.kind.as_str() != "git-sidebar"
-                        || matches!(
-                            event,
-                            ResourceEvent::OpenGitComparison { .. }
-                                | ResourceEvent::OpenGitSymbol { .. }
-                        )) {
-                    page.source_navigation
-                        .take()
-                        .and_then(SourceNavigation::temporary_document)
-                } else {
-                    None
-                };
-                if matches!(event, ResourceEvent::Register) {
-                    page.input.generation = generation;
-                    page.input.register = input.register;
-                } else {
-                    page.input = input.map_mode(|name| self.identities.intern_mode(&name));
-                }
-                if let Some(buffer_id) = discarded_symbol {
-                    let _ = self.close_page_document(buffer_id, false);
-                }
-                let (name, argument, prompt_query) = match event {
-                    ResourceEvent::Register => return,
-                    ResourceEvent::OpenSource {
-                        path,
-                        line,
-                        fullscreen,
-                    } => {
-                        let result = self.open_page_worktree_source(
-                            &path,
-                            line,
-                            if fullscreen {
-                                SnapshotPresentation::Fullscreen
-                            } else {
-                                SnapshotPresentation::Editor
-                            },
-                        );
-                        self.publish_source_navigation(subscription_id, generation, result);
-                        return;
-                    }
-                    ResourceEvent::CommitSource {
-                        commit,
-                        path,
-                        line,
-                        fullscreen,
-                    } => {
-                        let result = self
-                            .services
-                            .borrow_mut()
-                            .start_query(zess_services::QueryRequest::Blob { commit, path });
-                        match result {
-                            Ok(task) => {
-                                self.client_state
-                                    .resources
-                                    .active
-                                    .get_mut(&subscription_id)
-                                    .unwrap()
-                                    .source_navigation =
-                                    Some(SourceNavigation::Reading(PendingSource {
-                                        task,
-                                        generation,
-                                        line,
-                                        target: PendingSourceTarget::Commit { fullscreen },
-                                    }));
-                            }
-                            Err(error) => self.publish_source_navigation(
-                                subscription_id,
-                                generation,
-                                Err(error),
-                            ),
-                        }
-                        return;
-                    }
-                    ResourceEvent::OpenLiveDiff { path, line } => {
-                        let result = self.start_page_live_diff(&path, line, generation);
-                        match result {
-                            Ok(pending) => {
-                                self.client_state
-                                    .resources
-                                    .active
-                                    .get_mut(&subscription_id)
-                                    .unwrap()
-                                    .source_navigation = Some(SourceNavigation::Reading(pending));
-                            }
-                            Err(error) => self.publish_source_navigation(
-                                subscription_id,
-                                generation,
-                                Err(error),
-                            ),
-                        }
-                        return;
-                    }
-                    ResourceEvent::OpenGitComparison { side, target }
-                    | ResourceEvent::OpenGitSymbol { side, target, .. } => {
-                        let result = self.start_git_comparison(side, target, generation, symbol);
-                        match result {
-                            Ok(pending) => {
-                                let page = self
-                                    .client_state
-                                    .resources
-                                    .active
-                                    .get_mut(&subscription_id)
-                                    .unwrap();
-                                page.source_navigation = Some(SourceNavigation::Reading(pending));
-                            }
-                            Err(error) => self.publish_git_comparison(
-                                subscription_id,
-                                generation,
-                                None,
-                                Err(error),
-                            ),
-                        }
-                        return;
-                    }
-
-                    ResourceEvent::Select { navigation } => (
-                        "select",
-                        json!(SelectionChange {
-                            navigation: Some(navigation)
-                        })
-                        .into(),
-                        None,
-                    ),
-                    ResourceEvent::FileDirectories { paths } => (
-                        "file_directories",
-                        PluginArgument::Resource(zess_plugin::ResourceArgument::FileDirectories(
-                            paths,
-                        )),
-                        None,
-                    ),
-                    ResourceEvent::MiniBufferChanged {
-                        purpose,
-                        text,
-                        query_kind,
-                    } => (
-                        "minibuffer_changed",
-                        json!({"purpose": purpose, "text": text}).into(),
-                        Some(page_query(query_kind, text)),
-                    ),
-                    ResourceEvent::FilterChanged => ("filter_changed", Value::Null.into(), None),
-                    ResourceEvent::SearchNextPage { start } => (
-                        "next-page",
-                        PluginArgument::Resource(zess_plugin::ResourceArgument::SearchNextPage(
-                            start,
-                        )),
-                        None,
-                    ),
-                    ResourceEvent::ModeChanged => ("mode_changed", Value::Null.into(), None),
-                    ResourceEvent::Resize => ("render", Value::Null.into(), None),
-                    ResourceEvent::Refresh => ("refresh", Value::Null.into(), None),
-                };
-                (
-                    subscription_id,
-                    generation,
-                    self.dispatch_page_event(
-                        subscription_id,
-                        name,
-                        argument,
-                        None,
-                        prompt_query,
-                        ResourceDispatch::Ordered,
-                    ),
-                )
+                self.update_resource(subscription_id, input, event);
+                return;
             }
             ResourceRequest::Discard { page_id } => {
                 self.discard_page(page_id);
@@ -1407,37 +1470,17 @@ impl Session {
         for (&id, page) in &mut self.client_state.resources.active {
             if let Some(publication) = &mut page.files_git
                 && let Some(snapshot) = inventory
-                && publication.previous.as_ref().is_none_or(|previous| {
-                    (previous.scan, previous.line_counts) != (snapshot.scan, snapshot.line_counts)
-                })
                 && page
                     .watches
                     .iter()
                     .any(|(query, _)| *query == QueryWatch::GitStatus)
+                && let Some(update) = publication.update(&services, snapshot)
             {
-                let update = publication
-                    .previous
-                    .as_ref()
-                    .and_then(|previous| services.git_worktree_delta(snapshot, previous))
-                    .map_or_else(
-                        || zess_git::GitWorktreeUpdate::Snapshot((**snapshot).clone()),
-                        zess_git::GitWorktreeUpdate::Delta,
-                    );
-                publication.previous = Some(Arc::clone(snapshot));
-                file_badge_updates.push(ResourcePublication::ordered(ResourceUpdate {
-                    subscription_id: id,
-                    generation: page.input.generation,
-                    kind: ResourceUpdateKind::Page,
-                    document_scoped: false,
-                    cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                    metadata: None,
-                    patch_revision: None,
-                    document: None,
-                    output: PluginOutput {
-                        git_worktree: Some(update),
-                        ..PluginOutput::default()
-                    },
-                }));
+                file_badge_updates.push(ResourcePublication::git_worktree(
+                    id,
+                    page.input.generation,
+                    update,
+                ));
             }
             let queries = page
                 .watches

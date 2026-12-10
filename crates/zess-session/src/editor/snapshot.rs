@@ -34,6 +34,21 @@ impl Session {
         }
     }
 
+    pub(super) fn fail_completed_operations(
+        &mut self,
+        completions: Vec<zess_plugin::OperationCompletion>,
+        error: &anyhow::Error,
+    ) {
+        for completion in completions {
+            self.finish_operation(
+                completion.operation_id,
+                CommandOutcome::Failed {
+                    error: zess_error::ErrorReport::capture(error),
+                },
+            );
+        }
+    }
+
     pub(super) fn finish_operation(&mut self, operation_id: String, outcome: CommandOutcome) {
         self.client_state.pending_operations.remove(&operation_id);
         if self.client_state.current_operation.as_deref() == Some(operation_id.as_str()) {

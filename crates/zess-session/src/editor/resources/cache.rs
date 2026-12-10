@@ -7,13 +7,14 @@ use std::{
 use serde::Serialize;
 use zess_plugin::{
     FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing, HostRequest, PageCachePolicy,
-    PreviewContent, PreviewLayout, PreviewPane, QueryWatch,
+    PreviewContent, PreviewLayout, PreviewPane, QueryWatch, WorkspaceFileTree,
 };
 use zess_protocol::resource::{
     CachedDirectory, CachedPreview, CachedRows, PageCacheEntry, PageCacheKey, PageId,
     PreviewProjection, ResourceCacheInvalidation, ResourceUpdate,
 };
 use zess_services::Observation;
+use zess_ui::Display;
 
 use super::Subscription;
 
@@ -185,6 +186,10 @@ impl CachePublications {
         (entry, data)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The cache derives the preview key, payload, and invalidation watches from the same publication for the selected path."
+    )]
     fn preview(
         &mut self,
         page: &Subscription,
@@ -340,61 +345,87 @@ impl CachePublications {
             return;
         };
         if let Some(files) = &mut update.output.workspace_files {
-            let tree = FileTree {
-                show_ignored: files.show_ignored,
-                directories: files.directories.clone(),
-                ..FileTree::default()
-            };
-            self.update_visible_directories(page.page_id, Some(&tree));
-            for (path, entries) in std::mem::take(&mut files.entries) {
-                let watches = page
-                    .watches
-                    .iter()
-                    .filter(|(query, _)| {
-                        matches!(query, QueryWatch::Directory { path: observed } if observed == &path)
-                    })
-                    .map(|(_, observation)| observation.clone())
-                    .collect();
-                let (entry, data) = self.publish(
-                    page.page_id,
-                    PageCacheKey::FileTreeDirectory(FileTreeKey {
-                        path,
-                        show_ignored: files.show_ignored,
-                    }),
-                    FileTreeDirectory {
-                        entries: Some(entries),
-                        ..Default::default()
-                    },
-                    watches,
-                    &Publication::Directory { refreshing: false },
-                );
-                update
-                    .cache
-                    .directories
-                    .push(CachedDirectory { entry, data });
-            }
+            self.publish_workspace_directories(page, files, &mut update.cache.directories);
             return;
         }
         let file_tree_cache = update
             .metadata
             .as_ref()
             .is_some_and(|metadata| metadata.cache_policy == PageCachePolicy::FileTree);
-        if file_tree_cache {
-            self.update_visible_directories(page.page_id, update.output.file_tree.as_ref());
-        }
         if file_tree_cache
-            && update.output.file_tree.as_ref().is_some_and(FileTree::is_loading)
+            && self.cache_file_tree_rows(
+                page,
+                update.output.file_tree.as_mut(),
+                display,
+                &mut update.cache.directories,
+            )
+        {
+            return;
+        }
+        let (entry, data) = self.publish(
+            page.page_id,
+            PageCacheKey::Rows,
+            std::mem::take(&mut display.rows),
+            Vec::new(),
+            &Publication::Projection,
+        );
+        update.cache.rows = Some(CachedRows { entry, data });
+    }
+
+    fn publish_workspace_directories(
+        &mut self,
+        page: &Subscription,
+        files: &mut WorkspaceFileTree,
+        cached: &mut Vec<CachedDirectory>,
+    ) {
+        let tree = FileTree {
+            show_ignored: files.show_ignored,
+            directories: files.directories.clone(),
+            ..FileTree::default()
+        };
+        self.update_visible_directories(page.page_id, Some(&tree));
+        for (path, entries) in std::mem::take(&mut files.entries) {
+            let watches = page
+                .watches
+                .iter()
+                .filter(|(query, _)| {
+                    matches!(query, QueryWatch::Directory { path: observed } if observed == &path)
+                })
+                .map(|(_, observation)| observation.clone())
+                .collect();
+            let (entry, data) = self.publish(
+                page.page_id,
+                PageCacheKey::FileTreeDirectory(FileTreeKey {
+                    path,
+                    show_ignored: files.show_ignored,
+                }),
+                FileTreeDirectory {
+                    entries: Some(entries),
+                    ..Default::default()
+                },
+                watches,
+                &Publication::Directory { refreshing: false },
+            );
+            cached.push(CachedDirectory { entry, data });
+        }
+    }
+
+    fn cache_file_tree_rows(
+        &mut self,
+        page: &Subscription,
+        tree: Option<&mut FileTree>,
+        display: &mut Display,
+        cached: &mut Vec<CachedDirectory>,
+    ) -> bool {
+        self.update_visible_directories(page.page_id, tree.as_deref());
+        if tree.as_deref().is_some_and(FileTree::is_loading)
             && self.known.as_ref().unwrap().iter().any(|entry| entry.page_id == page.page_id
                 && matches!(&entry.key, PageCacheKey::FileTreeDirectory(key) if key.path.is_empty()))
         {
             display.rows.clear();
-            return;
+            return true;
         }
-        let tree = update
-            .output
-            .file_tree
-            .as_mut()
-            .filter(|tree| file_tree_cache && !tree.is_loading());
+        let tree = tree.filter(|tree| !tree.is_loading());
         if let Some(tree) = tree {
             let directories = tree.directory_rows(&display.rows);
             let rows = tree.rows("", |path| {
@@ -425,24 +456,14 @@ impl CachePublications {
                             refreshing: display.loading,
                         },
                     );
-                    update
-                        .cache
-                        .directories
-                        .push(CachedDirectory { entry, data });
+                    cached.push(CachedDirectory { entry, data });
                 }
                 tree.directories
                     .retain(|_, listing| *listing != FileTreeListing::Closed);
                 display.rows.clear();
-                return;
+                return true;
             }
         }
-        let (entry, data) = self.publish(
-            page.page_id,
-            PageCacheKey::Rows,
-            std::mem::take(&mut display.rows),
-            Vec::new(),
-            &Publication::Projection,
-        );
-        update.cache.rows = Some(CachedRows { entry, data });
+        false
     }
 }

@@ -1072,9 +1072,42 @@ impl Session {
             }
         }
         let geometry_changed = self.update_plugin_geometry();
-        let changed = shared.filesystem != self.client_state.fs_revision;
+        let filesystem_changed = shared.filesystem != self.client_state.fs_revision;
         self.client_state.fs_revision = shared.filesystem;
-        self.tick_resources(changed);
+        self.tick_resources(filesystem_changed);
+        let notified = self.notify_filesystem_changes(filesystem_changed);
+        let now = Instant::now();
+        let due = self
+            .client_state
+            .views
+            .iter()
+            .filter_map(|(&id, view)| match view.wake_at {
+                Some(when) if when <= now => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for id in &due {
+            self.client_state.views.get_mut(id).unwrap().wake_at = None;
+            if let Err(error) = self.dispatch(*id, "tick", Value::Null) {
+                self.client_state.status = SessionStatus::from_error(&error.context("plugin task"));
+            }
+        }
+        std::mem::take(&mut self.client_state.resources.workspace_changed)
+            || config_changed
+            || geometry_changed
+            || patch_changed
+            || source_changed
+            || syntax_changed
+            || shared.language_servers_changed
+            || definitions_completed
+            || shared.watch_error.is_some()
+            || shared.file_changed
+            || filesystem_changed
+            || notified
+            || !due.is_empty()
+    }
+
+    fn notify_filesystem_changes(&mut self, filesystem_changed: bool) -> bool {
         let mut notifications = Vec::new();
         for (id, view) in self.client_state.views.iter_mut() {
             let Buffer::Data { kind, .. } = &self.buffers[&view.location.buffer] else {
@@ -1086,7 +1119,7 @@ impl Session {
                     queries.push(query.clone());
                 }
             }
-            let refresh_all = if changed && let Some(runtime) = &self.scripts {
+            let refresh_all = if filesystem_changed && let Some(runtime) = &self.scripts {
                 let fields = runtime.context_fields(kind, "fs_changed");
                 fields.iter().any(|field| field == "fs.revision")
             } else {
@@ -1119,35 +1152,7 @@ impl Session {
                 }
             }
         }
-        let now = Instant::now();
-        let due = self
-            .client_state
-            .views
-            .iter()
-            .filter_map(|(&id, view)| match view.wake_at {
-                Some(when) if when <= now => Some(id),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        for id in &due {
-            self.client_state.views.get_mut(id).unwrap().wake_at = None;
-            if let Err(error) = self.dispatch(*id, "tick", Value::Null) {
-                self.client_state.status = SessionStatus::from_error(&error.context("plugin task"));
-            }
-        }
-        std::mem::take(&mut self.client_state.resources.workspace_changed)
-            || config_changed
-            || geometry_changed
-            || patch_changed
-            || source_changed
-            || syntax_changed
-            || shared.language_servers_changed
-            || definitions_completed
-            || shared.watch_error.is_some()
-            || shared.file_changed
-            || changed
-            || notified
-            || !due.is_empty()
+        notified
     }
 
     pub fn open_paths(&mut self, paths: &[String]) {
@@ -2933,7 +2938,7 @@ impl Session {
         self.client_state
             .pending_operations
             .extend(output.pending_operations);
-        let mut completions = output.completed_operations;
+        let completions = output.completed_operations;
         let view = self.client_state.views.get_mut(&id).unwrap();
         let configuration = matches!(event, "init" | "view_entered")
             .then(|| Rc::clone(view.location.plugin_configuration.get_or_insert_default()));
@@ -2969,12 +2974,7 @@ impl Session {
                 queries,
             );
             if let Err(error) = observed {
-                for completion in &mut completions {
-                    completion.result = zess_plugin::OperationResult::Failed {
-                        error: zess_error::ErrorReport::capture(&error),
-                    };
-                }
-                self.complete_operations(completions);
+                self.fail_completed_operations(completions, &error);
                 return Err(error);
             }
         }
@@ -2989,12 +2989,7 @@ impl Session {
             }
 
             if let Err(error) = self.request(id, request) {
-                for completion in &mut completions {
-                    completion.result = zess_plugin::OperationResult::Failed {
-                        error: zess_error::ErrorReport::capture(&error),
-                    };
-                }
-                self.complete_operations(completions);
+                self.fail_completed_operations(completions, &error);
                 return Err(error);
             }
         }

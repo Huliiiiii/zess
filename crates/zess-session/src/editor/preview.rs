@@ -274,6 +274,10 @@ impl Session {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The preview group chooses reusable slots, installs the new layout and focus, and retires unused views as one replacement."
+    )]
     pub(super) fn show_preview_group(
         &mut self,
         page: PageId,
@@ -579,6 +583,10 @@ impl Session {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Preview replacement uses content identity to decide whether to update shared text in place or replace the buffer and reset the affected views."
+    )]
     fn update_preview_content(
         &mut self,
         page: PageId,
@@ -591,128 +599,7 @@ impl Session {
             content,
             PreviewContent::Diff { .. } | PreviewContent::GitDiff { .. }
         ) {
-            if let Some(target) = target {
-                let buffer = self.client_state.views[&target].location.buffer;
-                if matches!(&self.buffers[&buffer], Buffer::PreviewDiff { path: old, diff } if old == &path && match &content {
-                    PreviewContent::Diff { text } => diff.source.is_none() && diff.raw == *text,
-                    PreviewContent::GitDiff { diff: incoming } => diff.matches_git(incoming),
-                    _ => false,
-                }) {
-                    return Ok(target);
-                }
-                let targets = self
-                    .prompts()
-                    .filter(|prompt| prompt.target.buffer == buffer)
-                    .map(|prompt| prompt.target.view)
-                    .collect::<Vec<_>>();
-                for view in targets {
-                    self.cancel_prompt_for_view(view)?;
-                }
-            }
-            if let Some(target) = target {
-                self.cancel_diff_source_for_buffer(
-                    self.client_state.views[&target].location.buffer,
-                );
-            }
-            let diff = match content {
-                PreviewContent::Diff { text } => diff::Diff::new(text),
-                PreviewContent::GitDiff { diff } => diff::Diff::from_git(diff, &self.workspace),
-                _ => unreachable!(),
-            };
-            let reused = target.filter(|id| matches!(&self.buffers[&self.client_state.views[id].location.buffer], Buffer::PreviewDiff { path: old, diff: previous } if old == &path && previous.source == diff.source)).map(|id| self.client_state.views[&id].location.buffer);
-            let mut reselect = false;
-            if let Some(buffer) = reused {
-                let Buffer::PreviewDiff { diff: old, .. } = &self.buffers[&buffer] else {
-                    unreachable!()
-                };
-                for view in self
-                    .client_state
-                    .views
-                    .values_mut()
-                    .filter(|view| view.location.buffer == buffer)
-                {
-                    let presentation = if diff.rendered.is_some()
-                        && (view.id != self.client_state.focus || diff.mapped_rendering())
-                    {
-                        diff::Presentation::Rendered
-                    } else {
-                        diff::Presentation::Raw
-                    };
-                    reselect |= view.location.diff_selection.reconcile(
-                        old,
-                        &diff,
-                        view.location.diff_presentation,
-                        presentation,
-                    );
-                    if view.location.diff_presentation != presentation {
-                        view.location.scroll = view.location.diff_selection.row().unwrap_or(0);
-                        view.location.horizontal_scroll = 0;
-                    } else if presentation == diff::Presentation::Rendered {
-                        view.location.scroll =
-                            diff.reconcile_rendered_scroll(old, view.location.scroll);
-                    }
-                    view.location.diff_presentation = presentation;
-                }
-            }
-            if reselect {
-                self.client_state.status =
-                    "Diff layout changed; reselect changes before staging".into();
-            }
-            let selection = diff
-                .index(if diff.mapped_rendering() {
-                    diff::Presentation::Rendered
-                } else {
-                    diff::Presentation::Raw
-                })
-                .initial_selection();
-            let external = diff.rendered.is_some();
-            let mapped = diff.mapped_rendering();
-            let first = diff
-                .index
-                .rows
-                .iter()
-                .position(|row| row.hunk.is_some())
-                .unwrap_or(0);
-            let buffer = if let Some(target) = target {
-                let buffer = self.client_state.views[&target].location.buffer;
-                if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
-                    text.remove_view(target);
-                }
-                self.buffers
-                    .insert(buffer, Buffer::PreviewDiff { path, diff });
-                buffer
-            } else {
-                self.add_buffer(Buffer::PreviewDiff { path, diff })
-            };
-            let target = target.unwrap_or_else(|| self.create_preview(page, slot, buffer));
-            for view in self
-                .client_state
-                .views
-                .values_mut()
-                .filter(|view| view.location.buffer == buffer)
-            {
-                if reused.is_none() {
-                    view.location.diff_selection = selection.clone();
-                    view.location.diff_presentation =
-                        if external && (view.id != self.client_state.focus || mapped) {
-                            diff::Presentation::Rendered
-                        } else {
-                            diff::Presentation::Raw
-                        };
-                    view.location.scroll =
-                        if view.location.diff_presentation == diff::Presentation::Rendered {
-                            0
-                        } else {
-                            first
-                        };
-                    view.location.horizontal_scroll = 0;
-                }
-                if !external {
-                    view.location.diff_presentation = diff::Presentation::Raw;
-                }
-                view.location.selection = ItemSelection::default();
-            }
-            return Ok(target);
+            return self.update_diff_preview(page, slot, target, path, content);
         }
         if let Some(target) = target {
             self.cancel_diff_source_for_buffer(self.client_state.views[&target].location.buffer);
@@ -807,6 +694,11 @@ impl Session {
             }
         };
         let buffer = self.client_state.views[&target].location.buffer;
+        self.project_preview_display(buffer, path);
+        Ok(target)
+    }
+
+    fn project_preview_display(&mut self, buffer: BufferId, path: String) {
         let display = match &self.buffers[&buffer] {
             Buffer::PreviewRows { display, .. } | Buffer::Items { display, .. } => display.clone(),
             _ => Display {
@@ -831,7 +723,139 @@ impl Session {
             view.location.display.header = header;
             view.location.display.loading = loading;
         }
+    }
+
+    fn update_diff_preview(
+        &mut self,
+        page: PageId,
+        slot: &str,
+        target: Option<ViewId>,
+        path: String,
+        content: PreviewContent,
+    ) -> Result<ViewId> {
+        if let Some(target) = target {
+            let buffer = self.client_state.views[&target].location.buffer;
+            if matches!(&self.buffers[&buffer], Buffer::PreviewDiff { path: old, diff } if old == &path && match &content {
+                PreviewContent::Diff { text } => diff.source.is_none() && diff.raw == *text,
+                PreviewContent::GitDiff { diff: incoming } => diff.matches_git(incoming),
+                _ => false,
+            }) {
+                return Ok(target);
+            }
+            let targets = self
+                .prompts()
+                .filter(|prompt| prompt.target.buffer == buffer)
+                .map(|prompt| prompt.target.view)
+                .collect::<Vec<_>>();
+            for view in targets {
+                self.cancel_prompt_for_view(view)?;
+            }
+        }
+        if let Some(target) = target {
+            self.cancel_diff_source_for_buffer(self.client_state.views[&target].location.buffer);
+        }
+        let diff = match content {
+            PreviewContent::Diff { text } => diff::Diff::new(text),
+            PreviewContent::GitDiff { diff } => diff::Diff::from_git(diff, &self.workspace),
+            _ => unreachable!(),
+        };
+        let reused = target.filter(|id| matches!(&self.buffers[&self.client_state.views[id].location.buffer], Buffer::PreviewDiff { path: old, diff: previous } if old == &path && previous.source == diff.source)).map(|id| self.client_state.views[&id].location.buffer);
+        if let Some(buffer) = reused {
+            self.reconcile_diff_views(buffer, &diff);
+        }
+        let selection = diff
+            .index(if diff.mapped_rendering() {
+                diff::Presentation::Rendered
+            } else {
+                diff::Presentation::Raw
+            })
+            .initial_selection();
+        let external = diff.rendered.is_some();
+        let mapped = diff.mapped_rendering();
+        let first = diff
+            .index
+            .rows
+            .iter()
+            .position(|row| row.hunk.is_some())
+            .unwrap_or(0);
+        let buffer = if let Some(target) = target {
+            let buffer = self.client_state.views[&target].location.buffer;
+            if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
+                text.remove_view(target);
+            }
+            self.buffers
+                .insert(buffer, Buffer::PreviewDiff { path, diff });
+            buffer
+        } else {
+            self.add_buffer(Buffer::PreviewDiff { path, diff })
+        };
+        let target = target.unwrap_or_else(|| self.create_preview(page, slot, buffer));
+        for view in self
+            .client_state
+            .views
+            .values_mut()
+            .filter(|view| view.location.buffer == buffer)
+        {
+            if reused.is_none() {
+                view.location.diff_selection = selection.clone();
+                view.location.diff_presentation =
+                    if external && (view.id != self.client_state.focus || mapped) {
+                        diff::Presentation::Rendered
+                    } else {
+                        diff::Presentation::Raw
+                    };
+                view.location.scroll =
+                    if view.location.diff_presentation == diff::Presentation::Rendered {
+                        0
+                    } else {
+                        first
+                    };
+                view.location.horizontal_scroll = 0;
+            }
+            if !external {
+                view.location.diff_presentation = diff::Presentation::Raw;
+            }
+            view.location.selection = ItemSelection::default();
+        }
         Ok(target)
+    }
+
+    fn reconcile_diff_views(&mut self, buffer: BufferId, diff: &diff::Diff) {
+        let mut reselect = false;
+        let Buffer::PreviewDiff { diff: old, .. } = &self.buffers[&buffer] else {
+            unreachable!()
+        };
+        for view in self
+            .client_state
+            .views
+            .values_mut()
+            .filter(|view| view.location.buffer == buffer)
+        {
+            let presentation = if diff.rendered.is_some()
+                && (view.id != self.client_state.focus || diff.mapped_rendering())
+            {
+                diff::Presentation::Rendered
+            } else {
+                diff::Presentation::Raw
+            };
+            reselect |= view.location.diff_selection.reconcile(
+                old,
+                diff,
+                view.location.diff_presentation,
+                presentation,
+            );
+            if view.location.diff_presentation != presentation {
+                view.location.scroll = view.location.diff_selection.row().unwrap_or(0);
+                view.location.horizontal_scroll = 0;
+            } else if presentation == diff::Presentation::Rendered {
+                view.location.scroll = diff.reconcile_rendered_scroll(old, view.location.scroll);
+            }
+            view.location.diff_presentation = presentation;
+        }
+        if reselect {
+            self.client_state.status =
+                "Diff layout changed; reselect changes before staging".into();
+        }
     }
 
     pub(super) fn open_browser_source(
