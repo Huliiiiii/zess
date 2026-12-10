@@ -47,6 +47,10 @@ fn reading_a_refreshed_diff_focuses_the_preview_when_it_is_published() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The navigation sequence records both preview members before moving and checks their identities, contents, and eventual replacement together."
+)]
 fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
     let fixture = nested_changes();
     let config = fixture.0.join(".git/preview-config.w");

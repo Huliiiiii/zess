@@ -353,58 +353,26 @@ impl Session {
         action: NativeAction,
         argument: &Value,
     ) -> Result<()> {
-        let command = match action {
-            NativeAction::Text(command) => {
-                if origin != self.client_state.focus
-                    && matches!(
-                        command,
-                        TextCommand::GotoWord
-                            | TextCommand::SelectRegex
-                            | TextCommand::SplitRegex
-                            | TextCommand::SearchForward
-                            | TextCommand::SearchBackward
-                            | TextCommand::FindForward
-                            | TextCommand::FindBackward
-                            | TextCommand::TillForward
-                            | TextCommand::TillBackward
-                            | TextCommand::ReplaceCharacter
-                            | TextCommand::SelectRegister
-                            | TextCommand::TextObjectInside
-                            | TextCommand::TextObjectAround
-                            | TextCommand::SurroundAdd
-                            | TextCommand::SurroundReplace
-                            | TextCommand::SurroundDelete
-                    )
-                {
-                    bail!("text input requires the focused view");
-                }
-                let buffer = self.client_state.views[&origin].location.buffer;
-                let effect = self
-                    .buffers
-                    .get_mut(&buffer)
-                    .and_then(Buffer::text)
-                    .context("command requires a text buffer")?
-                    .execute(origin, command)?;
-                return self.text_effect_for(origin, effect);
-            }
+        match action {
+            NativeAction::Text(command) => self.text_command(origin, command),
             NativeAction::Prompt(command) => {
                 anyhow::ensure!(
                     origin == self.client_state.focus,
                     "prompt commands require the focused view"
                 );
-                return self.prompt_command(command, argument);
+                self.prompt_command(command, argument)
             }
-            NativeAction::Data(command) => return self.data_command(origin, command),
+            NativeAction::Data(command) => self.data_command(origin, command),
             NativeAction::Help(command) => {
                 anyhow::ensure!(
                     origin == self.client_state.focus,
                     "help interaction requires the focused view"
                 );
-                return self.help_command(command);
+                self.help_command(command)
             }
             NativeAction::Diagnostic(direction) => {
                 self.goto_diagnostic(origin, direction);
-                return Ok(());
+                Ok(())
             }
             NativeAction::SourceCopy(command) => {
                 let buffer = self.client_state.views[&origin].location.buffer;
@@ -419,41 +387,13 @@ impl Session {
                     .and_then(Path::to_str)
                     .map(str::to_owned);
                 let effect = text.copy_source(origin, command, relative_path.as_deref())?;
-                return self.text_effect_for(origin, effect);
+                self.text_effect_for(origin, effect)
             }
             NativeAction::DiffSelection(command) => {
                 self.diff_selection_command(origin, command);
-                return Ok(());
+                Ok(())
             }
-            NativeAction::Preview(command) => {
-                if origin != self.client_state.focus
-                    && matches!(
-                        command,
-                        PreviewCommand::DiffSearchForward | PreviewCommand::DiffSearchBackward
-                    )
-                {
-                    bail!("preview interaction requires the focused view");
-                }
-                match command {
-                    PreviewCommand::DiffSearchForward => self.begin_diff_search(true),
-                    PreviewCommand::DiffSearchBackward => self.begin_diff_search(false),
-                    PreviewCommand::DiffSearchNext => self.search_diff(origin, true)?,
-                    PreviewCommand::DiffSearchPrevious => self.search_diff(origin, false)?,
-                    PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin)?,
-                    PreviewCommand::DiffEditSource => self.edit_diff_source(origin)?,
-                    PreviewCommand::DiffToggleText => {
-                        bail!("switching diff presentation requires a terminal preview")
-                    }
-                    PreviewCommand::OpenSource => self.open_preview_source(origin)?,
-                    PreviewCommand::MoveLeft => self.move_preview(origin, ViewDirection::Left),
-                    PreviewCommand::MoveRight => self.move_preview(origin, ViewDirection::Right),
-                    PreviewCommand::MoveUp => self.move_preview(origin, ViewDirection::Up),
-                    PreviewCommand::MoveDown => self.move_preview(origin, ViewDirection::Down),
-                    PreviewCommand::Focus => self.focus_preview(origin)?,
-                    PreviewCommand::Return => self.return_from_preview(origin)?,
-                }
-                return Ok(());
-            }
+            NativeAction::Preview(command) => self.preview_command(origin, command),
             NativeAction::Count(digit) => {
                 let view = self.client_state.views.get_mut(&origin).unwrap();
                 if !matches!(
@@ -463,10 +403,86 @@ impl Session {
                     bail!("command requires an item buffer");
                 }
                 view.count.push(digit);
-                return Ok(());
+                Ok(())
             }
-            NativeAction::Editor(command) => command,
-        };
+            NativeAction::Editor(command) => self.editor_command(origin, command, argument),
+        }
+    }
+
+    fn text_command(&mut self, origin: ViewId, command: TextCommand) -> Result<()> {
+        if origin != self.client_state.focus
+            && matches!(
+                command,
+                TextCommand::GotoWord
+                    | TextCommand::SelectRegex
+                    | TextCommand::SplitRegex
+                    | TextCommand::SearchForward
+                    | TextCommand::SearchBackward
+                    | TextCommand::FindForward
+                    | TextCommand::FindBackward
+                    | TextCommand::TillForward
+                    | TextCommand::TillBackward
+                    | TextCommand::ReplaceCharacter
+                    | TextCommand::SelectRegister
+                    | TextCommand::TextObjectInside
+                    | TextCommand::TextObjectAround
+                    | TextCommand::SurroundAdd
+                    | TextCommand::SurroundReplace
+                    | TextCommand::SurroundDelete
+            )
+        {
+            bail!("text input requires the focused view");
+        }
+        let buffer = self.client_state.views[&origin].location.buffer;
+        let effect = self
+            .buffers
+            .get_mut(&buffer)
+            .and_then(Buffer::text)
+            .context("command requires a text buffer")?
+            .execute(origin, command)?;
+        self.text_effect_for(origin, effect)
+    }
+
+    fn preview_command(&mut self, origin: ViewId, command: PreviewCommand) -> Result<()> {
+        if origin != self.client_state.focus
+            && matches!(
+                command,
+                PreviewCommand::DiffSearchForward | PreviewCommand::DiffSearchBackward
+            )
+        {
+            bail!("preview interaction requires the focused view");
+        }
+        match command {
+            PreviewCommand::DiffSearchForward => self.begin_diff_search(true),
+            PreviewCommand::DiffSearchBackward => self.begin_diff_search(false),
+            PreviewCommand::DiffSearchNext => self.search_diff(origin, true)?,
+            PreviewCommand::DiffSearchPrevious => self.search_diff(origin, false)?,
+            PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin)?,
+            PreviewCommand::DiffEditSource => self.edit_diff_source(origin)?,
+            PreviewCommand::DiffToggleText => {
+                bail!("switching diff presentation requires a terminal preview")
+            }
+            PreviewCommand::OpenSource => self.open_preview_source(origin)?,
+            PreviewCommand::MoveLeft => self.move_preview(origin, ViewDirection::Left),
+            PreviewCommand::MoveRight => self.move_preview(origin, ViewDirection::Right),
+            PreviewCommand::MoveUp => self.move_preview(origin, ViewDirection::Up),
+            PreviewCommand::MoveDown => self.move_preview(origin, ViewDirection::Down),
+            PreviewCommand::Focus => self.focus_preview(origin)?,
+            PreviewCommand::Return => self.return_from_preview(origin)?,
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The dispatch applies the origin and focus rules before interpreting the editor command and its argument in that context."
+    )]
+    fn editor_command(
+        &mut self,
+        origin: ViewId,
+        command: EditorCommand,
+        argument: &Value,
+    ) -> Result<()> {
         if origin != self.client_state.focus
             && matches!(
                 command,
@@ -537,52 +553,10 @@ impl Session {
             }
             EditorCommand::Quit => self.close_view_from(origin, false)?,
             EditorCommand::QuitForce => self.close_view_from(origin, true)?,
-            EditorCommand::Write => {
-                let buffer = self.client_state.views[&origin].location.buffer;
-                let file_layer = matches!(
-                    self.client_state.views.layer_content(origin),
-                    Some(LayerContent::File)
-                );
-                match self.buffers.get_mut(&buffer).unwrap() {
-                    Buffer::Text(_)
-                        if self.client_state.views.parent(origin).is_some() && !file_layer =>
-                    {
-                        self.close_view_from(origin, false)?;
-                    }
-                    Buffer::Text(_) => {
-                        let text = self
-                            .write_document(buffer, (!argument.is_empty()).then_some(argument))?;
-                        let version = text.document_version();
-                        let message = format!("{} written", text.path().unwrap().display());
-                        self.client_state.operation_outcome =
-                            Some(zess_protocol::CommandOutcome::Saved {
-                                buffer_id: buffer,
-                                version,
-                            });
-                        self.services.borrow_mut().invalidate_fs();
-                        self.client_state.status = message.into();
-                    }
-                    Buffer::Data { .. } => self.dispatch(origin, "save", Value::Null)?,
-                    _ => bail!("buffer is read only"),
-                }
-                self.language_server_saved(buffer);
-                if let Err(error) = self.rebind_file_watch(buffer) {
-                    self.client_state.status = "buffer saved".into();
-                    self.client_state
-                        .status
-                        .errors
-                        .push(zess_error::ErrorReport::capture(
-                            &error.context("file watch"),
-                        ));
-                }
-            }
+            EditorCommand::Write => self.write_view(origin, argument)?,
             EditorCommand::WriteQuit => {
                 let original_buffer = self.client_state.views[&origin].location.buffer;
-                self.native_command(
-                    origin,
-                    NativeAction::Editor(EditorCommand::Write),
-                    &json!({"argument": argument}),
-                )?;
+                self.write_view(origin, argument)?;
                 if self
                     .client_state
                     .views
@@ -605,27 +579,7 @@ impl Session {
             EditorCommand::Vsplit => self.split(origin, Axis::Vertical)?,
             EditorCommand::Hsplit => self.split(origin, Axis::Horizontal)?,
             EditorCommand::BufferNext | EditorCommand::BufferPrevious => {
-                self.ensure_buffer_switch_allowed(origin)?;
-                let owner = self.preview_source(origin).unwrap_or(origin);
-                self.close_plugin_navigation(self.client_state.views.page_id(owner), false)?;
-                let ids = self
-                    .buffers
-                    .keys()
-                    .copied()
-                    .filter(|id| self.is_switchable_buffer(*id))
-                    .collect::<Vec<_>>();
-                let buffer = self.client_state.views[&owner].location.buffer;
-                let next = if command == EditorCommand::BufferPrevious {
-                    ids.iter()
-                        .rev()
-                        .find(|&&id| id < buffer)
-                        .or_else(|| ids.last())
-                } else {
-                    ids.iter().find(|&&id| id > buffer).or_else(|| ids.first())
-                }
-                .copied()
-                .context("no selectable editor buffers")?;
-                self.switch_buffer_with(owner, next, Value::Null)?;
+                self.cycle_editor_buffers(origin, command == EditorCommand::BufferPrevious)?;
             }
             EditorCommand::Buffer => {
                 let id = argument.parse()?;
@@ -661,32 +615,7 @@ impl Session {
                     self.set_theme(argument)?;
                 }
             }
-            EditorCommand::GotoFile => {
-                self.ensure_buffer_switch_allowed(origin)?;
-                let source = self.client_state.views[&origin].location.buffer;
-                let text = self
-                    .document(source)
-                    .context("file navigation requires a text buffer")?;
-                let references = text.file_references(origin);
-                let source_path = text.path().map(Path::to_owned);
-                self.buffers
-                    .get_mut(&source)
-                    .and_then(Buffer::text)
-                    .expect("the navigation source is a text buffer")
-                    .cancel_pending_command(origin);
-                let (buffer_id, position, _) =
-                    self.open_file_references(source_path.as_deref(), &references)?;
-                if buffer_id != source {
-                    self.switch_buffer_with(origin, buffer_id, Value::Null)?;
-                }
-                if let Some(position) = position {
-                    self.buffers
-                        .get_mut(&buffer_id)
-                        .and_then(Buffer::text)
-                        .expect("opening a workspace file provides a text buffer")
-                        .select_at(origin, position, false);
-                }
-            }
+            EditorCommand::GotoFile => self.goto_file(origin)?,
             EditorCommand::GotoDefinition => self.goto_definition(origin)?,
             EditorCommand::Reload => {
                 let buffer = self.client_state.views[&origin].location.buffer;
@@ -696,33 +625,126 @@ impl Session {
                 text.reload(origin)?;
                 self.client_state.status = self.finish_document_reload(buffer);
             }
-            EditorCommand::ConfigReload => {
-                self.client_state.status = SessionStatus::default();
-                if self.plugin_buffers().any(|(kind, modified)| {
-                    modified
-                        && !self
-                            .scripts
-                            .as_ref()
-                            .is_some_and(|runtime| runtime.is_native_buffer(kind))
-                }) {
-                    bail!("save or undo pending buffer changes before reloading");
-                }
-                self.reload()?;
-                let resource_refresh = self.reload_resource_pages();
-                self.reconfigure_client_views()?;
-                self.emit_event("reload", &json!({"generation":self.generation}))
-                    .context("reload hook failed after installing the configuration")?;
-                resource_refresh?;
-                if self.client_state.status.is_empty() {
-                    self.client_state.status = "user plugins reloaded".into();
-                }
-                if self.client_state.current_operation.is_some() {
-                    let status = std::mem::take(&mut self.client_state.status);
-                    self.client_state
-                        .operation_outcome
-                        .get_or_insert_with(|| zess_protocol::CommandOutcome::from_status(status));
-                }
+            EditorCommand::ConfigReload => self.reload_configuration()?,
+        }
+        Ok(())
+    }
+
+    fn write_view(&mut self, origin: ViewId, argument: &str) -> Result<()> {
+        let buffer = self.client_state.views[&origin].location.buffer;
+        let file_layer = matches!(
+            self.client_state.views.layer_content(origin),
+            Some(LayerContent::File)
+        );
+        match self.buffers.get_mut(&buffer).unwrap() {
+            Buffer::Text(_) if self.client_state.views.parent(origin).is_some() && !file_layer => {
+                self.close_view_from(origin, false)?;
             }
+            Buffer::Text(_) => {
+                let text =
+                    self.write_document(buffer, (!argument.is_empty()).then_some(argument))?;
+                let version = text.document_version();
+                let message = format!("{} written", text.path().unwrap().display());
+                self.client_state.operation_outcome = Some(zess_protocol::CommandOutcome::Saved {
+                    buffer_id: buffer,
+                    version,
+                });
+                self.services.borrow_mut().invalidate_fs();
+                self.client_state.status = message.into();
+            }
+            Buffer::Data { .. } => self.dispatch(origin, "save", Value::Null)?,
+            _ => bail!("buffer is read only"),
+        }
+        self.language_server_saved(buffer);
+        if let Err(error) = self.rebind_file_watch(buffer) {
+            self.client_state.status = "buffer saved".into();
+            self.client_state
+                .status
+                .errors
+                .push(zess_error::ErrorReport::capture(
+                    &error.context("file watch"),
+                ));
+        }
+        Ok(())
+    }
+
+    fn cycle_editor_buffers(&mut self, origin: ViewId, previous: bool) -> Result<()> {
+        self.ensure_buffer_switch_allowed(origin)?;
+        let owner = self.preview_source(origin).unwrap_or(origin);
+        self.close_plugin_navigation(self.client_state.views.page_id(owner), false)?;
+        let ids = self
+            .buffers
+            .keys()
+            .copied()
+            .filter(|id| self.is_switchable_buffer(*id))
+            .collect::<Vec<_>>();
+        let buffer = self.client_state.views[&owner].location.buffer;
+        let next = if previous {
+            ids.iter()
+                .rev()
+                .find(|&&id| id < buffer)
+                .or_else(|| ids.last())
+        } else {
+            ids.iter().find(|&&id| id > buffer).or_else(|| ids.first())
+        }
+        .copied()
+        .context("no selectable editor buffers")?;
+        self.switch_buffer_with(owner, next, Value::Null)
+    }
+
+    fn goto_file(&mut self, origin: ViewId) -> Result<()> {
+        self.ensure_buffer_switch_allowed(origin)?;
+        let source = self.client_state.views[&origin].location.buffer;
+        let text = self
+            .document(source)
+            .context("file navigation requires a text buffer")?;
+        let references = text.file_references(origin);
+        let source_path = text.path().map(Path::to_owned);
+        self.buffers
+            .get_mut(&source)
+            .and_then(Buffer::text)
+            .expect("the navigation source is a text buffer")
+            .cancel_pending_command(origin);
+        let (buffer_id, position, _) =
+            self.open_file_references(source_path.as_deref(), &references)?;
+        if buffer_id != source {
+            self.switch_buffer_with(origin, buffer_id, Value::Null)?;
+        }
+        if let Some(position) = position {
+            self.buffers
+                .get_mut(&buffer_id)
+                .and_then(Buffer::text)
+                .expect("opening a workspace file provides a text buffer")
+                .select_at(origin, position, false);
+        }
+        Ok(())
+    }
+
+    fn reload_configuration(&mut self) -> Result<()> {
+        self.client_state.status = SessionStatus::default();
+        if self.plugin_buffers().any(|(kind, modified)| {
+            modified
+                && !self
+                    .scripts
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.is_native_buffer(kind))
+        }) {
+            bail!("save or undo pending buffer changes before reloading");
+        }
+        self.reload()?;
+        let resource_refresh = self.reload_resource_pages();
+        self.reconfigure_client_views()?;
+        self.emit_event("reload", &json!({"generation":self.generation}))
+            .context("reload hook failed after installing the configuration")?;
+        resource_refresh?;
+        if self.client_state.status.is_empty() {
+            self.client_state.status = "user plugins reloaded".into();
+        }
+        if self.client_state.current_operation.is_some() {
+            let status = std::mem::take(&mut self.client_state.status);
+            self.client_state
+                .operation_outcome
+                .get_or_insert_with(|| zess_protocol::CommandOutcome::from_status(status));
         }
         Ok(())
     }

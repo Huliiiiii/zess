@@ -198,12 +198,47 @@ unmap-key "git" "select" (list "space" "/")
 }
 
 #[test]
-fn outline_and_staging_keys_follow_the_focused_buffer() {
+fn symbol_keys_open_the_outline_or_project_symbols_for_the_focused_buffer() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
     let keymap = session.binding_catalog().bind_keymap(&session.identities);
     let outline = ["space".into(), "s".into()];
     let outline_alias = ["space".into(), "o".into()];
+    for mode in ["normal", "select"] {
+        let text = ["global", "text"];
+        for scopes in [
+            &text[..],
+            &["global", "text", "git-gutter"],
+            &["global", "text", "git-diff-editor"],
+        ] {
+            for keys in [&outline, &outline_alias] {
+                assert!(matches!(
+                    keymap.resolve(scopes, mode, keys),
+                    KeyResolution::Command("outline")
+                ));
+            }
+        }
+        for scopes in [
+            &["global", "data", "git-sidebar"][..],
+            &["global", "text", "git-diff-editor", "git-project-diff"],
+        ] {
+            assert!(matches!(
+                keymap.resolve(scopes, mode, &outline),
+                KeyResolution::Command("git.project-diff.symbols")
+            ));
+        }
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The keymap matrix compares inherited and Git-specific bindings against the same base scopes so changes in precedence are visible together."
+)]
+fn staging_keys_follow_the_focused_git_scope() {
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let keymap = session.binding_catalog().bind_keymap(&session.identities);
     let apply = ["space".into(), "a".into()];
     for mode in ["normal", "select"] {
         let base = ["global", "data"];
@@ -227,27 +262,6 @@ fn outline_and_staging_keys_follow_the_focused_buffer() {
             }
         }
         let text = ["global", "text"];
-        for scopes in [
-            &text[..],
-            &["global", "text", "git-gutter"],
-            &["global", "text", "git-diff-editor"],
-        ] {
-            for keys in [&outline, &outline_alias] {
-                assert!(matches!(
-                    keymap.resolve(scopes, mode, keys),
-                    KeyResolution::Command("outline")
-                ));
-            }
-        }
-        for scopes in [
-            &["global", "data", "git-sidebar"][..],
-            &["global", "text", "git-diff-editor", "git-project-diff"],
-        ] {
-            assert!(matches!(
-                keymap.resolve(scopes, mode, &outline),
-                KeyResolution::Command("git.project-diff.symbols")
-            ));
-        }
         for scopes in [
             &text[..],
             &["global", "text", "git-gutter"],

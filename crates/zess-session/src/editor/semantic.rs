@@ -196,6 +196,27 @@ fn layout_surface_rows(
     viewport.horizontal_scroll = viewport.horizontal_scroll.min(limit);
 }
 
+impl Prompt {
+    fn snapshot(&self) -> PromptSnapshot {
+        PromptSnapshot {
+            kind: match &self.kind {
+                PromptKind::Command => "command".into(),
+                PromptKind::WorkspaceSearch => "workspace_search".into(),
+                PromptKind::Text(kind) => kind.label().into(),
+                PromptKind::DiffSearch(_) => "diff_search".into(),
+                PromptKind::Filter { .. } => "filter".into(),
+                PromptKind::MiniBuffer { purpose, .. } => purpose.clone(),
+            },
+            label: self.label(),
+            owner_buffer: self.target.buffer,
+            text: self.text.clone(),
+            cursor: self.cursor,
+            error: self.error.clone(),
+            owner_view: self.target.view,
+        }
+    }
+}
+
 impl Session {
     fn layout_with_layers(&self) -> Vec<(RenderTarget, Rect)> {
         if let Some(help) = &self.client_state.help {
@@ -342,6 +363,10 @@ impl Session {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Each buffer kind derives the visible content, selection, metrics, and status fields from the same view and layout area."
+    )]
     fn view_snapshot(&mut self, id: ViewId, area: Option<Rect>) -> ViewSnapshot {
         let view = &self.client_state.views[&id];
         let buffer_id = view.location.buffer;
@@ -404,7 +429,7 @@ impl Session {
         let mut version = display.rows_revision;
         let mut scroll = view.location.scroll;
         let mut horizontal_scroll = view.location.horizontal_scroll;
-        let (content, selection) = match self.buffers.get_mut(&buffer_id).unwrap() {
+        let (snapshot_content, selection) = match self.buffers.get_mut(&buffer_id).unwrap() {
             Buffer::Text(text)
             | Buffer::Snapshot { text, .. }
             | Buffer::PreviewText { text, .. } => {
@@ -554,7 +579,7 @@ impl Session {
             title,
             version,
             mode,
-            content,
+            content: snapshot_content,
             selection,
             scroll,
             horizontal_scroll,
@@ -652,16 +677,14 @@ impl Session {
             .iter()
             .map(|(&id, _)| id)
             .collect::<Vec<_>>();
-        let mut views = ids
-            .into_iter()
-            .map(|id| {
-                let area = targets
-                    .iter()
-                    .find(|(target, _)| *target == RenderTarget::View(id))
-                    .map(|(_, r)| *r);
-                self.view_snapshot(id, area)
-            })
-            .collect::<Vec<_>>();
+        let mut views = Vec::with_capacity(ids.len());
+        for id in ids {
+            let area = targets
+                .iter()
+                .find(|(target, _)| *target == RenderTarget::View(id))
+                .map(|(_, r)| *r);
+            views.push(self.view_snapshot(id, area));
+        }
         views.sort_by_key(|view| view.view_id);
         let mut surfaces = Vec::new();
         let mut layout = Vec::new();
@@ -691,22 +714,7 @@ impl Session {
                 height: area.height,
             });
         }
-        let prompt = self.active_prompt().map(|prompt| PromptSnapshot {
-            kind: match &prompt.kind {
-                PromptKind::Command => "command".into(),
-                PromptKind::WorkspaceSearch => "workspace_search".into(),
-                PromptKind::Text(kind) => kind.label().into(),
-                PromptKind::DiffSearch(_) => "diff_search".into(),
-                PromptKind::Filter { .. } => "filter".into(),
-                PromptKind::MiniBuffer { purpose, .. } => purpose.clone(),
-            },
-            label: prompt.label(),
-            owner_buffer: prompt.target.buffer,
-            text: prompt.text.clone(),
-            cursor: prompt.cursor,
-            error: prompt.error.clone(),
-            owner_view: prompt.target.view,
-        });
+        let prompt = self.active_prompt().map(Prompt::snapshot);
         let theme_style_context = self.theme_style_context();
         let overrides = self.scripts.as_ref().map(ScriptRuntime::theme_overrides);
         let styles = theme_style_context.styles(
@@ -751,41 +759,43 @@ impl Session {
             buffers: self
                 .buffers
                 .iter()
-                .map(|(&id, buffer)| {
-                    let (kind, modified) = match buffer {
-                        Buffer::Text(text) => (
-                            zess_protocol::BufferKind::Text {
-                                path: text.path().map(|path| path.to_string_lossy().into_owned()),
-                            },
-                            text.modified(),
-                        ),
-                        Buffer::Data { kind, modified, .. } => (
-                            zess_protocol::BufferKind::Data { name: kind.clone() },
-                            *modified,
-                        ),
-                        Buffer::Snapshot { .. } => (zess_protocol::BufferKind::Snapshot, false),
-                        Buffer::PreviewText { .. }
-                        | Buffer::PreviewDiff { .. }
-                        | Buffer::PreviewRows { .. } => (zess_protocol::BufferKind::Preview, false),
-                        Buffer::Items { kind, .. } => (
-                            zess_protocol::BufferKind::Items { name: kind.clone() },
-                            false,
-                        ),
-                    };
-                    zess_protocol::BufferSummary {
-                        id,
-                        kind,
-                        modified,
-                        definition_supported: self.language_servers.supports_definition(id),
-                        diagnostics: match buffer {
-                            Buffer::Text(text) => self.language_servers.diagnostics(id, text),
-                            _ => None,
-                        },
-                    }
-                })
+                .map(|(&id, buffer)| self.buffer_summary(id, buffer))
                 .collect(),
             workspace: self.client_state.client_workspace.clone(),
             client_actions: self.client_state.client_actions.clone(),
+        }
+    }
+
+    fn buffer_summary(&self, id: BufferId, buffer: &Buffer) -> zess_protocol::BufferSummary {
+        let (kind, modified) = match buffer {
+            Buffer::Text(text) => (
+                zess_protocol::BufferKind::Text {
+                    path: text.path().map(|path| path.to_string_lossy().into_owned()),
+                },
+                text.modified(),
+            ),
+            Buffer::Data { kind, modified, .. } => (
+                zess_protocol::BufferKind::Data { name: kind.clone() },
+                *modified,
+            ),
+            Buffer::Snapshot { .. } => (zess_protocol::BufferKind::Snapshot, false),
+            Buffer::PreviewText { .. }
+            | Buffer::PreviewDiff { .. }
+            | Buffer::PreviewRows { .. } => (zess_protocol::BufferKind::Preview, false),
+            Buffer::Items { kind, .. } => (
+                zess_protocol::BufferKind::Items { name: kind.clone() },
+                false,
+            ),
+        };
+        zess_protocol::BufferSummary {
+            id,
+            kind,
+            modified,
+            definition_supported: self.language_servers.supports_definition(id),
+            diagnostics: match buffer {
+                Buffer::Text(text) => self.language_servers.diagnostics(id, text),
+                _ => None,
+            },
         }
     }
 }

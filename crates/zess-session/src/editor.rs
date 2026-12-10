@@ -505,6 +505,77 @@ impl Prompt {
         self.cursor += value.len();
     }
 
+    fn edit(&mut self, command: PromptCommand) {
+        match command {
+            PromptCommand::DeleteBackward => {
+                self.error = None;
+                if self.cursor > 0 {
+                    let start = self.text[..self.cursor]
+                        .char_indices()
+                        .last()
+                        .map_or(0, |(index, _)| index);
+                    self.text.drain(start..self.cursor);
+                    self.cursor = start;
+                }
+                self.completion = None;
+            }
+            PromptCommand::Clear => {
+                self.error = None;
+                self.text.clear();
+                self.cursor = 0;
+                self.completion = None;
+            }
+            PromptCommand::MoveLeft => {
+                self.cursor = self.text[..self.cursor]
+                    .char_indices()
+                    .last()
+                    .map_or(0, |(index, _)| index);
+            }
+            PromptCommand::MoveRight => {
+                self.cursor += self.text[self.cursor..]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+            }
+            PromptCommand::MoveHome => self.cursor = 0,
+            PromptCommand::MoveEnd => self.cursor = self.text.len(),
+            PromptCommand::DeleteForward => {
+                self.error = None;
+                self.completion = None;
+                let end = self.cursor
+                    + self.text[self.cursor..]
+                        .chars()
+                        .next()
+                        .map_or(0, char::len_utf8);
+                self.text.drain(self.cursor..end);
+            }
+            PromptCommand::ToggleGlob | PromptCommand::ToggleRegex => {
+                if let Some((kind, _)) = self.query() {
+                    let next = match command {
+                        PromptCommand::ToggleGlob => zess_filter::QueryKind::Glob,
+                        _ => zess_filter::QueryKind::Regex,
+                    };
+                    let next = if kind == next {
+                        zess_filter::QueryKind::Plain
+                    } else {
+                        next
+                    };
+                    match &mut self.kind {
+                        PromptKind::Filter { kind, .. }
+                        | PromptKind::MiniBuffer {
+                            input: MiniBufferInput::Query(kind),
+                            ..
+                        } => *kind = next,
+                        _ => unreachable!(),
+                    }
+                    self.error = None;
+                    self.completion = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn query(&self) -> Option<(zess_filter::QueryKind, &str)> {
         match &self.kind {
             PromptKind::Filter { kind, .. }
@@ -1988,28 +2059,12 @@ impl Session {
     }
 
     fn handle_input(&mut self, key: &str) -> Result<()> {
-        if matches!(
-            self.client_state.views[&self.client_state.focus].register,
-            RegisterInput::Selecting
-        ) {
-            let key = if matches!(key, "space" | "Space") {
-                " "
-            } else {
-                key
-            };
-            let mut characters = key.chars();
-            let view = self
-                .client_state
-                .views
-                .get_mut(&self.client_state.focus)
-                .unwrap();
-            view.register = if let (Some(character), None) = (characters.next(), characters.next())
-            {
-                RegisterInput::Selected(character)
-            } else {
-                view.count.clear();
-                RegisterInput::None
-            };
+        let view = self
+            .client_state
+            .views
+            .get_mut(&self.client_state.focus)
+            .unwrap();
+        if view.accept_register_key(key) {
             return Ok(());
         }
         if self.client_state.views[&self.client_state.focus]
@@ -2088,44 +2143,43 @@ impl Session {
                 self.execute_command(&command, &json!({}))
             }
             KeyResolution::Prefix => Ok(()),
-            KeyResolution::Unbound => {
-                let was_pending = !previous_state.keys().is_empty();
-                self.client_state
-                    .views
-                    .get_mut(&self.client_state.focus)
-                    .unwrap()
-                    .register = RegisterInput::None;
-                self.client_state
-                    .views
-                    .get_mut(&self.client_state.focus)
-                    .unwrap()
-                    .count
-                    .clear();
-                self.client_state.key_sequence.clear();
-                if was_pending {
-                    self.cancel_text_command(self.client_state.focus);
-                    return Ok(());
-                }
-                if self.active_prompt().is_some() {
-                    return self.prompt_input(key);
-                }
-                self.cancel_text_command(self.client_state.focus);
-                let buffer = self.client_state.views[&self.client_state.focus]
-                    .location
-                    .buffer;
-                if self
-                    .buffers
-                    .get_mut(&buffer)
-                    .and_then(Buffer::text)
-                    .is_some_and(|text| {
-                        text.view(self.client_state.focus).text_mode() == TextMode::Insert
-                    })
-                {
-                    self.text_input(key)?;
-                }
-                Ok(())
-            }
+            KeyResolution::Unbound => self.unbound_input(key, !previous_state.keys().is_empty()),
         }
+    }
+
+    fn unbound_input(&mut self, key: &str, was_pending: bool) -> Result<()> {
+        self.client_state
+            .views
+            .get_mut(&self.client_state.focus)
+            .unwrap()
+            .register = RegisterInput::None;
+        self.client_state
+            .views
+            .get_mut(&self.client_state.focus)
+            .unwrap()
+            .count
+            .clear();
+        self.client_state.key_sequence.clear();
+        if was_pending {
+            self.cancel_text_command(self.client_state.focus);
+            return Ok(());
+        }
+        if self.active_prompt().is_some() {
+            return self.prompt_input(key);
+        }
+        self.cancel_text_command(self.client_state.focus);
+        let buffer = self.client_state.views[&self.client_state.focus]
+            .location
+            .buffer;
+        if self
+            .buffers
+            .get_mut(&buffer)
+            .and_then(Buffer::text)
+            .is_some_and(|text| text.view(self.client_state.focus).text_mode() == TextMode::Insert)
+        {
+            self.text_input(key)?;
+        }
+        Ok(())
     }
 
     fn text_input(&mut self, key: &str) -> Result<()> {
@@ -2517,131 +2571,7 @@ impl Session {
             PromptCommand::Cancel => {
                 unreachable!("cancellation is handled before taking the prompt")
             }
-            PromptCommand::Submit => {
-                if let PromptKind::MiniBuffer {
-                    purpose,
-                    confirmation,
-                    ..
-                } = &prompt.kind
-                {
-                    let result = self.dispatch(
-                        prompt.target.view,
-                        "layer_result",
-                        layer_result(purpose, &prompt.text, false, confirmation.as_deref()),
-                    );
-                    if let Err(error) = &result {
-                        prompt.error = Some(format!("{error:#}"));
-                        self.client_state.prompt = Some(prompt);
-                    }
-                    return result;
-                }
-                match &prompt.kind {
-                    PromptKind::Command => {
-                        self.execute_command_line(&prompt.text, Some(&prompt))?;
-                    }
-                    PromptKind::WorkspaceSearch => {
-                        if prompt.text.is_empty() {
-                            return Ok(());
-                        }
-                        if let Err(error) = zess_filter::Filter::compile_smart_regex(&prompt.text) {
-                            prompt.error = Some(error.to_string());
-                            self.client_state.prompt = Some(prompt);
-                            return Err(error.into());
-                        }
-                        let origin = prompt.target.view;
-                        let source = self.preview_source(origin).unwrap_or(origin);
-                        self.focus_view(source)?;
-                        let argument = json!({"pattern":prompt.text});
-                        if self
-                            .client_state
-                            .views
-                            .page(source)
-                            .navigation
-                            .plugin
-                            .is_some()
-                        {
-                            self.navigate(
-                                source,
-                                Navigation::Push {
-                                    kind: "workspace-search".into(),
-                                    argument,
-                                },
-                            )?;
-                        } else {
-                            self.open_plugin(source, "workspace-search", argument)?;
-                        }
-                    }
-                    PromptKind::Text(kind) => {
-                        let buffer = prompt.target.buffer;
-                        let effect = self
-                            .buffers
-                            .get_mut(&buffer)
-                            .and_then(Buffer::text)
-                            .context("prompt has no text buffer")?
-                            .submit_prompt(prompt.target.view, *kind, &prompt.text);
-                        let effect = match effect {
-                            Ok(effect) => effect,
-                            Err(error) => {
-                                prompt.error = Some(format!("{error:#}"));
-                                self.client_state.prompt = Some(prompt);
-                                return Err(error);
-                            }
-                        };
-                        self.text_effect(effect)?;
-                    }
-                    PromptKind::DiffSearch(search) => {
-                        let view = self
-                            .client_state
-                            .views
-                            .get_mut(&prompt.target.view)
-                            .unwrap();
-                        let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer]
-                        else {
-                            bail!("search requires a diff")
-                        };
-                        if !prompt.text.is_empty() {
-                            match diff.search(
-                                view.location.diff_presentation,
-                                &prompt.text,
-                                search.selection.row(),
-                                search.forward,
-                            ) {
-                                Ok(Some(row)) => {
-                                    view.location.diff_selection.set_head(Some(row));
-                                    view.location.scroll_mode = ScrollMode::FollowSelection;
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    prompt.error = Some(format!("{error:#}"));
-                                    self.client_state.prompt = Some(prompt);
-                                    return Err(error);
-                                }
-                            }
-                        }
-                        self.client_state
-                            .registers
-                            .set_search_pattern(prompt.text.clone());
-                    }
-                    PromptKind::Filter { kind, .. } => {
-                        let applied = self.client_state.views[&prompt.target.view]
-                            .location
-                            .filter
-                            .query();
-                        if applied.kind != *kind || applied.text != prompt.text {
-                            self.client_state.prompt = Some(prompt);
-                        } else {
-                            self.cancel_prompt_effects(&prompt).inspect_err(|error| {
-                                if self.prompt_target_exists(&prompt) {
-                                    prompt.error = Some(format!("{error:#}"));
-                                    self.client_state.prompt = Some(prompt);
-                                }
-                            })?;
-                        }
-                    }
-                    PromptKind::MiniBuffer { .. } => unreachable!(),
-                }
-                return Ok(());
-            }
+            PromptCommand::Submit => return self.submit_prompt(prompt),
             PromptCommand::CompleteNext
             | PromptCommand::CompletePrevious
             | PromptCommand::CompleteLeft
@@ -2678,75 +2608,138 @@ impl Session {
                 }
                 prompt.cursor = prompt.text.len();
             }
-            PromptCommand::DeleteBackward => {
-                prompt.error = None;
-                if prompt.cursor > 0 {
-                    let start = prompt.text[..prompt.cursor]
-                        .char_indices()
-                        .last()
-                        .map_or(0, |(index, _)| index);
-                    prompt.text.drain(start..prompt.cursor);
-                    prompt.cursor = start;
-                }
-                prompt.completion = None;
-            }
-            PromptCommand::Clear => {
-                prompt.error = None;
-                prompt.text.clear();
-                prompt.cursor = 0;
-                prompt.completion = None;
-            }
-            PromptCommand::MoveLeft => {
-                prompt.cursor = prompt.text[..prompt.cursor]
-                    .char_indices()
-                    .last()
-                    .map_or(0, |(index, _)| index);
-            }
-            PromptCommand::MoveRight => {
-                prompt.cursor += prompt.text[prompt.cursor..]
-                    .chars()
-                    .next()
-                    .map_or(0, char::len_utf8);
-            }
-            PromptCommand::MoveHome => prompt.cursor = 0,
-            PromptCommand::MoveEnd => prompt.cursor = prompt.text.len(),
-            PromptCommand::DeleteForward => {
-                prompt.error = None;
-                prompt.completion = None;
-                let end = prompt.cursor
-                    + prompt.text[prompt.cursor..]
-                        .chars()
-                        .next()
-                        .map_or(0, char::len_utf8);
-                prompt.text.drain(prompt.cursor..end);
-            }
-            PromptCommand::ToggleGlob | PromptCommand::ToggleRegex => {
-                if let Some((kind, _)) = prompt.query() {
-                    let next = match command {
-                        PromptCommand::ToggleGlob => zess_filter::QueryKind::Glob,
-                        _ => zess_filter::QueryKind::Regex,
-                    };
-                    let next = if kind == next {
-                        zess_filter::QueryKind::Plain
-                    } else {
-                        next
-                    };
-                    match &mut prompt.kind {
-                        PromptKind::Filter { kind, .. }
-                        | PromptKind::MiniBuffer {
-                            input: MiniBufferInput::Query(kind),
-                            ..
-                        } => *kind = next,
-                        _ => unreachable!(),
-                    }
-                    prompt.error = None;
-                    prompt.completion = None;
-                }
-            }
-            _ => {}
+            _ => prompt.edit(command),
         }
         self.client_state.prompt = Some(prompt);
         self.update_prompt()
+    }
+
+    fn submit_prompt(&mut self, mut prompt: Prompt) -> Result<()> {
+        if let PromptKind::MiniBuffer {
+            purpose,
+            confirmation,
+            ..
+        } = &prompt.kind
+        {
+            let result = self.dispatch(
+                prompt.target.view,
+                "layer_result",
+                layer_result(purpose, &prompt.text, false, confirmation.as_deref()),
+            );
+            if let Err(error) = &result {
+                prompt.error = Some(format!("{error:#}"));
+                self.client_state.prompt = Some(prompt);
+            }
+            return result;
+        }
+        match &prompt.kind {
+            PromptKind::Command => {
+                self.execute_command_line(&prompt.text, Some(&prompt))?;
+            }
+            PromptKind::WorkspaceSearch => return self.submit_workspace_search(prompt),
+            PromptKind::Text(kind) => {
+                let buffer = prompt.target.buffer;
+                let effect = self
+                    .buffers
+                    .get_mut(&buffer)
+                    .and_then(Buffer::text)
+                    .context("prompt has no text buffer")?
+                    .submit_prompt(prompt.target.view, *kind, &prompt.text);
+                let effect = match effect {
+                    Ok(effect) => effect,
+                    Err(error) => {
+                        prompt.error = Some(format!("{error:#}"));
+                        self.client_state.prompt = Some(prompt);
+                        return Err(error);
+                    }
+                };
+                self.text_effect(effect)?;
+            }
+            PromptKind::DiffSearch(search) => {
+                let view = self
+                    .client_state
+                    .views
+                    .get_mut(&prompt.target.view)
+                    .unwrap();
+                let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
+                    bail!("search requires a diff")
+                };
+                if !prompt.text.is_empty() {
+                    match diff.search(
+                        view.location.diff_presentation,
+                        &prompt.text,
+                        search.selection.row(),
+                        search.forward,
+                    ) {
+                        Ok(Some(row)) => {
+                            view.location.diff_selection.set_head(Some(row));
+                            view.location.scroll_mode = ScrollMode::FollowSelection;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            prompt.error = Some(format!("{error:#}"));
+                            self.client_state.prompt = Some(prompt);
+                            return Err(error);
+                        }
+                    }
+                }
+                self.client_state
+                    .registers
+                    .set_search_pattern(prompt.text.clone());
+            }
+            PromptKind::Filter { kind, .. } => {
+                let applied = self.client_state.views[&prompt.target.view]
+                    .location
+                    .filter
+                    .query();
+                if applied.kind != *kind || applied.text != prompt.text {
+                    self.client_state.prompt = Some(prompt);
+                } else {
+                    self.cancel_prompt_effects(&prompt).inspect_err(|error| {
+                        if self.prompt_target_exists(&prompt) {
+                            prompt.error = Some(format!("{error:#}"));
+                            self.client_state.prompt = Some(prompt);
+                        }
+                    })?;
+                }
+            }
+            PromptKind::MiniBuffer { .. } => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn submit_workspace_search(&mut self, mut prompt: Prompt) -> Result<()> {
+        if prompt.text.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = zess_filter::Filter::compile_smart_regex(&prompt.text) {
+            prompt.error = Some(error.to_string());
+            self.client_state.prompt = Some(prompt);
+            return Err(error.into());
+        }
+        let origin = prompt.target.view;
+        let source = self.preview_source(origin).unwrap_or(origin);
+        self.focus_view(source)?;
+        let argument = json!({"pattern":prompt.text});
+        if self
+            .client_state
+            .views
+            .page(source)
+            .navigation
+            .plugin
+            .is_some()
+        {
+            self.navigate(
+                source,
+                Navigation::Push {
+                    kind: "workspace-search".into(),
+                    argument,
+                },
+            )?;
+        } else {
+            self.open_plugin(source, "workspace-search", argument)?;
+        }
+        Ok(())
     }
 
     fn set_mode(&mut self, view: ViewId, mode: ModeId) -> Result<()> {
@@ -3203,32 +3196,7 @@ impl Session {
                     Some(Instant::now() + Duration::from_millis(after_ms.clamp(10, 60_000)));
             }
             HostRequest::FocusText { buffer_id, line } => {
-                if !matches!(
-                    self.buffers.get(&buffer_id),
-                    Some(Buffer::Text(_) | Buffer::Snapshot { .. })
-                ) {
-                    bail!("source text buffer no longer exists");
-                }
-                let existing = self.client_state.views.iter().find_map(|(&id, view)| {
-                    if view.location.buffer != buffer_id
-                        || self.client_state.views.parent(view.id).is_some()
-                    {
-                        return None;
-                    }
-                    Some(id)
-                });
-                if let Some(existing) = existing {
-                    self.focus_view(existing)?;
-                } else {
-                    self.focus_view(view)?;
-                    self.switch_buffer(buffer_id)?;
-                }
-                self.buffers
-                    .get_mut(&buffer_id)
-                    .and_then(Buffer::text)
-                    .unwrap()
-                    .goto_line(self.client_state.focus, line);
-                self.remember_text();
+                self.focus_text_buffer(view, buffer_id, line)?;
             }
             HostRequest::Message { text } => self.client_state.status = text.into(),
             HostRequest::Error { error } => self.client_state.status = error.into(),
@@ -3263,32 +3231,7 @@ impl Session {
                     .context("view options must be an object")?
                     .extend(options);
             }
-            HostRequest::OpenFile { path, line } => {
-                let path = self.plugin_file_path(&path)?;
-                let existing = self.client_state.views.iter().find_map(|(&id, view)| {
-                    if self.client_state.views.parent(view.id).is_some() {
-                        return None;
-                    }
-                    match &self.buffers[&view.location.buffer] {
-                        Buffer::Text(text) if text.path() == Some(path.as_path()) => Some(id),
-                        _ => None,
-                    }
-                });
-                let buffer = if let Some(existing) = existing {
-                    self.focus_view(existing)?;
-                    self.client_state.views[&existing].location.buffer
-                } else {
-                    self.ensure_buffer_switch_allowed(view)?;
-                    let buffer = self.load_file(&path)?;
-                    self.focus_view(view)?;
-                    self.switch_buffer(buffer)?;
-                    buffer
-                };
-                if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
-                    text.goto_line(self.client_state.focus, line);
-                }
-                self.remember_text();
-            }
+            HostRequest::OpenFile { path, line } => self.open_plugin_file(view, &path, line)?,
             HostRequest::OpenBrowserSource { path, line } => {
                 self.open_browser_source(view, &path, line)?;
             }
@@ -3305,43 +3248,7 @@ impl Session {
                 purpose,
                 text,
                 inline,
-            } => {
-                if self.client_state.views.child(view).is_some() {
-                    bail!("view already has a layer");
-                }
-                self.focus_view(view)?;
-                self.cancel_input_context()?;
-                let view = self.client_state.focus;
-                anyhow::ensure!(
-                    self.client_state.views.child(view).is_none(),
-                    "view already has a layer"
-                );
-                let text = TextBuffer::with_capabilities(
-                    &text,
-                    self.services.borrow().file_system(),
-                    self.syntax_provider.clone(),
-                );
-                let buffer = self.add_buffer(Buffer::Text(text));
-                let child = self.create_page(buffer);
-                self.client_state.views.attach_layer(
-                    child,
-                    LayerAttachment {
-                        parent: view,
-                        content: LayerContent::Draft { purpose },
-                        presentation: if inline {
-                            LayerPresentation::Inline
-                        } else {
-                            LayerPresentation::Pane
-                        },
-                    },
-                );
-                self.focus_view(child)?;
-                self.buffers
-                    .get_mut(&buffer)
-                    .and_then(Buffer::text)
-                    .unwrap()
-                    .execute_command(child, "text.insert")?;
-            }
+            } => self.open_draft_layer(view, purpose, &text, inline)?,
             HostRequest::MiniBuffer {
                 purpose,
                 text,
@@ -3385,6 +3292,109 @@ impl Session {
                 self.close_view_from(view, false)?;
             }
         }
+        Ok(())
+    }
+
+    fn focus_text_buffer(&mut self, view: ViewId, buffer_id: BufferId, line: usize) -> Result<()> {
+        if !matches!(
+            self.buffers.get(&buffer_id),
+            Some(Buffer::Text(_) | Buffer::Snapshot { .. })
+        ) {
+            bail!("source text buffer no longer exists");
+        }
+        let existing = self.client_state.views.iter().find_map(|(&id, view)| {
+            if view.location.buffer != buffer_id
+                || self.client_state.views.parent(view.id).is_some()
+            {
+                return None;
+            }
+            Some(id)
+        });
+        if let Some(existing) = existing {
+            self.focus_view(existing)?;
+        } else {
+            self.focus_view(view)?;
+            self.switch_buffer(buffer_id)?;
+        }
+        self.buffers
+            .get_mut(&buffer_id)
+            .and_then(Buffer::text)
+            .unwrap()
+            .goto_line(self.client_state.focus, line);
+        self.remember_text();
+        Ok(())
+    }
+
+    fn open_plugin_file(&mut self, view: ViewId, path: &str, line: usize) -> Result<()> {
+        let path = self.plugin_file_path(path)?;
+        let existing = self.client_state.views.iter().find_map(|(&id, view)| {
+            if self.client_state.views.parent(view.id).is_some() {
+                return None;
+            }
+            match &self.buffers[&view.location.buffer] {
+                Buffer::Text(text) if text.path() == Some(path.as_path()) => Some(id),
+                _ => None,
+            }
+        });
+        let buffer = if let Some(existing) = existing {
+            self.focus_view(existing)?;
+            self.client_state.views[&existing].location.buffer
+        } else {
+            self.ensure_buffer_switch_allowed(view)?;
+            let buffer = self.load_file(&path)?;
+            self.focus_view(view)?;
+            self.switch_buffer(buffer)?;
+            buffer
+        };
+        if let Some(text) = self.buffers.get_mut(&buffer).and_then(Buffer::text) {
+            text.goto_line(self.client_state.focus, line);
+        }
+        self.remember_text();
+        Ok(())
+    }
+
+    fn open_draft_layer(
+        &mut self,
+        view: ViewId,
+        purpose: String,
+        text: &str,
+        inline: bool,
+    ) -> Result<()> {
+        if self.client_state.views.child(view).is_some() {
+            bail!("view already has a layer");
+        }
+        self.focus_view(view)?;
+        self.cancel_input_context()?;
+        let view = self.client_state.focus;
+        anyhow::ensure!(
+            self.client_state.views.child(view).is_none(),
+            "view already has a layer"
+        );
+        let text = TextBuffer::with_capabilities(
+            text,
+            self.services.borrow().file_system(),
+            self.syntax_provider.clone(),
+        );
+        let buffer = self.add_buffer(Buffer::Text(text));
+        let child = self.create_page(buffer);
+        self.client_state.views.attach_layer(
+            child,
+            LayerAttachment {
+                parent: view,
+                content: LayerContent::Draft { purpose },
+                presentation: if inline {
+                    LayerPresentation::Inline
+                } else {
+                    LayerPresentation::Pane
+                },
+            },
+        );
+        self.focus_view(child)?;
+        self.buffers
+            .get_mut(&buffer)
+            .and_then(Buffer::text)
+            .unwrap()
+            .execute_command(child, "text.insert")?;
         Ok(())
     }
 
@@ -3591,54 +3601,8 @@ impl Session {
         }
         self.leave_page(page)?;
         let view = &self.client_state.views[&id];
-        let buffer = view.location.buffer;
         if let Some(parent) = self.client_state.views.parent(view.id) {
-            if matches!(
-                self.client_state.views.layer_content(view.id),
-                Some(LayerContent::File)
-            ) {
-                self.client_state.views.detach_layer(id);
-                self.retire_page(page)?;
-                self.remove_file_watch(buffer);
-                self.buffers.remove(&buffer);
-                self.activate_view(parent);
-                self.remember_text();
-                return Ok(());
-            }
-            let purpose = match &self.client_state.views.layer_content(view.id) {
-                Some(LayerContent::Draft { purpose }) => purpose.clone(),
-                _ => unreachable!("a draft layer must have a purpose"),
-            };
-            let text = self
-                .buffers
-                .get_mut(&buffer)
-                .and_then(Buffer::text)
-                .unwrap()
-                .text();
-            self.client_state
-                .views
-                .get_mut(&parent)
-                .unwrap()
-                .location
-                .memories
-                .insert(format!("draft:{purpose}"), json!({"text":text}));
-            if self.scripts.is_some() {
-                self.dispatch(
-                    parent,
-                    "layer_result",
-                    layer_result(&purpose, &text, force, None),
-                )?;
-            } else if !force {
-                bail!(
-                    "plugin runtime unavailable; draft retained in the layer until :config-reload succeeds"
-                );
-            }
-            self.client_state.views.detach_layer(id);
-            self.retire_page(page)?;
-            self.remove_file_watch(buffer);
-            self.buffers.remove(&buffer);
-            self.activate_view(parent);
-            return Ok(());
+            return self.close_layer(id, parent, force);
         }
         self.retire_page(page)?;
         self.client_state.layout = self
@@ -3669,6 +3633,52 @@ impl Session {
                 focus = layer;
             }
             self.activate_view(focus);
+            self.remember_text();
+        }
+        Ok(())
+    }
+
+    fn close_layer(&mut self, id: ViewId, parent: ViewId, force: bool) -> Result<()> {
+        let page = self.client_state.views.page_id(id);
+        let buffer = self.client_state.views[&id].location.buffer;
+        let purpose = match self.client_state.views.layer_content(id) {
+            Some(LayerContent::File) => None,
+            Some(LayerContent::Draft { purpose }) => Some(purpose.clone()),
+            None => unreachable!("a view with a parent must have layer content"),
+        };
+        let file_layer = purpose.is_none();
+        if let Some(purpose) = purpose {
+            let text = self
+                .buffers
+                .get_mut(&buffer)
+                .and_then(Buffer::text)
+                .unwrap()
+                .text();
+            self.client_state
+                .views
+                .get_mut(&parent)
+                .unwrap()
+                .location
+                .memories
+                .insert(format!("draft:{purpose}"), json!({"text":text}));
+            if self.scripts.is_some() {
+                self.dispatch(
+                    parent,
+                    "layer_result",
+                    layer_result(&purpose, &text, force, None),
+                )?;
+            } else if !force {
+                bail!(
+                    "plugin runtime unavailable; draft retained in the layer until :config-reload succeeds"
+                );
+            }
+        }
+        self.client_state.views.detach_layer(id);
+        self.retire_page(page)?;
+        self.remove_file_watch(buffer);
+        self.buffers.remove(&buffer);
+        self.activate_view(parent);
+        if file_layer {
             self.remember_text();
         }
         Ok(())

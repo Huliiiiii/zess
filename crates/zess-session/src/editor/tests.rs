@@ -208,7 +208,7 @@ fn preview_groups(session: &Session) -> impl Iterator<Item = &pages::PreviewSlot
 }
 
 fn panes(session: &Session) -> Vec<(ViewId, usize, usize, usize, usize)> {
-    let mut panes = Vec::new();
+    let mut rectangles = Vec::new();
     let mut pages = Vec::new();
     session
         .client_state
@@ -228,9 +228,9 @@ fn panes(session: &Session) -> Vec<(ViewId, usize, usize, usize, usize)> {
         session
             .client_state
             .views
-            .rectangles(page, area, &mut panes);
+            .rectangles(page, area, &mut rectangles);
     }
-    panes
+    rectangles
         .into_iter()
         .filter_map(|(target, rect)| match target {
             RenderTarget::View(id) => Some((id, rect.x, rect.y, rect.width, rect.height)),
@@ -445,13 +445,13 @@ fn quitting_is_rejected_when_a_hidden_document_has_unsaved_changes() {
     let scratch = session.client_state.views[&session.client_state.focus]
         .location
         .buffer;
-    for id in session
-        .client_state
-        .client_actions
-        .iter()
-        .map(|action| action.id)
-        .collect::<Vec<_>>()
-    {
+    for _ in 0..session.client_state.client_actions.len() {
+        let id = session
+            .client_state
+            .client_actions
+            .first()
+            .expect("workspace actions should remain queued until acknowledged")
+            .id;
         assert_eq!(
             session.begin_operation(
                 "workspace",
@@ -1818,12 +1818,12 @@ fn leaving_files_releases_browser_observations_and_reopening_reads_current_conte
 #[test]
 fn closing_one_git_view_keeps_the_other_views_requests_and_observations_alive() {
     let fixture = Fixture::new();
-    let status = std::process::Command::new("git")
+    let init = std::process::Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(&fixture.0)
         .status()
         .unwrap();
-    assert!(status.success());
+    assert!(init.success());
     fs::write(fixture.0.join("note.txt"), "git preview").unwrap();
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();

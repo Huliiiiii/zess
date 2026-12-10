@@ -30,6 +30,64 @@ struct Document {
     servers: Vec<DocumentServer>,
 }
 
+impl Document {
+    fn for_text(
+        text: &TextBuffer,
+        workspace: &Path,
+        syntax: &dyn SyntaxProvider,
+        filesystem: &dyn FileSystem,
+    ) -> Option<Self> {
+        let path = text.path().filter(|path| path.starts_with(workspace))?;
+        let language = text.language_id()?;
+        let id = syntax.language_for_name(language)?;
+        let uri = Url::from_file_path(path).ok()?;
+        let config = syntax.config(id);
+        let mut servers = Vec::new();
+        let mut root = None;
+        for features in &config.language_servers {
+            let definition = features.has_feature(LanguageServerFeature::GotoDefinition);
+            let diagnostics = features.has_feature(LanguageServerFeature::Diagnostics);
+            if !definition && !diagnostics {
+                continue;
+            }
+            let Some(server) = syntax.language_server(&features.name) else {
+                continue;
+            };
+            let root =
+                root.get_or_insert_with(|| language_root(workspace, path, config, filesystem));
+            if let Some(patterns) = &server.required_root_patterns
+                && !filesystem.read_dir(root).is_ok_and(|entries| {
+                    entries
+                        .into_iter()
+                        .any(|entry| patterns.is_match(entry.file_name()))
+                })
+            {
+                continue;
+            }
+            let key = ServerKey {
+                name: features.name.clone(),
+                root: root.clone(),
+            };
+            servers.push(DocumentServer {
+                key,
+                definition,
+                diagnostics,
+            });
+        }
+        Some(Self {
+            path: path.to_owned(),
+            language: language.to_owned(),
+            language_id: config
+                .language_server_language_id
+                .as_deref()
+                .unwrap_or(language)
+                .to_owned(),
+            uri,
+            servers,
+        })
+    }
+}
+
 enum DefinitionTarget {
     Client(String),
     View {
@@ -90,6 +148,10 @@ fn language_root(
     root.unwrap_or(workspace).to_owned()
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each language-server key has one map entry, which owns the running server without a separate allocation."
+)]
 enum ServerState {
     Running(Server),
     Failed,
@@ -154,68 +216,15 @@ impl LanguageServers {
             if self.documents.contains_key(&buffer) || !eligible(buffer) {
                 continue;
             }
-            let Some(path) = text.path().filter(|path| path.starts_with(workspace)) else {
+            let Some(document) = Document::for_text(text, workspace, syntax, filesystem) else {
                 continue;
             };
-            let Some(language) = text.language_id() else {
-                continue;
-            };
-            let Some(id) = syntax.language_for_name(language) else {
-                continue;
-            };
-            let Ok(uri) = Url::from_file_path(path) else {
-                continue;
-            };
-            let config = syntax.config(id);
-            let mut servers = Vec::new();
-            let mut root = None;
-            for features in &config.language_servers {
-                let definition = features.has_feature(LanguageServerFeature::GotoDefinition);
-                let diagnostics = features.has_feature(LanguageServerFeature::Diagnostics);
-                if !definition && !diagnostics {
-                    continue;
+            for route in &document.servers {
+                if matches!(self.servers.get(&route.key), Some(ServerState::Failed)) {
+                    self.servers.remove(&route.key);
                 }
-                let Some(server) = syntax.language_server(&features.name) else {
-                    continue;
-                };
-                let root =
-                    root.get_or_insert_with(|| language_root(workspace, path, config, filesystem));
-                if let Some(patterns) = &server.required_root_patterns
-                    && !filesystem.read_dir(root).is_ok_and(|entries| {
-                        entries
-                            .into_iter()
-                            .any(|entry| patterns.is_match(entry.file_name()))
-                    })
-                {
-                    continue;
-                }
-                let key = ServerKey {
-                    name: features.name.clone(),
-                    root: root.clone(),
-                };
-                if matches!(self.servers.get(&key), Some(ServerState::Failed)) {
-                    self.servers.remove(&key);
-                }
-                servers.push(DocumentServer {
-                    key,
-                    definition,
-                    diagnostics,
-                });
             }
-            self.documents.insert(
-                buffer,
-                Document {
-                    path: path.to_owned(),
-                    language: language.to_owned(),
-                    language_id: config
-                        .language_server_language_id
-                        .as_deref()
-                        .unwrap_or(language)
-                        .to_owned(),
-                    uri,
-                    servers,
-                },
-            );
+            self.documents.insert(buffer, document);
         }
 
         let mut referenced = HashSet::new();

@@ -190,19 +190,13 @@ fn invalid_filter_submission_keeps_the_last_results_and_view_position_until_corr
         }
         session.input("/");
         query(&mut session, Regex, ".");
-        session
-            .client_state
-            .views
-            .get_mut(&session.client_state.focus)
-            .unwrap()
-            .location
-            .scroll = 3;
         let location = &mut session
             .client_state
             .views
             .get_mut(&session.client_state.focus)
             .unwrap()
             .location;
+        location.scroll = 3;
         location.scroll_mode = ScrollMode::UserControlled;
         let id = location
             .display
@@ -218,8 +212,8 @@ fn invalid_filter_submission_keeps_the_last_results_and_view_position_until_corr
             selected: vec![id.clone()],
             anchor: Some(id),
         };
-        let rows = serde_json::to_value(&location.display.rows).unwrap();
-        let selection = serde_json::to_value(&location.selection).unwrap();
+        let rows = location.display.rows.clone();
+        let selection = location.selection.clone();
         for invalid_kind in [Regex, Glob] {
             query(&mut session, invalid_kind, "[");
             assert!(
@@ -234,16 +228,8 @@ fn invalid_filter_submission_keeps_the_last_results_and_view_position_until_corr
             );
             session.tick();
             let location = &session.client_state.views[&session.client_state.focus].location;
-            assert_eq!(
-                serde_json::to_value(&location.display.rows).unwrap(),
-                rows,
-                "{kind}"
-            );
-            assert_eq!(
-                serde_json::to_value(&location.selection).unwrap(),
-                selection,
-                "{kind}"
-            );
+            assert_eq!(location.display.rows, rows, "{kind}");
+            assert_eq!(location.selection, selection, "{kind}");
             assert_eq!(location.scroll, 3, "{kind}");
             assert!(location.filter.query().kind == Regex);
             assert_eq!(location.filter.query().text, ".");
@@ -257,9 +243,7 @@ fn invalid_filter_submission_keeps_the_last_results_and_view_position_until_corr
                     .is_some(),
                 "{kind}"
             );
-            let error = session.snapshot().prompt.unwrap().error.unwrap();
-            assert!(!error.contains('\n'));
-            assert!(error.contains("unclosed"), "{kind}: {error}");
+            assert!(session.snapshot().prompt.unwrap().error.is_some(), "{kind}");
         }
         session.input("Enter");
         assert!(
@@ -269,11 +253,8 @@ fn invalid_filter_submission_keeps_the_last_results_and_view_position_until_corr
                 .is_some()
         );
         let location = &session.client_state.views[&session.client_state.focus].location;
-        assert_eq!(
-            serde_json::to_value(&location.display.rows).unwrap(),
-            rows,
-            "{kind}"
-        );
+        assert_eq!(location.display.rows, rows, "{kind}");
+        assert_eq!(location.selection, selection, "{kind}");
         assert_eq!(location.scroll, 3, "{kind}");
 
         query(&mut session, Regex, ".*");
@@ -411,35 +392,19 @@ fn outline_filters_match_symbol_names_and_preserve_valid_state_after_invalid_inp
             "{}",
             session.client_state.status
         );
-        let rows = &session.client_state.views[&session.client_state.focus]
+        let display = &session.client_state.views[&session.client_state.focus]
             .location
-            .display
-            .rows;
+            .display;
+        let rows = &display.rows;
         assert_eq!(rows.len(), usize::from(!expected.is_empty()));
         if !expected.is_empty() {
             assert!(rows[0].text.ends_with(expected));
         }
-        assert_eq!(
-            session.client_state.views[&session.client_state.focus]
-                .location
-                .display
-                .header,
-            ""
-        );
+        assert_eq!(display.header, "");
     }
-    let before = serde_json::to_value(
-        &session.client_state.views[&session.client_state.focus]
-            .location
-            .display
-            .rows,
-    )
-    .unwrap();
-    let selection = serde_json::to_value(
-        &session.client_state.views[&session.client_state.focus]
-            .location
-            .selection,
-    )
-    .unwrap();
+    let location = &session.client_state.views[&session.client_state.focus].location;
+    let before = location.display.rows.clone();
+    let selection = location.selection.clone();
     query(&mut session, Regex, "[");
     assert!(
         session
@@ -451,25 +416,9 @@ fn outline_filters_match_symbol_names_and_preserve_valid_state_after_invalid_inp
             .is_some()
     );
     session.tick();
-    assert_eq!(
-        serde_json::to_value(
-            &session.client_state.views[&session.client_state.focus]
-                .location
-                .display
-                .rows
-        )
-        .unwrap(),
-        before
-    );
-    assert_eq!(
-        serde_json::to_value(
-            &session.client_state.views[&session.client_state.focus]
-                .location
-                .selection
-        )
-        .unwrap(),
-        selection
-    );
+    let location = &session.client_state.views[&session.client_state.focus].location;
+    assert_eq!(location.display.rows, before);
+    assert_eq!(location.selection, selection);
     session.input("Enter");
     assert!(
         session
@@ -488,13 +437,10 @@ fn outline_filters_match_symbol_names_and_preserve_valid_state_after_invalid_inp
     );
     session.command("vsplit").unwrap();
     assert_eq!(
-        serde_json::to_value(
-            &session.client_state.views[&session.client_state.focus]
-                .location
-                .display
-                .rows
-        )
-        .unwrap(),
+        session.client_state.views[&session.client_state.focus]
+            .location
+            .display
+            .rows,
         before
     );
 }

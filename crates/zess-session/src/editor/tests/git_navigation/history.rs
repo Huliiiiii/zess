@@ -160,8 +160,7 @@ fn changing_commits_starts_the_file_selection_at_the_first_file() {
     );
 }
 
-#[test]
-fn history_shows_commit_information_and_file_line_counts_in_fixed_vertical_panes() {
+fn history_preview_fixture() -> Fixture {
     let fixture = Fixture::new();
     git(&fixture, &["init", "--quiet"]);
     fs::create_dir(fixture.0.join("dir")).unwrap();
@@ -186,7 +185,10 @@ fn history_shows_commit_information_and_file_line_counts_in_fixed_vertical_panes
             "More details",
         ],
     );
-    let oid = git(&fixture, &["rev-parse", "HEAD"]);
+    fixture
+}
+
+fn open_history_preview(fixture: &Fixture) -> (Session, ViewId) {
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     for key in ["C-w", "2"] {
@@ -194,6 +196,22 @@ fn history_shows_commit_information_and_file_line_counts_in_fixed_vertical_panes
     }
     let source = session.client_state.focus;
     settle(&mut session);
+    (session, source)
+}
+
+#[test]
+fn history_shows_commit_information_and_file_line_counts() {
+    fn cells(row: &DisplayRow) -> Vec<(&str, &str)> {
+        row.cells
+            .iter()
+            .flat_map(|cell| &cell.spans)
+            .map(|span| (span.text.as_str(), span.style.as_str()))
+            .collect()
+    }
+
+    let fixture = history_preview_fixture();
+    let oid = git(&fixture, &["rev-parse", "HEAD"]);
+    let (session, source) = open_history_preview(&fixture);
     assert_eq!(session.client_state.focus, source);
     let info = pane_rows(&session, source, "commit-info")
         .iter()
@@ -216,13 +234,6 @@ fn history_shows_commit_information_and_file_line_counts_in_fixed_vertical_panes
             "image.bin"
         ]
     );
-    fn cells(row: &DisplayRow) -> Vec<(&str, &str)> {
-        row.cells
-            .iter()
-            .flat_map(|cell| &cell.spans)
-            .map(|span| (span.text.as_str(), span.style.as_str()))
-            .collect()
-    }
     assert_eq!(
         cells(&summary[0]),
         [("+4", "git.added"), ("-1", "git.deleted")]
@@ -249,6 +260,13 @@ fn history_shows_commit_information_and_file_line_counts_in_fixed_vertical_panes
         [("+1", "git.added"), ("-1", "git.deleted")]
     );
     assert_eq!(cells(&summary[5]), [("binary", "comment")]);
+}
+
+#[test]
+fn history_keeps_the_commit_information_above_the_summary_at_different_widths() {
+    let fixture = history_preview_fixture();
+    let oid = git(&fixture, &["rev-parse", "HEAD"]);
+    let (mut session, source) = open_history_preview(&fixture);
     for width in [80, 400] {
         session.resize(width, 40);
         let layout = panes(&session);

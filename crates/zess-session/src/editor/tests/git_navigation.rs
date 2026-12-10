@@ -528,12 +528,8 @@ fn loading_updates_preserve_preview_group_members_and_geometry() {
         .members
         .iter()
         .map(|member| {
-            (
-                member.view().unwrap().id,
-                session.client_state.views[&member.view().unwrap().id]
-                    .location
-                    .buffer,
-            )
+            let view = member.view().unwrap();
+            (view.id, view.location.buffer)
         })
         .collect::<Vec<_>>();
     assert_eq!(before.len(), 3);
@@ -567,6 +563,48 @@ fn loading_updates_preserve_preview_group_members_and_geometry() {
     }
 }
 
+fn diff_preview_buffers(session: &Session, source: ViewId) -> Vec<(ViewId, BufferId)> {
+    let members = session
+        .client_state
+        .views
+        .page(source)
+        .previews
+        .as_ref()
+        .unwrap()
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member.view().unwrap().id,
+                session.client_state.views[&member.view().unwrap().id]
+                    .location
+                    .buffer,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(members.len(), 2);
+    members
+}
+
+fn assert_diff_previews_released(
+    session: &Session,
+    members: &[(ViewId, BufferId)],
+    file_queries: usize,
+) {
+    assert!(preview_groups(session).next().is_none());
+    assert!(members.iter().all(
+        |(view, buffer)| !session.client_state.views.contains_key(view)
+            && !session.buffers.contains_key(buffer)
+    ));
+    let stats = session.services.borrow_mut().call_script(
+        &mut zess_services::ScriptJobs::default(),
+        "service.stats",
+        &json!({}),
+    );
+    assert_eq!(stats["jobs"], 0);
+    assert_eq!(stats["observed_queries"], file_queries);
+}
+
 #[test]
 fn closing_changes_after_leaving_either_diff_pane_releases_its_previews() {
     let (fixture, path) = repository();
@@ -580,36 +618,7 @@ fn closing_changes_after_leaving_either_diff_pane_releases_its_previews() {
         session.command("git").unwrap();
         let source = session.client_state.focus;
         settle(&mut session);
-        assert_eq!(
-            session
-                .client_state
-                .views
-                .page(source)
-                .previews
-                .as_ref()
-                .unwrap()
-                .members
-                .len(),
-            2
-        );
-        let members = session
-            .client_state
-            .views
-            .page(source)
-            .previews
-            .as_ref()
-            .unwrap()
-            .members
-            .iter()
-            .map(|member| {
-                (
-                    member.view().unwrap().id,
-                    session.client_state.views[&member.view().unwrap().id]
-                        .location
-                        .buffer,
-                )
-            })
-            .collect::<Vec<_>>();
+        let members = diff_preview_buffers(&session, source);
         let target = session
             .client_state
             .views
@@ -642,19 +651,8 @@ fn closing_changes_after_leaving_either_diff_pane_releases_its_previews() {
         assert_eq!(session.client_state.focus, source);
         assert_eq!(session.client_state.views[&source].location.buffer, buffer);
         assert!(!session.exiting());
-        assert!(preview_groups(&session).next().is_none());
         assert_eq!(panes(&session).len(), 1);
-        assert!(members.iter().all(
-            |(view, buffer)| !session.client_state.views.contains_key(view)
-                && !session.buffers.contains_key(buffer)
-        ));
-        let stats = session.services.borrow_mut().call_script(
-            &mut zess_services::ScriptJobs::default(),
-            "service.stats",
-            &json!({}),
-        );
-        assert_eq!(stats["jobs"], 0);
-        assert_eq!(stats["observed_queries"], 0);
+        assert_diff_previews_released(&session, &members, 0);
         session.command("git").unwrap();
         settle(&mut session);
         assert_eq!(
@@ -683,37 +681,9 @@ fn leaving_changes_releases_both_diff_previews_and_their_observations() {
         session.command("git").unwrap();
         settle(&mut session);
         let source = session.client_state.focus;
-        let members = session
-            .client_state
-            .views
-            .page(source)
-            .previews
-            .as_ref()
-            .unwrap()
-            .members
-            .iter()
-            .map(|member| {
-                (
-                    member.view().unwrap().id,
-                    session.client_state.views[&member.view().unwrap().id]
-                        .location
-                        .buffer,
-                )
-            })
-            .collect::<Vec<_>>();
+        let members = diff_preview_buffers(&session, source);
         session.command(command).unwrap();
-        assert!(preview_groups(&session).next().is_none());
-        assert!(members.iter().all(
-            |(view, buffer)| !session.client_state.views.contains_key(view)
-                && !session.buffers.contains_key(buffer)
-        ));
-        let stats = session.services.borrow_mut().call_script(
-            &mut zess_services::ScriptJobs::default(),
-            "service.stats",
-            &json!({}),
-        );
-        assert_eq!(stats["jobs"], 0);
-        assert_eq!(stats["observed_queries"], file_queries);
+        assert_diff_previews_released(&session, &members, file_queries);
         assert!(!session.exiting());
     }
 }

@@ -1157,6 +1157,10 @@ fn browsing_mapped_output_keeps_its_scroll_and_focuses_the_visible_change_block(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scenario follows one rendered multifile diff from its file headers and selectable changes to the source file opened from the selected row."
+)]
 fn file_headers_keep_multifile_changes_and_source_navigation_mapped() {
     let fixture = Fixture::new();
     git(&fixture, &["init", "--quiet"]);

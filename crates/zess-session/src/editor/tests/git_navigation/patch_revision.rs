@@ -33,6 +33,10 @@ impl ProcessRunner for PauseGitApply {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The same selection is submitted with stale and current revisions so the test can compare both outcomes against the Index."
+)]
 fn staging_rows_requires_the_published_diff_revision() {
     let (fixture, path) = repository();
     fs::write(&path, "historical\nfirst addition\nsecond addition\n").unwrap();

@@ -122,6 +122,10 @@ fn pending_file_operations_block_a_temporary_file_browser_from_closing() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scenario follows one unsaved buffer through a browser round trip and verifies its text, selection, save, and eventual release."
+)]
 fn closing_a_browser_returns_to_the_unsaved_temporary_file() {
     for command in ["files", "git"] {
         let (fixture, path) = repository();

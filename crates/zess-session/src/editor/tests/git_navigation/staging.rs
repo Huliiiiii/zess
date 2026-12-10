@@ -172,7 +172,7 @@ fn staging_requires_the_invoked_selection_to_match_the_current_git_status() {
         selected: vec!["file:note.txt".into(), "file:surviving.txt".into()],
     };
     let generation = input.generation + 1;
-    let stage = |selection, revision| CommandAction::Invoke {
+    let stage_action = |selection, revision| CommandAction::Invoke {
         target: CommandTarget::Page {
             subscription_id,
             input: PageCommandInput {
@@ -185,7 +185,7 @@ fn staging_requires_the_invoked_selection_to_match_the_current_git_status() {
         name: "git.stage".into(),
         argument: json!({}),
     };
-    let stale = stage(selection.clone(), revision);
+    let stale = stage_action(selection.clone(), revision);
     input.selection = selection;
     input.generation = generation;
     session.handle_resource(ResourceRequest::Update {
@@ -229,7 +229,7 @@ fn staging_requires_the_invoked_selection_to_match_the_current_git_status() {
         anchor: Some("file:surviving.txt".into()),
         selected: vec!["file:surviving.txt".into()],
     };
-    let surviving = stage(
+    let surviving = stage_action(
         input.selection.clone(),
         current_revision.into_inner().unwrap(),
     );
@@ -596,6 +596,10 @@ fn diff_source_edits_use_an_independent_file_layer_and_saving_keeps_it_open() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The search sequence checks preview and cancellation on one diff, then uses the shared pattern in a text document and back in the diff."
+)]
 fn diff_search_previews_and_cancels_rows_and_shares_the_text_search_pattern() {
     let (fixture, path) = repository();
     fs::write(&path, "historical\nfirst addition\nsecond addition\n").unwrap();

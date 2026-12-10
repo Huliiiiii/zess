@@ -99,6 +99,36 @@ fn reopening_a_plugin_with_arguments_applies_the_new_request() {
     assert_eq!(selected_row(&session, session.client_state.focus).id, "z");
 }
 
+fn write_preview_commands(fixture: &Fixture, focus: bool) -> PathBuf {
+    let focus = if focus { "#t" } else { "#f" };
+    fixture.write(
+        "preview-commands.w",
+        &format!(
+            r#"
+require "zess/buffer"
+require "zess/ui"
+register-command "trio" 'workspace "Show three previews"
+  lambda : argument
+    request-preview-group
+      list
+        preview-pane "one" "one" : preview-text "one"
+        preview-pane "two" "two" : preview-text "two"
+        preview-pane "three" "three" : preview-text "three"
+      preview-layout-rows
+      . #f
+register-command "pair" 'workspace "Show paired previews"
+  lambda : argument
+    request-preview-group
+      list
+        preview-pane "before" "before" : preview-text "old\nsecond"
+        preview-pane "after" "after" : preview-text "new\nsecond"
+      preview-layout-rows
+      . {focus}
+"#,
+        ),
+    )
+}
+
 #[test]
 fn preview_commands_update_the_containing_page_and_release_retired_slots() {
     let scripts = Fixture::new();
@@ -121,33 +151,7 @@ fn preview_commands_update_the_containing_page_and_release_retired_slots() {
                 .scripts
                 .as_mut()
                 .unwrap()
-                .load(&scripts.write(
-                    "preview-commands.w",
-                    &format!(
-                        r#"
-require "zess/buffer"
-require "zess/ui"
-register-command "trio" 'workspace "Show three previews"
-  lambda : argument
-    request-preview-group
-      list
-        preview-pane "one" "one" : preview-text "one"
-        preview-pane "two" "two" : preview-text "two"
-        preview-pane "three" "three" : preview-text "three"
-      preview-layout-rows
-      . #f
-register-command "pair" 'workspace "Show paired previews"
-  lambda : argument
-    request-preview-group
-      list
-        preview-pane "before" "before" : preview-text "old\nsecond"
-        preview-pane "after" "after" : preview-text "new\nsecond"
-      preview-layout-rows
-      . {}
-"#,
-                        if focus { "#t" } else { "#f" }
-                    ),
-                ))
+                .load(&write_preview_commands(&scripts, focus))
                 .unwrap();
             session.command("trio").unwrap();
             let retired = &session

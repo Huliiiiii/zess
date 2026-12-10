@@ -60,6 +60,166 @@ impl View {
             .reconcile(&self.location.display.rows);
     }
 
+    pub(super) fn accept_register_key(&mut self, key: &str) -> bool {
+        if !matches!(self.register, RegisterInput::Selecting) {
+            return false;
+        }
+        let key = if matches!(key, "space" | "Space") {
+            " "
+        } else {
+            key
+        };
+        let mut characters = key.chars();
+        self.register = if let (Some(character), None) = (characters.next(), characters.next()) {
+            RegisterInput::Selected(character)
+        } else {
+            self.count.clear();
+            RegisterInput::None
+        };
+        true
+    }
+
+    fn apply_item_selection(&mut self, command: DataCommand) -> Option<SelectionChange> {
+        self.jump = None;
+        self.location.scroll_mode = ScrollMode::FollowSelection;
+        let count = std::mem::take(&mut self.count).value();
+        self.reconcile_selection();
+        let ids = self.item_ids();
+        if ids.is_empty()
+            && !matches!(
+                command,
+                DataCommand::SelectMode
+                    | DataCommand::Escape
+                    | DataCommand::KeepPrimary
+                    | DataCommand::SelectAll
+            )
+        {
+            return None;
+        }
+        let current = self
+            .location
+            .selection
+            .primary
+            .as_ref()
+            .and_then(|id| ids.iter().position(|other| id == other))
+            .unwrap_or(0);
+        let last = ids.len().saturating_sub(1);
+        match command {
+            DataCommand::SelectMode => {
+                if self.location.mode == ModeId::SELECT {
+                    self.location.mode = ModeId::NORMAL;
+                } else {
+                    self.location.mode = ModeId::SELECT;
+                    self.location.selection.anchor = self.location.selection.primary.clone();
+                }
+            }
+            DataCommand::Escape | DataCommand::KeepPrimary => {
+                self.location.mode = ModeId::NORMAL;
+                self.select_primary();
+            }
+            DataCommand::CopySelectionDown => {
+                let next = ids[(current + 1).min(last)].clone();
+                if !self.location.selection.selected.contains(&next) {
+                    self.location.selection.selected.push(next.clone());
+                }
+                self.location.selection.primary = Some(next.clone());
+                self.location.selection.anchor = Some(next);
+            }
+            DataCommand::SelectAll => self.location.selection.selected = ids,
+            DataCommand::MoveDown
+            | DataCommand::MoveUp
+            | DataCommand::GotoFirst
+            | DataCommand::GotoLast
+            | DataCommand::PageHalfDown
+            | DataCommand::PageHalfUp
+            | DataCommand::ExtendLines => {
+                self.move_item_selection(command, &ids, current, count);
+            }
+            DataCommand::SelectRegister
+            | DataCommand::GotoWord
+            | DataCommand::Filter
+            | DataCommand::Refresh => {
+                unreachable!("handled before selection movement")
+            }
+        }
+        let navigation = match command {
+            DataCommand::MoveDown | DataCommand::MoveUp | DataCommand::ExtendLines => {
+                Some(if count.is_some() {
+                    ItemNavigation::Jump
+                } else {
+                    ItemNavigation::Step
+                })
+            }
+            DataCommand::CopySelectionDown => Some(ItemNavigation::Step),
+            DataCommand::GotoFirst
+            | DataCommand::GotoLast
+            | DataCommand::PageHalfDown
+            | DataCommand::PageHalfUp => Some(ItemNavigation::Jump),
+            _ => None,
+        };
+        Some(SelectionChange { navigation })
+    }
+
+    fn move_item_selection(
+        &mut self,
+        command: DataCommand,
+        ids: &[String],
+        current: usize,
+        count: Option<usize>,
+    ) {
+        let repeat = count.unwrap_or(1).max(1);
+        let last = ids.len().saturating_sub(1);
+        let page_scroll = match command {
+            DataCommand::PageHalfDown => Some(zess_ui::HalfPageScroll::new(
+                self.viewport_height,
+                repeat,
+                zess_ui::ScrollDirection::Down,
+            )),
+            DataCommand::PageHalfUp => Some(zess_ui::HalfPageScroll::new(
+                self.viewport_height,
+                repeat,
+                zess_ui::ScrollDirection::Up,
+            )),
+            _ => None,
+        };
+        let target = match command {
+            DataCommand::MoveDown | DataCommand::ExtendLines => {
+                current.saturating_add(repeat).min(last)
+            }
+            DataCommand::MoveUp => current.saturating_sub(repeat),
+            DataCommand::GotoFirst => count.map_or(0, |count| count.saturating_sub(1).min(last)),
+            DataCommand::GotoLast => count.map_or(last, |count| count.saturating_sub(1).min(last)),
+            DataCommand::PageHalfDown => current
+                .saturating_add(page_scroll.as_ref().unwrap().distance())
+                .min(last),
+            _ => current.saturating_sub(page_scroll.as_ref().unwrap().distance()),
+        };
+        if let Some(page_scroll) = page_scroll {
+            let row = self
+                .location
+                .display
+                .rows
+                .iter()
+                .position(|row| row.id == ids[target])
+                .unwrap();
+            self.location.scroll = page_scroll.viewport_start(self.location.scroll, row, 5);
+        }
+        self.location.selection.primary = Some(ids[target].clone());
+        if self.location.mode == ModeId::SELECT || command == DataCommand::ExtendLines {
+            let anchor = self
+                .location
+                .selection
+                .anchor
+                .as_ref()
+                .and_then(|id| ids.iter().position(|other| id == other))
+                .unwrap_or(current);
+            self.location.selection.selected =
+                ids[anchor.min(target)..=anchor.max(target)].to_vec();
+        } else {
+            self.select_primary();
+        }
+    }
+
     fn select_primary(&mut self) {
         self.location.selection.selected =
             self.location.selection.primary.iter().cloned().collect();
@@ -99,141 +259,10 @@ impl Session {
             return self.dispatch(id, "refresh", Value::Null);
         }
         let view = self.client_state.views.get_mut(&id).unwrap();
-        view.jump = None;
-        view.location.scroll_mode = ScrollMode::FollowSelection;
-        let count = std::mem::take(&mut view.count).value();
-        let repeat = count.unwrap_or(1).max(1);
-        view.reconcile_selection();
-        let ids = view.item_ids();
-        if ids.is_empty()
-            && !matches!(
-                command,
-                DataCommand::SelectMode
-                    | DataCommand::Escape
-                    | DataCommand::KeepPrimary
-                    | DataCommand::SelectAll
-            )
-        {
+        let Some(change) = view.apply_item_selection(command) else {
             return Ok(());
-        }
-        let current = view
-            .location
-            .selection
-            .primary
-            .as_ref()
-            .and_then(|id| ids.iter().position(|other| id == other))
-            .unwrap_or(0);
-        let last = ids.len().saturating_sub(1);
-        let page_scroll = match command {
-            DataCommand::PageHalfDown => Some(zess_ui::HalfPageScroll::new(
-                view.viewport_height,
-                repeat,
-                zess_ui::ScrollDirection::Down,
-            )),
-            DataCommand::PageHalfUp => Some(zess_ui::HalfPageScroll::new(
-                view.viewport_height,
-                repeat,
-                zess_ui::ScrollDirection::Up,
-            )),
-            _ => None,
         };
-        match command {
-            DataCommand::SelectMode => {
-                if view.location.mode == ModeId::SELECT {
-                    view.location.mode = ModeId::NORMAL;
-                } else {
-                    view.location.mode = ModeId::SELECT;
-                    view.location.selection.anchor = view.location.selection.primary.clone();
-                }
-            }
-            DataCommand::Escape | DataCommand::KeepPrimary => {
-                view.location.mode = ModeId::NORMAL;
-                view.select_primary();
-            }
-            DataCommand::CopySelectionDown => {
-                let next = ids[(current + 1).min(last)].clone();
-                if !view.location.selection.selected.contains(&next) {
-                    view.location.selection.selected.push(next.clone());
-                }
-                view.location.selection.primary = Some(next.clone());
-                view.location.selection.anchor = Some(next);
-            }
-            DataCommand::SelectAll => view.location.selection.selected = ids,
-            DataCommand::MoveDown
-            | DataCommand::MoveUp
-            | DataCommand::GotoFirst
-            | DataCommand::GotoLast
-            | DataCommand::PageHalfDown
-            | DataCommand::PageHalfUp
-            | DataCommand::ExtendLines => {
-                let target = match command {
-                    DataCommand::MoveDown | DataCommand::ExtendLines => {
-                        current.saturating_add(repeat).min(last)
-                    }
-                    DataCommand::MoveUp => current.saturating_sub(repeat),
-                    DataCommand::GotoFirst => {
-                        count.map_or(0, |count| count.saturating_sub(1).min(last))
-                    }
-                    DataCommand::GotoLast => {
-                        count.map_or(last, |count| count.saturating_sub(1).min(last))
-                    }
-                    DataCommand::PageHalfDown => current
-                        .saturating_add(page_scroll.as_ref().unwrap().distance())
-                        .min(last),
-                    _ => current.saturating_sub(page_scroll.as_ref().unwrap().distance()),
-                };
-                if let Some(page_scroll) = page_scroll {
-                    let row = view
-                        .location
-                        .display
-                        .rows
-                        .iter()
-                        .position(|row| row.id == ids[target])
-                        .unwrap();
-                    view.location.scroll = page_scroll.viewport_start(view.location.scroll, row, 5);
-                }
-                view.location.selection.primary = Some(ids[target].clone());
-                if view.location.mode == ModeId::SELECT || command == DataCommand::ExtendLines {
-                    let anchor = view
-                        .location
-                        .selection
-                        .anchor
-                        .as_ref()
-                        .and_then(|id| ids.iter().position(|other| id == other))
-                        .unwrap_or(current);
-                    view.location.selection.selected =
-                        ids[anchor.min(target)..=anchor.max(target)].to_vec();
-                } else {
-                    view.select_primary();
-                }
-            }
-            DataCommand::SelectRegister
-            | DataCommand::GotoWord
-            | DataCommand::Filter
-            | DataCommand::Refresh => {
-                unreachable!("handled before selection movement")
-            }
-        }
-        let navigation = match command {
-            DataCommand::MoveDown | DataCommand::MoveUp | DataCommand::ExtendLines => {
-                Some(if count.is_some() {
-                    ItemNavigation::Jump
-                } else {
-                    ItemNavigation::Step
-                })
-            }
-            DataCommand::CopySelectionDown => Some(ItemNavigation::Step),
-            DataCommand::GotoFirst
-            | DataCommand::GotoLast
-            | DataCommand::PageHalfDown
-            | DataCommand::PageHalfUp => Some(ItemNavigation::Jump),
-            _ => None,
-        };
-        self.dispatch(
-            id,
-            "select",
-            serde_json::to_value(SelectionChange { navigation })?,
-        )
+        self.dispatch(id, "select", serde_json::to_value(change)?)
     }
 }
 

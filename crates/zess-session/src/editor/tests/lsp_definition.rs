@@ -284,6 +284,10 @@ while True:
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The definition request uses the edited document, and the same exchange checks server capability, target identity, and conversion of the selection range."
+)]
 fn definitions_use_the_current_document_and_the_servers_selection_range() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.0.join("project/src")).unwrap();

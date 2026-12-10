@@ -159,6 +159,10 @@ impl Session {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Push, back, and tab navigation share one history update so the outgoing location is retained in the stack for the correct destination."
+    )]
     pub(super) fn navigate(&mut self, id: ViewId, navigation: Navigation) -> Result<()> {
         let id = if let Navigation::Page {
             current,
@@ -214,16 +218,8 @@ impl Session {
         let mut history = std::mem::take(self.client_state.views.navigation_mut(id));
         let (replacement, argument) = match navigation {
             Navigation::Push { kind, argument } => {
-                let buffer = self.add_buffer(Buffer::Data {
-                    kind,
-                    argument: argument.clone(),
-                    modified: false,
-                    text_source,
-                });
-                if let Some(plugin) = &mut history.plugin {
-                    plugin.buffers.insert(buffer);
-                }
-                (Some(ViewLocation::new(buffer)), argument)
+                let next = self.add_navigation_location(&mut history, kind, &argument, text_source);
+                (Some(next), argument)
             }
             Navigation::Back => (history.stack.pop(), Value::Null),
             Navigation::Page {
@@ -241,16 +237,7 @@ impl Session {
                 let next = if let Some(next) = incoming.pop() {
                     next
                 } else {
-                    let buffer = self.add_buffer(Buffer::Data {
-                        kind,
-                        argument: argument.clone(),
-                        modified: false,
-                        text_source,
-                    });
-                    if let Some(plugin) = &mut history.plugin {
-                        plugin.buffers.insert(buffer);
-                    }
-                    ViewLocation::new(buffer)
+                    self.add_navigation_location(&mut history, kind, &argument, text_source)
                 };
                 let old = self
                     .client_state
@@ -283,6 +270,25 @@ impl Session {
             *self.client_state.views.navigation_mut(id) = history;
         }
         Ok(())
+    }
+
+    fn add_navigation_location(
+        &mut self,
+        history: &mut History,
+        kind: String,
+        argument: &Value,
+        text_source: Option<BufferId>,
+    ) -> ViewLocation {
+        let buffer = self.add_buffer(Buffer::Data {
+            kind,
+            argument: argument.clone(),
+            modified: false,
+            text_source,
+        });
+        if let Some(plugin) = &mut history.plugin {
+            plugin.buffers.insert(buffer);
+        }
+        ViewLocation::new(buffer)
     }
 
     fn require_buffer_kind(&self, kind: &str) -> Result<()> {
