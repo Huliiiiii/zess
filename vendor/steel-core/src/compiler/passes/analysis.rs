@@ -2450,7 +2450,7 @@ impl<'a> VisitorMutUnitRef<'a> for FunctionSizeEstimator {
             ExprKind::Return(r) => {
                 // TODO: @matt there needs to be a better way
                 // to pessimize this
-                self.count = std::usize::MAX;
+                self.count = usize::MAX;
                 self.visit_return(r)
             }
             ExprKind::Quote(q) => self.visit_quote(q),
@@ -2491,7 +2491,7 @@ impl<'a> VisitorMutUnitRef<'a> for FunctionSizeEstimator {
         self.map
             .insert(SyntaxObjectId(lambda_function.syntax_object_id), self.count);
 
-        if self.count != std::usize::MAX {
+        if self.count != usize::MAX {
             self.count = current_count;
         }
     }

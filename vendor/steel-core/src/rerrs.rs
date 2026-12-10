@@ -92,25 +92,13 @@ impl From<std::io::Error> for Repr {
 
 impl From<Infallible> for SteelErr {
     fn from(v: Infallible) -> Self {
-        SteelErr::_new(v.into())
+        match v {}
     }
 }
 
 impl From<ParseError> for SteelErr {
     fn from(v: ParseError) -> Self {
         SteelErr::_new(v.into())
-    }
-}
-
-impl From<Infallible> for Repr {
-    fn from(v: Infallible) -> Self {
-        Repr {
-            kind: ErrorKind::Infallible,
-            message: v.to_string(),
-            span: None,
-            // source: None,
-            stack_trace: None,
-        }
     }
 }
 

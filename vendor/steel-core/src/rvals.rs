@@ -20,10 +20,7 @@ use crate::{
     rerrs::{ErrorKind, SteelErr},
     steel_vm::{
         engine::ModuleContainer,
-        vm::{
-            threads::closure_into_serializable, BuiltInSignature, Continuation, ContinuationMark,
-            SteelThread,
-        },
+        vm::{threads::closure_into_serializable, BuiltInSignature, Continuation, SteelThread},
     },
     values::{
         closed::{HeapRef, MarkAndSweepContext},
@@ -81,10 +78,13 @@ macro_rules! list {
 }
 
 use bigdecimal::BigDecimal;
+#[cfg(feature = "sync")]
 use parking_lot::RwLock;
 use smallvec::SmallVec;
 use SteelVal::*;
 
+#[cfg(feature = "sync")]
+use crate::steel_vm::vm::ContinuationMark;
 use crate::values::{HashMap, HashSet, Vector};
 
 use futures_task::noop_waker_ref;

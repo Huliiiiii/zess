@@ -2,6 +2,7 @@ use crate::compiler::compiler::Compiler;
 use crate::compiler::modules::fully_qualified_to_relative;
 use crate::compiler::passes::VisitorMutRefUnit;
 use crate::core::instructions::u24;
+#[cfg(feature = "sync")]
 use crate::env::SharedVectorWrapper;
 use crate::gc::shared::{
     MutContainer, ShareableMut, Shared, StandardShared, StandardSharedMut, WeakShared,
@@ -587,6 +588,7 @@ impl Synchronizer {
         }
     }
 
+    #[cfg(feature = "sync")]
     pub(crate) unsafe fn call_per_ctx(&self, mut func: impl FnMut(&mut SteelThread)) {
         let guard = self.threads.lock().unwrap();
 
@@ -953,7 +955,6 @@ impl SteelThread {
     }
 
     pub fn extract_value(&self, idx: usize) -> Option<SteelVal> {
-        // self.global_env.extract(idx)
         self.global_env.repl_maybe_lookup_idx(idx)
     }
 

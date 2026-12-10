@@ -1,10 +1,14 @@
 use crate::rvals::{Result, SteelVal};
+#[cfg(feature = "sync")]
 use once_cell::sync::Lazy;
+#[cfg(feature = "sync")]
 use shared_vector::AtomicSharedVector;
 
+#[cfg(feature = "sync")]
 #[derive(Debug, Clone)]
 pub(crate) struct SharedVectorWrapper(pub AtomicSharedVector<SteelVal>);
 
+#[cfg(feature = "sync")]
 impl SharedVectorWrapper {
     pub fn set_idx(&mut self, idx: usize, val: SteelVal) -> SteelVal {
         let guard = self.0.get_mut(idx).unwrap();
@@ -36,6 +40,7 @@ impl SharedVectorWrapper {
     }
 }
 
+#[cfg(feature = "sync")]
 unsafe impl Sync for SharedVectorWrapper {}
 
 #[allow(unused)]
@@ -67,10 +72,6 @@ impl Clone for Env {
 
 #[cfg(not(feature = "sync"))]
 impl Env {
-    pub fn extract(&self, idx: usize) -> Option<SteelVal> {
-        self.bindings_vec.get(idx).cloned()
-    }
-
     pub fn len(&self) -> usize {
         self.bindings_vec.len()
     }
@@ -136,12 +137,6 @@ impl Env {
         let output = self.bindings_vec[idx].clone();
         self.bindings_vec[idx] = val;
         Ok(output)
-    }
-
-    #[inline]
-    pub fn add_root_value(&mut self, idx: usize, val: SteelVal) {
-        // self.bindings_map.insert(idx, val);
-        self.repl_define_idx(idx, val);
     }
 
     pub fn roots(&self) -> &Vec<SteelVal> {
