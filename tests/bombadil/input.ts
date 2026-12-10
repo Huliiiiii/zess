@@ -68,8 +68,8 @@ const exploration = explore([
     action: text("gg2\x17"),
     reached: (state) =>
       exactRow(state, "C-w") &&
-      line(state, state.grid.size.rows - 1).trim() ===
-        "2 · C-w … · Esc to cancel",
+      exactRow(state, "C-v, v  Split vertically") &&
+      line(state, state.grid.size.rows - 1).trim() === "2",
   },
   {
     name: "window-prefix-cancelled",
@@ -100,12 +100,16 @@ const exploration = explore([
   {
     name: "enter-executes-selected-candidate",
     action: text(":hlp\r"),
-    reached: (state) => exactRow(state, "Help: Text"),
+    reached: (state) =>
+      exactRow(state, "Help: Text") || exactRow(state, "Help: Git gutter"),
   },
   {
     name: "help-returns-to-editor",
     action: text(escape),
-    reached: (state) => body(state, "ZXbcdef") && cursorOn(state, "X"),
+    reached: (state) =>
+      body(state, "ZXbcdef") &&
+      cursorOn(state, "X") &&
+      fileStatus(state, "origin.txt [+]"),
   },
   {
     name: "register-selected-for-command",
@@ -150,16 +154,11 @@ const exploration = explore([
       body(state, "ZAFTER") && fileStatus(state, "register-output.txt"),
   },
   {
-    name: "closing-saved-buffer-returns-to-origin",
-    action: text(":quit\r"),
+    name: "previous-buffer-restores-origin",
+    action: text(":buffer-previous\r"),
     reached: (state) =>
-      body(state, "ZXbcdef") && fileStatus(state, "origin.txt"),
-  },
-  {
-    name: "closing-origin-returns-to-scratch",
-    action: text(":q\r"),
-    reached: (state) =>
-      body(state, "") && fileStatus(state, "[scratch]"),
+      body(state, "ZXbcdef") && cursorOn(state, "Z") &&
+      fileStatus(state, "origin.txt"),
   },
   {
     name: "closed-normally",

@@ -20,8 +20,10 @@ export const line = (state: State, row: number): string =>
   state.grid.rowText(row).trimEnd();
 export const exactRow = (state: State, expected: string): boolean =>
   rows(state).some((row) => row.trim() === expected);
-export const body = (state: State, expected: string): boolean =>
-  line(state, 0) === ` 1 ${expected}`.trimEnd();
+export const body = (state: State, expected: string): boolean => {
+  const firstLine = line(state, 0).match(/^ *1(?: (.*))?$/);
+  return firstLine !== null && (firstLine[1] ?? "") === expected;
+};
 export const cursorOn = (state: State, expected: string): boolean =>
   state.cursor.visible &&
   state.grid.row(state.cursor.position.row)[state.cursor.position.column]

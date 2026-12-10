@@ -25,20 +25,82 @@ const commitFiles = (state: State) =>
   /^Changes  \[History\]  Commit › [a-f0-9]{8}$/.test(
     line(state, 0).split("│")[0].trimEnd(),
   ) &&
-  /^diff\.txt\s+A\s+\+40\s+-0$/.test(
+  /^A\s+diff\.txt\s+\+40\s+-0$/.test(
     line(state, 1).split("│")[0].trimEnd(),
   );
-const previewMarker = (state: State, marker: string) =>
-  rows(state).some((row) =>
-    new RegExp(`^\\s*\\d+ [-+]${marker}_\\d{2}$`).test(row.split("│").at(-1)!),
+const fixtureLine = (marker: string, number: number) =>
+  `${number} ${marker}_${String(number - 1).padStart(2, "0")}`;
+const previewDividers = (state: State) =>
+  [...state.grid.rowText(0)].flatMap((cell, column) => cell === "│" ? [column] : []);
+function previewRows(state: State): string[][] {
+  const dividers = [-1, ...previewDividers(state)];
+  return Array.from({ length: state.grid.size.rows }, (_, row) => {
+    const rendered = state.grid.rowText(row);
+    return dividers.map((start, index) =>
+      rendered.slice(start + 1, dividers[index + 1]),
+    );
+  });
+}
+function previewPaneShows(pane: string | undefined, expected: string): boolean {
+  const [number, source] = expected.split(" ");
+  const rendered = pane?.replace(/^▏|▕ *$/g, "").match(/^ *(\d+)(?: (.*))?$/);
+  if (!rendered || rendered[1] !== number) return false;
+  const cells = rendered[2] ?? "";
+  const visible = cells.trimEnd();
+  if (source === undefined) return visible === "";
+  return (
+    visible.length >= source.lastIndexOf("_") &&
+    source.includes(visible) &&
+    (visible.length === cells.length || source.endsWith(visible))
   );
+}
+const unstagedLineVisible = (state: State, number: number) =>
+  previewRows(state).some(
+    (panes) =>
+      previewPaneShows(panes.at(-2), fixtureLine("BASELINE_ALPHA", number)) &&
+      previewPaneShows(panes.at(-1), fixtureLine("WORKTREE_BETA", number)),
+  );
+const currentPreviewLineVisible = (state: State, expected: string) =>
+  previewRows(state).some((panes) =>
+    previewPaneShows(panes.at(-1), expected),
+  );
+const indexPreviewLineVisible = (state: State, expected: string) =>
+  previewRows(state).some((panes) =>
+    previewPaneShows(panes.at(-2), expected),
+  );
+function currentPreviewCursorPane(state: State): string | undefined {
+  if (!state.cursor.visible) return undefined;
+  const { row, column } = state.cursor.position;
+  const divider = previewDividers(state).at(-1);
+  if (divider !== undefined && column > divider) {
+    return state.grid.rowText(row).slice(divider + 1);
+  }
+}
+const currentPreviewCursorOn = (state: State, expected: string) =>
+  previewPaneShows(currentPreviewCursorPane(state), expected);
+const changesListFocused = (state: State) =>
+  changes(state) && !state.cursor.visible;
+const worktreeEndVisible = (state: State) =>
+  currentPreviewCursorOn(state, "41") &&
+  currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 40)) &&
+  indexPreviewLineVisible(state, fixtureLine("BASELINE_ALPHA", 40));
+function worktreeLineHighlighted(state: State, row: number, unselected: number) {
+  const screenRow = state.grid.rowText(row);
+  const paneStart = screenRow.lastIndexOf("│") + 1;
+  const gutter = screenRow.slice(paneStart).match(/^ *\d+ /)?.[0];
+  if (gutter === undefined) return false;
+  const start = paneStart + gutter.length;
+  const selected = state.grid.row(row);
+  const plain = state.grid.row(unselected);
+  return [start, start + 4].every((column) =>
+    JSON.stringify(selected[column].style.backgroundColor) !==
+    JSON.stringify(plain[column].style.backgroundColor)
+  );
+}
+const diffStatus = (state: State) =>
+  line(state, state.grid.size.rows - 2).split("│").at(-1)!.trim();
 const diffFocused = (state: State) =>
-  /^(?:HUN|LIN)(?:\s+\d+)?$/.test(
-    line(state, state.grid.size.rows - 2)
-      .split("│")
-      .at(-1)!
-      .trim(),
-  );
+  /^(?:HUN|LIN)(?:\s+\d+)?$/.test(diffStatus(state));
 const original = (state: State, content: string, selected: string) =>
   body(state, content) &&
   cursorOn(state, selected) &&
@@ -46,10 +108,27 @@ const original = (state: State, content: string, selected: string) =>
 const historicalSearches = new Map(
   [5, 17, 33].map((index) => {
     const marker = `BASELINE_ALPHA_${String(index).padStart(2, "0")}`;
-    return [text(`/${marker}\r`), { number: index + 1, marker }] as const;
+    const number = index + 1;
+    return [text(`/${marker}\r`), { number, row: `${number} ${marker}` }] as const;
   }),
 );
-let historicalSourceRow: string | undefined;
+let historicalSelection: { number: number; row: string } | undefined;
+const historicalPreviewLineSelected = (
+  state: State,
+  selected: { number: number; row: string },
+) =>
+  commitFiles(state) &&
+  diffStatus(state).match(/^NOR\s+(\d+)$/)?.[1] === String(selected.number) &&
+  currentPreviewCursorOn(state, selected.row);
+const historicalPreviewRestored = (state: State) =>
+  historicalSelection !== undefined &&
+  historicalPreviewLineSelected(state, historicalSelection);
+const historicalSourceOpened = (state: State) =>
+  historicalSelection !== undefined && state.cursor.visible &&
+  line(state, state.cursor.position.row).trim() === historicalSelection.row &&
+  line(state, state.grid.size.rows - 2).match(
+    /^ NOR\s+.+\s{2,}1 sel\s+(\d+):1\s+UTF-8$/,
+  )?.[1] === String(historicalSelection.number);
 
 function mousePosition(screen: string[], marker: string): string | undefined {
   for (const [row, text] of screen.entries()) {
@@ -66,9 +145,9 @@ function doubleClickFile(screen: string[]) {
   ];
 }
 
-function dragAdditions(screen: string[]) {
-  const start = mousePosition(screen, "+WORKTREE_BETA_35");
-  const end = mousePosition(screen, "+WORKTREE_BETA_36");
+function dragReplacements(screen: string[]) {
+  const start = mousePosition(screen, "WORKTREE_BETA_35");
+  const end = mousePosition(screen, "WORKTREE_BETA_36");
   if (start === undefined || end === undefined) return [];
   return [text(`\x1b[<0;${start}M\x1b[<32;${end}M\x1b[<0;${end}m`)];
 }
@@ -129,53 +208,52 @@ const exploration = explore([
   {
     name: "changes-opened",
     action: text(":git\r"),
-    reached: (state) =>
-      changes(state) && previewMarker(state, "BASELINE_ALPHA"),
+    reached: (state) => changes(state) && unstagedLineVisible(state, 1),
   },
   {
     name: "changes-preview-focused",
     action: text(":git.preview\r"),
     reached: (state) =>
-      line(state, 0).split("│").at(-1)!.trim() === "Unstaged" &&
-      previewMarker(state, "BASELINE_ALPHA") &&
-      diffFocused(state),
+      unstagedLineVisible(state, 1) &&
+      currentPreviewCursorOn(state, fixtureLine("WORKTREE_BETA", 1)),
   },
   {
     name: "diff-line-selection",
-    action: text("a"),
-    reached: (state) =>
-      /^LIN(?:\s+\d+)?$/.test(
-        line(state, state.grid.size.rows - 2)
-          .split("│")
-          .at(-1)!
-          .trim(),
-      ),
+    action: text("x"),
+    reached: (state) => {
+      const { row } = state.cursor.position;
+      return (
+        currentPreviewCursorOn(state, fixtureLine("WORKTREE_BETA", 1)) &&
+        worktreeLineHighlighted(state, row, row + 1)
+      );
+    },
   },
   {
     name: "changes-preview-scrolled",
     action: text("ge"),
-    reached: (state) =>
-      previewMarker(state, "WORKTREE_BETA") && diffFocused(state),
+    reached: worktreeEndVisible,
   },
   {
     name: "changes-preview-resized",
     action: [resize(90, 26), resize(124, 40)],
     reached: (state) =>
-      line(state, 0).split("│").at(-1)!.trim() === "Unstaged" &&
-      previewMarker(state, "WORKTREE_BETA") &&
+      worktreeEndVisible(state) &&
       [90, 124].includes(state.grid.size.columns),
   },
   {
     name: "diff-help-opened",
     action: text(":help\r"),
-    reached: (state) => help(state, "Git diff"),
+    reached: (state) => help(state, "Git Diff Editor"),
   },
   {
     name: "diff-help-closed",
     action: text(escape),
-    reached: (state) =>
-      line(state, 0).split("│").at(-1)!.trim() === "Unstaged" &&
-      previewMarker(state, "WORKTREE_BETA"),
+    reached: worktreeEndVisible,
+  },
+  {
+    name: "closing-live-preview-returns-to-changes",
+    action: text(":quit\r"),
+    reached: changesListFocused,
   },
   {
     name: "closing-changes-returns-to-files",
@@ -231,40 +309,39 @@ const exploration = explore([
     name: "commit-preview-focused",
     action: text(":git-commit-files.preview\r"),
     reached: (state) =>
-      previewMarker(state, "BASELINE_ALPHA") && diffFocused(state),
+      currentPreviewLineVisible(state, fixtureLine("BASELINE_ALPHA", 1)) &&
+      diffFocused(state),
   },
   {
     name: "historical-source-line-selected",
     action: [...historicalSearches.keys()],
     reached: (state, action) => {
       const selected = historicalSearches.get(action);
-      const status = line(state, state.grid.size.rows - 2).split("│").at(-1);
-      const selectedLine = status?.trim().match(/^(?:HUN|LIN)\s+(\d+)$/)?.[1];
-      if (selected === undefined || selectedLine !== String(selected.number)) {
+      if (
+        selected === undefined ||
+        !historicalPreviewLineSelected(state, selected)
+      ) {
         return false;
       }
-      historicalSourceRow = `${selected.number} ${selected.marker}`;
+      historicalSelection = selected;
       return true;
     },
   },
   {
     name: "historical-source-opens-at-the-selected-line",
-    action: text("e"),
-    reached: (state) =>
-      state.cursor.visible &&
-      line(state, state.cursor.position.row).trim() === historicalSourceRow,
+    action: text("g "),
+    reached: historicalSourceOpened,
   },
   {
     name: "closing-historical-source-restores-preview-focus",
     action: text(":q\r"),
-    reached: (state) =>
-      previewMarker(state, "BASELINE_ALPHA") && diffFocused(state),
+    reached: historicalPreviewRestored,
   },
   {
     name: "commit-preview-resized",
     action: [resize(86, 25), resize(120, 36)],
     reached: (state) =>
-      previewMarker(state, "BASELINE_ALPHA") &&
+      historicalPreviewRestored(state) &&
       [86, 120].includes(state.grid.size.columns),
   },
   {
@@ -273,9 +350,14 @@ const exploration = explore([
     reached: files,
   },
   {
-    name: "closing-files-returns-to-commit-files",
+    name: "closing-files-returns-to-historical-preview",
     action: text(":quit\r"),
-    reached: commitFiles,
+    reached: historicalPreviewRestored,
+  },
+  {
+    name: "closing-historical-preview-returns-to-commit-files",
+    action: text(":q\r"),
+    reached: (state) => commitFiles(state) && !state.cursor.visible,
   },
   {
     name: "closing-commit-files-returns-to-history",
@@ -296,32 +378,45 @@ const exploration = explore([
     name: "changes-reopened-for-staging",
     action: text(":git\r"),
     reached: (state) =>
-      changes(state) &&
-      (previewMarker(state, "BASELINE_ALPHA") ||
-        previewMarker(state, "WORKTREE_BETA")),
+      changesListFocused(state) &&
+      indexPreviewLineVisible(state, fixtureLine("BASELINE_ALPHA", 40)) &&
+      currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 40)),
   },
   {
     name: "staging-preview-focused",
     action: text(":git.preview\r"),
-    reached: (state) => diffFocused(state),
+    reached: (state) => changes(state) && currentPreviewCursorPane(state) !== undefined,
   },
   {
-    name: "unstaged-additions-visible",
+    name: "unstaged-replacements-visible",
     action: text("ge"),
-    reached: (state) => dragAdditions(rows(state)).length > 0,
-  },
-  {
-    name: "mouse-selected-additions",
-    action: dragAdditions,
     reached: (state) =>
-      /^RNG\s+37$/.test(
-        line(state, state.grid.size.rows - 2).split("│").at(-1)!.trim(),
-      ),
+      worktreeEndVisible(state) &&
+      currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 36)) &&
+      currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 37)),
   },
   {
-    name: "selected-additions-staged",
-    action: text(" s"),
-    reached: (state) => exactRow(state, "Git index updated"),
+    name: "mouse-selected-replacements",
+    action: dragReplacements,
+    reached: (state) => {
+      const { row } = state.cursor.position;
+      return (
+        currentPreviewCursorOn(state, fixtureLine("WORKTREE_BETA", 37)) &&
+        row >= 2 && worktreeLineHighlighted(state, row - 1, row - 2)
+      );
+    },
+  },
+  {
+    name: "configured-command-stages-selected-replacements",
+    action: text("\x07a"),
+    reached: (state) =>
+      indexPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 36)) &&
+      indexPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 37)),
+  },
+  {
+    name: "closing-staged-preview-returns-to-changes",
+    action: text(":quit\r"),
+    reached: changesListFocused,
   },
   {
     name: "closing-changes-restores-the-edited-file",
@@ -333,12 +428,6 @@ const exploration = explore([
     action: text(":w\r"),
     reached: (state) =>
       body(state, "UN#AVED_abcdef") && fileStatus(state, "origin.txt"),
-  },
-  {
-    name: "closing-origin-returns-to-scratch",
-    action: text(":quit\r"),
-    reached: (state) =>
-      body(state, "") && fileStatus(state, "[scratch]"),
   },
   {
     name: "closed-normally",

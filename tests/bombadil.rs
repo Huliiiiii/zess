@@ -78,7 +78,9 @@ impl Fixture {
         fs::write(workspace.join("diff.txt"), diff_lines("WORKTREE_BETA"))?;
         let config = root.path().join("init.w");
         let settings = if case == "pages" {
-            "set-view-options! 'files : obj 'double-click-command \"data.move-down\"\n"
+            r#"set-view-options! 'files : obj 'double-click-command "data.move-down"
+map-modal "git-diff-editor" (list "C-g" "a") "diff.apply-selection"
+"#
         } else {
             ""
         };
@@ -176,12 +178,7 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
     }
 }
 
-fn explore(
-    case: &str,
-    checkpoints: &[&str],
-    expected_files: &[(&str, &[u8])],
-    expected_index: &[(&str, &[u8])],
-) -> Result<()> {
+fn bombadil_executable() -> Result<PathBuf> {
     let bombadil =
         PathBuf::from(std::env::var_os("BOMBADIL_BIN").unwrap_or_else(|| "bombadil".into()));
     let bombadil = if bombadil.is_relative() && bombadil.components().count() > 1 {
@@ -198,6 +195,69 @@ fn explore(
         String::from_utf8(version.stdout)?.trim() == format!("bombadil {BOMBADIL_VERSION}"),
         "these terminal specifications require Bombadil {BOMBADIL_VERSION}"
     );
+    Ok(bombadil)
+}
+
+fn run_bombadil(
+    executable: &Path,
+    case: &str,
+    fixture: &Fixture,
+    output: &Path,
+    reproduce: Option<&Path>,
+) -> Result<()> {
+    let mut command = Command::new(executable);
+    command
+        .args(["terminal", "test", "--specification"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/bombadil/{case}.ts")))
+        .args([
+            "--time-limit",
+            "40s",
+            "--quiescence-timeout-ms",
+            "50",
+            "--exit-on-violation",
+            "--output-path",
+        ])
+        .arg(output);
+    if let Some(directory) = reproduce {
+        command.arg("--reproduce").arg(directory);
+    }
+    let mut child = command
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_zess"))
+        .arg("attach")
+        .arg("--workspace")
+        .arg(&fixture.workspace)
+        .arg("--socket")
+        .arg(&fixture.socket)
+        .current_dir(&fixture.workspace)
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR")
+        .env("XDG_CONFIG_HOME", fixture.root.path())
+        .env("XDG_RUNTIME_DIR", fixture.root.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_PAGER", "cat")
+        .stdout(File::create(output.join("bombadil.stdout"))?)
+        .stderr(File::create(output.join("bombadil.stderr"))?)
+        .spawn()
+        .map(ChildGuard)?;
+    let status =
+        wait_for_exit(&mut child.0, Duration::from_secs(50)).context("wait for Bombadil")?;
+    ensure!(
+        status.success(),
+        "Bombadil failed: {status}: {}",
+        fs::read_to_string(output.join("bombadil.stderr"))?
+    );
+    Ok(())
+}
+
+fn explore(
+    case: &str,
+    checkpoints: &[&str],
+    expected_files: &[(&str, &[u8])],
+    expected_index: &[(&str, &[u8])],
+) -> Result<()> {
+    let bombadil = bombadil_executable()?;
     let output_root = std::env::var_os("BOMBADIL_OUTPUT_DIR").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("target/bombadil"),
         PathBuf::from,
@@ -211,53 +271,11 @@ fn explore(
     eprintln!("Bombadil {case}: {}", output.display());
     let mut fixture = Fixture::new(case)?;
     let result = (|| {
-        let mut command = Command::new(&bombadil);
-        command
-            .args(["terminal", "test", "--specification"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/bombadil/{case}.ts")))
-            .args([
-                "--time-limit",
-                "40s",
-                "--quiescence-timeout-ms",
-                "50",
-                "--exit-on-violation",
-                "--output-path",
-            ])
-            .arg(&output);
         let reproduce = std::env::var_os("BOMBADIL_REPRODUCE")
             .map(|directory| PathBuf::from(directory).canonicalize())
             .transpose()
             .context("open the Bombadil trace to reproduce")?;
-        if let Some(directory) = &reproduce {
-            command.arg("--reproduce").arg(directory);
-        }
-        let mut child = command
-            .arg("--")
-            .arg(env!("CARGO_BIN_EXE_zess"))
-            .arg("attach")
-            .arg("--workspace")
-            .arg(&fixture.workspace)
-            .arg("--socket")
-            .arg(&fixture.socket)
-            .current_dir(&fixture.workspace)
-            .env("TERM", "xterm-256color")
-            .env_remove("NO_COLOR")
-            .env("XDG_CONFIG_HOME", fixture.root.path())
-            .env("XDG_RUNTIME_DIR", fixture.root.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_PAGER", "cat")
-            .stdout(File::create(output.join("bombadil.stdout"))?)
-            .stderr(File::create(output.join("bombadil.stderr"))?)
-            .spawn()
-            .map(ChildGuard)?;
-        let status =
-            wait_for_exit(&mut child.0, Duration::from_secs(50)).context("wait for Bombadil")?;
-        ensure!(
-            status.success(),
-            "Bombadil failed: {status}: {}",
-            fs::read_to_string(output.join("bombadil.stderr"))?
-        );
+        run_bombadil(&bombadil, case, &fixture, &output, reproduce.as_deref())?;
         let (journey, actions) = read_trace(&output)?;
         ensure!(journey.completed, "incomplete journey at {}", journey.step);
         ensure!(
@@ -331,8 +349,11 @@ fn explore(
 #[test]
 #[ignore = "requires Bombadil 0.7.10; set BOMBADIL_BIN or install it on PATH"]
 fn browser_pages_preserve_unsaved_text_while_staging_selected_diff_rows() -> Result<()> {
-    let mut index = diff_lines("BASELINE_ALPHA");
-    index.push_str("WORKTREE_BETA_35\nWORKTREE_BETA_36\n");
+    let baseline = diff_lines("BASELINE_ALPHA");
+    let index = baseline.replace(
+        "BASELINE_ALPHA_35\nBASELINE_ALPHA_36\n",
+        "WORKTREE_BETA_35\nWORKTREE_BETA_36\n",
+    );
     explore(
         "pages",
         &[
@@ -357,8 +378,8 @@ fn browser_pages_preserve_unsaved_text_while_staging_selected_diff_rows() -> Res
             "files-from-commit-preview",
             "second-return-preserves-selection",
             "second-return-edited",
-            "mouse-selected-additions",
-            "selected-additions-staged",
+            "mouse-selected-replacements",
+            "configured-command-stages-selected-replacements",
             "closing-changes-restores-the-edited-file",
             "origin-saved",
             "closed-normally",
@@ -390,7 +411,7 @@ fn cancelling_temporary_input_preserves_text_and_named_registers() -> Result<()>
             "register-command-cancelled",
             "named-register-preserved",
             "register-output-saved",
-            "closing-saved-buffer-returns-to-origin",
+            "previous-buffer-restores-origin",
             "closed-normally",
         ],
         &[
