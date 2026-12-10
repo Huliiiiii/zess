@@ -8,7 +8,7 @@ pub(crate) trait StorageNode: Clone {
     fn empty() -> Self;
     fn leaf(binding: usize) -> Self;
     fn branch(children: impl ExactSizeIterator<Item = (String, usize)>) -> Self;
-    fn child(&self, key: &String) -> Option<usize>;
+    fn child(&self, key: &str) -> Option<usize>;
     fn resolution(&self) -> Resolution;
     fn edges(&self) -> impl Iterator<Item = (&String, usize)>;
 }
@@ -37,7 +37,7 @@ impl StorageNode for BTreeNode {
             children: children.collect(),
         }
     }
-    fn child(&self, key: &String) -> Option<usize> {
+    fn child(&self, key: &str) -> Option<usize> {
         self.children.get(key).copied()
     }
     fn resolution(&self) -> Resolution {
@@ -71,7 +71,7 @@ macro_rules! node {
                 })?
                 Self::Branch(children.by_ref().collect())
             }
-            fn child(&self, key: &String) -> Option<usize> {
+            fn child(&self, key: &str) -> Option<usize> {
                 match self {
                     $(Self::$one(token, child) if token == key => Some(*child),)?
                     Self::Branch(children) => children.get(key).copied(),

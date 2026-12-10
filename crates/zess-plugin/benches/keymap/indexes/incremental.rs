@@ -643,6 +643,17 @@ impl Index for LoudsDelta {
         answer
     }
     fn for_each_candidate(&self, prefix: &[String], visit: &mut impl FnMut(usize)) {
+        fn collect(node: &Trie, keys: &mut Vec<String>, out: &mut BTreeMap<Vec<String>, usize>) {
+            if let Some(binding) = node.binding {
+                out.insert(keys.clone(), binding);
+            }
+            for (key, child) in &node.children {
+                keys.push(key.clone());
+                collect(child, keys, out);
+                keys.pop();
+            }
+        }
+
         let Some(base) = &self.base else {
             self.entries.for_each_candidate(prefix, visit);
             return;
@@ -662,16 +673,6 @@ impl Index for LoudsDelta {
                 .is_ok_and(|position| base.records[position].active)
             {
                 candidates.insert(keys.to_vec(), *binding);
-            }
-        }
-        fn collect(node: &Trie, keys: &mut Vec<String>, out: &mut BTreeMap<Vec<String>, usize>) {
-            if let Some(binding) = node.binding {
-                out.insert(keys.clone(), binding);
-            }
-            for (key, child) in &node.children {
-                keys.push(key.clone());
-                collect(child, keys, out);
-                keys.pop();
             }
         }
         if let Some(node) = self.delta.node(prefix) {

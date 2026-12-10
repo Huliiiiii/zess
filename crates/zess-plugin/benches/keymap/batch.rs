@@ -11,16 +11,36 @@ const fn code(answer: &KeyResolution<&str>) -> usize {
     }
 }
 
+struct Sample {
+    operations: usize,
+    tokens: usize,
+    completed: usize,
+    elapsed: Duration,
+}
+
+impl Sample {
+    const fn non_dispatch(elapsed: Duration) -> Self {
+        Self {
+            operations: 1,
+            tokens: 0,
+            completed: 0,
+            elapsed,
+        }
+    }
+}
+
 fn row(
     fixture: &Fixture,
     structure: &str,
     case: &str,
     method: &str,
     repeat: usize,
-    operations: usize,
-    tokens: usize,
-    completed: usize,
-    elapsed: Duration,
+    Sample {
+        operations,
+        tokens,
+        completed,
+        elapsed,
+    }: Sample,
 ) {
     let elapsed_ns = elapsed.as_secs_f64() * 1e9;
     let operations =
@@ -68,12 +88,15 @@ fn measure(
             position = (position + 1) % queries.len();
         }
         let elapsed = start.elapsed();
-        batches.push((tokens, completed_commands, elapsed));
+        batches.push(Sample {
+            operations: OPERATIONS,
+            tokens,
+            completed: completed_commands,
+            elapsed,
+        });
     }
-    for (repeat, (tokens, completed, elapsed)) in batches.into_iter().enumerate() {
-        row(
-            fixture, structure, case, "batch", repeat, OPERATIONS, tokens, completed, elapsed,
-        );
+    for (repeat, sample) in batches.into_iter().enumerate() {
+        row(fixture, structure, case, "batch", repeat, sample);
     }
     // Individual samples retain operation-level latency/timer noise. They are
     // separate from batch-average distributions and never timer-subtracted.
@@ -89,13 +112,103 @@ fn measure(
             case,
             "individual",
             repeat,
-            1,
-            query.len(),
-            usize::from(answer > 2),
-            elapsed,
+            Sample {
+                operations: 1,
+                tokens: query.len(),
+                completed: usize::from(answer > 2),
+                elapsed,
+            },
         );
     }
 }
+
+struct AuthoredTrace {
+    name: &'static str,
+    labels: [&'static str; 4],
+    sequences: &'static [&'static [&'static str]],
+}
+
+// Authored query traces, not recorded human input. All run in the same
+// global+text/normal context; actions (and their mode changes) do not run.
+const AUTHORED_TRACES: [AuthoredTrace; 3] = [
+    AuthoredTrace {
+        name: "flow_navigation",
+        labels: [
+            "navigation_single_hit",
+            "navigation_multi_hit",
+            "navigation_prefix",
+            "navigation_root_miss",
+        ],
+        sequences: &[
+            &["j"],
+            &["j"],
+            &["l"],
+            &["w"],
+            &["b"],
+            &["e"],
+            &["h"],
+            &["k"],
+            &["g", "g"],
+            &["j"],
+            &["j"],
+            &["C-d"],
+            &["n"],
+            &["n"],
+            &["g", "e"],
+            &["C-w", "w"],
+        ],
+    },
+    AuthoredTrace {
+        name: "flow_edit",
+        labels: [
+            "edit_single_hit",
+            "edit_multi_hit",
+            "edit_prefix",
+            "edit_root_miss",
+        ],
+        sequences: &[
+            &["w"],
+            &["v"],
+            &["e"],
+            &["d"],
+            &["p"],
+            &["u"],
+            &["U"],
+            &["x"],
+            &["y"],
+            &["p"],
+            &["m", "i"],
+            &["space", "c"],
+            &["space", "y"],
+            &["C-w", "v"],
+            &["space"],
+            &["__missing__"],
+        ],
+    },
+    AuthoredTrace {
+        name: "flow_windows",
+        labels: [
+            "windows_single_hit",
+            "windows_multi_hit",
+            "windows_prefix",
+            "windows_root_miss",
+        ],
+        sequences: &[
+            &["C-w", "v"],
+            &["C-w", "w"],
+            &["C-w", "h"],
+            &["C-w", "l"],
+            &["C-w", "s"],
+            &["j"],
+            &["k"],
+            &["C-w", "q"],
+            &["space", "e"],
+            &["space", "g"],
+            &["space"],
+            &["__missing__"],
+        ],
+    },
+];
 
 fn classes(fixture: &Fixture) -> Vec<(&'static str, Vec<Vec<String>>)> {
     let index = compile::<Trie>(&fixture.mappings, fixture.contexts[0]);
@@ -118,123 +231,32 @@ fn classes(fixture: &Fixture) -> Vec<(&'static str, Vec<Vec<String>>)> {
         ("root_miss", vec![vec!["__missing__".into()]]),
     ];
     if fixture.name == "defaults_text" {
-        // Authored query traces, not recorded human input. All run in the same
-        // global+text/normal context; actions (and their mode changes) do not run.
-        for (name, trace) in [
-            (
-                "flow_navigation",
-                vec![
-                    vec!["j"],
-                    vec!["j"],
-                    vec!["l"],
-                    vec!["w"],
-                    vec!["b"],
-                    vec!["e"],
-                    vec!["h"],
-                    vec!["k"],
-                    vec!["g", "g"],
-                    vec!["j"],
-                    vec!["j"],
-                    vec!["C-d"],
-                    vec!["n"],
-                    vec!["n"],
-                    vec!["g", "e"],
-                    vec!["C-w", "w"],
-                ],
-            ),
-            (
-                "flow_edit",
-                vec![
-                    vec!["w"],
-                    vec!["v"],
-                    vec!["e"],
-                    vec!["d"],
-                    vec!["p"],
-                    vec!["u"],
-                    vec!["U"],
-                    vec!["x"],
-                    vec!["y"],
-                    vec!["p"],
-                    vec!["m", "i"],
-                    vec!["space", "c"],
-                    vec!["space", "y"],
-                    vec!["C-w", "v"],
-                    vec!["space"],
-                    vec!["__missing__"],
-                ],
-            ),
-            (
-                "flow_windows",
-                vec![
-                    vec!["C-w", "v"],
-                    vec!["C-w", "w"],
-                    vec!["C-w", "h"],
-                    vec!["C-w", "l"],
-                    vec!["C-w", "s"],
-                    vec!["j"],
-                    vec!["k"],
-                    vec!["C-w", "q"],
-                    vec!["space", "e"],
-                    vec!["space", "g"],
-                    vec!["space"],
-                    vec!["__missing__"],
-                ],
-            ),
-        ] {
-            let trace = trace
-                .into_iter()
-                .map(|keys| keys.into_iter().map(String::from).collect::<Vec<_>>())
+        for AuthoredTrace {
+            name,
+            labels,
+            sequences,
+        } in AUTHORED_TRACES
+        {
+            let trace = sequences
+                .iter()
+                .map(|keys| keys.iter().copied().map(String::from).collect::<Vec<_>>())
                 .collect::<Vec<_>>();
-            let mut counts = [0; 4];
+            let mut categories: [_; 4] = std::array::from_fn(|_| Vec::new());
             for keys in &trace {
-                match index.resolve(keys) {
-                    Resolution::Command(_) if keys.len() == 1 => counts[0] += 1,
-                    Resolution::Command(_) => counts[1] += 1,
-                    Resolution::Prefix => counts[2] += 1,
-                    Resolution::Unbound => counts[3] += 1,
-                }
+                let category = match index.resolve(keys) {
+                    Resolution::Command(_) if keys.len() == 1 => 0,
+                    Resolution::Command(_) => 1,
+                    Resolution::Prefix => 2,
+                    Resolution::Unbound => 3,
+                };
+                categories[category].push(keys.clone());
             }
+            let counts = categories.each_ref().map(Vec::len);
             eprintln!(
                 "profile={name};source=authored_scenario_not_human_log;scopes=global+text;mode=normal;single={};multi={};prefix={};miss={};query_sequences={trace:?}",
                 counts[0], counts[1], counts[2], counts[3]
             );
-            let labels = match name {
-                "flow_navigation" => [
-                    "navigation_single_hit",
-                    "navigation_multi_hit",
-                    "navigation_prefix",
-                    "navigation_root_miss",
-                ],
-                "flow_edit" => [
-                    "edit_single_hit",
-                    "edit_multi_hit",
-                    "edit_prefix",
-                    "edit_root_miss",
-                ],
-                "flow_windows" => [
-                    "windows_single_hit",
-                    "windows_multi_hit",
-                    "windows_prefix",
-                    "windows_root_miss",
-                ],
-                _ => unreachable!(),
-            };
-            for (category, label) in labels.into_iter().enumerate() {
-                let queries = trace
-                    .iter()
-                    .filter(|keys| {
-                        let actual = match index.resolve(keys) {
-                            Resolution::Command(_) if keys.len() == 1 => 0,
-                            Resolution::Command(_) => 1,
-                            Resolution::Prefix => 2,
-                            Resolution::Unbound => 3,
-                        };
-                        actual == category
-                    })
-                    .cloned()
-                    .collect();
-                classes.push((label, queries));
-            }
+            classes.extend(labels.into_iter().zip(categories));
             classes.push((name, trace));
         }
     }
@@ -257,10 +279,7 @@ fn auxiliary<I>(
             "all_ordered",
             "individual",
             repeat,
-            1,
-            0,
-            0,
-            start.elapsed(),
+            Sample::non_dispatch(start.elapsed()),
         );
         // Source declarations already exist; final index drop is excluded.
         let start = Instant::now();
@@ -272,10 +291,7 @@ fn auxiliary<I>(
             "cold_context_compile_drop_excluded",
             "individual",
             repeat,
-            1,
-            0,
-            0,
-            elapsed,
+            Sample::non_dispatch(elapsed),
         );
         black_box(input);
     }
@@ -305,10 +321,7 @@ fn rebuild_candidate<I: Index>(fixture: &Fixture, structure: &str) {
             "map_invalidate_rebuild_3_drop_excluded",
             "individual",
             repeat,
-            1,
-            0,
-            0,
-            start.elapsed(),
+            Sample::non_dispatch(start.elapsed()),
         );
     }
 }
@@ -380,25 +393,15 @@ fn current(fixture: &Fixture) {
     for (case, queries) in classes(fixture) {
         for query in &queries {
             state.reset();
-            let mut pending = Vec::new();
-            for key in query {
-                pending.push(key.clone());
-                let expected = oracle.resolve(&pending);
-                match (
-                    keymap.advance_ids(&mut state, &scopes, mode, key),
-                    &expected,
-                ) {
-                    (KeyResolution::Command(command), Resolution::Command(binding)) => {
-                        assert_eq!(Some(command), fixture.mappings[*binding].command.as_deref());
-                    }
-                    (KeyResolution::Prefix, Resolution::Prefix)
-                    | (KeyResolution::Unbound, Resolution::Unbound) => (),
-                    _ => panic!("production batch dispatch mismatch"),
-                }
-                if !matches!(oracle.resolve(&pending), Resolution::Prefix) {
-                    pending.clear();
-                }
-            }
+            assert_production_dispatch(
+                &keymap,
+                &mut state,
+                &scopes,
+                mode,
+                &oracle,
+                &fixture.mappings,
+                query,
+            );
         }
         if std::env::var_os("KEYMAP_BENCH_CHECK_ONLY").is_some() {
             continue;
@@ -427,10 +430,7 @@ fn current(fixture: &Fixture) {
             "cold_context_compile_drop_excluded",
             "individual",
             repeat,
-            1,
-            0,
-            0,
-            elapsed,
+            Sample::non_dispatch(elapsed),
         );
         drop(input);
         let start = Instant::now();
@@ -441,10 +441,7 @@ fn current(fixture: &Fixture) {
             "all_ordered",
             "individual",
             repeat,
-            1,
-            0,
-            0,
-            start.elapsed(),
+            Sample::non_dispatch(start.elapsed()),
         );
     }
     for repeat in 0..32 {
@@ -465,10 +462,7 @@ fn current(fixture: &Fixture) {
             "map_invalidate_rebuild_3_drop_excluded",
             "individual",
             repeat,
-            1,
-            0,
-            0,
-            start.elapsed(),
+            Sample::non_dispatch(start.elapsed()),
         );
     }
 }

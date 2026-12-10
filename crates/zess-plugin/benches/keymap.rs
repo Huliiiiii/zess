@@ -15,7 +15,7 @@ use std::{
     hint::black_box,
     time::{Duration, Instant},
 };
-use zess_plugin::{KeyResolution, KeyScopeId, KeyState, Keymap, ResolvedBinding};
+use zess_plugin::{KeyResolution, KeyScopeId, KeyState, Keymap, ModeId, ResolvedBinding};
 
 #[derive(Clone)]
 struct Mapping {
@@ -193,35 +193,7 @@ fn defaults() -> Vec<Mapping> {
     mappings
 }
 
-fn fixtures() -> Vec<Fixture> {
-    let mut fixtures = Vec::new();
-    for (name, scopes) in [
-        ("defaults_text", &["global", "text"][..]),
-        ("defaults_data", &["global", "data"][..]),
-        ("defaults_diff", &["global", "diff"][..]),
-    ] {
-        let mappings = defaults();
-        let size = mappings.len();
-        fixtures.push(Fixture {
-            name,
-            size,
-            mappings,
-            contexts: [
-                Context {
-                    scopes,
-                    mode: "normal",
-                },
-                Context {
-                    scopes,
-                    mode: "select",
-                },
-                Context {
-                    scopes: &["global", "text"],
-                    mode: "insert",
-                },
-            ],
-        });
-    }
+fn physical_fixture() -> Fixture {
     let mut physical = Vec::new();
     for (position, key) in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         .chars()
@@ -263,16 +235,15 @@ fn fixtures() -> Vec<Fixture> {
     ] {
         physical.push(mapping(scope, mode, &["Esc"], Some("leave-mode")));
     }
-    fixtures.push(Fixture {
+    Fixture {
         name: "physical_mixed",
         size: physical.len(),
         mappings: physical,
         contexts: SYNTHETIC_CONTEXTS,
-    });
-    for size in [100, 1_000, 10_000] {
-        fixtures.push(fixture(size, false));
-        fixtures.push(fixture(size, true));
     }
+}
+
+fn layered_fixture() -> Fixture {
     // Every table in this fixture is nonempty. Scope priority replaces shared
     // prefixes while keeping scope-local F-key sequences, so larger contexts
     // change both the declaration scan and the effective tree that is built.
@@ -296,7 +267,7 @@ fn fixtures() -> Vec<Fixture> {
             }
         }
     }
-    fixtures.push(Fixture {
+    Fixture {
         name: "context_layered",
         size: layered.len(),
         mappings: layered,
@@ -314,7 +285,44 @@ fn fixtures() -> Vec<Fixture> {
                 mode: "insert",
             },
         ],
-    });
+    }
+}
+
+fn fixtures() -> Vec<Fixture> {
+    let mut fixtures = Vec::new();
+    for (name, scopes) in [
+        ("defaults_text", &["global", "text"][..]),
+        ("defaults_data", &["global", "data"][..]),
+        ("defaults_diff", &["global", "diff"][..]),
+    ] {
+        let mappings = defaults();
+        let size = mappings.len();
+        fixtures.push(Fixture {
+            name,
+            size,
+            mappings,
+            contexts: [
+                Context {
+                    scopes,
+                    mode: "normal",
+                },
+                Context {
+                    scopes,
+                    mode: "select",
+                },
+                Context {
+                    scopes: &["global", "text"],
+                    mode: "insert",
+                },
+            ],
+        });
+    }
+    fixtures.push(physical_fixture());
+    for size in [100, 1_000, 10_000] {
+        fixtures.push(fixture(size, false));
+        fixtures.push(fixture(size, true));
+    }
+    fixtures.push(layered_fixture());
     fixtures
 }
 
@@ -434,6 +442,35 @@ fn resolved_command(resolution: Resolution, mappings: &[Mapping]) -> KeyResoluti
     }
 }
 
+// Whole-query search and dispatch have different terminal lifecycles. The
+// oracle resets pending input after Command/Unbound, just as production does.
+fn assert_production_dispatch(
+    keymap: &Keymap,
+    state: &mut KeyState,
+    scopes: &[KeyScopeId],
+    mode: ModeId,
+    oracle: &Trie,
+    mappings: &[Mapping],
+    query: &[String],
+) {
+    let mut pending = Vec::new();
+    for key in query {
+        pending.push(key.clone());
+        let expected = oracle.resolve(&pending);
+        match (keymap.advance_ids(state, scopes, mode, key), expected) {
+            (KeyResolution::Command(command), Resolution::Command(binding)) => {
+                assert_eq!(Some(command), mappings[binding].command.as_deref());
+            }
+            (KeyResolution::Prefix, Resolution::Prefix)
+            | (KeyResolution::Unbound, Resolution::Unbound) => (),
+            _ => panic!("production dispatch mismatch for {pending:?}"),
+        }
+        if !matches!(expected, Resolution::Prefix) {
+            pending.clear();
+        }
+    }
+}
+
 fn dispatch(cursor: &mut impl Cursor, key: &String) -> Resolution {
     let answer = cursor.advance(key);
     if !matches!(answer, Resolution::Prefix) {
@@ -472,6 +509,102 @@ fn candidate_bindings<'a, I: Index>(
         });
     });
     bindings
+}
+
+fn assert_subtree_edits<I: Index>(index: &mut I) {
+    let long = mapping("global", "normal", &["a", "b", "c", "d"], Some("long"));
+    let sibling = mapping("global", "normal", &["a", "b", "x", "y"], Some("sibling"));
+    index.bind(&long.keys, 0);
+    index.bind(&sibling.keys, 1);
+    index.unmap(&["a".into(), "b".into(), "c".into()]);
+    assert_eq!(index.candidates(&["a".into(), "b".into()]), vec![1]);
+    assert_eq!(
+        index.resolve(&["a".into(), "b".into(), "x".into()]),
+        Resolution::Prefix
+    );
+    index.bind(&["a".into(), "b".into(), "z".into()], 2);
+    assert_eq!(index.candidates(&[]), vec![1, 2]);
+    index.unmap(&["a".into()]);
+    assert_eq!(index.candidates(&[]), Vec::<usize>::new());
+}
+
+fn assert_token_boundaries<I: Index>(index: &mut I) {
+    // Native byte tries must keep token boundaries, empty tokens, byte escapes,
+    // and Unicode in the same order as the production token trie.
+    let boundary_keys = [
+        vec![""],
+        vec!["\0"],
+        vec!["\u{1}"],
+        vec!["a"],
+        vec!["a\0"],
+        vec!["a", "b"],
+        vec!["ab"],
+        vec!["é"],
+        vec!["鍵"],
+    ];
+    // Binding the longer token path must remove the "a" command,
+    // without removing the distinct single token "ab" or "a\\0".
+    for (binding, keys) in boundary_keys.iter().enumerate() {
+        index.bind(
+            &keys.iter().map(|key| (*key).into()).collect::<Vec<_>>(),
+            binding,
+        );
+    }
+    assert_eq!(index.candidates(&[]), vec![0, 1, 2, 5, 4, 6, 7, 8]);
+    assert_eq!(index.resolve(&["a".into()]), Resolution::Prefix);
+    assert_eq!(
+        index.resolve(&["a", "b"].map(String::from)),
+        Resolution::Command(5)
+    );
+    assert_eq!(index.resolve(&["a\0".into()]), Resolution::Command(4));
+    index.unmap(&["a".into()]);
+    assert_eq!(index.candidates(&[]), vec![0, 1, 2, 4, 6, 7, 8]);
+}
+
+fn assert_context_invalidation<I: Index>(
+    cached: &mut Cached<I>,
+    maps: &mut Vec<Mapping>,
+    context: Context,
+) {
+    // Cache every context before a mutation; every context must be rebuilt.
+    for context in SYNTHETIC_CONTEXTS {
+        cached.context(context);
+    }
+    let change = mapping("user", "normal", &["g"], Some("updated"));
+    maps.push(change.clone());
+    cached.map(change);
+    assert_eq!(cached.context(context).candidates(&[]), vec![3, 4, 9, 2, 6]);
+    assert_eq!(
+        cached.context(SYNTHETIC_CONTEXTS[1]).candidates(&[]),
+        vec![8]
+    );
+    assert_eq!(
+        cached.context(SYNTHETIC_CONTEXTS[2]).candidates(&[]),
+        vec![3, 4, 0, 2, 1]
+    );
+    let reverse = Context {
+        scopes: &["user", "browser", "global"],
+        mode: "normal",
+    };
+    assert_eq!(
+        compile::<I>(maps, reverse).candidates(&[]),
+        vec![3, 4, 0, 2, 1]
+    );
+}
+
+fn assert_repeated_updates<I: Index>(index: &mut I) {
+    // Repeated updates cross the LOUDS overlay merge threshold and invalidate
+    // compiled snapshots; previously issued cursors are dropped before editing.
+    for step in 0..70 {
+        let keys = vec!["更新".into(), format!("F{}", step % 12 + 1)];
+        index.bind(&keys, step);
+        index.finish();
+        let mut cursor = index.cursor();
+        assert_eq!(cursor.advance(&keys[0]), Resolution::Prefix);
+        assert_eq!(cursor.advance(&keys[1]), Resolution::Command(step));
+        cursor.reset();
+        assert_eq!(cursor.advance(&"__missing__".into()), Resolution::Unbound);
+    }
 }
 
 fn conformance<I: Index>() {
@@ -552,86 +685,10 @@ fn conformance<I: Index>() {
     assert_eq!(index.candidates(&[]), vec![11]);
     index.unmap(&[]);
     assert_eq!(index.resolve(&[]), Resolution::Unbound);
-    let long = mapping("global", "normal", &["a", "b", "c", "d"], Some("long"));
-    let sibling = mapping("global", "normal", &["a", "b", "x", "y"], Some("sibling"));
-    index.bind(&long.keys, 0);
-    index.bind(&sibling.keys, 1);
-    index.unmap(&["a".into(), "b".into(), "c".into()]);
-    assert_eq!(index.candidates(&["a".into(), "b".into()]), vec![1]);
-    assert_eq!(
-        index.resolve(&["a".into(), "b".into(), "x".into()]),
-        Resolution::Prefix
-    );
-    index.bind(&["a".into(), "b".into(), "z".into()], 2);
-    assert_eq!(index.candidates(&[]), vec![1, 2]);
-    index.unmap(&["a".into()]);
-    assert_eq!(index.candidates(&[]), Vec::<usize>::new());
-    // Native byte tries must keep token boundaries, empty tokens, byte escapes,
-    // and Unicode in the same order as the production token trie.
-    let boundary_keys = [
-        vec![""],
-        vec!["\0"],
-        vec!["\u{1}"],
-        vec!["a"],
-        vec!["a\0"],
-        vec!["a", "b"],
-        vec!["ab"],
-        vec!["é"],
-        vec!["鍵"],
-    ];
-    // Binding the longer token path must remove the "a" command,
-    // without removing the distinct single token "ab" or "a\\0".
-    for (binding, keys) in boundary_keys.iter().enumerate() {
-        index.bind(
-            &keys.iter().map(|key| (*key).into()).collect::<Vec<_>>(),
-            binding,
-        );
-    }
-    assert_eq!(index.candidates(&[]), vec![0, 1, 2, 5, 4, 6, 7, 8]);
-    assert_eq!(index.resolve(&["a".into()]), Resolution::Prefix);
-    assert_eq!(
-        index.resolve(&["a", "b"].map(String::from)),
-        Resolution::Command(5)
-    );
-    assert_eq!(index.resolve(&["a\0".into()]), Resolution::Command(4));
-    index.unmap(&["a".into()]);
-    assert_eq!(index.candidates(&[]), vec![0, 1, 2, 4, 6, 7, 8]);
-    // Cache every context before a mutation; every context must be rebuilt.
-    for context in SYNTHETIC_CONTEXTS {
-        cached.context(context);
-    }
-    let change = mapping("user", "normal", &["g"], Some("updated"));
-    maps.push(change.clone());
-    cached.map(change);
-    assert_eq!(cached.context(context).candidates(&[]), vec![3, 4, 9, 2, 6]);
-    assert_eq!(
-        cached.context(SYNTHETIC_CONTEXTS[1]).candidates(&[]),
-        vec![8]
-    );
-    assert_eq!(
-        cached.context(SYNTHETIC_CONTEXTS[2]).candidates(&[]),
-        vec![3, 4, 0, 2, 1]
-    );
-    // Repeated updates cross the LOUDS overlay merge threshold and invalidate
-    // compiled snapshots; previously issued cursors are dropped before editing.
-    for step in 0..70 {
-        let keys = vec!["更新".into(), format!("F{}", step % 12 + 1)];
-        index.bind(&keys, step);
-        index.finish();
-        let mut cursor = index.cursor();
-        assert_eq!(cursor.advance(&keys[0]), Resolution::Prefix);
-        assert_eq!(cursor.advance(&keys[1]), Resolution::Command(step));
-        cursor.reset();
-        assert_eq!(cursor.advance(&"__missing__".into()), Resolution::Unbound);
-    }
-    let reverse = Context {
-        scopes: &["user", "browser", "global"],
-        mode: "normal",
-    };
-    assert_eq!(
-        compile::<I>(&maps, reverse).candidates(&[]),
-        vec![3, 4, 0, 2, 1]
-    );
+    assert_subtree_edits(&mut index);
+    assert_token_boundaries(&mut index);
+    assert_context_invalidation(&mut cached, &mut maps, context);
+    assert_repeated_updates(&mut index);
 }
 
 struct Samples {
@@ -731,7 +788,9 @@ fn fanout(fixture: &Fixture) {
     }
 }
 
-fn queries<I: Index>(index: &I, mappings: &[Mapping]) -> [Vec<Vec<String>>; 3] {
+type QueryCases = [Vec<Vec<String>>; 3];
+
+fn queries<I: Index>(index: &I, mappings: &[Mapping]) -> QueryCases {
     let bindings = index.candidates(&[]);
     let mut hits = Vec::new();
     let mut misses = Vec::new();
@@ -765,27 +824,18 @@ fn queries<I: Index>(index: &I, mappings: &[Mapping]) -> [Vec<Vec<String>>; 3] {
     [hits, misses, prefixes]
 }
 
-fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
-    if std::env::var("KEYMAP_BENCH_STRUCTURE").is_ok_and(|filter| !name.contains(&filter)) {
-        return;
-    }
+fn verify_candidate<I: Index>(
+    fixture: &Fixture,
+    name: &str,
+    index: &I,
+    queries: &QueryCases,
+    bindings: &[usize],
+    production: &Keymap,
+    actual: &[ResolvedBinding<'_>],
+) {
     let context = fixture.contexts[0];
-    let index = compile::<I>(&fixture.mappings, context);
-    let queries = queries(&index, &fixture.mappings);
-    let bindings = index.candidates(&[]);
-    // Check every fixture against the public production entry, including ordering,
-    // command identity, scope winner, misses, and token-prefix queries.
-    let production = production(&fixture.mappings);
-    // Match production's candidate payload and allocation size. Name-to-ID
-    // conversion belongs to fixture setup, outside enumeration timing.
-    let scope_ids = fixture
-        .mappings
-        .iter()
-        .map(|mapping| production.identities().scope(&mapping.scope).unwrap())
-        .collect::<Vec<_>>();
-    let actual = production.effective_bindings(context.scopes, context.mode);
     assert_eq!(bindings.len(), actual.len());
-    for (binding, actual) in bindings.iter().zip(&actual) {
+    for (binding, actual) in bindings.iter().zip(actual) {
         let mapping = &fixture.mappings[*binding];
         assert_eq!(
             (
@@ -824,71 +874,68 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
             );
         }
     }
-    if std::env::var_os("KEYMAP_BENCH_CHECK_ONLY").is_some() {
-        return;
-    }
-    if memory {
-        let mut cursor = index.cursor();
-        let label = format!("{}:{name}:steady_advance_sequence_with_reset", fixture.name);
-        allocations::report(fixture.size, &label, || {
-            cursor.reset();
-            for key in &queries[0][0] {
-                black_box(dispatch(&mut cursor, key));
-            }
-        });
-        drop(cursor);
-        let label = format!("{}:{name}:index", fixture.name);
-        allocations::report(fixture.size, &label, || {
-            compile::<I>(&fixture.mappings, context)
-        });
-        let label = format!("{}:{name}:cache_fixture_3_contexts", fixture.name);
+}
+
+fn candidate_allocations<I: Index + Clone>(
+    fixture: &Fixture,
+    name: &str,
+    index: &I,
+    scope_ids: &[KeyScopeId],
+    first_hit: &[String],
+) {
+    let context = fixture.contexts[0];
+    let mut cursor = index.cursor();
+    let label = format!("{}:{name}:steady_advance_sequence_with_reset", fixture.name);
+    allocations::report(fixture.size, &label, || {
+        cursor.reset();
+        for key in first_hit {
+            black_box(dispatch(&mut cursor, key));
+        }
+    });
+    drop(cursor);
+    let label = format!("{}:{name}:index", fixture.name);
+    allocations::report(fixture.size, &label, || {
+        compile::<I>(&fixture.mappings, context)
+    });
+    let label = format!("{}:{name}:cache_fixture_3_contexts", fixture.name);
+    allocations::report(fixture.size, &label, || {
+        let cache = Cached::<I>::new(&fixture.mappings);
+        for context in fixture.contexts {
+            black_box(cache.context(context));
+        }
+        cache
+    });
+    for count in [1, 3, 12] {
+        let label = format!("{}:{name}:cache_matrix_{count}_contexts", fixture.name);
         allocations::report(fixture.size, &label, || {
             let cache = Cached::<I>::new(&fixture.mappings);
-            for context in fixture.contexts {
-                black_box(cache.context(context));
+            for context in &context_shapes()[..count] {
+                black_box(cache.context(*context));
             }
             cache
         });
-        for count in [1, 3, 12] {
-            let label = format!("{}:{name}:cache_matrix_{count}_contexts", fixture.name);
-            allocations::report(fixture.size, &label, || {
-                let cache = Cached::<I>::new(&fixture.mappings);
-                for context in &context_shapes()[..count] {
-                    black_box(cache.context(*context));
-                }
-                cache
-            });
-        }
-        let label = format!("{}:{name}:clone_and_one_edit", fixture.name);
-        allocations::report(fixture.size, &label, || {
-            let mut input = index.clone();
-            input.bind(&["F12".into(), "F1".into()], 0);
-            input.finish();
-            input
-        });
-        let label = format!("{}:{name}:enumerate_all", fixture.name);
-        allocations::report(fixture.size, &label, || {
-            candidate_bindings(&index, &fixture.mappings, &scope_ids, &[])
-        });
-        return;
     }
-    eprintln!(
-        "dataset={} base={} declarations={} effective={} structure={name}",
-        fixture.name,
-        fixture.size,
-        fixture.mappings.len(),
-        bindings.len()
-    );
-    report(
-        fixture,
-        "compile",
-        name,
-        "layered_context_and_drop",
-        &samples(|| {
-            black_box(compile::<I>(black_box(&fixture.mappings), context));
-        }),
-    );
-    for (case, queries) in ["hit", "miss", "prefix"].iter().zip(&queries) {
+    let label = format!("{}:{name}:clone_and_one_edit", fixture.name);
+    allocations::report(fixture.size, &label, || {
+        let mut input = index.clone();
+        input.bind(&["F12".into(), "F1".into()], 0);
+        input.finish();
+        input
+    });
+    let label = format!("{}:{name}:enumerate_all", fixture.name);
+    allocations::report(fixture.size, &label, || {
+        candidate_bindings(index, &fixture.mappings, scope_ids, &[])
+    });
+}
+
+fn candidate_queries<I: Index>(
+    fixture: &Fixture,
+    name: &str,
+    index: &I,
+    scope_ids: &[KeyScopeId],
+    queries: &QueryCases,
+) {
+    for (case, queries) in ["hit", "miss", "prefix"].iter().zip(queries) {
         let mut cursor = 0;
         report(
             fixture,
@@ -908,7 +955,7 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
         "prefix_sequence_with_reset",
     ]
     .iter()
-    .zip(&queries)
+    .zip(queries)
     {
         let mut cursor = index.cursor();
         let mut position = 0;
@@ -953,9 +1000,9 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
         "all_ordered",
         &samples(|| {
             black_box(candidate_bindings(
-                &index,
+                index,
                 &fixture.mappings,
-                &scope_ids,
+                scope_ids,
                 black_box(&[]),
             ));
         }),
@@ -970,13 +1017,21 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
             let query = black_box(&queries[2][cursor % queries[2].len()]);
             cursor += 1;
             black_box(candidate_bindings(
-                &index,
+                index,
                 &fixture.mappings,
-                &scope_ids,
+                scope_ids,
                 query,
             ));
         }),
     );
+}
+
+fn candidate_mutations<I: Index + Clone>(
+    fixture: &Fixture,
+    name: &str,
+    index: &I,
+    queries: &QueryCases,
+) {
     let add = vec!["__new__".into(), "space".into(), "Enter".into()];
     let replacement = &queries[0][0];
     let subtree = &queries[2][0];
@@ -985,21 +1040,21 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
         "mutate_clone_edit_drop",
         name,
         "add",
-        &mutation_samples(&index, |index| index.bind(black_box(&add), 0)),
+        &mutation_samples(index, |index| index.bind(black_box(&add), 0)),
     );
     report(
         fixture,
         "mutate_clone_edit_drop",
         name,
         "replace",
-        &mutation_samples(&index, |index| index.bind(black_box(replacement), 0)),
+        &mutation_samples(index, |index| index.bind(black_box(replacement), 0)),
     );
     report(
         fixture,
         "mutate_clone_edit_drop",
         name,
         "bind_ancestor",
-        &mutation_samples(&index, |index| index.bind(black_box(subtree), 0)),
+        &mutation_samples(index, |index| index.bind(black_box(subtree), 0)),
     );
     let mut descendant = replacement.clone();
     descendant.push("__child__".into());
@@ -1008,16 +1063,24 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
         "mutate_clone_edit_drop",
         name,
         "bind_descendant",
-        &mutation_samples(&index, |index| index.bind(black_box(&descendant), 0)),
+        &mutation_samples(index, |index| index.bind(black_box(&descendant), 0)),
     );
     report(
         fixture,
         "mutate_clone_edit_drop",
         name,
         "unmap_subtree",
-        &mutation_samples(&index, |index| index.unmap(black_box(subtree))),
+        &mutation_samples(index, |index| index.unmap(black_box(subtree))),
     );
-    let cached = Cached::<I>::new(&fixture.mappings);
+}
+
+fn candidate_cached_queries<I: Index>(
+    fixture: &Fixture,
+    name: &str,
+    cached: &Cached<I>,
+    hits: &[Vec<String>],
+) {
+    let context = fixture.contexts[0];
     for context in fixture.contexts {
         cached.context(context);
     }
@@ -1060,7 +1123,7 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
         name,
         "hit",
         &samples(|| {
-            let query = black_box(&queries[0][cursor % queries[0].len()]);
+            let query = black_box(&hits[cursor % hits.len()]);
             cursor += 1;
             black_box(resolved_command(
                 cached.context(context).resolve(query),
@@ -1096,6 +1159,9 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
         "map_invalidate_rebuild_3_setup_drop_excluded",
         &rebuild,
     );
+}
+
+fn candidate_scope_switches<I: Index>(fixture: &Fixture, name: &str, first_key: &String) {
     for scope_count in [1, 3, 8] {
         let scopes: &[&'static [&'static str]] = &[
             &["global"],
@@ -1125,7 +1191,7 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
                 position = (position + 1) % contexts.len();
                 let index = cache.context(contexts[position]);
                 let mut cursor = index.cursor();
-                black_box(dispatch(&mut cursor, &queries[0][0][0]));
+                black_box(dispatch(&mut cursor, first_key));
             }),
         );
         report(
@@ -1143,8 +1209,15 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
             ),
         );
     }
+}
+
+fn candidate_context_matrix<I: Index>(
+    fixture: &Fixture,
+    name: &str,
+    matrix: &Cached<I>,
+    first_key: &String,
+) {
     let shapes = context_shapes();
-    let matrix = Cached::<I>::new(&fixture.mappings);
     for context in shapes {
         black_box(matrix.context(context));
     }
@@ -1158,206 +1231,263 @@ fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
             position = (position + 1) % shapes.len();
             let index = matrix.context(shapes[position]);
             let mut cursor = index.cursor();
-            black_box(dispatch(&mut cursor, &queries[0][0][0]));
+            black_box(dispatch(&mut cursor, first_key));
         }),
     );
-    if name == "louds_base_delta_merge64" {
-        report(
-            fixture,
-            "overlay",
-            name,
-            "delta_bind_setup_drop_excluded",
-            &samples_with_setup(
-                || index.clone(),
-                |input| {
+}
+
+fn candidate_overlay_edits<I: Index + Clone>(
+    fixture: &Fixture,
+    name: &str,
+    index: &I,
+    first_hit: &[String],
+) {
+    report(
+        fixture,
+        "overlay",
+        name,
+        "delta_bind_setup_drop_excluded",
+        &samples_with_setup(
+            || index.clone(),
+            |input| {
+                input.bind(&["F12".into(), "F1".into()], 0);
+                input.finish();
+            },
+        ),
+    );
+    report(
+        fixture,
+        "overlay",
+        name,
+        "delta_unmap_setup_drop_excluded",
+        &samples_with_setup(
+            || index.clone(),
+            |input| {
+                input.unmap(first_hit);
+                input.finish();
+            },
+        ),
+    );
+    report(
+        fixture,
+        "overlay",
+        name,
+        "threshold_64th_edit_merge_setup_drop_excluded",
+        &samples_with_setup(
+            || {
+                let mut input = index.clone();
+                for _ in 0..63 {
                     input.bind(&["F12".into(), "F1".into()], 0);
-                    input.finish();
-                },
-            ),
-        );
+                }
+                input
+            },
+            |input| {
+                input.bind(&["F12".into(), "F2".into()], 0);
+                input.finish();
+            },
+        ),
+    );
+    for count in [1, 63, 64] {
         report(
             fixture,
             "overlay",
             name,
-            "delta_unmap_setup_drop_excluded",
-            &samples_with_setup(
-                || index.clone(),
-                |input| {
-                    input.unmap(&queries[0][0]);
-                    input.finish();
-                },
-            ),
-        );
-        report(
-            fixture,
-            "overlay",
-            name,
-            "threshold_64th_edit_merge_setup_drop_excluded",
-            &samples_with_setup(
-                || {
-                    let mut input = index.clone();
-                    for _ in 0..63 {
-                        input.bind(&["F12".into(), "F1".into()], 0);
-                    }
-                    input
-                },
-                |input| {
-                    input.bind(&["F12".into(), "F2".into()], 0);
-                    input.finish();
-                },
-            ),
-        );
-        for count in [1, 63, 64] {
-            report(
-                fixture,
-                "overlay",
-                name,
-                &format!("{count}_edits_with_clone_drop"),
-                &mutation_samples(&index, |index| {
-                    for edit in 0..count {
-                        index.bind(&["F12".into(), format!("F{}", edit % 12 + 1)], 0);
-                    }
-                }),
-            );
-        }
-        let mut delta = index;
-        let mut delta_mappings = fixture.mappings.clone();
-        let new_binding = delta_mappings.len();
-        delta_mappings.push(mapping(
-            context.scopes.last().unwrap(),
-            context.mode,
-            &["F12", "F1"],
-            Some("delta-command"),
-        ));
-        let mut delta_scopes = scope_ids;
-        delta_scopes.push(
-            production
-                .identities()
-                .scope(context.scopes.last().unwrap())
-                .unwrap(),
-        );
-        delta.bind(&delta_mappings[new_binding].keys, new_binding);
-        let mut cursor = delta.cursor();
-        let first = String::from("F12");
-        let second = String::from("F1");
-        report(
-            fixture,
-            "overlay",
-            name,
-            "delta_hit_sequence_reset",
-            &samples(|| {
-                cursor.reset();
-                black_box(dispatch(&mut cursor, &first));
-                black_box(dispatch(&mut cursor, &second));
-            }),
-        );
-        report(
-            fixture,
-            "overlay",
-            name,
-            "enumerate_after_delta",
-            &samples(|| {
-                black_box(candidate_bindings(
-                    &delta,
-                    &delta_mappings,
-                    &delta_scopes,
-                    &[],
-                ));
+            &format!("{count}_edits_with_clone_drop"),
+            &mutation_samples(index, |index| {
+                for edit in 0..count {
+                    index.bind(&["F12".into(), format!("F{}", edit % 12 + 1)], 0);
+                }
             }),
         );
     }
 }
 
-fn run_production(fixture: &Fixture, memory: bool) {
-    let name = "production_flat_btree_dispatch";
+fn candidate_overlay<I: Index + Clone>(
+    fixture: &Fixture,
+    name: &str,
+    index: I,
+    scope_ids: Vec<KeyScopeId>,
+    production: &Keymap,
+    first_hit: &[String],
+) {
+    let context = fixture.contexts[0];
+    candidate_overlay_edits(fixture, name, &index, first_hit);
+
+    let mut delta = index;
+    let mut delta_mappings = fixture.mappings.clone();
+    let new_binding = delta_mappings.len();
+    delta_mappings.push(mapping(
+        context.scopes.last().unwrap(),
+        context.mode,
+        &["F12", "F1"],
+        Some("delta-command"),
+    ));
+    let mut delta_scopes = scope_ids;
+    delta_scopes.push(
+        production
+            .identities()
+            .scope(context.scopes.last().unwrap())
+            .unwrap(),
+    );
+    delta.bind(&delta_mappings[new_binding].keys, new_binding);
+    let mut cursor = delta.cursor();
+    let first = String::from("F12");
+    let second = String::from("F1");
+    report(
+        fixture,
+        "overlay",
+        name,
+        "delta_hit_sequence_reset",
+        &samples(|| {
+            cursor.reset();
+            black_box(dispatch(&mut cursor, &first));
+            black_box(dispatch(&mut cursor, &second));
+        }),
+    );
+    report(
+        fixture,
+        "overlay",
+        name,
+        "enumerate_after_delta",
+        &samples(|| {
+            black_box(candidate_bindings(
+                &delta,
+                &delta_mappings,
+                &delta_scopes,
+                &[],
+            ));
+        }),
+    );
+}
+
+fn run<I: Index + Clone>(fixture: &Fixture, name: &str, memory: bool) {
     if std::env::var("KEYMAP_BENCH_STRUCTURE").is_ok_and(|filter| !name.contains(&filter)) {
         return;
     }
     let context = fixture.contexts[0];
-    let keymap = production(&fixture.mappings);
-    let index = compile::<Trie>(&fixture.mappings, context);
+    let index = compile::<I>(&fixture.mappings, context);
     let queries = queries(&index, &fixture.mappings);
-    let scopes = context
-        .scopes
+    let bindings = index.candidates(&[]);
+    // Check every fixture against the public production entry, including ordering,
+    // command identity, scope winner, misses, and token-prefix queries.
+    let production = production(&fixture.mappings);
+    // Match production's candidate payload and allocation size. Name-to-ID
+    // conversion belongs to fixture setup, outside enumeration timing.
+    let scope_ids = fixture
+        .mappings
         .iter()
-        .map(|scope| keymap.identities().scope(scope).unwrap())
+        .map(|mapping| production.identities().scope(&mapping.scope).unwrap())
         .collect::<Vec<_>>();
-    let mode = keymap.identities().mode(context.mode).unwrap();
-    // Whole-query search and dispatch have different terminal lifecycles. This
-    // oracle resets its pending input after Command/Unbound, just as production.
-    for query in queries.iter().flatten() {
-        let mut state = KeyState::default();
-        let mut pending = Vec::new();
-        for key in query {
-            pending.push(key.clone());
-            let expected = index.resolve(&pending);
-            match (
-                keymap.advance_ids(&mut state, &scopes, mode, key),
-                &expected,
-            ) {
-                (KeyResolution::Command(command), Resolution::Command(binding)) => {
-                    assert_eq!(Some(command), fixture.mappings[*binding].command.as_deref());
-                }
-                (KeyResolution::Prefix, Resolution::Prefix)
-                | (KeyResolution::Unbound, Resolution::Unbound) => (),
-                _ => panic!("production dispatch mismatch"),
-            }
-            if !matches!(expected, Resolution::Prefix) {
-                pending.clear();
-            }
-        }
-    }
+    let actual = production.effective_bindings(context.scopes, context.mode);
+    verify_candidate(
+        fixture,
+        name,
+        &index,
+        &queries,
+        &bindings,
+        &production,
+        &actual,
+    );
     if std::env::var_os("KEYMAP_BENCH_CHECK_ONLY").is_some() {
         return;
     }
-    let mut state = KeyState::default();
-    black_box(keymap.advance_ids(&mut state, &scopes, mode, &queries[0][0][0]));
-    state.reset();
     if memory {
-        for count in [1, 3, 12] {
-            let label = format!("{}:{name}:cache_matrix_{count}_contexts", fixture.name);
-            allocations::report(fixture.size, &label, || {
-                let keymap = production(&fixture.mappings);
-                for context in &context_shapes()[..count] {
-                    black_box(keymap.resolve(context.scopes, context.mode, &[]));
-                }
-                keymap
-            });
-        }
-        let label = format!("{}:{name}:steady_advance_sequence_with_reset", fixture.name);
-        allocations::report(fixture.size, &label, || {
-            state.reset();
-            for key in &queries[0][0] {
-                black_box(keymap.advance_ids(&mut state, &scopes, mode, key));
-            }
-        });
-        let label = format!("{}:{name}:enumerate_all", fixture.name);
-        allocations::report(fixture.size, &label, || {
-            keymap.effective_bindings_ids(&scopes, mode)
-        });
-        let label = format!(
-            "{}:{name}:build_warm_map_invalidate_rebuild_3",
-            fixture.name
-        );
-        allocations::report(fixture.size, &label, || {
-            let mut input = production(&fixture.mappings);
-            for context in fixture.contexts {
-                black_box(input.resolve(context.scopes, context.mode, &[]));
-            }
-            input.map(
-                context.scopes.last().unwrap(),
-                context.mode,
-                vec!["F12".into()],
-                Some("new-command".into()),
-            );
-            for context in fixture.contexts {
-                black_box(input.resolve(context.scopes, context.mode, &[]));
-            }
-            input
-        });
+        candidate_allocations(fixture, name, &index, &scope_ids, &queries[0][0]);
         return;
     }
-    for (case, queries) in ["hit", "miss", "prefix"].iter().zip(&queries) {
+    eprintln!(
+        "dataset={} base={} declarations={} effective={} structure={name}",
+        fixture.name,
+        fixture.size,
+        fixture.mappings.len(),
+        bindings.len()
+    );
+    report(
+        fixture,
+        "compile",
+        name,
+        "layered_context_and_drop",
+        &samples(|| {
+            black_box(compile::<I>(black_box(&fixture.mappings), context));
+        }),
+    );
+    candidate_queries(fixture, name, &index, &scope_ids, &queries);
+    candidate_mutations(fixture, name, &index, &queries);
+
+    let cached = Cached::<I>::new(&fixture.mappings);
+    candidate_cached_queries(fixture, name, &cached, &queries[0]);
+    candidate_scope_switches::<I>(fixture, name, &queries[0][0][0]);
+    let matrix = Cached::<I>::new(&fixture.mappings);
+    candidate_context_matrix(fixture, name, &matrix, &queries[0][0][0]);
+
+    if name == "louds_base_delta_merge64" {
+        candidate_overlay(fixture, name, index, scope_ids, &production, &queries[0][0]);
+    }
+}
+
+fn production_allocations(
+    fixture: &Fixture,
+    name: &str,
+    keymap: &Keymap,
+    scopes: &[KeyScopeId],
+    mode: ModeId,
+    state: &mut KeyState,
+    first_hit: &[String],
+) {
+    let context = fixture.contexts[0];
+    for count in [1, 3, 12] {
+        let label = format!("{}:{name}:cache_matrix_{count}_contexts", fixture.name);
+        allocations::report(fixture.size, &label, || {
+            let keymap = production(&fixture.mappings);
+            for context in &context_shapes()[..count] {
+                black_box(keymap.resolve(context.scopes, context.mode, &[]));
+            }
+            keymap
+        });
+    }
+    let label = format!("{}:{name}:steady_advance_sequence_with_reset", fixture.name);
+    allocations::report(fixture.size, &label, || {
+        state.reset();
+        for key in first_hit {
+            black_box(keymap.advance_ids(state, scopes, mode, key));
+        }
+    });
+    let label = format!("{}:{name}:enumerate_all", fixture.name);
+    allocations::report(fixture.size, &label, || {
+        keymap.effective_bindings_ids(scopes, mode)
+    });
+    let label = format!(
+        "{}:{name}:build_warm_map_invalidate_rebuild_3",
+        fixture.name
+    );
+    allocations::report(fixture.size, &label, || {
+        let mut input = production(&fixture.mappings);
+        for context in fixture.contexts {
+            black_box(input.resolve(context.scopes, context.mode, &[]));
+        }
+        input.map(
+            context.scopes.last().unwrap(),
+            context.mode,
+            vec!["F12".into()],
+            Some("new-command".into()),
+        );
+        for context in fixture.contexts {
+            black_box(input.resolve(context.scopes, context.mode, &[]));
+        }
+        input
+    });
+}
+
+fn production_queries(
+    fixture: &Fixture,
+    name: &str,
+    keymap: &Keymap,
+    scopes: &[KeyScopeId],
+    mode: ModeId,
+    state: &mut KeyState,
+    queries: &QueryCases,
+) {
+    for (case, queries) in ["hit", "miss", "prefix"].iter().zip(queries) {
         let mut position = 0;
         report(
             fixture,
@@ -1367,7 +1497,7 @@ fn run_production(fixture: &Fixture, memory: bool) {
             &samples(|| {
                 let query = black_box(&queries[position % queries.len()]);
                 position += 1;
-                black_box(keymap.resolve_ids(&scopes, mode, query));
+                black_box(keymap.resolve_ids(scopes, mode, query));
             }),
         );
         let mut position = 0;
@@ -1381,7 +1511,7 @@ fn run_production(fixture: &Fixture, memory: bool) {
                 let query = black_box(&queries[position % queries.len()]);
                 position += 1;
                 for key in query {
-                    black_box(keymap.advance_ids(&mut state, &scopes, mode, key));
+                    black_box(keymap.advance_ids(state, scopes, mode, key));
                 }
             }),
         );
@@ -1395,7 +1525,7 @@ fn run_production(fixture: &Fixture, memory: bool) {
             &format!("{case}_sequence_with_reset"),
             &samples(|| {
                 let query = &queries[position % queries.len()];
-                black_box(keymap.advance_ids(&mut state, &scopes, mode, black_box(&query[token])));
+                black_box(keymap.advance_ids(state, scopes, mode, black_box(&query[token])));
                 token += 1;
                 if token == query.len() {
                     state.reset();
@@ -1411,7 +1541,7 @@ fn run_production(fixture: &Fixture, memory: bool) {
         name,
         "all_ordered",
         &samples(|| {
-            black_box(keymap.effective_bindings_ids(&scopes, mode));
+            black_box(keymap.effective_bindings_ids(scopes, mode));
         }),
     );
     let mut position = 0;
@@ -1425,23 +1555,20 @@ fn run_production(fixture: &Fixture, memory: bool) {
             position += 1;
             // The public production API currently enumerates a context and then the
             // consumer filters by prefix. Include both allocation and filtering.
-            let mut bindings = keymap.effective_bindings_ids(&scopes, mode);
+            let mut bindings = keymap.effective_bindings_ids(scopes, mode);
             bindings.retain(|binding| binding.keys.starts_with(prefix));
             black_box(bindings);
         }),
     );
-    report(
-        fixture,
-        "cache",
-        name,
-        "cold_context_compile_setup_drop_excluded",
-        &samples_with_setup(
-            || production(&fixture.mappings),
-            |keymap| {
-                black_box(keymap.resolve(context.scopes, context.mode, &[]));
-            },
-        ),
-    );
+}
+
+fn production_scope_switches(
+    fixture: &Fixture,
+    name: &str,
+    keymap: &Keymap,
+    state: &mut KeyState,
+    first_key: &str,
+) {
     for scope_count in [1, 3, 8] {
         let contexts = &context_shapes()[match scope_count {
             1 => 0..4,
@@ -1473,10 +1600,10 @@ fn run_production(fixture: &Fixture, memory: bool) {
             &samples(|| {
                 position = (position + 1) % typed.len();
                 black_box(keymap.advance_ids(
-                    &mut state,
+                    state,
                     &typed[position].0,
                     typed[position].1,
-                    &queries[0][0][0],
+                    first_key,
                 ));
             }),
         );
@@ -1495,6 +1622,29 @@ fn run_production(fixture: &Fixture, memory: bool) {
             ),
         );
     }
+}
+
+fn production_cache(
+    fixture: &Fixture,
+    name: &str,
+    keymap: &Keymap,
+    state: &mut KeyState,
+    first_key: &str,
+) {
+    let context = fixture.contexts[0];
+    report(
+        fixture,
+        "cache",
+        name,
+        "cold_context_compile_setup_drop_excluded",
+        &samples_with_setup(
+            || production(&fixture.mappings),
+            |keymap| {
+                black_box(keymap.resolve(context.scopes, context.mode, &[]));
+            },
+        ),
+    );
+    production_scope_switches(fixture, name, keymap, state, first_key);
     let shapes = context_shapes();
     for context in shapes {
         black_box(keymap.resolve(context.scopes, context.mode, &[]));
@@ -1520,12 +1670,7 @@ fn run_production(fixture: &Fixture, memory: bool) {
         "warm_switch_12_contexts",
         &samples(|| {
             position = (position + 1) % typed.len();
-            black_box(keymap.advance_ids(
-                &mut state,
-                &typed[position].0,
-                typed[position].1,
-                &queries[0][0][0],
-            ));
+            black_box(keymap.advance_ids(state, &typed[position].0, typed[position].1, first_key));
         }),
     );
     let rebuild = samples_with_setup(
@@ -1555,6 +1700,55 @@ fn run_production(fixture: &Fixture, memory: bool) {
         "map_invalidate_rebuild_3_setup_drop_excluded",
         &rebuild,
     );
+}
+
+fn run_production(fixture: &Fixture, memory: bool) {
+    let name = "production_flat_btree_dispatch";
+    if std::env::var("KEYMAP_BENCH_STRUCTURE").is_ok_and(|filter| !name.contains(&filter)) {
+        return;
+    }
+    let context = fixture.contexts[0];
+    let keymap = production(&fixture.mappings);
+    let index = compile::<Trie>(&fixture.mappings, context);
+    let queries = queries(&index, &fixture.mappings);
+    let scopes = context
+        .scopes
+        .iter()
+        .map(|scope| keymap.identities().scope(scope).unwrap())
+        .collect::<Vec<_>>();
+    let mode = keymap.identities().mode(context.mode).unwrap();
+    for query in queries.iter().flatten() {
+        let mut state = KeyState::default();
+        assert_production_dispatch(
+            &keymap,
+            &mut state,
+            &scopes,
+            mode,
+            &index,
+            &fixture.mappings,
+            query,
+        );
+    }
+    if std::env::var_os("KEYMAP_BENCH_CHECK_ONLY").is_some() {
+        return;
+    }
+    let mut state = KeyState::default();
+    black_box(keymap.advance_ids(&mut state, &scopes, mode, &queries[0][0][0]));
+    state.reset();
+    if memory {
+        production_allocations(
+            fixture,
+            name,
+            &keymap,
+            &scopes,
+            mode,
+            &mut state,
+            &queries[0][0],
+        );
+        return;
+    }
+    production_queries(fixture, name, &keymap, &scopes, mode, &mut state, &queries);
+    production_cache(fixture, name, &keymap, &mut state, &queries[0][0][0]);
 }
 
 fn main() {

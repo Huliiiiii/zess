@@ -23,6 +23,10 @@ pub(super) enum Resolution {
 }
 
 pub(super) trait Cursor {
+    #[expect(
+        clippy::ptr_arg,
+        reason = "trie-rs incremental search borrows a String label without copying the lookup key"
+    )]
     fn advance(&mut self, key: &String) -> Resolution;
     fn reset(&mut self);
 }
