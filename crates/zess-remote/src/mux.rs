@@ -111,111 +111,165 @@ enum Half {
     Closed,
 }
 
-struct Channel {
-    incoming: VecDeque<u8>,
-    outgoing: VecDeque<u8>,
-    // Queued writes reserve a portion of the window. Sending a frame spends it.
-    send_credit: usize,
+struct Incoming {
+    queued: VecDeque<u8>,
     receive_credit: usize,
     pending_credit: usize,
-    prefer_credit: bool,
-    writing: bool,
-    reader: Half,
-    writer: Half,
+    half: Half,
     peer_finished: bool,
+}
+
+impl Incoming {
+    const fn new() -> Self {
+        Self {
+            queued: VecDeque::new(),
+            receive_credit: WINDOW,
+            pending_credit: 0,
+            half: Half::Open,
+            peer_finished: false,
+        }
+    }
+
+    fn receive(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.peer_finished || bytes.len() > self.receive_credit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SSH mux receive window exceeded",
+            ));
+        }
+        self.receive_credit -= bytes.len();
+        if self.half == Half::Open {
+            self.queued.extend(bytes);
+        }
+        Ok(())
+    }
+
+    const fn finish_from_peer(&mut self) {
+        self.peer_finished = true;
+        self.pending_credit = 0;
+    }
+
+    fn next_credit_frame(&mut self) -> Frame<Vec<u8>> {
+        let credit = std::mem::take(&mut self.pending_credit);
+        self.receive_credit += credit;
+        Frame::Credit(credit)
+    }
+}
+
+struct Outgoing {
+    queued: VecDeque<u8>,
+    // Queued writes reserve a portion of the window. Sending a frame spends it.
+    send_credit: usize,
+    half: Half,
+    writing: bool,
     peer_stopped: bool,
     discarded_output: bool,
 }
 
-impl Channel {
+impl Outgoing {
     const fn new() -> Self {
         Self {
-            incoming: VecDeque::new(),
-            outgoing: VecDeque::new(),
+            queued: VecDeque::new(),
             send_credit: WINDOW,
-            receive_credit: WINDOW,
-            pending_credit: 0,
-            prefer_credit: true,
+            half: Half::Open,
             writing: false,
-            reader: Half::Open,
-            writer: Half::Open,
-            peer_finished: false,
             peer_stopped: false,
             discarded_output: false,
         }
     }
 
+    fn receive_credit(&mut self, credit: usize) -> io::Result<()> {
+        if self.send_credit + credit > WINDOW {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid SSH mux credit",
+            ));
+        }
+        self.send_credit += credit;
+        Ok(())
+    }
+
+    fn enqueue(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.peer_stopped || self.half != Half::Open {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let available = self.send_credit - self.queued.len();
+        let size = bytes.len().min(available);
+        self.queued.extend(&bytes[..size]);
+        Ok(size)
+    }
+
+    fn next_data_frame(&mut self) -> Frame<Vec<u8>> {
+        self.writing = true;
+        let size = self.queued.len().min(MAX_CHUNK);
+        self.send_credit -= size;
+        Frame::Data(self.queued.drain(..size).collect())
+    }
+
+    fn stop_from_peer(&mut self) {
+        self.peer_stopped = true;
+        self.discarded_output |= !self.queued.is_empty();
+        self.queued.clear();
+    }
+}
+
+struct Channel {
+    incoming: Incoming,
+    outgoing: Outgoing,
+    prefer_credit: bool,
+}
+
+impl Channel {
+    const fn new() -> Self {
+        Self {
+            incoming: Incoming::new(),
+            outgoing: Outgoing::new(),
+            prefer_credit: true,
+        }
+    }
+
     fn is_closed(&self) -> bool {
         // Both peers finish their halves before releasing the channel slot.
-        self.reader == Half::Closed
-            && self.writer == Half::Closed
-            && self.peer_finished
-            && self.peer_stopped
+        self.incoming.half == Half::Closed
+            && self.outgoing.half == Half::Closed
+            && self.incoming.peer_finished
+            && self.outgoing.peer_stopped
     }
 
     fn ready(&self) -> bool {
-        self.reader == Half::Closing
-            || self.writer == Half::Closing
-            || self.pending_credit > 0
-            || !self.outgoing.is_empty()
+        self.incoming.half == Half::Closing
+            || self.outgoing.half == Half::Closing
+            || self.incoming.pending_credit > 0
+            || !self.outgoing.queued.is_empty()
     }
 
     fn next_frame(&mut self) -> Frame<Vec<u8>> {
-        if self.reader == Half::Closing {
-            self.reader = Half::Closed;
+        if self.incoming.half == Half::Closing {
+            self.incoming.half = Half::Closed;
             return Frame::Stop;
         }
-        if self.pending_credit > 0 && (self.prefer_credit || self.outgoing.is_empty()) {
+        if self.incoming.pending_credit > 0
+            && (self.prefer_credit || self.outgoing.queued.is_empty())
+        {
             self.prefer_credit = false;
-            let credit = std::mem::take(&mut self.pending_credit);
-            self.receive_credit += credit;
-            return Frame::Credit(credit);
+            return self.incoming.next_credit_frame();
         }
-        if !self.outgoing.is_empty() {
+        if !self.outgoing.queued.is_empty() {
             self.prefer_credit = true;
-            self.writing = true;
-            let size = self.outgoing.len().min(MAX_CHUNK);
-            self.send_credit -= size;
-            return Frame::Data(self.outgoing.drain(..size).collect());
+            return self.outgoing.next_data_frame();
         }
-        debug_assert!(self.writer == Half::Closing);
-        self.writer = Half::Closed;
+        debug_assert!(self.outgoing.half == Half::Closing);
+        self.outgoing.half = Half::Closed;
         Frame::Finish
     }
 
     fn receive(&mut self, frame: &Frame<&[u8]>) -> io::Result<()> {
         match *frame {
             Frame::Open => unreachable!(),
-            Frame::Data(bytes) => {
-                if self.peer_finished || bytes.len() > self.receive_credit {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "SSH mux receive window exceeded",
-                    ));
-                }
-                self.receive_credit -= bytes.len();
-                if self.reader == Half::Open {
-                    self.incoming.extend(bytes);
-                }
-            }
-            Frame::Credit(credit) => {
-                if self.send_credit + credit > WINDOW {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid SSH mux credit",
-                    ));
-                }
-                self.send_credit += credit;
-            }
-            Frame::Finish => {
-                self.peer_finished = true;
-                self.pending_credit = 0;
-            }
-            Frame::Stop => {
-                self.peer_stopped = true;
-                self.discarded_output |= !self.outgoing.is_empty();
-                self.outgoing.clear();
-            }
+            Frame::Data(bytes) => self.incoming.receive(bytes)?,
+            Frame::Credit(credit) => self.outgoing.receive_credit(credit)?,
+            Frame::Finish => self.incoming.finish_from_peer(),
+            Frame::Stop => self.outgoing.stop_from_peer(),
         }
         Ok(())
     }
@@ -371,7 +425,7 @@ impl Shared {
             frame.write(id, &mut writer)?;
             state = self.state.lock().unwrap();
             if data && let Some(channel) = state.channels.get_mut(&id) {
-                channel.writing = false;
+                channel.outgoing.writing = false;
                 self.changed.notify_all();
             }
         }
@@ -398,18 +452,19 @@ impl Read for MuxReader {
             let Some(channel) = state.channels.get_mut(id) else {
                 return Ok(0);
             };
-            let size = channel.incoming.len().min(bytes.len());
+            let incoming = &mut channel.incoming;
+            let size = incoming.queued.len().min(bytes.len());
             if size > 0 {
-                for (out, byte) in bytes[..size].iter_mut().zip(channel.incoming.drain(..size)) {
+                for (out, byte) in bytes[..size].iter_mut().zip(incoming.queued.drain(..size)) {
                     *out = byte;
                 }
-                if !channel.peer_finished {
-                    channel.pending_credit += size;
+                if !incoming.peer_finished {
+                    incoming.pending_credit += size;
                     shared.changed.notify_all();
                 }
                 return Ok(size);
             }
-            if channel.peer_finished || channel.reader != Half::Open {
+            if incoming.peer_finished || incoming.half != Half::Open {
                 return Ok(0);
             }
             if let Some(end) = &state.end {
@@ -425,12 +480,15 @@ impl Drop for MuxReader {
     fn drop(&mut self) {
         let ChannelHandle { shared, id } = &self.0;
         let mut state = shared.state.lock().unwrap();
-        if let Some(channel) = state.channels.get_mut(id)
-            && channel.reader == Half::Open
+        if let Some(incoming) = state
+            .channels
+            .get_mut(id)
+            .map(|channel| &mut channel.incoming)
+            && incoming.half == Half::Open
         {
-            channel.reader = Half::Closing;
-            channel.incoming.clear();
-            channel.pending_credit = 0;
+            incoming.half = Half::Closing;
+            incoming.queued.clear();
+            incoming.pending_credit = 0;
             shared.changed.notify_all();
         }
     }
@@ -446,12 +504,15 @@ impl MuxWriter {
         let id = self.0.id;
         move || {
             let mut state = shared.state.lock().unwrap();
-            if let Some(channel) = state.channels.get_mut(&id)
-                && channel.writer != Half::Closed
+            if let Some(outgoing) = state
+                .channels
+                .get_mut(&id)
+                .map(|channel| &mut channel.outgoing)
+                && outgoing.half != Half::Closed
             {
-                channel.writer = Half::Closing;
-                channel.discarded_output = true;
-                channel.outgoing.clear();
+                outgoing.half = Half::Closing;
+                outgoing.discarded_output = true;
+                outgoing.queued.clear();
                 shared.changed.notify_all();
             }
         }
@@ -474,13 +535,8 @@ impl Write for MuxWriter {
                 .channels
                 .get_mut(id)
                 .ok_or(io::ErrorKind::BrokenPipe)?;
-            if channel.peer_stopped || channel.writer != Half::Open {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            let available = channel.send_credit - channel.outgoing.len();
-            if available > 0 {
-                let size = bytes.len().min(available);
-                channel.outgoing.extend(&bytes[..size]);
+            let size = channel.outgoing.enqueue(bytes)?;
+            if size > 0 {
                 shared.changed.notify_all();
                 return Ok(size);
             }
@@ -493,10 +549,10 @@ impl Write for MuxWriter {
         let mut state = shared.state.lock().unwrap();
         loop {
             let channel = state.channels.get(id).ok_or(io::ErrorKind::BrokenPipe)?;
-            if channel.discarded_output {
+            if channel.outgoing.discarded_output {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            if channel.outgoing.is_empty() && !channel.writing {
+            if channel.outgoing.queued.is_empty() && !channel.outgoing.writing {
                 return Ok(());
             }
             if let Some(end) = &state.end {
@@ -512,10 +568,13 @@ impl Drop for MuxWriter {
     fn drop(&mut self) {
         let ChannelHandle { shared, id } = &self.0;
         let mut state = shared.state.lock().unwrap();
-        if let Some(channel) = state.channels.get_mut(id)
-            && channel.writer == Half::Open
+        if let Some(outgoing) = state
+            .channels
+            .get_mut(id)
+            .map(|channel| &mut channel.outgoing)
+            && outgoing.half == Half::Open
         {
-            channel.writer = Half::Closing;
+            outgoing.half = Half::Closing;
             shared.changed.notify_all();
         }
     }

@@ -135,6 +135,88 @@ fn aborting_a_blocked_writer_keeps_the_incoming_half_open() {
     let _ = server_socket.shutdown(Shutdown::Both);
 }
 
+struct PausedFrameWriter {
+    flushing: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+impl Write for PausedFrameWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushing
+            .send(())
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        self.resume.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn flush_after_peer_stop_waits_for_an_in_flight_frame_unless_queued_bytes_were_discarded() {
+    let timeout = Duration::from_secs(2);
+    for queued in [false, true] {
+        let mux = Mux {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State::new(MuxRole::Client)),
+                changed: Condvar::new(),
+            }),
+        };
+        let (_reader, mut writer) = mux.open().unwrap().split();
+        let id = writer.0.id;
+        let (flushing, frame) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let shared = mux.shared.clone();
+        let worker = thread::spawn(move || {
+            shared.write_frames(PausedFrameWriter {
+                flushing,
+                resume: released,
+            })
+        });
+        frame.recv_timeout(timeout).unwrap();
+        resume.send(()).unwrap();
+
+        writer.write_all(b"in flight").unwrap();
+        frame.recv_timeout(timeout).unwrap();
+        if queued {
+            writer.write_all(b"still queued").unwrap();
+        }
+
+        let mut stop = Vec::new();
+        Frame::Stop.write(id, &mut stop).unwrap();
+        mux.shared.read_frames(stop.as_slice()).unwrap();
+
+        let (started, start) = mpsc::channel();
+        let (finished, finish) = mpsc::channel();
+        let flush = thread::spawn(move || {
+            started.send(()).unwrap();
+            finished.send(writer.flush()).unwrap();
+            writer
+        });
+        start.recv_timeout(timeout).unwrap();
+        if queued {
+            let error = finish.recv_timeout(timeout).unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        } else {
+            assert!(matches!(
+                finish.recv_timeout(Duration::from_millis(20)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+        }
+
+        resume.send(()).unwrap();
+        if !queued {
+            finish.recv_timeout(timeout).unwrap().unwrap();
+        }
+        let writer = flush.join().unwrap();
+        mux.shared.end(Ok(()));
+        worker.join().unwrap().unwrap();
+        drop(writer);
+    }
+}
+
 #[test]
 fn connection_eof_wakes_and_closes_each_channel() {
     let (client_socket, server_socket, client, server) = connect();
