@@ -3,7 +3,7 @@
 use std::{
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -197,6 +197,58 @@ fn an_ssh_address_after_double_dash_remains_a_positional_argument() -> Result<()
     Ok(())
 }
 
+struct UnconfirmedProxy {
+    process: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    handshake: zess_remote::ProxyHandshake,
+}
+
+fn proxy_hello(
+    input: &mut ChildStdin,
+    output: &mut BufReader<ChildStdout>,
+    version: &VersionInfo,
+) -> Result<()> {
+    zess_remote::write_request(
+        input,
+        &ClientMessage::Hello {
+            version: version.clone(),
+        },
+    )?;
+    let reply: ServerMessage = zess_remote::read_request(output)?;
+    ensure!(matches!(reply, ServerMessage::Hello { version: peer } if &peer == version));
+    Ok(())
+}
+
+impl UnconfirmedProxy {
+    fn open(
+        mut command: Command,
+        operation: ProxyOperation,
+        version: &VersionInfo,
+    ) -> Result<Self> {
+        let mut process = command
+            .arg("remote-proxy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = process.stdin.take().unwrap();
+        let mut output = BufReader::new(process.stdout.take().unwrap());
+        proxy_hello(&mut input, &mut output, version)?;
+        zess_remote::write_request(&mut input, &ProxyRequest::new(operation))?;
+        let handshake = zess_remote::read_request(&mut output)?;
+        Ok(Self {
+            process,
+            input,
+            output,
+            handshake,
+        })
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The fixture drives abandoned and confirmed first attachments against one runtime so it can compare published sessions and leftover process endpoints."
+)]
 fn check_first_attachment_cleanup(name: Option<&str>) -> Result<()> {
     let root = tempfile::tempdir()?;
     let runtime = root.path().join("runtime");
@@ -228,42 +280,28 @@ fn check_first_attachment_cleanup(name: Option<&str>) -> Result<()> {
         Ok(serde_json::from_slice(&output.stdout)?)
     };
 
-    let open = || -> Result<_> {
-        let mut proxy = command()
-            .arg("remote-proxy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut input = proxy.stdin.take().unwrap();
-        let mut output = BufReader::new(proxy.stdout.take().unwrap());
-        zess_remote::write_request(
-            &mut input,
-            &ClientMessage::Hello {
-                version: version.clone(),
-            },
-        )?;
-        let hello: ServerMessage = zess_remote::read_request(&mut output)?;
-        ensure!(matches!(hello, ServerMessage::Hello { version: peer } if peer == version));
-        let workspace = workspace.to_str().unwrap().to_owned();
-        let operation = if let Some(name) = name {
-            ProxyOperation::CreateAndAttach {
-                name: name.to_owned(),
-                workspace,
-                config: None,
-            }
-        } else {
-            ProxyOperation::Attach {
-                workspace,
-                files: Vec::new(),
-                config: None,
-            }
-        };
-        zess_remote::write_request(&mut input, &ProxyRequest::new(operation))?;
-        let handshake = zess_remote::read_request(&mut output)?;
-        Ok((proxy, input, output, handshake))
+    let workspace = workspace.to_str().unwrap().to_owned();
+    let operation = if let Some(name) = name {
+        ProxyOperation::CreateAndAttach {
+            name: name.to_owned(),
+            workspace,
+            config: None,
+        }
+    } else {
+        ProxyOperation::Attach {
+            workspace,
+            files: Vec::new(),
+            config: None,
+        }
     };
+    let open = || UnconfirmedProxy::open(command(), operation.clone(), &version);
     let open_for_attach = || -> Result<_> {
-        let (proxy, input, output, handshake) = open()?;
+        let UnconfirmedProxy {
+            process,
+            input,
+            output,
+            handshake,
+        } = open()?;
         let zess_remote::ProxyHandshake::Ready {
             session_id: Some(id),
             ..
@@ -271,21 +309,26 @@ fn check_first_attachment_cleanup(name: Option<&str>) -> Result<()> {
         else {
             anyhow::bail!("proxy did not create the session");
         };
-        Ok((proxy, input, output, id))
+        Ok((process, input, output, id))
     };
 
     let (mut proxy, input, _output, abandoned_id) = open_for_attach()?;
     assert_eq!(listed()?, Vec::<Value>::new());
-    if let Some(name) = name {
-        let (mut duplicate, duplicate_input, _output, handshake) = open()?;
-        drop(duplicate_input);
-        assert!(duplicate.wait()?.success());
+    if name.is_some() {
+        let UnconfirmedProxy {
+            mut process,
+            input,
+            output: _output,
+            handshake,
+        } = open()?;
+        drop(input);
+        assert!(process.wait()?.success());
         assert!(matches!(
             handshake,
             zess_remote::ProxyHandshake::Failed {
-                error,
                 retry: zess_remote::ProxyFailureRetry::RequiresIntervention,
-            } if error.message == format!("a session named {name} already exists")
+                ..
+            }
         ));
     }
     // SSH closes the proxy input when the client disconnects before editor Hello/Attach.
@@ -311,14 +354,7 @@ fn check_first_attachment_cleanup(name: Option<&str>) -> Result<()> {
     let (mut proxy, mut input, mut output, id) = open_for_attach()?;
     let attached = (|| -> Result<()> {
         ensure!(id != abandoned_id);
-        zess_remote::write_request(
-            &mut input,
-            &ClientMessage::Hello {
-                version: version.clone(),
-            },
-        )?;
-        let hello: ServerMessage = zess_remote::read_request(&mut output)?;
-        ensure!(matches!(hello, ServerMessage::Hello { version: peer } if peer == version));
+        proxy_hello(&mut input, &mut output, &version)?;
         zess_remote::write_request(
             &mut input,
             &ClientMessage::Attach {

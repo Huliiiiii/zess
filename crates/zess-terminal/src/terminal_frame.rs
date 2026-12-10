@@ -1,4 +1,10 @@
-use std::{borrow::Cow, collections::HashMap, fmt::Write as _, io::Write, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fmt::Write as _,
+    io::{self, Write},
+    ops::Range,
+};
 
 use anyhow::{Context, Result};
 use crossterm::{
@@ -463,6 +469,32 @@ impl TerminalFooter {
             style,
         }
     }
+
+    fn write(&self, stdout: &mut impl Write, width: u16, row: u16) -> Result<()> {
+        queue!(
+            stdout,
+            MoveTo(0, row),
+            SetAttribute(Attribute::Reset),
+            ResetColor,
+            Clear(ClearType::CurrentLine)
+        )?;
+        if let Some(style) = &self.style {
+            style::apply(stdout, style)?;
+        }
+        queue!(stdout, Print(&self.left))?;
+        if self.style.is_some() {
+            let end = self.right.as_ref().map_or(width, |(column, _)| *column);
+            let padding = usize::from(end) - clip_to_width(&self.left, usize::from(end)).1;
+            queue!(stdout, Print(" ".repeat(padding)))?;
+        }
+        if let Some((column, pending)) = &self.right {
+            queue!(stdout, MoveTo(*column, row), Print(pending))?;
+        }
+        if self.style.is_some() {
+            queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct PresentedFrame {
@@ -473,6 +505,38 @@ pub(super) struct PresentedFrame {
 
 const MAX_ERROR_ROWS: u16 = 6;
 
+fn write_cursor(
+    stdout: &mut impl Write,
+    position: Option<(u16, u16)>,
+    shape: &CursorShape,
+    (width, height): (u16, u16),
+    on_prompt: bool,
+) -> io::Result<()> {
+    if let Some((x, y)) = position
+        && width > 0
+        && height > 0
+    {
+        let x = x.min(width - 1);
+        let y = if on_prompt {
+            height - 1
+        } else {
+            y.min(height.saturating_sub(2))
+        };
+        let style = match shape {
+            CursorShape::Block => SetCursorStyle::SteadyBlock,
+            CursorShape::Bar => SetCursorStyle::SteadyBar,
+            CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
+        };
+        queue!(stdout, style, MoveTo(x, y), Show)
+    } else {
+        queue!(stdout, Hide)
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The terminal diff uses the same error and footer geometry to clear obsolete rows, redraw changed rows, and decide whether the cursor is visible."
+)]
 pub(super) fn render(
     stdout: &mut impl Write,
     frame: &Frame,
@@ -562,56 +626,22 @@ pub(super) fn render(
             body.write(stdout, &body_rows, &frame.styles, (width, body_height))?;
 
             if height > 0 && !same_footer {
-                queue!(
-                    stdout,
-                    MoveTo(0, height - 1),
-                    SetAttribute(Attribute::Reset),
-                    ResetColor,
-                    Clear(ClearType::CurrentLine)
-                )?;
-                if let Some(style) = &footer.style {
-                    style::apply(stdout, style)?;
-                }
-                queue!(stdout, Print(&footer.left))?;
-                if footer.style.is_some() {
-                    let end = footer.right.as_ref().map_or(width, |(column, _)| *column);
-                    let padding =
-                        usize::from(end) - clip_to_width(&footer.left, usize::from(end)).1;
-                    queue!(stdout, Print(" ".repeat(padding)))?;
-                }
-                if let Some((column, pending)) = &footer.right {
-                    queue!(stdout, MoveTo(*column, height - 1), Print(pending))?;
-                }
-                if footer.style.is_some() {
-                    queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
-                }
+                footer.write(stdout, width, height - 1)?;
             }
 
-            if let Some((x, y)) = frame.cursor.filter(|&(_, y)| {
+            let cursor = frame.cursor.filter(|&(_, y)| {
                 footer_notice.is_none()
                     && (errors.is_none()
                         || on_prompt
                         || y.min(body_height.saturating_sub(1)) < error_start)
-            }) {
-                if width > 0 && height > 0 {
-                    let x = x.min(width - 1);
-                    let y = if on_prompt {
-                        height - 1
-                    } else {
-                        y.min(height.saturating_sub(2))
-                    };
-                    let style = match frame.cursor_shape {
-                        CursorShape::Block => SetCursorStyle::SteadyBlock,
-                        CursorShape::Bar => SetCursorStyle::SteadyBar,
-                        CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
-                    };
-                    queue!(stdout, style, MoveTo(x, y), Show)?;
-                } else {
-                    queue!(stdout, Hide)?;
-                }
-            } else {
-                queue!(stdout, Hide)?;
-            }
+            });
+            write_cursor(
+                stdout,
+                cursor,
+                &frame.cursor_shape,
+                (width, height),
+                on_prompt,
+            )?;
 
             queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
             Ok::<_, anyhow::Error>(())

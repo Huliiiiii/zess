@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
+use zess_error::ErrorReport;
 use zess_ipc::WakeSignal;
 use zess_plugin::BindingCatalog;
 use zess_protocol::{
@@ -62,6 +63,24 @@ impl LiveConnection {
         self.attaching.is_none() && self.resync_deadline.is_none()
     }
 
+    fn accept_confirmation(&mut self) -> Result<StateUpdate> {
+        let Some(Attaching {
+            attachment: Attachment::Confirming { metadata, snapshot },
+            ..
+        }) = self.attaching.take()
+        else {
+            anyhow::bail!("unexpected zess attachment confirmation");
+        };
+        self.resync_deadline = None;
+        Ok(StateUpdate::Snapshot {
+            snapshot: ClientSnapshot {
+                snapshot: *snapshot,
+                source: SnapshotSource::Attachment(metadata),
+            },
+            catalog: None,
+        })
+    }
+
     fn read_idle(&self, now: Instant) -> bool {
         self.transport
             .last_read
@@ -78,6 +97,10 @@ impl LiveConnection {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The attachment snapshot carries its metadata inline until the client loop consumes it to finish attaching or reconnecting."
+)]
 pub(super) enum SnapshotSource {
     Refresh,
     Resync,
@@ -89,6 +112,10 @@ pub(super) struct ClientSnapshot {
     pub(super) source: SnapshotSource,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The client loop consumes each update immediately and can move a new state cache out of the snapshot or delta."
+)]
 pub(super) enum StateUpdate {
     Unchanged,
     AwaitingConfirmation(BindingCatalog),
@@ -107,6 +134,10 @@ pub(super) struct AttachRequest<'a> {
     pub(super) size: (u16, u16),
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The client loop holds one connection state and keeps the live transport inline across reads and writes."
+)]
 pub(super) enum ClientConnection {
     Disconnected {
         factory: Box<dyn ConnectionFactory>,
@@ -270,8 +301,32 @@ impl ClientConnection {
         }
     }
 
-    pub(super) fn active_mut(&mut self) -> Option<&mut Connection> {
+    fn active_mut(&mut self) -> Option<&mut Connection> {
         self.link_mut().map(|link| &mut link.transport)
+    }
+
+    pub(super) fn wait_for_server_exit(&mut self) -> Result<()> {
+        self.active_mut()
+            .context("server exit has no connection")?
+            .wait_for_server_exit()
+    }
+
+    pub(super) fn poll(mut self, ui: &mut ClientUiState) -> (Self, Vec<ServerMessage>) {
+        match self.active_mut().map(Connection::poll).transpose() {
+            Ok(messages) => (self, messages.unwrap_or_default()),
+            Err(error) => {
+                let source = ErrorReport::from_error(&error);
+                let connection = self.disconnected_after(error);
+                if matches!(connection, Self::Disconnected { .. }) {
+                    ui.show_error(ErrorReport {
+                        message: "Disconnected; reconnecting".into(),
+                        source: Some(Box::new(source)),
+                    });
+                }
+                ui.dirty = true;
+                (connection, Vec::new())
+            }
+        }
     }
 
     pub(super) const fn attached(&self) -> bool {
@@ -353,131 +408,23 @@ impl ClientConnection {
                 bindings,
                 state,
             } => {
-                let Self::Live { factory, mut link } = self else {
-                    anyhow::bail!("snapshot has no connection");
-                };
-                let expected_session = previous
-                    .map(|state| &state.session_id)
-                    .or(link.transport.expected_session.as_ref());
-                let awaiting = match link.attaching.take() {
-                    Some(Attaching {
-                        attachment: Attachment::AwaitingSnapshot(snapshot),
-                        deadline,
-                        attempts,
-                    }) => Some((snapshot, deadline, attempts)),
-                    Some(_) => anyhow::bail!("unexpected zess snapshot during attachment"),
-                    None => None,
-                };
-                let expected_server = awaiting
-                    .as_ref()
-                    .map(|(snapshot, ..)| &snapshot.server)
-                    .or_else(|| previous.map(|state| &state.server_instance));
-                let error = if expected_session.is_some_and(|expected| expected != &session_id) {
-                    Some("the original zess session is no longer available")
-                } else if expected_server.is_some_and(|expected| expected != &server_instance) {
-                    Some("the original zess server is no longer available")
-                } else {
-                    None
-                };
-                if let Some(error) = error {
-                    ui.dirty = true;
-                    return Ok((
-                        Self::Failed {
-                            factory,
-                            error: anyhow::anyhow!(error),
-                        },
-                        StateUpdate::Disconnected,
-                    ));
-                }
-                if let Err(error) = state.validate() {
-                    ui.dirty = true;
-                    if let Some((initial, deadline, attempts)) = awaiting {
-                        if matches!(initial.kind, AttachKind::Pending) {
-                            ui.show_notice(format!(
-                                "Could not synchronize pending session; reconnecting: {error}"
-                            ));
-                            let cause = ConnectionError::retryable(anyhow::anyhow!(
-                                "Could not synchronize pending session: {error}"
-                            ));
-                            return Ok((
-                                Self::retry_or_fail(factory, attempts, cause),
-                                StateUpdate::Disconnected,
-                            ));
-                        }
-                        link.attaching = Some(Attaching {
-                            attachment: Attachment::AwaitingSnapshot(initial),
-                            deadline,
-                            attempts,
-                        });
-                    }
-                    link.request_resync(session_id, previous.map_or(0, |state| state.revision))?;
-                    ui.show_notice(format!("Synchronizing session state: {error}"));
-                    return Ok((Self::Live { factory, link }, StateUpdate::Unchanged));
-                }
-                let snapshot = RemoteStateCache {
-                    session_id,
-                    server_instance,
-                    revision: state_revision,
-                    state,
-                };
-                let source = match awaiting {
-                    Some((
-                        AwaitingSnapshot {
-                            kind: AttachKind::Pending,
-                            metadata,
-                            ..
-                        },
-                        deadline,
-                        attempts,
-                    )) => {
-                        link.attaching = Some(Attaching {
-                            attachment: Attachment::Confirming {
-                                metadata,
-                                snapshot: Box::new(snapshot),
-                            },
-                            deadline,
-                            attempts,
-                        });
-                        link.transport.send(&ClientMessage::ConfirmAttach)?;
-                        return Ok((
-                            Self::Live { factory, link },
-                            StateUpdate::AwaitingConfirmation(bindings),
-                        ));
-                    }
-                    Some((AwaitingSnapshot { metadata, .. }, ..)) => {
-                        link.resync_deadline = None;
-                        SnapshotSource::Attachment(metadata)
-                    }
-                    None if link.resync_deadline.take().is_some() => SnapshotSource::Resync,
-                    None => SnapshotSource::Refresh,
-                };
-                return Ok((
-                    Self::Live { factory, link },
-                    StateUpdate::Snapshot {
-                        snapshot: ClientSnapshot { snapshot, source },
-                        catalog: Some(bindings),
+                return self.accept_snapshot(
+                    RemoteStateCache {
+                        session_id,
+                        server_instance,
+                        revision: state_revision,
+                        state,
                     },
-                ));
+                    bindings,
+                    previous,
+                    ui,
+                );
             }
             ServerMessage::AttachConfirmed => {
                 let link = self
                     .link_mut()
                     .context("attachment confirmation has no connection")?;
-                let Some(Attaching {
-                    attachment: Attachment::Confirming { metadata, snapshot },
-                    ..
-                }) = link.attaching.take()
-                else {
-                    anyhow::bail!("unexpected zess attachment confirmation");
-                };
-                link.resync_deadline = None;
-                StateUpdate::Snapshot {
-                    snapshot: ClientSnapshot {
-                        snapshot: *snapshot,
-                        source: SnapshotSource::Attachment(metadata),
-                    },
-                    catalog: None,
-                }
+                link.accept_confirmation()?
             }
             ServerMessage::Delta {
                 session_id,
@@ -510,6 +457,112 @@ impl ClientConnection {
             _ => unreachable!("only session state messages change connection synchronization"),
         };
         Ok((self, update))
+    }
+
+    fn accept_snapshot(
+        self,
+        snapshot: RemoteStateCache,
+        bindings: BindingCatalog,
+        previous: Option<&RemoteStateCache>,
+        ui: &mut ClientUiState,
+    ) -> Result<(Self, StateUpdate)> {
+        let Self::Live { factory, mut link } = self else {
+            anyhow::bail!("snapshot has no connection");
+        };
+        let expected_session = previous
+            .map(|state| &state.session_id)
+            .or(link.transport.expected_session.as_ref());
+        let awaiting = match link.attaching.take() {
+            Some(Attaching {
+                attachment: Attachment::AwaitingSnapshot(snapshot),
+                deadline,
+                attempts,
+            }) => Some((snapshot, deadline, attempts)),
+            Some(_) => anyhow::bail!("unexpected zess snapshot during attachment"),
+            None => None,
+        };
+        let expected_server = awaiting
+            .as_ref()
+            .map(|(snapshot, ..)| &snapshot.server)
+            .or_else(|| previous.map(|state| &state.server_instance));
+        let error = if expected_session.is_some_and(|expected| expected != &snapshot.session_id) {
+            Some("the original zess session is no longer available")
+        } else if expected_server.is_some_and(|expected| expected != &snapshot.server_instance) {
+            Some("the original zess server is no longer available")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            ui.dirty = true;
+            let connection = Self::Live { factory, link }.fail(anyhow::anyhow!(error));
+            return Ok((connection, StateUpdate::Disconnected));
+        }
+        if let Err(error) = snapshot.state.validate() {
+            ui.dirty = true;
+            if let Some((initial, deadline, attempts)) = awaiting {
+                if matches!(initial.kind, AttachKind::Pending) {
+                    ui.show_notice(format!(
+                        "Could not synchronize pending session; reconnecting: {error}"
+                    ));
+                    let cause = ConnectionError::retryable(anyhow::anyhow!(
+                        "Could not synchronize pending session: {error}"
+                    ));
+                    return Ok((
+                        Self::retry_or_fail(factory, attempts, cause),
+                        StateUpdate::Disconnected,
+                    ));
+                }
+                link.attaching = Some(Attaching {
+                    attachment: Attachment::AwaitingSnapshot(initial),
+                    deadline,
+                    attempts,
+                });
+            }
+            link.request_resync(
+                snapshot.session_id,
+                previous.map_or(0, |state| state.revision),
+            )?;
+            ui.show_notice(format!("Synchronizing session state: {error}"));
+            return Ok((Self::Live { factory, link }, StateUpdate::Unchanged));
+        }
+        let source = match awaiting {
+            Some((
+                AwaitingSnapshot {
+                    kind: AttachKind::Pending,
+                    metadata,
+                    ..
+                },
+                deadline,
+                attempts,
+            )) => {
+                link.attaching = Some(Attaching {
+                    attachment: Attachment::Confirming {
+                        metadata,
+                        snapshot: Box::new(snapshot),
+                    },
+                    deadline,
+                    attempts,
+                });
+                link.transport.send(&ClientMessage::ConfirmAttach)?;
+                return Ok((
+                    Self::Live { factory, link },
+                    StateUpdate::AwaitingConfirmation(bindings),
+                ));
+            }
+            Some((AwaitingSnapshot { metadata, .. }, ..)) => {
+                link.resync_deadline = None;
+                SnapshotSource::Attachment(metadata)
+            }
+            None if link.resync_deadline.take().is_some() => SnapshotSource::Resync,
+            None => SnapshotSource::Refresh,
+        };
+        Ok((
+            Self::Live { factory, link },
+            StateUpdate::Snapshot {
+                snapshot: ClientSnapshot { snapshot, source },
+                catalog: Some(bindings),
+            },
+        ))
     }
 
     pub(super) fn expire(self, now: Instant, ui: &mut ClientUiState) -> Self {

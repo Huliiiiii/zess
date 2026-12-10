@@ -105,6 +105,48 @@ impl Interaction {
         };
         active.load(Ordering::Acquire)
     }
+
+    fn append_panel(&self, lines: &mut Vec<String>, height: u16) -> &'static str {
+        match self {
+            Self::Sessions {
+                sessions, selected, ..
+            } => {
+                lines.push("Choose a session".into());
+                let visible = usize::from(height.saturating_sub(9)).max(1);
+                let start = selected.saturating_sub(visible.saturating_sub(1));
+                for (index, session) in sessions.iter().enumerate().skip(start).take(visible) {
+                    lines.push(format!(
+                        "{} {}  {}",
+                        if index == *selected { ">" } else { " " },
+                        session.display,
+                        session.workspace
+                    ));
+                }
+                "Up/Down select · Enter connect · Esc/Ctrl-c cancel"
+            }
+            Self::Confirmation { message, .. } => {
+                lines.push(message.clone());
+                "Y/N · Esc/Ctrl-c cancel"
+            }
+            Self::Authentication {
+                message,
+                kind,
+                input,
+                ..
+            } => {
+                lines.push(message.clone());
+                lines.push(match kind {
+                    AuthenticationInputKind::Secret => "*".repeat(input.graphemes(true).count()),
+                    _ => input.clone(),
+                });
+                if matches!(kind, AuthenticationInputKind::Confirmation) {
+                    "Type yes or no · Enter submit · Esc/Ctrl-c cancel"
+                } else {
+                    "Enter submit · Esc/Ctrl-c cancel"
+                }
+            }
+        }
+    }
 }
 
 /// Reports connection work and requests input without taking ownership of the terminal.
@@ -470,6 +512,50 @@ impl ConnectionPage {
         true
     }
 
+    fn append_progress(&self, lines: &mut Vec<String>, width: u16, notice: Option<&SessionStatus>) {
+        if self.cancelling {
+            lines.push("Cancelling; cleaning up connection…".into());
+            return;
+        }
+
+        let bytes = if let Some(status) = notice {
+            if !status.message.is_empty() {
+                lines.push(status.message.clone());
+            }
+            lines.extend(wrapped_error_rows(&status.errors, usize::from(width), None));
+            None
+        } else {
+            if !self.progress.message.is_empty() {
+                lines.push(self.progress.message.clone());
+            }
+            self.progress.bytes.as_ref()
+        };
+        if let Some(bytes) = bytes {
+            if let Some(total) = bytes.total.filter(|total| *total > 0) {
+                let cells = usize::from(width.saturating_sub(2)).min(40);
+                let filled = ((u128::from(bytes.completed.min(total)) * cells as u128)
+                    / u128::from(total)) as usize;
+                lines.push(format!(
+                    "[{}{}]",
+                    "=".repeat(filled),
+                    " ".repeat(cells - filled)
+                ));
+                lines.push(format!("{} / {} bytes", bytes.completed, total));
+            } else {
+                lines.push(format!(
+                    "{} {} bytes",
+                    ["|", "/", "-", "\\"][self.animation / 8 % 4],
+                    bytes.completed
+                ));
+            }
+        } else if !self.failed {
+            lines.push(format!(
+                "[{}]",
+                ["   =", "  = ", " =  ", "=   "][self.animation / 8 % 4]
+            ));
+        }
+    }
+
     pub fn frame(&mut self, width: u16, height: u16, previous: Option<&Frame>) -> Frame {
         self.frame_with_notice(width, height, previous, None)
     }
@@ -483,91 +569,12 @@ impl ConnectionPage {
     ) -> Frame {
         self.animation = self.animation.wrapping_add(1);
         let mut lines = vec![format!("Connecting to {}", self.target), String::new()];
-        if self.cancelling {
-            lines.push("Cancelling; cleaning up connection…".into());
-        } else {
-            let bytes = if let Some(status) = notice {
-                if !status.message.is_empty() {
-                    lines.push(status.message.clone());
-                }
-                lines.extend(wrapped_error_rows(&status.errors, usize::from(width), None));
-                None
-            } else {
-                if !self.progress.message.is_empty() {
-                    lines.push(self.progress.message.clone());
-                }
-                self.progress.bytes.as_ref()
-            };
-            if let Some(bytes) = bytes {
-                if let Some(total) = bytes.total.filter(|total| *total > 0) {
-                    let cells = usize::from(width.saturating_sub(2)).min(40);
-                    let filled = ((u128::from(bytes.completed.min(total)) * cells as u128)
-                        / u128::from(total)) as usize;
-                    lines.push(format!(
-                        "[{}{}]",
-                        "=".repeat(filled),
-                        " ".repeat(cells - filled)
-                    ));
-                    lines.push(format!("{} / {} bytes", bytes.completed, total));
-                } else {
-                    lines.push(format!(
-                        "{} {} bytes",
-                        ["|", "/", "-", "\\"][self.animation / 8 % 4],
-                        bytes.completed
-                    ));
-                }
-            } else if !self.failed {
-                lines.push(format!(
-                    "[{}]",
-                    ["   =", "  = ", " =  ", "=   "][self.animation / 8 % 4]
-                ));
-            }
-        }
+        self.append_progress(&mut lines, width, notice);
         let status = if self.cancelling {
             ""
         } else if let Some(interaction) = &self.interaction {
             lines.push(String::new());
-            match interaction {
-                Interaction::Sessions {
-                    sessions, selected, ..
-                } => {
-                    lines.push("Choose a session".into());
-                    let visible = usize::from(height.saturating_sub(9)).max(1);
-                    let start = selected.saturating_sub(visible.saturating_sub(1));
-                    for (index, session) in sessions.iter().enumerate().skip(start).take(visible) {
-                        lines.push(format!(
-                            "{} {}  {}",
-                            if index == *selected { ">" } else { " " },
-                            session.display,
-                            session.workspace
-                        ));
-                    }
-                    "Up/Down select · Enter connect · Esc/Ctrl-c cancel"
-                }
-                Interaction::Confirmation { message, .. } => {
-                    lines.push(message.clone());
-                    "Y/N · Esc/Ctrl-c cancel"
-                }
-                Interaction::Authentication {
-                    message,
-                    kind,
-                    input,
-                    ..
-                } => {
-                    lines.push(message.clone());
-                    lines.push(match kind {
-                        AuthenticationInputKind::Secret => {
-                            "*".repeat(input.graphemes(true).count())
-                        }
-                        _ => input.clone(),
-                    });
-                    if matches!(kind, AuthenticationInputKind::Confirmation) {
-                        "Type yes or no · Enter submit · Esc/Ctrl-c cancel"
-                    } else {
-                        "Enter submit · Esc/Ctrl-c cancel"
-                    }
-                }
-            }
+            interaction.append_panel(&mut lines, height)
         } else if self.failed {
             "r retry · Esc/Ctrl-c exit"
         } else {

@@ -568,6 +568,10 @@ fn document_contents() -> ServerMessage {
     }))
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "scripted terminal input mixes key events and empty polls in the same sequence"
+)]
 fn key(code: KeyCode) -> Option<Event> {
     Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
 }
@@ -679,70 +683,70 @@ fn standalone_session_manager_uses_the_filtered_session_id_for_attach() {
     assert!(!output.contains("attached"));
 }
 
+struct RefreshingMenu {
+    update: Arc<Mutex<Option<SessionMenuEntries>>>,
+    attached: Arc<Mutex<Option<String>>>,
+}
+
+impl SessionMenu for RefreshingMenu {
+    fn update(&mut self) -> Option<SessionMenuEntries> {
+        self.update.lock().unwrap().take()
+    }
+
+    fn status(&self) -> &'static str {
+        ""
+    }
+
+    fn command(
+        &mut self,
+        command: SessionMenuCommand<'_>,
+        selected: Option<&str>,
+    ) -> Result<SessionMenuAction> {
+        if matches!(command, SessionMenuCommand::Attach) {
+            *self.attached.lock().unwrap() = selected.map(str::to_owned);
+        }
+        Ok(SessionMenuAction::Continue)
+    }
+}
+
+fn session_menu_entry(id: &str, workspace: String) -> SessionMenuEntry {
+    SessionMenuEntry {
+        id: id.into(),
+        name: None,
+        workspace,
+        host: "local".into(),
+        state: SessionMenuEntryState::Other {
+            dirty: false,
+            attached: false,
+        },
+    }
+}
+
+fn fleet_entries() -> Vec<SessionMenuEntry> {
+    (0..12)
+        .map(|index| {
+            let id = format!("item-{index:02}");
+            session_menu_entry(&id, format!("/fleet/{id}"))
+        })
+        .collect()
+}
+
+fn visible_workspaces(frame: &Frame) -> Vec<String> {
+    frame
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+            let (_, workspace) = text.split_once("/fleet/")?;
+            Some(workspace.trim().into())
+        })
+        .collect()
+}
+
 #[test]
 fn canceling_the_session_filter_restores_the_query_and_position_on_refreshed_rows() {
-    struct RefreshingMenu {
-        update: Arc<Mutex<Option<SessionMenuEntries>>>,
-        attached: Arc<Mutex<Option<String>>>,
-    }
-
-    impl SessionMenu for RefreshingMenu {
-        fn update(&mut self) -> Option<SessionMenuEntries> {
-            self.update.lock().unwrap().take()
-        }
-
-        fn status(&self) -> &'static str {
-            ""
-        }
-
-        fn command(
-            &mut self,
-            command: SessionMenuCommand<'_>,
-            selected: Option<&str>,
-        ) -> Result<SessionMenuAction> {
-            if matches!(command, SessionMenuCommand::Attach) {
-                *self.attached.lock().unwrap() = selected.map(str::to_owned);
-            }
-            Ok(SessionMenuAction::Continue)
-        }
-    }
-
-    fn row(id: &str, workspace: String) -> SessionMenuEntry {
-        SessionMenuEntry {
-            id: id.into(),
-            name: None,
-            workspace,
-            host: "local".into(),
-            state: SessionMenuEntryState::Other {
-                dirty: false,
-                attached: false,
-            },
-        }
-    }
-
-    fn rows() -> Vec<SessionMenuEntry> {
-        (0..12)
-            .map(|index| {
-                let id = format!("item-{index:02}");
-                row(&id, format!("/fleet/{id}"))
-            })
-            .collect()
-    }
-
-    fn visible_workspaces(frame: &Frame) -> Vec<String> {
-        frame
-            .rows
-            .iter()
-            .filter_map(|row| {
-                let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
-                let (_, workspace) = text.split_once("/fleet/")?;
-                Some(workspace.trim().into())
-            })
-            .collect()
-    }
-
     let update = Arc::new(Mutex::new(Some(SessionMenuEntries {
-        rows: rows(),
+        rows: fleet_entries(),
         preferred: None,
     })));
     let attached = Arc::default();
@@ -775,10 +779,13 @@ fn canceling_the_session_filter_restores_the_query_and_position_on_refreshed_row
 
     event(&mut manager, key(KeyCode::Char('/')).unwrap());
     event(&mut manager, Event::Paste("/item-00".into()));
-    let mut refreshed = rows();
-    refreshed.insert(0, row("inserted", "/fleet/inserted".into()));
+    let mut refreshed = fleet_entries();
+    refreshed.insert(0, session_menu_entry("inserted", "/fleet/inserted".into()));
     refreshed[11].host = "new-host".into();
-    refreshed.insert(12, row("excluded", "/outside/sessions".into()));
+    refreshed.insert(
+        12,
+        session_menu_entry("excluded", "/outside/sessions".into()),
+    );
     *update.lock().unwrap() = Some(SessionMenuEntries {
         rows: refreshed,
         preferred: None,
@@ -791,7 +798,7 @@ fn canceling_the_session_filter_restores_the_query_and_position_on_refreshed_row
     assert!(restored.status.contains("Filter: fleet"));
     let spans = || restored.rows.iter().flat_map(|row| row.spans.iter());
     assert!(spans().any(|span| span.text.contains("new-host")));
-    assert!(spans().any(|span| span.style.ends_with("ui.match") && span.text == "fleet"));
+    assert!(spans().any(|span| span.style == zess_ui::MATCH_STYLE && span.text == "fleet"));
     assert!(!spans().any(|span| span.text.contains("/outside/sessions")));
 
     event(&mut manager, key(KeyCode::Char('a')).unwrap());
@@ -1400,6 +1407,49 @@ fn exit_preserves_pending_document_edits_while_the_workspace_is_unavailable() {
     );
 }
 
+struct PendingCommandReconnect {
+    first: Option<ScriptedStream>,
+    phase: Arc<Phase>,
+    first_output: Arc<Mutex<Vec<u8>>>,
+    second_output: Arc<Mutex<Vec<u8>>>,
+}
+impl ConnectionFactory for PendingCommandReconnect {
+    fn connect(
+        &mut self,
+        _: &ConnectionContext,
+    ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
+        if let Some(first) = self.first.take() {
+            return Ok(Box::new(first));
+        }
+        let request_id = messages(&self.first_output)
+            .into_iter()
+            .find_map(|message| match message {
+                ClientMessage::Command { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .context("missing tracked command")
+            .map_err(ConnectionError::non_retryable)?;
+        let result = ServerMessage::CommandResult {
+            request_id,
+            server_instance: ServerInstanceId("server".into()),
+            result: OperationResult::Completed {
+                outcome: zess_protocol::CommandOutcome::Applied,
+                state_revision: 2,
+            },
+        };
+        let mut stream = ScriptedStream::new(
+            self.phase.clone(),
+            vec![
+                (4, vec![attached(), review_snapshot(2), result]),
+                (5, vec![ServerMessage::Exited]),
+            ],
+            None,
+        );
+        stream.output = self.second_output.clone();
+        Ok(Box::new(stream))
+    }
+}
+
 #[test]
 fn reconnect_queries_a_pending_command_without_executing_it_again() {
     let phase = Arc::new(Phase::default());
@@ -1422,49 +1472,7 @@ fn reconnect_queries_a_pending_command_without_executing_it_again() {
     let first_output = first.output.clone();
     // The second stream derives the request ID from the actual first request.
     let second_output = Arc::<Mutex<Vec<u8>>>::default();
-    struct ReconnectFactory {
-        first: Option<ScriptedStream>,
-        phase: Arc<Phase>,
-        first_output: Arc<Mutex<Vec<u8>>>,
-        second_output: Arc<Mutex<Vec<u8>>>,
-    }
-    impl ConnectionFactory for ReconnectFactory {
-        fn connect(
-            &mut self,
-            _: &ConnectionContext,
-        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
-            if let Some(first) = self.first.take() {
-                return Ok(Box::new(first));
-            }
-            let request_id = messages(&self.first_output)
-                .into_iter()
-                .find_map(|message| match message {
-                    ClientMessage::Command { request_id, .. } => Some(request_id),
-                    _ => None,
-                })
-                .context("missing tracked command")
-                .map_err(ConnectionError::non_retryable)?;
-            let result = ServerMessage::CommandResult {
-                request_id,
-                server_instance: ServerInstanceId("server".into()),
-                result: OperationResult::Completed {
-                    outcome: zess_protocol::CommandOutcome::Applied,
-                    state_revision: 2,
-                },
-            };
-            let mut stream = ScriptedStream::new(
-                self.phase.clone(),
-                vec![
-                    (4, vec![attached(), review_snapshot(2), result]),
-                    (5, vec![ServerMessage::Exited]),
-                ],
-                None,
-            );
-            stream.output = self.second_output.clone();
-            Ok(Box::new(stream))
-        }
-    }
-    let factory = ReconnectFactory {
+    let factory = PendingCommandReconnect {
         first: Some(first),
         phase: phase.clone(),
         first_output: first_output.clone(),
@@ -2004,14 +2012,6 @@ fn an_unknown_focused_view_pauses_remote_commands_until_resynchronization() {
 
 #[test]
 fn an_unknown_command_result_is_not_retried_automatically() {
-    let phase = Arc::new(Phase::default());
-    let first = ScriptedStream::new(
-        phase.clone(),
-        vec![(0, vec![attached(), review_snapshot(1)])],
-        Some(2),
-    );
-    let first_output = first.output.clone();
-    let second_output = Arc::<Mutex<Vec<u8>>>::default();
     struct ReconnectFactory {
         first: Option<ScriptedStream>,
         phase: Arc<Phase>,
@@ -2060,6 +2060,15 @@ fn an_unknown_command_result_is_not_retried_automatically() {
             Ok(Box::new(stream))
         }
     }
+
+    let phase = Arc::new(Phase::default());
+    let first = ScriptedStream::new(
+        phase.clone(),
+        vec![(0, vec![attached(), review_snapshot(1)])],
+        Some(2),
+    );
+    let first_output = first.output.clone();
+    let second_output = Arc::<Mutex<Vec<u8>>>::default();
     let factory = ReconnectFactory {
         first: Some(first),
         phase: phase.clone(),
@@ -2574,26 +2583,26 @@ fn attachment_uses_the_session_selected_by_the_transport() {
     );
 }
 
+struct SessionTrackingFactory {
+    scripted: ScriptedFactory,
+    attempts: Arc<Mutex<Vec<Option<SessionId>>>>,
+}
+
+impl ConnectionFactory for SessionTrackingFactory {
+    fn connect(
+        &mut self,
+        context: &ConnectionContext,
+    ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .push(context.session_id().cloned());
+        self.scripted.connect(context)
+    }
+}
+
 #[test]
 fn the_client_starts_using_a_pending_session_after_confirmation() {
-    struct ObservedFactory {
-        scripted: ScriptedFactory,
-        attempts: Arc<Mutex<Vec<Option<SessionId>>>>,
-    }
-
-    impl ConnectionFactory for ObservedFactory {
-        fn connect(
-            &mut self,
-            context: &ConnectionContext,
-        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
-            self.attempts
-                .lock()
-                .unwrap()
-                .push(context.session_id().cloned());
-            self.scripted.connect(context)
-        }
-    }
-
     let phase = Arc::new(Phase::default());
     let abandoned = SessionId("abandoned".into());
     let abandoned_server = ServerInstanceId("abandoned-server".into());
@@ -2658,7 +2667,7 @@ fn the_client_starts_using_a_pending_session_after_confirmation() {
         None,
     );
     let attempts = Arc::default();
-    let factory = ObservedFactory {
+    let factory = SessionTrackingFactory {
         scripted: ScriptedFactory(VecDeque::from([first, retry, reconnect])),
         attempts: Arc::clone(&attempts),
     };

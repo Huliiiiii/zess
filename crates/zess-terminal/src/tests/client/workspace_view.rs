@@ -10,6 +10,10 @@ use zess_protocol::{
 use super::*;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The delayed workspace save spans a change to a dirty fullscreen document so the test can check when the detach request actually leaves the client."
+)]
 fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is_dirty() {
     let phase = Arc::new(Phase::default());
     let mut state = view_state(
@@ -239,6 +243,10 @@ fn detach_is_resent_after_reconnect_and_workspace_save() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The replayed open and workspace checkpoint share a page identity so the test can verify that the saved layer precedes acknowledgment."
+)]
 fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
     use zess_plugin::HostRequest;
     use zess_protocol::{
@@ -390,9 +398,9 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         None,
     );
     let second_output = second.output.clone();
-    let saves = second.output.clone();
+    let output = second.output.clone();
     second.workspace_view_reply = Box::new(move || {
-        let messages = messages(&saves);
+        let messages = messages(&output);
         let saved_layer = messages
             .iter()
             .rev()
@@ -498,6 +506,10 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The fixture scripts document-open outcomes with the same pane, command identity, and snapshot across uninterrupted delivery or reconnect."
+)]
 fn complete_document_open(
     path: Option<&str>,
     replacement: Option<u64>,
@@ -561,13 +573,14 @@ fn complete_document_open(
     registry.binding("global", "normal", &["f"], "focus-next");
     registry.binding("global", "normal", &["q"], "quit");
     let bindings = registry.binding_catalog();
+    let attachment = |workspace_view| ServerMessage::Attached {
+        server_instance: ServerInstanceId("server".into()),
+        context_epoch: 5,
+        documents: Vec::new(),
+        workspace_view: Some(workspace_view),
+    };
     let initial = vec![
-        ServerMessage::Attached {
-            server_instance: ServerInstanceId("server".into()),
-            context_epoch: 5,
-            documents: Vec::new(),
-            workspace_view: Some(saved.clone()),
-        },
+        attachment(saved.clone()),
         snapshot_with_bindings(1, state.clone(), bindings.clone()),
         document_contents(),
     ];
@@ -619,18 +632,7 @@ fn complete_document_open(
         let mut second = ScriptedStream::new(
             phase,
             vec![
-                (
-                    4,
-                    vec![
-                        ServerMessage::Attached {
-                            server_instance: ServerInstanceId("server".into()),
-                            context_epoch: 5,
-                            documents: Vec::new(),
-                            workspace_view: Some(saved),
-                        },
-                        snapshot,
-                    ],
-                ),
+                (4, vec![attachment(saved), snapshot]),
                 (7, vec![ServerMessage::Exited]),
             ],
             None,
@@ -769,6 +771,10 @@ fn opening_failure_leaves_both_panes_on_their_documents() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The command trace follows one scratch replacement from open through discard and quit so exit can be checked against the new buffer identity."
+)]
 fn quitting_the_new_scratch_exits_after_replacing_the_unused_default_scratch() {
     let phase = Arc::new(Phase::default());
     let state = view_state(
@@ -903,6 +909,10 @@ fn quitting_the_new_scratch_exits_after_replacing_the_unused_default_scratch() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The two streams record workspace saves for the same pane so the cursor checkpoint sent before disconnect can be compared with the checkpoint on reconnect."
+)]
 fn reconnect_preserves_the_latest_cursor_position_after_a_save_confirmation_is_lost() {
     let phase = Arc::new(Phase::default());
     let mut state = view_state(
@@ -1026,6 +1036,10 @@ fn reconnect_preserves_the_latest_cursor_position_after_a_save_confirmation_is_l
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The queued page crosses a new attachment epoch so subscriptions from that reconnect can show both the retained and newly allocated page identities."
+)]
 fn reconnect_preserves_a_queued_pages_identity_and_allocates_in_the_new_epoch() {
     let phase = Arc::new(Phase::default());
     let mut registry = Registry::<()>::default();

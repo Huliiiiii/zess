@@ -156,76 +156,77 @@ impl crate::TerminalIo for InteractiveTerminal {
     }
 }
 
+struct StartupFactory {
+    output: Arc<Mutex<Vec<u8>>>,
+    flushed: Arc<AtomicBool>,
+    cleanup_allowed: Arc<AtomicBool>,
+    cleaned: Arc<AtomicBool>,
+}
+impl ConnectionFactory for StartupFactory {
+    fn display_target(&'_ self) -> &'static str {
+        "remote workspace"
+    }
+    fn connect(
+        &mut self,
+        context: &ConnectionContext,
+    ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
+        assert!(self.flushed.load(Ordering::Acquire));
+        assert!(
+            String::from_utf8_lossy(&self.output.lock().unwrap())
+                .contains("Connecting to remote workspace")
+        );
+        context.progress(ConnectionProgress {
+            message: "Downloading server".into(),
+            bytes: Some(ByteProgress {
+                completed: 40,
+                total: Some(100),
+            }),
+        });
+        let selected = context
+            .choose_session(vec![
+                SessionCandidate {
+                    id: SessionId("first".into()),
+                    display: "first".into(),
+                    workspace: "/one".into(),
+                },
+                SessionCandidate {
+                    id: SessionId("second".into()),
+                    display: "second".into(),
+                    workspace: "/two".into(),
+                },
+            ])
+            .map_err(zess_protocol::ConnectionError::non_retryable)?
+            .unwrap();
+        assert_eq!(selected, SessionId("second".into()));
+        assert_eq!(
+            context
+                .authenticate(AuthenticationPrompt {
+                    message: "Key passphrase".into(),
+                    kind: AuthenticationKind::Secret,
+                })
+                .map_err(zess_protocol::ConnectionError::non_retryable)?
+                .as_deref(),
+            Some("private-secret")
+        );
+        context.progress(ConnectionProgress {
+            message: "Opening tunnel".into(),
+            bytes: None,
+        });
+        while context.cancellation().check().is_ok() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        while !self.cleanup_allowed.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.cleaned.store(true, Ordering::Release);
+        Err(zess_protocol::ConnectionError::non_retryable(
+            anyhow::anyhow!("cancelled"),
+        ))
+    }
+}
+
 #[test]
 fn startup_presents_the_ui_before_connecting_and_keeps_it_until_cancelled_work_is_reclaimed() {
-    struct Factory {
-        output: Arc<Mutex<Vec<u8>>>,
-        flushed: Arc<AtomicBool>,
-        cleanup_allowed: Arc<AtomicBool>,
-        cleaned: Arc<AtomicBool>,
-    }
-    impl ConnectionFactory for Factory {
-        fn display_target(&self) -> &str {
-            "remote workspace"
-        }
-        fn connect(
-            &mut self,
-            context: &ConnectionContext,
-        ) -> Result<Box<dyn ConnectionStream>, zess_protocol::ConnectionError> {
-            assert!(self.flushed.load(Ordering::Acquire));
-            assert!(
-                String::from_utf8_lossy(&self.output.lock().unwrap())
-                    .contains("Connecting to remote workspace")
-            );
-            context.progress(ConnectionProgress {
-                message: "Downloading server".into(),
-                bytes: Some(ByteProgress {
-                    completed: 40,
-                    total: Some(100),
-                }),
-            });
-            let selected = context
-                .choose_session(vec![
-                    SessionCandidate {
-                        id: SessionId("first".into()),
-                        display: "first".into(),
-                        workspace: "/one".into(),
-                    },
-                    SessionCandidate {
-                        id: SessionId("second".into()),
-                        display: "second".into(),
-                        workspace: "/two".into(),
-                    },
-                ])
-                .map_err(zess_protocol::ConnectionError::non_retryable)?
-                .unwrap();
-            assert_eq!(selected, SessionId("second".into()));
-            assert_eq!(
-                context
-                    .authenticate(AuthenticationPrompt {
-                        message: "Key passphrase".into(),
-                        kind: AuthenticationKind::Secret,
-                    })
-                    .map_err(zess_protocol::ConnectionError::non_retryable)?
-                    .as_deref(),
-                Some("private-secret")
-            );
-            context.progress(ConnectionProgress {
-                message: "Opening tunnel".into(),
-                bytes: None,
-            });
-            while context.cancellation().check().is_ok() {
-                thread::sleep(Duration::from_millis(1));
-            }
-            while !self.cleanup_allowed.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(1));
-            }
-            self.cleaned.store(true, Ordering::Release);
-            Err(zess_protocol::ConnectionError::non_retryable(
-                anyhow::anyhow!("cancelled"),
-            ))
-        }
-    }
     let output = Arc::new(Mutex::new(Vec::new()));
     let flushed = Arc::new(AtomicBool::new(false));
     let cleanup_allowed = Arc::new(AtomicBool::new(false));
@@ -243,7 +244,7 @@ fn startup_presents_the_ui_before_connecting_and_keeps_it_until_cancelled_work_i
         },
     };
     crate::run_connection_with_devices(
-        Factory {
+        StartupFactory {
             output: output.clone(),
             flushed,
             cleanup_allowed,

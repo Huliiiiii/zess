@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use zess_plugin::HostRequest;
 use zess_protocol::{ClientMessage, CommandAction, CommandTarget};
 
@@ -77,17 +77,14 @@ impl ClientDetach {
     }
 
     pub(super) fn complete(
-        self,
+        &mut self,
         disposition: zess_protocol::ClientExitDisposition,
         connection: &mut ClientConnection,
     ) -> Result<Option<Box<dyn ConnectionFactory>>> {
         if disposition == zess_protocol::ClientExitDisposition::Stopping {
-            connection
-                .active_mut()
-                .context("server exit has no connection")?
-                .wait_for_server_exit()?;
+            connection.wait_for_server_exit()?;
         }
-        let next = match self {
+        let next = match std::mem::replace(self, Self::Idle) {
             Self::Waiting(LeaveTarget::Switch(factory))
             | Self::Sent(LeaveTarget::Switch(factory)) => Some(factory),
             Self::Idle | Self::Waiting(LeaveTarget::Detach) | Self::Sent(LeaveTarget::Detach) => {

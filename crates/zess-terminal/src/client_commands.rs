@@ -102,6 +102,10 @@ struct QueuedCommand {
     action: QueuedAction,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Queue entries carry the command and its completion together until submission, avoiding a separate allocation for each command."
+)]
 enum QueuedAction {
     Command(CommandAction, OperationCompletion),
     Reload(u64),
@@ -448,15 +452,15 @@ impl ClientCommands {
         self.page_acks.insert(request_id);
     }
 
-    fn apply_completed(
+    fn complete_operation(
         &mut self,
         operation: PendingOperation,
-        outcome: CommandOutcome,
-        remote: &RemoteStateCache,
+        outcome: &CommandOutcome,
+        state: &zess_protocol::SessionSnapshot,
         workbench: &mut workbench::Workbench,
         ui: &mut ClientUiState,
         effects: &mut Vec<workbench::Effect>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         match operation.completion {
             OperationCompletion::Theme => {
                 ui.dirty |= workbench.editor.finish_theme_preview(operation.interaction);
@@ -465,7 +469,7 @@ impl ClientCommands {
                 workbench.scratch_discard_result(buffer_id);
             }
             OperationCompletion::Reload { buffer_id } => {
-                let version = match &outcome {
+                let version = match outcome {
                     CommandOutcome::DocumentReloaded { version, .. } => Some(*version),
                     _ => None,
                 };
@@ -475,7 +479,7 @@ impl ClientCommands {
                 subscription_id,
                 purpose,
             } => {
-                workbench.page_prompt_result(subscription_id, &purpose, &outcome);
+                workbench.page_prompt_result(subscription_id, &purpose, outcome);
                 ui.dirty = true;
             }
             OperationCompletion::WorkspaceAction {
@@ -485,8 +489,8 @@ impl ClientCommands {
                 self.workspace.apply(&change);
             }
             OperationCompletion::OpenDocument { view_id } => {
-                if let CommandOutcome::DocumentOpened { buffer_id } = &outcome {
-                    effects.extend(workbench.document_opened(view_id, *buffer_id, &remote.state));
+                if let CommandOutcome::DocumentOpened { buffer_id } = outcome {
+                    effects.extend(workbench.document_opened(view_id, *buffer_id, state));
                     ui.dirty = true;
                 }
             }
@@ -496,14 +500,10 @@ impl ClientCommands {
                         buffer_id,
                         position,
                         version,
-                    } = &outcome
+                    } = outcome
                 {
                     effects.extend(workbench.document_location_opened(
-                        source,
-                        *buffer_id,
-                        *position,
-                        *version,
-                        &remote.state,
+                        source, *buffer_id, *position, *version, state,
                     )?);
                     ui.dirty = true;
                 }
@@ -513,6 +513,18 @@ impl ClientCommands {
             | OperationCompletion::Definition
             | OperationCompletion::WorkspaceAction { .. } => {}
         }
+        Ok(())
+    }
+
+    fn publish_outcome(
+        &mut self,
+        interaction: u64,
+        outcome: CommandOutcome,
+        state: &zess_protocol::SessionSnapshot,
+        workbench: &mut workbench::Workbench,
+        ui: &mut ClientUiState,
+        effects: &mut Vec<workbench::Effect>,
+    ) -> Result<bool> {
         match outcome {
             CommandOutcome::BufferClosed {
                 buffer_id,
@@ -539,7 +551,7 @@ impl ClientCommands {
                     subscription_id,
                     navigation,
                     document,
-                    &remote.state,
+                    state,
                 )? {
                     effects.extend(applied);
                     ui.dirty = true;
@@ -577,21 +589,21 @@ impl ClientCommands {
                 buffer_id,
                 position,
                 version,
-            } if operation.interaction == self.interaction => {
+            } if interaction == self.interaction => {
                 effects.extend(workbench.definition_found(
                     source_buffer_id,
                     source_version,
                     buffer_id,
                     position,
                     version,
-                    &remote.state,
+                    state,
                 )?);
                 ui.dirty = true;
             }
             zess_protocol::CommandOutcome::ClientRequest { request }
-                if operation.interaction == self.interaction =>
+                if interaction == self.interaction =>
             {
-                effects.extend(workbench.apply_request(request, &remote.state)?);
+                effects.extend(workbench.apply_request(request, state)?);
                 ui.dirty = true;
             }
             _ => {}
@@ -669,17 +681,26 @@ impl ClientCommands {
                 ..
             } if !connection.synchronized() => {}
             OperationResult::Completed { outcome, .. } => {
-                if let Some(operation) = self.take_operation(request_id)
-                    && self.apply_completed(
+                if let Some(operation) = self.take_operation(request_id) {
+                    let interaction = operation.interaction;
+                    self.complete_operation(
                         operation,
-                        outcome,
-                        remote,
+                        &outcome,
+                        &remote.state,
                         workbench,
                         ui,
                         &mut effects,
-                    )?
-                {
-                    self.wait_for_page_save(request_id);
+                    )?;
+                    if self.publish_outcome(
+                        interaction,
+                        outcome,
+                        &remote.state,
+                        workbench,
+                        ui,
+                        &mut effects,
+                    )? {
+                        self.wait_for_page_save(request_id);
+                    }
                 }
                 if let Some(active) = connection.attached_mut() {
                     self.acknowledge_result(active, server_instance, request_id)?;
