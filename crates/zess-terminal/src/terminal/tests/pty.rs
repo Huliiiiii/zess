@@ -13,7 +13,33 @@ fn attributes(fd: i32) -> libc::termios {
     attributes
 }
 
+fn restore_after_a_failed_mouse_disable(output: &OwnedFd, full: &File) {
+    // Keep the faulted output out of the normal lifetime's PTY transcript.
+    let sink = File::options().write(true).open("/dev/null").unwrap();
+    assert_eq!(unsafe { libc::dup2(sink.as_raw_fd(), 1) }, 1);
+    let mut terminal = CrosstermTerminal::enter().unwrap();
+    terminal.set_mouse_capture(true).unwrap();
+
+    assert_eq!(unsafe { libc::dup2(full.as_raw_fd(), 1) }, 1);
+    let error = terminal.restore().unwrap_err();
+    assert_eq!(unsafe { libc::dup2(sink.as_raw_fd(), 1) }, 1);
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+    assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+    assert!(terminal.mouse_capture());
+
+    terminal.restore().unwrap();
+    assert!(!terminal.mouse_capture());
+    assert_eq!(unsafe { libc::dup2(output.as_raw_fd(), 1) }, 1);
+}
+
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The PTY scenarios compare terminal state and protocol escapes across successful entry, failed entry, suspension, and final restoration."
+)]
 fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
     const NAME: &str =
         "terminal::tests::pty::terminal_lifetimes_preserve_the_callers_input_and_protocol_state";
@@ -39,6 +65,7 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
         assert_eq!(unsafe { libc::dup2(output.as_raw_fd(), 1) }, 1);
         assert!(result.is_err());
         assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
+        restore_after_a_failed_mouse_disable(&output, &full);
         return;
     }
 

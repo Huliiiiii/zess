@@ -90,7 +90,6 @@ impl NativeMode {
 #[derive(Default)]
 struct ScreenState {
     alternate_screen: bool,
-    mouse_capture: bool,
     bracketed_paste: bool,
     focus_reporting: bool,
 }
@@ -108,7 +107,6 @@ impl ScreenState {
     }
 
     fn restore(&mut self, writer: &mut impl Write) -> Result<()> {
-        let mouse = self.set_mouse_capture(writer, false);
         let focus = if self.focus_reporting {
             let result = execute!(writer, DisableFocusChange);
             if result.is_ok() {
@@ -139,30 +137,7 @@ impl ScreenState {
         } else {
             Ok(())
         };
-        mouse
-            .and_then(|()| focus.map_err(Into::into))
-            .and_then(|()| paste.map_err(Into::into))
-            .and_then(|()| screen.map_err(Into::into))
-    }
-
-    fn set_mouse_capture(&mut self, writer: &mut impl Write, enabled: bool) -> Result<()> {
-        if self.mouse_capture != enabled {
-            if enabled {
-                self.mouse_capture = true;
-                #[cfg(windows)]
-                execute!(writer, EnableMouseCapture)?;
-                #[cfg(not(windows))]
-                writer.write_all(b"\x1b[?1002h\x1b[?1006h")?;
-            } else {
-                #[cfg(windows)]
-                execute!(writer, DisableMouseCapture)?;
-                #[cfg(not(windows))]
-                writer.write_all(b"\x1b[?1006l\x1b[?1002l")?;
-            }
-            writer.flush()?;
-            self.mouse_capture = enabled;
-        }
-        Ok(())
+        focus.and(paste).and(screen).map_err(Into::into)
     }
 }
 
@@ -170,6 +145,7 @@ pub struct CrosstermTerminal {
     writer: io::Stdout,
     mode: NativeMode,
     screen: ScreenState,
+    mouse_capture: bool,
     suspended_mouse_capture: Option<bool>,
     events: Option<EventStream>,
     wake: Arc<WakeSignal>,
@@ -181,6 +157,7 @@ impl CrosstermTerminal {
             writer: io::stdout(),
             mode: NativeMode::default(),
             screen: ScreenState::default(),
+            mouse_capture: false,
             suspended_mouse_capture: None,
             events: None,
             wake: Arc::default(),
@@ -196,9 +173,10 @@ impl CrosstermTerminal {
 
     pub(super) fn restore(&mut self) -> Result<()> {
         self.events.take();
+        let mouse = self.set_mouse_capture(false);
         let screen = self.screen.restore(&mut self.writer);
         let mode = self.mode.restore().context("restore terminal input mode");
-        screen.and(mode)
+        mouse.and(screen).and(mode)
     }
 }
 
@@ -235,7 +213,7 @@ impl TerminalIo for CrosstermTerminal {
 
     fn suspend(&mut self) -> Result<()> {
         if self.suspended_mouse_capture.is_none() {
-            self.suspended_mouse_capture = Some(self.screen.mouse_capture);
+            self.suspended_mouse_capture = Some(self.mouse_capture);
             self.restore()?;
         }
         Ok(())
@@ -251,11 +229,27 @@ impl TerminalIo for CrosstermTerminal {
     }
 
     fn mouse_capture(&self) -> bool {
-        self.screen.mouse_capture
+        self.mouse_capture
     }
 
     fn set_mouse_capture(&mut self, enabled: bool) -> Result<()> {
-        self.screen.set_mouse_capture(&mut self.writer, enabled)
+        if self.mouse_capture != enabled {
+            if enabled {
+                self.mouse_capture = true;
+                #[cfg(windows)]
+                execute!(self.writer, EnableMouseCapture)?;
+                #[cfg(not(windows))]
+                self.writer.write_all(b"\x1b[?1002h\x1b[?1006h")?;
+            } else {
+                #[cfg(windows)]
+                execute!(self.writer, DisableMouseCapture)?;
+                #[cfg(not(windows))]
+                self.writer.write_all(b"\x1b[?1006l\x1b[?1002l")?;
+            }
+            self.writer.flush()?;
+            self.mouse_capture = enabled;
+        }
+        Ok(())
     }
 }
 
