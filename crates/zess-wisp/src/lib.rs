@@ -136,52 +136,7 @@ pub fn read_with_source_map(source: &str) -> Result<Translation> {
         );
 
         let origin = reader.byte_offsets[reader.offset];
-        let mut code = Vec::new();
-        let mut comment = false;
-
-        loop {
-            reader.skip_horizontal();
-
-            match reader.peek() {
-                None | Some('\n') => break,
-                Some(';') => {
-                    comment = true;
-                    reader.line_comment();
-                }
-                Some('#') if reader.starts("#|") => {
-                    comment = true;
-                    reader.block_comment()?;
-                }
-                Some('#') if reader.starts("#;") => {
-                    comment = true;
-                    reader.offset += 2;
-                    reader.skip_space_and_comments()?;
-                    reader.datum()?;
-                }
-                Some('#') if reader.starts("#!") && number == 1 => {
-                    comment = true;
-                    reader.line_comment();
-                }
-                _ => {
-                    let datum = reader.datum()?;
-                    let followed_by_space = reader.peek().is_none_or(char::is_whitespace);
-
-                    code.push(match datum.value.as_str() {
-                        ":" if followed_by_space => Datum::Colon(datum),
-                        "." if followed_by_space => Datum::Dot(datum),
-                        "'" | "`" | "," | ",@" | "#'" | "#`" | "#," | "#,@" | "#@" => {
-                            Datum::Prefix(datum)
-                        }
-                        "\\:" => Datum::Atom(Text::generated(":", datum.offsets[1])),
-                        _ if datum.value.starts_with("\\_") => Datum::Atom(Text {
-                            value: datum.value[1..].into(),
-                            offsets: datum.offsets[1..].into(),
-                        }),
-                        _ => Datum::Atom(datum),
-                    });
-                }
-            }
-        }
+        let (code, comment) = reader.line_code(number)?;
 
         if !code.is_empty() {
             ensure!(
@@ -403,6 +358,57 @@ impl Reader {
         }
 
         Some(value)
+    }
+
+    fn line_code(&mut self, number: usize) -> Result<(Vec<Datum>, bool)> {
+        let mut code = Vec::new();
+        let mut comment = false;
+
+        loop {
+            self.skip_horizontal();
+
+            match self.peek() {
+                None | Some('\n') => break,
+                Some(';') => {
+                    comment = true;
+                    self.line_comment();
+                }
+                Some('#') if self.starts("#|") => {
+                    comment = true;
+                    self.block_comment()?;
+                }
+                Some('#') if self.starts("#;") => {
+                    comment = true;
+                    self.offset += 2;
+                    self.skip_space_and_comments()?;
+                    self.datum()?;
+                }
+                Some('#') if self.starts("#!") && number == 1 => {
+                    comment = true;
+                    self.line_comment();
+                }
+                _ => {
+                    let datum = self.datum()?;
+                    let followed_by_space = self.peek().is_none_or(char::is_whitespace);
+
+                    code.push(match datum.value.as_str() {
+                        ":" if followed_by_space => Datum::Colon(datum),
+                        "." if followed_by_space => Datum::Dot(datum),
+                        "'" | "`" | "," | ",@" | "#'" | "#`" | "#," | "#,@" | "#@" => {
+                            Datum::Prefix(datum)
+                        }
+                        "\\:" => Datum::Atom(Text::generated(":", datum.offsets[1])),
+                        _ if datum.value.starts_with("\\_") => Datum::Atom(Text {
+                            value: datum.value[1..].into(),
+                            offsets: datum.offsets[1..].into(),
+                        }),
+                        _ => Datum::Atom(datum),
+                    });
+                }
+            }
+        }
+
+        Ok((code, comment))
     }
 
     fn skip_horizontal(&mut self) {
