@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    ops::ControlFlow,
 };
 
 use anyhow::Result;
@@ -82,6 +83,10 @@ impl Connection {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The server keeps the latest receipt per client and document so it can resend the staged outcome without allocating it separately."
+)]
 enum Receipt {
     Applied {
         version: u64,
@@ -157,6 +162,43 @@ struct DocumentReceipt {
     sequence: u64,
     request_hash: u64,
     outcome: Receipt,
+}
+
+impl DocumentReceipt {
+    fn check_request(
+        previous: Option<&Self>,
+        session: &mut Session,
+        buffer_id: u64,
+        sequence: u64,
+        request_hash: u64,
+    ) -> ControlFlow<Option<DocumentEvent>> {
+        let rejection = if let Some(previous) = previous
+            && sequence == previous.sequence
+        {
+            if previous.request_hash == request_hash {
+                if matches!(previous.outcome, Receipt::Staging { .. }) {
+                    return ControlFlow::Break(None);
+                }
+                return ControlFlow::Break(Some(
+                    previous.outcome.event(buffer_id, sequence, session),
+                ));
+            }
+            "document sequence already identifies a different operation"
+        } else if previous
+            .is_some_and(|previous| matches!(previous.outcome, Receipt::Staging { .. }))
+        {
+            "document staging is still in progress"
+        } else if sequence == 0 || previous.is_some_and(|previous| sequence < previous.sequence) {
+            "document operation has already been superseded"
+        } else {
+            return ControlFlow::Continue(());
+        };
+        ControlFlow::Break(Some(DocumentEvent::Failed {
+            buffer_id,
+            sequence,
+            error: zess_error::ErrorReport::message(rejection),
+        }))
+    }
 }
 
 // The client sends the next operation for a document only after receiving the
@@ -276,20 +318,7 @@ impl DocumentOperations {
     ) -> Result<()> {
         let (buffer_id, sequence, version) = match &request {
             DocumentRequest::Read { buffer_id } => {
-                self.prune(session);
-                let event =
-                    if let Some(snapshot) = connection.subscribe_document(session, *buffer_id) {
-                        DocumentEvent::Snapshot(snapshot)
-                    } else {
-                        DocumentEvent::Failed {
-                            buffer_id: *buffer_id,
-                            sequence: 0,
-                            error: zess_error::ErrorReport::message(format!(
-                                "document {buffer_id} is no longer open"
-                            )),
-                        }
-                    };
-                return connection.send_document(event);
+                return self.read_document(session, connection, *buffer_id);
             }
             DocumentRequest::Edit {
                 buffer_id,
@@ -328,76 +357,30 @@ impl DocumentOperations {
                 )),
             });
         }
-        let client = connection.role.client().unwrap();
+        let client = connection
+            .role
+            .client()
+            .expect("document requests should come from an attached client");
         let documents = self.clients.entry(client.clone()).or_default();
         let mut hasher = DefaultHasher::new();
         request.hash(&mut hasher);
         let request_hash = hasher.finish();
-        if let Some(previous) = documents.get(&buffer_id)
-            && sequence == previous.sequence
-        {
-            let event = if previous.request_hash == request_hash {
-                if matches!(previous.outcome, Receipt::Staging { .. }) {
-                    return Ok(());
-                }
-                previous.outcome.event(buffer_id, sequence, session)
-            } else {
-                DocumentEvent::Failed {
-                    buffer_id,
-                    sequence,
-                    error: zess_error::ErrorReport::message(
-                        "document sequence already identifies a different operation",
-                    ),
-                }
-            };
-            return connection.send_document(event);
+        match DocumentReceipt::check_request(
+            documents.get(&buffer_id),
+            session,
+            buffer_id,
+            sequence,
+            request_hash,
+        ) {
+            ControlFlow::Continue(()) => {}
+            ControlFlow::Break(Some(event)) => return connection.send_document(event),
+            ControlFlow::Break(None) => return Ok(()),
         }
-        if documents
-            .get(&buffer_id)
-            .is_some_and(|previous| matches!(previous.outcome, Receipt::Staging { .. }))
-        {
-            return connection.send_document(DocumentEvent::Failed {
-                buffer_id,
-                sequence,
-                error: zess_error::ErrorReport::message("document staging is still in progress"),
-            });
-        }
-        if sequence == 0
-            || documents
-                .get(&buffer_id)
-                .is_some_and(|previous| sequence < previous.sequence)
-        {
-            return connection.send_document(DocumentEvent::Failed {
-                buffer_id,
-                sequence,
-                error: zess_error::ErrorReport::message(
-                    "document operation has already been superseded",
-                ),
-            });
-        }
+
         let result = match session.document(buffer_id) {
             None => Receipt::Failed(anyhow::anyhow!("document {buffer_id} is no longer open")),
             Some(buffer) if buffer.document_version() != version => Receipt::Conflict,
-            Some(_) => {
-                let outcome = match request {
-                    DocumentRequest::Edit {
-                        changes, origin, ..
-                    } => session
-                        .edit_document(buffer_id, &changes, origin.as_ref())
-                        .map(|(version, modified)| Receipt::Applied { version, modified }),
-                    DocumentRequest::History { action, .. } => session
-                        .change_document_history(buffer_id, &action)
-                        .map(|(version, modified)| Receipt::Applied { version, modified }),
-                    DocumentRequest::Save { path, .. } => session
-                        .save_document(buffer_id, version, path.as_deref())
-                        .map(|version| Receipt::Saved { version }),
-                    DocumentRequest::Stage { request, .. } => session
-                        .start_document_stage(buffer_id, request)
-                        .map(|task| Receipt::Staging { version, task }),
-                    _ => unreachable!(),
-                };
-                outcome.unwrap_or_else(Receipt::Failed)
-            }
+            Some(_) => Self::execute_mutation(session, request),
         };
         if let Receipt::Saved { version } = &result
             && let Some(known) = connection.subscribed_documents.get_mut(&buffer_id)
@@ -428,5 +411,64 @@ impl DocumentOperations {
             connection.send_document(event)?;
         }
         Ok(())
+    }
+
+    fn read_document(
+        &mut self,
+        session: &mut Session,
+        connection: &mut Connection,
+        buffer_id: u64,
+    ) -> Result<()> {
+        self.prune(session);
+        let event = if let Some(snapshot) = connection.subscribe_document(session, buffer_id) {
+            DocumentEvent::Snapshot(snapshot)
+        } else {
+            DocumentEvent::Failed {
+                buffer_id,
+                sequence: 0,
+                error: zess_error::ErrorReport::message(format!(
+                    "document {buffer_id} is no longer open"
+                )),
+            }
+        };
+        connection.send_document(event)
+    }
+
+    fn execute_mutation(session: &mut Session, request: DocumentRequest) -> Receipt {
+        let outcome = match request {
+            DocumentRequest::Edit {
+                buffer_id,
+                changes,
+                origin,
+                ..
+            } => session
+                .edit_document(buffer_id, &changes, origin.as_ref())
+                .map(|(version, modified)| Receipt::Applied { version, modified }),
+            DocumentRequest::History {
+                buffer_id, action, ..
+            } => session
+                .change_document_history(buffer_id, &action)
+                .map(|(version, modified)| Receipt::Applied { version, modified }),
+            DocumentRequest::Save {
+                buffer_id,
+                version,
+                path,
+                ..
+            } => session
+                .save_document(buffer_id, version, path.as_deref())
+                .map(|version| Receipt::Saved { version }),
+            DocumentRequest::Stage {
+                buffer_id,
+                version,
+                request,
+                ..
+            } => session
+                .start_document_stage(buffer_id, request)
+                .map(|task| Receipt::Staging { version, task }),
+            DocumentRequest::Read { .. } | DocumentRequest::Chunk { .. } => {
+                unreachable!("only an admitted mutation can change a document")
+            }
+        };
+        outcome.unwrap_or_else(Receipt::Failed)
     }
 }

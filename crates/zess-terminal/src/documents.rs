@@ -46,6 +46,10 @@ struct Pending {
     dispatch: Dispatch,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each document replica holds one recovery state and can retain the conflicting server snapshot without a separate allocation."
+)]
 enum Recovery {
     Ready,
     AwaitingSnapshot,
@@ -179,6 +183,20 @@ impl Replica {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn receive_snapshot(&mut self, snapshot: DocumentSnapshot) -> Result<Option<String>> {
+        let id = snapshot.buffer_id;
+        let notice = self.metadata(&snapshot);
+        if matches!(self.reload, Some(Reload::AwaitingSnapshot { .. })) {
+            self.reload = None;
+            self.applied_snapshot(&snapshot)?;
+            Ok(notice)
+        } else if self.observe(snapshot)? {
+            Ok(Some(conflict_notice(id)))
+        } else {
+            Ok(notice)
+        }
     }
 
     fn sent_action(&self, sequence: u64) -> Option<&Action> {
@@ -472,40 +490,85 @@ impl Documents {
         }
     }
 
+    fn receive_snapshot(&mut self, snapshot: DocumentSnapshot) -> Result<Option<String>> {
+        let id = snapshot.buffer_id;
+        let Some(read) = self.subscriptions.get_mut(&id) else {
+            return Ok(None);
+        };
+        if self.copies.get(&id).is_some_and(|doc| {
+            matches!(doc.reload, Some(Reload::AwaitingSnapshot { version: Some(version) }) if snapshot.version < version)
+        }) {
+            return Ok(None);
+        }
+        if matches!(read, SubscriptionRead::Waiting) {
+            *read = SubscriptionRead::Settled;
+        }
+        if let Some(doc) = self.copies.get_mut(&id) {
+            doc.receive_snapshot(snapshot)
+        } else {
+            let mut doc = Replica::new(&snapshot, self.draft(&snapshot.text))?;
+            let notice = doc.metadata(&snapshot);
+            self.copies.insert(id, doc);
+            Ok(notice)
+        }
+    }
+
+    fn receive_failure(
+        &mut self,
+        buffer_id: u64,
+        sequence: u64,
+        error: zess_error::ErrorReport,
+    ) -> Result<DocumentUpdate> {
+        let mut update = DocumentUpdate::default();
+        if sequence == 0 {
+            if let Some(read @ SubscriptionRead::Waiting) = self.subscriptions.get_mut(&buffer_id) {
+                *read = SubscriptionRead::Settled;
+            }
+            if let Some(doc) = self.copies.get_mut(&buffer_id)
+                && matches!(doc.reload, Some(Reload::AwaitingSnapshot { .. }))
+            {
+                doc.reload = None;
+            }
+            update.error = Some(error);
+            return Ok(update);
+        }
+        let Some(doc) = self.copies.get_mut(&buffer_id) else {
+            return Ok(update);
+        };
+        let Some(action) = doc.sent_action(sequence) else {
+            return Ok(update);
+        };
+        match action {
+            Action::Step(_) => {
+                doc.reset_dispatch();
+                doc.recovery = Recovery::AwaitingSnapshot;
+                self.subscriptions
+                    .insert(buffer_id, SubscriptionRead::Queued);
+            }
+            Action::Stage(_) | Action::Save { .. } => {
+                if matches!(action, Action::Stage(_)) {
+                    update.stage_failed = Some(buffer_id);
+                }
+                doc.pending.pop_front();
+                if let Some(snapshot) = doc.observed.take()
+                    && doc.observe(snapshot)?
+                {
+                    update.error = Some(zess_error::ErrorReport {
+                        message: conflict_notice(buffer_id),
+                        source: Some(Box::new(error)),
+                    });
+                    return Ok(update);
+                }
+            }
+        }
+        update.error = Some(error);
+        Ok(update)
+    }
+
     fn apply_event(&mut self, event: DocumentEvent) -> Result<DocumentUpdate> {
         let mut update = DocumentUpdate::default();
         update.notice = match event {
-            DocumentEvent::Snapshot(snapshot) => {
-                let id = snapshot.buffer_id;
-                let Some(read) = self.subscriptions.get_mut(&id) else {
-                    return Ok(update);
-                };
-                if self.copies.get(&id).is_some_and(|doc| {
-                    matches!(doc.reload, Some(Reload::AwaitingSnapshot { version: Some(version) }) if snapshot.version < version)
-                }) {
-                    return Ok(update);
-                }
-                if matches!(read, SubscriptionRead::Waiting) {
-                    *read = SubscriptionRead::Settled;
-                }
-                if let Some(doc) = self.copies.get_mut(&id) {
-                    let notice = doc.metadata(&snapshot);
-                    if matches!(doc.reload, Some(Reload::AwaitingSnapshot { .. })) {
-                        doc.reload = None;
-                        doc.applied_snapshot(&snapshot)?;
-                        notice
-                    } else if doc.observe(snapshot)? {
-                        Some(conflict_notice(id))
-                    } else {
-                        notice
-                    }
-                } else {
-                    let mut doc = Replica::new(&snapshot, self.draft(&snapshot.text))?;
-                    let notice = doc.metadata(&snapshot);
-                    self.copies.insert(id, doc);
-                    notice
-                }
-            }
+            DocumentEvent::Snapshot(snapshot) => self.receive_snapshot(snapshot)?,
             DocumentEvent::Applied {
                 buffer_id,
                 sequence,
@@ -591,53 +654,7 @@ impl Documents {
                 buffer_id,
                 sequence,
                 error,
-            } => {
-                if sequence == 0 {
-                    if let Some(read @ SubscriptionRead::Waiting) =
-                        self.subscriptions.get_mut(&buffer_id)
-                    {
-                        *read = SubscriptionRead::Settled;
-                    }
-                    if let Some(doc) = self.copies.get_mut(&buffer_id)
-                        && matches!(doc.reload, Some(Reload::AwaitingSnapshot { .. }))
-                    {
-                        doc.reload = None;
-                    }
-                    update.error = Some(error);
-                    return Ok(update);
-                }
-                let Some(doc) = self.copies.get_mut(&buffer_id) else {
-                    return Ok(update);
-                };
-                let Some(action) = doc.sent_action(sequence) else {
-                    return Ok(update);
-                };
-                match action {
-                    Action::Step(_) => {
-                        doc.reset_dispatch();
-                        doc.recovery = Recovery::AwaitingSnapshot;
-                        self.subscriptions
-                            .insert(buffer_id, SubscriptionRead::Queued);
-                    }
-                    Action::Stage(_) | Action::Save { .. } => {
-                        if matches!(action, Action::Stage(_)) {
-                            update.stage_failed = Some(buffer_id);
-                        }
-                        doc.pending.pop_front();
-                        if let Some(snapshot) = doc.observed.take()
-                            && doc.observe(snapshot)?
-                        {
-                            update.error = Some(zess_error::ErrorReport {
-                                message: conflict_notice(buffer_id),
-                                source: Some(Box::new(error)),
-                            });
-                            return Ok(update);
-                        }
-                    }
-                }
-                update.error = Some(error);
-                None
-            }
+            } => return self.receive_failure(buffer_id, sequence, error),
             DocumentEvent::Chunk { .. } => unreachable!("DocumentStream assembles chunked events"),
         };
         Ok(update)

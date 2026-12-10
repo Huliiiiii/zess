@@ -240,67 +240,70 @@ impl Session {
                 self.page_request(*subscription_id, input, request)?;
                 Ok(CommandOutcome::Applied)
             }
-            CommandTarget::Document { buffer_id } => {
-                let buffer_id = *buffer_id;
-                let HostRequest::Action { name, argument } = &request else {
-                    return match request {
-                        request @ (HostRequest::OpenFile { .. }
-                        | HostRequest::OpenWorktreeSource { .. }
-                        | HostRequest::OpenSnapshot { .. }
-                        | HostRequest::FileLayer { .. }) => {
-                            self.request(self.first_layout_view(), request)?;
-                            Ok(CommandOutcome::Applied)
-                        }
-                        _ => bail!("request needs a workspace view"),
-                    };
-                };
-                let native = NativeAction::resolve(name)?;
-                let argument = argument
-                    .get("argument")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                match native {
-                    NativeAction::Editor(commands::EditorCommand::SetLanguage)
-                        if argument.is_empty() =>
-                    {
-                        Ok(CommandOutcome::Message {
-                            message: self
-                                .document(buffer_id)
-                                .unwrap()
-                                .language_id()
-                                .unwrap_or("text")
-                                .into(),
-                        })
-                    }
-                    NativeAction::Editor(commands::EditorCommand::SetLanguage) => {
-                        self.set_document_language(buffer_id, argument)?;
-                        Ok(CommandOutcome::Applied)
-                    }
-                    NativeAction::Editor(commands::EditorCommand::Write) => {
-                        let version = self.document(buffer_id).unwrap().document_version();
-                        let version = self.save_document(
-                            buffer_id,
-                            version,
-                            (!argument.is_empty()).then_some(argument),
-                        )?;
-                        Ok(CommandOutcome::Saved { buffer_id, version })
-                    }
-                    NativeAction::Editor(
-                        commands::EditorCommand::Quit | commands::EditorCommand::QuitForce,
-                    ) => {
-                        self.request_workspace_close(
-                            buffer_id,
-                            matches!(
-                                native,
-                                NativeAction::Editor(commands::EditorCommand::QuitForce)
-                            ),
-                        )?;
-                        Ok(CommandOutcome::Applied)
-                    }
-                    _ => bail!("command {name} requires a view"),
+            CommandTarget::Document { buffer_id } => self.document_command(*buffer_id, request),
+        }
+    }
+
+    fn document_command(
+        &mut self,
+        buffer_id: BufferId,
+        request: HostRequest,
+    ) -> Result<CommandOutcome> {
+        let HostRequest::Action { name, argument } = &request else {
+            return match request {
+                request @ (HostRequest::OpenFile { .. }
+                | HostRequest::OpenWorktreeSource { .. }
+                | HostRequest::OpenSnapshot { .. }
+                | HostRequest::FileLayer { .. }) => {
+                    self.request(self.first_layout_view(), request)?;
+                    Ok(CommandOutcome::Applied)
                 }
+                _ => bail!("request needs a workspace view"),
+            };
+        };
+        let native = NativeAction::resolve(name)?;
+        let argument = argument
+            .get("argument")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        match native {
+            NativeAction::Editor(commands::EditorCommand::SetLanguage) if argument.is_empty() => {
+                Ok(CommandOutcome::Message {
+                    message: self
+                        .document(buffer_id)
+                        .unwrap()
+                        .language_id()
+                        .unwrap_or("text")
+                        .into(),
+                })
             }
+            NativeAction::Editor(commands::EditorCommand::SetLanguage) => {
+                self.set_document_language(buffer_id, argument)?;
+                Ok(CommandOutcome::Applied)
+            }
+            NativeAction::Editor(commands::EditorCommand::Write) => {
+                let version = self.document(buffer_id).unwrap().document_version();
+                let version = self.save_document(
+                    buffer_id,
+                    version,
+                    (!argument.is_empty()).then_some(argument),
+                )?;
+                Ok(CommandOutcome::Saved { buffer_id, version })
+            }
+            NativeAction::Editor(
+                commands::EditorCommand::Quit | commands::EditorCommand::QuitForce,
+            ) => {
+                self.request_workspace_close(
+                    buffer_id,
+                    matches!(
+                        native,
+                        NativeAction::Editor(commands::EditorCommand::QuitForce)
+                    ),
+                )?;
+                Ok(CommandOutcome::Applied)
+            }
+            _ => bail!("command {name} requires a view"),
         }
     }
 
@@ -372,6 +375,10 @@ impl Session {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The protocol dispatch keeps each action beside its target and maps the result to the outcome recorded for that operation."
+    )]
     fn operation(
         &mut self,
         action: &CommandAction,
