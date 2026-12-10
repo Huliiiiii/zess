@@ -18,6 +18,10 @@ fn outline_frame(terminal: &mut Terminal, text: &str) -> Frame {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The outline interaction edits the local document and uses its updated symbols before checking that the jump needed no page request."
+)]
 fn outline_keys_use_the_current_local_document_without_a_page_request() {
     let source = "fn first() {}\nmod nest {\n    fn inner() {}\n}\n";
     let mut terminal = Terminal::document(source);

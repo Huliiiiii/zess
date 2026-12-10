@@ -139,6 +139,10 @@ fn the_terminal_displays_the_initial_document_without_reading_it_again() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "One scripted timeline verifies that the earlier edits reach the server before reload and that subsequent input stays paused until the refreshed snapshot arrives."
+)]
 fn reload_waits_for_earlier_edits_and_pauses_input_until_the_reloaded_document_arrives() {
     let phase = Arc::new(Phase::default());
     let state = two_file_state();
@@ -298,6 +302,10 @@ fn reload_waits_for_earlier_edits_and_pauses_input_until_the_reloaded_document_a
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The two connections share the reload identity so the test can check that the fresh read and later edits follow the failure of the interrupted reload."
+)]
 fn an_interrupted_reload_resumes_editing_after_its_failure_and_a_fresh_read() {
     let phase = Arc::new(Phase::default());
     let bindings = reload_bindings().binding_catalog();
@@ -416,6 +424,10 @@ fn an_interrupted_reload_resumes_editing_after_its_failure_and_a_fresh_read() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scripted timeline queues two reloads around exit so the wire order reveals whether either reload crossed the exit request."
+)]
 fn an_exit_is_dispatched_between_earlier_and_later_reloads() {
     let phase = Arc::new(Phase::default());
     let mut registry = reload_bindings();

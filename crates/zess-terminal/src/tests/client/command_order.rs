@@ -18,6 +18,10 @@ fn exit_target(message: &ClientMessage) -> Option<&CommandTarget> {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scripted exchange lets the page prompt complete while a conflict blocks exit, then checks that acknowledgment and selection precede exit."
+)]
 fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
     let phase = Arc::new(Phase::default());
     let state = view_state(
@@ -330,6 +334,10 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Both connections share the stage request ID so the test can check that exit follows the replayed completion and its acknowledgment."
+)]
 fn exit_waits_for_git_staging_to_complete_across_reconnect() {
     let phase = Arc::new(Phase::default());
     let state = view_state(

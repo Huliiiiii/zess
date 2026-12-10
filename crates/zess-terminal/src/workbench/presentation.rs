@@ -10,7 +10,7 @@ use zess_platform::display_absolute_path;
 use zess_plugin::{
     PreviewArea, StatusContent, StatusContext, StatusPosition, command_menu::render_key_hints,
 };
-use zess_protocol::{BufferKind, SessionSnapshot, workspace_view::DocumentPane};
+use zess_protocol::{BufferKind, SessionSnapshot, ViewSnapshot, workspace_view::DocumentPane};
 use zess_text::{TextEffect, TextObjectPrompt};
 use zess_ui::{
     CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, clip_spans, fit, spans_width,
@@ -64,6 +64,46 @@ pub(super) fn add_rows(frame: &mut Frame, area: PreviewArea, rows: Vec<FrameRow>
     }
 }
 
+pub(super) fn add_subframe(frame: &mut Frame, area: PreviewArea, part: Frame, focused: bool) {
+    frame.styles = part.styles;
+    if focused {
+        frame.cursor = part.cursor.and_then(|(x, y)| {
+            Some((
+                u16::try_from(usize::from(x) + area.x).ok()?,
+                u16::try_from(usize::from(y) + area.y).ok()?,
+            ))
+        });
+        frame.cursor_shape = part.cursor_shape;
+        frame.prompt = part.prompt;
+    }
+    add_rows(frame, area, part.rows);
+}
+
+fn document_title<'a>(
+    state: &'a SessionSnapshot,
+    view: Option<&'a ViewSnapshot>,
+    buffer_id: u64,
+) -> Cow<'a, str> {
+    view.map(|view| view.title.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|title| Cow::Borrowed(relative_title(title, &state.workspace_root).unwrap_or(title)))
+        .or_else(|| {
+            state
+                .buffers
+                .iter()
+                .find(|s| s.id == buffer_id)
+                .and_then(|s| match &s.kind {
+                    BufferKind::Text { path } => path.as_deref(),
+                    _ => None,
+                })
+                .map(|path| {
+                    relative_title(path, &state.workspace_root)
+                        .map_or_else(|| display_absolute_path(path), Cow::Borrowed)
+                })
+        })
+        .unwrap_or(Cow::Borrowed("[scratch]"))
+}
+
 impl Workbench {
     fn pending_text_object(&mut self, state: &SessionSnapshot) -> Option<TextObjectPrompt> {
         if let Some(draft) = &self.draft {
@@ -86,6 +126,27 @@ impl Workbench {
         text.pending_text_object(view)
     }
 
+    fn document_status_content(&self, document: DocumentPane) -> StatusContent {
+        let DocumentPane { buffer_id, view_id } = document;
+        self.documents
+            .position(buffer_id, view_id)
+            .map_or(StatusContent::None, |(row, column)| StatusContent::Text {
+                position: StatusPosition {
+                    row: row + 1,
+                    column: column + 1,
+                },
+                selection_count: self
+                    .documents
+                    .selection_count(buffer_id, view_id)
+                    .unwrap_or(1),
+                encoding: "UTF-8".into(),
+            })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The document pane derives its gutter, pointer region, cursor, and statusline from the same rendered viewport and focus state."
+    )]
     fn render_text(
         &mut self,
         state: &SessionSnapshot,
@@ -205,44 +266,9 @@ impl Workbench {
         rows.resize_with(area.height - usize::from(status), FrameRow::default);
         let mode = self.documents.mode(buffer_id, view_id).unwrap_or("normal");
         if status {
-            let title = view
-                .map(|view| view.title.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|title| {
-                    Cow::Borrowed(relative_title(title, &state.workspace_root).unwrap_or(title))
-                })
-                .or_else(|| {
-                    state
-                        .buffers
-                        .iter()
-                        .find(|s| s.id == buffer_id)
-                        .and_then(|s| match &s.kind {
-                            BufferKind::Text { path } => path.as_deref(),
-                            _ => None,
-                        })
-                        .map(|path| {
-                            relative_title(path, &state.workspace_root)
-                                .map_or_else(|| display_absolute_path(path), Cow::Borrowed)
-                        })
-                })
-                .unwrap_or(Cow::Borrowed("[scratch]"));
-            let content = self.documents.position(buffer_id, view_id).map_or(
-                StatusContent::None,
-                |(row, column)| StatusContent::Text {
-                    position: StatusPosition {
-                        row: row + 1,
-                        column: column + 1,
-                    },
-                    selection_count: self
-                        .documents
-                        .selection_count(buffer_id, view_id)
-                        .unwrap_or(1),
-                    encoding: "UTF-8".into(),
-                },
-            );
             let context = StatusContext {
                 kind: kind.to_owned(),
-                title: title.into_owned(),
+                title: document_title(state, view, buffer_id).into_owned(),
                 view_id,
                 buffer_id,
                 active: focused && !self.editor.help_focused(),
@@ -251,7 +277,7 @@ impl Workbench {
                 width: area.width,
                 mode: Some(mode.into()),
                 options: options.clone(),
-                content,
+                content: self.document_status_content(document),
                 ..Default::default()
             };
             let previous = view.and_then(|view| view.statusline.as_ref());
@@ -283,6 +309,10 @@ impl Workbench {
         add_rows(frame, area, rows);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The frame composes local panes and server-rendered surfaces in layout order so the active pane determines page content and cursor ownership."
+    )]
     pub(crate) fn render(
         &mut self,
         state: &SessionSnapshot,
@@ -370,15 +400,7 @@ impl Workbench {
                         part.styles,
                     )?;
                 }
-                if focused {
-                    frame.cursor = part.cursor.and_then(|(x, y)| {
-                        Some((u16::try_from(usize::from(x) + editor_area.x).ok()?, y))
-                    });
-                    frame.cursor_shape = part.cursor_shape;
-                    frame.prompt = part.prompt;
-                }
-                frame.styles = part.styles;
-                add_rows(&mut frame, editor_area, part.rows);
+                add_subframe(&mut frame, editor_area, part, focused);
             }
             for (pane, area) in rectangles {
                 let active = active == Some(pane);
@@ -405,18 +427,7 @@ impl Workbench {
                         focused,
                         Some(&mut self.documents),
                     );
-                    frame.styles = pane_frame.styles;
-                    if focused {
-                        frame.cursor = pane_frame.cursor.and_then(|(x, y)| {
-                            Some((
-                                u16::try_from(usize::from(x) + area.x).ok()?,
-                                u16::try_from(usize::from(y) + area.y).ok()?,
-                            ))
-                        });
-                        frame.cursor_shape = pane_frame.cursor_shape;
-                        frame.prompt = pane_frame.prompt;
-                    }
-                    add_rows(&mut frame, area, pane_frame.rows);
+                    add_subframe(&mut frame, area, pane_frame, focused);
                 } else if !self.render_git_comparison(
                     pane,
                     &mut frame,
@@ -451,9 +462,19 @@ impl Workbench {
         frame
             .rows
             .resize_with(usize::from(height.saturating_sub(1)), FrameRow::default);
+        self.render_editor_overlay(state, &mut frame);
+        Ok(frame)
+    }
+
+    fn render_editor_overlay(&mut self, state: &SessionSnapshot, frame: &mut Frame) {
         if !self.editor.prompt_active() && !self.editor.help_focused() {
             if let Some(prompt) = self.pending_text_object(state) {
-                if render_key_hints(&mut frame.rows, width.into(), prompt.title, prompt.choices) {
+                if render_key_hints(
+                    &mut frame.rows,
+                    frame.width.into(),
+                    prompt.title,
+                    prompt.choices,
+                ) {
                     frame.prompt.clear();
                     frame.cursor = None;
                 } else {
@@ -474,14 +495,13 @@ impl Workbench {
             self.git_operation_key_scopes(state, &mut scopes);
         }
         self.editor.render(
-            &mut frame,
+            frame,
             &KeyContext {
                 scopes: &scopes,
                 mode,
                 command_buffer_kind: self.command_buffer_kind(state),
             },
         );
-        Ok(frame)
     }
 
     pub(super) fn mouse_text(

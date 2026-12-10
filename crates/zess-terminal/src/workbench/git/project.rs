@@ -13,6 +13,7 @@ use super::*;
 use crate::{
     pages::live_diff::{CombinedSection, Layout, ProjectHunk, SectionSource},
     statusline::{LOADING_DELAY, Statuslines, Target},
+    workbench::presentation::add_rows,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]

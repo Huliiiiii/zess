@@ -374,6 +374,43 @@ struct OpenHelp {
     suspended: Option<Prompt>,
 }
 
+impl OpenHelp {
+    fn dispatch(
+        open: &mut Option<Self>,
+        prompt: &mut Option<Prompt>,
+        command: &str,
+        height: u16,
+    ) -> bool {
+        if prompt.is_some() {
+            return false;
+        }
+        let Some(help) = open else {
+            return false;
+        };
+        if help.page.focused() && command == "data.filter" {
+            let query = help.page.start_filter(height);
+            *prompt = Some(Prompt {
+                cursor: query.text.len(),
+                text: query.text,
+                kind: PromptKind::HelpFilter { kind: query.kind },
+                ..Prompt::default()
+            });
+            return true;
+        }
+        match help.page.command(command, height) {
+            HelpAction::Consumed => true,
+            HelpAction::Close => {
+                *prompt = open
+                    .take()
+                    .expect("the Help page that handled the command is open")
+                    .suspended;
+                true
+            }
+            HelpAction::Unhandled => false,
+        }
+    }
+}
+
 fn key_context<'a>(
     identities: &IdentityRegistry,
     prompt: Option<&'a Prompt>,
@@ -803,6 +840,47 @@ impl ClientEditor {
         self.dispatch(name, json!({}), context, width, height)
     }
 
+    fn open_help(&mut self, context: &KeyContext<'_>) {
+        if self.help.is_some() {
+            return;
+        }
+        let Bindings {
+            catalog, keymap, ..
+        } = self
+            .bindings
+            .as_ref()
+            .expect("Help can only open from an installed binding catalog");
+        let (scopes, mode) = key_context(
+            &self.identities,
+            self.prompt.as_ref(),
+            None,
+            context.scopes,
+            context.mode,
+        );
+        let title_scope = scopes
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.identities.intern_scope("global"));
+        let title = keymap.scope_label_id(title_scope).map_or_else(
+            || self.identities.scope_name(title_scope).to_string(),
+            str::to_owned,
+        );
+        self.help = Some(OpenHelp {
+            page: Help::new(
+                catalog,
+                keymap,
+                CommandContext {
+                    surface: self.surface,
+                    scopes: &scopes,
+                    buffer_kind: context.command_buffer_kind,
+                },
+                mode,
+                &title,
+            ),
+            suspended: self.prompt.take(),
+        });
+    }
+
     fn dispatch(
         &mut self,
         name: String,
@@ -818,63 +896,13 @@ impl ClientEditor {
             _ => None,
         };
         if native == Some("help") {
-            if self.help.is_none() {
-                let Bindings {
-                    catalog, keymap, ..
-                } = self.bindings.as_ref().unwrap();
-                let (scopes, mode) = key_context(
-                    &self.identities,
-                    self.prompt.as_ref(),
-                    None,
-                    context.scopes,
-                    context.mode,
-                );
-                let title_scope = scopes
-                    .last()
-                    .copied()
-                    .unwrap_or_else(|| self.identities.intern_scope("global"));
-                let title = keymap.scope_label_id(title_scope).map_or_else(
-                    || self.identities.scope_name(title_scope).to_string(),
-                    str::to_owned,
-                );
-                self.help = Some(OpenHelp {
-                    page: Help::new(
-                        catalog,
-                        keymap,
-                        CommandContext {
-                            surface: self.surface,
-                            scopes: &scopes,
-                            buffer_kind: context.command_buffer_kind,
-                        },
-                        mode,
-                        &title,
-                    ),
-                    suspended: self.prompt.take(),
-                });
-            }
+            self.open_help(&context);
             return Ok(ClientInput::Consumed);
         }
-        if self.prompt.is_none()
-            && let (Some(help), Some(command)) = (&mut self.help, native)
+        if let Some(command) = native
+            && OpenHelp::dispatch(&mut self.help, &mut self.prompt, command, height)
         {
-            if help.page.focused() && command == "data.filter" {
-                let query = help.page.start_filter(height);
-                self.prompt = Some(Prompt {
-                    cursor: query.text.len(),
-                    text: query.text,
-                    kind: PromptKind::HelpFilter { kind: query.kind },
-                    ..Prompt::default()
-                });
-                return Ok(ClientInput::Consumed);
-            }
-            match help.page.command(command, height) {
-                HelpAction::Consumed => return Ok(ClientInput::Consumed),
-                HelpAction::Close => {
-                    self.prompt = self.help.take().unwrap().suspended;
-                    return Ok(ClientInput::Consumed);
-                }
-                HelpAction::Unhandled => {}
-            }
+            return Ok(ClientInput::Consumed);
         }
         match native {
             Some("command-prompt") => {

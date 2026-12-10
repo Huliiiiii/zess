@@ -17,7 +17,9 @@ use zess_plugin::{
 };
 use zess_protocol::workspace_view::pages::PreviewPosition;
 use zess_text::diff::Diff;
-use zess_text::{PreviewViewport, TextBuffer, TextCommand, TextEffect, TextPromptKind};
+use zess_text::{
+    PreviewViewport, RenderResult, TextBuffer, TextCommand, TextEffect, TextPromptKind,
+};
 use zess_ui::{
     DisplayRow, Frame, FrameRow, RowColumns, RowStyle, Span, TextStyle, align_row, clip_spans, fit,
     skip_columns, spans_width,
@@ -25,10 +27,17 @@ use zess_ui::{
 
 use super::Page;
 use crate::documents::Documents;
-use crate::presentation::{gutter_width, header_style};
+use crate::presentation::{gutter_width, header_style, line_number_text};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
 
 const STALE_GIT_PREVIEW_GRACE: Duration = Duration::from_millis(200);
+
+fn statusline_name(options: Option<&Value>) -> &str {
+    options
+        .and_then(|options| options.get("statusline"))
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+}
 
 fn span(text: impl Into<String>, style: &str) -> Span {
     Span {
@@ -235,6 +244,46 @@ impl Content {
             Self::Rows { scope, .. } => scope,
         }
     }
+
+    fn status(&self) -> (&str, StatusContent) {
+        use zess_plugin::StatusPosition;
+
+        match self {
+            Content::Text { buffer, .. } => {
+                let view = buffer.view(PREVIEW_VIEW);
+                let (line, column) = view.cursor();
+                (
+                    view.mode(),
+                    StatusContent::Text {
+                        position: StatusPosition {
+                            row: line + 1,
+                            column: column + 1,
+                        },
+                        selection_count: view.selection_count(),
+                        encoding: "UTF-8".into(),
+                    },
+                )
+            }
+            Content::Diff(diff) => diff.status(),
+            Content::Rows {
+                rows,
+                items: Some(items),
+                ..
+            } => (
+                if items.selecting { "select" } else { "normal" },
+                StatusContent::Items {
+                    selection_count: if rows.is_empty() {
+                        0
+                    } else {
+                        items.primary.abs_diff(items.anchor) + 1
+                    },
+                    primary: rows.get(items.primary).map(|row| row.id.clone()),
+                    item_count: rows.len(),
+                },
+            ),
+            Content::Rows { .. } => ("normal", StatusContent::None),
+        }
+    }
 }
 
 struct Pane {
@@ -413,40 +462,25 @@ impl Pane {
         }
     }
 
-    fn render(
+    fn render<'a>(
         &mut self,
         area: PreviewArea,
         focused: bool,
         wrap: bool,
         styles: &mut HashMap<String, TextStyle>,
-        config: Option<&zess_plugin::StatusConfig>,
-        statuslines: &mut crate::statusline::Statuslines,
-        subscription: u64,
-        generation: u64,
-        group_loading: Option<bool>,
-    ) -> Vec<FrameRow> {
+        config: Option<&'a StatusConfig>,
+        loading: bool,
+    ) -> (Vec<FrameRow>, Option<(&'a str, StatusContext)>) {
         self.area = Some(area);
         self.cursor = None;
         self.text_body = None;
         if area.width == 0 || area.height == 0 {
-            return Vec::new();
+            self.viewport.hit_positions.clear();
+            return (Vec::new(), None);
         }
         let kind = self.content.view_kind();
         let options = config.and_then(|config| config.view_options.get(kind));
-        let status_target = Target::Preview {
-            subscription,
-            slot: self.id.clone(),
-        };
-        let loading = group_loading.unwrap_or_else(|| {
-            statuslines.show_loading(
-                &status_target,
-                self.loading.then_some(LoadingScope::View(generation)),
-            )
-        });
-        let status_name = options
-            .and_then(|options| options.get("statusline"))
-            .and_then(Value::as_str)
-            .unwrap_or("default");
+        let status_name = statusline_name(options);
         let mut rows = Vec::new();
         let mut header = self.header.clone();
         if loading && !self.interactive {
@@ -459,7 +493,56 @@ impl Pane {
             usize::from(self.interactive && !status_name.is_empty() && rows.len() < area.height);
         self.viewport.width = area.width;
         self.viewport.height = area.height.saturating_sub(rows.len() + status_height);
-        let height = self.viewport.height;
+        let body = PreviewArea {
+            y: area.y + rows.len(),
+            height: self.viewport.height,
+            ..area
+        };
+        self.render_content(&mut rows, body, focused, wrap, styles, options);
+        rows.resize_with(area.height - status_height, FrameRow::default);
+        let status = (status_height > 0).then(|| {
+            let (mode, content) = self.content.status();
+            (
+                status_name,
+                StatusContext {
+                    kind: kind.into(),
+                    title: self.path.clone(),
+                    active: focused,
+                    loading,
+                    width: area.width,
+                    mode: Some(mode.into()),
+                    options: options.cloned().unwrap_or_default(),
+                    content,
+                    ..StatusContext::default()
+                },
+            )
+        });
+        (rows, status)
+    }
+
+    fn apply_text_render(&mut self, body: PreviewArea, render: RenderResult) -> Vec<FrameRow> {
+        self.text_body = Some(body);
+        self.viewport.scroll = render.scroll;
+        self.viewport.hit_positions = render.hit_positions;
+        self.cursor = render.cursor.and_then(|(x, y)| {
+            Some((
+                u16::try_from(body.x + usize::from(x)).ok()?,
+                u16::try_from(body.y + usize::from(y)).ok()?,
+            ))
+        });
+        render.rows
+    }
+
+    fn render_content(
+        &mut self,
+        rows: &mut Vec<FrameRow>,
+        area: PreviewArea,
+        focused: bool,
+        wrap: bool,
+        styles: &mut HashMap<String, TextStyle>,
+        options: Option<&Value>,
+    ) {
+        let height = area.height;
         match &mut self.content {
             Content::Text { buffer, .. } => {
                 if self.interactive {
@@ -467,32 +550,21 @@ impl Pane {
                         gutter_width(options, buffer.line_count().to_string().len(), area.width);
                     let body = PreviewArea {
                         x: area.x + gutter,
-                        y: area.y + rows.len(),
                         width: area.width - gutter,
-                        height,
+                        ..area
                     };
-                    self.text_body = Some(body);
                     let render = buffer.render(PREVIEW_VIEW, body.width, body.height, focused);
                     let line = buffer.view(PREVIEW_VIEW).cursor().0;
-                    self.viewport.scroll = render.scroll;
                     self.viewport.horizontal_scroll = buffer.view(PREVIEW_VIEW).horizontal_scroll();
-                    self.viewport.hit_positions = render.hit_positions;
-                    self.cursor = render.cursor.and_then(|(x, y)| {
-                        Some((
-                            u16::try_from(body.x + usize::from(x)).ok()?,
-                            u16::try_from(body.y + usize::from(y)).ok()?,
-                        ))
-                    });
-                    for (i, mut row) in render.rows.into_iter().enumerate() {
-                        let number = render.scroll + i + 1;
+                    let scroll = render.scroll;
+                    let text_rows = self.apply_text_render(body, render);
+                    for (i, mut row) in text_rows.into_iter().enumerate() {
+                        let number = scroll + i + 1;
                         if gutter > 0 {
                             row.spans.insert(
                                 0,
                                 span(
-                                    fit(
-                                        &format!("{number:>digits$} ", digits = gutter - 1),
-                                        gutter,
-                                    ),
+                                    line_number_text(number, gutter),
                                     if focused && line + 1 == number {
                                         "linenr.current"
                                     } else {
@@ -542,28 +614,13 @@ impl Pane {
                 rows.extend(item_rows(items, columns, &self.viewport, &selected, None));
             }
             Content::Diff(diff) => {
-                let body = PreviewArea {
-                    x: area.x,
-                    y: area.y + rows.len(),
-                    width: area.width,
-                    height,
-                };
                 let text = if self.interactive {
-                    diff.render_text(body, &mut self.viewport, focused, options)
+                    diff.render_text(area, &mut self.viewport, focused, options)
                 } else {
                     None
                 };
                 if let Some((body, render)) = text {
-                    self.text_body = Some(body);
-                    self.viewport.scroll = render.scroll;
-                    self.viewport.hit_positions = render.hit_positions;
-                    self.cursor = render.cursor.and_then(|(x, y)| {
-                        Some((
-                            u16::try_from(body.x + usize::from(x)).ok()?,
-                            u16::try_from(body.y + usize::from(y)).ok()?,
-                        ))
-                    });
-                    rows.extend(render.rows);
+                    rows.extend(self.apply_text_render(body, render));
                 } else {
                     rows.extend(diff.render(
                         &mut self.viewport,
@@ -575,65 +632,6 @@ impl Pane {
                 }
             }
         }
-        rows.resize_with(area.height - status_height, FrameRow::default);
-        if status_height > 0 {
-            use zess_plugin::{StatusContent, StatusContext, StatusPosition};
-            let (mode, content) = match &self.content {
-                Content::Text { buffer, .. } => {
-                    let view = buffer.view(PREVIEW_VIEW);
-                    let (line, column) = view.cursor();
-                    (
-                        view.mode(),
-                        StatusContent::Text {
-                            position: StatusPosition {
-                                row: line + 1,
-                                column: column + 1,
-                            },
-                            selection_count: view.selection_count(),
-                            encoding: "UTF-8".into(),
-                        },
-                    )
-                }
-                Content::Diff(diff) => diff.status(),
-                Content::Rows {
-                    rows,
-                    items: Some(items),
-                    ..
-                } => (
-                    if items.selecting { "select" } else { "normal" },
-                    StatusContent::Items {
-                        selection_count: if rows.is_empty() {
-                            0
-                        } else {
-                            items.primary.abs_diff(items.anchor) + 1
-                        },
-                        primary: rows.get(items.primary).map(|row| row.id.clone()),
-                        item_count: rows.len(),
-                    },
-                ),
-                Content::Rows { .. } => ("normal", StatusContent::None),
-            };
-            rows.push(FrameRow {
-                spans: statuslines.render(
-                    status_target,
-                    config,
-                    status_name,
-                    StatusContext {
-                        kind: kind.into(),
-                        title: self.path.clone(),
-                        active: focused,
-                        loading,
-                        width: area.width,
-                        mode: Some(mode.into()),
-                        options: options.cloned().unwrap_or_default(),
-                        content,
-                        ..StatusContext::default()
-                    },
-                    None,
-                ),
-            });
-        }
-        rows
     }
 }
 
@@ -651,6 +649,27 @@ enum PreviewPublication {
         expires_at: Instant,
         pending_layout: Option<PendingPreviewLayout>,
     },
+}
+
+impl PreviewPublication {
+    fn stale_layout_for_frame(
+        &self,
+        statuslines: &mut Statuslines,
+    ) -> (bool, Option<&PendingPreviewLayout>) {
+        match self {
+            Self::Stale {
+                expires_at,
+                pending_layout,
+            } => {
+                let now = statuslines.frame_time();
+                if now < *expires_at {
+                    statuslines.wake_at(*expires_at);
+                }
+                (now >= *expires_at, pending_layout.as_ref())
+            }
+            _ => (false, None),
+        }
+    }
 }
 
 pub(super) struct Previews {
@@ -680,6 +699,15 @@ impl Default for Previews {
 }
 
 impl Previews {
+    fn show_group_loading(&self, statuslines: &mut Statuslines, subscription: u64) -> bool {
+        let pending = !matches!(self.publication, PreviewPublication::Ready)
+            || self.panes.iter().any(|pane| pane.loading);
+        statuslines.show_loading(
+            &Target::PreviewGroup(subscription),
+            pending.then_some(LoadingScope::Preview),
+        )
+    }
+
     pub(super) fn split(&self) -> anyhow::Result<Self> {
         Ok(Self {
             panes: self
@@ -1309,66 +1337,85 @@ pub(super) fn tab_label(tab: &zess_ui::DisplayTab) -> String {
     }
 }
 
-pub(super) fn render(
+fn render_pending_preview(
     frame: &mut Frame,
-    page: &mut Page,
+    area: PreviewArea,
+    header: &str,
+    kind: &str,
     config: Option<&StatusConfig>,
-    statuslines: &mut Statuslines,
-    subscription: Option<u64>,
-    focused: bool,
-    mut documents: Option<&mut Documents>,
+    loading: bool,
 ) {
-    let item_area = page.item_rows(frame.height);
-    let filter_indicator = page.filter_pending().then_some("Filtering…");
-    let git_preview = page.is_git();
-    let local_outline = page.has_local_outline();
-    let live_diff_visible = page.live_diff_visible();
-    let generation = page.generation();
-    let Page {
-        position,
-        display,
-        columns,
-        item_count,
-        identity,
-        options,
-        previews,
-        modified,
-        jump,
-        live_diff,
-        ..
-    } = page;
-    let kind = position.source.kind.as_str();
-    let options = if identity.is_none() {
-        config
-            .and_then(|config| config.view_options.get(kind))
-            .unwrap_or(options)
-    } else {
-        options
-    };
-    let selection = &position.selection;
-    let available = PreviewArea {
-        x: 0,
-        y: 0,
-        width: frame.width.into(),
-        height: usize::from(frame.height.saturating_sub(1)),
-    };
-    frame.rows = vec![FrameRow::default(); available.height];
-    frame.cursor = None;
-    let (main, preview) = if previews.panes.is_empty() {
-        (available, None)
-    } else {
-        let (main, preview) = available.split_preview();
-        (main, Some(preview))
-    };
-    if main.width != 0 && main.height != 0 {
+    let mut rows = Vec::new();
+    let options = config.and_then(|config| config.view_options.get(kind));
+    if !header.is_empty() {
+        rows.push(row(fit(header, area.width), header_style(options)));
+    }
+    if loading {
+        let text = loading_text(config, options);
+        if !text.is_empty() {
+            rows.push(row(fit(text, area.width), "comment"));
+        }
+    }
+    rows.resize_with(area.height, FrameRow::default);
+    put_rows(frame, area, rows);
+}
+
+impl super::live_diff::Editor {
+    fn render_preview(
+        &mut self,
+        frame: &mut Frame,
+        area: PreviewArea,
+        focused: bool,
+        documents: &mut Documents,
+        config: Option<&StatusConfig>,
+        statuslines: &mut Statuslines,
+    ) {
+        let loading = statuslines.show_document_loading(
+            self.pane,
+            documents.is_waiting_for_document(self.pane.buffer_id),
+        );
+        let loading = if loading {
+            let options = config.and_then(|config| config.view_options.get("diff"));
+            loading_text(config, options)
+        } else {
+            ""
+        };
+        self.render(frame, area, focused, documents, loading);
+    }
+}
+
+impl Page {
+    fn view_options<'a>(&'a self, config: Option<&'a StatusConfig>) -> &'a Value {
+        if self.identity.is_none() {
+            config
+                .and_then(|config| config.view_options.get(self.position.source.kind.as_str()))
+                .unwrap_or(&self.options)
+        } else {
+            &self.options
+        }
+    }
+
+    fn render_items(
+        &self,
+        frame: &mut Frame,
+        main: PreviewArea,
+        config: Option<&StatusConfig>,
+        statuslines: &mut Statuslines,
+        focused: bool,
+    ) {
+        if main.width == 0 || main.height == 0 {
+            return;
+        }
+        let display = &self.display;
+        let position = &self.position;
+        let options = self.view_options(config);
+        let selection = &position.selection;
+        let item_area = self.item_rows(frame.height);
+        let filter_indicator = self.filter_pending().then_some("Filtering…");
         let inset = display.right_inset.min(main.width.saturating_sub(1));
         let width = main.width - inset;
         let mut rows = Vec::new();
-        let status_name = options
-            .get("statusline")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
-        let status = !status_name.is_empty();
+        let status = !statusline_name(Some(options)).is_empty();
         let mut labels: Vec<_> = display.tabs.iter().map(tab_label).collect();
         if let Some(indicator) = filter_indicator
             && !status
@@ -1391,219 +1438,264 @@ pub(super) fn render(
             height: item_area.len(),
             ..PreviewViewport::default()
         };
-        let selected = if previews.focused {
+        let selected = if self.previews.focused {
             &[][..]
         } else {
             &selection.selected
         };
         rows.extend(item_rows(
             &display.rows,
-            columns,
+            &self.columns,
             &viewport,
             selected,
-            jump.as_ref(),
+            self.jump.as_ref(),
         ));
         rows.resize_with(main.height - usize::from(status), FrameRow::default);
         if status {
-            let git = &display.status["git"];
-            let writing = display.loading
-                && (git["write_command"].is_string() || git["write_epoch"].is_u64());
-            let pending = if writing {
-                None
-            } else if identity.is_none() && !local_outline {
-                Some(LoadingScope::View(generation))
-            } else if display.loading {
-                Some(
-                    git["query_id"]
-                        .as_u64()
-                        .map_or(LoadingScope::View(generation), |query| {
-                            LoadingScope::GitQuery { generation, query }
-                        }),
-                )
-            } else {
-                None
-            };
-            let status_target = subscription
-                .map(Target::Page)
-                .or_else(|| local_outline.then_some(Target::LocalPage(position.page_id)));
-            let loading = status_target.as_ref().map_or(display.loading, |target| {
-                statuslines.show_loading(target, pending) || writing
-            });
-            let active = focused && !previews.focused;
-            let title = if display.title.is_empty() {
-                kind
-            } else {
-                &display.title
-            };
-            let status_identity = identity
-                .as_ref()
-                .map(|identity| (identity.view_id, identity.buffer_id))
-                .or_else(|| {
-                    let buffer = position.source_buffer?;
-                    local_outline.then_some((position.page_id.sequence, buffer))
-                });
-            let mut spans = if let (Some((view_id, buffer_id)), Some(status_target), Some(config)) =
-                (status_identity, status_target, config)
-            {
-                let context = StatusContext {
-                    kind: kind.into(),
-                    title: title.into(),
-                    active,
-                    modified: *modified,
-                    loading,
-                    view_id,
-                    buffer_id,
-                    width: main.width,
-                    right_inset: inset,
-                    mode: Some(page.identities.mode_name(position.mode).to_string()),
-                    options: options.clone(),
-                    plugin_status: display.status.clone(),
-                    plugin_status_data: display.status_data.clone(),
-                    content: StatusContent::Items {
-                        selection_count: selection.selected.len(),
-                        primary: selection.primary.clone(),
-                        item_count: *item_count,
-                    },
-                };
-                statuslines.render(status_target, Some(config), status_name, context, None)
-            } else {
-                Vec::new()
-            };
-            if let Some(indicator) = filter_indicator {
-                let style = if active { "status" } else { "status.inactive" };
-                spans = vec![span(fit(indicator, main.width), style)];
-            } else if spans.is_empty() {
-                let style = if active { "status" } else { "status.inactive" };
-                let indicator = if loading && (identity.is_none() || config.is_none()) {
-                    loading_text(config, Some(options))
-                } else {
-                    ""
-                };
-                spans.push(span(
-                    fit(&format!(" {title}{indicator}"), main.width),
-                    style,
-                ));
-            }
-            rows.push(FrameRow { spans });
+            rows.push(self.render_item_status(
+                main.width,
+                inset,
+                config,
+                statuslines,
+                options,
+                focused,
+            ));
         }
         put_rows(frame, main, rows);
     }
-    previews.area = preview;
-    if let (Some(area), Some(subscription)) = (preview, subscription) {
-        let now = statuslines.frame_time();
-        let (expired, pending_layout) = match &previews.publication {
-            PreviewPublication::Stale {
-                expires_at,
-                pending_layout,
-            } => {
-                if now < *expires_at {
-                    statuslines.wake_at(*expires_at);
-                }
-                (now >= *expires_at, pending_layout.as_ref())
-            }
-            _ => (false, None),
-        };
-        let group_loading = git_preview.then(|| {
-            let pending = !matches!(previews.publication, PreviewPublication::Ready)
-                || previews.panes.iter().any(|pane| pane.loading);
-            statuslines.show_loading(
-                &Target::PreviewGroup(subscription),
-                pending.then_some(LoadingScope::Preview),
+
+    fn render_item_status(
+        &self,
+        width: usize,
+        inset: usize,
+        config: Option<&StatusConfig>,
+        statuslines: &mut Statuslines,
+        options: &Value,
+        focused: bool,
+    ) -> FrameRow {
+        let position = &self.position;
+        let selection = &position.selection;
+        let kind = position.source.kind.as_str();
+        let local_outline = self.has_local_outline();
+        let generation = self.generation();
+        let filter_indicator = self.filter_pending().then_some("Filtering…");
+        let git = &self.display.status["git"];
+        let writing = self.display.loading
+            && (git["write_command"].is_string() || git["write_epoch"].is_u64());
+        let pending = if writing {
+            None
+        } else if self.identity.is_none() && !local_outline {
+            Some(LoadingScope::View(generation))
+        } else if self.display.loading {
+            Some(
+                git["query_id"]
+                    .as_u64()
+                    .map_or(LoadingScope::View(generation), |query| {
+                        LoadingScope::GitQuery { generation, query }
+                    }),
             )
-        });
+        } else {
+            None
+        };
+        let status_target = self
+            .subscription_id()
+            .map(Target::Page)
+            .or_else(|| local_outline.then_some(Target::LocalPage(position.page_id)));
+        let loading = status_target
+            .as_ref()
+            .map_or(self.display.loading, |target| {
+                statuslines.show_loading(target, pending) || writing
+            });
+        let active = focused && !self.previews.focused;
+        let title = if self.display.title.is_empty() {
+            kind
+        } else {
+            &self.display.title
+        };
+        let status_identity = self
+            .identity
+            .as_ref()
+            .map(|identity| (identity.view_id, identity.buffer_id))
+            .or_else(|| {
+                let buffer = position.source_buffer?;
+                local_outline.then_some((position.page_id.sequence, buffer))
+            });
+        let mut spans = if let (Some((view_id, buffer_id)), Some(status_target), Some(config)) =
+            (status_identity, status_target, config)
+        {
+            let context = StatusContext {
+                kind: kind.into(),
+                title: title.into(),
+                active,
+                modified: self.modified,
+                loading,
+                view_id,
+                buffer_id,
+                width,
+                right_inset: inset,
+                mode: Some(self.identities.mode_name(position.mode).to_string()),
+                options: options.clone(),
+                plugin_status: self.display.status.clone(),
+                plugin_status_data: self.display.status_data.clone(),
+                content: StatusContent::Items {
+                    selection_count: selection.selected.len(),
+                    primary: selection.primary.clone(),
+                    item_count: self.item_count,
+                },
+            };
+            statuslines.render(
+                status_target,
+                Some(config),
+                statusline_name(Some(options)),
+                context,
+                None,
+            )
+        } else {
+            Vec::new()
+        };
+        if let Some(indicator) = filter_indicator {
+            let style = if active { "status" } else { "status.inactive" };
+            spans = vec![span(fit(indicator, width), style)];
+        } else if spans.is_empty() {
+            let style = if active { "status" } else { "status.inactive" };
+            let indicator = if loading && (self.identity.is_none() || config.is_none()) {
+                loading_text(config, Some(options))
+            } else {
+                ""
+            };
+            spans.push(span(fit(&format!(" {title}{indicator}"), width), style));
+        }
+        FrameRow { spans }
+    }
+
+    fn render_previews(
+        &mut self,
+        frame: &mut Frame,
+        preview_area: Option<PreviewArea>,
+        config: Option<&StatusConfig>,
+        statuslines: &mut Statuslines,
+        focused: bool,
+        mut documents: Option<&mut Documents>,
+    ) {
+        self.previews.area = preview_area;
+        let (Some(area), Some(subscription)) = (preview_area, self.subscription_id()) else {
+            return;
+        };
+        let git_preview = self.is_git();
+        let live_diff_visible = self.live_diff_visible();
+        let generation = self.generation();
+        let wrap = self.position.source.kind.as_str() == "files"
+            && self
+                .view_options(config)
+                .get("preview-wrap")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+        let previews = &mut self.previews;
+        let live_diff = &mut self.live_diff;
+        let (expired, pending_layout) = previews.publication.stale_layout_for_frame(statuslines);
+        let group_loading =
+            git_preview.then(|| previews.show_group_loading(statuslines, subscription));
         let (layout, count) = pending_layout
             .map_or((previews.layout, previews.panes.len()), |pending| {
                 (pending.layout, pending.slots.len())
             });
         let areas = layout.rectangles(area, count);
-        let wrap = kind == "files"
-            && options
-                .get("preview-wrap")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
         for (index, area) in areas.into_iter().enumerate() {
             let loading = group_loading.map(|loading| loading && index == 0);
-            let (pane, target_header) = if let Some(pending) = pending_layout {
+            let (preview, target_header) = if let Some(pending) = pending_layout {
                 let (id, header) = &pending.slots[index];
-                let pane = previews
+                let preview = previews
                     .panes
                     .iter_mut()
                     .enumerate()
-                    .find(|(_, pane)| &pane.id == id);
-                (pane, Some(header.as_str()))
+                    .find(|(_, preview)| &preview.id == id);
+                (preview, Some(header.as_str()))
             } else {
                 (Some((index, &mut previews.panes[index])), None)
             };
-            if expired || pane.is_none() {
+            if expired || preview.is_none() {
                 let header = target_header
-                    .or_else(|| pane.as_ref().map(|(_, pane)| pane.header.as_str()))
+                    .or_else(|| preview.as_ref().map(|(_, preview)| preview.header.as_str()))
                     .unwrap_or_default();
-                let mut rows = Vec::new();
-                let kind = pane
+                let kind = preview
                     .as_ref()
-                    .map_or("diff", |(_, pane)| pane.content.view_kind());
-                let options = config.and_then(|config| config.view_options.get(kind));
-                if !header.is_empty() {
-                    rows.push(row(fit(header, area.width), header_style(options)));
-                }
-                if loading == Some(true) {
-                    let text = loading_text(config, options);
-                    if !text.is_empty() {
-                        rows.push(row(fit(text, area.width), "comment"));
-                    }
-                }
-                rows.resize_with(area.height, FrameRow::default);
-                put_rows(frame, area, rows);
+                    .map_or("diff", |(_, preview)| preview.content.view_kind());
+                render_pending_preview(frame, area, header, kind, config, loading == Some(true));
                 continue;
             }
-            let (pane_index, pane) = pane.unwrap();
+            let (pane_index, preview) = preview.unwrap();
             if live_diff_visible
-                && pane.id == DiffSide::Unstaged.as_str()
+                && preview.id == DiffSide::Unstaged.as_str()
                 && let (Some(editor), Some(documents)) =
                     (live_diff.as_mut(), documents.as_deref_mut())
             {
-                pane.area = Some(area);
-                let loading = statuslines.show_document_loading(
-                    editor.pane,
-                    documents.is_waiting_for_document(editor.pane.buffer_id),
-                );
-                let loading = if loading {
-                    let options = config.and_then(|config| config.view_options.get("diff"));
-                    loading_text(config, options)
-                } else {
-                    ""
-                };
-                editor.render(
+                preview.area = Some(area);
+                editor.render_preview(
                     frame,
                     area,
                     focused && previews.focused && previews.active == pane_index,
                     documents,
-                    loading,
+                    config,
+                    statuslines,
                 );
                 continue;
             }
-            let scroll = pane.viewport.scroll;
-            let horizontal_scroll = pane.viewport.horizontal_scroll;
-            let rows = pane.render(
-                area,
-                focused && previews.focused && previews.active == pane_index,
-                wrap,
-                &mut frame.styles,
-                config,
-                statuslines,
+            let scroll = preview.viewport.scroll;
+            let horizontal_scroll = preview.viewport.horizontal_scroll;
+            let focused = focused && previews.focused && previews.active == pane_index;
+            let status_target = Target::Preview {
                 subscription,
-                generation,
-                loading,
-            );
-            if pending_layout.is_some() {
-                pane.viewport.scroll = scroll;
-                pane.viewport.horizontal_scroll = horizontal_scroll;
+                slot: preview.id.clone(),
+            };
+            let loading = loading.unwrap_or_else(|| {
+                area.width != 0
+                    && area.height != 0
+                    && statuslines.show_loading(
+                        &status_target,
+                        preview.loading.then_some(LoadingScope::View(generation)),
+                    )
+            });
+            let (mut rows, status) =
+                preview.render(area, focused, wrap, &mut frame.styles, config, loading);
+            if let Some((name, context)) = status {
+                rows.push(FrameRow {
+                    spans: statuslines.render(status_target, config, name, context, None),
+                });
             }
-            if focused && previews.focused && previews.active == pane_index && pane.cursor.is_some()
-            {
-                frame.cursor = pane.cursor;
+            if pending_layout.is_some() {
+                preview.viewport.scroll = scroll;
+                preview.viewport.horizontal_scroll = horizontal_scroll;
+            }
+            if focused && preview.cursor.is_some() {
+                frame.cursor = preview.cursor;
             }
             put_rows(frame, area, rows);
         }
     }
+}
+
+pub(super) fn render(
+    frame: &mut Frame,
+    page: &mut Page,
+    config: Option<&StatusConfig>,
+    statuslines: &mut Statuslines,
+    focused: bool,
+    documents: Option<&mut Documents>,
+) {
+    let available = PreviewArea {
+        x: 0,
+        y: 0,
+        width: frame.width.into(),
+        height: usize::from(frame.height.saturating_sub(1)),
+    };
+    frame.rows = vec![FrameRow::default(); available.height];
+    frame.cursor = None;
+    let (main, preview) = if page.previews.panes.is_empty() {
+        (available, None)
+    } else {
+        let (main, preview) = available.split_preview();
+        (main, Some(preview))
+    };
+    page.render_items(frame, main, config, statuslines, focused);
+    page.render_previews(frame, preview, config, statuslines, focused, documents);
 }

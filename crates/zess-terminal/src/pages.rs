@@ -9,8 +9,9 @@ use std::{
 use serde_json::{Value, json};
 use zess_git::{DiffSide, IndexSnapshot};
 use zess_plugin::{
-    HostRequest, IdentityRegistry, ItemFilterDomain, ItemNavigation, ItemSelection,
-    ItemSourceRevision, ModeId, Navigation, PageCachePolicy, PageNavigationSource, StatusConfig,
+    BindingCatalog, HostRequest, IdentityRegistry, ItemFilterDomain, ItemNavigation, ItemSelection,
+    ItemSourceRevision, KeyScopeId, ModeId, Navigation, PageCachePolicy, PageNavigationSource,
+    StatusConfig,
 };
 use zess_protocol::{
     ClientMessage, CommandAction, CommandTarget,
@@ -68,6 +69,10 @@ enum PreviewFocus {
     Requested(u64),
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each page owns one row model and keeps the Git projection inline for filtering and rendering."
+)]
 enum PageRows {
     Plugin(FileRows),
     WorkspaceFiles(Box<LocalFiles>),
@@ -98,6 +103,45 @@ impl PageRows {
     }
 }
 
+#[derive(Default)]
+struct RegisterSelection {
+    choosing: bool,
+    selected: Option<char>,
+}
+
+impl RegisterSelection {
+    const fn begin(&mut self) {
+        self.choosing = true;
+    }
+
+    fn feed_key(&mut self, key: &str) -> bool {
+        if !self.choosing {
+            return false;
+        }
+        self.choosing = false;
+        let mut chars = key.chars();
+        self.selected = chars.next().filter(|_| chars.next().is_none());
+        true
+    }
+
+    const fn is_choosing(&self) -> bool {
+        self.choosing
+    }
+
+    const fn selected(&self) -> Option<char> {
+        self.selected
+    }
+
+    const fn take(&mut self) -> Option<char> {
+        self.selected.take()
+    }
+
+    const fn cancel(&mut self) -> bool {
+        self.choosing = false;
+        self.selected.take().is_some()
+    }
+}
+
 struct Page {
     position: PagePosition<ModeId>,
     identities: IdentityRegistry,
@@ -122,8 +166,7 @@ struct Page {
     document_scoped: bool,
     modified: bool,
     jump: Option<zess_ui::ItemJump>,
-    choosing_register: bool,
-    register: Option<char>,
+    register: RegisterSelection,
     dragging: bool,
 }
 
@@ -178,9 +221,8 @@ impl Page {
             document_scoped: true,
             modified: false,
             jump: None,
-            register: None,
+            register: RegisterSelection::default(),
             dragging: false,
-            choosing_register: false,
         }
     }
 
@@ -288,6 +330,17 @@ impl Page {
                 || !self.display.header.is_empty()
                 || (!status && self.filter_pending()));
         usize::from(header)..end
+    }
+
+    fn begin_jump(&mut self, frame_height: u16) {
+        self.jump = zess_ui::ItemJump::new(
+            self.display
+                .rows
+                .iter()
+                .skip(self.position.scroll)
+                .take(self.item_rows(frame_height).len())
+                .map(|row| row.id.as_str()),
+        );
     }
 
     fn choose(&mut self, row: usize, extend: bool, height: usize) -> bool {
@@ -482,6 +535,10 @@ impl Pages {
         true
     }
 
+    #[expect(
+        clippy::similar_names,
+        reason = "page owns the document pane being bound"
+    )]
     pub(crate) fn bind_live_diff(
         &mut self,
         buffer_id: u64,
@@ -568,6 +625,10 @@ impl Pages {
             .cursor_hunk_side(documents)
     }
 
+    #[expect(
+        clippy::similar_names,
+        reason = "page owns the active document pane used to resolve the command target"
+    )]
     pub(crate) fn live_diff_command(
         &mut self,
         name: &str,
@@ -638,8 +699,7 @@ impl Pages {
             }
             page.dragging = false;
             page.jump = None;
-            page.choosing_register = false;
-            let register_cleared = page.register.take().is_some();
+            let register_cleared = page.register.cancel();
             if page.previews.focused_slot() != before.as_deref() {
                 self.focus_changed();
             }
@@ -1057,6 +1117,55 @@ impl Pages {
                 self.identities().intern_mode(name)
             })
         })
+    }
+
+    pub(crate) fn key_context(
+        &self,
+        catalog: Option<&BindingCatalog>,
+        allow_filter_list: bool,
+    ) -> Option<(Vec<KeyScopeId>, ModeId)> {
+        let scope = self.scope()?;
+        let kind = self.kind().unwrap_or(scope);
+        let identities = self.identities();
+        let scope_id = |name: &str| identities.intern_scope(name);
+        let mut scopes = vec![scope_id("global")];
+        match kind {
+            "preview-items" => scopes.extend([
+                scope_id("data"),
+                scope_id("preview-source"),
+                scope_id("preview"),
+            ]),
+            "diff-text" => {
+                scopes.extend([scope_id("text"), scope_id("preview")]);
+                if scope != kind {
+                    scopes.push(scope_id(scope));
+                }
+                scopes.push(scope_id(kind));
+                return Some((scopes, self.mode().unwrap_or(ModeId::NORMAL)));
+            }
+            "diff" | "preview" | "preview-rows" => {
+                if kind == "preview" {
+                    scopes.push(scope_id("text"));
+                }
+                if kind != "diff" {
+                    scopes.push(scope_id("preview-source"));
+                }
+                scopes.push(scope_id("preview"));
+            }
+            _ => {
+                if allow_filter_list && self.filter_target_id(catalog).is_some() {
+                    scopes.push(KeyScopeId::FILTER_LIST);
+                }
+                scopes.push(scope_id("data"));
+            }
+        }
+        if scopes.last().is_none_or(|last| *last != scope_id(kind)) {
+            scopes.push(scope_id(kind));
+        }
+        if scope != kind {
+            scopes.push(scope_id(scope));
+        }
+        Some((scopes, self.mode().unwrap_or(ModeId::NORMAL)))
     }
 
     pub(crate) fn allow_preview_focus(&mut self, kind: &str, event: &str) {
@@ -1499,7 +1608,7 @@ impl Pages {
         let page = self.stack.last()?;
         Some(CommandAction::PagePrompt {
             subscription_id: page.subscription_id()?,
-            input: page.command_input(page.register),
+            input: page.command_input(page.register.selected()),
             purpose: purpose.into(),
             confirmation,
             text: text.into(),
@@ -1511,10 +1620,7 @@ impl Pages {
         let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {
             return false;
         };
-        if page.choosing_register {
-            page.choosing_register = false;
-            let mut chars = key.chars();
-            page.register = chars.next().filter(|_| chars.next().is_none());
+        if page.register.feed_key(key) {
             self.update(ResourceEvent::Register);
             return true;
         }
@@ -1545,6 +1651,95 @@ impl Pages {
             self.open(name, json!({}));
             return true;
         }
+        if self.preview_command(name, count) {
+            return true;
+        }
+        let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {
+            return false;
+        };
+        match name {
+            "data.select-register" => {
+                page.register.begin();
+                true
+            }
+            "data.goto-word" => {
+                page.begin_jump(self.height);
+                true
+            }
+            "q" | "quit" | "git-commit-files.back" => self.close(false),
+            "q!" | "quit!" => self.close(true),
+            "data.escape" | "preview.return" => {
+                if page.previews.leave() {
+                    self.focus_changed();
+                    return true;
+                }
+                if name == "preview.return" {
+                    return true;
+                }
+                if page.position.mode == ModeId::NORMAL
+                    && page.position.selection.selected.len() <= 1
+                {
+                    if matches!(page.rows, PageRows::LocalItems) {
+                        return true;
+                    }
+                    return self.close(false);
+                }
+                page.position.mode = ModeId::NORMAL;
+                let primary = page.position.selection.primary.clone();
+                page.position.selection = ItemSelection {
+                    selected: primary.iter().cloned().collect(),
+                    anchor: primary.clone(),
+                    primary,
+                };
+                self.update(ResourceEvent::ModeChanged);
+                true
+            }
+            "data.select-mode" => {
+                page.position.mode = if page.position.mode == ModeId::SELECT {
+                    ModeId::NORMAL
+                } else {
+                    ModeId::SELECT
+                };
+                page.position
+                    .selection
+                    .anchor
+                    .clone_from(&page.position.selection.primary);
+                self.update(ResourceEvent::ModeChanged);
+                true
+            }
+            "data.keep-primary" => {
+                page.position.selection.selected =
+                    page.position.selection.primary.iter().cloned().collect();
+                page.position
+                    .selection
+                    .anchor
+                    .clone_from(&page.position.selection.primary);
+                page.position.mode = ModeId::NORMAL;
+                self.update(ResourceEvent::ModeChanged);
+                true
+            }
+            "data.select-all" => {
+                page.position.selection.selected = page
+                    .display
+                    .rows
+                    .iter()
+                    .filter(|row| !row.id.is_empty())
+                    .map(|row| row.id.clone())
+                    .collect();
+                self.update(ResourceEvent::Select {
+                    navigation: ItemNavigation::Jump,
+                });
+                true
+            }
+            "data.refresh" => {
+                self.update(ResourceEvent::Refresh);
+                true
+            }
+            _ => self.navigate_items(name, count),
+        }
+    }
+
+    fn preview_command(&mut self, name: &str, count: usize) -> bool {
         if name == "diff.edit-source" && self.request_live_diff(true) {
             return true;
         }
@@ -1563,7 +1758,6 @@ impl Pages {
         let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {
             return false;
         };
-        let height = page.item_rows(self.height).len();
         let focused_slot = page.previews.focused_slot().map(str::to_owned);
         if page.previews.command(name, count) {
             if page.previews.focused_slot() != focused_slot.as_deref() {
@@ -1589,7 +1783,7 @@ impl Pages {
                         error: zess_error::ErrorReport::capture(&error),
                     }),
                 }
-                return true;
+                true
             }
             "diff.search-forward" | "diff.search-backward" => {
                 if page.previews.begin_search(name == "diff.search-forward") {
@@ -1601,7 +1795,7 @@ impl Pages {
                         confirmation: None,
                     });
                 }
-                return true;
+                true
             }
             "diff.search-next" | "diff.search-previous" => {
                 if let Err(error) = page
@@ -1612,130 +1806,58 @@ impl Pages {
                         error: zess_error::ErrorReport::capture(&error),
                     });
                 }
-                return true;
+                true
             }
             "diff.edit-source" | "preview.open-source" => {
-                if page.verifying_file_rows() {
-                    self.effects.push(HostRequest::Message {
-                        text: "wait for Files to finish loading".into(),
-                    });
-                    return true;
-                }
-                let fullscreen = name == "diff.edit-source";
-                let event = match page.previews.source() {
-                    Ok(PreviewSource::Commit { commit, path, line }) => {
-                        ResourceEvent::CommitSource {
-                            commit,
-                            path,
-                            line,
-                            fullscreen,
-                        }
-                    }
-                    Ok(PreviewSource::Worktree { path, line }) => ResourceEvent::OpenSource {
-                        path,
-                        line,
-                        fullscreen,
-                    },
-                    Ok(PreviewSource::Directory { path }) => {
-                        self.open("files", json!({"path": path}));
-                        return true;
-                    }
-                    Err(error) => {
-                        self.effects.push(HostRequest::Error {
-                            error: zess_error::ErrorReport::capture(&error),
-                        });
-                        return true;
-                    }
-                };
-                self.update(event);
-                return true;
+                self.open_preview_source(name == "diff.edit-source");
+                true
             }
-            "data.select-register" => {
-                page.choosing_register = true;
-                return true;
-            }
-            "data.goto-word" => {
-                page.jump = zess_ui::ItemJump::new(
-                    page.display
-                        .rows
-                        .iter()
-                        .skip(page.position.scroll)
-                        .take(height)
-                        .map(|r| r.id.as_str()),
-                );
-                return true;
-            }
-            "q" | "quit" | "git-commit-files.back" => return self.close(false),
-            "q!" | "quit!" => return self.close(true),
-            "data.escape" | "preview.return" => {
-                if page.previews.leave() {
-                    self.focus_changed();
-                    return true;
-                }
-                if name == "preview.return" {
-                    return true;
-                }
-                if page.position.mode == ModeId::NORMAL
-                    && page.position.selection.selected.len() <= 1
-                {
-                    if matches!(page.rows, PageRows::LocalItems) {
-                        return true;
-                    }
-                    return self.close(false);
-                }
-                page.position.mode = ModeId::NORMAL;
-                let primary = page.position.selection.primary.clone();
-                page.position.selection = ItemSelection {
-                    selected: primary.iter().cloned().collect(),
-                    anchor: primary.clone(),
-                    primary,
-                };
-                self.update(ResourceEvent::ModeChanged);
-                return true;
-            }
-            "data.select-mode" => {
-                page.position.mode = if page.position.mode == ModeId::SELECT {
-                    ModeId::NORMAL
-                } else {
-                    ModeId::SELECT
-                };
-                page.position
-                    .selection
-                    .anchor
-                    .clone_from(&page.position.selection.primary);
-                self.update(ResourceEvent::ModeChanged);
-                return true;
-            }
-            "data.keep-primary" => {
-                page.position.selection.selected =
-                    page.position.selection.primary.iter().cloned().collect();
-                page.position
-                    .selection
-                    .anchor
-                    .clone_from(&page.position.selection.primary);
-                page.position.mode = ModeId::NORMAL;
-                self.update(ResourceEvent::ModeChanged);
-                return true;
-            }
-            "data.select-all" => {
-                page.position.selection.selected = page
-                    .display
-                    .rows
-                    .iter()
-                    .filter(|row| !row.id.is_empty())
-                    .map(|row| row.id.clone())
-                    .collect();
-                self.update(ResourceEvent::Select {
-                    navigation: ItemNavigation::Jump,
-                });
-                return true;
-            }
-            "data.refresh" => {
-                self.update(ResourceEvent::Refresh);
-                return true;
-            }
-            _ => {}
+            _ => false,
         }
+    }
+
+    fn open_preview_source(&mut self, fullscreen: bool) {
+        let page = self
+            .stack
+            .last()
+            .expect("a ready page should be active when opening its preview source");
+        if page.verifying_file_rows() {
+            self.effects.push(HostRequest::Message {
+                text: "wait for Files to finish loading".into(),
+            });
+            return;
+        }
+        let event = match page.previews.source() {
+            Ok(PreviewSource::Commit { commit, path, line }) => ResourceEvent::CommitSource {
+                commit,
+                path,
+                line,
+                fullscreen,
+            },
+            Ok(PreviewSource::Worktree { path, line }) => ResourceEvent::OpenSource {
+                path,
+                line,
+                fullscreen,
+            },
+            Ok(PreviewSource::Directory { path }) => {
+                self.open("files", json!({"path": path}));
+                return;
+            }
+            Err(error) => {
+                self.effects.push(HostRequest::Error {
+                    error: zess_error::ErrorReport::capture(&error),
+                });
+                return;
+            }
+        };
+        self.update(event);
+    }
+
+    fn navigate_items(&mut self, name: &str, count: usize) -> bool {
+        let Some(page) = self.stack.last_mut() else {
+            return false;
+        };
+        let height = page.item_rows(self.height).len();
         let rows = &page.display.rows;
         let primary = page.position.selection.primary.as_ref();
         let current = rows
@@ -1873,8 +1995,7 @@ impl Pages {
         let height = item_rows.len();
         let register_cleared = if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
             page.jump = None;
-            page.choosing_register = false;
-            page.register.take().is_some()
+            page.register.cancel()
         } else {
             false
         };
@@ -1974,20 +2095,11 @@ impl Pages {
         if !page.ready() {
             return false;
         }
-        let subscription = page.subscription_id();
-        presentation::render(
-            frame,
-            page,
-            config,
-            statuslines,
-            subscription,
-            focused,
-            documents,
-        );
+        presentation::render(frame, page, config, statuslines, focused, documents);
         if focused {
             if let Some(jump) = &page.jump {
                 frame.prompt = jump.prompt();
-            } else if page.choosing_register {
+            } else if page.register.is_choosing() {
                 frame.prompt = "Select register".into();
             }
         }

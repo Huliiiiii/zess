@@ -167,6 +167,10 @@ fn revisiting_a_git_item_displays_both_previews_before_confirmation() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The timeline advances one preview through two selections, expiry, and late updates so the original deadline and replacement can be checked together."
+)]
 fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
     use std::time::Duration;
     use zess_protocol::resource::PageMetadata;

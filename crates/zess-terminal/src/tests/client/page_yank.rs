@@ -99,6 +99,10 @@ fn page_yank_uses_the_register_only_for_the_next_command() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scenario delivers a delayed yank after focus moves and replays its receipt after the register changes so both pastes can reveal any duplicate application."
+)]
 fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_once() {
     use zess_plugin::{HostRequest, ItemSelection, PluginOutput};
     use zess_protocol::{

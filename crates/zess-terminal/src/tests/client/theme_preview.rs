@@ -4,6 +4,10 @@ use zess_ui::{StyleColor, TextStyle, ThemeStyleLayer};
 use super::*;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The render trace follows a session color update through preview cancellation and rejection so both paths can be checked against the latest colors."
+)]
 fn a_theme_preview_uses_the_latest_session_colors_after_cancellation_or_rejection() {
     crossterm::style::force_color_output(true);
     let mut registry = Registry::<()>::default();

@@ -169,7 +169,7 @@ impl Page {
         PageInput {
             generation: self.generation(),
             selection: self.verified_file_selection().clone(),
-            register: self.register,
+            register: self.register.selected(),
             mode: self.identities.mode_name(self.position.mode).to_string(),
             filter: self.position.filter.clone(),
             source_buffer: self.position.source_buffer,

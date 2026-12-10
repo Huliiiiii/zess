@@ -57,6 +57,21 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
 }
 
 #[test]
+fn consuming_a_selected_register_keeps_the_next_selection_pending() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    pages.apply(rows(pages.subscription().unwrap(), 0, &["note.txt"]));
+
+    assert!(pages.command("data.select-register", 1));
+    assert!(pages.feed_key("a"));
+    assert!(pages.command("data.select-register", 1));
+
+    assert_eq!(pages.take_register(), Some('a'));
+    assert!(pages.feed_key("b"));
+    assert_eq!(pages.take_register(), Some('b'));
+}
+
+#[test]
 fn git_recovery_does_not_make_a_document_scoped_outline_reusable_for_another_buffer() {
     use zess_git::{GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate};
     use zess_protocol::resource::PageMetadata;
@@ -429,6 +444,10 @@ fn git_count_publications_keep_each_files_cells_after_a_delta_or_reordered_snaps
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The render sequence keeps one page across initial load, refresh, and staging to compare when each indicator appears and what remains visible."
+)]
 fn git_status_delays_queries_and_shows_writes_immediately() {
     use std::time::{Duration, Instant};
     use zess_git::{
@@ -841,69 +860,89 @@ fn render_preview(pages: &mut Pages) -> Frame {
     frame
 }
 
+fn filterable_page(kind: &str, names: &[&str]) -> Pages {
+    let mut pages = Pages::default();
+    pages.resize(80, 24);
+    pages.open(kind, Value::Null);
+    pages.apply(rows(pages.subscription().unwrap(), 0, names));
+    pages.take_requests();
+    pages
+}
+
+fn request_filter(pages: &mut Pages, text: Option<&str>) -> u64 {
+    let filter = text.map(|text| PageFilter {
+        kind: FilterKind::Plain,
+        text: text.into(),
+    });
+    pages.filter(filter.as_ref());
+    let requests = pages.take_requests();
+    let [
+        ClientMessage::Resource {
+            request:
+                ResourceRequest::Update {
+                    subscription_id,
+                    event: ResourceEvent::FilterChanged,
+                    input,
+                },
+        },
+    ] = requests.as_slice()
+    else {
+        panic!(
+            "{:?} should send a filter update on its subscription",
+            pages.scope()
+        );
+    };
+    assert_eq!(Some(*subscription_id), pages.subscription());
+    assert_eq!(input.filter, filter);
+    input.generation
+}
+
+fn assert_filter_projection(
+    pages: &mut Pages,
+    primary: Option<&str>,
+    visible: &[&str],
+    hidden: &[&str],
+    pending: bool,
+) {
+    let snapshot = pages.snapshot();
+    assert_eq!(snapshot.stack[0].selection.primary.as_deref(), primary);
+    let rendered = render_preview(pages)
+        .rows
+        .into_iter()
+        .flat_map(|row| row.spans)
+        .map(|span| span.text)
+        .collect::<String>();
+    for &name in visible {
+        assert!(
+            rendered.contains(name),
+            "{:?} should show {name}",
+            pages.scope()
+        );
+    }
+    for &name in hidden {
+        assert!(
+            !rendered.contains(name),
+            "{:?} should hide {name}",
+            pages.scope()
+        );
+    }
+    assert_eq!(
+        rendered.contains("Filtering…"),
+        pending,
+        "{:?}",
+        pages.scope()
+    );
+}
+
 #[test]
 fn a_list_keeps_its_previous_rows_with_filtering_visible_until_the_current_filter_settles() {
     for kind in ["files", "git", "git-sidebar"] {
-        let mut pages = Pages::default();
-        pages.resize(80, 24);
-        pages.open(kind, Value::Null);
+        let original = ["original.txt", "older.txt", "current.txt"];
+        let mut pages = filterable_page(kind, &original);
         let id = pages.subscription().unwrap();
-        pages.apply(rows(id, 0, &["original.txt", "older.txt", "current.txt"]));
-        pages.take_requests();
-
-        let request_filter = |pages: &mut Pages, text: Option<&str>| {
-            let filter = text.map(|text| PageFilter {
-                kind: FilterKind::Plain,
-                text: text.into(),
-            });
-            pages.filter(filter.as_ref());
-            let requests = pages.take_requests();
-            let [
-                ClientMessage::Resource {
-                    request:
-                        ResourceRequest::Update {
-                            subscription_id,
-                            event: ResourceEvent::FilterChanged,
-                            input,
-                        },
-                },
-            ] = requests.as_slice()
-            else {
-                panic!("{kind} should send a filter update on its subscription");
-            };
-            assert_eq!(*subscription_id, id);
-            assert_eq!(input.filter, filter);
-            input.generation
-        };
-        let assert_projection =
-            |pages: &mut Pages, primary: Option<&str>, visible: &[&str], hidden: &str, pending| {
-                let snapshot = pages.snapshot();
-                assert_eq!(
-                    snapshot.stack[0].selection.primary.as_deref(),
-                    primary,
-                    "{kind} selection"
-                );
-                let rendered = render_preview(pages)
-                    .rows
-                    .into_iter()
-                    .flat_map(|row| row.spans)
-                    .map(|span| span.text)
-                    .collect::<String>();
-                for &name in visible {
-                    assert!(rendered.contains(name), "{kind} should show {name}");
-                }
-                assert!(!rendered.contains(hidden), "{kind} should hide {hidden}");
-                assert_eq!(rendered.contains("Filtering…"), pending, "{kind}");
-            };
 
         let older = request_filter(&mut pages, Some("older"));
-        assert_projection(
-            &mut pages,
-            Some("original.txt"),
-            &["original.txt", "older.txt", "current.txt"],
-            "partial.txt",
-            true,
-        );
+        assert_filter_projection(&mut pages, Some("original.txt"), &original, &[], true);
         let current = request_filter(&mut pages, Some("current"));
         pages.apply(rows(id, older, &["older.txt"]));
         let mut partial = rows(id, current, &["current.txt"]);
@@ -919,13 +958,7 @@ fn a_list_keeps_its_previous_rows_with_filtering_visible_until_the_current_filte
             data: Some(std::mem::take(&mut display.rows)),
         });
         pages.apply(partial);
-        assert_projection(
-            &mut pages,
-            Some("original.txt"),
-            &["original.txt", "older.txt", "current.txt"],
-            "partial.txt",
-            true,
-        );
+        assert_filter_projection(&mut pages, Some("original.txt"), &original, &[], true);
         pages.update(ResourceEvent::ModeChanged);
         pages.update(ResourceEvent::Register);
         let requests = pages.take_requests();
@@ -953,11 +986,11 @@ fn a_list_keeps_its_previous_rows_with_filtering_visible_until_the_current_filte
         assert!(input.generation > current);
         assert_eq!(register.generation, input.generation);
         pages.apply(rows(id, current, &["superseded.txt"]));
-        assert_projection(
+        assert_filter_projection(
             &mut pages,
             Some("original.txt"),
-            &["original.txt", "older.txt", "current.txt"],
-            "superseded.txt",
+            &original,
+            &["superseded.txt"],
             true,
         );
 
@@ -966,30 +999,51 @@ fn a_list_keeps_its_previous_rows_with_filtering_visible_until_the_current_filte
         complete.cache.rows = Some(zess_protocol::resource::CachedRows { entry, data: None });
         pages.apply(complete);
         pages.apply(rows(id, older, &["older.txt"]));
-        assert_projection(
+        assert_filter_projection(
             &mut pages,
             Some("current.txt"),
             &["current.txt"],
-            "older.txt",
+            &["original.txt", "older.txt"],
             false,
         );
+    }
+}
 
+#[test]
+fn a_settled_empty_filter_clears_the_previous_rows_and_selection() {
+    for kind in ["files", "git", "git-sidebar"] {
+        let mut pages = filterable_page(kind, &["current.txt"]);
+        let id = pages.subscription().unwrap();
         let empty = request_filter(&mut pages, Some("missing"));
         pages.apply(rows(id, empty, &[]));
-        assert_projection(&mut pages, None, &[], "current.txt", false);
+        assert_filter_projection(&mut pages, None, &[], &["current.txt"], false);
+    }
+}
 
+#[test]
+fn cancelling_the_filter_ignores_a_late_draft_result() {
+    for kind in ["files", "git", "git-sidebar"] {
+        let mut pages = filterable_page(kind, &["original.txt", "old.txt"]);
+        let id = pages.subscription().unwrap();
         let draft = request_filter(&mut pages, Some("draft"));
         let restored = request_filter(&mut pages, None);
         pages.apply(rows(id, restored, &["original.txt", "new.txt"]));
         pages.apply(rows(id, draft, &["draft.txt"]));
-        assert_projection(
+        assert_filter_projection(
             &mut pages,
             Some("original.txt"),
             &["original.txt", "new.txt"],
-            "draft.txt",
+            &["old.txt", "draft.txt"],
             false,
         );
+    }
+}
 
+#[test]
+fn a_failed_filter_keeps_the_previous_rows_and_reports_an_error() {
+    for kind in ["files", "git", "git-sidebar"] {
+        let mut pages = filterable_page(kind, &["original.txt", "new.txt"]);
+        let id = pages.subscription().unwrap();
         let failing = request_filter(&mut pages, Some("failure"));
         let mut failed = rows(id, failing, &[]);
         failed.output = PluginOutput {
@@ -1003,11 +1057,11 @@ fn a_list_keeps_its_previous_rows_with_filtering_visible_until_the_current_filte
             publication.requests.as_slice(),
             [HostRequest::Error { .. }]
         ));
-        assert_projection(
+        assert_filter_projection(
             &mut pages,
             Some("original.txt"),
             &["original.txt", "new.txt"],
-            "failure",
+            &[],
             false,
         );
     }

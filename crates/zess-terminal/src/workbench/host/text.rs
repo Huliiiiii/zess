@@ -75,6 +75,10 @@ fn append(row: &mut FrameRow, text: &str, style: &str, base_style: Option<&str>)
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The grapheme pass tracks source positions through clipping and wrapping so highlights, selection, and the cursor land on the rendered cells."
+)]
 pub(super) fn render(
     lines: &[VisibleTextLine],
     viewport: &TextViewport<'_>,

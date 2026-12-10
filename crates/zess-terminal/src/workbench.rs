@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -50,6 +53,10 @@ use presentation::DocumentHits;
 #[cfg(test)]
 mod tests;
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The workbench emits short-lived batches of effects with commands stored inline until the client loop submits them."
+)]
 pub(super) enum Effect {
     Command(CommandAction),
     ReloadDocument {
@@ -312,6 +319,10 @@ impl Workbench {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The scope precedence is visible in one place, from drafts and focused Git surfaces to the active document and host fallback."
+    )]
     fn key_context(&self, state: &SessionSnapshot) -> (Vec<KeyScopeId>, ModeId) {
         let identities = self.pages.identities();
         let scope_id = |name: &str| identities.intern_scope(name);
@@ -363,43 +374,11 @@ impl Workbench {
                     .map_or(ModeId::NORMAL, mode_id),
             );
         }
-        if let Some(scope) = self.pages.scope() {
-            let kind = self.pages.kind().unwrap_or(scope);
-            let mut scopes = vec![scope_id("global")];
-            if kind == "preview-items" {
-                scopes.extend([
-                    scope_id("data"),
-                    scope_id("preview-source"),
-                    scope_id("preview"),
-                ]);
-            } else if kind == "diff-text" {
-                scopes.extend([scope_id("text"), scope_id("preview")]);
-                if scope != kind {
-                    scopes.push(scope_id(scope));
-                }
-                scopes.push(scope_id(kind));
-                return (scopes, self.pages.mode().unwrap_or(ModeId::NORMAL));
-            } else if matches!(kind, "diff" | "preview" | "preview-rows") {
-                if kind == "preview" {
-                    scopes.push(scope_id("text"));
-                }
-                if kind != "diff" {
-                    scopes.push(scope_id("preview-source"));
-                }
-                scopes.push(scope_id("preview"));
-            } else {
-                if self.focused_filter_list().is_some() {
-                    scopes.push(KeyScopeId::FILTER_LIST);
-                }
-                scopes.push(scope_id("data"));
-            }
-            if scopes.last().is_none_or(|last| *last != scope_id(kind)) {
-                scopes.push(scope_id(kind));
-            }
-            if scope != kind {
-                scopes.push(scope_id(scope));
-            }
-            return (scopes, self.pages.mode().unwrap_or(ModeId::NORMAL));
+        if let Some(context) = self
+            .pages
+            .key_context(self.editor.catalog(), !self.editor.help_focused())
+        {
+            return context;
         }
         if let Some(pane) = self.active_document(state) {
             let mut scopes = state
@@ -1937,6 +1916,10 @@ impl Workbench {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The dispatch resolves layer, page, and comparison commands before routing native actions using the focused pane and document."
+    )]
     fn native(
         &mut self,
         name: &str,
@@ -1995,33 +1978,7 @@ impl Workbench {
             return Ok(());
         }
         if let Some(direction) = DiagnosticDirection::from_command(name) {
-            let current = doc.filter(|pane| {
-                self.draft.is_none()
-                    && self.active_git_baseline().is_none()
-                    && !self.documents.is_reloading(pane.buffer_id)
-                    && self
-                        .documents
-                        .text(pane.buffer_id)
-                        .is_some_and(|text| !text.readonly())
-            });
-            let diagnostics = current.and_then(|pane| {
-                let version = self.documents.synchronized_version(pane.buffer_id)?;
-                let diagnostics = state
-                    .buffers
-                    .iter()
-                    .find(|buffer| buffer.id == pane.buffer_id)?
-                    .diagnostics
-                    .as_ref()?;
-                (diagnostics.version == version).then_some((pane, &diagnostics.ranges))
-            });
-            if let Some((pane, ranges)) = diagnostics {
-                self.documents.edit(pane.buffer_id, pane.view_id, |text| {
-                    text.goto_diagnostic(pane.view_id, direction, ranges);
-                    Ok(TextEffect::default())
-                })?;
-            } else {
-                self.cancel_active_command(state);
-            }
+            self.goto_diagnostic(direction, doc, state)?;
             return Ok(());
         }
         if let Some(pane) = doc
@@ -2038,36 +1995,9 @@ impl Workbench {
         {
             return Ok(());
         }
-        let page = self.pages.scope().is_some() && !self.git_sidebar_focused();
-        if page {
-            if let Some(digit) = page_count_digit(name) {
-                self.page_count.push(digit);
-                return Ok(());
-            }
-            let count = std::mem::take(&mut self.page_count).value().unwrap_or(1);
-            if self.pages.kind() == Some("diff-text")
-                && TextCommand::parse(name).is_some()
-                && let Some((text, _)) = self.pages.preview_text()
-            {
-                text.set_registers(self.documents.registers());
-            }
-            if let Some(result) = self.pages.text_command(name, count) {
-                self.text_effect(
-                    TextTarget::Preview(self.pages.subscription().unwrap()),
-                    result?,
-                    effects,
-                );
-                return Ok(());
-            }
-            if self.pages.command(name, count) {
-                if matches!(name, "q" | "q!" | "quit" | "quit!")
-                    && self.pages.is_empty()
-                    && let Some(pane) = self.active_pane()
-                {
-                    self.close_pane(pane.view_id);
-                }
-                return Ok(());
-            }
+        let page_focused = self.pages.scope().is_some() && !self.git_sidebar_focused();
+        if page_focused && self.focused_page_command(name, effects)? {
+            return Ok(());
         }
         let arg = argument
             .get("argument")
@@ -2153,7 +2083,7 @@ impl Workbench {
             "quit" | "quit!" if doc.is_some() => {
                 self.close_document(doc.unwrap(), name == "quit!", state, effects);
             }
-            "vsplit" | "hsplit" if doc.is_some() || page => {
+            "vsplit" | "hsplit" if doc.is_some() || page_focused => {
                 ensure!(
                     self.page_document.is_none() && self.draft.is_none(),
                     "close the layer before splitting"
@@ -2169,7 +2099,7 @@ impl Workbench {
                 self.split_pane(axis, state)?;
             }
             "focus-next" | "focus-left" | "focus-right" | "focus-up" | "focus-down"
-                if self.panes.is_some() && (doc.is_some() || page) =>
+                if self.panes.is_some() && (doc.is_some() || page_focused) =>
             {
                 if self.page_document.is_none() && self.draft.is_none() && self.prompt.is_none() {
                     self.focus_pane_by_command(name);
@@ -2251,6 +2181,74 @@ impl Workbench {
             }
         }
         Ok(())
+    }
+
+    fn goto_diagnostic(
+        &mut self,
+        direction: DiagnosticDirection,
+        doc: Option<DocumentPane>,
+        state: &SessionSnapshot,
+    ) -> Result<()> {
+        let current = doc.filter(|pane| {
+            self.draft.is_none()
+                && self.active_git_baseline().is_none()
+                && !self.documents.is_reloading(pane.buffer_id)
+                && self
+                    .documents
+                    .text(pane.buffer_id)
+                    .is_some_and(|text| !text.readonly())
+        });
+        let diagnostics = current.and_then(|pane| {
+            let version = self.documents.synchronized_version(pane.buffer_id)?;
+            let diagnostics = state
+                .buffers
+                .iter()
+                .find(|buffer| buffer.id == pane.buffer_id)?
+                .diagnostics
+                .as_ref()?;
+            (diagnostics.version == version).then_some((pane, &diagnostics.ranges))
+        });
+        if let Some((pane, ranges)) = diagnostics {
+            self.documents.edit(pane.buffer_id, pane.view_id, |text| {
+                text.goto_diagnostic(pane.view_id, direction, ranges);
+                Ok(TextEffect::default())
+            })?;
+        } else {
+            self.cancel_active_command(state);
+        }
+        Ok(())
+    }
+
+    fn focused_page_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
+        if let Some(digit) = page_count_digit(name) {
+            self.page_count.push(digit);
+            return Ok(true);
+        }
+        let count = std::mem::take(&mut self.page_count).value().unwrap_or(1);
+        if self.pages.kind() == Some("diff-text")
+            && TextCommand::parse(name).is_some()
+            && let Some((text, _)) = self.pages.preview_text()
+        {
+            text.set_registers(self.documents.registers());
+        }
+        if let Some(result) = self.pages.text_command(name, count) {
+            self.text_effect(
+                TextTarget::Preview(self.pages.subscription().unwrap()),
+                result?,
+                effects,
+            );
+            return Ok(true);
+        }
+        if self.pages.command(name, count) {
+            if matches!(name, "q" | "q!" | "quit" | "quit!")
+                && self.pages.is_empty()
+                && let Some(pane) = self.active_pane()
+            {
+                self.close_pane(pane.view_id);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn command(
@@ -2368,53 +2366,8 @@ impl Workbench {
             return Ok(effects);
         }
         let editor_focused = self.editor.help_focused() || self.editor.prompt_active();
-        if !editor_focused {
-            if self.layer_pending(key, &mut effects)? {
-                return Ok(effects);
-            }
-            if let Some((text, pane)) = self.active_git_baseline_mut()
-                && text.has_pending_input(BASELINE_VIEW)
-            {
-                let effect = text.input_text(BASELINE_VIEW, key)?;
-                self.text_effect(TextTarget::GitBaseline(pane), effect, &mut effects);
-                return Ok(effects);
-            }
-            if self.active_git_baseline().is_none()
-                && let Some(pane) = self.active_document(state)
-                && self
-                    .documents
-                    .has_pending_input(pane.buffer_id, pane.view_id)
-            {
-                let effect = self.documents.input(pane.buffer_id, pane.view_id, key)?;
-                self.text_effect(pane, effect, &mut effects);
-                return Ok(effects);
-            }
-            if self.pages.live_document().is_none()
-                && self
-                    .pages
-                    .preview_text()
-                    .is_some_and(|(text, id)| text.has_pending_input(id))
-                && let Some(effect) = self.pages.text_input(key)
-            {
-                self.text_effect(
-                    TextTarget::Preview(self.pages.subscription().unwrap()),
-                    effect?,
-                    &mut effects,
-                );
-                return Ok(effects);
-            }
-            let sidebar_focused = self.git_sidebar_focused();
-            let pages = self.focused_pages_mut();
-            let previous = sidebar_focused
-                .then(|| pages.primary_item().map(str::to_owned))
-                .flatten();
-            if pages.feed_key(key) {
-                if sidebar_focused && previous.as_deref() != pages.primary_item() {
-                    self.jump_git_project(state);
-                }
-                self.page_effects(state, &mut effects)?;
-                return Ok(effects);
-            }
+        if !editor_focused && self.apply_pending_key(key, state, &mut effects)? {
+            return Ok(effects);
         }
         let (mut scopes, mode) = self.key_context(state);
         if !editor_focused
@@ -2468,52 +2421,11 @@ impl Workbench {
                 self.command(name, argument, state, &mut effects)?;
             }
             ClientInput::Unbound => {
-                if self.layer_input(key, &mut effects)? {
+                if self
+                    .apply_unbound_key(key, mode, state, &mut effects)?
+                    .is_break()
+                {
                     return Ok(effects);
-                }
-                if let Some((text, _)) = self.active_git_baseline_mut() {
-                    if let Some(digit) = key.parse::<u8>().ok().filter(|n| *n < 10) {
-                        text.push_command_count(BASELINE_VIEW, digit);
-                    } else {
-                        text.cancel_pending_command(BASELINE_VIEW);
-                    }
-                } else if let Some(pane) = self.active_document(state) {
-                    if self.documents.is_reloading(pane.buffer_id) {
-                        return Ok(effects);
-                    }
-                    if matches!(mode, ModeId::NORMAL | ModeId::SELECT)
-                        && let Some(digit) = key.parse::<u8>().ok().filter(|n| *n < 10)
-                    {
-                        self.documents.edit(pane.buffer_id, pane.view_id, |b| {
-                            b.push_command_count(pane.view_id, digit);
-                            Ok(TextEffect::default())
-                        })?;
-                    } else if mode == ModeId::INSERT {
-                        let effect = self.documents.input(pane.buffer_id, pane.view_id, key)?;
-                        self.text_effect(pane, effect, &mut effects);
-                    } else {
-                        self.cancel_active_command(state);
-                    }
-                } else if mode == ModeId::INSERT
-                    && let Some(effect) = self.pages.text_input(key)
-                {
-                    self.text_effect(
-                        TextTarget::Preview(self.pages.subscription().unwrap()),
-                        effect?,
-                        &mut effects,
-                    );
-                } else if state.prompt.is_some() && key.chars().count() == 1 {
-                    self.native(
-                        "prompt.insert-text",
-                        json!({"text":key}),
-                        state,
-                        &mut effects,
-                    )?;
-                } else if self.pages.scope().is_some()
-                    && let Ok(digit) = key.parse::<u8>()
-                    && digit < 10
-                {
-                    self.page_count.push(digit);
                 }
             }
         }
@@ -2527,6 +2439,113 @@ impl Workbench {
         }
         self.page_effects(state, &mut effects)?;
         Ok(effects)
+    }
+
+    fn apply_pending_key(
+        &mut self,
+        key: &str,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool> {
+        if self.layer_pending(key, effects)? {
+            return Ok(true);
+        }
+        if let Some((text, pane)) = self.active_git_baseline_mut()
+            && text.has_pending_input(BASELINE_VIEW)
+        {
+            let effect = text.input_text(BASELINE_VIEW, key)?;
+            self.text_effect(TextTarget::GitBaseline(pane), effect, effects);
+            return Ok(true);
+        }
+        if self.active_git_baseline().is_none()
+            && let Some(pane) = self.active_document(state)
+            && self
+                .documents
+                .has_pending_input(pane.buffer_id, pane.view_id)
+        {
+            let effect = self.documents.input(pane.buffer_id, pane.view_id, key)?;
+            self.text_effect(pane, effect, effects);
+            return Ok(true);
+        }
+        if self.pages.live_document().is_none()
+            && self
+                .pages
+                .preview_text()
+                .is_some_and(|(text, id)| text.has_pending_input(id))
+            && let Some(effect) = self.pages.text_input(key)
+        {
+            self.text_effect(
+                TextTarget::Preview(self.pages.subscription().unwrap()),
+                effect?,
+                effects,
+            );
+            return Ok(true);
+        }
+        let sidebar_focused = self.git_sidebar_focused();
+        let pages = self.focused_pages_mut();
+        let previous = sidebar_focused
+            .then(|| pages.primary_item().map(str::to_owned))
+            .flatten();
+        if pages.feed_key(key) {
+            if sidebar_focused && previous.as_deref() != pages.primary_item() {
+                self.jump_git_project(state);
+            }
+            self.page_effects(state, effects)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn apply_unbound_key(
+        &mut self,
+        key: &str,
+        mode: ModeId,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<ControlFlow<()>> {
+        if self.layer_input(key, effects)? {
+            return Ok(ControlFlow::Break(()));
+        }
+        if let Some((text, _)) = self.active_git_baseline_mut() {
+            if let Some(digit) = key.parse::<u8>().ok().filter(|n| *n < 10) {
+                text.push_command_count(BASELINE_VIEW, digit);
+            } else {
+                text.cancel_pending_command(BASELINE_VIEW);
+            }
+        } else if let Some(pane) = self.active_document(state) {
+            if self.documents.is_reloading(pane.buffer_id) {
+                return Ok(ControlFlow::Break(()));
+            }
+            if matches!(mode, ModeId::NORMAL | ModeId::SELECT)
+                && let Some(digit) = key.parse::<u8>().ok().filter(|n| *n < 10)
+            {
+                self.documents.edit(pane.buffer_id, pane.view_id, |b| {
+                    b.push_command_count(pane.view_id, digit);
+                    Ok(TextEffect::default())
+                })?;
+            } else if mode == ModeId::INSERT {
+                let effect = self.documents.input(pane.buffer_id, pane.view_id, key)?;
+                self.text_effect(pane, effect, effects);
+            } else {
+                self.cancel_active_command(state);
+            }
+        } else if mode == ModeId::INSERT
+            && let Some(effect) = self.pages.text_input(key)
+        {
+            self.text_effect(
+                TextTarget::Preview(self.pages.subscription().unwrap()),
+                effect?,
+                effects,
+            );
+        } else if state.prompt.is_some() && key.chars().count() == 1 {
+            self.native("prompt.insert-text", json!({"text":key}), state, effects)?;
+        } else if self.pages.scope().is_some()
+            && let Ok(digit) = key.parse::<u8>()
+            && digit < 10
+        {
+            self.page_count.push(digit);
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     fn apply_paste(&mut self, text: &str, state: &SessionSnapshot) -> Result<Vec<Effect>> {

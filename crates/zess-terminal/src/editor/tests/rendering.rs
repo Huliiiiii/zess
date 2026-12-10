@@ -111,7 +111,10 @@ fn an_alias_shows_command_documentation_with_and_without_arguments() {
             .iter()
             .any(|span| span.style == "selection" && span.text == "arrange-lines")
     );
-    assert!(spans.iter().all(|span| !span.style.ends_with(".match")));
+    assert!(spans.iter().all(|span| !matches!(
+        span.style.as_str(),
+        zess_ui::MATCH_STYLE | zess_ui::SELECTION_MATCH_STYLE
+    )));
 
     editor.reset_input();
     assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));

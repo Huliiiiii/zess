@@ -282,6 +282,10 @@ fn paint(row: &mut FrameRow, pane: FrameRow, x: usize, width: usize) {
     row.spans = left;
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The frame scales a single session layout into terminal coordinates and uses those rectangles to place each view or preview surface and its cursor."
+)]
 pub(crate) fn render(
     state: &SessionSnapshot,
     width: u16,

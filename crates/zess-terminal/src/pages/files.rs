@@ -158,6 +158,67 @@ struct LocalProjection {
 }
 
 impl LocalFiles {
+    fn receive(
+        &mut self,
+        mut source: WorkspaceFileTree,
+        page_id: PageId,
+        directories: Vec<CachedDirectory>,
+        cache: &mut DirectoryCache,
+    ) {
+        if source.show_ignored != self.source.show_ignored {
+            self.directories.clear();
+            self.stale.clear();
+            self.requested.clear();
+        }
+        for (path, entries) in std::mem::take(&mut source.entries) {
+            self.stale.remove(&path);
+            self.directories.insert(
+                path,
+                (
+                    None,
+                    Rc::new(FileTreeDirectory {
+                        entries: Some(entries),
+                        ..Default::default()
+                    }),
+                ),
+            );
+        }
+        for transfer in directories {
+            let PageCacheKey::FileTreeDirectory(key) = &transfer.entry.key else {
+                continue;
+            };
+            if transfer.entry.page_id != page_id || key.show_ignored != source.show_ignored {
+                continue;
+            }
+            let path = key.path.clone();
+            let data = if let Some(data) = transfer.data {
+                cache.store(transfer.entry.clone(), data)
+            } else if let Some((entry, data)) = self.directories.get(&path)
+                && entry.as_ref() == Some(&transfer.entry)
+            {
+                Rc::clone(data)
+            } else if let Some(data) = cache.0.get(&transfer.entry) {
+                Rc::clone(data)
+            } else {
+                continue;
+            };
+            self.stale.remove(&path);
+            self.directories.insert(path, (Some(transfer.entry), data));
+        }
+        self.stale
+            .retain(|path| source.directories.get(path) != Some(&FileTreeListing::Failed));
+        if source.badges.is_some()
+            && self
+                .source
+                .git_scan
+                .is_some_and(|scan| source.git_scan.is_none_or(|incoming| incoming < scan))
+        {
+            source.badges = self.source.badges.take();
+            source.git_scan = self.source.git_scan;
+        }
+        self.source = source;
+    }
+
     fn visit(
         &mut self,
         path: &str,
@@ -468,7 +529,7 @@ impl Page {
 
     fn receive_workspace_files(
         &mut self,
-        mut source: WorkspaceFileTree,
+        source: WorkspaceFileTree,
         update: &mut ResourceUpdate,
         cache: &mut DirectoryCache,
     ) -> FileRowsUpdate {
@@ -497,60 +558,12 @@ impl Page {
         let PageRows::WorkspaceFiles(files) = &mut self.rows else {
             unreachable!();
         };
-        if source.show_ignored != files.source.show_ignored {
-            files.directories.clear();
-            files.stale.clear();
-            files.requested.clear();
-        }
-        for (path, entries) in std::mem::take(&mut source.entries) {
-            files.stale.remove(&path);
-            files.directories.insert(
-                path,
-                (
-                    None,
-                    Rc::new(FileTreeDirectory {
-                        entries: Some(entries),
-                        ..Default::default()
-                    }),
-                ),
-            );
-        }
-        for transfer in std::mem::take(&mut update.cache.directories) {
-            let PageCacheKey::FileTreeDirectory(key) = &transfer.entry.key else {
-                continue;
-            };
-            let matches_page = transfer.entry.page_id == self.position.page_id;
-            if !matches_page || key.show_ignored != source.show_ignored {
-                continue;
-            }
-            let path = key.path.clone();
-            let data = if let Some(data) = transfer.data {
-                cache.store(transfer.entry.clone(), data)
-            } else if let Some((entry, data)) = files.directories.get(&path)
-                && entry.as_ref() == Some(&transfer.entry)
-            {
-                Rc::clone(data)
-            } else if let Some(data) = cache.0.get(&transfer.entry) {
-                Rc::clone(data)
-            } else {
-                continue;
-            };
-            files.stale.remove(&path);
-            files.directories.insert(path, (Some(transfer.entry), data));
-        }
-        files
-            .stale
-            .retain(|path| source.directories.get(path) != Some(&FileTreeListing::Failed));
-        if source.badges.is_some()
-            && files
-                .source
-                .git_scan
-                .is_some_and(|scan| source.git_scan.is_none_or(|incoming| incoming < scan))
-        {
-            source.badges = files.source.badges.take();
-            source.git_scan = files.source.git_scan;
-        }
-        files.source = source;
+        files.receive(
+            source,
+            self.position.page_id,
+            std::mem::take(&mut update.cache.directories),
+            cache,
+        );
         let (rows, loading, request) = files.project(self.position.page_id, cache);
         let display = update
             .output
