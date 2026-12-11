@@ -117,7 +117,7 @@ pub struct Readiness {
 }
 
 impl Readiness {
-    pub const fn reader(&self, stream: &Stream) -> io::Result<Option<ReadEvents>> {
+    pub fn reader(&self, stream: &Stream) -> io::Result<Option<ReadEvents>> {
         #[cfg(unix)]
         {
             let _ = stream;
