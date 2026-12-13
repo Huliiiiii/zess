@@ -90,7 +90,7 @@ fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_com
     let mut input = initialize(&mut git);
     input.selection = browser::single(Some("file:first.txt".into()));
     input.selection.selected.push("file:second.txt".into());
-    input.event = "apply-files".into();
+    input.event = "stage".into();
     let fs_revision = git.services.borrow().fs_revision();
     git.update(&input).unwrap();
 
@@ -312,11 +312,10 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
         .unwrap();
     assert_eq!(
         purpose,
-        "Restore working tree from index: \"file\". Type yes to confirm"
+        "Restore working tree from index: \"file\" · Enter confirm · Esc cancel"
     );
     input.event = "layer_result".into();
-    input.argument =
-        json!({"purpose":purpose, "confirmation":token, "text":"yes", "cancelled":true});
+    input.argument = json!({"purpose":purpose, "confirmation":token, "text":"", "cancelled":true});
     git.update(&input).unwrap();
     assert!(matches!(
         git.models[&1].mutation,
@@ -337,7 +336,7 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
         })
         .unwrap();
     input.event = "layer_result".into();
-    input.argument = json!({"purpose":purpose, "confirmation":token, "text":"yes"});
+    input.argument = json!({"purpose":purpose, "confirmation":token, "text":"", "cancelled":false});
     let Err(error) = git.update(&input) else {
         panic!("the cancelled confirmation must not apply to a new discard");
     };
@@ -349,7 +348,8 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
 
     fs::write(workspace.0.join("other"), "other\n").unwrap();
     input.selection = browser::single(Some("file:other".into()));
-    input.argument = json!({"purpose":purpose, "confirmation":new_token, "text":"yes"});
+    input.argument =
+        json!({"purpose":purpose, "confirmation":new_token, "text":"", "cancelled":false});
     git.update(&input).unwrap();
     ready(&mut git, &mut input);
     assert_eq!(
@@ -394,11 +394,12 @@ fn directory_selection_includes_collapsed_children_once_and_warns_before_deletin
     };
     assert_eq!(
         purpose,
-        "Delete untracked files: \"dir/nested/new\". Type yes to confirm"
+        "Delete untracked files: \"dir/nested/new\" · Enter confirm · Esc cancel"
     );
     assert!(workspace.0.join("dir/nested/new").exists());
     input.event = "layer_result".into();
-    input.argument = json!({"purpose":purpose, "confirmation":confirmation, "text":"yes"});
+    input.argument =
+        json!({"purpose":purpose, "confirmation":confirmation, "text":"", "cancelled":false});
     git.update(&input).unwrap();
     let output = ready(&mut git, &mut input);
     assert!(!workspace.0.join("dir/nested/new").exists());
@@ -793,7 +794,8 @@ fn leaving_after_confirming_discard_preserves_the_started_write() {
         })
         .unwrap();
     input.event = "layer_result".into();
-    input.argument = json!({"purpose": purpose, "confirmation": token, "text": "yes"});
+    input.argument =
+        json!({"purpose": purpose, "confirmation": token, "text": "", "cancelled": false});
     git.update(&input).unwrap();
     input.event = "view_leaving".into();
     git.update(&input).unwrap();
@@ -884,8 +886,7 @@ fn leaving_cancels_an_unconfirmed_discard() {
         OperationResult::Cancelled
     ));
     input.event = "layer_result".into();
-    input.argument =
-        json!({"purpose": purpose, "confirmation": "discard-operation", "text": "yes"});
+    input.argument = json!({"purpose": purpose, "confirmation": "discard-operation", "text": "", "cancelled": false});
     let Err(error) = git.update(&input) else {
         panic!("expected an expired confirmation");
     };

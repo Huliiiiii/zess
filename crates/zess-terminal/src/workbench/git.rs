@@ -6,7 +6,7 @@ use zess_ui::Frame;
 
 use super::{presentation::add_subframe, *};
 use crate::pages::live_diff::{
-    BASELINE_VIEW, ComparisonLines, Editor as DiffEditor, SectionSource,
+    BASELINE_VIEW, ComparisonLines, Editor as DiffEditor, SectionSource, has_explicit_selection,
 };
 use crate::statusline::loading_text;
 
@@ -966,7 +966,7 @@ impl Workbench {
             name if let Some(command) = zess_plugin::ProjectDiffFoldCommand::parse(name) => {
                 project.fold_command(command, &mut self.documents);
             }
-            "diff.toggle-text" | "preview.return" => {
+            "preview.return" => {
                 self.close_git_comparison(pane);
             }
             "text.move-down" | "text.move-up"
@@ -1026,6 +1026,53 @@ impl Workbench {
         Ok(true)
     }
 
+    pub(super) fn git_has_selection(&self, state: &SessionSnapshot) -> bool {
+        if self.active_git_comparison()
+            && let Some(git) = &self.git
+        {
+            return git
+                .project
+                .as_ref()
+                .is_some_and(ProjectDiff::has_text_selection)
+                || git
+                    .active_editor()
+                    .is_some_and(|editor| editor.has_selection(&self.documents));
+        }
+        if let Some(editor) = self.pages.live_editor() {
+            return editor.has_selection(&self.documents);
+        }
+        self.active_document(state).is_some_and(|pane| {
+            self.documents
+                .text(pane.buffer_id)
+                .is_some_and(|text| has_explicit_selection(text, pane.view_id))
+        })
+    }
+
+    pub(super) fn git_selection_side(&self, state: &SessionSnapshot) -> Option<DiffSide> {
+        if self.active_git_project() {
+            return self
+                .git
+                .as_ref()?
+                .project
+                .as_ref()?
+                .selection_side(&self.documents);
+        }
+        if self.active_git_comparison() {
+            return self
+                .git
+                .as_ref()?
+                .active_editor()?
+                .selection_side(&self.documents);
+        }
+        if let Some(editor) = self.pages.live_editor() {
+            return editor.selection_side(&self.documents);
+        }
+        let pane = self.active_document(state)?;
+        self.git_gutter_lines(pane, state)?
+            .has_selected_changes(pane, &self.documents)
+            .then_some(DiffSide::Unstaged)
+    }
+
     pub(super) fn git_cursor_hunk(&self, state: &SessionSnapshot) -> Option<CursorHunk> {
         if self.git_sidebar_focused() {
             return None;
@@ -1040,10 +1087,9 @@ impl Workbench {
                 .cursor_hunk_side(&self.documents)
                 .map(CursorHunk::Exact);
         }
-        if self.pages.live_document().is_some() {
-            return self
-                .pages
-                .live_hunk_side(&self.documents)
+        if let Some(editor) = self.pages.live_editor() {
+            return editor
+                .cursor_hunk_side(&self.documents)
                 .map(CursorHunk::Exact);
         }
         self.active_document(state)
@@ -1058,6 +1104,36 @@ impl Workbench {
                 .as_ref()
                 .and_then(Sidebar::active_editor)
                 .is_some_and(DiffEditor::is_worktree_deleted)
+    }
+
+    fn advance_git_comparison(&mut self, side: DiffSide) {
+        if self.active_git_project() {
+            self.begin_git_project_patch_jump(side);
+        } else if let Some(editor) = self.git.as_mut().and_then(Sidebar::active_editor_mut) {
+            editor.advance_patch(&mut self.documents, side);
+        }
+    }
+
+    pub(crate) fn advance_git_patch(&mut self, subscription_id: u64, side: DiffSide) {
+        if self.active_git_comparison() && self.git_sidebar_subscription(subscription_id) {
+            self.advance_git_comparison(side);
+        } else if !self.git_sidebar_focused() && self.pages.subscription() == Some(subscription_id)
+        {
+            self.pages.advance_patch_selection(side);
+        }
+    }
+
+    pub(super) fn advance_document_stage(&mut self, pane: DocumentPane, state: &SessionSnapshot) {
+        if self.active_document(state) != Some(pane) {
+            return;
+        }
+        if self.active_git_comparison() {
+            self.advance_git_comparison(DiffSide::Unstaged);
+        } else if self.pages.live_document() == Some(pane) {
+            self.pages.advance_live_diff(&mut self.documents);
+        } else if let Some(lines) = self.git_gutter_lines(pane, state).cloned() {
+            lines.advance_worktree_hunk(pane, &mut self.documents);
+        }
     }
 
     pub(super) fn git_native_command(
@@ -1302,7 +1378,10 @@ impl Workbench {
         }
         if matches!(
             name,
-            "git-diff.stage-hunk" | "git-diff.unstage-hunk" | "git-diff.restore-hunk"
+            "diff.apply-selection"
+                | "git-diff.stage-hunk"
+                | "git-diff.unstage-hunk"
+                | "git-diff.restore-hunk"
         ) && self.git_project_hunk_command(name, effects)?
         {
             return Ok(true);
@@ -1375,7 +1454,7 @@ impl Workbench {
             "write" | "write-quit" | "reload" if comparison.active_baseline().is_some() => {
                 anyhow::bail!("buffer is read-only");
             }
-            "diff.toggle-text" | "preview.return" => {
+            "preview.return" => {
                 let pane = comparison.pane;
                 self.close_git_comparison(pane);
             }

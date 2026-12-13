@@ -359,10 +359,7 @@ impl<'a> RawPatch<'a> {
                 offset += delta;
             }
         }
-        ensure!(
-            !result.is_empty(),
-            "select an added or deleted line, or press a to select its hunk"
-        );
+        ensure!(!result.is_empty(), "select an added or deleted line");
         Ok(result)
     }
 }

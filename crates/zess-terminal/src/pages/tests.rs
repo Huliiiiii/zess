@@ -1303,7 +1303,10 @@ fn opening_a_snapshot_preview_uses_its_cursor_line() {
         },
     );
     pages.take_requests();
-    pages.text_command("text.move-down", 2).unwrap().unwrap();
+    pages
+        .text_command("text.move-down", 2, zess_text::Registers::default())
+        .unwrap()
+        .unwrap();
     assert!(pages.command("preview.open-source", 1));
     assert!(matches!(
         pages.take_requests().as_slice(),

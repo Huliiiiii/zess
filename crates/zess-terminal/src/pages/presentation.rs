@@ -868,6 +868,13 @@ impl Previews {
         }
     }
 
+    pub(super) fn can_toggle_diff_text(&self) -> bool {
+        self.has_interactive_focus()
+            && self.panes.get(self.active).is_some_and(
+                |pane| matches!(&pane.content, Content::Diff(diff) if diff.diff.rendered.is_some()),
+            )
+    }
+
     pub(super) fn poll_syntax(&mut self) -> bool {
         let mut changed = false;
         for pane in &mut self.panes {
@@ -899,9 +906,17 @@ impl Previews {
         &mut self,
         name: &str,
         count: usize,
+        registers: zess_text::Registers,
     ) -> Option<anyhow::Result<TextEffect>> {
         let command = TextCommand::parse(name)?;
+        if self.can_toggle_diff_text() && self.kind() == Some("diff") {
+            self.command("diff.toggle-text", 1);
+        }
+        let diff_text = self.kind() == Some("diff-text");
         let (text, view) = self.text_view()?;
+        if diff_text {
+            text.set_registers(registers);
+        }
         if count > 1 {
             for digit in count.to_string().bytes() {
                 text.push_command_count(view, digit - b'0');

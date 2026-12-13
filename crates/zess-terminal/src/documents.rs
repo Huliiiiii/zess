@@ -30,7 +30,11 @@ enum Action {
         close_view: Option<u64>,
         history_revision: usize,
     },
-    Stage(DocumentStage),
+    Stage {
+        request: DocumentStage,
+        view_id: u64,
+        cursor: Option<(usize, usize)>,
+    },
 }
 
 enum Dispatch {
@@ -265,7 +269,7 @@ impl Replica {
                 version,
                 path: path.clone(),
             },
-            Action::Stage(request) => DocumentRequest::Stage {
+            Action::Stage { request, .. } => DocumentRequest::Stage {
                 buffer_id,
                 sequence: pending.sequence,
                 version,
@@ -316,6 +320,7 @@ pub(super) struct DocumentUpdate {
 
 pub(super) struct StagedDocument {
     pub(super) buffer_id: u64,
+    pub(super) advance_view: Option<u64>,
     pub(super) baseline: IndexSnapshot,
     pub(super) git_worktree: Result<zess_git::GitStageUpdate, zess_error::ErrorReport>,
 }
@@ -545,8 +550,8 @@ impl Documents {
                 self.subscriptions
                     .insert(buffer_id, SubscriptionRead::Queued);
             }
-            Action::Stage(_) | Action::Save { .. } => {
-                if matches!(action, Action::Stage(_)) {
+            Action::Stage { .. } | Action::Save { .. } => {
+                if matches!(action, Action::Stage { .. }) {
                     update.stage_failed = Some(buffer_id);
                 }
                 doc.pending.pop_front();
@@ -621,13 +626,20 @@ impl Documents {
                 let Some(doc) = self.copies.get_mut(&buffer_id) else {
                     return Ok(update);
                 };
-                if !matches!(doc.sent_action(sequence), Some(Action::Stage(_))) {
+                let Some(Action::Stage {
+                    view_id, cursor, ..
+                }) = doc.sent_action(sequence)
+                else {
                     return Ok(update);
-                }
+                };
+                let advance_view = (doc.views.contains(view_id)
+                    && Some(doc.text.view(*view_id).cursor()) == *cursor)
+                    .then_some(*view_id);
                 let modified = doc.modified;
                 let conflicted = doc.complete(version, modified)?;
                 update.staged = Some(StagedDocument {
                     buffer_id,
+                    advance_view,
                     baseline: IndexSnapshot { index, text },
                     git_worktree,
                 });
@@ -958,10 +970,11 @@ impl Documents {
         Ok(())
     }
 
-    pub(super) fn stage(&mut self, buffer: u64, request: DocumentStage) -> Result<()> {
+    pub(super) fn stage(&mut self, pane: DocumentPane, request: DocumentStage) -> Result<()> {
+        let cursor = self.position(pane.buffer_id, pane.view_id);
         let doc = self
             .copies
-            .get_mut(&buffer)
+            .get_mut(&pane.buffer_id)
             .context("document has not loaded")?;
         ensure!(!doc.text.readonly(), "buffer is read-only");
         ensure!(doc.reload.is_none(), "wait for the document to reload");
@@ -970,7 +983,11 @@ impl Documents {
             "resolve the document conflict before staging"
         );
         doc.queue_recorded_steps();
-        doc.queue(Action::Stage(request));
+        doc.queue(Action::Stage {
+            request,
+            view_id: pane.view_id,
+            cursor,
+        });
         Ok(())
     }
 

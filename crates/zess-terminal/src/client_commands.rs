@@ -14,6 +14,10 @@ pub(super) enum OperationCompletion {
     None,
     Theme,
     PageCommand,
+    GitPatch {
+        subscription_id: u64,
+        side: zess_git::DiffSide,
+    },
     Definition,
     WorkspaceAction {
         id: u64,
@@ -41,6 +45,19 @@ impl OperationCompletion {
     pub(super) fn for_action(action: &CommandAction) -> Self {
         match action {
             CommandAction::SetTheme { .. } => Self::Theme,
+            CommandAction::ApplyPagePatch {
+                subscription_id,
+                request,
+            } => Self::GitPatch {
+                subscription_id: *subscription_id,
+                side: request.side,
+            },
+            CommandAction::StageWorktreeDeletion {
+                subscription_id, ..
+            } => Self::GitPatch {
+                subscription_id: *subscription_id,
+                side: zess_git::DiffSide::Unstaged,
+            },
             CommandAction::PagePrompt {
                 subscription_id,
                 purpose,
@@ -88,6 +105,7 @@ impl OperationCompletion {
             Self::DiscardScratch { buffer_id } => workbench.scratch_discard_result(*buffer_id),
             Self::Reload { buffer_id } => workbench.documents.cancel_queued_reload(*buffer_id),
             Self::None
+            | Self::GitPatch { .. }
             | Self::PageCommand
             | Self::Definition
             | Self::WorkspaceAction { .. }
@@ -405,6 +423,7 @@ impl ClientCommands {
                         | OperationCompletion::DocumentLocationOpened { .. }
                         | OperationCompletion::DiscardScratch { .. }
                         | OperationCompletion::PageCommand
+                        | OperationCompletion::GitPatch { .. }
                         | OperationCompletion::Definition
                         | OperationCompletion::PagePrompt { .. }
                         | OperationCompletion::Reload { .. }
@@ -462,6 +481,17 @@ impl ClientCommands {
         effects: &mut Vec<workbench::Effect>,
     ) -> Result<()> {
         match operation.completion {
+            OperationCompletion::GitPatch {
+                subscription_id,
+                side,
+            } => {
+                if operation.interaction == self.interaction
+                    && matches!(outcome, CommandOutcome::Applied)
+                {
+                    workbench.advance_git_patch(subscription_id, side);
+                    ui.dirty = true;
+                }
+            }
             OperationCompletion::Theme => {
                 ui.dirty |= workbench.editor.finish_theme_preview(operation.interaction);
             }
@@ -641,6 +671,7 @@ impl ClientCommands {
                 );
             }
             OperationCompletion::None
+            | OperationCompletion::GitPatch { .. }
             | OperationCompletion::PageCommand
             | OperationCompletion::Definition
             | OperationCompletion::OpenDocument { .. }

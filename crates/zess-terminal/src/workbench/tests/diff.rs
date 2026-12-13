@@ -86,6 +86,17 @@ fn publish_file(
     focus: bool,
     id: &str,
 ) {
+    let (side, path, header) = match &content {
+        PreviewContent::GitDiff { diff }
+            if diff.source
+                == (DiffSource::Changes {
+                    side: DiffSide::Staged,
+                }) =>
+        {
+            (DiffSide::Staged, "index", "Staged")
+        }
+        _ => (DiffSide::Unstaged, "working tree", "Unstaged"),
+    };
     let subscription_id = workbench.pages.subscription().unwrap();
     let generation = workbench
         .pages
@@ -136,10 +147,10 @@ fn publish_file(
                     }),
                     requests: vec![HostRequest::PreviewGroup {
                         panes: vec![PreviewPane::View {
-                            id: "unstaged".into(),
-                            path: "working tree".into(),
+                            id: side.as_str().into(),
+                            path: path.into(),
                             content,
-                            header: "Unstaged".into(),
+                            header: header.into(),
                             loading: false,
                             key_scope: Some("git-diff".into()),
                         }],
@@ -428,6 +439,21 @@ fn hunk_overlap_bindings(registry: &mut Registry<()>) {
 fn text_bindings(workbench: &mut Workbench) {
     let mut registry = Registry::<()>::default();
     registry.command(
+        "git.diff.stage-hunk",
+        "Stage Git hunk",
+        zess_plugin::CommandScope::focused(&["git-preview-unstaged"]),
+        HostRequest::Action {
+            name: "git-diff.stage-hunk".into(),
+            argument: Value::Null,
+        },
+    );
+    registry.binding(
+        "git-preview-unstaged",
+        "normal",
+        &["C-g", "s"],
+        "git.diff.stage-hunk",
+    );
+    registry.command(
         "git.diff.toggle-layout",
         "Switch Git comparison layout",
         zess_plugin::CommandScope::focused(&["git-diff-editor"]),
@@ -451,6 +477,18 @@ fn text_bindings(workbench: &mut Workbench) {
     }
     for mode in ["normal", "select"] {
         registry.binding("text", mode, &["space", "o"], "outline");
+        registry.binding(
+            "git-selection-unstaged",
+            mode,
+            &["C-g", "s"],
+            "diff.apply-selection",
+        );
+        registry.binding(
+            "git-selection-staged",
+            mode,
+            &["C-g", "u"],
+            "diff.apply-selection",
+        );
         for motion in HunkMotion::ALL {
             registry.binding("git-diff-editor", mode, &motion.keys(), motion.id());
         }
@@ -471,8 +509,7 @@ fn text_bindings(workbench: &mut Workbench) {
                 &["ctrl-y", "l"][..],
                 "text.copy-relative-path-with-location",
             ),
-            ("diff", &["space", "t"][..], "diff.toggle-text"),
-            ("diff-text", &["space", "t"][..], "diff.toggle-text"),
+            ("diff-formatted", &["space", "t"][..], "diff.toggle-text"),
             (
                 "git-diff-editor",
                 &["g", "space"][..],
@@ -1466,6 +1503,156 @@ fn open_project_diff_for(files: &[&str]) -> (Workbench, SessionSnapshot) {
 }
 
 #[test]
+fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let mut registry = Registry::<()>::default();
+    registry.scoped_buffer_command(
+        "git.sidebar.discard",
+        "Discard working changes in selected files",
+        zess_plugin::CommandScope::focused(&["git-sidebar-unstaged"]),
+        "git-sidebar",
+        "discard",
+    );
+    registry.binding(
+        "git-sidebar-unstaged",
+        "normal",
+        &["d"],
+        "git.sidebar.discard",
+    );
+    workbench.set_catalog(registry.binding_catalog());
+    let sidebar = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let purpose = "Restore working tree from index: \"alpha.txt\" · Enter confirm · Esc cancel";
+    for (key, cancelled, token) in [("Esc", true, "client:1"), ("Enter", false, "client:2")] {
+        let effects = workbench.key("d", &state, 100).unwrap();
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Command(CommandAction::Invoke {
+                target: CommandTarget::Page { subscription_id, .. }, name, ..
+            }) if *subscription_id == sidebar && name == "git.sidebar.discard"
+        )));
+        let generation = sidebar_generation(&workbench);
+        publish_git_update(
+            &mut workbench,
+            &state,
+            sidebar,
+            generation,
+            ResourceUpdateKind::Page,
+            vec![HostRequest::MiniBuffer {
+                purpose: purpose.into(),
+                text: String::new(),
+                mode: zess_plugin::MiniBufferMode::Text,
+                key_scope: None,
+                confirmation: Some(token.into()),
+            }],
+            None,
+        );
+        assert!(workbench.key("x", &state, 100).unwrap().is_empty());
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(frame.prompt, purpose);
+        if key == "Enter" {
+            workbench.focus_git_sidebar(false);
+        }
+        let effects = workbench.key(key, &state, 100).unwrap();
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Command(CommandAction::PagePrompt {
+                subscription_id, input, purpose: submitted, confirmation: Some(answer), text, cancelled: result,
+            }) if *subscription_id == sidebar && submitted == purpose && answer == token
+                && text.is_empty() && *result == cancelled
+                && input.selection.primary.as_deref() == Some("file:alpha.txt")
+        )));
+        workbench.page_prompt_result(sidebar, purpose, &zess_protocol::CommandOutcome::Applied);
+        assert!(!workbench.editor.prompt_active());
+    }
+}
+
+#[test]
+fn the_command_prompt_can_stage_selected_files_without_a_key_binding() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let mut registry = Registry::<()>::default();
+    for (mode, key, name) in [
+        ("normal", ":", "command-prompt"),
+        ("prompt", "Enter", "prompt.submit"),
+    ] {
+        registry.register_action(
+            name,
+            name,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
+        registry.binding("global", mode, &[key], name);
+    }
+    registry.scoped_buffer_command(
+        "git.sidebar.stage",
+        "Stage selected files",
+        zess_plugin::CommandScope::focused(&["git-sidebar-unstaged"]),
+        "git-sidebar",
+        "stage",
+    );
+    workbench.set_catalog(registry.binding_catalog());
+
+    for key in ":git.sidebar.st".chars() {
+        workbench.key(&key.to_string(), &state, 100).unwrap();
+    }
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert!(
+        frame
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| span.text.contains("Stage selected files"))
+    );
+    let effects = workbench.key("Enter", &state, 100).unwrap();
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Command(CommandAction::Invoke {
+            target: CommandTarget::Page { input, .. },
+            name,
+            ..
+        }) if name == "git.sidebar.stage" && input.selection.primary.as_deref() == Some("file:alpha.txt")
+    )));
+}
+
+#[test]
+fn changing_focus_during_a_git_prefix_consumes_the_next_key() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "command-prompt",
+        "Open command prompt",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "normal", &["s"], "command-prompt");
+    registry.buffer_command(
+        "git.sidebar.stage",
+        "Stage selected files",
+        "git-sidebar",
+        "stage",
+    );
+    registry.binding(
+        "git-sidebar-unstaged",
+        "normal",
+        &["C-g", "s"],
+        "git.sidebar.stage",
+    );
+    workbench.set_catalog(registry.binding_catalog());
+
+    workbench.key("C-g", &state, 100).unwrap();
+    workbench.focus_git_sidebar(false);
+    workbench.key("s", &state, 100).unwrap();
+    assert!(!workbench.editor.prompt_active());
+    workbench.key("s", &state, 100).unwrap();
+    assert!(workbench.editor.prompt_active());
+}
+
+#[test]
 fn remapped_git_operations_follow_the_effective_prefix() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let mut registry = Registry::<()>::default();
@@ -1521,6 +1708,50 @@ fn remapped_git_operations_follow_the_effective_prefix() {
 }
 
 #[test]
+fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
+    use zess_protocol::{TextRange, workspace_view::DocumentViewState};
+
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "before\nother\nold\ncontext\n",
+        "a\nb\nc\ncontext\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "before");
+    command(&mut workbench, &state, "focus-right");
+    let pane = workbench.active_pane().unwrap();
+    workbench
+        .documents
+        .restore_view(
+            pane.buffer_id,
+            pane.view_id,
+            &DocumentViewState {
+                ranges: vec![
+                    TextRange { anchor: 0, head: 1 },
+                    TextRange { anchor: 4, head: 7 },
+                ],
+                primary: 1,
+                mode: "normal".into(),
+                scroll: 0,
+                horizontal_scroll: 0,
+            },
+        )
+        .unwrap();
+    for key in ["C-g", "s"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 7, request, .. }]
+            if request.lines == [0..=0, 2..=3]
+    ));
+}
+
+#[test]
 fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
     state.styles = diff_styles();
@@ -1547,11 +1778,12 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
         workbench.key(key, &state, 100).unwrap();
     }
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
-    assert_eq!(workbench.key_context(&state).1, ModeId::SELECT);
+    assert_eq!(workbench.key_context(&state).mode, ModeId::SELECT);
     let frame = workbench.render(&state, 100, 12).unwrap();
     let (column, row) = hit(&frame, "Ω");
     assert_eq!(span_at(&frame, column, row).style, "selection");
 
+    assert!(workbench.git_selection_side(&state).is_none());
     let mut effects = Vec::new();
     let result = workbench.native("diff.apply-selection", Value::Null, &state, &mut effects);
     assert!(result.is_err());
@@ -1562,7 +1794,7 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { primary: false, text } if text == "alpha\tΩ\nbe"
     )));
-    assert_eq!(workbench.key_context(&state).1, ModeId::NORMAL);
+    assert_eq!(workbench.key_context(&state).mode, ModeId::NORMAL);
 }
 
 #[test]
@@ -1590,7 +1822,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
         .unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Drag, "Ω");
     mouse(&mut workbench, &state, &frame, MouseKind::Release, "Ω");
-    assert_eq!(workbench.key_context(&state).1, ModeId::NORMAL);
+    assert_eq!(workbench.key_context(&state).mode, ModeId::NORMAL);
 
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "ta live");
     for marker in ["live", "before A", "alpha Ω", "Ω"] {
@@ -1607,7 +1839,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
     );
     mouse(&mut workbench, &state, &frame, MouseKind::Drag, "beta live");
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
-    assert_eq!(workbench.key_context(&state).1, ModeId::SELECT);
+    assert_eq!(workbench.key_context(&state).mode, ModeId::SELECT);
 
     command(&mut workbench, &state, "git-diff.toggle-layout");
     workbench.render(&state, 100, 12).unwrap();
@@ -2992,6 +3224,133 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
 }
 
 #[test]
+fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
+    for succeeds in [false, true] {
+        let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(
+            &mut workbench,
+            &state,
+            &read,
+            7,
+            "first\ncontext\nsecond\n",
+            "new first\ncontext\nnew second\n",
+        );
+        project_frame_with_deletion(&mut workbench, &state, "first");
+        command(&mut workbench, &state, "git-sidebar.focus-editor");
+        command(&mut workbench, &state, "git-diff.stage-hunk");
+        let [
+            DocumentRequest::Stage {
+                buffer_id,
+                sequence,
+                version,
+                ..
+            },
+        ] = workbench.documents.requests()[..]
+        else {
+            panic!("expected a stage request")
+        };
+        assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
+
+        let receipt = if succeeds {
+            let written = index_snapshot("alpha.txt", "written", "new first\ncontext\nsecond\n");
+            DocumentEvent::Staged {
+                buffer_id,
+                sequence,
+                version,
+                index: written.index,
+                text: written.text,
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &["alpha.txt"], &["alpha.txt"], &["alpha.txt"]),
+                    None,
+                )),
+            }
+        } else {
+            DocumentEvent::Failed {
+                buffer_id,
+                sequence,
+                error: zess_error::ErrorReport::message("index changed"),
+            }
+        };
+        workbench.apply_document(receipt, &state).unwrap();
+        assert_eq!(
+            workbench.documents.position(7, 1).unwrap().0,
+            if succeeds { 2 } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn staging_the_last_hunk_of_a_file_skips_staged_files_while_loading_the_next_change() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = ["a.txt", "b.txt", "c.txt"];
+    let before = git_worktree_snapshot(&state, &files, &["b.txt"], &["a.txt", "c.txt"]);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        before.clone(),
+        &[],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 7, "old a\n", "new a\n");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git-diff.stage-hunk");
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            sequence,
+            version,
+            ..
+        },
+    ] = workbench.documents.requests()[..]
+    else {
+        panic!("expected a stage request")
+    };
+    let written = index_snapshot("a.txt", "written", "new a\n");
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id,
+                sequence,
+                version,
+                index: written.index,
+                text: written.text,
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &files, &["a.txt", "b.txt"], &["c.txt"]),
+                    Some(&before),
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    workbench.poll_git_comparison();
+    let reads = comparison_reads(&workbench);
+    let last = reads.last().unwrap();
+    assert_eq!(
+        (last.2, last.3.path.as_str()),
+        (DiffSide::Unstaged, "c.txt")
+    );
+    publish_project_file(
+        &mut workbench,
+        &state,
+        last,
+        9,
+        "heading\nold c\n",
+        "heading\nnew c\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old c");
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
+    assert_eq!(workbench.documents.position(9, 1).unwrap().0, 1);
+}
+
+#[test]
 fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_comparison() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
@@ -3463,6 +3822,27 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         MouseKind::Press,
         "new staged line",
     );
+    for key in ["v", "j", "j"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(workbench.git_selection_side(&state).is_none());
+    assert!(
+        workbench
+            .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    for key in ["k", "C-g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(matches!(
+        workbench.key("u", &state, 100).unwrap().as_slice(),
+        [Effect::Command(CommandAction::ApplyPagePatch { subscription_id, request })]
+            if *subscription_id == subscription && request.revision == 7
+                && request.target == staged.3
+                && request.rows == [PatchRow(3)..=PatchRow(4)]
+    ));
+    workbench.key("k", &state, 100).unwrap();
+    command(&mut workbench, &state, "text.escape");
     assert!(matches!(
         command(&mut workbench, &state, "git-diff.unstage-hunk").as_slice(),
         [Effect::Command(CommandAction::ApplyPagePatch { subscription_id, request })]
@@ -3722,6 +4102,62 @@ fn wait_for_file_gutter_mark(
         std::thread::yield_now();
         workbench.poll_syntax();
     }
+}
+
+#[test]
+fn staging_a_deletion_from_the_gutter_moves_to_the_next_deletion() {
+    let (mut workbench, state, pane) = workbench_with_a_modified_document();
+    workbench.render(&state, 100, 18).unwrap();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let path = &read.3.path;
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline: index_snapshot(path, "initial", "first\nworktree\nlast\n"),
+        },
+    );
+    wait_for_file_gutter_mark(&mut workbench, &state, pane);
+    command(&mut workbench, &state, "git-diff.stage-hunk");
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            sequence,
+            version,
+            ..
+        },
+    ] = workbench.documents.requests()[..]
+    else {
+        panic!("expected a stage request")
+    };
+    let written = index_snapshot(path, "written", "worktree\nlast\n");
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id,
+                sequence,
+                version,
+                index: written.index,
+                text: written.text,
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &[path], &[path], &[path]),
+                    None,
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    assert_eq!(
+        workbench
+            .documents
+            .position(buffer_id, pane.view_id)
+            .unwrap()
+            .0,
+        1
+    );
 }
 
 #[test]
@@ -4165,6 +4601,57 @@ fn standalone_staged_comparison(text: &str) -> (Workbench, SessionSnapshot) {
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(&mut workbench, &state, &read, 8, "before\n", text);
     (workbench, state)
+}
+
+#[test]
+fn unstaging_moves_to_the_previous_hunk_and_stops_at_the_first_hunk() {
+    let (mut workbench, state) = standalone_staged_comparison("new a\ncontext\nnew b\n");
+    workbench.refresh_git_comparison();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        8,
+        GitComparison::Staged {
+            target: read.3.clone(),
+            baseline: "old a\ncontext\nold b\n".into(),
+            patch_revision: Some(7),
+            hunks: vec![
+                StagedHunk {
+                    change: zess_git::LineChange {
+                        original: 0..1,
+                        modified: 0..1,
+                    },
+                    rows: PatchRow(3)..=PatchRow(4),
+                },
+                StagedHunk {
+                    change: zess_git::LineChange {
+                        original: 2..3,
+                        modified: 2..3,
+                    },
+                    rows: PatchRow(6)..=PatchRow(7),
+                },
+            ],
+        },
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old a");
+    command(&mut workbench, &state, HunkMotion::Last.id());
+    for line in [2, 0] {
+        let effects = command(&mut workbench, &state, "git-diff.unstage-hunk");
+        let [
+            Effect::Command(CommandAction::ApplyPagePatch {
+                subscription_id,
+                request,
+            }),
+        ] = effects.as_slice()
+        else {
+            panic!("expected a patch request")
+        };
+        assert_eq!(workbench.documents.position(8, 1).unwrap().0, line);
+        workbench.advance_git_patch(*subscription_id, request.side);
+        assert_eq!(workbench.documents.position(8, 1).unwrap().0, 0);
+    }
 }
 
 #[test]
@@ -4778,6 +5265,101 @@ fn project_diff_shows_an_unavailable_file_and_keeps_other_files_accessible() {
 }
 
 #[test]
+fn selecting_text_in_a_formatted_preview_stages_only_the_selected_lines() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let rendered = concat!(
+        "\x1b]1717;1;a;2;;note.txt\x07first formatted addition\n",
+        "\x1b]1717;1;a;3;;note.txt\x07second formatted addition\n",
+        "\x1b]1717;1;a;4;;note.txt\x07third formatted addition\n",
+    );
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", REPLACEMENT, Some(rendered))]),
+        true,
+    );
+    for key in ["v", "j", "C-g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(workbench.pages.mode(), Some(zess_plugin::ModeId::SELECT));
+    let effects = workbench.key("s", &state, 100).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Command(CommandAction::ApplyPagePatch { request, .. })]
+            if request.rows == [PatchRow(7)..=PatchRow(8)]
+    ));
+}
+
+#[test]
+fn staging_at_the_preview_cursor_requires_a_change_and_includes_its_whole_hunk() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", REPLACEMENT, None)]),
+        true,
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "context");
+    assert_eq!(workbench.pages.preview_patch_scope(), None);
+    for key in ["j", "j", "C-g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let effects = workbench.key("s", &state, 100).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Command(CommandAction::ApplyPagePatch { request, .. })]
+            if request.rows == [PatchRow(6)..=PatchRow(9)]
+    ));
+}
+
+#[test]
+fn unstaging_a_preview_selection_moves_to_the_previous_hunk_after_success() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let raw = concat!(
+        "diff --git a/note.txt b/note.txt\n",
+        "--- a/note.txt\n+++ b/note.txt\n",
+        "@@ -1 +1,4 @@\n+one\n context\n+two\n+three\n",
+    );
+    publish(
+        &mut workbench,
+        &state,
+        PreviewContent::GitDiff {
+            diff: GitDiff {
+                source: DiffSource::Changes {
+                    side: DiffSide::Staged,
+                },
+                files: vec![file("note.txt", raw, None)],
+            },
+        },
+        true,
+    );
+    for key in ["j", "j", "v", "k", "C-g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let effects = workbench.key("u", &state, 100).unwrap();
+    let [
+        Effect::Command(CommandAction::ApplyPagePatch {
+            subscription_id,
+            request,
+        }),
+    ] = effects.as_slice()
+    else {
+        panic!("expected the selected staged lines to be unstaged");
+    };
+    assert_eq!(request.side, DiffSide::Staged);
+    assert_eq!(request.rows, [PatchRow(5)..=PatchRow(6)]);
+    assert_eq!(workbench.pages.mode(), Some(zess_plugin::ModeId::SELECT));
+    workbench.advance_git_patch(*subscription_id, request.side);
+    assert_eq!(workbench.pages.mode(), Some(zess_plugin::ModeId::NORMAL));
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(selected(&frame), ["one"]);
+}
+
+#[test]
 fn switching_a_delta_row_to_source_text_preserves_patch_identity() {
     let (mut workbench, state) = browser();
     text_bindings(&mut workbench);
@@ -5257,10 +5839,15 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
                 matches!(effect, Effect::ClipboardWrite { text, .. } if text == "sec")
             })
     );
-    command(&mut workbench, &state, "text.escape");
-    workbench.key("space", &state, 100).unwrap();
     assert!(
-        matches!(workbench.key("a", &state, 100).unwrap().as_slice(),
+        workbench
+            .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    command(&mut workbench, &state, "text.select-all");
+    workbench.key("C-g", &state, 100).unwrap();
+    assert!(
+        matches!(workbench.key("s", &state, 100).unwrap().as_slice(),
         [Effect::Command(CommandAction::StageWorktreeDeletion { subscription_id, path, index })]
         if *subscription_id == subscription && path == "deleted.txt" && *index == baseline.index)
     );

@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
+    task::Poll,
     time::Instant,
 };
 
@@ -84,6 +85,7 @@ struct PendingSymbolJump {
 
 struct HunkJump {
     motion: HunkMotion,
+    patch: Option<DiffSide>,
     file: usize,
     baseline: bool,
     from_cursor: bool,
@@ -324,6 +326,45 @@ impl ProjectDiff {
         self.combined
             .get(self.combined_path(self.active)?)?
             .hunk(documents, self.effective_layout())
+    }
+
+    fn combined_selection(
+        &self,
+        documents: &Documents,
+    ) -> Result<Option<zess_protocol::resource::PagePatch>> {
+        let Some(combined) = self
+            .combined_path(self.active)
+            .and_then(|path| self.combined.get(path))
+        else {
+            return Ok(None);
+        };
+        let target = self.files[self.active]
+            .staged
+            .as_ref()
+            .context("no staged comparison is available")?;
+        let staged = self
+            .sections
+            .get(&(DiffSide::Staged, target.clone()))
+            .and_then(|cached| cached.content.as_ref().ok())
+            .context("wait for the staged comparison to finish")?;
+        combined.selected_staged_patch(staged, documents)
+    }
+
+    pub(super) fn selection_side(&self, documents: &Documents) -> Option<DiffSide> {
+        if !self.active_fresh() || self.has_text_selection() {
+            return None;
+        }
+        if self
+            .combined_path(self.active)
+            .is_some_and(|path| self.combined.contains_key(path))
+        {
+            return Some(if self.combined_selection(documents).ok()?.is_some() {
+                DiffSide::Staged
+            } else {
+                DiffSide::Unstaged
+            });
+        }
+        self.active_editor()?.selection_side(documents)
     }
 
     pub(super) fn cursor_hunk(&self, documents: &Documents) -> Option<CursorHunk> {
@@ -947,7 +988,13 @@ impl ProjectDiff {
             return;
         }
 
-        self.hunk_jump = None;
+        // Applying the patch can reorder the sidebar while the destination is loading.
+        self.hunk_jump = self.hunk_jump.take().and_then(|mut jump| {
+            jump.patch?;
+            let path = &self.files[jump.file].path;
+            jump.file = files.iter().position(|file| file.path == *path)?;
+            Some(jump)
+        });
         self.invalidate_selection();
         let previous_active = self.files.get(self.active).map(|file| file.path.clone());
         let previous_top = self.files.get(self.top.file).map(|file| file.path.clone());
@@ -1019,11 +1066,11 @@ impl ProjectDiff {
                 .get(self.active)
                 .is_some_and(|file| paths.contains(&file.path))
             {
-                self.hunk_jump = None;
+                self.hunk_jump = self.hunk_jump.take().filter(|jump| jump.patch.is_some());
                 self.invalidate_selection();
             }
         } else {
-            self.hunk_jump = None;
+            self.hunk_jump = self.hunk_jump.take().filter(|jump| jump.patch.is_some());
             self.invalidate_selection();
             self.default_revision = self.revision;
             self.path_revisions.clear();
@@ -1318,6 +1365,7 @@ impl ProjectDiff {
         };
         self.hunk_jump = Some(HunkJump {
             motion,
+            patch: None,
             file,
             baseline,
             from_cursor: !motion.is_edge(),
@@ -1326,16 +1374,67 @@ impl ProjectDiff {
         });
     }
 
+    fn poll_patch_hunk(
+        &self,
+        jump: &HunkJump,
+        side: DiffSide,
+        documents: &Documents,
+    ) -> Poll<Option<usize>> {
+        let file = &self.files[jump.file];
+        if file.target(side).is_none()
+            || self.explicit_side(file).is_some_and(|shown| shown != side)
+        {
+            return Poll::Ready(None);
+        }
+        if self.needed(jump.file).is_some() {
+            return Poll::Pending;
+        }
+        let Some(editor) = self.editor(jump.file) else {
+            return Poll::Ready(None);
+        };
+        let staged = file.staged.as_ref().and_then(|target| {
+            self.sections
+                .get(&(DiffSide::Staged, target.clone()))?
+                .content
+                .as_ref()
+                .ok()
+        });
+        let path = self.combined_path(jump.file);
+        if !editor.section_layout_ready(documents)
+            || path.is_some()
+                && staged.is_some_and(|editor| !editor.section_layout_ready(documents))
+        {
+            return Poll::Pending;
+        }
+        let combined = path.and_then(|path| self.combined.get(path));
+        if side == DiffSide::Staged
+            && (!staged.is_some_and(DiffEditor::has_staged_hunks)
+                || path.is_some() && combined.is_none())
+        {
+            return Poll::Ready(None);
+        }
+        let hunks = combined.map(|section| section.hunks.as_slice());
+        Poll::Ready(editor.patch_hunk_line(documents, side, jump.from_cursor, hunks))
+    }
+
     fn advance_hunk_jump(&mut self, documents: &mut Documents) -> bool {
         let Some(mut jump) = self.hunk_jump.take() else {
             return false;
         };
         while jump.remaining > 0 {
-            if self.needed(jump.file).is_some() {
+            if let Some(side) = jump.patch {
+                let Poll::Ready(line) = self.poll_patch_hunk(&jump, side, documents) else {
+                    self.hunk_jump = Some(jump);
+                    return false;
+                };
+                if let Some(line) = line {
+                    jump.destination = Some((jump.file, line));
+                    break;
+                }
+            } else if self.needed(jump.file).is_some() {
                 self.hunk_jump = Some(jump);
                 return false;
-            }
-            if let Some(editor) = self.editor(jump.file) {
+            } else if let Some(editor) = self.editor(jump.file) {
                 let Some(mut lines) =
                     editor.hunk_lines(documents, jump.motion, jump.baseline, jump.from_cursor)
                 else {
@@ -1375,9 +1474,13 @@ impl ProjectDiff {
         else {
             return false;
         };
-        editor
-            .goto_hunk_line(documents, jump.baseline, line)
-            .expect("the hunk came from a loaded document");
+        if jump.patch.is_some() {
+            editor.goto_patch_hunk(documents, line);
+        } else {
+            editor
+                .goto_hunk_line(documents, jump.baseline, line)
+                .expect("the hunk came from a loaded document");
+        }
         if file != self.active {
             self.jump(file);
         }
@@ -1983,6 +2086,26 @@ impl Workbench {
         moved
     }
 
+    pub(super) fn begin_git_project_patch_jump(&mut self, side: DiffSide) {
+        if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut())
+            && !project.files.is_empty()
+        {
+            project.hunk_jump = Some(HunkJump {
+                motion: match side {
+                    DiffSide::Unstaged => HunkMotion::Next,
+                    DiffSide::Staged => HunkMotion::Previous,
+                },
+                patch: Some(side),
+                file: project.active,
+                baseline: false,
+                from_cursor: true,
+                remaining: 1,
+                destination: None,
+            });
+            self.poll_git_project_hunk_jump();
+        }
+    }
+
     pub(super) fn begin_git_project_hunk_jump(&mut self, motion: HunkMotion) {
         let sidebar_count = self
             .git_sidebar_focused()
@@ -2257,6 +2380,20 @@ impl Workbench {
             project.active_fresh(),
             "wait for the Git comparison to finish"
         );
+        if name == "diff.apply-selection" {
+            if let Some(request) = project.combined_selection(&self.documents)? {
+                let subscription_id = git
+                    .pages
+                    .subscription()
+                    .context("Git sidebar is disconnected")?;
+                effects.push(Effect::Command(CommandAction::ApplyPagePatch {
+                    subscription_id,
+                    request,
+                }));
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         project.combined_hunk_command(name, &mut self.documents, git.pages.subscription(), effects)
     }
 

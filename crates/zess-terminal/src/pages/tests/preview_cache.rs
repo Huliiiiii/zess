@@ -652,7 +652,7 @@ fn a_focused_stale_preview_stops_receiving_text_operations() {
         Some(10),
         true,
     );
-    assert!(pages.command("diff.toggle-text", 1));
+    assert!(!pages.command("diff.toggle-text", 1));
     assert_eq!(pages.scope(), Some("diff-text"));
     assert!(pages.preview_text().is_some());
     let original_slot = pages.event_slot().unwrap().to_owned();
@@ -675,7 +675,11 @@ fn a_focused_stale_preview_stops_receiving_text_operations() {
     assert!(frame.cursor.is_none());
     assert!(pages.event_slot().is_none());
     assert!(pages.preview_text().is_none());
-    assert!(pages.text_command("text.yank-to-clipboard", 1).is_none());
+    assert!(
+        pages
+            .text_command("text.yank-to-clipboard", 1, zess_text::Registers::default())
+            .is_none()
+    );
     assert!(pages.paste("discarded").is_none());
 
     let next = preview_entry(&pages, "file:b", 2);

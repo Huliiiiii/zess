@@ -292,16 +292,16 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             &["preview-source", "diff", "git-diff-editor"]
         }
         NativeAction::Preview(PreviewCommand::DiffApplySelection) => {
-            &["diff", "diff-text", "git-diff-editor", "git-gutter"]
+            &["git-selection-unstaged", "git-selection-staged"]
         }
         NativeAction::Preview(
             PreviewCommand::DiffSearchForward
             | PreviewCommand::DiffSearchBackward
             | PreviewCommand::DiffSearchNext
             | PreviewCommand::DiffSearchPrevious
-            | PreviewCommand::DiffEditSource
-            | PreviewCommand::DiffToggleText,
+            | PreviewCommand::DiffEditSource,
         ) => &["diff", "diff-text", "git-diff-editor"],
+        NativeAction::Preview(PreviewCommand::DiffToggleText) => &["diff-formatted"],
         NativeAction::Preview(_) => &["preview", "data", "text"],
         NativeAction::DiffSelection(DiffSelectionCommand::MoveHunk(_)) => &[
             "git-gutter",

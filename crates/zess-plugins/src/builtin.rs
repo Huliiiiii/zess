@@ -118,7 +118,6 @@ enum Event {
     Save,
     Stage,
     Unstage,
-    ApplyFiles,
     Discard,
     Ignore,
     Exclude,
@@ -169,7 +168,6 @@ impl Event {
             "save" => Self::Save,
             "stage" => Self::Stage,
             "unstage" => Self::Unstage,
-            "apply-files" => Self::ApplyFiles,
             "discard" => Self::Discard,
             "ignore" => Self::Ignore,
             "exclude" => Self::Exclude,
@@ -333,23 +331,32 @@ impl BuiltinPlugins {
         for (event, description, key) in [
             ("left", "Collapse / parent directory", "h"),
             ("right", "Expand / child directory", "l"),
-            ("apply-files", "Stage / unstage selected files", "a"),
         ] {
             browser::bind_event(registry, "git-sidebar", event, description, &[key]);
         }
-        browser::register_buffer_command(
-            registry,
-            "git-sidebar",
-            "stage",
-            "Stage whole files from disk",
-        );
-        browser::register_buffer_command(registry, "git-sidebar", "unstage", "Unstage whole files");
-        browser::register_buffer_command(
-            registry,
-            "git-sidebar",
-            "discard",
-            "Discard working changes in selected files",
-        );
+        for (event, description, scope) in [
+            (
+                "stage",
+                "Stage whole files from disk",
+                "git-sidebar-unstaged",
+            ),
+            ("unstage", "Unstage whole files", "git-sidebar-staged"),
+            (
+                "discard",
+                "Discard working changes in selected files",
+                "git-sidebar-unstaged",
+            ),
+        ] {
+            let command = format!("git.sidebar.{event}");
+            registry.scoped_buffer_command(
+                &command,
+                description,
+                CommandScope::focused(&[scope]),
+                "git-sidebar",
+                event,
+            );
+            register_scoped_command_alias(registry, "git-sidebar", event, &command);
+        }
         registry.view_defaults(
             "git-sidebar",
             [(
@@ -603,19 +610,9 @@ impl BuiltinPlugins {
 
     fn register_git_diff(registry: &mut dyn PluginRegistrar) {
         for mode in ["normal", "select"] {
-            for (keys, command) in [
-                (vec!["a"], "diff.toggle-selection"),
-                (vec!["}"], HunkMotion::Next.id()),
-                (vec!["{"], HunkMotion::Previous.id()),
-            ] {
-                registry.binding("git-diff", mode, &keys, command);
-            }
-            for (keys, command) in [
-                (&["space", "t"][..], "diff.toggle-text"),
-                (&["}"][..], HunkMotion::Next.id()),
-                (&["{"][..], HunkMotion::Previous.id()),
-            ] {
-                registry.binding("git-diff-editor", mode, keys, command);
+            for scope in ["git-diff", "git-diff-editor"] {
+                registry.binding(scope, mode, &["}"], HunkMotion::Next.id());
+                registry.binding(scope, mode, &["{"], HunkMotion::Previous.id());
             }
         }
         register_renamed_action(
@@ -626,21 +623,28 @@ impl BuiltinPlugins {
             CommandScope::focused(&["git-diff-editor"]),
         );
         registry.command_alias("git.diff-layout", "git.diff.toggle-layout");
-        for (command, action, description) in [
+        for (command, action, description, scopes) in [
             (
                 "git.diff.stage-hunk",
                 "git-diff.stage-hunk",
                 "Stage Git hunk",
+                &[
+                    "git-hunk-unstaged",
+                    "git-hunk-deleted-file",
+                    "git-preview-unstaged",
+                ][..],
             ),
             (
                 "git.diff.unstage-hunk",
                 "git-diff.unstage-hunk",
                 "Unstage Git hunk",
+                &["git-hunk-staged", "git-preview-staged"],
             ),
             (
                 "git.diff.restore-hunk",
                 "git-diff.restore-hunk",
                 "Restore Git hunk",
+                &["git-hunk-unstaged"],
             ),
         ] {
             register_renamed_action(
@@ -648,7 +652,7 @@ impl BuiltinPlugins {
                 command,
                 action,
                 description,
-                CommandScope::focused(&["git-diff-editor", "git-gutter"]),
+                CommandScope::focused(scopes),
             );
         }
         registry.command(
@@ -689,6 +693,26 @@ impl BuiltinPlugins {
                 &[("u", "git.sidebar.unstage")],
             ),
             (
+                "git-selection-unstaged",
+                "Selected unstaged changes",
+                &[("s", "diff.apply-selection")],
+            ),
+            (
+                "git-selection-staged",
+                "Selected staged changes",
+                &[("u", "diff.apply-selection")],
+            ),
+            (
+                "git-preview-unstaged",
+                "Unstaged preview hunk",
+                &[("s", "git.diff.stage-hunk")],
+            ),
+            (
+                "git-preview-staged",
+                "Staged preview hunk",
+                &[("u", "git.diff.unstage-hunk")],
+            ),
+            (
                 "git-hunk-unstaged",
                 "Unstaged hunk",
                 &[("s", "git.diff.stage-hunk"), ("r", "git.diff.restore-hunk")],
@@ -722,6 +746,11 @@ impl BuiltinPlugins {
                 }
             }
         }
+        for mode in ["normal", "select"] {
+            registry.binding("git-sidebar-unstaged", mode, &["s"], "git.sidebar.stage");
+            registry.binding("git-sidebar-staged", mode, &["u"], "git.sidebar.unstage");
+            registry.binding("git-sidebar-unstaged", mode, &["d"], "git.sidebar.discard");
+        }
     }
 
     fn register_diff_navigation(registry: &mut dyn PluginRegistrar) {
@@ -740,8 +769,6 @@ impl BuiltinPlugins {
             (vec!["l"], "diff.move-next"),
             (vec!["k"], "diff.move-previous"),
             (vec!["h"], "diff.move-previous"),
-            (vec!["a"], "diff.toggle-selection"),
-            (vec!["v"], "diff.range-selection"),
             (vec!["g", "g"], "diff.goto-first"),
             (vec!["g", "e"], "diff.goto-last"),
             (vec!["C-d"], "diff.page-half-down"),

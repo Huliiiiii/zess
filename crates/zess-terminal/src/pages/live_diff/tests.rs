@@ -709,6 +709,12 @@ fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
             .contains("select the entire staged hunk")
     );
 
+    selection.mode = "normal".into();
+    documents
+        .restore_view(pane.buffer_id, pane.view_id, &selection)
+        .unwrap();
+    assert!(editor.staged_patch(&documents).is_err());
+
     selection.ranges[0].head = 13;
     documents
         .restore_view(pane.buffer_id, pane.view_id, &selection)

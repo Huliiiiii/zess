@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::time::Instant;
 
-use crate::editor::KeyContext;
 use crate::presentation::{ChangedLine, gutter_width, header_style, line_number_text};
 use crate::statusline::{Target, loading_text};
 use anyhow::Result;
@@ -490,18 +489,12 @@ impl Workbench {
                 };
             }
         }
-        let (mut scopes, mode) = self.key_context(state);
-        if self.editor.git_operation_context_pending() {
-            self.git_operation_key_scopes(state, &mut scopes);
+        let keys = self.key_context(state);
+        self.editor
+            .render(frame, &keys.context(self.command_buffer_kind(state)));
+        if self.confirming_page_action() {
+            frame.cursor = None;
         }
-        self.editor.render(
-            frame,
-            &KeyContext {
-                scopes: &scopes,
-                mode,
-                command_buffer_kind: self.command_buffer_kind(state),
-            },
-        );
     }
 
     pub(super) fn mouse_text(

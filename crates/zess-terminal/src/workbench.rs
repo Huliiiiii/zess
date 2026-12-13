@@ -111,7 +111,7 @@ enum PromptTarget {
     WorkspaceSearch,
     Page {
         purpose: String,
-        confirmation: Option<String>,
+        confirmation: Option<(u64, String)>,
     },
 }
 
@@ -196,6 +196,28 @@ fn document_area(width: u16, height: u16) -> PreviewArea {
 
 pub(super) fn page_count_digit(name: &str) -> Option<u8> {
     name.strip_prefix("data.count-")?.parse().ok()
+}
+
+struct WorkbenchKeys {
+    scopes: Vec<KeyScopeId>,
+    mode: ModeId,
+    git_operations_start: usize,
+}
+
+impl WorkbenchKeys {
+    fn context<'a>(&'a self, command_buffer_kind: Option<&'a str>) -> KeyContext<'a> {
+        let operations = &self.scopes[self.git_operations_start..];
+        KeyContext {
+            scopes: &self.scopes,
+            mode: self.mode,
+            command_buffer_kind,
+            hint_group: if operations.is_empty() {
+                None
+            } else {
+                Some(("Git operations", operations))
+            },
+        }
+    }
 }
 
 impl Workbench {
@@ -323,7 +345,7 @@ impl Workbench {
         clippy::too_many_lines,
         reason = "The scope precedence is visible in one place, from drafts and focused Git surfaces to the active document and host fallback."
     )]
-    fn key_context(&self, state: &SessionSnapshot) -> (Vec<KeyScopeId>, ModeId) {
+    fn focused_key_context(&self, state: &SessionSnapshot) -> (Vec<KeyScopeId>, ModeId) {
         let identities = self.pages.identities();
         let scope_id = |name: &str| identities.intern_scope(name);
         let mode_id = |name: &str| identities.intern_mode(name);
@@ -367,12 +389,16 @@ impl Workbench {
             return (scopes, mode_id(mode));
         }
         if let Some(pane) = self.pages.live_document() {
+            let mut scopes = vec![
+                scope_id("global"),
+                scope_id("text"),
+                scope_id("git-diff-editor"),
+            ];
+            if self.pages.can_toggle_diff_text() {
+                scopes.push(scope_id("diff-formatted"));
+            }
             return (
-                vec![
-                    scope_id("global"),
-                    scope_id("text"),
-                    scope_id("git-diff-editor"),
-                ],
+                scopes,
                 self.documents
                     .mode(pane.buffer_id, pane.view_id)
                     .map_or(ModeId::NORMAL, mode_id),
@@ -449,9 +475,26 @@ impl Workbench {
         (scopes, mode)
     }
 
+    fn key_context(&self, state: &SessionSnapshot) -> WorkbenchKeys {
+        let (mut scopes, mode) = self.focused_key_context(state);
+        let git_operations_start = scopes.len();
+        if matches!(mode, ModeId::NORMAL | ModeId::SELECT) {
+            self.git_operation_key_scopes(state, &mut scopes);
+        }
+        WorkbenchKeys {
+            scopes,
+            mode,
+            git_operations_start,
+        }
+    }
+
     fn git_operation_key_scopes(&self, state: &SessionSnapshot, scopes: &mut Vec<KeyScopeId>) {
         let scope_id = |name: &str| self.pages.identities().intern_scope(name);
-        if let Some(git) = self.git.as_ref().filter(|_| self.git_sidebar_focused()) {
+        if let Some(git) = self
+            .git
+            .as_ref()
+            .filter(|_| scopes.contains(&scope_id("git-sidebar")))
+        {
             for (side, scope) in [
                 (DiffSide::Unstaged, "git-sidebar-unstaged"),
                 (DiffSide::Staged, "git-sidebar-staged"),
@@ -460,11 +503,26 @@ impl Workbench {
                     scopes.push(scope_id(scope));
                 }
             }
-        } else if scopes
-            .iter()
-            .any(|scope| *scope == scope_id("git-diff-editor") || *scope == scope_id("git-gutter"))
-            && let Some(hunk) = self.git_cursor_hunk(state)
+            return;
+        }
+        if !scopes.contains(&scope_id("git-diff-editor"))
+            && !scopes.contains(&scope_id("git-gutter"))
         {
+            if scopes.contains(&scope_id("preview"))
+                && let Some(scope) = self.pages.preview_patch_scope()
+            {
+                scopes.push(scope_id(scope));
+            }
+            return;
+        }
+        if self.git_has_selection(state) {
+            if let Some(side) = self.git_selection_side(state) {
+                scopes.push(scope_id(match side {
+                    DiffSide::Staged => "git-selection-staged",
+                    DiffSide::Unstaged => "git-selection-unstaged",
+                }));
+            }
+        } else if let Some(hunk) = self.git_cursor_hunk(state) {
             use git::CursorHunk;
             scopes.push(match hunk {
                 CursorHunk::Exact(DiffSide::Unstaged) if self.git_hunk_is_file_deletion() => {
@@ -1055,14 +1113,9 @@ impl Workbench {
         self.pages.clear_cache();
         self.close_filter_prompt();
         self.refresh_git_file_views();
-        if matches!(
-            self.prompt,
-            Some(PromptTarget::Page {
-                confirmation: Some(_),
-                ..
-            })
-        ) {
+        if self.confirming_page_action() {
             self.prompt = None;
+            self.submitted_prompt = None;
             self.editor.close_external_prompt();
         }
         self.pages.take_requests();
@@ -1109,6 +1162,15 @@ impl Workbench {
         let mut effects = notice.map(Effect::Notice).into_iter().collect::<Vec<_>>();
         effects.extend(error.map(Effect::Error));
         if let Some(staged) = staged {
+            if let Some(view_id) = staged.advance_view {
+                self.advance_document_stage(
+                    DocumentPane {
+                        buffer_id: staged.buffer_id,
+                        view_id,
+                    },
+                    state,
+                );
+            }
             let path = git_gutter::file_path(state, staged.buffer_id);
             let publication = match staged.git_worktree {
                 Ok(update) => self.pages.receive_git_stage(update, path.as_deref()),
@@ -1392,15 +1454,24 @@ impl Workbench {
             PromptTarget::Page {
                 ref purpose,
                 ref confirmation,
-            } => match event {
-                PromptEvent::Changed => self.pages.prompt_changed(purpose, text, query_kind),
-                _ => {
-                    if let Some(action) = self.pages.submit_input(
-                        purpose,
-                        confirmation.clone(),
-                        &text,
-                        matches!(event, PromptEvent::Cancel),
-                    ) {
+            } => {
+                if matches!(event, PromptEvent::Changed) {
+                    self.pages.prompt_changed(purpose, text, query_kind);
+                } else {
+                    let origin = confirmation.as_ref().map(|(id, _)| *id);
+                    let pages = if origin.is_some_and(|id| self.git_sidebar_subscription(id)) {
+                        &mut self.git.as_mut().unwrap().pages
+                    } else {
+                        &mut self.pages
+                    };
+                    if origin.is_none_or(|id| pages.subscription() == Some(id))
+                        && let Some(action) = pages.submit_input(
+                            purpose,
+                            confirmation.as_ref().map(|(_, token)| token.clone()),
+                            &text,
+                            matches!(event, PromptEvent::Cancel),
+                        )
+                    {
                         if let CommandAction::PagePrompt {
                             subscription_id, ..
                         } = &action
@@ -1410,12 +1481,22 @@ impl Workbench {
                         effects.push(Effect::Command(action));
                     }
                 }
-            },
+            }
         }
         if !matches!(event, PromptEvent::Changed) && self.submitted_prompt.is_none() {
             self.editor.reset_input();
             self.prompt = None;
         }
+    }
+
+    const fn confirming_page_action(&self) -> bool {
+        matches!(
+            self.prompt,
+            Some(PromptTarget::Page {
+                confirmation: Some(_),
+                ..
+            })
+        )
     }
 
     fn plugin_prompt(
@@ -1431,9 +1512,17 @@ impl Workbench {
         if let Some(scope) = key_scope {
             scopes.push(scope);
         }
-        self.pages.focus_changed();
+        let pages = if confirmation.is_some() {
+            self.focused_pages_mut()
+        } else {
+            &mut self.pages
+        };
+        let Some(subscription) = pages.subscription() else {
+            return;
+        };
+        pages.focus_changed();
         let query = mode.initial_query();
-        let label = if query.is_some() {
+        let label = if query.is_some() || confirmation.is_some() {
             purpose.clone()
         } else if purpose == "diff-search"
             && let Some(kind) = self.pages.diff_search_kind()
@@ -1445,7 +1534,7 @@ impl Workbench {
         self.editor.open_prompt(label, text, &scopes, query);
         self.prompt = Some(PromptTarget::Page {
             purpose,
-            confirmation,
+            confirmation: confirmation.map(|token| (subscription, token)),
         });
     }
 
@@ -1522,7 +1611,7 @@ impl Workbench {
                 mode,
                 key_scope,
                 confirmation,
-            } if self.pages.subscription().is_some() => {
+            } => {
                 self.plugin_prompt(purpose, text, mode, key_scope, confirmation);
             }
             HostRequest::Layer {
@@ -1601,7 +1690,18 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
-        let foreground = self.pages.subscription() == Some(subscription_id);
+        let sidebar = self.git_sidebar_subscription(subscription_id);
+        let foreground = if matches!(
+            request,
+            HostRequest::MiniBuffer {
+                confirmation: Some(_),
+                ..
+            }
+        ) {
+            self.focused_pages_mut().subscription() == Some(subscription_id)
+        } else {
+            self.pages.subscription() == Some(subscription_id)
+        };
         match &request {
             HostRequest::Message { .. } | HostRequest::Error { .. } | HostRequest::Yank { .. } => {
                 self.host_request(request, state, None, effects)?;
@@ -1613,7 +1713,9 @@ impl Workbench {
                             *id == subscription_id && pending == purpose
                         })) =>
             {
-                let origin = if foreground {
+                let origin = if sidebar {
+                    self.git.as_ref().map(|git| &git.pages)
+                } else if self.pages.subscription() == Some(subscription_id) {
                     Some(&self.pages)
                 } else {
                     self.background_page(subscription_id)
@@ -1866,6 +1968,17 @@ impl Workbench {
                         }
                         HostRequest::RefreshGitComparisons { paths } => {
                             self.invalidate_git_sidebar_comparison(paths.as_deref());
+                        }
+                        request @ HostRequest::MiniBuffer {
+                            confirmation: Some(_),
+                            ..
+                        } => {
+                            self.page_publication_request(
+                                subscription_id,
+                                request,
+                                state,
+                                &mut effects,
+                            )?;
                         }
                         HostRequest::Message { text } => effects.push(Effect::Notice(text)),
                         HostRequest::Error { error } => effects.push(Effect::Error(error)),
@@ -2244,13 +2357,10 @@ impl Workbench {
             return Ok(true);
         }
         let count = std::mem::take(&mut self.page_count).value().unwrap_or(1);
-        if self.pages.kind() == Some("diff-text")
-            && TextCommand::parse(name).is_some()
-            && let Some((text, _)) = self.pages.preview_text()
+        if let Some(result) = self
+            .pages
+            .text_command(name, count, self.documents.registers())
         {
-            text.set_registers(self.documents.registers());
-        }
-        if let Some(result) = self.pages.text_command(name, count) {
             self.text_effect(
                 TextTarget::Preview(self.pages.subscription().unwrap()),
                 result?,
@@ -2397,26 +2507,24 @@ impl Workbench {
         if self.submitted_prompt.is_some() {
             return Ok(effects);
         }
+        if self.confirming_page_action() {
+            match key {
+                "Enter" => self.notify_prompt(PromptEvent::Submit, state, &mut effects),
+                "Esc" => self.notify_prompt(PromptEvent::Cancel, state, &mut effects),
+                _ => {}
+            }
+            return Ok(effects);
+        }
         let editor_focused = self.editor.help_focused() || self.editor.prompt_active();
         if !editor_focused && self.apply_pending_key(key, state, &mut effects)? {
             return Ok(effects);
         }
-        let (mut scopes, mode) = self.key_context(state);
-        if !editor_focused
-            && matches!(mode, ModeId::NORMAL | ModeId::SELECT)
-            && self.editor.git_operations_key(key)
-        {
-            self.git_operation_key_scopes(state, &mut scopes);
-        }
+        let keys = self.key_context(state);
         let command_buffer_kind = self.command_buffer_kind(state).map(str::to_owned);
         let command_prompt_was_active = self.editor.command_prompt_active();
         let input = self.editor.handle_key(
             key,
-            KeyContext {
-                scopes: &scopes,
-                mode,
-                command_buffer_kind: command_buffer_kind.as_deref(),
-            },
+            keys.context(command_buffer_kind.as_deref()),
             width,
             self.height,
         );
@@ -2454,7 +2562,7 @@ impl Workbench {
             }
             ClientInput::Unbound => {
                 if self
-                    .apply_unbound_key(key, mode, state, &mut effects)?
+                    .apply_unbound_key(key, keys.mode, state, &mut effects)?
                     .is_break()
                 {
                     return Ok(effects);
@@ -2583,7 +2691,7 @@ impl Workbench {
     fn apply_paste(&mut self, text: &str, state: &SessionSnapshot) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         self.clipboard = None;
-        if self.submitted_prompt.is_some() {
+        if self.submitted_prompt.is_some() || self.confirming_page_action() {
             return Ok(effects);
         }
         if self.editor.paste(text) {
@@ -2626,7 +2734,7 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
-        let (scopes, _) = self.key_context(state);
+        let keys = self.key_context(state);
         let command = self
             .editor
             .catalog()
@@ -2634,7 +2742,7 @@ impl Workbench {
             .with_context(|| format!("unknown command: {name}"))?;
         command.require_available(
             zess_plugin::CommandContext {
-                scopes: &scopes,
+                scopes: &keys.scopes,
                 buffer_kind: self.command_buffer_kind(state),
                 ..Default::default()
             },

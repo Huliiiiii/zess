@@ -492,6 +492,15 @@ struct Prompt {
 
 impl Prompt {
     fn insert_text(&mut self, value: &str) {
+        if matches!(
+            self.kind,
+            PromptKind::MiniBuffer {
+                confirmation: Some(_),
+                ..
+            }
+        ) {
+            return;
+        }
         let single_line;
         let value = if value.contains(['\r', '\n']) {
             single_line = value.replace("\r\n", "\n").replace(['\r', '\n'], " ");
@@ -1979,10 +1988,28 @@ impl Session {
                 ],
                 self.identities.intern_mode(text.view(id).mode()),
             ),
-            Buffer::PreviewDiff { .. } => (
-                smallvec![global, scope("preview"), scope("diff")],
-                ModeId::NORMAL,
-            ),
+            Buffer::PreviewDiff { diff, .. } => {
+                let mut scopes = smallvec![global, scope("preview"), scope("diff")];
+                let location = &view.location;
+                let index = diff.index(location.diff_presentation);
+                if let Some(zess_git::DiffSource::Changes { side }) = &diff.source
+                    && self.preview_source(id).is_some()
+                    && self.ensure_diff_ready(id).is_ok()
+                    && location
+                        .diff_selection
+                        .rows(index)
+                        .is_some_and(|mut rows| rows.any(|row| index.rows[row].block.is_some()))
+                    && diff
+                        .selected_patch_rows(location.diff_presentation, &location.diff_selection)
+                        .is_ok()
+                {
+                    scopes.push(scope(match side {
+                        zess_git::DiffSide::Unstaged => "git-selection-unstaged",
+                        zess_git::DiffSide::Staged => "git-selection-staged",
+                    }));
+                }
+                (scopes, ModeId::NORMAL)
+            }
             Buffer::PreviewRows { .. } => (
                 smallvec![
                     global,

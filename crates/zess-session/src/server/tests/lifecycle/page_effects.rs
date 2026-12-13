@@ -453,7 +453,7 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     clippy::too_many_lines,
     reason = "The same sidebar selection drives staging, a stale unstage, and the current unstage so each transition can be checked against the Index and disk."
 )]
-fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
+fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_unstage_them() {
     use cache::git;
 
     let server = Server::start("keep");
@@ -481,7 +481,7 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
         sequence: 1,
     };
     let mut input = client.subscribe(1, page_id, "git-sidebar", "file:staged.txt");
-    let apply_files = |client: &mut Client, id, input| {
+    let invoke = |client: &mut Client, id, name: &str, input| {
         client.command(
             id,
             CommandAction::Invoke {
@@ -489,7 +489,7 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
                     subscription_id: 1,
                     input,
                 },
-                name: "git.sidebar.apply-files".into(),
+                name: name.into(),
                 argument: json!({}),
             },
         );
@@ -508,7 +508,7 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
     };
     let paths = ["staged.txt", "added.txt", "also.txt"];
     input.selection.selected = paths.map(|path| format!("file:{path}")).into();
-    apply_files(&mut client, 1, input.clone());
+    invoke(&mut client, 1, "git.sidebar.stage", input.clone());
 
     let mut applied = false;
     let mut staged_revision = None;
@@ -547,7 +547,7 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
     assert_eq!(git(&server, &["show", ":also.txt"]), "also selected");
     assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
 
-    apply_files(&mut client, 2, input.clone());
+    invoke(&mut client, 2, "git.sidebar.unstage", input.clone());
     let stale = client.result(2);
     assert!(
         matches!(
@@ -567,7 +567,7 @@ fn sidebar_toggle_stages_selected_disk_changes_then_unstages_the_selection() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
 
     input.item_source_revision = staged_revision;
-    apply_files(&mut client, 3, input);
+    invoke(&mut client, 3, "git.sidebar.unstage", input);
     assert_applied(client.result(3));
     assert_eq!(git(&server, &["diff", "--cached", "--name-only"]), "");
     assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
@@ -1260,7 +1260,7 @@ fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
         input: input.clone(),
         purpose: purpose.clone(),
         confirmation: Some(token),
-        text: "yes".into(),
+        text: String::new(),
         cancelled: false,
     };
     client.command(2, submit(expired.clone()));

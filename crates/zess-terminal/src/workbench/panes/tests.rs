@@ -169,14 +169,14 @@ fn reconnecting_clears_the_minibuffer_for_a_cancelled_discard() {
     let origin = workbench.pages.subscription().unwrap();
     let mut update = publication(origin, 0, &["note.txt"]);
     update.output.requests.push(HostRequest::MiniBuffer {
-        purpose: "Restore working tree from index: \"note.txt\". Type yes to confirm".into(),
+        purpose: "Restore working tree from index: \"note.txt\" · Enter confirm · Esc cancel"
+            .into(),
         text: String::new(),
         mode: zess_plugin::MiniBufferMode::Text,
         key_scope: None,
         confirmation: Some("client:1".into()),
     });
     workbench.apply_resource(update, &state).unwrap();
-    workbench.paste("yes", &state).unwrap();
     assert!(workbench.editor.prompt_active());
 
     workbench.reconnect();
@@ -329,7 +329,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
         .apply_resource(publication(origin, 0, &["current file"]), &state)
         .unwrap();
 
-    let purpose = "Restore working tree from index: \"current file\". Type yes to confirm";
+    let purpose = "Restore working tree from index: \"current file\" · Enter confirm · Esc cancel";
     let mut confirmation = publication(origin, 0, &["old file"]);
     confirmation.output.requests = vec![
         HostRequest::Preview {
@@ -355,13 +355,15 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
     assert!(!output(&frame).contains("old file"));
     assert!(!output(&frame).contains("old preview"));
     assert_eq!(workbench.pages.scope(), Some("git"));
-    workbench.paste("yes", &state).unwrap();
+    assert_eq!(frame.prompt, purpose);
+    assert!(frame.cursor.is_none());
+    assert!(workbench.paste("no", &state).unwrap().is_empty());
     let effects = workbench.key("Enter", &state, 100).unwrap();
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Command(CommandAction::PagePrompt {
             subscription_id, input, purpose: submitted, confirmation: Some(token), text, cancelled: false,
-        }) if *subscription_id == origin && submitted == purpose && text == "yes"
+        }) if *subscription_id == origin && submitted == purpose && text.is_empty()
             && token == "client:1"
             && input.selection.primary.as_deref() == Some("current file")
     )));

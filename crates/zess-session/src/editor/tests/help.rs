@@ -120,44 +120,83 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
     let catalog = session.binding_catalog();
-    for (scopes, buffer_kind, sidebar, diff) in [
-        (&["global", "text"][..], None, false, false),
-        (
-            &["global", "data", "git-sidebar"][..],
-            Some("git-sidebar"),
-            true,
-            false,
-        ),
-        (
-            &["global", "text", "git-diff-editor", "git-project-diff"][..],
-            None,
-            false,
-            true,
-        ),
+    let sidebar_scopes = &["global", "data", "multi-buffer", "git-sidebar"][..];
+    let diff_scopes = &[
+        "global",
+        "text",
+        "git-diff-editor",
+        "multi-buffer",
+        "git-project-diff",
+    ][..];
+    for (scopes, operation) in [
+        (&["global", "text"][..], None),
+        (sidebar_scopes, None),
+        (sidebar_scopes, Some("git-sidebar-unstaged")),
+        (sidebar_scopes, Some("git-sidebar-staged")),
+        (diff_scopes, None),
+        (diff_scopes, Some("git-hunk-unstaged")),
+        (diff_scopes, Some("git-hunk-staged")),
+        (diff_scopes, Some("git-hunk-deleted-file")),
     ] {
+        let sidebar = scopes == sidebar_scopes;
+        let diff = scopes == diff_scopes;
         let scope_ids = scopes
             .iter()
+            .copied()
+            .chain(operation)
             .map(|name| session.identities.intern_scope(name))
             .collect::<Vec<_>>();
         let context = CommandContext {
             scopes: &scope_ids,
-            buffer_kind,
+            buffer_kind: sidebar.then_some("git-sidebar"),
             ..Default::default()
         };
         let candidates =
             zess_plugin::command_menu::command_candidates(&catalog.commands, context, "");
         for (name, expected) in [
             ("theme", true),
+            ("outline", true),
             ("git.sidebar", true),
             ("git.sidebar.open", sidebar),
+            (
+                "git.sidebar.stage",
+                operation == Some("git-sidebar-unstaged"),
+            ),
+            (
+                "git.sidebar.unstage",
+                operation == Some("git-sidebar-staged"),
+            ),
+            (
+                "git.sidebar.discard",
+                operation == Some("git-sidebar-unstaged"),
+            ),
             ("git.files.toggle-layout", sidebar),
             ("git.diff.toggle-layout", diff),
+            (
+                "git.diff.stage-hunk",
+                matches!(
+                    operation,
+                    Some("git-hunk-unstaged" | "git-hunk-deleted-file")
+                ),
+            ),
+            (
+                "git.diff.unstage-hunk",
+                operation == Some("git-hunk-staged"),
+            ),
+            (
+                "git.diff.restore-hunk",
+                operation == Some("git-hunk-unstaged"),
+            ),
+            (
+                "git.diff.restore-deleted-file",
+                operation == Some("git-hunk-deleted-file"),
+            ),
             ("git.project-diff.symbols", sidebar || diff),
         ] {
             assert_eq!(
                 candidates.iter().any(|candidate| candidate.name == name),
                 expected,
-                "{scopes:?}: {name}"
+                "{scopes:?} {operation:?}: {name}"
             );
         }
     }
@@ -249,11 +288,18 @@ fn staging_keys_follow_the_focused_git_scope() {
     for mode in ["normal", "select"] {
         let base = ["global", "data"];
         let sidebar = ["global", "data", "git-sidebar"];
-        assert!(matches!(
-            keymap.resolve(&sidebar, mode, &["a".into()]),
-            KeyResolution::Command("git.sidebar.apply-files")
-        ));
-        for key in ["s", "u", "Tab"] {
+        for (scope, key, command) in [
+            ("git-sidebar-unstaged", "s", "git.sidebar.stage"),
+            ("git-sidebar-staged", "u", "git.sidebar.unstage"),
+            ("git-sidebar-unstaged", "d", "git.sidebar.discard"),
+        ] {
+            let scopes = ["global", "data", "git-sidebar", scope];
+            assert!(matches!(
+                keymap.resolve(&scopes, mode, &[key.into()]),
+                KeyResolution::Command(resolved) if resolved == command
+            ));
+        }
+        for key in ["s", "u", "d", "a", "t", "Tab", "Enter", "Esc"] {
             let keys = [key.into()];
             match (
                 keymap.resolve(&sidebar, mode, &keys),
@@ -301,6 +347,22 @@ fn staging_keys_follow_the_focused_git_scope() {
             (
                 "git-sidebar-staged",
                 [None, Some("git.sidebar.unstage"), None, None],
+            ),
+            (
+                "git-preview-unstaged",
+                [Some("git.diff.stage-hunk"), None, None, None],
+            ),
+            (
+                "git-preview-staged",
+                [None, Some("git.diff.unstage-hunk"), None, None],
+            ),
+            (
+                "git-selection-unstaged",
+                [Some("diff.apply-selection"), None, None, None],
+            ),
+            (
+                "git-selection-staged",
+                [None, Some("diff.apply-selection"), None, None],
             ),
             (
                 "git-hunk-unstaged",
@@ -457,6 +519,42 @@ fn the_git_sidebar_and_diff_editor_use_the_global_window_keys() {
                 keymap.resolve(&diff, mode, &["space".into(), key.into()]),
                 KeyResolution::Unbound
             ));
+        }
+    }
+}
+
+#[test]
+fn diff_previews_inherit_text_selection_and_only_formatted_diffs_offer_a_text_toggle() {
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let keymap = session.binding_catalog().bind_keymap(&session.identities);
+    for scopes in [
+        &["global", "text", "preview", "git-diff", "diff-text"][..],
+        &[
+            "global",
+            "text",
+            "preview",
+            "diff-formatted",
+            "diff",
+            "git-diff",
+        ],
+        &["global", "text", "git-diff-editor"],
+        &["global", "text", "git-diff-editor", "diff-formatted"],
+        &["global", "text", "git-diff-editor", "git-project-diff"],
+    ] {
+        for mode in ["normal", "select"] {
+            for (key, command) in [("a", "text.append"), ("v", "text.select-mode")] {
+                assert!(matches!(
+                    keymap.resolve(scopes, mode, &[key.into()]),
+                    KeyResolution::Command(resolved) if resolved == command
+                ));
+            }
+            let toggle = keymap.resolve(scopes, mode, &["space".into(), "t".into()]);
+            if scopes.contains(&"diff-formatted") {
+                assert!(matches!(toggle, KeyResolution::Command("diff.toggle-text")));
+            } else {
+                assert!(matches!(toggle, KeyResolution::Unbound));
+            }
         }
     }
 }

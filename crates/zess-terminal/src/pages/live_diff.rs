@@ -164,6 +164,78 @@ fn select_hunk_line(text: &mut TextBuffer, view: u64, line: usize) {
     text.select_at(view, position, extend);
 }
 
+fn patch_hunk_line<'a>(
+    changes: impl DoubleEndedIterator<Item = &'a AlignedChange>,
+    side: DiffSide,
+    source: SectionSource,
+    selection: Option<(&TextBuffer, u64)>,
+    last: usize,
+) -> Option<usize> {
+    let edge = selection.and_then(|(text, view)| {
+        let rows = text
+            .selections(view)
+            .into_iter()
+            .flat_map(|cursor| [cursor.row, cursor.anchor_row]);
+        match side {
+            DiffSide::Unstaged => rows.max(),
+            DiffSide::Staged => rows.min(),
+        }
+    });
+    let mut lines = changes.filter_map(|change| {
+        if let Some(edge) = edge {
+            let rows = match source {
+                SectionSource::Baseline => change.lines.original.clone(),
+                SectionSource::Current => change.lines.modified_rows(last),
+            };
+            if match side {
+                DiffSide::Unstaged => rows.start <= edge,
+                DiffSide::Staged => rows.end > edge || rows.start >= edge,
+            } {
+                return None;
+            }
+        }
+        Some(change.lines.modified.start.min(last))
+    });
+    match side {
+        DiffSide::Unstaged => lines.next(),
+        DiffSide::Staged => lines.next_back(),
+    }
+}
+
+fn select_patch_hunk(pane: DocumentPane, line: usize, documents: &mut Documents) {
+    documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            if text.view(pane.view_id).mode() == "select" {
+                text.set_text_mode(pane.view_id, zess_text::TextMode::Normal)
+                    .expect("normal mode is available on both sides of a Git comparison");
+            }
+            select_hunk_line(text, pane.view_id, line);
+            Ok(TextEffect::default())
+        })
+        .expect("the patch destination belongs to a loaded document");
+}
+
+pub(crate) fn has_explicit_selection(text: &TextBuffer, view: u64) -> bool {
+    match text.selections(view).as_slice() {
+        [] => false,
+        [cursor] => {
+            text.view(view).mode() == "select"
+                || (cursor.row, cursor.column) != (cursor.anchor_row, cursor.anchor_column)
+        }
+        _ => true,
+    }
+}
+
+fn intersects_selection(rows: &Range<usize>, lines: &[RangeInclusive<usize>]) -> bool {
+    lines
+        .iter()
+        .any(|line| *line.start() < rows.end && rows.start <= *line.end())
+}
+
+fn selection_covers(lines: &[RangeInclusive<usize>], mut rows: Range<usize>) -> bool {
+    rows.all(|row| lines.iter().any(|range| range.contains(&row)))
+}
+
 fn selected_worktree_lines(
     pane: DocumentPane,
     documents: &Documents,
@@ -187,7 +259,7 @@ fn stage_worktree_lines(
     lines: Vec<RangeInclusive<usize>>,
 ) -> Result<()> {
     documents.stage(
-        pane.buffer_id,
+        pane,
         DocumentStage {
             index: index.clone(),
             lines,
@@ -366,6 +438,31 @@ impl ComparisonLines {
         self.worktree_hunk(pane, documents).is_ok()
     }
 
+    pub(crate) fn has_selected_changes(&self, pane: DocumentPane, documents: &Documents) -> bool {
+        let Some(text) = documents.text(pane.buffer_id) else {
+            return false;
+        };
+        let Some(changes) = self.completed(text.version()) else {
+            return false;
+        };
+        let Ok(lines) = selected_worktree_lines(pane, documents) else {
+            return false;
+        };
+        let last = text.line_count().saturating_sub(1);
+        let mut selected = false;
+        for change in changes.as_ref() {
+            let rows = change.lines.modified_rows(last);
+            if !intersects_selection(&rows, &lines) {
+                continue;
+            }
+            if !change.lines.allows_partial_staging() && !selection_covers(&lines, rows) {
+                return false;
+            }
+            selected = true;
+        }
+        selected
+    }
+
     pub(crate) fn stage_hunk(
         &self,
         pane: DocumentPane,
@@ -393,6 +490,24 @@ impl ComparisonLines {
             .take(change.original.len())
             .collect();
         restore_worktree_change(pane, documents, change.modified.clone(), replacement)
+    }
+
+    pub(crate) fn advance_worktree_hunk(&self, pane: DocumentPane, documents: &mut Documents) {
+        let Some(text) = documents.text(pane.buffer_id) else {
+            return;
+        };
+        let Some(changes) = self.completed(text.version()) else {
+            return;
+        };
+        if let Some(line) = patch_hunk_line(
+            changes.iter(),
+            DiffSide::Unstaged,
+            SectionSource::Current,
+            Some((text, pane.view_id)),
+            text.line_count().saturating_sub(1),
+        ) {
+            select_patch_hunk(pane, line, documents);
+        }
     }
 
     pub(crate) fn move_worktree_hunk(
@@ -976,6 +1091,30 @@ impl Editor {
         true
     }
 
+    pub(crate) fn has_selection(&self, documents: &Documents) -> bool {
+        if self.baseline_focused {
+            return has_explicit_selection(&self.index, BASELINE_VIEW);
+        }
+        documents
+            .text(self.pane.buffer_id)
+            .is_some_and(|text| has_explicit_selection(text, self.pane.view_id))
+    }
+
+    pub(crate) fn selection_side(&self, documents: &Documents) -> Option<DiffSide> {
+        match self.source {
+            Source::Worktree(_) => (!self.baseline_focused
+                && self
+                    .comparison_lines
+                    .has_selected_changes(self.pane, documents))
+            .then_some(DiffSide::Unstaged),
+            Source::WorktreeDeletion(_) => self
+                .stage_worktree_deletion()
+                .ok()
+                .map(|_| DiffSide::Unstaged),
+            Source::Staged { .. } => self.staged_patch(documents).ok().map(|_| DiffSide::Staged),
+        }
+    }
+
     fn selected_lines(&self, documents: &Documents) -> Result<Vec<RangeInclusive<usize>>> {
         ensure!(
             !self.baseline_focused,
@@ -1078,7 +1217,7 @@ impl Editor {
         let Source::WorktreeDeletion(index) = &self.source else {
             anyhow::bail!("open a deletion comparison to stage a deleted file");
         };
-        if self.index.view(BASELINE_VIEW).mode() == "select" {
+        if has_explicit_selection(&self.index, BASELINE_VIEW) {
             let last = self.index.line_count().saturating_sub(1);
             let last = if self.index.line_to_char(last) == self.index.rope().len_chars() {
                 last.saturating_sub(1)
@@ -1091,7 +1230,7 @@ impl Editor {
                     (range.row.min(range.anchor_row)..=range.row.max(range.anchor_row))
                         .contains(&line)
                 })),
-                "select the entire deletion or stage it in normal mode"
+                "select the entire deletion or clear the selection"
             );
         }
         Ok((&self.target.as_ref().unwrap().path, index))
@@ -1107,24 +1246,21 @@ impl Editor {
         };
         let revision = patch_revision.context("No staged text hunks to unstage")?;
         let lines = self.selected_lines(documents)?;
-        let mode = documents.mode(self.pane.buffer_id, self.pane.view_id);
+        let explicit = self.has_selection(documents);
         let last = documents
             .line_count(self.pane.buffer_id)
             .context("wait for the Git comparison to finish")?
             .saturating_sub(1);
         let mut rows = Vec::new();
         for hunk in hunks {
-            let mut hunk_lines = hunk.change.modified_rows(last);
-            let selected = lines
-                .iter()
-                .any(|line| *line.start() < hunk_lines.end && hunk_lines.start <= *line.end());
-            if !selected {
+            let hunk_lines = hunk.change.modified_rows(last);
+            if !intersects_selection(&hunk_lines, &lines) {
                 continue;
             }
-            if mode == Some("select") {
+            if explicit {
                 ensure!(
-                    hunk_lines.all(|line| lines.iter().any(|range| range.contains(&line))),
-                    "select the entire staged hunk or move the cursor onto it in normal mode"
+                    selection_covers(&lines, hunk_lines),
+                    "select the entire staged hunk or clear the selection"
                 );
             }
             rows.push(hunk.rows.clone());
@@ -1263,6 +1399,64 @@ impl Editor {
             cursor,
             last,
         ))
+    }
+
+    pub(crate) const fn has_staged_hunks(&self) -> bool {
+        matches!(&self.source, Source::Staged { patch_revision: Some(_), hunks } if !hunks.is_empty())
+    }
+
+    pub(crate) fn patch_hunk_line(
+        &self,
+        documents: &Documents,
+        side: DiffSide,
+        from_cursor: bool,
+        hunks: Option<&[ProjectHunk]>,
+    ) -> Option<usize> {
+        let document = documents.text(self.pane.buffer_id)?;
+        let (source, selection) = if self.baseline_focused {
+            (SectionSource::Baseline, (&self.index, BASELINE_VIEW))
+        } else {
+            (SectionSource::Current, (document, self.pane.view_id))
+        };
+        let changes = self
+            .changes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, change)| {
+                let eligible = hunks.is_none_or(|hunks| {
+                    matches!(
+                        (side, hunks[index]),
+                        (DiffSide::Staged, ProjectHunk::Staged { .. })
+                            | (DiffSide::Unstaged, ProjectHunk::Unstaged { .. })
+                    )
+                });
+                eligible.then_some(change)
+            });
+        patch_hunk_line(
+            changes,
+            side,
+            source,
+            from_cursor.then_some(selection),
+            document.line_count().saturating_sub(1),
+        )
+    }
+
+    pub(crate) fn advance_patch(&mut self, documents: &mut Documents, side: DiffSide) {
+        if self.section_layout_ready(documents)
+            && let Some(line) = self.patch_hunk_line(documents, side, true, None)
+        {
+            self.goto_patch_hunk(documents, line);
+        }
+    }
+
+    pub(crate) fn goto_patch_hunk(&mut self, documents: &mut Documents, line: usize) {
+        if self.is_worktree_deleted() {
+            self.baseline_focused = true;
+            select_hunk_line(&mut self.index, BASELINE_VIEW, line);
+        } else {
+            self.baseline_focused = false;
+            select_patch_hunk(self.pane, line, documents);
+        }
     }
 
     pub(crate) fn goto_hunk_line(

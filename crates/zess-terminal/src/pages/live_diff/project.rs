@@ -485,10 +485,85 @@ pub(crate) struct CombinedSection {
     pub(crate) editor: Editor,
     staged: Rc<[AlignedChange]>,
     unstaged: Rc<[AlignedChange]>,
-    hunks: Vec<ProjectHunk>,
+    pub(crate) hunks: Vec<ProjectHunk>,
 }
 
 impl CombinedSection {
+    pub(crate) fn selected_staged_patch(
+        &self,
+        staged: &Editor,
+        documents: &Documents,
+    ) -> Result<Option<PagePatch>> {
+        ensure!(
+            self.editor.section_layout_ready(documents),
+            "wait for the Git comparison to finish"
+        );
+        if self.editor.is_worktree_deleted() {
+            ensure!(
+                self.hunks
+                    .iter()
+                    .all(|hunk| matches!(hunk, ProjectHunk::Unstaged { .. })),
+                "open the unstaged comparison to select the deleted file's Index text"
+            );
+            self.editor.stage_worktree_deletion()?;
+            return Ok(None);
+        }
+        let lines = self.editor.selected_lines(documents)?;
+        let last = documents
+            .line_count(self.editor.pane.buffer_id)
+            .context("wait for the Git comparison to finish")?
+            .saturating_sub(1);
+        let mut unstaged = false;
+        let mut patch = None;
+        for (change, hunk) in self.editor.changes.iter().zip(&self.hunks) {
+            let rows = change.lines.modified_rows(last);
+            if !intersects_selection(&rows, &lines) {
+                continue;
+            }
+            match *hunk {
+                ProjectHunk::Overlap => anyhow::bail!(
+                    "the selection contains overlapping edits; open the exact Git comparison"
+                ),
+                ProjectHunk::Unstaged { .. } => {
+                    ensure!(
+                        change.lines.allows_partial_staging() || selection_covers(&lines, rows),
+                        "select the entire replacement to stage it"
+                    );
+                    unstaged = true;
+                }
+                ProjectHunk::Staged { baseline, line } => {
+                    ensure!(
+                        selection_covers(&lines, rows),
+                        "select the entire staged hunk or clear the selection"
+                    );
+                    let source = if baseline {
+                        SectionSource::Baseline
+                    } else {
+                        SectionSource::Current
+                    };
+                    let (revision, target, hunk) = staged
+                        .staged_hunk_at(source, line, documents)
+                        .map_err(anyhow::Error::msg)?;
+                    patch
+                        .get_or_insert_with(|| PagePatch {
+                            revision,
+                            side: DiffSide::Staged,
+                            target: target.clone(),
+                            rows: Vec::new(),
+                        })
+                        .rows
+                        .push(hunk.rows.clone());
+                }
+            }
+        }
+        ensure!(unstaged || patch.is_some(), "select a Git change");
+        ensure!(
+            !unstaged || patch.is_none(),
+            "the selection contains staged and unstaged edits; open the exact Git comparison"
+        );
+        Ok(patch)
+    }
+
     pub(crate) fn hunk(&self, documents: &Documents, layout: Layout) -> Option<ProjectHunk> {
         if !self.editor.section_layout_ready(documents) {
             return None;

@@ -130,17 +130,15 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
     session.command("git").unwrap();
     settle(&mut session);
     session.execute_command("git.discard", &json!({})).unwrap();
-    assert_eq!(
-        prompt_text(&mut session),
-        "Restore working tree from index: \"note.txt\". Type yes to confirm: "
-    );
+    let prompt = "Restore working tree from index: \"note.txt\" · Enter confirm · Esc cancel";
+    assert_eq!(prompt_text(&mut session), prompt);
+    session.input("x");
+    assert_eq!(prompt_text(&mut session), prompt);
     session.input("Esc");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
     session.execute_command("git.discard", &json!({})).unwrap();
-    for key in ["y", "e", "s", "Enter"] {
-        session.input(key);
-    }
+    session.input("Enter");
     settle(&mut session);
     assert_eq!(fs::read_to_string(&path).unwrap(), "index\n");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");

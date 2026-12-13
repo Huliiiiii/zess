@@ -113,7 +113,7 @@ impl DiffText {
         }
     }
 
-    fn raw_row(&self, line: usize) -> Option<usize> {
+    pub(super) fn raw_row(&self, line: usize) -> Option<usize> {
         self.raw_rows.get(line).copied()
     }
 
@@ -204,7 +204,7 @@ impl DiffPreview {
         }
     }
 
-    fn patch_selection_at_cursor(&self) -> Selection {
+    pub(super) fn patch_selection_at_cursor(&self) -> Selection {
         if let Some(text) = &self.text
             && !text.patch_selected()
         {
@@ -215,6 +215,51 @@ impl DiffPreview {
             return selection;
         }
         self.selection.clone()
+    }
+
+    pub(super) fn advance_patch_selection(&mut self, side: zess_git::DiffSide) {
+        let index = self.diff.index(self.presentation);
+        let forward = side == zess_git::DiffSide::Unstaged;
+        let edge = if let Some(text) = &self.text
+            && !text.patch_selected()
+        {
+            let rows = text
+                .buffer
+                .selections(PREVIEW_VIEW)
+                .into_iter()
+                .flat_map(|cursor| [cursor.row, cursor.anchor_row])
+                .filter_map(|row| text.raw_row(row));
+            if forward { rows.max() } else { rows.min() }
+        } else {
+            self.selection.rows(index).map(|range| {
+                if forward {
+                    *range.end()
+                } else {
+                    *range.start()
+                }
+            })
+        };
+        let Some(edge) = edge else {
+            return;
+        };
+        let mut selection = Selection::Line { head: None };
+        if !selection.select_at(index, edge, false) {
+            return;
+        }
+        selection.move_by(index, forward, true);
+        if selection.row() == Some(edge) {
+            return;
+        }
+        selection.select_block(index);
+        self.selection = selection;
+        self.follow_selection = true;
+        self.show_search_match = false;
+        if let Some(text) = &mut self.text {
+            text.buffer
+                .set_text_mode(PREVIEW_VIEW, zess_text::TextMode::Normal)
+                .expect("read-only previews support normal mode");
+            text.goto_raw(self.selection.row());
+        }
     }
 
     pub(super) fn restore_from(&mut self, previous: &Self, viewport: &PreviewViewport) {
@@ -311,7 +356,7 @@ impl DiffPreview {
 
     pub(super) fn toggle_text(&mut self, viewport: &mut PreviewViewport) -> bool {
         if self.diff.rendered.is_none() {
-            return self.text.is_some();
+            return false;
         }
         self.cancel_search(viewport);
         if self.text.is_some() {
@@ -472,8 +517,11 @@ impl DiffPreview {
         switches_to_raw: bool,
     ) -> bool {
         let selected = row.is_some_and(|row| {
-            self.selection
-                .select_at(self.diff.index(self.presentation), row, extend)
+            let index = self.diff.index(self.presentation);
+            if !extend && self.text.is_some() && index.rows[row].kind == Some(LineKind::Context) {
+                self.selection = Selection::Line { head: None };
+            }
+            self.selection.select_at(index, row, extend)
         });
         if selected {
             self.follow_selection = extend || switches_to_raw;

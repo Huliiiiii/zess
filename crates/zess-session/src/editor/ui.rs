@@ -35,6 +35,11 @@ impl Prompt {
                 kind.prompt_label().into()
             }
             PromptKind::Filter { .. } => unreachable!("filters have a query"),
+            PromptKind::MiniBuffer {
+                purpose,
+                confirmation: Some(_),
+                ..
+            } => purpose.clone(),
             PromptKind::MiniBuffer { purpose, .. } => format!("{purpose}: "),
         }
     }

@@ -580,6 +580,16 @@ impl Pages {
         .then(|| page.live_diff.as_ref().unwrap().pane)
     }
 
+    pub(crate) fn advance_live_diff(&mut self, documents: &mut Documents) {
+        if let Some(editor) = self
+            .stack
+            .last_mut()
+            .and_then(|page| page.live_diff.as_mut())
+        {
+            editor.advance_patch(documents, DiffSide::Unstaged);
+        }
+    }
+
     pub(crate) fn poll_live_diff(&mut self, documents: &Documents) -> bool {
         let Some(page) = self
             .stack
@@ -616,13 +626,27 @@ impl Pages {
         }
     }
 
-    pub(crate) fn live_hunk_side(&self, documents: &Documents) -> Option<DiffSide> {
+    pub(crate) fn live_editor(&self) -> Option<&live_diff::Editor> {
         self.live_document()?;
+        self.stack.last()?.live_diff.as_ref()
+    }
+
+    pub(crate) fn can_toggle_diff_text(&self) -> bool {
         self.stack
-            .last()?
-            .live_diff
-            .as_ref()?
-            .cursor_hunk_side(documents)
+            .last()
+            .is_some_and(|page| page.previews.can_toggle_diff_text())
+    }
+
+    pub(crate) fn preview_patch_scope(&self) -> Option<&'static str> {
+        let page = self.stack.last()?;
+        page.subscription.as_ref()?.patch_revision?;
+        page.previews.patch_scope()
+    }
+
+    pub(crate) fn advance_patch_selection(&mut self, side: DiffSide) {
+        if let Some(page) = self.stack.last_mut() {
+            page.previews.advance_patch_selection(side);
+        }
     }
 
     #[expect(
@@ -1135,21 +1159,24 @@ impl Pages {
                 scope_id("preview-source"),
                 scope_id("preview"),
             ]),
-            "diff-text" => {
-                scopes.extend([scope_id("text"), scope_id("preview")]);
-                if scope != kind {
+            "diff" | "diff-text" => {
+                let formatted = self.can_toggle_diff_text();
+                if kind == "diff-text" || formatted {
+                    scopes.push(scope_id("text"));
+                }
+                scopes.push(scope_id("preview"));
+                if formatted {
+                    scopes.push(scope_id("diff-formatted"));
+                }
+                if kind == "diff-text" && scope != kind {
                     scopes.push(scope_id(scope));
                 }
-                scopes.push(scope_id(kind));
-                return Some((scopes, self.mode().unwrap_or(ModeId::NORMAL)));
             }
-            "diff" | "preview" | "preview-rows" => {
+            "preview" | "preview-rows" => {
                 if kind == "preview" {
                     scopes.push(scope_id("text"));
                 }
-                if kind != "diff" {
-                    scopes.push(scope_id("preview-source"));
-                }
+                scopes.push(scope_id("preview-source"));
                 scopes.push(scope_id("preview"));
             }
             _ => {
@@ -1165,7 +1192,7 @@ impl Pages {
         if scopes.last().is_none_or(|last| *last != scope_id(kind)) {
             scopes.push(scope_id(kind));
         }
-        if scope != kind {
+        if scope != kind && kind != "diff-text" {
             scopes.push(scope_id(scope));
         }
         Some((scopes, self.mode().unwrap_or(ModeId::NORMAL)))
@@ -1518,12 +1545,13 @@ impl Pages {
         &mut self,
         name: &str,
         count: usize,
+        registers: zess_text::Registers,
     ) -> Option<anyhow::Result<zess_text::TextEffect>> {
         self.stack
             .last_mut()
             .filter(|page| page.subscription.is_some())?
             .previews
-            .text_command(name, count)
+            .text_command(name, count, registers)
     }
 
     pub(crate) fn text_input(
@@ -1769,14 +1797,21 @@ impl Pages {
             return true;
         }
         match name {
-            "diff.apply-selection" if !matches!(page.rows, PageRows::LocalItems) => {
+            "diff.apply-selection" | "git-diff.stage-hunk" | "git-diff.unstage-hunk"
+                if !matches!(page.rows, PageRows::LocalItems) =>
+            {
+                let hunk_side = match name {
+                    "git-diff.stage-hunk" => Some(DiffSide::Unstaged),
+                    "git-diff.unstage-hunk" => Some(DiffSide::Staged),
+                    _ => None,
+                };
                 let subscription = page.subscription.as_ref().unwrap();
                 match subscription
                     .patch_revision
                     .ok_or_else(|| {
                         anyhow::anyhow!("wait for the current Git preview to finish loading")
                     })
-                    .and_then(|revision| page.previews.selected_patch(revision))
+                    .and_then(|revision| page.previews.selected_patch(revision, hunk_side))
                 {
                     Ok(request) => self.actions.push(CommandAction::ApplyPagePatch {
                         subscription_id: subscription.id,

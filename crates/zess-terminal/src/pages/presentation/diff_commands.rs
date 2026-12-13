@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffSource, patch::RawPatch};
-use zess_text::diff::Presentation;
+use zess_text::diff::{Presentation, Selection};
 
 use super::diff_preview::DiffPreview;
 
@@ -59,9 +59,69 @@ impl Previews {
         ))
     }
 
+    pub(in crate::pages) fn patch_scope(&self) -> Option<&'static str> {
+        if !self.has_interactive_focus() {
+            return None;
+        }
+        let Content::Diff(preview) = &self.current().ok()?.content else {
+            return None;
+        };
+        let DiffSource::Changes { side } = preview.diff.source.as_ref()? else {
+            return None;
+        };
+        let index = preview.diff.index(preview.presentation);
+        let selected = if let Some(text) = &preview.text
+            && !text.patch_selected()
+        {
+            let mut target = None;
+            let mut changed = false;
+            for cursor in text.buffer.selections(super::PREVIEW_VIEW) {
+                let start = text.raw_row(cursor.row.min(cursor.anchor_row))?;
+                let end = text.raw_row(cursor.row.max(cursor.anchor_row))?;
+                let first = &preview.diff.file_at(start)?.target;
+                if target.is_some_and(|target| target != first)
+                    || &preview.diff.file_at(end)?.target != first
+                {
+                    return None;
+                }
+                target = Some(first);
+                changed |= index.rows[start..=end]
+                    .iter()
+                    .any(|row| row.block.is_some());
+            }
+            if !changed {
+                return None;
+            }
+            crate::pages::live_diff::has_explicit_selection(&text.buffer, super::PREVIEW_VIEW)
+        } else {
+            let selected = !matches!(preview.selection, Selection::Block { .. });
+            if !preview
+                .selection
+                .rows(index)?
+                .any(|row| index.rows[row].block.is_some())
+            {
+                return None;
+            }
+            if selected || preview.presentation == Presentation::Rendered {
+                preview
+                    .diff
+                    .selected_patch_rows(preview.presentation, &preview.selection)
+                    .ok()?;
+            }
+            selected
+        };
+        Some(match (side, selected) {
+            (DiffSide::Unstaged, true) => "git-selection-unstaged",
+            (DiffSide::Staged, true) => "git-selection-staged",
+            (DiffSide::Unstaged, false) => "git-preview-unstaged",
+            (DiffSide::Staged, false) => "git-preview-staged",
+        })
+    }
+
     pub(in crate::pages) fn selected_patch(
         &self,
         revision: u64,
+        hunk_side: Option<DiffSide>,
     ) -> Result<zess_protocol::resource::PagePatch> {
         let pane = self.current()?;
         let Content::Diff(preview) = &pane.content else {
@@ -70,7 +130,24 @@ impl Previews {
         let Some(DiffSource::Changes { side }) = preview.diff.source else {
             anyhow::bail!("this diff cannot be staged")
         };
-        let (file, rows) = if let Some(text) = &preview.text
+        let (file, rows) = if let Some(expected) = hunk_side {
+            ensure!(
+                side == expected,
+                "the preview shows the other side of the change"
+            );
+            let index = preview.diff.index(preview.presentation);
+            let mut selection = preview.patch_selection_at_cursor();
+            ensure!(
+                selection
+                    .row()
+                    .is_some_and(|row| index.rows[row].block.is_some()),
+                "move the cursor onto a Git hunk"
+            );
+            selection.select_block(index);
+            preview
+                .diff
+                .selected_patch_rows(preview.presentation, &selection)?
+        } else if let Some(text) = &preview.text
             && !text.patch_selected()
         {
             let mut file = None;
@@ -103,6 +180,18 @@ impl Previews {
             side,
             rows,
         })
+    }
+
+    pub(in crate::pages) fn advance_patch_selection(&mut self, side: DiffSide) {
+        if !self.has_interactive_focus() {
+            return;
+        }
+        if let Some(pane) = self.panes.get_mut(self.active)
+            && let Content::Diff(preview) = &mut pane.content
+            && preview.diff.source == Some(DiffSource::Changes { side })
+        {
+            preview.advance_patch_selection(side);
+        }
     }
 
     pub(in crate::pages) fn source(&self) -> Result<PreviewSource> {

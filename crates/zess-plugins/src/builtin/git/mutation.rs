@@ -3,8 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use zess_git::{
-    DiffSide, DiffTarget, GitEntry, GitStatusRevision, SelectedPath, StagingStatus,
-    WorktreeEntryStatus,
+    DiffTarget, GitEntry, GitStatusRevision, SelectedPath, StagingStatus, WorktreeEntryStatus,
     ignore::{IgnoreDestination, IgnoreRequest},
     mutation::{FileMutation, FileMutationRequest},
 };
@@ -269,30 +268,21 @@ pub(super) enum SelectedMutation {
 }
 
 #[derive(Clone, Copy)]
-enum FileAction {
-    Explicit(FileMutation),
-    ToggleStage,
-}
-
-#[derive(Clone, Copy)]
 enum MutationAction {
-    Files(FileAction),
+    Files(FileMutation),
     Ignore(IgnoreDestination),
 }
 
 impl MutationAction {
     const fn for_event(page: Page, event: Event) -> Option<Self> {
         match (page, event) {
-            (Page::Changes | Page::Sidebar, Event::Stage) => {
-                Some(Self::Files(FileAction::Explicit(FileMutation::Stage)))
-            }
+            (Page::Changes | Page::Sidebar, Event::Stage) => Some(Self::Files(FileMutation::Stage)),
             (Page::Changes | Page::Sidebar, Event::Unstage) => {
-                Some(Self::Files(FileAction::Explicit(FileMutation::Unstage)))
+                Some(Self::Files(FileMutation::Unstage))
             }
             (Page::Changes | Page::Sidebar, Event::Discard) => {
-                Some(Self::Files(FileAction::Explicit(FileMutation::Discard)))
+                Some(Self::Files(FileMutation::Discard))
             }
-            (Page::Sidebar, Event::ApplyFiles) => Some(Self::Files(FileAction::ToggleStage)),
             (Page::Changes, Event::Ignore) => Some(Self::Ignore(IgnoreDestination::Repository)),
             (Page::Changes, Event::Exclude) => Some(Self::Ignore(IgnoreDestination::Local)),
             _ => None,
@@ -312,8 +302,8 @@ impl MutationAction {
         );
         let paths = selected_paths(&input.selection, page == Page::Sidebar)?;
         ensure_paths_available(&paths, model.entries())?;
-        let action = match self {
-            Self::Files(action) => action,
+        let operation = match self {
+            Self::Files(operation) => operation,
             Self::Ignore(destination) => {
                 return Ok(SelectedMutation::Ignore(IgnoreRequest {
                     destination,
@@ -333,27 +323,11 @@ impl MutationAction {
                 .all(|entry| entry.staging_status() != StagingStatus::Conflict),
             "Cannot change a selection containing unresolved conflicts"
         );
-        let operation = match action {
-            FileAction::Explicit(operation) => operation,
-            FileAction::ToggleStage => {
-                if entries
-                    .iter()
-                    .any(|entry| entry.has_changes(DiffSide::Unstaged))
-                {
-                    FileMutation::Stage
-                } else {
-                    FileMutation::Unstage
-                }
-            }
-        };
         let side = operation.side();
         let has_selected_side = entries.iter().any(|entry| entry.has_changes(side));
         if !has_selected_side
             && matches!(model.mutation, MutationState::RefreshingStatus { .. })
-            && matches!(
-                action,
-                FileAction::Explicit(FileMutation::Stage | FileMutation::Unstage)
-            )
+            && matches!(operation, FileMutation::Stage | FileMutation::Unstage)
         {
             // An index write just finished. Wait for its side to appear on the
             // selected files, keeping their paths and rename sources fixed.
@@ -431,7 +405,7 @@ impl DiscardConfirmation {
         if !untracked.is_empty() {
             actions.push(format!("Delete untracked files: {}", untracked.join(", ")));
         }
-        let purpose = format!("{}. Type yes to confirm", actions.join("; "));
+        let purpose = format!("{} · Enter confirm · Esc cancel", actions.join("; "));
         let token = operation_id.clone().unwrap_or_else(|| {
             static NEXT_CONFIRMATION: AtomicU64 = AtomicU64::new(1);
             format!(
@@ -620,11 +594,7 @@ impl MutationIntent {
                 bail!("Git discard confirmation expired; run discard again");
             }
         };
-        let confirmed = response["cancelled"] != true
-            && response["text"]
-                .as_str()
-                .is_some_and(|text| text.trim() == "yes");
-        if !confirmed {
+        if response["cancelled"] != false || response["text"] != "" {
             return Ok(pending.operation_id.map(cancelled_operation));
         }
         if matches!(state, MutationState::Idle { epoch } if *epoch == pending.epoch) {

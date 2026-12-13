@@ -339,7 +339,9 @@ fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
             diff.raw.lines().skip(4).collect::<Vec<_>>(),
             ["@@ -1 +1 @@", "-historical", "+working"]
         );
-        session.input("v");
+        session
+            .execute_command("diff.range-selection", &serde_json::json!({}))
+            .unwrap();
         session.input("Esc");
         assert_eq!(session.client_state.focus, preview);
         assert!(matches!(
@@ -634,7 +636,9 @@ fn closing_changes_after_leaving_either_diff_pane_releases_its_previews() {
             .unwrap()
             .id;
         session.focus_view(target).unwrap();
-        session.input("v");
+        session
+            .execute_command("diff.range-selection", &serde_json::json!({}))
+            .unwrap();
         assert!(matches!(
             session.client_state.views[&target].location.diff_selection,
             diff::Selection::Range { .. }

@@ -384,6 +384,7 @@ impl SessionManagerLayer {
             scopes: &self.scopes,
             mode: self.list.pages.mode().unwrap_or(ModeId::NORMAL),
             command_buffer_kind: None,
+            hint_group: None,
         };
         let (command, label) = match self
             .list
@@ -471,6 +472,7 @@ impl SessionManagerLayer {
                 scopes: &self.scopes,
                 mode: self.list.pages.mode().unwrap_or(ModeId::NORMAL),
                 command_buffer_kind: None,
+                hint_group: None,
             },
         );
         if let Some(page) = self.menu.connection_prompt() {
@@ -607,6 +609,7 @@ impl SessionManagerLayer {
                         scopes: &self.scopes,
                         mode,
                         command_buffer_kind: None,
+                        hint_group: None,
                     },
                     width,
                     height,

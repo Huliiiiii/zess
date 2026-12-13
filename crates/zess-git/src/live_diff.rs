@@ -109,6 +109,10 @@ impl LineChange {
             self.modified.clone()
         }
     }
+
+    pub fn allows_partial_staging(&self) -> bool {
+        self.original.is_empty() || self.original.len() == self.modified.len()
+    }
 }
 
 pub fn compare_lines(original: &str, modified: &str) -> Vec<LineChange> {
@@ -160,7 +164,7 @@ fn select_lines(
             }
         } else if change.modified.clone().any(selected) {
             ensure!(
-                change.original.is_empty() || change.modified.clone().all(selected),
+                change.allows_partial_staging() || change.modified.clone().all(selected),
                 "Cannot stage part of a replacement that changes the line count. Select the whole hunk."
             );
             result.extend(old_lines[start..change.original.start].iter().copied());

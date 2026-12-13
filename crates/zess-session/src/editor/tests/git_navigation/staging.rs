@@ -348,9 +348,8 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
     session
         .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
-    session
-        .execute_command("diff.apply-selection", &json!({}))
-        .unwrap();
+    session.input("C-g");
+    session.input("u");
     finish_patch(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
@@ -368,9 +367,8 @@ fn staging_one_diff_line_keeps_unselected_changes_out_of_the_index() {
     session.input("Enter");
     settle(&mut session);
     selected_diff_row(&mut session, "+first addition");
-    session
-        .execute_command("diff.apply-selection", &json!({}))
-        .unwrap();
+    session.input("C-g");
+    session.input("s");
     finish_patch(&mut session);
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),
@@ -441,7 +439,9 @@ fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
             .unwrap(),
         *blocks[0].start()
     );
-    session.input("a");
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
     assert!(matches!(
         session.client_state.views[&target].location.diff_selection,
         diff::Selection::Line { .. }
@@ -455,7 +455,9 @@ fn hunk_navigation_selects_change_blocks_and_line_mode_moves_between_rows() {
             .unwrap(),
         *blocks[0].start() + 1
     );
-    session.input("v");
+    session
+        .execute_command("diff.range-selection", &json!({}))
+        .unwrap();
     session.input("j");
     session.input("Esc");
     assert_eq!(session.client_state.focus, target);
@@ -523,9 +525,10 @@ fn visual_line_selection_stages_only_the_selected_additions() {
     session.input("Enter");
     settle(&mut session);
     selected_diff_row(&mut session, "+first");
-    for key in ["v", "j"] {
-        session.input(key);
-    }
+    session
+        .execute_command("diff.range-selection", &json!({}))
+        .unwrap();
+    session.input("j");
     session
         .execute_command("diff.apply-selection", &json!({}))
         .unwrap();
@@ -975,7 +978,10 @@ fn a_diff_without_text_lines_has_no_selection_or_source_jump() {
         )
         .unwrap();
     let target = session.client_state.focus;
-    for key in ["v", "j", "k", "g", "g", "g", "e"] {
+    session
+        .execute_command("diff.range-selection", &json!({}))
+        .unwrap();
+    for key in ["j", "k", "g", "g", "g", "e"] {
         session.input(key);
     }
     let snapshot = session.selection_snapshot();
@@ -1017,7 +1023,9 @@ fn diff_boundary_navigation_preserves_ranges_and_skips_metadata() {
         )
         .unwrap();
     let target = session.client_state.focus;
-    session.input("a");
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
     for key in ["g", "g"] {
         session.input(key);
     }
@@ -1028,7 +1036,10 @@ fn diff_boundary_navigation_preserves_ranges_and_skips_metadata() {
             .row(),
         Some(4)
     );
-    for key in ["v", "g", "e"] {
+    session
+        .execute_command("diff.range-selection", &json!({}))
+        .unwrap();
+    for key in ["g", "e"] {
         session.input(key);
     }
     let buffer = session.client_state.views[&target].location.buffer;
@@ -1050,7 +1061,10 @@ fn diff_boundary_navigation_preserves_ranges_and_skips_metadata() {
         diff::Selection::Range { .. }
     ));
     assert!(view.count.is_empty());
-    for key in ["a", "g", "e"] {
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
+    for key in ["g", "e"] {
         session.input(key);
     }
     let selection = &session.client_state.views[&target].location.diff_selection;
@@ -1079,7 +1093,9 @@ fn diff_half_page_navigation_uses_the_viewport_and_preserves_line_mode() {
         )
         .unwrap();
     let target = session.client_state.focus;
-    session.input("a");
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
     session.snapshot();
     let half_page = (session.client_state.views[&target].viewport_height / 2).max(1);
     session.input("C-d");

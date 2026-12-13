@@ -1136,7 +1136,7 @@ impl Session {
         Ok(())
     }
 
-    fn ensure_diff_ready(&self, id: ViewId) -> Result<()> {
+    pub(super) fn ensure_diff_ready(&self, id: ViewId) -> Result<()> {
         anyhow::ensure!(
             !self.client_state.views[&id].location.display.loading,
             "wait for the current diff to finish loading"

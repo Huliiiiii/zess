@@ -596,7 +596,10 @@ fn splitting_a_mapped_diff_keeps_navigation_independent_of_the_browsing_view() {
             .row(),
         Some(1)
     );
-    for key in ["a", "j", "j", "e"] {
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
+    for key in ["j", "j", "e"] {
         session.input(key);
     }
     settle(&mut session);
@@ -640,7 +643,9 @@ fn mapped_navigation_and_search_select_the_original_change_block_for_staging() {
             .diff_presentation,
         diff::Presentation::Rendered
     ));
-    session.input("a");
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
     session.input("j");
     assert_eq!(
         session.client_state.views[&preview]
@@ -776,7 +781,14 @@ fn an_unresolved_reference_inside_a_range_rejects_the_entire_index_update() {
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
-    for key in ["Enter", "a", "v", "j", "j"] {
+    session.input("Enter");
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
+    session
+        .execute_command("diff.range-selection", &json!({}))
+        .unwrap();
+    for key in ["j", "j"] {
         session.input(key);
     }
     let view = &session.client_state.views[&session.client_state.focus];
@@ -820,9 +832,12 @@ fn unresolved_rendered_references_cannot_stage_the_previous_selection() {
     let index_before = git(&fixture, &["write-tree"]);
     session.input("Enter");
     let preview = session.client_state.focus;
-    for key in ["a", "v"] {
-        session.input(key);
-    }
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
+    session
+        .execute_command("diff.range-selection", &json!({}))
+        .unwrap();
     let buffer = session.client_state.views[&preview].location.buffer;
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
         panic!("expected diff");
@@ -1041,9 +1056,11 @@ fn returning_from_external_preview_preserves_the_second_block_and_line_mode() {
         let source = session.client_state.focus;
         session.input("Enter");
         let preview = session.client_state.focus;
-        for key in ["}", "a", "j"] {
-            session.input(key);
-        }
+        session.input("}");
+        session
+            .execute_command("diff.toggle-selection", &json!({}))
+            .unwrap();
+        session.input("j");
         assert_eq!(
             session.client_state.views[&preview]
                 .location
@@ -1301,7 +1318,9 @@ fn changing_pager_arguments_and_file_headers_preserves_the_mapped_selection() {
     session.command("git").unwrap();
     settle(&mut session);
     session.input("Enter");
-    session.input("a");
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
     let preview = session.client_state.focus;
     let buffer = session.client_state.views[&preview].location.buffer;
     assert_eq!(
@@ -1456,9 +1475,10 @@ fn refreshing_a_shared_diff_cancels_search_before_remapping_its_original_selecti
         session.client_state.views[&preview].location.buffer,
         session.client_state.views[&split].location.buffer
     );
-    for key in ["a", "j"] {
-        session.input(key);
-    }
+    session
+        .execute_command("diff.toggle-selection", &json!({}))
+        .unwrap();
+    session.input("j");
     assert_eq!(
         session.client_state.views[&split]
             .location
