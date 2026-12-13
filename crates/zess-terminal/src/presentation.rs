@@ -105,17 +105,22 @@ pub(crate) fn change_gutter(change: Option<ChangedLine>) -> [Span; CHANGE_GUTTER
 pub(crate) enum HunkMarker {
     Staged,
     Unstaged,
-    Overlap,
 }
 
 impl HunkMarker {
     pub(crate) fn gutter(self, change: Option<ChangedLine>) -> Span {
-        let glyph = match self {
-            Self::Staged => "○",
-            Self::Unstaged => "●",
-            Self::Overlap => "◐",
+        let style = match (self, change) {
+            (Self::Staged, Some(ChangedLine::Added)) => "added.marker.staged",
+            (Self::Staged, Some(ChangedLine::Deleted)) => "deleted.marker.staged",
+            (Self::Unstaged, Some(ChangedLine::Added)) => "added.marker",
+            (Self::Unstaged, Some(ChangedLine::Deleted)) => "deleted.marker",
+            (_, None) => "linenr",
         };
-        diff_line_number(glyph.into(), change)
+        Span {
+            text: "▊".into(),
+            style: style.into(),
+            base_style: change.map(|change| change.body_style().into()),
+        }
     }
 }
 

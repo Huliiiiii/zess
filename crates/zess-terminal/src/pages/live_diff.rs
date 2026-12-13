@@ -18,9 +18,7 @@ use zess_text::{RenderResult, TextBuffer, TextEffect};
 use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
 
 use crate::documents::Documents;
-use crate::presentation::{
-    CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, change_gutter, diff_line_number,
-};
+use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, diff_line_number};
 
 use super::presentation::{put_row, put_rows};
 
@@ -723,8 +721,12 @@ fn prepend_gutter(
         return;
     }
     let digits = gutter - CHANGE_GUTTER_WIDTH - 1;
-    let [marker, gap] = change_gutter(change);
-    let marker = hunk.map_or(marker, |hunk| hunk.gutter(change));
+    let gap = diff_line_number(" ".into(), change);
+    let marker = match (hunk, change) {
+        (Some(hunk), _) => hunk.gutter(change),
+        (None, Some(_)) => HunkMarker::Unstaged.gutter(change),
+        (None, None) => gap.clone(),
+    };
     let number = diff_line_number(format!("{:>digits$} ", line + 1), change);
     row.spans.splice(..0, [marker, gap, number]);
 }

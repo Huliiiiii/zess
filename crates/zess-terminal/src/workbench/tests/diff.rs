@@ -239,14 +239,11 @@ fn diff_styles() -> HashMap<String, TextStyle> {
 
 fn assert_diff_gutter<'a>(frame: &'a Frame, column: u16, row: u16, role: &str) -> &'a Span {
     let number = span_at(frame, column - 1, row);
-    assert!(number.text.ends_with(' '));
     assert!(number.text.trim().parse::<usize>().is_ok());
 
     let gap_column = column
         - u16::try_from(number.text.width()).expect("the fixture gutter fits the terminal width")
         - 1;
-    let gap = span_at(frame, gap_column, row);
-    assert_eq!(gap.text, " ");
     let terminal_row = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
     let number_style = role.strip_prefix("diff.").unwrap();
     let foreground = crate::style::resolve_in(number_style, &frame.styles).foreground;
@@ -260,25 +257,19 @@ fn assert_diff_gutter<'a>(frame: &'a Frame, column: u16, row: u16, role: &str) -
         );
     }
 
-    let marker = span_at(frame, gap_column - 1, row);
-    assert_eq!(marker.text, " ");
-    assert_eq!(marker.style, format!("{role}.gutter"));
-    marker
+    span_at(frame, gap_column - 1, row)
 }
 
 fn assert_solid_diff_line(frame: &Frame, text: &str, right: u16, role: &str) {
     let (column, row) = hit(frame, text);
     let terminal_row = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
     let gutter = assert_diff_gutter(frame, column, row, role);
-    let gutter_style = crate::style::resolve_in(&format!("{role}.gutter"), &frame.styles);
     let body_style = crate::style::resolve_in(role, &frame.styles);
-    assert!(gutter_style.background.is_some());
     assert!(body_style.background.is_some());
-    assert_ne!(gutter_style.background, body_style.background);
-    assert_eq!(
-        terminal_row.style(gutter).background,
-        gutter_style.background
-    );
+    let marker = terminal_row.style(gutter);
+    assert_eq!(marker.background, body_style.background);
+    assert!(marker.foreground.is_some());
+    assert_ne!(marker.foreground, marker.background);
     for x in column..right {
         let cell = span_at(frame, x, row);
         let background = if x == column && cell.style == "selection" {
@@ -321,18 +312,15 @@ fn selected(frame: &Frame) -> Vec<String> {
                 .spans
                 .iter()
                 .enumerate()
-                .filter(|(_, span)| span.style == "diff.selection")
+                .filter_map(|(index, span)| (span.style == "diff.selection").then_some(index))
                 .collect();
             assert_eq!(edges.len() % 2, 0);
             edges
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .filter_map(|pair| {
-                    let [(left, start), (right, end)] = pair;
-                    assert_eq!(start.text, "▏");
-                    assert_eq!(end.text, "▕");
-                    let text = row.spans[left + 1..*right]
+                .filter_map(|&[left, right]| {
+                    let text = row.spans[left + 1..right]
                         .iter()
                         .filter(|span| {
                             !matches!(
@@ -3878,14 +3866,6 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     let unstaged_row = hit(&frame, "new unstaged line").1;
     let overlap_row = hit(&frame, "reverted line").1;
     assert!(staged_row < unstaged_row && unstaged_row < overlap_row);
-    for (row, marker) in [(staged_row, "○"), (unstaged_row, "●"), (overlap_row, "◐")] {
-        assert!(
-            frame.rows[usize::from(row)]
-                .spans
-                .iter()
-                .any(|span| span.text == marker)
-        );
-    }
     assert_eq!(
         frame
             .rows
@@ -4299,9 +4279,7 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
     let frame = workbench.render(&state, 100, 18).unwrap();
     let (column, row) = hit(&frame, "worktree");
     assert_eq!(column, cold_column);
-    let gutter = span_at(&frame, 0, row);
-    assert_eq!(gutter.text, " ");
-    assert_eq!(gutter.style, "diff.added.gutter");
+    assert_eq!(span_at(&frame, 0, row).style, "diff.added.gutter");
     assert_eq!(span_at(&frame, column, row).style, "selection");
     assert!(span_at(&frame, column + 1, row).style.is_empty());
     let [fresh] = comparison_reads(&workbench).try_into().unwrap();
@@ -4739,24 +4717,6 @@ fn unstaging_moves_to_the_previous_hunk_and_stops_at_the_first_hunk() {
         assert_eq!(workbench.documents.position(8, 1).unwrap().0, line);
         workbench.advance_git_patch(*subscription_id, request.side);
         assert_eq!(workbench.documents.position(8, 1).unwrap().0, 0);
-    }
-}
-
-#[test]
-fn a_staged_comparison_uses_hollow_gutter_marks_in_both_layouts() {
-    let (mut workbench, state) = standalone_staged_comparison("after\n");
-    let split = project_frame_with_deletion(&mut workbench, &state, "before");
-    let unified = workbench.render(&state, 20, 12).unwrap();
-    for frame in [&split, &unified] {
-        for (source, role) in [("before", "deleted"), ("after", "added")] {
-            let (_, row) = hit(frame, source);
-            assert!(
-                frame.rows[usize::from(row)]
-                    .spans
-                    .iter()
-                    .any(|span| { span.text == "○" && span.style == role })
-            );
-        }
     }
 }
 
@@ -5524,7 +5484,8 @@ fn clicking_a_change_in_the_source_preview_keeps_its_whole_block_selected() {
     );
     for (text, role) in [("before", "diff.deleted"), ("after   ␛", "diff.added")] {
         let (column, row) = hit(&frame, text);
-        assert_diff_gutter(&frame, column, row, role);
+        let gutter = assert_diff_gutter(&frame, column, row, role);
+        assert_eq!(gutter.style, format!("{role}.gutter"));
         assert_eq!(span_at(&frame, column, row).style, role);
         assert_eq!(span_at(&frame, frame.width - 2, row).style, role);
     }

@@ -58,6 +58,35 @@ struct Palette {
     diff: DiffPalette,
 }
 
+fn apply_hunk_markers(
+    styles: &mut HashMap<String, TextStyle>,
+    added: StyleColor,
+    deleted: StyleColor,
+) {
+    for (role, staged_role, color) in [
+        ("added.marker", "added.marker.staged", added),
+        ("deleted.marker", "deleted.marker.staged", deleted),
+    ] {
+        let StyleColor::Rgb { red, green, blue } = color else {
+            unreachable!("built-in hunk marker colors are RGB");
+        };
+        let staged = StyleColor::Rgb {
+            red: red / 2,
+            green: green / 2,
+            blue: blue / 2,
+        };
+        for (role, foreground) in [(role, color), (staged_role, staged)] {
+            styles.insert(
+                role.into(),
+                TextStyle {
+                    foreground: Some(foreground),
+                    ..TextStyle::default()
+                },
+            );
+        }
+    }
+}
+
 impl Palette {
     fn apply(&self, styles: &mut HashMap<String, TextStyle>) {
         for (role, foreground, background, attributes) in [
@@ -125,6 +154,7 @@ impl Palette {
             );
         }
         self.diff.apply(styles, self.green, self.red);
+        apply_hunk_markers(styles, self.green, self.red);
     }
 }
 
@@ -280,6 +310,7 @@ impl Theme {
         match self {
             Self::Default => {
                 DEFAULT_DIFF.apply(&mut styles, StyleColor::Indexed(10), StyleColor::Indexed(9));
+                apply_hunk_markers(&mut styles, rgb(0x4ae170), rgb(0xff535e));
             }
             Self::CatppuccinLatte => CATPPUCCIN_LATTE.apply(&mut styles),
             Self::CatppuccinFrappe => CATPPUCCIN_FRAPPE.apply(&mut styles),

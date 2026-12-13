@@ -459,8 +459,7 @@ impl ProjectHunk {
     const fn marker(self) -> HunkMarker {
         match self {
             Self::Staged { .. } => HunkMarker::Staged,
-            Self::Unstaged { .. } => HunkMarker::Unstaged,
-            Self::Overlap => HunkMarker::Overlap,
+            Self::Unstaged { .. } | Self::Overlap => HunkMarker::Unstaged,
         }
     }
 }
