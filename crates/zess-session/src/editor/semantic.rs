@@ -664,6 +664,14 @@ impl Session {
         }
     }
 
+    fn snapshot_status(&self) -> SessionStatus {
+        let mut status = self.client_state.status.clone();
+        if let Some(pending) = &self.client_state.git_command {
+            status.message.clone_from(&pending.message);
+        }
+        status
+    }
+
     pub fn snapshot(&mut self) -> SessionSnapshot {
         if let Err(error) = self.invalidate_prompt() {
             self.client_state.status =
@@ -754,16 +762,24 @@ impl Session {
                 .contains_key(&self.client_state.focus)
                 .then_some(self.client_state.focus),
             prompt,
-            status: self.client_state.status.clone(),
+            status: self.snapshot_status(),
             modified: self.modified(),
-            buffers: self
-                .buffers
-                .iter()
-                .map(|(&id, buffer)| self.buffer_summary(id, buffer))
-                .collect(),
+            buffers: self.buffer_summaries(),
             workspace: self.client_state.client_workspace.clone(),
             client_actions: self.client_state.client_actions.clone(),
         }
+    }
+
+    fn buffer_summaries(&self) -> Vec<zess_protocol::BufferSummary> {
+        let other_commit = self
+            .parked_clients
+            .values()
+            .find_map(ClientState::commit_message_buffer);
+        self.buffers
+            .iter()
+            .filter(|&(&id, _)| Some(id) != other_commit)
+            .map(|(&id, buffer)| self.buffer_summary(id, buffer))
+            .collect()
     }
 
     fn buffer_summary(&self, id: BufferId, buffer: &Buffer) -> zess_protocol::BufferSummary {

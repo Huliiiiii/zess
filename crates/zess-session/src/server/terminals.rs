@@ -87,6 +87,7 @@ impl Terminals {
             return false;
         };
         session.select_client(client, None);
+        session.cancel_commit_editor();
         let workspace_view = self.clients[client].workspace_view.as_ref();
         connection.detach_resources(session, workspace_view, |id| {
             operations.retains_page_document(id)

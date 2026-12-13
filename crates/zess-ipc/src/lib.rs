@@ -10,7 +10,9 @@ pub use path::{ServerId, SocketPath};
 pub use transport::UnixLocalIpc;
 #[cfg(windows)]
 pub use transport::WindowsLocalIpc;
-pub use transport::{Interest, Listener, LocalIpc, NativeLocalIpc, ReadEvents, Readiness, Stream};
+pub use transport::{
+    Interest, Listener, LocalIpc, NativeLocalIpc, ReadEvents, Readiness, Stream, TemporaryListener,
+};
 pub use wake::WakeSignal;
 
 #[cfg(windows)]

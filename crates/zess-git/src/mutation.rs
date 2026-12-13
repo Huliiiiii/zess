@@ -44,6 +44,55 @@ pub struct FileMutationRequest {
     pub entries: Vec<GitEntry>,
 }
 
+pub struct RemoteCommand {
+    operation: &'static str,
+    option: Option<&'static str>,
+    target: Vec<String>,
+}
+
+impl std::str::FromStr for RemoteCommand {
+    type Err = anyhow::Error;
+
+    fn from_str(input: &str) -> Result<Self> {
+        let words = input.split_whitespace().collect::<Vec<_>>();
+        let (operation, option, target) = match words.as_slice() {
+            ["fetch", "--all"] => ("fetch", Some("--all"), &[][..]),
+            ["fetch", target @ ..] if target.len() <= 1 => ("fetch", None, target),
+            ["pull", target @ ..] => (
+                "pull",
+                Some("--ff-only"),
+                target.strip_prefix(&["--ff-only"]).unwrap_or(target),
+            ),
+            ["push", "-u" | "--set-upstream", target @ ..] => {
+                ("push", Some("--set-upstream"), target)
+            }
+            ["push", target @ ..] => ("push", None, target),
+            _ => bail!(
+                "expected git fetch [--all|remote], pull [--ff-only] [remote branch], or push [-u|--set-upstream] [remote branch]"
+            ),
+        };
+        ensure!(
+            matches!(target, [] | [_, _]) || operation == "fetch",
+            "git {operation} expects a remote and branch together"
+        );
+        ensure!(
+            !target.iter().any(|word| word.starts_with('-')),
+            "unsupported git {operation} option"
+        );
+        if let [_, branch] = target {
+            ensure!(
+                !branch.starts_with('+') && !branch.contains([':', '*']),
+                "git {operation} expects a branch name"
+            );
+        }
+        Ok(Self {
+            operation,
+            option,
+            target: target.iter().map(|word| (*word).to_owned()).collect(),
+        })
+    }
+}
+
 fn related_git_paths(left: &[u8], right: &[u8]) -> bool {
     let left = left.strip_suffix(b"/").unwrap_or(left);
     let right = right.strip_suffix(b"/").unwrap_or(right);
@@ -55,6 +104,64 @@ fn related_git_paths(left: &[u8], right: &[u8]) -> bool {
 }
 
 impl Repository {
+    pub fn run_remote_command(
+        &self,
+        command: &RemoteCommand,
+        execution: &impl Execution,
+    ) -> Result<String> {
+        if let Some(remote) = command.target.first() {
+            self.git_checked(&["remote", "get-url", remote], execution)?;
+        }
+        let mut args = vec![command.operation];
+        args.extend(command.option);
+        args.extend(command.target.iter().map(String::as_str));
+        self.git_checked(&args, execution)?;
+        Ok(format!("git {} completed", command.operation))
+    }
+
+    pub fn commit(
+        &self,
+        editor: &Path,
+        endpoint: &Path,
+        publish_message_path: impl FnOnce(PathBuf),
+        execution: &impl Execution,
+    ) -> Result<String> {
+        let path = self.git_checked(
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "COMMIT_EDITMSG",
+            ],
+            execution,
+        )?;
+        let path = PathBuf::from(
+            std::str::from_utf8(&path)?
+                .strip_suffix('\n')
+                .context("invalid Git commit message path")?,
+        );
+        let mut command = self.file_mutation_command(&["commit"]);
+        command
+            .env("GIT_EDITOR", r#""$ZESS_GIT_EDITOR" --git-editor"#)
+            .env("ZESS_GIT_EDITOR", editor)
+            .env("ZESS_GIT_EDITOR_ENDPOINT", endpoint)
+            .env("ZESS_GIT_MESSAGE_PATH", &path);
+        publish_message_path(path);
+
+        let output = execution.output(&command).context("run git commit")?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let diagnostic = [stderr.trim_end(), stdout.trim_end()].join("\n");
+            bail!("git commit: {}", diagnostic.trim());
+        }
+        Ok(stdout
+            .lines()
+            .next()
+            .unwrap_or("git commit completed")
+            .to_owned())
+    }
+
     fn ensure_discard_preserves_worktree_paths(&self, relative: &str) -> Result<()> {
         for (depth, path) in Path::new(relative)
             .ancestors()

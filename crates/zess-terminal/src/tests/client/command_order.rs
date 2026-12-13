@@ -17,6 +17,138 @@ fn exit_target(message: &ClientMessage) -> Option<&CommandTarget> {
     }
 }
 
+fn run_commit_editor(keys: &[char], mut read_reply: Option<DocumentEvent>) -> Vec<ClientMessage> {
+    let phase = Arc::new(Phase::default());
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    let mut registry = Registry::<()>::default();
+    for (key, command, implementation) in [
+        (
+            "g",
+            "commit",
+            CommandImplementation::Request(HostRequest::Action {
+                name: "git".into(),
+                argument: serde_json::json!({"argument": "commit"}),
+            }),
+        ),
+        ("x", "exit", CommandImplementation::Native),
+        ("q", "quit", CommandImplementation::Native),
+        ("Q", "quit!", CommandImplementation::Native),
+    ] {
+        registry.register_action(
+            command,
+            "",
+            zess_plugin::CommandScope::Workspace,
+            implementation,
+        );
+        registry.binding("global", "normal", &[key], command);
+    }
+    let bindings = registry.binding_catalog();
+    let mut events = VecDeque::from([key(KeyCode::Char('g')), None, None, None]);
+    events.extend(keys.iter().map(|&ch| key(KeyCode::Char(ch))));
+    events.extend([None, None]);
+    let mut stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![
+                    attached(),
+                    snapshot_with_bindings(1, state.clone(), bindings.clone()),
+                    document_contents(),
+                ],
+            ),
+            (events.len(), vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    state.buffers.push(BufferSummary {
+        id: 8,
+        kind: BufferKind::Text {
+            path: Some(".git/COMMIT_EDITMSG".into()),
+        },
+        modified: false,
+        definition_supported: false,
+        diagnostics: None,
+    });
+    state.client_actions.push(zess_protocol::ClientAction {
+        id: 9,
+        kind: zess_protocol::ClientActionKind::OpenFileLayer { buffer_id: 8 },
+    });
+    stream.reply = Box::new(move |message| match message {
+        ClientMessage::Command {
+            action:
+                CommandAction::Request {
+                    request: HostRequest::Action { name, .. },
+                    ..
+                },
+            ..
+        } if name == "git" => Some(snapshot_with_bindings(2, state.clone(), bindings.clone())),
+        ClientMessage::Document(DocumentRequest::Read { buffer_id: 8 }) => {
+            read_reply.take().map(ServerMessage::Document)
+        }
+        _ => None,
+    });
+    let output = stream.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events,
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+
+    messages(&output)
+}
+
+fn assert_commit_cancelled(sent: &[ClientMessage]) {
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        ClientMessage::Document(DocumentRequest::Read { buffer_id: 8 })
+    )));
+    let closes = sent
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::Command {
+                action: CommandAction::ClosePageDocument { buffer_id, force },
+                ..
+            } => Some((*buffer_id, *force)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(closes, [(8, true)]);
+}
+
+#[test]
+fn a_queued_exit_allows_cancelling_a_commit_while_the_message_is_loading() {
+    let sent = run_commit_editor(&['x', 'q', 'Q'], None);
+    assert!(sent.iter().all(|message| exit_target(message).is_none()));
+    assert_commit_cancelled(&sent);
+}
+
+#[test]
+fn failing_to_load_the_commit_message_cancels_the_commit() {
+    let sent = run_commit_editor(
+        &[],
+        Some(DocumentEvent::Failed {
+            buffer_id: 8,
+            sequence: 0,
+            error: zess_error::ErrorReport::message("file unavailable"),
+        }),
+    );
+    assert_commit_cancelled(&sent);
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,

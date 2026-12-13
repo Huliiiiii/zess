@@ -53,6 +53,15 @@ impl Session {
             runtime.register_native_command(id, description, commands::native_scope(id));
         }
         runtime.set_command_argument_completions(
+            "git",
+            vec![
+                "commit".into(),
+                "fetch".into(),
+                "pull".into(),
+                "push".into(),
+            ],
+        );
+        runtime.set_command_argument_completions(
             "theme",
             Theme::ALL
                 .iter()

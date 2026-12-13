@@ -570,7 +570,7 @@ fn modal_diff_bindings(workbench: &mut Workbench) {
 }
 
 #[test]
-fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
+fn the_bound_git_command_determines_which_buffer_opens() {
     for supported in [false, true] {
         let mut registry = Registry::<()>::default();
         registry.register_action(
@@ -583,7 +583,12 @@ fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
                 argument: json!({}),
             }),
         );
-        registry.binding("global", "normal", &["space", "g"], "git");
+        registry.binding(
+            "global",
+            "normal",
+            &["space", "g"],
+            if supported { "git.sidebar" } else { "git" },
+        );
         if supported {
             registry.register_action(
                 "git.sidebar",
@@ -591,6 +596,7 @@ fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
                 zess_plugin::CommandScope::Workspace,
                 CommandImplementation::Native,
             );
+            registry.binding("global", "normal", &["F5"], "git");
         }
         let mut workbench = Workbench::default();
         workbench.set_catalog(registry.binding_catalog());
@@ -616,6 +622,8 @@ fn space_g_opens_the_sidebar_when_the_server_advertises_it() {
                 workbench.key(key, &state, 100).unwrap();
             }
             assert_eq!(workbench.editor_area(100, 18).x, 0);
+            workbench.key("F5", &state, 100).unwrap();
+            assert_eq!(workbench.pages.kind(), Some("git"));
         }
     }
 }
@@ -2550,6 +2558,86 @@ fn open_two_file_project_diff() -> (Workbench, SessionSnapshot) {
     );
 
     (workbench, state)
+}
+
+#[test]
+fn writing_and_quitting_a_file_layer_returns_to_the_focused_git_sidebar_after_the_save() {
+    let (mut workbench, mut state) = open_two_file_project_diff();
+    let previous = workbench.active_pane();
+    assert!(workbench.git_sidebar_focused());
+    let path = ".git/COMMIT_EDITMSG";
+    state.buffers.push(zess_protocol::BufferSummary {
+        id: 9,
+        kind: BufferKind::Text {
+            path: Some(path.into()),
+        },
+        modified: false,
+        definition_supported: false,
+        diagnostics: None,
+    });
+    assert!(workbench.open_file_layer(9, &state));
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 9,
+                version: 1,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: Some(path.into()),
+                text: "Commit subject\n".into(),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    hit(
+        &workbench.render(&state, 100, 12).unwrap(),
+        "Commit subject",
+    );
+    assert!(!workbench.git_sidebar_focused());
+
+    for action in ["write", "write-quit"] {
+        assert!(command(&mut workbench, &state, action).is_empty());
+        let requests = workbench.documents.requests();
+        let [
+            DocumentRequest::Save {
+                buffer_id: 9,
+                sequence,
+                version,
+                path: None,
+            },
+        ] = requests.as_slice()
+        else {
+            panic!("expected a save of the commit message");
+        };
+        let effects = workbench
+            .apply_document(
+                DocumentEvent::Saved {
+                    buffer_id: 9,
+                    sequence: *sequence,
+                    version: *version,
+                },
+                &state,
+            )
+            .unwrap();
+        if action == "write" {
+            assert!(effects.is_empty());
+        } else {
+            assert!(matches!(
+                effects.as_slice(),
+                [Effect::Command(CommandAction::ClosePageDocument {
+                    buffer_id: 9,
+                    force: false
+                })]
+            ));
+        }
+    }
+    workbench.page_document_closed(9);
+    assert!(workbench.git_sidebar_focused());
+    assert_eq!(workbench.active_pane(), previous);
+    hit(&workbench.render(&state, 100, 12).unwrap(), "alpha live");
 }
 
 #[test]

@@ -9,6 +9,16 @@ enum TargetedCommand<'a> {
     Request(&'a HostRequest),
 }
 
+fn session_handles_command_request(request: &HostRequest) -> bool {
+    match request {
+        HostRequest::BufferEvent { .. } | HostRequest::Message { .. } => true,
+        HostRequest::Action { name, argument } if name == "git" => argument["argument"]
+            .as_str()
+            .is_some_and(|arg| !arg.trim().is_empty()),
+        _ => false,
+    }
+}
+
 impl Session {
     pub fn cancel_clipboard_operations(&mut self, reason: &str) {
         self.cancel_clipboard_read(reason);
@@ -176,11 +186,11 @@ impl Session {
                 .resolve_command(name, argument)?
             {
                 CommandOutput::Native { name, argument } => HostRequest::Action { name, argument },
-                CommandOutput::Request(
-                    request @ (HostRequest::BufferEvent { .. } | HostRequest::Message { .. }),
-                ) => request,
                 CommandOutput::Request(request) => {
-                    return Ok(CommandOutcome::ClientRequest { request });
+                    if !session_handles_command_request(&request) {
+                        return Ok(CommandOutcome::ClientRequest { request });
+                    }
+                    request
                 }
                 CommandOutput::Value(value) if value.is_null() => {
                     return Ok(CommandOutcome::Applied);
@@ -203,6 +213,7 @@ impl Session {
                 | commands::EditorCommand::Exit
                 | commands::EditorCommand::ConfigReload
                 | commands::EditorCommand::Buffers
+                | commands::EditorCommand::Git
                 | commands::EditorCommand::Theme,
             ) = NativeAction::resolve(name)?
         {
@@ -387,7 +398,7 @@ impl Session {
         let result = match action {
             CommandAction::Observe { source, event } => self.observe(source, event),
             CommandAction::ClosePageDocument { buffer_id, force } => self
-                .close_page_document(*buffer_id, *force)
+                .finish_file_layer(*buffer_id, *force)
                 .map(|()| CommandOutcome::PageDocumentClosed {
                     buffer_id: *buffer_id,
                 }),

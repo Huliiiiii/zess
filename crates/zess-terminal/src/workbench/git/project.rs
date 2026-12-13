@@ -2480,6 +2480,9 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn activate_git_project(&mut self) {
+        if self.editing_file_layer() {
+            return;
+        }
         let Some(git) = &mut self.git else {
             return;
         };

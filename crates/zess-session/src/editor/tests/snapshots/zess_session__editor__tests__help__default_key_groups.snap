@@ -213,7 +213,7 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   ],
   [
     "space g",
-    "space g              Open Git changes"
+    "space g              Toggle Git sidebar"
   ],
   [
     "space m",

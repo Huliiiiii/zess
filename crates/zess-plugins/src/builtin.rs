@@ -470,16 +470,6 @@ impl BuiltinPlugins {
                 argument: serde_json::json!({}),
             },
         );
-        registry.command(
-            "git",
-            "Open Git changes",
-            CommandScope::Workspace,
-            HostRequest::OpenBuffer {
-                focus: false,
-                kind: "git".into(),
-                argument: serde_json::json!({}),
-            },
-        );
         for (event, description, keys) in [
             ("open", "Open selected file", vec!["Enter"]),
             ("left", "Collapse / parent directory", vec!["h"]),

@@ -44,20 +44,22 @@ pub use backend::SocketPath;
 
 impl SocketPath {
     pub fn for_askpass() -> Result<(Self, tempfile::TempDir)> {
-        const PREFIX: &str = "zess-askpass-";
+        Self::temporary("zess-askpass-", "askpass.sock")
+    }
+
+    pub(crate) fn temporary(prefix: &str, name: &str) -> Result<(Self, tempfile::TempDir)> {
         const RANDOM_BYTES: usize = 6;
-        const SOCKET_NAME: &str = "askpass.sock";
 
         let mut builder = tempfile::Builder::new();
-        builder.prefix(PREFIX).rand_bytes(RANDOM_BYTES);
+        builder.prefix(prefix).rand_bytes(RANDOM_BYTES);
         #[cfg(unix)]
         let directory = {
             use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
             builder.permissions(Permissions::from_mode(backend::DIRECTORY_MODE));
             let relative =
-                std::path::PathBuf::from(format!("{PREFIX}{}", "0".repeat(RANDOM_BYTES)))
-                    .join(SOCKET_NAME);
+                std::path::PathBuf::from(format!("{prefix}{}", "0".repeat(RANDOM_BYTES)))
+                    .join(name);
             let base = std::path::absolute(tempfile::env::temp_dir())?;
             if backend::socket_path_fits(&base, &relative) {
                 builder.tempdir_in(base)?
@@ -67,7 +69,7 @@ impl SocketPath {
         };
         #[cfg(windows)]
         let directory = builder.tempdir()?;
-        let endpoint = Self::private(directory.path().join(SOCKET_NAME));
+        let endpoint = Self::private(directory.path().join(name));
         Ok((endpoint, directory))
     }
 }

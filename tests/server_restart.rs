@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "server_restart/git_commit.rs"]
+mod git_commit;
 #[path = "server_restart/terminal_input.rs"]
 mod terminal_input;
 

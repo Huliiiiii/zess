@@ -5,6 +5,58 @@ mod pointer;
 mod rendering;
 
 #[test]
+fn submitting_a_git_subcommand_forwards_its_arguments_instead_of_opening_changes() {
+    use zess_plugin::{CommandImplementation, CommandScope, PluginRegistrar, Registry};
+
+    let mut registry = Registry::<()>::default();
+    for (mode, key, name) in [
+        ("normal", ":", "command-prompt"),
+        ("prompt", "Enter", "prompt.submit"),
+    ] {
+        registry.register_action(
+            name,
+            name,
+            CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
+        registry.binding("global", mode, &[key], name);
+    }
+    registry.register_command(
+        "git",
+        "Open Git changes",
+        CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    workbench.set_catalog(registry.binding_catalog());
+    let state = SessionSnapshot {
+        buffers: vec![zess_protocol::BufferSummary {
+            id: 7,
+            kind: BufferKind::Text { path: None },
+            modified: false,
+            definition_supported: false,
+            diagnostics: None,
+        }],
+        ..Default::default()
+    };
+
+    for key in ":git push -u origin main".chars() {
+        workbench.key(&key.to_string(), &state, 80).unwrap();
+    }
+    let effects = workbench.key("Enter", &state, 80).unwrap();
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::Command(CommandAction::Request {
+            request: HostRequest::Action { name, argument },
+            ..
+        }) if name == "git" && argument["argument"] == "push -u origin main"
+    )));
+    assert!(workbench.pages.kind().is_none());
+}
+
+#[test]
 fn workspace_search_from_git_sends_the_submitted_pattern_to_the_server() {
     use zess_plugin::{CommandImplementation, Registry};
     use zess_protocol::{ClientMessage, resource::ResourceRequest};
@@ -86,6 +138,55 @@ fn restoring_a_closed_document_layer_returns_to_its_page() {
         })
     );
     assert_eq!(reattached.pages.scope(), Some("git"));
+    assert!(reattached.workspace_view(&state).page_document.is_none());
+}
+
+#[test]
+fn reconnecting_returns_to_the_previous_document_when_an_unsaved_file_layer_joins_the_workspace() {
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let mut state = SessionSnapshot {
+        buffers: vec![
+            zess_protocol::BufferSummary {
+                id: 7,
+                kind: BufferKind::Text { path: None },
+                modified: false,
+                definition_supported: false,
+                diagnostics: None,
+            },
+            zess_protocol::BufferSummary {
+                id: 8,
+                kind: BufferKind::Text {
+                    path: Some(".git/COMMIT_EDITMSG".into()),
+                },
+                modified: true,
+                definition_supported: false,
+                diagnostics: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let previous = workbench.active_pane();
+    assert!(workbench.open_file_layer(8, &state));
+    workbench.synchronize(&state);
+    let saved = workbench.workspace_view(&state);
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+
+    state.client_actions.push(zess_protocol::ClientAction {
+        id: 9,
+        kind: ClientActionKind::Open { buffer_id: 8 },
+    });
+    workbench.synchronize(&state);
+    assert_eq!(workbench.active_document(&state), previous);
+    assert!(workbench.workspace_view(&state).page_document.is_none());
+
+    state.client_actions.clear();
+    state.workspace.buffers.push(8);
+    let mut reattached = Workbench::default();
+    reattached.restore(&saved, &state).unwrap();
+    assert_eq!(reattached.active_document(&state), previous);
     assert!(reattached.workspace_view(&state).page_document.is_none());
 }
 

@@ -12,6 +12,7 @@ mod page_return;
 mod patch_revision;
 mod preview_loading;
 mod project_symbols;
+mod remote;
 mod staging;
 mod temporary_navigation;
 mod toggle_view;

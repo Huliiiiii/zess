@@ -186,9 +186,12 @@ impl Workbench {
         }
     }
 
+    fn visible_git(&self) -> Option<&Sidebar> {
+        self.git.as_ref().filter(|_| !self.editing_file_layer())
+    }
+
     pub(super) fn git_sidebar_focused(&self) -> bool {
-        self.git
-            .as_ref()
+        self.visible_git()
             .is_some_and(|git| git.visible && git.focused)
     }
 
@@ -218,7 +221,7 @@ impl Workbench {
 
     pub(super) fn editor_area(&self, width: u16, height: u16) -> PreviewArea {
         let area = document_area(width, height);
-        let Some(sidebar) = self.git.as_ref().and_then(|git| git.area(width, height)) else {
+        let Some(sidebar) = self.visible_git().and_then(|git| git.area(width, height)) else {
             return area;
         };
         let x = sidebar.width + 1;
@@ -253,7 +256,7 @@ impl Workbench {
     }
 
     pub(super) fn git_comparison_pane(&self, pane: DocumentPane) -> bool {
-        self.git.as_ref().is_some_and(|git| {
+        self.visible_git().is_some_and(|git| {
             git.project
                 .as_ref()
                 .is_some_and(|project| project.view_id == pane.view_id)
@@ -265,7 +268,7 @@ impl Workbench {
     }
 
     pub(super) fn git_project_document(&self, pane: DocumentPane) -> GitProjectDocument {
-        let project = self.git.as_ref().and_then(|git| git.project.as_ref());
+        let project = self.visible_git().and_then(|git| git.project.as_ref());
         let Some(project) = project.filter(|project| project.view_id == pane.view_id) else {
             return GitProjectDocument::OutsideProject;
         };
@@ -476,6 +479,9 @@ impl Workbench {
         scroll_lines: usize,
         state: &SessionSnapshot,
     ) -> Result<Option<PageMouseHit>> {
+        if self.editing_file_layer() {
+            return Ok(None);
+        }
         let pressing = matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick);
         if matches!(event.kind, MouseKind::Drag | MouseKind::Release)
             && self.git_project_dragging()
@@ -754,6 +760,9 @@ impl Workbench {
         request: &ComparisonRequest,
         state: &SessionSnapshot,
     ) {
+        if self.editing_file_layer() {
+            return;
+        }
         let comparison_lines = match &comparison {
             GitComparison::Unstaged { target, baseline } => Some(self.publish_git_worktree(
                 &state.workspace_root,
@@ -1220,7 +1229,7 @@ impl Workbench {
                 self.focus_git_project_editor();
             }
             "git.sidebar-focus" | "focus-left"
-                if self.git.as_ref().is_some_and(|git| git.visible) =>
+                if self.visible_git().is_some_and(|git| git.visible) =>
             {
                 let at_left_edge = self.active_pane().is_none_or(|pane| {
                     let height = self.editor.source_height(self.height);

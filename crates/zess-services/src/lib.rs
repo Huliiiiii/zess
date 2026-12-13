@@ -15,7 +15,7 @@ mod filesystem;
 mod fs_cache;
 mod git_colors;
 mod mutations;
-pub use mutations::{FileMutationTask, GitWrite};
+pub use mutations::{FileMutationTask, GitCommandTask, GitWrite};
 mod patches;
 pub use patches::{DocumentStageTask, PatchTask};
 mod project_symbols;

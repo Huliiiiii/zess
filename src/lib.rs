@@ -722,17 +722,38 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
     }
 }
 
+fn run_git_editor(path: &Path) -> Result<()> {
+    use std::io::Read;
+
+    let expected = std::env::var_os("ZESS_GIT_MESSAGE_PATH").context("missing Git message path")?;
+    anyhow::ensure!(
+        path.canonicalize()? == Path::new(&expected).canonicalize()?,
+        "Git requested an unexpected editor file"
+    );
+    let endpoint =
+        std::env::var_os("ZESS_GIT_EDITOR_ENDPOINT").context("missing Git editor endpoint")?;
+    let mut stream = NativeLocalIpc.connect(&SocketPath::private(endpoint.into()))?;
+    let mut response = [0];
+    stream
+        .read_exact(&mut response)
+        .context("Git editor disconnected")?;
+    anyhow::ensure!(response == [1], "Git commit cancelled");
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     anyhow::ensure!(
         cfg!(any(target_os = "linux", windows)),
         "Zess supports Linux and Windows"
     );
     let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--git-editor")) {
+        let path = args.next().context("missing Git message path")?;
+        return run_git_editor(Path::new(&path));
+    }
     if std::env::var_os("ZESS_SSH_ASKPASS_ENDPOINT").is_none()
-        && args
-            .next()
-            .as_deref()
-            .is_some_and(remote::transport::is_command)
+        && first.as_deref().is_some_and(remote::transport::is_command)
     {
         return remote::transport::serve(args);
     }

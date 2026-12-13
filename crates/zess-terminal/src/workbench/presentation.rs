@@ -373,7 +373,9 @@ impl Workbench {
                 usize::from(source_height.saturating_sub(1)),
                 FrameRow::default,
             );
-            self.render_git_sidebar(&mut frame);
+            if sidebar_visible {
+                self.render_git_sidebar(&mut frame);
+            }
             if rectangles.is_empty() {
                 let focused = !self.git_sidebar_focused();
                 let mut part = Frame {

@@ -308,14 +308,6 @@ impl ClientCommands {
                     action_id: pending.id,
                 },
             };
-            let opened_page = if let ClientActionKind::OpenPage { source } = &pending.kind {
-                workbench
-                    .pages
-                    .open(source.kind.as_str(), source.argument.clone());
-                true
-            } else {
-                false
-            };
             let acknowledged_change =
                 matches!(action, CommandAction::AcknowledgeClientAction { .. })
                     .then(|| pending.kind.clone());
@@ -327,7 +319,27 @@ impl ClientCommands {
                     acknowledged_change,
                 },
             );
-            return opened_page;
+            return match &pending.kind {
+                ClientActionKind::OpenPage { source } => {
+                    workbench
+                        .pages
+                        .open(source.kind.as_str(), source.argument.clone());
+                    true
+                }
+                ClientActionKind::OpenFileLayer { buffer_id } => {
+                    if !workbench.open_file_layer(*buffer_id, state) {
+                        self.enqueue(
+                            CommandAction::ClosePageDocument {
+                                buffer_id: *buffer_id,
+                                force: true,
+                            },
+                            OperationCompletion::None,
+                        );
+                    }
+                    true
+                }
+                _ => false,
+            };
         }
         false
     }
@@ -347,7 +359,13 @@ impl ClientCommands {
                         QueuedAction::Reload(_) => workbench.documents.reload_ready(buffer),
                         QueuedAction::Command(..) => workbench.documents.command_ready(buffer),
                     };
-                    if !waiting_for_workspace && ready {
+                    // A queued exit can be waiting on the command that requested this file.
+                    let finishes_file_layer = workbench.pending_file_layer == Some(buffer)
+                        && matches!(
+                            command.action,
+                            QueuedAction::Command(CommandAction::ClosePageDocument { .. }, _)
+                        );
+                    if ready && (!waiting_for_workspace || finishes_file_layer) {
                         return self.queued.remove(index);
                     }
                 }

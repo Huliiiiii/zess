@@ -13,7 +13,8 @@ use zess_plugin::{
 #[cfg(test)]
 use zess_protocol::resource::PageFilter;
 use zess_protocol::{
-    BufferKind, CommandAction, CommandTarget, SessionSnapshot, ViewSelection, ViewSnapshot,
+    BufferKind, ClientActionKind, CommandAction, CommandTarget, SessionSnapshot, ViewSelection,
+    ViewSnapshot,
     bindings::BindingCommand,
     document::DocumentEvent,
     resource::{
@@ -142,6 +143,8 @@ pub(super) struct Workbench {
     host_document: Option<u64>,
     discarding_scratch: BTreeMap<u64, u64>,
     page_document: Option<DocumentLayer>,
+    // The initiating command waits for a close even when the layer cannot open.
+    pub(super) pending_file_layer: Option<u64>,
     initial_lines: BTreeMap<(u64, u64), usize>,
     document_jump: Option<DocumentJump>,
     prompt: Option<PromptTarget>,
@@ -163,6 +166,13 @@ fn is_document(state: &SessionSnapshot, buffer: u64) -> bool {
         summary.id == buffer
             && matches!(summary.kind, BufferKind::Text { .. } | BufferKind::Snapshot)
     })
+}
+
+fn is_workspace_document(state: &SessionSnapshot, buffer: u64) -> bool {
+    state.workspace.buffers.contains(&buffer)
+        || state.client_actions.iter().any(|action| {
+            matches!(action.kind, ClientActionKind::Open { buffer_id } if buffer_id == buffer)
+        })
 }
 
 fn supports_definition(state: &SessionSnapshot, buffer: u64) -> bool {
@@ -691,7 +701,8 @@ impl Workbench {
             })
             .collect::<Vec<_>>();
         if let Some(layer) = &self.page_document
-            && !documents.contains(&layer.buffer_id)
+            && (!documents.contains(&layer.buffer_id)
+                || (self.editing_file_layer() && is_workspace_document(state, layer.buffer_id)))
         {
             self.page_document_closed(layer.buffer_id);
         }
@@ -776,9 +787,9 @@ impl Workbench {
         self.pages.restore_page_watermarks(&saved.page_watermarks);
         self.pages.take_requests();
         self.other_pages.clear();
-        let closed_layer = saved
-            .page_document
-            .filter(|layer| !is_document(state, layer.buffer_id));
+        let closed_layer = saved.page_document.filter(|layer| {
+            !is_document(state, layer.buffer_id) || is_workspace_document(state, layer.buffer_id)
+        });
         if let Some(mut panes) = saved.text_panes.clone() {
             if let Some(layer) = closed_layer {
                 panes.replace_buffer(layer.buffer_id, layer.previous.buffer_id);
@@ -1152,6 +1163,9 @@ impl Workbench {
         event: DocumentEvent,
         state: &SessionSnapshot,
     ) -> Result<Vec<Effect>> {
+        let loading_file = self
+            .pending_file_layer
+            .filter(|&id| self.documents.is_waiting_for_document(id));
         let DocumentUpdate {
             notice,
             error,
@@ -1161,6 +1175,15 @@ impl Workbench {
         } = self.documents.receive(event);
         let mut effects = notice.map(Effect::Notice).into_iter().collect::<Vec<_>>();
         effects.extend(error.map(Effect::Error));
+        if let Some(buffer_id) = loading_file
+            && !self.documents.contains(buffer_id)
+            && !self.documents.is_waiting_for_document(buffer_id)
+        {
+            effects.push(Effect::Command(CommandAction::ClosePageDocument {
+                buffer_id,
+                force: true,
+            }));
+        }
         if let Some(staged) = staged {
             if let Some(view_id) = staged.advance_view {
                 self.advance_document_stage(
@@ -1216,6 +1239,24 @@ impl Workbench {
             }
         }
         self.prune_saved_git_worktree_comparisons(state);
+        self.restore_document_positions(&mut effects)?;
+        self.activate_git_project();
+        self.finish_git_project_symbol(&mut effects);
+        self.apply_document_jump(state)?;
+        if let Some(pane) = close
+            && (self.pages.live_document() == Some(pane)
+                || self
+                    .panes
+                    .as_ref()
+                    .is_some_and(|panes| panes.panes().contains(&pane)))
+        {
+            self.close_document(pane, false, state, &mut effects);
+        }
+        self.reconcile_text_prompt(state);
+        Ok(effects)
+    }
+
+    fn restore_document_positions(&mut self, effects: &mut Vec<Effect>) -> Result<()> {
         for ((buffer, view), position) in std::mem::take(&mut self.positions) {
             if self.documents.contains(buffer) {
                 if let Err(error) = self.documents.restore_deferred_view(buffer, view, position) {
@@ -1237,20 +1278,7 @@ impl Workbench {
                 self.initial_lines.insert((buffer, view), line);
             }
         }
-        self.activate_git_project();
-        self.finish_git_project_symbol(&mut effects);
-        self.apply_document_jump(state)?;
-        if let Some(pane) = close
-            && (self.pages.live_document() == Some(pane)
-                || self
-                    .panes
-                    .as_ref()
-                    .is_some_and(|panes| panes.panes().contains(&pane)))
-        {
-            self.close_document(pane, false, state, &mut effects);
-        }
-        self.reconcile_text_prompt(state);
-        Ok(effects)
+        Ok(())
     }
 
     fn close_document(
@@ -1272,6 +1300,15 @@ impl Workbench {
             .as_ref()
             .is_some_and(|layer| layer.buffer_id == pane.buffer_id)
         {
+            if !force
+                && self.pending_file_layer == Some(pane.buffer_id)
+                && !self.documents.contains(pane.buffer_id)
+            {
+                effects.push(Effect::Notice(
+                    "Wait for the file to load or cancel with :q!".into(),
+                ));
+                return;
+            }
             effects.push(Effect::Command(CommandAction::ClosePageDocument {
                 buffer_id: pane.buffer_id,
                 force,
@@ -1787,6 +1824,40 @@ impl Workbench {
         Ok(effects)
     }
 
+    fn editing_file_layer(&self) -> bool {
+        self.page_document
+            .is_some_and(|layer| self.pending_file_layer == Some(layer.buffer_id))
+    }
+
+    pub(super) fn open_file_layer(&mut self, buffer_id: u64, state: &SessionSnapshot) -> bool {
+        self.pending_file_layer = Some(buffer_id);
+        if let Some(layer) = self.page_document {
+            return layer.buffer_id == buffer_id;
+        }
+        let Some(previous) = self.active_pane() else {
+            return false;
+        };
+        if self.modal_input_active() || state.prompt.is_some() || !is_document(state, buffer_id) {
+            return false;
+        }
+        self.show_document_layer(previous, buffer_id);
+        self.documents.open(buffer_id);
+        true
+    }
+
+    fn show_document_layer(&mut self, previous: DocumentPane, buffer_id: u64) {
+        self.panes
+            .as_mut()
+            .unwrap()
+            .set_buffer(previous.view_id, buffer_id);
+        self.focus_pane(previous.view_id);
+        self.page_document = Some(DocumentLayer {
+            buffer_id,
+            previous,
+        });
+        self.pages.suspend();
+    }
+
     fn page_document_opened(
         &mut self,
         subscription_id: u64,
@@ -1836,15 +1907,10 @@ impl Workbench {
         let previous = owner
             .and_then(|view| panes.panes().into_iter().find(|pane| pane.view_id == view))
             .unwrap_or_else(|| panes.active());
-        panes.set_buffer(previous.view_id, document.buffer_id);
         if document.fullscreen {
-            self.focus_pane(previous.view_id);
-            self.page_document = Some(DocumentLayer {
-                buffer_id: document.buffer_id,
-                previous,
-            });
-            self.pages.suspend();
+            self.show_document_layer(previous, document.buffer_id);
         } else {
+            panes.set_buffer(previous.view_id, document.buffer_id);
             self.pages_mut(previous.view_id)
                 .unwrap()
                 .return_to_document();
@@ -2034,6 +2100,10 @@ impl Workbench {
     }
 
     pub(super) fn page_document_closed(&mut self, id: u64) {
+        let file_layer = self.pending_file_layer == Some(id);
+        if file_layer {
+            self.pending_file_layer = None;
+        }
         if self
             .page_document
             .as_ref()
@@ -2045,6 +2115,9 @@ impl Workbench {
             }
             self.focus_pane(layer.previous.view_id);
             self.pages.resume();
+            if file_layer {
+                self.activate_git_project();
+            }
         }
     }
 
@@ -2059,6 +2132,23 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        if name == "git" {
+            if argument["argument"]
+                .as_str()
+                .is_none_or(|arg| arg.trim().is_empty())
+            {
+                self.pages.open("git", json!({}));
+            } else {
+                effects.push(Effect::Command(CommandAction::Request {
+                    target: self.target(state, None)?,
+                    request: HostRequest::Action {
+                        name: name.into(),
+                        argument,
+                    },
+                }));
+            }
+            return Ok(());
+        }
         if self.layer_command(name, effects)? {
             return Ok(());
         }
@@ -2238,6 +2328,10 @@ impl Workbench {
                 }
             }
             "buffer" | "buffer-next" | "buffer-previous" if doc.is_some() => {
+                ensure!(
+                    !self.editing_file_layer(),
+                    "close the current layer before switching buffers"
+                );
                 let active = doc.unwrap();
                 let buffers: Vec<_> = state
                     .buffers
@@ -2547,17 +2641,6 @@ impl Workbench {
             ClientInput::Consumed | ClientInput::CancelledKeySequence => {}
             ClientInput::Prompt(event) => self.notify_prompt(event, state, &mut effects),
             ClientInput::Command { name, argument } => {
-                let name = if !command_prompt_was_active
-                    && name == "git"
-                    && self
-                        .editor
-                        .catalog()
-                        .is_some_and(|catalog| catalog.implementation("git.sidebar").is_some())
-                {
-                    "git.sidebar".into()
-                } else {
-                    name
-                };
                 self.command(name, argument, state, &mut effects)?;
             }
             ClientInput::Unbound => {

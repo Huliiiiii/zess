@@ -6,7 +6,10 @@ use zess_protocol::{
     resource::{PageCommandInput, PageId, PageInput, PageSource, ResourceEvent, ResourceRequest},
 };
 
-fn open_git_page(session: &mut Session, subscription_id: u64) -> (PageInput, ItemSourceRevision) {
+pub(super) fn open_git_page(
+    session: &mut Session,
+    subscription_id: u64,
+) -> (PageInput, ItemSourceRevision) {
     let input = PageInput {
         generation: 1,
         mode: "normal".into(),

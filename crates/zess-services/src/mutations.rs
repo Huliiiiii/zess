@@ -1,8 +1,11 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
 use anyhow::{Context, Result, anyhow};
 use zess_git::{
     GitWorktreeSnapshot,
     ignore::IgnoreRequest,
-    mutation::{FileMutation, FileMutationRequest},
+    mutation::{FileMutation, FileMutationRequest, RemoteCommand},
 };
 
 use crate::jobs::{Cancellation, MutationCommand};
@@ -11,6 +14,32 @@ pub struct GitWrite<T> {
     pub value: T,
     pub git_worktree: Result<GitWorktreeSnapshot>,
     pub index_paths: Vec<String>,
+}
+
+enum GitCommand {
+    Remote(RemoteCommand),
+    Commit { endpoint: PathBuf },
+}
+
+pub struct GitCommandTask {
+    result: std::sync::mpsc::Receiver<Result<GitWrite<String>>>,
+    commit_message_path: Arc<OnceLock<PathBuf>>,
+}
+
+impl GitCommandTask {
+    pub fn commit_message_path(&self) -> Option<&Path> {
+        self.commit_message_path.get().map(PathBuf::as_path)
+    }
+
+    pub fn poll(&self) -> Option<Result<GitWrite<String>>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(error @ std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err(anyhow!(error).context("Git command worker stopped")))
+            }
+        }
+    }
 }
 
 /// Submitted mutations finish once, independently of view and query lifetimes.
@@ -48,6 +77,49 @@ impl FileMutationTask {
 }
 
 impl crate::NativeServices {
+    pub fn start_git_remote(&self, command: RemoteCommand) -> Result<GitCommandTask> {
+        self.start_git_command(GitCommand::Remote(command))
+    }
+
+    pub fn start_git_commit(&self, endpoint: &Path) -> Result<GitCommandTask> {
+        self.start_git_command(GitCommand::Commit {
+            endpoint: endpoint.to_owned(),
+        })
+    }
+
+    fn start_git_command(&self, command: GitCommand) -> Result<GitCommandTask> {
+        let workspace = self.workspace.clone();
+        let (sender, result) = std::sync::mpsc::channel();
+        let commit_message_path = Arc::new(OnceLock::new());
+        let message_path = commit_message_path.clone();
+        std::thread::Builder::new()
+            .name("zess-git-command".into())
+            .spawn(move || {
+                let execution = Cancellation::new(workspace.processes.clone());
+                let outcome = workspace.write_git(&execution, None, |repository| match command {
+                    GitCommand::Remote(command) => {
+                        repository.run_remote_command(&command, &execution)
+                    }
+                    GitCommand::Commit { endpoint } => repository.commit(
+                        &std::env::current_exe().context("locate Git editor executable")?,
+                        &endpoint,
+                        |path| {
+                            message_path
+                                .set(path)
+                                .expect("each Git commit worker publishes its message path once");
+                        },
+                        &execution,
+                    ),
+                });
+                let _ = sender.send(outcome);
+            })
+            .context("cannot start Git command worker")?;
+        Ok(GitCommandTask {
+            result,
+            commit_message_path,
+        })
+    }
+
     pub fn start_ignore(&self, request: IgnoreRequest) -> Result<FileMutationTask> {
         let workspace = self.workspace.clone();
         let (sender, result) = std::sync::mpsc::channel();

@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -311,6 +311,7 @@ pub struct ClientAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientActionKind {
     OpenPage { source: resource::PageSource },
+    OpenFileLayer { buffer_id: u64 },
     Open { buffer_id: u64 },
     Activate { buffer_id: u64 },
     Forget { buffer_id: u64 },
@@ -332,7 +333,9 @@ impl ClientWorkspace {
                     self.current = None;
                 }
             }
-            ClientActionKind::OpenPage { .. } | ClientActionKind::Close { .. } => {}
+            ClientActionKind::OpenPage { .. }
+            | ClientActionKind::OpenFileLayer { .. }
+            | ClientActionKind::Close { .. } => {}
         }
     }
 }

@@ -160,6 +160,10 @@ impl Session {
         buffer: BufferId,
         path: Option<&str>,
     ) -> Result<&mut TextBuffer> {
+        ensure!(
+            path.is_none() || self.client_state.commit_message_buffer() != Some(buffer),
+            "save the Git commit message to its original file"
+        );
         let path = path
             .map(|path| {
                 let path = Path::new(path);

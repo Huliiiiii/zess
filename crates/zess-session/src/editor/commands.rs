@@ -43,6 +43,7 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     UseWorkspace => ("document.use-workspace", "Resolve the conflict using the workspace document"),
     SetLanguage => ("set-language", "Set or show the current buffer language"),
     Theme => ("theme", "Set or list session themes"),
+    Git => ("git", "Open Git changes or run a Git command"),
     GotoFile => ("text.goto-file", "Open files referenced by the selection or cursor"),
     GotoDefinition => ("text.goto-definition", "Go to definition"),
     ConfigReload => ("config-reload", "Restart plugin scripts"),
@@ -505,6 +506,10 @@ impl Session {
             .unwrap_or("")
             .trim();
         match command {
+            EditorCommand::Git if argument.is_empty() => {
+                self.open_plugin(origin, "git", json!({}))?;
+            }
+            EditorCommand::Git => self.start_git_command(argument)?,
             EditorCommand::SessionManager
             | EditorCommand::AttachSession
             | EditorCommand::CreateSession

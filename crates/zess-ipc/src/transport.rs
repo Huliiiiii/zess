@@ -148,6 +148,45 @@ impl Readiness {
     }
 }
 
+/// A private endpoint whose socket and directory are removed with the listener.
+pub struct TemporaryListener {
+    listener: Listener,
+    endpoint: SocketPath,
+    _directory: tempfile::TempDir,
+}
+
+impl TemporaryListener {
+    pub fn bind() -> Result<Self> {
+        let (endpoint, directory) = SocketPath::temporary("zess-ipc-", "editor.sock")?;
+        let listener = Listener::bind(&endpoint)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            endpoint,
+            _directory: directory,
+        })
+    }
+
+    pub const fn endpoint(&self) -> &SocketPath {
+        &self.endpoint
+    }
+
+    pub fn try_accept(&self) -> io::Result<Option<Stream>> {
+        match self.listener.accept() {
+            Ok(stream) => Ok(Some(stream)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 pub trait LocalIpc: Send + Sync {
     fn discover(&self) -> Result<Vec<SocketPath>> {
         SocketPath::discover()

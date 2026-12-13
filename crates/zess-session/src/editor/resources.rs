@@ -517,7 +517,11 @@ impl Session {
             })
             .collect::<Vec<_>>();
         for id in unclaimed {
-            let _ = self.close_page_document(id, false);
+            if self.client_state.commit_message_buffer() == Some(id) {
+                self.cancel_commit_editor();
+            } else {
+                let _ = self.close_page_document(id, false);
+            }
         }
     }
 

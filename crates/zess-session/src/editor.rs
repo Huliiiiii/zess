@@ -41,6 +41,7 @@ mod context;
 mod diff;
 mod document;
 mod files;
+mod git_command;
 mod git_patch;
 mod items;
 mod lsp;
@@ -608,6 +609,7 @@ struct ClientState {
     focus: ViewId,
     last_text: Option<BufferId>,
     git_patch: Option<git_patch::PendingPatch>,
+    git_command: Option<git_command::PendingGitCommand>,
     pending_diff_source: Option<preview::PendingDiffSource>,
     prompt: Option<Prompt>,
     help: Option<Help>,
@@ -1060,6 +1062,7 @@ impl Session {
             self.client_state.status = SessionStatus::from_error(&error.context("context plugin"));
         }
         let patch_changed = self.poll_git_patch();
+        let git_command_changed = self.poll_git_command();
         let source_changed = self.poll_diff_source();
         let mut syntax_changed = shared.syntax_changed;
         let pending = self
@@ -1105,6 +1108,7 @@ impl Session {
             || config_changed
             || geometry_changed
             || patch_changed
+            || git_command_changed
             || source_changed
             || syntax_changed
             || shared.language_servers_changed
