@@ -209,7 +209,7 @@ fn outline_opens_and_jumps_to_a_symbol_in_the_git_comparison_document() {
     let OperationResult::Completed {
         outcome:
             CommandOutcome::ClientRequest {
-                request: HostRequest::OpenBuffer { kind, argument },
+                request: HostRequest::OpenBuffer { kind, argument, .. },
             },
         ..
     } = client.result(1)

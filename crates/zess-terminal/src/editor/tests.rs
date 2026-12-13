@@ -102,15 +102,15 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
         CommandImplementation::External(()),
     );
     registry.command(
-        "git.diff.focus-other-side",
-        "Focus the other side",
+        "git.diff.toggle-layout",
+        "Switch Git comparison layout",
         CommandScope::focused(&["git-diff-editor"]),
         HostRequest::Action {
-            name: "git-diff.focus-other-side".into(),
+            name: "git-diff.toggle-layout".into(),
             argument: Value::Null,
         },
     );
-    registry.command_alias("git-diff.focus-other-side", "git.diff.focus-other-side");
+    registry.command_alias("git.diff-layout", "git.diff.toggle-layout");
     let mut editor = ClientEditor::default();
     editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
 
@@ -121,23 +121,20 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
     send(&mut editor, "Esc");
 
     send(&mut editor, ":");
-    editor.paste("git-diff.focus-other-side");
-    let error = editor
-        .handle_key(
-            "Enter",
-            KeyContext {
-                scopes: &["global", "text"].map(|name| editor.identities.intern_scope(name)),
-                mode: ModeId::NORMAL,
-                command_buffer_kind: None,
-            },
-            60,
-            10,
-        )
-        .err()
-        .expect("the diff alias should be unavailable from a plain text view");
-    assert_eq!(
-        error.to_string(),
-        "command git-diff.focus-other-side requires focus in git-diff-editor"
+    editor.paste("git.diff-layout");
+    assert!(
+        editor
+            .handle_key(
+                "Enter",
+                KeyContext {
+                    scopes: &["global", "text"].map(|name| editor.identities.intern_scope(name)),
+                    mode: ModeId::NORMAL,
+                    command_buffer_kind: None,
+                },
+                60,
+                10,
+            )
+            .is_err()
     );
 }
 

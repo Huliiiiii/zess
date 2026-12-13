@@ -73,13 +73,6 @@ pub(super) enum ProjectRead {
     Selection,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct SymbolSelection {
-    subscription: u64,
-    line: usize,
-    pub(super) source: zess_plugin::SymbolSourceFingerprint,
-}
-
 struct PendingSymbolJump {
     selected: SymbolSelection,
     target: DiffTarget,
@@ -1950,7 +1943,6 @@ impl Workbench {
                     | "write"
                     | "write-quit"
                     | "reload"
-                    | "git-diff.focus-other-side"
             ) || matches!(
                 ProjectDiffFoldCommand::parse(name),
                 Some(ProjectDiffFoldCommand::Next | ProjectDiffFoldCommand::Previous)
@@ -2000,7 +1992,10 @@ impl Workbench {
             self.poll_git_project_hunk_jump();
         }
     }
-    pub(super) fn open_git_project_symbols(&mut self, state: &SessionSnapshot) -> Result<()> {
+    pub(in crate::workbench) fn open_git_project_symbols(
+        &mut self,
+        state: &SessionSnapshot,
+    ) -> Result<()> {
         anyhow::ensure!(
             self.git_sidebar_focused() || self.active_git_project(),
             "open a Project Diff to search its symbols"
@@ -2017,35 +2012,27 @@ impl Workbench {
         Ok(())
     }
 
-    pub(super) fn open_git_project_symbol(&mut self) -> Result<()> {
-        let Some(entry) = self.pages.selected_project_symbol() else {
+    pub(in crate::workbench) fn open_git_project_symbol(&mut self) -> Result<()> {
+        let Some(((side, target), selected)) = self.pages.selected_project_symbol() else {
             return Ok(());
         };
-        let side = entry.side;
-        let selected = SymbolSelection {
-            subscription: self
-                .pages
-                .subscription()
-                .context("The symbol search is no longer open")?,
-            line: entry.symbol.line,
-            source: entry.source,
-        };
+        let side = *side;
         let git = self.git.as_mut().context("The Project Diff has changed")?;
         let project = git
             .project
             .as_mut()
             .context("the Project Diff has changed")?;
         anyhow::ensure!(
-            project.includes(side, &entry.target),
+            project.includes(side, target),
             "the file is no longer in the Project Diff"
         );
         project.pending_symbol = None;
         let request = ComparisonRequest {
             view_id: Some(project.view_id),
             side,
-            target: entry.target.clone(),
+            target: target.clone(),
             intent: ComparisonIntent::Symbol {
-                revision: project.revision(&entry.target.path),
+                revision: project.revision(&target.path),
                 selected,
             },
         };
@@ -2059,13 +2046,11 @@ impl Workbench {
         target: &DiffTarget,
         selected: SymbolSelection,
     ) -> bool {
-        self.pages.subscription() == Some(selected.subscription)
-            && self.pages.selected_project_symbol().is_some_and(|entry| {
-                entry.side == side
-                    && &entry.target == target
-                    && entry.symbol.line == selected.line
-                    && entry.source == selected.source
-            })
+        self.pages.selected_project_symbol().is_some_and(
+            |((current_side, current_target), current)| {
+                *current_side == side && current_target == target && current == selected
+            },
+        )
     }
 
     fn refresh_project_symbol_search(&mut self, message: &str, effects: &mut Vec<Effect>) {
@@ -2187,7 +2172,7 @@ impl Workbench {
         project.editor_mut(file).unwrap().goto_section_source_line(
             &mut self.documents,
             layout,
-            jump.selected.line,
+            jump.selected.position.line,
         );
         project.jump(file);
         project.enter_row = None;

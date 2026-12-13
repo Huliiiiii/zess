@@ -59,6 +59,7 @@ impl PreviewUpdate<'_> {
             let files = view.history.files(oid);
             output.requests.push(HostRequest::Navigate {
                 navigation: Navigation::Push {
+                    focus: false,
                     kind: "git-commit-files".into(),
                     argument: json!({
                         "commit": oid,

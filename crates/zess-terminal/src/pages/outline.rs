@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use zess_filter::{Case, Filter};
 use zess_plugin::{
     BindingCatalog, BindingCommand, OUTLINE, OutlineAction, OutlineSymbol, StatusContext,
-    outline_rows,
+    outline_rows_with_paths,
 };
 
 use super::*;
@@ -60,13 +60,21 @@ pub(super) struct ClientOutline {
     filter: Filter,
     collapsed: HashSet<String>,
     symbols: Vec<OutlineSymbol>,
-    revision: Option<(u64, String)>,
-    path: Option<PathBuf>,
+    source: OutlineSource,
     waiting: bool,
 }
 
+#[derive(Clone)]
+enum OutlineSource {
+    Document {
+        revision: Option<(u64, String)>,
+        path: Option<PathBuf>,
+    },
+    MultiBuffer(ProjectDocuments),
+}
+
 impl ClientOutline {
-    fn new(filter: Option<&PageFilter>) -> Self {
+    fn new(source: OutlineSource, filter: Option<&PageFilter>) -> Self {
         let filter = filter
             .map(super::filter::filter_query)
             .and_then(|query| Filter::compile(&query, Case::Sensitive).ok())
@@ -75,8 +83,7 @@ impl ClientOutline {
             filter,
             collapsed: HashSet::new(),
             symbols: Vec::new(),
-            revision: None,
-            path: None,
+            source,
             waiting: true,
         }
     }
@@ -138,7 +145,24 @@ impl Page {
         matches!(self.rows, PageRows::ClientOutline(_))
     }
 
+    pub(super) fn multi_buffer(&self) -> Option<&ProjectDocuments> {
+        let PageRows::ClientOutline(outline) = &self.rows else {
+            return None;
+        };
+        match &outline.source {
+            OutlineSource::MultiBuffer(documents) => Some(documents),
+            OutlineSource::Document { .. } => None,
+        }
+    }
+
+    pub(super) fn has_document_outline(&self) -> bool {
+        self.has_local_outline() && self.multi_buffer().is_none()
+    }
+
     pub(super) fn prepare_outline(&mut self, backend: &OutlineBackend) {
+        if self.multi_buffer().is_some() {
+            return;
+        }
         if self.position.source.kind.as_str() != OUTLINE {
             return;
         }
@@ -161,8 +185,13 @@ impl Page {
             return;
         }
         self.position.clone_from = None;
-        self.rows =
-            PageRows::ClientOutline(Box::new(ClientOutline::new(self.position.filter.as_ref())));
+        self.rows = PageRows::ClientOutline(Box::new(ClientOutline::new(
+            OutlineSource::Document {
+                revision: None,
+                path: None,
+            },
+            self.position.filter.as_ref(),
+        )));
         self.identity = None;
         self.display = Display {
             title: "Outline · [scratch]".into(),
@@ -186,10 +215,12 @@ impl Page {
         let PageRows::ClientOutline(outline) = &self.rows else {
             return;
         };
-        self.display.rows = outline_rows(
+        let documents = self.multi_buffer();
+        self.display.rows = outline_rows_with_paths(
             &outline.symbols,
             |id| outline.collapsed.contains(id),
             &outline.filter,
+            |id| documents.and_then(|documents| documents.symbol_path(id)),
         );
         self.jump = None;
         if let Some(anchors) = anchors {
@@ -205,6 +236,59 @@ impl Page {
 }
 
 impl Pages {
+    pub(crate) fn has_multi_buffer_outline(&self) -> bool {
+        self.stack
+            .last()
+            .is_some_and(|page| page.multi_buffer().is_some())
+    }
+
+    pub(super) fn open_multi_buffer_outline(&mut self, title: &str, documents: ProjectDocuments) {
+        self.resume();
+        self.release(false);
+        let mut page = Page::new(
+            self.transport.allocate_page(),
+            PageSource {
+                kind: OUTLINE.into(),
+                argument: Value::Null,
+            },
+            None,
+            self.identities().clone(),
+        );
+        page.display.title = format!("Outline · {title}");
+        page.options = json!({"double-click-command": "outline.open"});
+        page.rows = PageRows::ClientOutline(Box::new(ClientOutline::new(
+            OutlineSource::MultiBuffer(documents),
+            None,
+        )));
+        self.stack.push(page);
+        self.subscribe();
+    }
+
+    pub(super) fn receive_multi_buffer_outline(
+        &mut self,
+        symbols: impl IntoIterator<
+            Item = (
+                super::project_symbols::ProjectDocument,
+                zess_plugin::SymbolSourceFingerprint,
+                OutlineSymbol,
+            ),
+        >,
+    ) {
+        let Some(page) = self.stack.last_mut() else {
+            return;
+        };
+        let PageRows::ClientOutline(outline) = &mut page.rows else {
+            return;
+        };
+        let OutlineSource::MultiBuffer(documents) = &mut outline.source else {
+            return;
+        };
+        outline.symbols = documents.outline(symbols);
+        outline.waiting = false;
+        page.display.loading = false;
+        page.publish_outline_rows(Some(page.item_anchors()), self.height);
+    }
+
     pub(crate) fn configure_outline(&self, catalog: &BindingCatalog) -> bool {
         let next = OutlineBackend::from_catalog(catalog);
         let mut backend = self.transport.outline_backend.borrow_mut();
@@ -226,7 +310,7 @@ impl Pages {
         let Some(page) = self.stack.last_mut() else {
             return;
         };
-        if page.position.source.kind.as_str() != OUTLINE {
+        if page.position.source.kind.as_str() != OUTLINE || page.multi_buffer().is_some() {
             return;
         }
         if page.has_local_outline() {
@@ -250,6 +334,13 @@ impl Pages {
         let PageRows::ClientOutline(outline) = &mut page.rows else {
             return false;
         };
+        let OutlineSource::Document {
+            revision: previous_revision,
+            path,
+        } = &mut outline.source
+        else {
+            return false;
+        };
         let Some(text) = page
             .position
             .source_buffer
@@ -260,16 +351,16 @@ impl Pages {
         };
         let language = text.language_id();
         let revision = text.version();
-        let title_changed = text.path() != outline.path.as_deref();
+        let title_changed = text.path() != path.as_deref();
         if title_changed {
-            outline.path = text.path().map(std::path::Path::to_path_buf);
+            *path = text.path().map(std::path::Path::to_path_buf);
             page.display.title = format!(
                 "Outline · {}",
                 text.path()
                     .map_or_else(|| "[scratch]".into(), |path| path.to_string_lossy())
             );
         }
-        if outline.revision.as_ref().is_some_and(|(previous, name)| {
+        if previous_revision.as_ref().is_some_and(|(previous, name)| {
             *previous == revision && language == Some(name.as_str())
         }) {
             outline.waiting = false;
@@ -288,7 +379,7 @@ impl Pages {
             return title_changed;
         }
         let symbols = text.outline();
-        let update = outline.revision.replace((revision, language)).is_some();
+        let update = previous_revision.replace((revision, language)).is_some();
         let ids = outline.replace_symbols(symbols);
         outline.waiting = false;
         let mut anchors = page.item_anchors();

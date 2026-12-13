@@ -2737,6 +2737,7 @@ impl Session {
             self.navigate(
                 source,
                 Navigation::Push {
+                    focus: false,
                     kind: "workspace-search".into(),
                     argument,
                 },
@@ -3236,8 +3237,16 @@ impl Session {
                 presentation,
             } => self.open_worktree_source(view, path, line, presentation)?,
             HostRequest::FileLayer { path, line } => self.open_file_layer(view, &path, line)?,
-            HostRequest::OpenBuffer { kind, argument } => {
+            HostRequest::OpenBuffer {
+                kind,
+                argument,
+                focus,
+            } => {
+                let target = self.preview_source(view).unwrap_or(view);
                 self.open_plugin(view, &kind, argument)?;
+                if focus && target != self.client_state.focus {
+                    self.focus_view(target)?;
+                }
             }
             HostRequest::Layer {
                 purpose,

@@ -234,7 +234,7 @@ impl Pages {
             return;
         };
         page.prepare_outline(&self.transport.outline_backend.borrow());
-        if page.has_local_outline() || matches!(page.rows, PageRows::LocalItems) {
+        if page.has_document_outline() || matches!(page.rows, PageRows::LocalItems) {
             return;
         }
         page.live_diff_request = None;
@@ -258,9 +258,10 @@ impl Pages {
         if let PageRows::WorkspaceSearch(search) = &mut page.rows {
             search.resubscribe();
         }
-        let request = if let PageRows::ProjectSymbols(project) = &page.rows {
+        let request = if let Some(project) = page.multi_buffer() {
+            let request = project.request(subscription_id);
             page.display.loading = true;
-            project.request(subscription_id)
+            request
         } else {
             ResourceRequest::Subscribe {
                 subscription_id,
@@ -297,7 +298,7 @@ impl Pages {
     pub(super) fn release(&mut self, discard: bool) {
         self.abort_filter();
         if let Some(page) = self.stack.last_mut() {
-            if page.has_local_outline() {
+            if page.has_document_outline() {
                 return;
             }
             page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
@@ -308,12 +309,12 @@ impl Pages {
                     .borrow_mut()
                     .release_recovery(subscription.id);
             }
-            if matches!(page.rows, PageRows::ProjectSymbols(_))
+            if page.multi_buffer().is_some()
                 && let Some(subscription) = &subscription
             {
                 self.transport.cancel_project_symbols(subscription.id);
             }
-            let request = if discard && !matches!(page.rows, PageRows::ProjectSymbols(_)) {
+            let request = if discard && page.multi_buffer().is_none() {
                 self.transport
                     .file_cache
                     .borrow_mut()
@@ -342,7 +343,7 @@ impl Pages {
             .iter()
             .chain(&self.cached)
             .chain(self.inactive_tabs.values().flatten())
-            .filter(|page| !page.has_local_outline())
+            .filter(|page| !page.has_document_outline())
             .map(|page| {
                 let page_id = page.position.page_id;
                 cache.forget_page(page_id);
@@ -352,7 +353,7 @@ impl Pages {
                         .borrow_mut()
                         .release_recovery(subscription);
                 }
-                let request = if matches!(page.rows, PageRows::ProjectSymbols(_))
+                let request = if page.multi_buffer().is_some()
                     && let Some(subscription_id) = page.subscription_id()
                 {
                     self.transport.cancel_project_symbols(subscription_id);

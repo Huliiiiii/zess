@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
+use zess_git::IndexSnapshot;
 use zess_plugin::CommandCount;
 use zess_protocol::{
     CommandAction,
@@ -687,22 +687,18 @@ impl Documents {
         !self.has_closed_edits() && self.copies.values().all(Replica::command_ready)
     }
 
-    pub(crate) fn project_symbol_sources_ready(
+    pub(crate) fn workspace_sources_ready<'a>(
         &self,
         workspace: &str,
-        targets: &[(DiffSide, DiffTarget)],
+        paths: &(impl Iterator<Item = &'a str> + Clone),
     ) -> bool {
-        if !targets.iter().any(|(side, _)| *side == DiffSide::Unstaged) {
+        if paths.clone().next().is_none() {
             return true;
         }
         let reads_document = |path: &Path| {
             path.to_str()
                 .and_then(|path| workspace_relative_document_path(workspace, path))
-                .is_some_and(|path| {
-                    targets.iter().any(|(side, target)| {
-                        *side == DiffSide::Unstaged && target.path == path.as_ref()
-                    })
-                })
+                .is_some_and(|path| paths.clone().any(|target| target == path.as_ref()))
         };
         !self.copies.values().any(|doc| {
             // Save As may change which document owns a target path once the server resolves it.

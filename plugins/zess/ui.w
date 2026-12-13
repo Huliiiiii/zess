@@ -12,7 +12,12 @@ define tree-disclosure %tree-disclosure
 define configure-view %configure-view
 define request-action %request-action
 define request-open-file %request-open-file
-define request-open-buffer %request-open-buffer
+define request-open-buffer
+  case-lambda
+    : kind argument
+      %request-open-buffer kind argument #f
+    : kind argument focus
+      %request-open-buffer kind argument focus
 define request-focus-text %request-focus-text
 define request-layer %request-layer
 define request-file-layer %request-file-layer

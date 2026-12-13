@@ -235,7 +235,7 @@ fn focusing_either_side_keeps_the_split_diff_on_corresponding_source_lines() {
         "context 03",
         SectionSource::Current,
     );
-    editor.focus_other_side(&mut documents);
+    editor.focus_side(SectionSource::Baseline, &mut documents);
     assert_split_origin_and_focus(
         &mut editor,
         &mut documents,
@@ -255,7 +255,7 @@ fn focusing_either_side_keeps_the_split_diff_on_corresponding_source_lines() {
         SectionSource::Baseline,
     );
 
-    editor.focus_other_side(&mut documents);
+    editor.focus_side(SectionSource::Current, &mut documents);
     assert_split_origin_and_focus(
         &mut editor,
         &mut documents,
@@ -311,7 +311,7 @@ fn scrolling_over_either_side_of_the_split_diff_preserves_focus_and_selection() 
         );
     }
 
-    editor.focus_other_side(&mut documents);
+    editor.focus_side(SectionSource::Baseline, &mut documents);
     let baseline = select(editor.active_baseline_mut().unwrap(), BASELINE_VIEW, 6);
     assert_split_origin_and_focus(
         &mut editor,

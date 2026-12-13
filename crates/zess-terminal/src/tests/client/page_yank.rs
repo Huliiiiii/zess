@@ -31,6 +31,7 @@ fn page_yank_uses_the_register_only_for_the_next_command() {
     workbench
         .apply_request(
             HostRequest::OpenBuffer {
+                focus: false,
                 kind: "files".into(),
                 argument: serde_json::Value::Null,
             },
@@ -122,6 +123,7 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
         "",
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::OpenBuffer {
+            focus: false,
             kind: "files".into(),
             argument: serde_json::json!({}),
         }),

@@ -114,7 +114,7 @@ impl<H> Registry<H> {
             OUTLINE,
             "Open outline buffer",
             crate::CommandScope::Focused {
-                scopes: vec!["text".into()],
+                scopes: vec!["text".into(), "multi-buffer".into()],
                 surface: Some(crate::CommandSurface::Workspace),
             },
             CommandImplementation::OpenOutline,

@@ -361,12 +361,16 @@ fn register_requests(module: &mut BuiltInModule) {
     module.register_fn("%request-open-file", |path: String, line: usize| {
         Request(HostRequest::OpenFile { path, line })
     });
-    module.register_fn("%request-open-buffer", |kind: String, argument: Json| {
-        Request(HostRequest::OpenBuffer {
-            kind,
-            argument: argument.0,
-        })
-    });
+    module.register_fn(
+        "%request-open-buffer",
+        |kind: String, argument: Json, focus: bool| {
+            Request(HostRequest::OpenBuffer {
+                focus,
+                kind,
+                argument: argument.0,
+            })
+        },
+    );
     module.register_fn("%request-focus-text", |buffer_id: u64, line: usize| {
         Request(HostRequest::FocusText { buffer_id, line })
     });

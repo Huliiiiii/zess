@@ -72,7 +72,6 @@ impl Page {
             PageRows::WorkspaceFiles(_) => self.local_file_filter().cloned().map(LocalFilter::Path),
             PageRows::Git(_) => self.local_git_filter().cloned().map(LocalFilter::Path),
             PageRows::ClientOutline(_) => self.outline_filter().cloned().map(LocalFilter::Text),
-            PageRows::ProjectSymbols(symbols) => Some(LocalFilter::Text(symbols.filter().clone())),
             PageRows::WorkspaceSearch(search) => Some(LocalFilter::Text(search.filter().clone())),
             _ => None,
         }
@@ -83,10 +82,9 @@ impl Page {
             PageRows::Git(_) | PageRows::WorkspaceFiles(_) => Ok(LocalFilter::Path(
                 PathFilter::compile(query, Case::Sensitive)?,
             )),
-            PageRows::ProjectSymbols(_) => Ok(LocalFilter::Text(Filter::compile(
-                query,
-                Case::Insensitive,
-            )?)),
+            PageRows::ClientOutline(_) if self.multi_buffer().is_some() => Ok(LocalFilter::Text(
+                Filter::compile(query, Case::Insensitive)?,
+            )),
             PageRows::Plugin(_) if self.item_filter_domain == ItemFilterDomain::WorkspacePath => {
                 Ok(LocalFilter::Path(PathFilter::compile(
                     query,
@@ -202,7 +200,6 @@ impl Pages {
         let page = self.stack.last()?;
         let subscription = page.subscription_id();
         let filterable = page.has_local_outline()
-            || matches!(page.rows, PageRows::ProjectSymbols(_))
             || catalog
                 .is_some_and(|catalog| catalog.supports_item_filter(&page.position.source.kind));
         (filterable
@@ -231,11 +228,6 @@ impl Pages {
             .expect("applying an item filter requires an open list");
         page.position.filter = position;
         let applied = match (&mut page.rows, filter) {
-            (PageRows::ProjectSymbols(project), Some(LocalFilter::Text(filter))) => {
-                project.set_filter(filter);
-                self.publish_project_symbol_rows();
-                true
-            }
             (PageRows::ClientOutline(_), Some(LocalFilter::Text(filter))) => {
                 self.apply_outline_filter(&filter)
             }

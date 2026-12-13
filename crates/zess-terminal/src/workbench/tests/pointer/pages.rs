@@ -67,6 +67,7 @@ impl Terminal {
         self.workbench
             .apply_request(
                 HostRequest::OpenBuffer {
+                    focus: false,
                     kind: "files".into(),
                     argument: json!({}),
                 },
@@ -330,6 +331,7 @@ fn scrolling_the_git_file_tree_leaves_the_preview_untouched() {
         .workbench
         .apply_request(
             HostRequest::OpenBuffer {
+                focus: false,
                 kind: "git".into(),
                 argument: json!({}),
             },

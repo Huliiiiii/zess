@@ -485,7 +485,7 @@ impl Pages {
             }
             self.release(false);
             let page = self.stack.pop().unwrap();
-            if !matches!(page.rows, PageRows::ProjectSymbols(_)) {
+            if page.multi_buffer().is_none() {
                 self.cached.push(page);
             }
             self.subscribe();

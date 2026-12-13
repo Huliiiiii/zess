@@ -318,7 +318,15 @@ impl Subscriptions {
             })
             .map(|request| match request {
                 HostRequest::Navigate { navigation } => navigation,
-                HostRequest::OpenBuffer { kind, argument } => Navigation::Push { kind, argument },
+                HostRequest::OpenBuffer {
+                    kind,
+                    argument,
+                    focus,
+                } => Navigation::Push {
+                    kind,
+                    argument,
+                    focus,
+                },
                 HostRequest::Close => Navigation::Back,
                 _ => unreachable!(),
             })

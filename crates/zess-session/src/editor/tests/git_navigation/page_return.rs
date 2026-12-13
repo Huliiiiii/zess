@@ -90,6 +90,7 @@ fn reopening_a_plugin_with_arguments_applies_the_new_request() {
         .request(
             session.client_state.focus,
             HostRequest::OpenBuffer {
+                focus: false,
                 kind: "files".into(),
                 argument: json!({"path":"z"}),
             },

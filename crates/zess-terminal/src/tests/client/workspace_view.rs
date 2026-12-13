@@ -270,6 +270,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         "Open Files",
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::OpenBuffer {
+            focus: false,
             kind: "files".into(),
             argument: serde_json::json!({}),
         }),
@@ -1049,6 +1050,7 @@ fn reconnect_preserves_a_queued_pages_identity_and_allocates_in_the_new_epoch() 
             kind,
             zess_plugin::CommandScope::Workspace,
             CommandImplementation::Request(zess_plugin::HostRequest::OpenBuffer {
+                focus: false,
                 kind: kind.into(),
                 argument: serde_json::Value::Null,
             }),

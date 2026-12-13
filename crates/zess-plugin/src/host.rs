@@ -96,6 +96,8 @@ pub enum HostRequest {
         line: usize,
     },
     OpenBuffer {
+        #[serde(default)]
+        focus: bool,
         kind: String,
         #[serde(default)]
         argument: Value,
@@ -310,6 +312,8 @@ pub struct PageNavigationSource {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Navigation {
     Push {
+        #[serde(default)]
+        focus: bool,
         kind: String,
         argument: Value,
     },

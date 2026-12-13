@@ -5,12 +5,15 @@ use zess_protocol::resource::{GitComparison, GitComparisonOutcome, GitComparison
 use zess_ui::Frame;
 
 use super::{presentation::add_subframe, *};
-use crate::pages::live_diff::{BASELINE_VIEW, ComparisonLines, Editor as DiffEditor};
+use crate::pages::live_diff::{
+    BASELINE_VIEW, ComparisonLines, Editor as DiffEditor, SectionSource,
+};
 use crate::statusline::loading_text;
 
 mod project;
 
-use project::{ProjectDiff, ProjectRead, SymbolSelection};
+use crate::pages::SymbolSelection;
+use project::{ProjectDiff, ProjectRead};
 
 fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
     match reason {
@@ -1092,6 +1095,20 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
+        if matches!(name, "focus-left" | "focus-right")
+            && self.active_git_comparison()
+            && self.git_project_selection_mode().is_none()
+            && let Some(editor) = self.git.as_mut().and_then(Sidebar::active_editor_mut)
+        {
+            let side = if name == "focus-left" {
+                SectionSource::Baseline
+            } else {
+                SectionSource::Current
+            };
+            if editor.focus_side(side, &mut self.documents) {
+                return Ok(true);
+            }
+        }
         match name {
             "git-project-symbols" => {
                 self.open_git_project_symbols(state)?;
@@ -1099,7 +1116,7 @@ impl Workbench {
             "git-project-symbols.open" => {
                 self.open_git_project_symbol()?;
             }
-            "git-project-symbols.close" if self.pages.kind() == Some("git-project-symbols") => {
+            "git-project-symbols.close" if self.pages.has_multi_buffer_outline() => {
                 self.pages.close(false);
             }
             "git.sidebar" => self.toggle_git_sidebar(state),
@@ -1123,12 +1140,8 @@ impl Workbench {
                     }
                 }
             }
-            "git-sidebar.focus-editor" => {
+            "git-sidebar.focus-editor" | "focus-right" if self.git_sidebar_focused() => {
                 self.focus_git_project_editor();
-            }
-            "git-sidebar.history" => {
-                self.focus_git_sidebar(false);
-                self.pages.open("git-history", json!({}));
             }
             "git.sidebar-focus" | "focus-left"
                 if self.git.as_ref().is_some_and(|git| git.visible) =>
@@ -1255,7 +1268,7 @@ impl Workbench {
     }
 
     fn git_sidebar_command(&mut self, name: &str, state: &SessionSnapshot) -> bool {
-        if matches!(name, "focus-next" | "focus-right" | "quit" | "quit!") {
+        if matches!(name, "focus-next" | "quit" | "quit!") {
             self.focus_git_sidebar(false);
             return true;
         }
@@ -1359,7 +1372,6 @@ impl Workbench {
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
                 comparison.move_hunk(motion, &mut self.documents)?;
             }
-            "git-diff.focus-other-side" => comparison.focus_other_side(&mut self.documents),
             "write" | "write-quit" | "reload" if comparison.active_baseline().is_some() => {
                 anyhow::bail!("buffer is read-only");
             }

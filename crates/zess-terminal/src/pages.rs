@@ -36,6 +36,7 @@ mod files;
 mod filter;
 mod git;
 pub(crate) mod live_diff;
+mod multi_buffer;
 mod outline;
 mod presentation;
 mod project_symbols;
@@ -50,10 +51,11 @@ pub(crate) use filter::ItemAnchors;
 use filter::PageFilterEdit;
 use git::{GitFiles, GitWorktree, WorktreePublication};
 pub(crate) use git::{GitWorktreeChange, GitWorktreeChanges, StageWorktreePublication};
+pub(crate) use multi_buffer::SymbolSelection;
 use outline::{ClientOutline, OutlineBackend};
 pub(crate) use presentation::item_rows;
 use presentation::{PreviewSource, Previews};
-use project_symbols::ProjectSymbols;
+use project_symbols::ProjectDocuments;
 use render_cache::RenderCache;
 use subscription::PageSubscription;
 use workspace_search::WorkspaceSearch;
@@ -80,7 +82,6 @@ enum PageRows {
     ClientOutline(Box<ClientOutline>),
     ServerOutline,
     WorkspaceSearch(WorkspaceSearch),
-    ProjectSymbols(ProjectSymbols),
     LocalItems,
 }
 
@@ -93,7 +94,6 @@ impl Default for PageRows {
 impl PageRows {
     fn split(&self) -> Self {
         match self {
-            Self::ProjectSymbols(symbols) => Self::ProjectSymbols(symbols.clone()),
             Self::WorkspaceSearch(search) => Self::WorkspaceSearch(search.clone()),
             Self::ClientOutline(outline) => Self::ClientOutline(outline.clone()),
             Self::ServerOutline => Self::ServerOutline,
@@ -1159,6 +1159,9 @@ impl Pages {
                 scopes.push(scope_id("data"));
             }
         }
+        if self.has_multi_buffer_outline() {
+            scopes.push(scope_id("git-project-symbols"));
+        }
         if scopes.last().is_none_or(|last| *last != scope_id(kind)) {
             scopes.push(scope_id(kind));
         }
@@ -1260,7 +1263,7 @@ impl Pages {
         self.cached.extend(
             self.stack
                 .drain(..)
-                .filter(|page| !matches!(page.rows, PageRows::ProjectSymbols(_))),
+                .filter(|page| page.multi_buffer().is_none()),
         );
         self.suspended = false;
     }
@@ -1359,7 +1362,7 @@ impl Pages {
         let page = self.stack.pop().unwrap();
         if force {
             self.discard_child_tabs(page.position.page_id);
-        } else if !matches!(page.rows, PageRows::ProjectSymbols(_)) {
+        } else if page.multi_buffer().is_none() {
             self.cached.push(page);
         }
         self.subscribe();
@@ -1439,7 +1442,7 @@ impl Pages {
         let Some(page) = self.stack.last_mut() else {
             return;
         };
-        if matches!(page.rows, PageRows::ProjectSymbols(_)) || page.has_local_outline() {
+        if page.has_local_outline() {
             return;
         }
         if matches!(page.rows, PageRows::WorkspaceSearch(_)) {
@@ -1953,9 +1956,9 @@ impl Pages {
                 navigation: Navigation::Back,
             }
             | HostRequest::Close => return self.close(false),
-            HostRequest::OpenBuffer { kind, argument }
+            HostRequest::OpenBuffer { kind, argument, .. }
             | HostRequest::Navigate {
-                navigation: Navigation::Push { kind, argument },
+                navigation: Navigation::Push { kind, argument, .. },
             } => self.open(kind, argument.clone()),
             HostRequest::Navigate {
                 navigation:
@@ -2111,7 +2114,7 @@ impl Pages {
             stack: self
                 .stack
                 .iter()
-                .filter(|page| !matches!(page.rows, PageRows::ProjectSymbols(_)))
+                .filter(|page| page.multi_buffer().is_none())
                 .map(Page::snapshot)
                 .collect(),
             cached: self.cached.iter().map(Page::snapshot).collect(),
@@ -2196,7 +2199,12 @@ impl Pages {
             .extract_if(.., |message| match message {
                 ClientMessage::Resource {
                     request: ResourceRequest::ProjectSymbols { targets, .. },
-                } => documents.project_symbol_sources_ready(&self.workspace, targets),
+                } => documents.workspace_sources_ready(
+                    &self.workspace,
+                    &targets.iter().filter_map(|(side, target)| {
+                        (*side == DiffSide::Unstaged).then_some(target.path.as_str())
+                    }),
+                ),
                 _ => true,
             })
             .collect()

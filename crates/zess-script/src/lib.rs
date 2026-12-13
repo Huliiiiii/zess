@@ -590,6 +590,7 @@ impl ScriptRuntime {
             }),
             CommandImplementation::OpenOutline => {
                 Ok(CommandOutput::Request(HostRequest::OpenBuffer {
+                    focus: false,
                     kind: zess_plugin::OUTLINE.into(),
                     argument: argument.clone(),
                 }))

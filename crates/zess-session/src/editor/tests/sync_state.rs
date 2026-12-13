@@ -707,6 +707,7 @@ fn a_background_plugin_open_uses_its_origin_view() {
         .request(
             origin,
             HostRequest::OpenBuffer {
+                focus: false,
                 kind: "files".into(),
                 argument: Value::Null,
             },

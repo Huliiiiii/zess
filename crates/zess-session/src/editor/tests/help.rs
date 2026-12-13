@@ -151,7 +151,7 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
             ("git.sidebar", true),
             ("git.sidebar.open", sidebar),
             ("git.files.toggle-layout", sidebar),
-            ("git.diff.focus-other-side", diff),
+            ("git.diff.toggle-layout", diff),
             ("git.project-diff.symbols", sidebar || diff),
         ] {
             assert_eq!(
@@ -198,7 +198,7 @@ unmap-key "git" "select" (list "space" "/")
 }
 
 #[test]
-fn symbol_keys_open_the_outline_or_project_symbols_for_the_focused_buffer() {
+fn symbol_keys_open_the_outline_for_the_focused_buffer() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
     let keymap = session.binding_catalog().bind_keymap(&session.identities);
@@ -210,6 +210,13 @@ fn symbol_keys_open_the_outline_or_project_symbols_for_the_focused_buffer() {
             &text[..],
             &["global", "text", "git-gutter"],
             &["global", "text", "git-diff-editor"],
+            &[
+                "global",
+                "text",
+                "git-diff-editor",
+                "multi-buffer",
+                "git-project-diff",
+            ],
         ] {
             for keys in [&outline, &outline_alias] {
                 assert!(matches!(
@@ -218,15 +225,14 @@ fn symbol_keys_open_the_outline_or_project_symbols_for_the_focused_buffer() {
                 ));
             }
         }
-        for scopes in [
-            &["global", "data", "git-sidebar"][..],
-            &["global", "text", "git-diff-editor", "git-project-diff"],
-        ] {
-            assert!(matches!(
-                keymap.resolve(scopes, mode, &outline),
-                KeyResolution::Command("git.project-diff.symbols")
-            ));
-        }
+        assert!(matches!(
+            keymap.resolve(
+                &["global", "data", "multi-buffer", "git-sidebar"],
+                mode,
+                &outline
+            ),
+            KeyResolution::Command("outline")
+        ));
     }
 }
 
@@ -422,6 +428,35 @@ fn bracket_prefix_hints_cover_the_effective_text_and_git_commands() {
                         .any(|(hint_key, hint)| hint_key == key && hint == label)
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn the_git_sidebar_and_diff_editor_use_the_global_window_keys() {
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let keymap = session.binding_catalog().bind_keymap(&session.identities);
+    let diff = ["global", "text", "git-diff-editor"];
+    for mode in ["normal", "select"] {
+        for scopes in [["global", "data", "git-sidebar"], diff] {
+            for (key, command) in [("h", "focus-left"), ("l", "focus-right")] {
+                for keys in [
+                    &["C-w".into(), key.into()][..],
+                    &["space".into(), "w".into(), key.into()],
+                ] {
+                    assert!(matches!(
+                        keymap.resolve(&scopes, mode, keys),
+                        KeyResolution::Command(actual) if actual == command
+                    ));
+                }
+            }
+        }
+        for key in ["Tab", "v"] {
+            assert!(matches!(
+                keymap.resolve(&diff, mode, &["space".into(), key.into()]),
+                KeyResolution::Unbound
+            ));
         }
     }
 }

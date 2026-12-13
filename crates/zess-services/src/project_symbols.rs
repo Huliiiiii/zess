@@ -6,14 +6,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use zess_git::{ComparisonContent, DiffSide, DiffTarget, Repository, UnsupportedIndexEntry};
-use zess_plugin::{OutlineSymbol, SymbolSourceFingerprint};
+use zess_plugin::{MultiBuffer, OutlineSymbol, SymbolSourceFingerprint};
 
 use crate::{Cancellation, Job, JobScheduler, NativeServices, Workspace};
 
-pub struct SymbolSourceText {
-    pub text: String,
-    pub language: Option<String>,
-}
+pub use zess_plugin::DocumentContent as SymbolSourceText;
 
 pub struct ProjectSymbolSource {
     pub side: DiffSide,
@@ -105,6 +102,41 @@ fn worktree_source(
     })
 }
 
+impl ProjectSymbolSource {
+    fn read(
+        &mut self,
+        workspace: &Workspace,
+        repository: &Repository,
+        cancellation: &Cancellation,
+    ) -> Result<Option<(PathBuf, SymbolSourceText)>> {
+        cancellation.check()?;
+        let relative = Path::new(&self.target.path);
+        anyhow::ensure!(
+            relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))),
+            "invalid Project Diff path: {}",
+            self.target.path.escape_debug(),
+        );
+        let path = workspace.root.join(relative);
+        match self.side {
+            DiffSide::Staged => repository
+                .staged_comparison_text(&self.target, cancellation)
+                .map(|text| {
+                    text.map(|text| SymbolSourceText {
+                        text,
+                        language: None,
+                    })
+                }),
+            DiffSide::Unstaged => {
+                worktree_source(workspace, repository, &path, self.live.take(), cancellation)
+            }
+        }
+        .map(|content| content.map(|content| (path, content)))
+        .with_context(|| format!("read symbols from {}", self.target.path.escape_debug()))
+    }
+}
+
 impl NativeServices {
     pub fn start_project_symbols(
         &mut self,
@@ -120,43 +152,20 @@ impl NativeServices {
             .unwrap()
             .start_project_symbols(move |workspace, cancellation| {
                 let repository = workspace.repository()?;
+                let documents = MultiBuffer::new(sources);
                 let mut symbols = Vec::new();
-                for ProjectSymbolSource { side, target, live } in sources {
-                    cancellation.check()?;
-                    let relative = Path::new(&target.path);
-                    anyhow::ensure!(
-                        relative
-                            .components()
-                            .all(|part| matches!(part, Component::Normal(_))),
-                        "invalid Project Diff path: {}",
-                        target.path.escape_debug(),
-                    );
-                    let path = workspace.root.join(relative);
-                    let source = match side {
-                        DiffSide::Staged => repository
-                            .staged_comparison_text(&target, cancellation)
-                            .map(|text| {
-                                text.map(|text| SymbolSourceText {
-                                    text,
-                                    language: None,
-                                })
-                            }),
-                        DiffSide::Unstaged => {
-                            worktree_source(workspace, &repository, &path, live, cancellation)
-                        }
-                    }
-                    .with_context(|| format!("read symbols from {}", target.path.escape_debug()))?;
-                    let Some(source) = source else {
-                        continue;
-                    };
+                for document in documents
+                    .into_contents(|document| document.read(workspace, &repository, cancellation))
+                {
+                    let (document, path, source) = document?;
                     let identity = fingerprint(&source.text);
                     let file_symbols = parse(&path, source).with_context(|| {
-                        format!("parse symbols in {}", target.path.escape_debug())
+                        format!("parse symbols in {}", document.target.path.escape_debug())
                     })?;
                     symbols.extend(file_symbols.into_iter().map(|symbol| ScannedSymbol {
-                        side,
+                        side: document.side,
                         source: identity,
-                        target: target.clone(),
+                        target: document.target.clone(),
                         symbol,
                     }));
                 }

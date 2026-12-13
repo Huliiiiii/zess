@@ -555,6 +555,7 @@ register-command "retry-view" 'workspace "Open the retry view"
         .navigate(
             view,
             Navigation::Push {
+                focus: false,
                 kind: "files".into(),
                 argument: json!({}),
             },

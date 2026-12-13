@@ -478,6 +478,7 @@ fn configuration_reload_restores_the_outline_filter_and_selection_when_returning
         .navigate(
             view,
             Navigation::Push {
+                focus: false,
                 kind: "files".into(),
                 argument: json!({}),
             },

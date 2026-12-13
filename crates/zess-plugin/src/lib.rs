@@ -26,8 +26,11 @@ pub use buffer::{
     SelectionChange, SymbolSourceFingerprint, TextContext,
 };
 
+mod multi_buffer;
+pub use multi_buffer::{DocumentContent, MultiBuffer, MultiBufferPosition};
+
 mod outline;
-pub use outline::{OUTLINE, OutlineAction, outline_rows};
+pub use outline::{OUTLINE, OutlineAction, outline_rows, outline_rows_with_paths};
 
 mod file_tree;
 pub use file_tree::{

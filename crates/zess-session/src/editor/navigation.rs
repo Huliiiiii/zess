@@ -215,9 +215,10 @@ impl Session {
         self.cancel_input_context()?;
         self.dispatch(id, "view_leaving", Value::Null)?;
         let push = matches!(&navigation, Navigation::Push { .. });
+        let focus = matches!(&navigation, Navigation::Push { focus: true, .. });
         let mut history = std::mem::take(self.client_state.views.navigation_mut(id));
         let (replacement, argument) = match navigation {
-            Navigation::Push { kind, argument } => {
+            Navigation::Push { kind, argument, .. } => {
                 let next = self.add_navigation_location(&mut history, kind, &argument, text_source);
                 (Some(next), argument)
             }
@@ -266,6 +267,9 @@ impl Session {
             }
             *self.client_state.views.navigation_mut(id) = history;
             self.enter_plugin_view(id, argument)?;
+            if focus {
+                self.focus_view(id)?;
+            }
         } else {
             *self.client_state.views.navigation_mut(id) = history;
         }

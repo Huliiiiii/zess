@@ -345,7 +345,11 @@ impl Workbench {
             if self.focused_filter_list().is_some() {
                 scopes.push(KeyScopeId::FILTER_LIST);
             }
-            scopes.extend([scope_id("data"), scope_id("git-sidebar")]);
+            scopes.extend([
+                scope_id("data"),
+                scope_id("multi-buffer"),
+                scope_id("git-sidebar"),
+            ]);
             return (scopes, mode);
         }
         if let Some((text, _)) = self.active_git_baseline() {
@@ -355,7 +359,7 @@ impl Workbench {
                 scope_id("git-diff-editor"),
             ];
             if self.active_git_project() {
-                scopes.push(scope_id("git-project-diff"));
+                scopes.extend([scope_id("multi-buffer"), scope_id("git-project-diff")]);
             }
             let mode = self
                 .git_project_selection_mode()
@@ -401,7 +405,7 @@ impl Workbench {
             if self.active_git_comparison() {
                 scopes.push(scope_id("git-diff-editor"));
                 if self.active_git_project() {
-                    scopes.push(scope_id("git-project-diff"));
+                    scopes.extend([scope_id("multi-buffer"), scope_id("git-project-diff")]);
                 }
             } else if self.git_gutter_is_ready(pane, state) {
                 scopes.push(scope_id("git-gutter"));
@@ -1553,6 +1557,15 @@ impl Workbench {
                 }
             }
             request => {
+                if matches!(
+                    request,
+                    HostRequest::OpenBuffer { focus: true, .. }
+                        | HostRequest::Navigate {
+                            navigation: Navigation::Push { focus: true, .. }
+                        }
+                ) {
+                    self.focus_git_sidebar(false);
+                }
                 if !self.pages.request(&request, 1) {
                     let mut target = self.target(state, register)?;
                     if let HostRequest::BufferEvent { kind, event, .. } = &request
@@ -1767,6 +1780,12 @@ impl Workbench {
         let mut effects = Vec::new();
         let mut applied = false;
         for navigation in navigation {
+            if matches!(navigation, Navigation::Push { focus: true, .. }) {
+                if let Some(view) = self.background_page(subscription_id) {
+                    self.focus_pane(view);
+                }
+                self.focus_git_sidebar(false);
+            }
             let pages = if let Some(view) = self.background_page(subscription_id) {
                 self.other_pages.get_mut(&view).unwrap()
             } else if self.pages.subscription() == Some(subscription_id) {
@@ -2251,6 +2270,18 @@ impl Workbench {
         Ok(false)
     }
 
+    fn client_outline_source(&self, state: &SessionSnapshot) -> Option<u64> {
+        if !self.pages.can_open_client_outline()
+            || self.draft.is_some()
+            || self.page_document.is_some()
+            || self.pages.scope().is_some()
+        {
+            return None;
+        }
+        let buffer = self.active_document(state)?.buffer_id;
+        (is_document(state, buffer) && self.documents.text(buffer)?.has_outline()).then_some(buffer)
+    }
+
     fn command(
         &mut self,
         name: String,
@@ -2272,18 +2303,19 @@ impl Workbench {
             .cloned()
             .with_context(|| format!("unknown command: {name}"))?;
         if matches!(binding, BindingCommand::OpenOutline)
-            && self.pages.can_open_client_outline()
-            && self.draft.is_none()
-            && self.page_document.is_none()
-            && self.pages.scope().is_none()
-            && let Some(pane) = self.active_document(state)
-            && is_document(state, pane.buffer_id)
-            && self
-                .documents
-                .text(pane.buffer_id)
-                .is_some_and(zess_text::TextBuffer::has_outline)
+            && (self.git_sidebar_focused() || self.active_git_project())
         {
-            self.pages.set_source_buffer(Some(pane.buffer_id));
+            return self.open_git_project_symbols(state);
+        }
+        if matches!(&binding, BindingCommand::BufferEvent {kind, event} if kind == OUTLINE && event == "open")
+            && self.pages.has_multi_buffer_outline()
+        {
+            return self.open_git_project_symbol();
+        }
+        if matches!(binding, BindingCommand::OpenOutline)
+            && let Some(buffer) = self.client_outline_source(state)
+        {
+            self.pages.set_source_buffer(Some(buffer));
             self.pages.open(OUTLINE, argument);
             self.pages.poll_outline(&mut self.documents);
             return Ok(());

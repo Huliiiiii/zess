@@ -855,9 +855,10 @@ impl Editor {
         self.baseline_focused.then_some(&mut self.index)
     }
 
-    pub(crate) fn focus_other_side(&mut self, documents: &mut Documents) {
-        if self.is_worktree_deleted() {
-            return;
+    pub(crate) fn focus_side(&mut self, side: SectionSource, documents: &mut Documents) -> bool {
+        if self.is_worktree_deleted() || self.baseline_focused == (side == SectionSource::Baseline)
+        {
+            return false;
         }
         if self.baseline_focused {
             self.index.cancel_pending_command(BASELINE_VIEW);
@@ -878,24 +879,25 @@ impl Editor {
             }
         } else if let Some(viewport) = &self.unified {
             let display_cursor = viewport.cursor.map_or(viewport.scroll, |(_, row)| row);
-            let line = self
+            let Some(change) = self
                 .changes
                 .iter()
                 .filter(|change| !change.lines.original.is_empty())
                 .min_by_key(|change| change.display.start.abs_diff(display_cursor))
-                .map(|change| change.lines.original.start)
-                .or_else(|| {
-                    viewport
-                        .rows
-                        .iter()
-                        .flatten()
-                        .find_map(UnifiedRow::original)
-                });
-            if let Some(line) = line {
-                self.index.goto_line(BASELINE_VIEW, line);
-                self.baseline_focused = true;
+            else {
+                return false;
+            };
+            self.index
+                .goto_line(BASELINE_VIEW, change.lines.original.start);
+            self.baseline_focused = true;
+        } else {
+            if self
+                .baseline_hit
+                .area
+                .is_none_or(|area| area.height <= self.baseline_hit.header_rows)
+            {
+                return false;
             }
-        } else if self.baseline_hit.area.is_some_and(|area| area.height > 1) {
             let first = self.split_scroll.baseline;
             let rows = self.baseline_hit.positions.len();
             if !(first..first + rows).contains(&self.index.view(BASELINE_VIEW).cursor().0) {
@@ -904,6 +906,7 @@ impl Editor {
             self.index.set_view_top_line(BASELINE_VIEW, first);
             self.baseline_focused = true;
         }
+        true
     }
 
     pub(crate) const fn toggle_layout(&mut self) {
@@ -1745,9 +1748,7 @@ impl Editor {
                 self.baseline_hit.dragging = false;
                 self.index.scroll_view(BASELINE_VIEW, 0, delta);
             } else if !extend || self.baseline_hit.dragging {
-                if !self.baseline_focused {
-                    self.focus_other_side(documents);
-                }
+                self.focus_side(SectionSource::Baseline, documents);
                 if let Some(position) = self.baseline_hit.position(event) {
                     self.index.select_at(BASELINE_VIEW, position, extend);
                     self.baseline_hit.dragging = true;
@@ -1777,9 +1778,7 @@ impl Editor {
                 })?;
                 self.worktree.dragging = true;
             }
-            if self.baseline_focused {
-                self.focus_other_side(documents);
-            }
+            self.focus_side(SectionSource::Current, documents);
         }
         Ok(true)
     }

@@ -35,6 +35,7 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
         "",
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::OpenBuffer {
+            focus: false,
             kind: "files".into(),
             argument: serde_json::json!({}),
         }),
@@ -353,6 +354,7 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
         "",
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Request(HostRequest::OpenBuffer {
+            focus: false,
             kind: "git".into(),
             argument: serde_json::json!({}),
         }),

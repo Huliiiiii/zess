@@ -324,8 +324,13 @@ impl BuiltinPlugins {
                 argument: serde_json::Value::Null,
             },
         );
+        browser::register_buffer_command(
+            registry,
+            "git-sidebar",
+            "toggle-layout",
+            "Toggle tree / flat view",
+        );
         for (event, description, key) in [
-            ("toggle-layout", "Toggle tree / flat view", "t"),
             ("left", "Collapse / parent directory", "h"),
             ("right", "Expand / child directory", "l"),
             ("apply-files", "Stage / unstage selected files", "a"),
@@ -354,13 +359,17 @@ impl BuiltinPlugins {
             .into_iter()
             .collect(),
         );
-        register_renamed_action(
-            registry,
+        registry.command(
             "git.sidebar.history",
-            "git-sidebar.history",
             "Browse Git history",
             CommandScope::focused(&["git-sidebar"]),
+            HostRequest::OpenBuffer {
+                focus: true,
+                kind: "git-history".into(),
+                argument: serde_json::json!({}),
+            },
         );
+        registry.command_alias("git-sidebar.history", "git.sidebar.history");
         register_renamed_action(
             registry,
             "git.sidebar.open",
@@ -412,15 +421,7 @@ impl BuiltinPlugins {
             registry.binding("git-project-diff", "normal", &fold.keys(), &command);
         }
         for mode in ["normal", "select"] {
-            for scope in ["git-sidebar", "git-project-diff"] {
-                registry.binding(scope, mode, &["space", "s"], "git.project-diff.symbols");
-            }
-            registry.binding(
-                "git-project-symbols",
-                mode,
-                &["Enter"],
-                "git.project-diff.symbols.open",
-            );
+            registry.binding("git-sidebar", mode, &["space", "s"], "outline");
             registry.binding(
                 "git-project-symbols",
                 mode,
@@ -428,14 +429,6 @@ impl BuiltinPlugins {
                 "git.project-diff.symbols.close",
             );
             registry.binding("git-sidebar", mode, &["H"], "git.sidebar.history");
-            registry.binding("git-sidebar", mode, &["Enter"], "git.sidebar.open");
-            registry.binding("git-sidebar", mode, &["Esc"], "git.sidebar.focus-editor");
-            registry.binding(
-                "git-sidebar",
-                mode,
-                &["C-w", "l"],
-                "git.sidebar.focus-editor",
-            );
             for scope in [
                 "git-gutter",
                 "diff",
@@ -465,6 +458,7 @@ impl BuiltinPlugins {
             "Open file tree",
             CommandScope::Workspace,
             HostRequest::OpenBuffer {
+                focus: false,
                 kind: "files".into(),
                 argument: serde_json::json!({}),
             },
@@ -474,6 +468,7 @@ impl BuiltinPlugins {
             "Open Git changes",
             CommandScope::Workspace,
             HostRequest::OpenBuffer {
+                focus: false,
                 kind: "git".into(),
                 argument: serde_json::json!({}),
             },
@@ -631,13 +626,6 @@ impl BuiltinPlugins {
             CommandScope::focused(&["git-diff-editor"]),
         );
         registry.command_alias("git.diff-layout", "git.diff.toggle-layout");
-        register_renamed_action(
-            registry,
-            "git.diff.focus-other-side",
-            "git-diff.focus-other-side",
-            "Focus the other side of the Git comparison",
-            CommandScope::focused(&["git-diff-editor"]),
-        );
         for (command, action, description) in [
             (
                 "git.diff.stage-hunk",
@@ -737,20 +725,6 @@ impl BuiltinPlugins {
     }
 
     fn register_diff_navigation(registry: &mut dyn PluginRegistrar) {
-        for mode in ["normal", "select"] {
-            registry.binding(
-                "git-diff-editor",
-                mode,
-                &["space", "Tab"],
-                "git.diff.focus-other-side",
-            );
-            registry.binding(
-                "git-diff-editor",
-                mode,
-                &["space", "v"],
-                "git.diff.toggle-layout",
-            );
-        }
         registry.binding(
             "git-diff-editor",
             "normal",
