@@ -118,7 +118,31 @@ pub trait PluginRegistrar {
     fn buffer(&mut self, kind: &str, backend: BufferPluginHandle);
     fn view_defaults(&mut self, kind: &str, options: serde_json::Map<String, serde_json::Value>);
     fn scope(&mut self, id: &str, label: &str);
-    fn command(&mut self, name: &str, description: &str, scope: CommandScope, request: HostRequest);
+
+    /// Registers an action for key bindings without adding a command-line entry.
+    fn register_action(
+        &mut self,
+        id: &str,
+        description: &str,
+        scope: CommandScope,
+        request: HostRequest,
+    );
+
+    /// Exposes a previously registered action as `:<name>`.
+    fn register_command(&mut self, id: &str, name: &str);
+
+    /// Registers an action and a command with the same name.
+    fn command(
+        &mut self,
+        name: &str,
+        description: &str,
+        scope: CommandScope,
+        request: HostRequest,
+    ) {
+        self.register_action(name, description, scope, request);
+        self.register_command(name, name);
+    }
+
     fn command_alias(&mut self, alias: &str, name: &str);
     fn scoped_buffer_command(
         &mut self,

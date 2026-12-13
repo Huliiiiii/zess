@@ -470,19 +470,24 @@ impl<H> PluginRegistrar for Registry<H> {
         self.register_buffer(kind, BufferBackend::Native(backend));
     }
 
-    fn command(
+    fn register_action(
         &mut self,
-        name: &str,
+        id: &str,
         description: &str,
         scope: crate::CommandScope,
         request: HostRequest,
     ) {
-        self.register_command(
-            name,
+        Registry::register_action(
+            self,
+            id,
             description,
             scope,
             CommandImplementation::Request(request),
         );
+    }
+
+    fn register_command(&mut self, id: &str, name: &str) {
+        self.register_command_line(id, name);
     }
 
     fn command_alias(&mut self, alias: &str, name: &str) {

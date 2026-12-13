@@ -1358,6 +1358,32 @@ fn interpreter_replacement_preserves_key_context_identities() {
 }
 
 #[test]
+fn a_plugin_action_can_be_bound_before_it_is_exposed_on_the_command_line() {
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    runtime.register_action(
+        "panel.close",
+        "Close the panel",
+        zess_plugin::CommandScope::Workspace,
+        HostRequest::Close,
+    );
+    runtime.binding("global", "normal", &["q"], "panel.close");
+
+    let KeyResolution::Command(id) = runtime.resolve_keys(&["global"], "normal", &["q".into()])
+    else {
+        panic!("q should resolve to the panel action");
+    };
+    assert!(matches!(
+        runtime.command(&id, &Value::Null).unwrap(),
+        CommandOutput::Request(HostRequest::Close)
+    ));
+    assert!(runtime.resolve_command_line("panel.close").is_err());
+
+    runtime.register_command("panel.close", "dismiss");
+    assert_eq!(runtime.resolve_command_line("dismiss").unwrap(), id);
+    assert!(runtime.resolve_command_line("panel.close").is_err());
+}
+
+#[test]
 fn internal_actions_execute_without_a_command_line_entry() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();

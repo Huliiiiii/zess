@@ -991,17 +991,24 @@ impl PluginRegistrar for ScriptRuntime {
         self.registry.borrow_mut().plugins.buffer(kind, backend);
     }
 
-    fn command(
+    fn register_action(
         &mut self,
-        name: &str,
+        id: &str,
         description: &str,
         scope: zess_plugin::CommandScope,
         request: HostRequest,
     ) {
-        self.registry
-            .borrow_mut()
-            .plugins
-            .command(name, description, scope, request);
+        PluginRegistrar::register_action(
+            &mut self.registry.borrow_mut().plugins,
+            id,
+            description,
+            scope,
+            request,
+        );
+    }
+
+    fn register_command(&mut self, id: &str, name: &str) {
+        self.register_command_line(id, name);
     }
 
     fn command_alias(&mut self, alias: &str, name: &str) {
