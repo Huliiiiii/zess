@@ -6,7 +6,8 @@ use zess_ui::Frame;
 
 use super::{presentation::add_subframe, *};
 use crate::pages::live_diff::{
-    BASELINE_VIEW, ComparisonLines, Editor as DiffEditor, SectionSource, has_explicit_selection,
+    BASELINE_VIEW, ComparisonLines, Editor as DiffEditor, Layout, SectionSource,
+    has_explicit_selection,
 };
 use crate::statusline::loading_text;
 
@@ -1214,7 +1215,9 @@ impl Workbench {
                 };
                 self.toggle_git_project_comparison(side, state)?;
             }
-            "git-diff.toggle-layout" => self.toggle_git_diff_layout()?,
+            "git-diff.toggle-layout" => self.change_git_diff_layout(None)?,
+            "git.diff.layout.split" => self.change_git_diff_layout(Some(Layout::Split))?,
+            "git.diff.layout.unified" => self.change_git_diff_layout(Some(Layout::Unified))?,
             "git-sidebar.open" => {
                 if let Some(git) = &mut self.git {
                     if git.pages.git_sidebar_directory_selected() {
@@ -1312,41 +1315,43 @@ impl Workbench {
         Ok(())
     }
 
-    fn toggle_git_diff_layout(&mut self) -> Result<()> {
-        if let Some(view_id) = self
-            .git
-            .as_ref()
+    pub(super) fn git_project_visible(&self) -> bool {
+        let Some(view_id) = self
+            .visible_git()
             .and_then(|git| git.project.as_ref())
             .map(|p| p.view_id)
+        else {
+            return false;
+        };
+        let pages = if self
+            .active_pane()
+            .is_some_and(|pane| pane.view_id == view_id)
         {
-            let pages = if self
-                .active_pane()
-                .is_some_and(|pane| pane.view_id == view_id)
-            {
-                Some(&self.pages)
-            } else {
-                self.other_pages.get(&view_id)
-            };
-            if self
-                .panes
-                .as_ref()
-                .is_some_and(|panes| panes.panes().iter().any(|pane| pane.view_id == view_id))
-                && pages.is_none_or(|pages| pages.scope().is_none())
-            {
-                self.git
-                    .as_mut()
-                    .unwrap()
-                    .project
-                    .as_mut()
-                    .unwrap()
-                    .toggle_layout();
-                return Ok(());
-            }
+            Some(&self.pages)
+        } else {
+            self.other_pages.get(&view_id)
+        };
+        self.panes
+            .as_ref()
+            .is_some_and(|panes| panes.panes().iter().any(|pane| pane.view_id == view_id))
+            && pages.is_none_or(|pages| pages.scope().is_none())
+    }
+
+    fn change_git_diff_layout(&mut self, layout: Option<Layout>) -> Result<()> {
+        if self.git_project_visible() {
+            self.git
+                .as_mut()
+                .unwrap()
+                .project
+                .as_mut()
+                .unwrap()
+                .change_layout(layout);
+            return Ok(());
         }
         if self.active_git_comparison()
             && let Some(comparison) = self.git.as_mut().and_then(|git| git.comparison.as_mut())
         {
-            comparison.toggle_layout();
+            comparison.change_layout(layout);
             return Ok(());
         }
         anyhow::bail!("open a Git comparison to switch its layout");

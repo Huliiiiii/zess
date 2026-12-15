@@ -120,16 +120,29 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
     let catalog = session.binding_catalog();
-    let sidebar_scopes = &["global", "data", "multi-buffer", "git-sidebar"][..];
+    let sidebar_scopes = &[
+        "global",
+        "data",
+        "multi-buffer",
+        "git-sidebar",
+        "git-diff-layout",
+    ][..];
     let diff_scopes = &[
         "global",
         "text",
         "git-diff-editor",
         "multi-buffer",
         "git-project-diff",
+        "git-diff-layout",
     ][..];
     for (scopes, operation) in [
         (&["global", "text"][..], None),
+        (&["global", "text", "git-diff-editor"][..], None),
+        (
+            &["global", "text", "git-diff-editor", "git-diff-layout"][..],
+            None,
+        ),
+        (&["global", "data", "multi-buffer", "git-sidebar"][..], None),
         (sidebar_scopes, None),
         (sidebar_scopes, Some("git-sidebar-unstaged")),
         (sidebar_scopes, Some("git-sidebar-staged")),
@@ -138,8 +151,9 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
         (diff_scopes, Some("git-hunk-staged")),
         (diff_scopes, Some("git-hunk-deleted-file")),
     ] {
-        let sidebar = scopes == sidebar_scopes;
+        let sidebar = scopes.contains(&"git-sidebar");
         let diff = scopes == diff_scopes;
+        let layout = scopes.contains(&"git-diff-layout");
         let scope_ids = scopes
             .iter()
             .copied()
@@ -171,7 +185,9 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
                 operation == Some("git-sidebar-unstaged"),
             ),
             ("git.files.toggle-layout", sidebar),
-            ("git.diff.toggle-layout", diff),
+            ("git.diff.layout.toggle", layout),
+            ("git.diff.layout.split", layout),
+            ("git.diff.layout.unified", layout),
             (
                 "git.diff.stage-hunk",
                 matches!(
@@ -287,30 +303,24 @@ fn staging_keys_follow_the_focused_git_scope() {
     let apply = ["space".into(), "a".into()];
     for mode in ["normal", "select"] {
         let base = ["global", "data"];
-        let sidebar = ["global", "data", "git-sidebar"];
-        for (scope, key, command) in [
-            ("git-sidebar-unstaged", "s", "git.sidebar.stage"),
-            ("git-sidebar-staged", "u", "git.sidebar.unstage"),
-            ("git-sidebar-unstaged", "d", "git.sidebar.discard"),
+        for sidebar in [
+            &["global", "data", "git-sidebar"][..],
+            &["global", "data", "git-sidebar", "git-sidebar-unstaged"],
+            &["global", "data", "git-sidebar", "git-sidebar-staged"],
         ] {
-            let scopes = ["global", "data", "git-sidebar", scope];
-            assert!(matches!(
-                keymap.resolve(&scopes, mode, &[key.into()]),
-                KeyResolution::Command(resolved) if resolved == command
-            ));
-        }
-        for key in ["s", "u", "d", "a", "t", "Tab", "Enter", "Esc"] {
-            let keys = [key.into()];
-            match (
-                keymap.resolve(&sidebar, mode, &keys),
-                keymap.resolve(&base, mode, &keys),
-            ) {
-                (KeyResolution::Command(sidebar), KeyResolution::Command(inherited)) => {
-                    assert_eq!(sidebar, inherited, "{mode}: {key}");
+            for key in ["s", "u", "d", "a", "t", "Tab", "Enter", "Esc"] {
+                let keys = [key.into()];
+                match (
+                    keymap.resolve(sidebar, mode, &keys),
+                    keymap.resolve(&base, mode, &keys),
+                ) {
+                    (KeyResolution::Command(resolved), KeyResolution::Command(inherited)) => {
+                        assert_eq!(resolved, inherited, "{sidebar:?} {mode}: {key}");
+                    }
+                    (KeyResolution::Prefix, KeyResolution::Prefix)
+                    | (KeyResolution::Unbound, KeyResolution::Unbound) => {}
+                    _ => panic!("{sidebar:?} {mode}: {key} should follow the inherited binding"),
                 }
-                (KeyResolution::Prefix, KeyResolution::Prefix)
-                | (KeyResolution::Unbound, KeyResolution::Unbound) => {}
-                _ => panic!("{mode}: {key} should follow the inherited binding"),
             }
         }
         let text = ["global", "text"];
@@ -386,28 +396,22 @@ fn staging_keys_follow_the_focused_git_scope() {
                 "git-hunk-staged",
                 [None, Some("git.diff.unstage-hunk"), None, None],
             ),
-            (
-                "git-hunk-overlap",
-                [
-                    Some("git.diff.show-staged"),
-                    None,
-                    None,
-                    Some("git.diff.show-unstaged"),
-                ],
-            ),
+            ("git-hunk-overlap", [None, None, None, None]),
         ] {
+            let scopes = ["global", scope];
             assert!(matches!(
-                keymap.resolve(&[scope], mode, &["C-g".into()]),
+                keymap.resolve(&scopes, mode, &["space".into(), "g".into()]),
                 KeyResolution::Prefix
             ));
-            for (key, command) in ["s", "u", "r", "w"].into_iter().zip(keys) {
-                let resolved = keymap.resolve(&[scope], mode, &["C-g".into(), key.into()]);
+            for (key, command) in ["a", "u", "r", "w"].into_iter().zip(keys) {
+                let resolved =
+                    keymap.resolve(&scopes, mode, &["space".into(), "g".into(), key.into()]);
                 match (resolved, command) {
                     (KeyResolution::Command(resolved), Some(expected)) => {
-                        assert_eq!(resolved, expected, "{scope} {mode}: C-g {key}");
+                        assert_eq!(resolved, expected, "{scope} {mode}: space g {key}");
                     }
                     (KeyResolution::Unbound, None) => {}
-                    _ => panic!("{scope} {mode}: unexpected resolution for C-g {key}"),
+                    _ => panic!("{scope} {mode}: unexpected resolution for space g {key}"),
                 }
             }
         }
@@ -499,9 +503,19 @@ fn the_git_sidebar_and_diff_editor_use_the_global_window_keys() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
     let keymap = session.binding_catalog().bind_keymap(&session.identities);
-    let diff = ["global", "text", "git-diff-editor"];
+    let diff = ["global", "text", "git-diff-editor", "git-diff-layout"];
     for mode in ["normal", "select"] {
-        for scopes in [["global", "data", "git-sidebar"], diff] {
+        for scopes in [["global", "data", "git-sidebar", "git-diff-layout"], diff] {
+            for (key, command) in [
+                ("g", "git.sidebar"),
+                ("s", "git.diff.layout.split"),
+                ("v", "git.diff.layout.toggle"),
+            ] {
+                assert!(matches!(
+                    keymap.resolve(&scopes, mode, &["space".into(), "g".into(), key.into()]),
+                    KeyResolution::Command(actual) if actual == command
+                ));
+            }
             for (key, command) in [("h", "focus-left"), ("l", "focus-right")] {
                 for keys in [
                     &["C-w".into(), key.into()][..],

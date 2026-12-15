@@ -487,6 +487,13 @@ impl Workbench {
 
     fn key_context(&self, state: &SessionSnapshot) -> WorkbenchKeys {
         let (mut scopes, mode) = self.focused_key_context(state);
+        let scope_id = |name: &str| self.pages.identities().intern_scope(name);
+        let can_change_layout = (scopes.contains(&scope_id("git-sidebar"))
+            && self.git_project_visible())
+            || (scopes.contains(&scope_id("git-diff-editor")) && self.active_git_comparison());
+        if can_change_layout {
+            scopes.push(scope_id("git-diff-layout"));
+        }
         let git_operations_start = scopes.len();
         if matches!(mode, ModeId::NORMAL | ModeId::SELECT) {
             self.git_operation_key_scopes(state, &mut scopes);

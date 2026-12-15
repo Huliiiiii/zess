@@ -463,6 +463,57 @@ fn terminal_double_click_toggles_a_directory_and_keeps_files_in_the_browser() {
 }
 
 #[test]
+#[ignore = "requires tmux"]
+fn git_sidebar_keys_switch_between_split_and_unified_comparisons() {
+    let server = Server::new();
+    let path = server.workspace.join("note.txt");
+    fs::write(&path, "previous version\n").unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "note.txt"],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "-m",
+            "initial",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&server.workspace)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(&path, "current version\n").unwrap();
+    let terminal = Terminal::attach(&server);
+    terminal.wait_screen(|screen| screen.contains(" NOR "));
+    terminal.keys(&["Space", "g", "g"]);
+    let unified = |screen: &str| {
+        screen.lines().any(|line| line.contains("previous version"))
+            && screen
+                .lines()
+                .any(|line| line.contains("current version") && !line.contains("previous version"))
+    };
+    terminal.wait_screen(unified);
+    terminal.keys(&["Space", "g", "s"]);
+    terminal.wait_screen(|screen| {
+        screen
+            .lines()
+            .any(|line| line.contains("previous version") && line.contains("current version"))
+    });
+    terminal.keys(&["Space", "g", "v"]);
+    terminal.wait_screen(unified);
+}
+
+#[test]
 #[ignore = "requires tmux and Unix process signals"]
 fn terminal_keeps_later_edits_and_focus_when_the_server_resumes() {
     let server = Server::new();
@@ -481,9 +532,15 @@ fn terminal_keeps_later_edits_and_focus_when_the_server_resumes() {
     });
 
     let paused = PausedServer::new(&server);
-    terminal.keys(&["Space", "g"]);
-    terminal.wait_screen(|screen| screen.contains("Git") && !screen.contains("saved.txt"));
-    terminal.keys(&["Escape"]);
+    terminal.keys(&["Space", "g", "g"]);
+    terminal.wait_screen(|screen| {
+        screen.lines().any(|line| {
+            line.split_once('│').is_some_and(|(sidebar, editor)| {
+                sidebar.trim_start().starts_with("Git") && editor.contains("saved.txt")
+            })
+        })
+    });
+    terminal.keys(&["Space", "g", "g"]);
     terminal.wait_screen(|screen| screen.contains(" NOR ") && screen.contains("saved.txt"));
 
     terminal.keys(&["i", "A"]);

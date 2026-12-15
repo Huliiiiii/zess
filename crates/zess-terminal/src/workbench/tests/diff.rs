@@ -377,6 +377,45 @@ const REPLACEMENT: &str = concat!(
 );
 
 fn project_diff_bindings(registry: &mut Registry<()>) {
+    for (command, action) in [
+        ("git.diff.layout.split", "git.diff.layout.split"),
+        ("git.diff.layout.unified", "git.diff.layout.unified"),
+        ("git.diff.layout.toggle", "git-diff.toggle-layout"),
+    ] {
+        registry.command(
+            command,
+            command,
+            zess_plugin::CommandScope::focused(&["git-diff-layout"]),
+            HostRequest::Action {
+                name: action.into(),
+                argument: Value::Null,
+            },
+        );
+    }
+    registry.binding(
+        "git-diff-layout",
+        "normal",
+        &["space", "g", "s"],
+        "git.diff.layout.split",
+    );
+    registry.binding(
+        "git-diff-layout",
+        "normal",
+        &["space", "g", "v"],
+        "git.diff.layout.toggle",
+    );
+    for (mode, key, name) in [
+        ("normal", ":", "command-prompt"),
+        ("prompt", "Enter", "prompt.submit"),
+    ] {
+        registry.register_action(
+            name,
+            name,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
+        registry.binding("global", mode, &[key], name);
+    }
     for fold in ProjectDiffFoldCommand::ALL {
         let command = fold.command_id();
         registry.command(
@@ -406,24 +445,6 @@ fn project_diff_bindings(registry: &mut Registry<()>) {
     }
 }
 
-fn hunk_overlap_bindings(registry: &mut Registry<()>) {
-    for (key, command, action) in [
-        ("s", "git.diff.show-staged", "git-diff.show-staged"),
-        ("w", "git.diff.show-unstaged", "git-diff.show-unstaged"),
-    ] {
-        registry.command(
-            command,
-            command,
-            zess_plugin::CommandScope::focused(&["git-hunk-overlap"]),
-            HostRequest::Action {
-                name: action.into(),
-                argument: Value::Null,
-            },
-        );
-        registry.binding("git-hunk-overlap", "normal", &["ctrl-g", key], command);
-    }
-}
-
 fn text_bindings(workbench: &mut Workbench) {
     let mut registry = Registry::<()>::default();
     registry.command(
@@ -438,23 +459,13 @@ fn text_bindings(workbench: &mut Workbench) {
     registry.binding(
         "git-preview-unstaged",
         "normal",
-        &["C-g", "s"],
+        &["space", "g", "a"],
         "git.diff.stage-hunk",
-    );
-    registry.command(
-        "git.diff.toggle-layout",
-        "Switch Git comparison layout",
-        zess_plugin::CommandScope::focused(&["git-diff-editor"]),
-        HostRequest::Action {
-            name: "git-diff.toggle-layout".into(),
-            argument: Value::Null,
-        },
     );
     registry.register_builtin_outline(());
     registry.buffer_command("outline.open", "Open symbol", "outline", "open");
     registry.buffer_command("outline.toggle", "Toggle children", "outline", "toggle");
     project_diff_bindings(&mut registry);
-    hunk_overlap_bindings(&mut registry);
     for motion in HunkMotion::ALL {
         registry.register_action(
             motion.id(),
@@ -468,13 +479,13 @@ fn text_bindings(workbench: &mut Workbench) {
         registry.binding(
             "git-selection-unstaged",
             mode,
-            &["C-g", "s"],
+            &["space", "g", "a"],
             "diff.apply-selection",
         );
         registry.binding(
             "git-selection-staged",
             mode,
-            &["C-g", "u"],
+            &["space", "g", "u"],
             "diff.apply-selection",
         );
         for motion in HunkMotion::ALL {
@@ -574,7 +585,7 @@ fn the_bound_git_command_determines_which_buffer_opens() {
         registry.binding(
             "global",
             "normal",
-            &["space", "g"],
+            &["space", "g", "g"],
             if supported { "git.sidebar" } else { "git" },
         );
         if supported {
@@ -589,7 +600,7 @@ fn the_bound_git_command_determines_which_buffer_opens() {
         let mut workbench = Workbench::default();
         workbench.set_catalog(registry.binding_catalog());
         let state = SessionSnapshot::default();
-        for key in ["space", "g"] {
+        for key in ["space", "g", "g"] {
             workbench.key(key, &state, 100).unwrap();
         }
         let kind = if supported { "git-sidebar" } else { "git" };
@@ -606,7 +617,7 @@ fn the_bound_git_command_determines_which_buffer_opens() {
         );
         if supported {
             assert!(workbench.git_sidebar_focused());
-            for key in ["space", "g"] {
+            for key in ["space", "g", "g"] {
                 workbench.key(key, &state, 100).unwrap();
             }
             assert_eq!(workbench.editor_area(100, 18).x, 0);
@@ -1642,7 +1653,7 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
     registry.binding(
         "git-sidebar-unstaged",
         "normal",
-        &["d"],
+        &["space", "g", "r"],
         "git.sidebar.discard",
     );
     workbench.set_catalog(registry.binding_catalog());
@@ -1655,7 +1666,10 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
         .unwrap();
     let purpose = "Restore working tree from index: \"alpha.txt\" · Enter confirm · Esc cancel";
     for (key, cancelled, token) in [("Esc", true, "client:1"), ("Enter", false, "client:2")] {
-        let effects = workbench.key("d", &state, 100).unwrap();
+        for key in ["space", "g"] {
+            workbench.key(key, &state, 100).unwrap();
+        }
+        let effects = workbench.key("r", &state, 100).unwrap();
         assert!(effects.iter().any(|effect| matches!(
             effect,
             Effect::Command(CommandAction::Invoke {
@@ -1755,7 +1769,7 @@ fn changing_focus_during_a_git_prefix_consumes_the_next_key() {
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
-    registry.binding("global", "normal", &["s"], "command-prompt");
+    registry.binding("global", "normal", &["a"], "command-prompt");
     registry.buffer_command(
         "git.sidebar.stage",
         "Stage selected files",
@@ -1765,16 +1779,18 @@ fn changing_focus_during_a_git_prefix_consumes_the_next_key() {
     registry.binding(
         "git-sidebar-unstaged",
         "normal",
-        &["C-g", "s"],
+        &["space", "g", "a"],
         "git.sidebar.stage",
     );
     workbench.set_catalog(registry.binding_catalog());
 
-    workbench.key("C-g", &state, 100).unwrap();
+    for key in ["space", "g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
     workbench.focus_git_sidebar(false);
-    workbench.key("s", &state, 100).unwrap();
+    workbench.key("a", &state, 100).unwrap();
     assert!(!workbench.editor.prompt_active());
-    workbench.key("s", &state, 100).unwrap();
+    workbench.key("a", &state, 100).unwrap();
     assert!(workbench.editor.prompt_active());
 }
 
@@ -1867,7 +1883,7 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
             },
         )
         .unwrap();
-    for key in ["C-g", "s"] {
+    for key in ["space", "g", "a"] {
         workbench.key(key, &state, 100).unwrap();
     }
     assert!(matches!(
@@ -2225,7 +2241,7 @@ fn clicking_a_project_diff_fold_reveals_the_unchanged_source_lines() {
 
     workbench
         .command(
-            "git.diff.toggle-layout".into(),
+            "git.diff.layout.toggle".into(),
             Value::Null,
             &state,
             &mut Vec::new(),
@@ -2871,6 +2887,32 @@ fn moving_left_from_a_unified_diff_without_deletions_focuses_the_sidebar() {
 }
 
 #[test]
+fn the_git_sidebar_toggle_remains_available_alongside_project_layout_keys() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    let mut registry = Registry::<()>::default();
+    project_diff_bindings(&mut registry);
+    registry.register_action(
+        "git.sidebar",
+        "Toggle Git sidebar",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "normal", &["space", "g", "g"], "git.sidebar");
+    workbench.set_catalog(registry.binding_catalog());
+    command(&mut workbench, &state, "focus-right");
+    assert!(workbench.active_git_project());
+    for key in ["space", "g", "s"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let split = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&split, "alpha base").1, hit(&split, "alpha live").1);
+    for key in ["space", "g", "g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(workbench.editor_area(100, 12).x, 0);
+}
+
+#[test]
 fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let (mut workbench, state) = open_two_file_project_diff();
     let frame = workbench.render(&state, 100, 12).unwrap();
@@ -2879,16 +2921,11 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert_eq!(span_at(&frame, column, row).style, "selection");
     assert_solid_diff_line(&frame, "alpha base", frame.width, "diff.deleted");
     assert_solid_diff_line(&frame, "alpha live", frame.width, "diff.added");
-    let mut effects = Vec::new();
-    workbench
-        .command(
-            "git.diff.toggle-layout".into(),
-            Value::Null,
-            &state,
-            &mut effects,
-        )
-        .unwrap();
-    assert!(effects.is_empty());
+    for key in ":git.diff.layout.split".chars() {
+        workbench.key(&key.to_string(), &state, 100).unwrap();
+    }
+    workbench.key("Enter", &state, 100).unwrap();
+    assert!(!workbench.editor.prompt_active());
     assert!(workbench.git_sidebar_focused());
     let split = workbench.render(&state, 100, 12).unwrap();
     let (before_column, before_row) = hit(&split, "alpha base");
@@ -2897,15 +2934,17 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert!(before_column < after_column);
     assert_solid_diff_line(&split, "alpha base", after_column - 5, "diff.deleted");
     assert_solid_diff_line(&split, "alpha live", split.width, "diff.added");
-    workbench
-        .command(
-            "git.diff.toggle-layout".into(),
-            Value::Null,
-            &state,
-            &mut effects,
-        )
-        .unwrap();
-    assert!(effects.is_empty());
+    for key in ["space", "g", "s"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
+    let split = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&split, "alpha base"), (before_column, before_row));
+    assert_eq!(hit(&split, "alpha live"), (after_column, after_row));
+    for key in ["space", "g", "v"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
+    let unified = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&unified, "alpha base").1 < hit(&unified, "alpha live").1);
     command(&mut workbench, &state, "data.move-down");
     assert!(workbench.git_sidebar_focused());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
@@ -4070,7 +4109,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
             .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
             .is_err()
     );
-    for key in ["k", "C-g"] {
+    for key in ["k", "space", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }
     assert!(matches!(
@@ -4111,9 +4150,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         MouseKind::Press,
         "reverted line",
     );
-    for key in ["ctrl-g", "s"] {
-        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
-    }
+    assert!(command(&mut workbench, &state, "git-diff.show-staged").is_empty());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
     let staged_frame = workbench.render(&state, 100, 20).unwrap();
     hit(&staged_frame, "index only line");
@@ -4126,9 +4163,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         MouseKind::Press,
         "reverted line",
     );
-    for key in ["ctrl-g", "w"] {
-        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
-    }
+    assert!(command(&mut workbench, &state, "git-diff.show-unstaged").is_empty());
     assert!(workbench.documents.requests().is_empty());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
     let unstaged_frame = workbench.render(&state, 100, 20).unwrap();
@@ -5059,6 +5094,8 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
     assert_eq!(workbench.pages.subscription(), Some(*subscription_id));
     assert!(workbench.workspace_view(&state).page_document.is_none());
+    let layout = workbench.pages.identities().intern_scope("git-diff-layout");
+    assert!(!workbench.key_context(&state).scopes.contains(&layout));
     for key in ["i", "X", "Esc", "space", "a", "i", "Y"] {
         assert!(workbench.key(key, &state, 100).unwrap().is_empty());
     }
@@ -5305,7 +5342,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     let mut effects = Vec::new();
     workbench
         .command(
-            "git.diff.toggle-layout".into(),
+            "git.diff.layout.toggle".into(),
             Value::Null,
             &state,
             &mut effects,
@@ -5322,6 +5359,13 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     assert_eq!(hit(&frame, "last").1, after_row + 3);
     assert_solid_diff_line(&frame, "-before", frame.width, "diff.deleted");
     assert_solid_diff_line(&frame, "+after", frame.width, "diff.added");
+    for key in ["space", "g", "s"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let split = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(hit(&split, "before").1, hit(&split, "after").1);
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    let frame = workbench.render(&state, 100, 18).unwrap();
     command(&mut workbench, &state, "focus-left");
     let focused = workbench.render(&state, 100, 18).unwrap();
     assert_eq!(focused.cursor.map(|(_, row)| row), Some(before_row));
@@ -5498,11 +5542,11 @@ fn selecting_text_in_a_formatted_preview_stages_only_the_selected_lines() {
         git_diff(vec![file("note.txt", REPLACEMENT, Some(rendered))]),
         true,
     );
-    for key in ["v", "j", "C-g"] {
+    for key in ["v", "j", "space", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }
     assert_eq!(workbench.pages.mode(), Some(zess_plugin::ModeId::SELECT));
-    let effects = workbench.key("s", &state, 100).unwrap();
+    let effects = workbench.key("a", &state, 100).unwrap();
     assert!(matches!(
         effects.as_slice(),
         [Effect::Command(CommandAction::ApplyPagePatch { request, .. })]
@@ -5523,10 +5567,10 @@ fn staging_at_the_preview_cursor_requires_a_change_and_includes_its_whole_hunk()
     let frame = workbench.render(&state, 100, 18).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "context");
     assert_eq!(workbench.pages.preview_patch_scope(), None);
-    for key in ["j", "j", "C-g"] {
+    for key in ["j", "j", "space", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }
-    let effects = workbench.key("s", &state, 100).unwrap();
+    let effects = workbench.key("a", &state, 100).unwrap();
     assert!(matches!(
         effects.as_slice(),
         [Effect::Command(CommandAction::ApplyPagePatch { request, .. })]
@@ -5556,7 +5600,7 @@ fn unstaging_a_preview_selection_moves_to_the_previous_hunk_after_success() {
         },
         true,
     );
-    for key in ["j", "j", "v", "k", "C-g"] {
+    for key in ["j", "j", "v", "k", "space", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }
     let effects = workbench.key("u", &state, 100).unwrap();
@@ -6049,9 +6093,11 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
             .is_err()
     );
     command(&mut workbench, &state, "select-all");
-    workbench.key("C-g", &state, 100).unwrap();
+    for key in ["space", "g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
     assert!(
-        matches!(workbench.key("s", &state, 100).unwrap().as_slice(),
+        matches!(workbench.key("a", &state, 100).unwrap().as_slice(),
         [Effect::Command(CommandAction::StageWorktreeDeletion { subscription_id, path, index })]
         if *subscription_id == subscription && path == "deleted.txt" && *index == baseline.index)
     );

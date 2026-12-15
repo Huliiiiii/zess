@@ -212,8 +212,8 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     "space e              Open file tree"
   ],
   [
-    "space g",
-    "space g              Toggle Git sidebar"
+    "space g g",
+    "space g g            Toggle Git sidebar"
   ],
   [
     "space m",

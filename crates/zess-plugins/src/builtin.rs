@@ -269,6 +269,7 @@ impl BuiltinPlugins {
             ("git-commit-files", "Git commit files"),
             ("git-diff", "Git diff"),
             ("git-diff-editor", "Git Diff Editor"),
+            ("git-diff-layout", "Git comparison layout"),
             ("git-project-diff", "Project Diff"),
             ("git-project-symbols", "Project Diff symbols"),
             ("git-commit-preview", "Historical file preview"),
@@ -598,6 +599,49 @@ impl BuiltinPlugins {
         }
     }
 
+    fn register_git_diff_layout(registry: &mut dyn PluginRegistrar) {
+        let scopes = &["git-diff-layout"];
+        register_renamed_action(
+            registry,
+            "git.diff.layout.toggle",
+            "git-diff.toggle-layout",
+            "Switch Git comparison layout",
+            CommandScope::focused(scopes),
+        );
+        registry.command_alias("git.diff-layout", "git.diff.layout.toggle");
+        for (command, description) in [
+            ("git.diff.layout.split", "Show Git comparison side by side"),
+            (
+                "git.diff.layout.unified",
+                "Show Git comparison in a single column",
+            ),
+        ] {
+            registry.command(
+                command,
+                description,
+                CommandScope::focused(scopes),
+                HostRequest::Action {
+                    name: command.into(),
+                    argument: Value::Null,
+                },
+            );
+        }
+        for mode in ["normal", "select"] {
+            registry.binding(
+                "git-diff-layout",
+                mode,
+                &["space", "g", "s"],
+                "git.diff.layout.split",
+            );
+            registry.binding(
+                "git-diff-layout",
+                mode,
+                &["space", "g", "v"],
+                "git.diff.layout.toggle",
+            );
+        }
+    }
+
     fn register_git_diff(registry: &mut dyn PluginRegistrar) {
         for mode in ["normal", "select"] {
             for scope in ["git-diff", "git-diff-editor"] {
@@ -605,14 +649,7 @@ impl BuiltinPlugins {
                 registry.binding(scope, mode, &["{"], HunkMotion::Previous.id());
             }
         }
-        register_renamed_action(
-            registry,
-            "git.diff.toggle-layout",
-            "git-diff.toggle-layout",
-            "Switch Git comparison layout",
-            CommandScope::focused(&["git-diff-editor"]),
-        );
-        registry.command_alias("git.diff-layout", "git.diff.toggle-layout");
+        Self::register_git_diff_layout(registry);
         for (command, action, description, scopes) in [
             (
                 "git.diff.stage-hunk",
@@ -675,7 +712,7 @@ impl BuiltinPlugins {
             (
                 "git-sidebar-unstaged",
                 "Unstaged files",
-                &[("s", "git.sidebar.stage"), ("r", "git.sidebar.discard")][..],
+                &[("a", "git.sidebar.stage"), ("r", "git.sidebar.discard")][..],
             ),
             (
                 "git-sidebar-staged",
@@ -685,7 +722,7 @@ impl BuiltinPlugins {
             (
                 "git-selection-unstaged",
                 "Selected unstaged changes",
-                &[("s", "diff.apply-selection")],
+                &[("a", "diff.apply-selection")],
             ),
             (
                 "git-selection-staged",
@@ -695,7 +732,7 @@ impl BuiltinPlugins {
             (
                 "git-preview-unstaged",
                 "Unstaged preview hunk",
-                &[("s", "git.diff.stage-hunk")],
+                &[("a", "git.diff.stage-hunk")],
             ),
             (
                 "git-preview-staged",
@@ -705,13 +742,13 @@ impl BuiltinPlugins {
             (
                 "git-hunk-unstaged",
                 "Unstaged hunk",
-                &[("s", "git.diff.stage-hunk"), ("r", "git.diff.restore-hunk")],
+                &[("a", "git.diff.stage-hunk"), ("r", "git.diff.restore-hunk")],
             ),
             (
                 "git-hunk-deleted-file",
                 "Deleted file",
                 &[
-                    ("s", "git.diff.stage-hunk"),
+                    ("a", "git.diff.stage-hunk"),
                     ("r", "git.diff.restore-deleted-file"),
                 ],
             ),
@@ -723,23 +760,15 @@ impl BuiltinPlugins {
             (
                 "git-hunk-overlap",
                 "Overlapping staged and working changes",
-                &[
-                    ("s", "git.diff.show-staged"),
-                    ("w", "git.diff.show-unstaged"),
-                ],
+                &[],
             ),
         ] {
             registry.scope(scope, label);
             for mode in ["normal", "select"] {
                 for &(key, command) in bindings {
-                    registry.binding(scope, mode, &["C-g", key], command);
+                    registry.binding(scope, mode, &["space", "g", key], command);
                 }
             }
-        }
-        for mode in ["normal", "select"] {
-            registry.binding("git-sidebar-unstaged", mode, &["s"], "git.sidebar.stage");
-            registry.binding("git-sidebar-staged", mode, &["u"], "git.sidebar.unstage");
-            registry.binding("git-sidebar-unstaged", mode, &["d"], "git.sidebar.discard");
         }
     }
 

@@ -61,7 +61,7 @@ enum Source {
     },
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Layout {
     #[default]
     Split,
@@ -1026,8 +1026,8 @@ impl Editor {
         true
     }
 
-    pub(crate) const fn toggle_layout(&mut self) {
-        self.layout.toggle();
+    pub(crate) fn change_layout(&mut self, layout: Option<Layout>) {
+        self.layout.set_or_toggle(layout);
     }
 
     pub(crate) fn set_baseline(&mut self, baseline: IndexSnapshot) {

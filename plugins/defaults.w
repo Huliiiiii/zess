@@ -24,7 +24,7 @@ map-modal "global" (list "space" "e") "files"
 map-modal "global" (list "space" "/") "workspace.search.open"
 map-modal "text" (list "space" "s") "outline"
 map-modal "text" (list "space" "o") "outline"
-map-modal "global" (list "space" "g") "git.sidebar"
+map-modal "global" (list "space" "g" "g") "git.sidebar"
 map-modal "global" (list "space" "m") "session.manager.open"
 for-each
   lambda : binding

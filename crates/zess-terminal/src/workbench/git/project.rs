@@ -1205,9 +1205,10 @@ impl ProjectDiff {
         self.set_top(next);
     }
 
-    pub(super) const fn toggle_layout(&mut self) {
-        self.layout.toggle();
-        self.cursor = None;
+    pub(super) fn change_layout(&mut self, layout: Option<Layout>) {
+        if self.layout.set_or_toggle(layout) {
+            self.cursor = None;
+        }
     }
 
     pub(super) fn fold_command(

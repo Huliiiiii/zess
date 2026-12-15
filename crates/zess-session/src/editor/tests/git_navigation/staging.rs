@@ -351,7 +351,8 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
     session
         .execute_command("diff.select-hunk", &json!({}))
         .unwrap();
-    session.input("C-g");
+    session.input("space");
+    session.input("g");
     session.input("u");
     finish_patch(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
@@ -370,8 +371,9 @@ fn staging_one_diff_line_keeps_unselected_changes_out_of_the_index() {
     session.input("Enter");
     settle(&mut session);
     selected_diff_row(&mut session, "+first addition");
-    session.input("C-g");
-    session.input("s");
+    session.input("space");
+    session.input("g");
+    session.input("a");
     finish_patch(&mut session);
     assert_eq!(
         git(&fixture, &["show", ":note.txt"]),

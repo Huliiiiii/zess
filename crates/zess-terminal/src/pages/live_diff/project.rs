@@ -348,11 +348,16 @@ impl SectionViewport {
 }
 
 impl Layout {
-    pub(crate) const fn toggle(&mut self) {
-        *self = match self {
+    pub(crate) fn set_or_toggle(&mut self, layout: Option<Self>) -> bool {
+        let next = layout.unwrap_or(match self {
             Self::Unified => Self::Split,
             Self::Split => Self::Unified,
-        };
+        });
+        if *self == next {
+            return false;
+        }
+        *self = next;
+        true
     }
 
     pub(crate) const fn at_width(self, width: usize) -> Self {

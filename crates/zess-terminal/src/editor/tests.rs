@@ -104,7 +104,7 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
         CommandImplementation::External(()),
     );
     registry.command(
-        "git.diff.toggle-layout",
+        "git.diff.layout.toggle",
         "Switch Git comparison layout",
         CommandScope::focused(&["git-diff-editor"]),
         HostRequest::Action {
@@ -112,7 +112,7 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
             argument: Value::Null,
         },
     );
-    registry.command_alias("git.diff-layout", "git.diff.toggle-layout");
+    registry.command_alias("git.diff-layout", "git.diff.layout.toggle");
     let mut editor = ClientEditor::default();
     editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
 
