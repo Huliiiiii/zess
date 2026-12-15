@@ -1096,9 +1096,13 @@ fn project_frame_with_deletion_at_height(
         workbench.poll_git_comparison();
         let frame = workbench.render(state, 100, height).unwrap();
         if frame.rows.iter().any(|row| {
-            row.spans
-                .iter()
-                .any(|span| span.text == original && span.style.starts_with("diff.deleted"))
+            row.spans.iter().any(|span| span.style == "deleted")
+                && row
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+                    .contains(original)
         }) {
             return frame;
         }
@@ -2997,6 +3001,156 @@ fn the_git_sidebar_toggle_remains_available_alongside_project_layout_keys() {
     assert_eq!(workbench.editor_area(100, 12).x, 0);
 }
 
+fn assert_inline_diff(frame: &Frame, prefix: &str, word: &str, role: &str) {
+    let (column, row) = hit(frame, &format!("{prefix}{word}"));
+    let word_start = column + u16::try_from(prefix.width()).expect("the prefix fits in the frame");
+    let marker = assert_diff_gutter(frame, column, row, role);
+    let terminal = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
+    let changed = crate::style::resolve_in(role, &frame.styles).background;
+    assert!(changed.is_some());
+    assert_eq!(terminal.style(marker).background, changed);
+    assert_ne!(
+        terminal.style(span_at(frame, column + 1, row)).background,
+        changed
+    );
+    assert_eq!(
+        terminal.style(span_at(frame, word_start, row)).background,
+        changed
+    );
+}
+
+#[test]
+fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
+    let (mut workbench, state) = open_project_diff_for(&["example.rs"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "let (removed, id) =\n    if ready {\n        read(id);\n    };\n",
+        "let (id) = if ready {\n    read(id);\n};\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "let (removed, id)");
+    let (x, y) = hit(&frame, "removed");
+    assert_eq!(span_at(&frame, x, y).style, "diff.deleted");
+    let (x, y) = hit(&frame, "if ready");
+    assert_ne!(span_at(&frame, x, y).style, "diff.deleted");
+    let (x, y) = hit(&frame, "read(id)");
+    assert_eq!(y, hit(&frame, "let (id)").1 + 1);
+    assert_eq!(hit(&frame, "←").1, y);
+    assert!(!span_at(&frame, x, y).style.starts_with("diff."));
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "read(id)");
+    let pane = workbench.active_pane().unwrap();
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((1, 4)));
+    command(&mut workbench, &state, "git-diff.toggle-layout");
+    let split = workbench.render(&state, 120, 12).unwrap();
+    let (_, row) = hit(&split, "read(id)");
+    let text: String = split.rows[usize::from(row)]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect();
+    assert_eq!(text.matches("read(id)").count(), 2);
+    mouse(&mut workbench, &state, &split, MouseKind::Press, "read(id)");
+    workbench.key("g", &state, 120).unwrap();
+    let effects = workbench.key("space", &state, 120).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenComparisonSource { line: 1, .. }]
+    ));
+    command(&mut workbench, &state, "focus-right");
+    command(&mut workbench, &state, "git-diff.stage-hunk");
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id: 7,
+            request,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected a stage request for the reindented hunk")
+    };
+    assert_eq!(request.lines.len(), 1);
+    assert_eq!(request.lines[0], 0..=2);
+}
+
+#[test]
+fn project_diff_matches_return_values_across_a_blank_line() {
+    let (mut workbench, state) = open_project_diff_for(&["example.rs"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "let snapshot = load();\n\n(snapshot, Some(id),\n Some(history))\n",
+        "(Some(id), Some(history))\n\nlet snapshot = load_all();\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "let snapshot = load();");
+    let (x, y) = hit(&frame, "(Some(id), Some(history))");
+    assert_ne!(span_at(&frame, x + 1, y).style, "diff.added");
+    let (x, y) = hit(&frame, "snapshot, Some(id)");
+    assert_eq!(span_at(&frame, x, y).style, "diff.deleted");
+}
+
+#[test]
+fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
+    let (mut workbench, state) = open_project_diff_for(&["example.rs"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "\tread(id);\n",
+        "  read(id);\n",
+    );
+    command(&mut workbench, &state, "git-diff.toggle-layout");
+    let split = project_frame_with_deletion(&mut workbench, &state, "read(id)");
+    let (old, _) = hit(&split, "read(id)");
+    command(&mut workbench, &state, "git-diff.toggle-layout");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    let (current, row) = hit(&frame, "read(id)");
+    assert_eq!(hit(&frame, "←").1, row);
+    assert_eq!(current + 2, old);
+    command(&mut workbench, &state, "focus-left");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&frame, "read(id)"), (old, row));
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "read(id)");
+    mouse(&mut workbench, &state, &frame, MouseKind::Drag, "d(id)");
+    mouse(&mut workbench, &state, &frame, MouseKind::Release, "d(id)");
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "read"
+    )));
+}
+
+#[test]
+fn project_diff_highlights_words_after_a_tab_and_a_wide_character() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "\t界 old end\n",
+        "\t界 new end\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "界 old end");
+    for (word, role) in [("old", "diff.deleted"), ("new", "diff.added")] {
+        let (x, y) = hit(&frame, word);
+        let span = span_at(&frame, x, y);
+        assert_eq!(span.text, word);
+        assert_eq!(span.style, role);
+        assert_ne!(span_at(&frame, x - 1, y).style, role);
+        assert_ne!(span_at(&frame, x + 3, y).style, role);
+    }
+}
+
 #[test]
 fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let (mut workbench, state) = open_two_file_project_diff();
@@ -3004,8 +3158,8 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert!(hit(&frame, "alpha live").1 < hit(&frame, "beta live").1);
     let (column, row) = hit(&frame, "alpha live");
     assert_eq!(span_at(&frame, column, row).style, "selection");
-    assert_solid_diff_line(&frame, "alpha base", frame.width, "diff.deleted");
-    assert_solid_diff_line(&frame, "alpha live", frame.width, "diff.added");
+    assert_inline_diff(&frame, "alpha ", "base", "diff.deleted");
+    assert_inline_diff(&frame, "alpha ", "live", "diff.added");
     for key in ":git.diff.layout.split".chars() {
         workbench.key(&key.to_string(), &state, 100).unwrap();
     }
@@ -3017,8 +3171,8 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let (after_column, after_row) = hit(&split, "alpha live");
     assert_eq!(before_row, after_row);
     assert!(before_column < after_column);
-    assert_solid_diff_line(&split, "alpha base", after_column - 5, "diff.deleted");
-    assert_solid_diff_line(&split, "alpha live", split.width, "diff.added");
+    assert_inline_diff(&split, "alpha ", "base", "diff.deleted");
+    assert_inline_diff(&split, "alpha ", "live", "diff.added");
     for key in ["space", "g", "s"] {
         assert!(workbench.key(key, &state, 100).unwrap().is_empty());
     }

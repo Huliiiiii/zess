@@ -1738,7 +1738,7 @@ impl ProjectDiff {
         let mut has_predictions = false;
         for cache in self.sections.values_mut() {
             if let Ok(editor) = &mut cache.content {
-                changed |= editor.poll_comparison(documents);
+                changed |= editor.poll_section(documents);
                 has_predictions |= editor.optimistic_index().is_some();
             }
         }

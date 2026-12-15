@@ -4144,6 +4144,7 @@ dependencies = [
  "crossterm",
  "futures-core",
  "hegeltest",
+ "imara-diff",
  "libc",
  "serde_json",
  "unicode-segmentation",

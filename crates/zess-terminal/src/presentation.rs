@@ -1,4 +1,8 @@
+use std::ops::Range;
+
 use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use zess_ui::{
     FrameRow, RowColumns, RowStyle, SELECTION_STYLE, Span, align_row, diff_width_inside_gutters,
     skip_columns, spans_width,
@@ -58,25 +62,72 @@ impl ChangedLine {
         }
     }
 
-    pub(crate) fn paint(self, spans: &mut Vec<Span>, width: usize) {
+    fn paint_span(self, text: &mut Span) {
         let style = self.body_style();
-        for text in &mut *spans {
-            match text.style.as_str() {
-                "" => text.style = style.into(),
-                SELECTION_STYLE if matches!(self, Self::Deleted) => {
-                    text.style = "diff.deleted.selected".into();
-                }
-                SELECTION_STYLE | "cursor" => {}
-                _ => text.base_style = Some(style.into()),
+        match text.style.as_str() {
+            "" => text.style = style.into(),
+            SELECTION_STYLE if matches!(self, Self::Deleted) => {
+                text.style = "diff.deleted.selected".into();
             }
+            SELECTION_STYLE | "cursor" => {}
+            _ => text.base_style = Some(style.into()),
+        }
+    }
+
+    pub(crate) fn paint(self, spans: &mut Vec<Span>, width: usize) {
+        for text in &mut *spans {
+            self.paint_span(text);
         }
         let remaining = width.saturating_sub(spans_width(spans));
         if remaining > 0 {
             spans.push(Span {
                 text: " ".repeat(remaining),
-                style: style.into(),
+                style: self.body_style().into(),
                 base_style: None,
             });
+        }
+    }
+
+    pub(crate) fn paint_ranges(
+        self,
+        spans: &mut Vec<Span>,
+        positions: &[usize],
+        ranges: &[Range<usize>],
+    ) {
+        let Some((&first, &last)) = positions.first().zip(positions.last()) else {
+            return;
+        };
+        let index = ranges.partition_point(|range| range.end <= first);
+        if ranges.get(index).is_none_or(|range| range.start > last) {
+            return;
+        }
+
+        let mut ranges = ranges[index..].iter().peekable();
+        let mut column = 0;
+        for span in std::mem::take(spans) {
+            let mut previous = None;
+            for grapheme in span.text.graphemes(true) {
+                let position = positions[column];
+                column += grapheme.width();
+                while ranges.peek().is_some_and(|range| range.end <= position) {
+                    ranges.next();
+                }
+                let changed = ranges.peek().is_some_and(|range| range.contains(&position));
+                if let Some(last) = spans.last_mut().filter(|_| previous == Some(changed)) {
+                    last.text.push_str(grapheme);
+                    continue;
+                }
+                let mut part = Span {
+                    text: grapheme.into(),
+                    style: span.style.clone(),
+                    base_style: span.base_style.clone(),
+                };
+                if changed {
+                    self.paint_span(&mut part);
+                }
+                spans.push(part);
+                previous = Some(changed);
+            }
         }
     }
 }

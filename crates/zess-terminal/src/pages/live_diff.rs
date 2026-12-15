@@ -23,6 +23,8 @@ use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, diff_lin
 use super::presentation::{put_row, put_rows};
 
 mod project;
+mod section_diff;
+mod words;
 pub(crate) use project::{CombinedSection, ProjectHunk, SectionViewport};
 #[cfg(test)]
 mod tests;
@@ -728,6 +730,7 @@ pub(crate) struct Editor {
     split_scroll: SplitScroll,
     changes: Rc<[AlignedChange]>,
     section_folds: project::SectionFolds,
+    section_diff: Option<Rc<section_diff::SectionDiff>>,
     compared_document: Option<ComparedDocument>,
     comparison_lines: ComparisonLines,
     pending_baseline: Option<(Arc<String>, ComparisonLines)>,
@@ -891,6 +894,7 @@ impl Editor {
             split_scroll: SplitScroll::default(),
             changes: Rc::default(),
             section_folds: project::SectionFolds::default(),
+            section_diff: None,
             compared_document: None,
             comparison_lines: ComparisonLines::default(),
             pending_baseline: None,
@@ -988,6 +992,12 @@ impl Editor {
         matches!(self.source, Source::WorktreeDeletion(_))
     }
 
+    fn projected_changes(&self) -> &[AlignedChange] {
+        self.section_diff
+            .as_ref()
+            .map_or(&self.changes, |diff| &diff.changes)
+    }
+
     pub(crate) fn source_line(&self, documents: &Documents) -> Result<usize> {
         ensure!(!self.is_worktree_deleted(), "Git worktree file is deleted");
         let document = documents
@@ -1000,7 +1010,7 @@ impl Editor {
             );
             let line = self.index.view(BASELINE_VIEW).cursor().0;
             return Ok(LineChange::map_old_line(
-                self.changes.iter().map(|change| &change.lines),
+                self.projected_changes().iter().map(|change| &change.lines),
                 line,
             ));
         }
@@ -1038,16 +1048,22 @@ impl Editor {
             }
         } else if let Some(viewport) = &self.unified {
             let display_cursor = viewport.cursor.map_or(viewport.scroll, |(_, row)| row);
-            let Some(change) = self
+            let projected = self.projected_changes();
+            let aligned = UnifiedRow::at(projected, display_cursor).original();
+            let Some(line) = self
                 .changes
                 .iter()
                 .filter(|change| !change.lines.original.is_empty())
-                .min_by_key(|change| change.display.start.abs_diff(display_cursor))
+                .map(|change| {
+                    aligned
+                        .filter(|line| change.lines.original.contains(line))
+                        .unwrap_or(change.lines.original.start)
+                })
+                .min_by_key(|&line| display_row(projected, line, true).abs_diff(display_cursor))
             else {
                 return false;
             };
-            self.index
-                .goto_line(BASELINE_VIEW, change.lines.original.start);
+            self.index.goto_line(BASELINE_VIEW, line);
             self.baseline_focused = true;
         } else {
             if self
@@ -1191,11 +1207,6 @@ impl Editor {
         }
         self.compared_document = Some(compared);
         self.changes = changes;
-        self.section_folds.rebuild(
-            &self.changes,
-            self.index.line_count(),
-            document.line_count(),
-        );
         true
     }
 

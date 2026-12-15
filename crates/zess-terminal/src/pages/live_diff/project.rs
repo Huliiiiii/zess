@@ -4,18 +4,81 @@ use zess_ui::SELECTION_STYLE;
 
 #[derive(Clone, Copy)]
 struct SectionRow {
-    unfolded_row: usize,
+    indentation: Option<(usize, usize, &'static str)>,
+    replacement: bool,
     original: Option<usize>,
     current: Option<usize>,
     changed: bool,
 }
 
 impl SectionRow {
+    fn compare_indentation(&mut self, original: &TextBuffer, current: &TextBuffer) {
+        let (Some(a), Some(b)) = (self.original, self.current) else {
+            return;
+        };
+        if self.changed {
+            return;
+        }
+        let old = original.rope().line(a);
+        let new = current.rope().line(b);
+        let indent = |c: &char| matches!(c, ' ' | '\t');
+        if old
+            .chars()
+            .take_while(indent)
+            .eq(new.chars().take_while(indent))
+        {
+            return;
+        }
+        let measure = |text: &TextBuffer, line| {
+            let tab = text.tab_width();
+            text.rope()
+                .line(line)
+                .chars()
+                .take_while(indent)
+                .fold((0, 0), |(n, col), c| {
+                    let width = if c == '\t' { tab - col % tab } else { 1 };
+                    (n + 1, col + width)
+                })
+        };
+        let (from, left) = measure(original, a);
+        let (to, right) = measure(current, b);
+        let arrow = match left.cmp(&right) {
+            std::cmp::Ordering::Less => "→",
+            std::cmp::Ordering::Greater => "←",
+            std::cmp::Ordering::Equal => "↔",
+        };
+        self.indentation = Some((from, to, arrow));
+    }
+
+    fn map_column(self, column: usize, baseline: bool) -> usize {
+        let Some((old, new, _)) = self.indentation else {
+            return column;
+        };
+        let (from, to) = if baseline { (old, new) } else { (new, old) };
+        if column < from {
+            column.min(to)
+        } else {
+            column - from + to
+        }
+    }
+
     fn at(changes: &[AlignedChange], row: usize, layout: Layout) -> Self {
+        let next = changes.partition_point(|change| match layout {
+            Layout::Unified => change.display.end <= row,
+            Layout::Split => change.split.end <= row,
+        });
+        let replacement = changes.get(next).is_some_and(|change| {
+            section_diff::is_replacement(&change.lines)
+                && match layout {
+                    Layout::Unified => change.display.contains(&row),
+                    Layout::Split => change.split.contains(&row),
+                }
+        });
         if matches!(layout, Layout::Unified) {
             let unified = UnifiedRow::at(changes, row);
             return Self {
-                unfolded_row: row,
+                indentation: None,
+                replacement,
                 original: unified.original(),
                 current: unified.current(),
                 changed: !matches!(
@@ -27,13 +90,13 @@ impl SectionRow {
                 ),
             };
         }
-        let next = changes.partition_point(|change| change.split.end <= row);
         if let Some(change) = changes.get(next)
             && change.split.contains(&row)
         {
             let offset = row - change.split.start;
             return Self {
-                unfolded_row: row,
+                indentation: None,
+                replacement,
                 original: change.lines.original.clone().nth(offset),
                 current: change.lines.modified.clone().nth(offset),
                 changed: true,
@@ -49,7 +112,8 @@ impl SectionRow {
         });
         let offset = row - end;
         Self {
-            unfolded_row: row,
+            indentation: None,
+            replacement,
             original: Some(original + offset),
             current: Some(current + offset),
             changed: false,
@@ -108,6 +172,7 @@ impl SectionFolds {
     pub(super) fn rebuild(
         &mut self,
         changes: &[AlignedChange],
+        projected: &[AlignedChange],
         old_lines: usize,
         current_lines: usize,
     ) {
@@ -123,8 +188,6 @@ impl SectionFolds {
         let mut hidden_before = 0;
         let mut previous_original_end = 0;
         let mut previous_modified_end = 0;
-        let mut previous_split_end = 0;
-        let mut previous_unified_end = 0;
         let mut preceding_context = 0;
         for (index, (next_start, following_context)) in changes
             .iter()
@@ -142,10 +205,15 @@ impl SectionFolds {
                     .any(|fold| fold.open != self.default_open);
                 let offset = original.start - previous_original_end;
                 let fold = SectionFold {
-                    original,
                     modified_start: previous_modified_end + offset,
-                    split_start: previous_split_end + offset,
-                    unified_start: previous_unified_end + offset,
+                    split_start: section_source_row(projected, Layout::Split, original.start, true),
+                    unified_start: section_source_row(
+                        projected,
+                        Layout::Unified,
+                        original.start,
+                        true,
+                    ),
+                    original,
                     hidden_before,
                     open: self.default_open != overridden,
                 };
@@ -155,8 +223,6 @@ impl SectionFolds {
             if let Some(change) = changes.get(index) {
                 previous_original_end = change.lines.original.end;
                 previous_modified_end = change.lines.modified.end;
-                previous_split_end = change.split.end;
-                previous_unified_end = change.display.end;
                 preceding_context = CONTEXT;
             }
         }
@@ -440,8 +506,9 @@ fn context_selection(
             continue;
         }
 
-        let relative_start = selected_start - start;
-        let relative_end = selected_end - start;
+        let baseline = source == SectionSource::Baseline;
+        let relative_start = row.map_column(selected_start - start, baseline);
+        let relative_end = row.map_column(selected_end - start, baseline);
         let other_start = other.line_to_char(other_line);
         mapped.push(other_start + relative_start..other_start + relative_end);
     }
@@ -582,7 +649,12 @@ impl CombinedSection {
         if let Some(hunk) = project_hunk_at(
             &self.editor.changes,
             &self.hunks,
-            self.editor.section_cursor_raw(documents, layout),
+            section_source_row(
+                &self.editor.changes,
+                layout,
+                self.editor.section_source_cursor(documents),
+                self.editor.baseline_focused,
+            ),
             layout,
         ) {
             return Some(hunk);
@@ -652,6 +724,7 @@ impl CombinedSection {
         replacement.compared_document = unstaged.compared_document;
         replacement.comparison_lines = unstaged.comparison_lines.clone();
         replacement.section_folds = unstaged.section_folds.clone();
+        replacement.section_diff = unstaged.section_diff.clone();
         let editor = std::mem::replace(unstaged, replacement);
         let (_, hunks) = combine_project_changes(&[], &editor.changes);
         Some(Self {
@@ -732,11 +805,7 @@ impl CombinedSection {
         editor.compared_document = unstaged.compared_document;
         editor.changes = AlignedChange::project(changes).into();
         editor.sync_section_fold_default(folds_open);
-        editor.section_folds.rebuild(
-            &editor.changes,
-            editor.index.line_count(),
-            documents.line_count(editor.pane.buffer_id)?,
-        );
+        editor.rebuild_section(documents.text(editor.pane.buffer_id)?, true);
         Some(Self {
             editor,
             staged,
@@ -854,6 +923,38 @@ fn combine_project_changes(
 }
 
 impl Editor {
+    fn rebuild_section(&mut self, document: &TextBuffer, combined: bool) {
+        self.section_diff = self
+            .changes
+            .iter()
+            .any(|change| section_diff::is_replacement(&change.lines))
+            .then(|| {
+                Rc::new(section_diff::SectionDiff::new(
+                    &self.index,
+                    document,
+                    &self.changes,
+                    combined,
+                ))
+            });
+        self.section_folds.rebuild(
+            &self.changes,
+            self.section_diff
+                .as_ref()
+                .map_or(&self.changes, |diff| &diff.changes),
+            self.index.line_count(),
+            document.line_count(),
+        );
+    }
+
+    pub(crate) fn poll_section(&mut self, documents: &Documents) -> bool {
+        let previous = self.changes.clone();
+        let changed = self.poll_comparison(documents);
+        if !Rc::ptr_eq(&previous, &self.changes) {
+            self.rebuild_section(documents.text(self.pane.buffer_id).unwrap(), false);
+        }
+        changed
+    }
+
     pub(crate) fn poll_section_syntax(&mut self) -> bool {
         self.index.poll_syntax()
     }
@@ -868,7 +969,7 @@ impl Editor {
         if !self.section_layout_ready(documents) {
             return line;
         }
-        for change in &*self.changes {
+        for change in self.section_changes(documents) {
             let (before, after) = match source {
                 SectionSource::Baseline => (&change.lines.original, &change.lines.modified),
                 SectionSource::Current => (&change.lines.modified, &change.lines.original),
@@ -914,7 +1015,7 @@ impl Editor {
 
     fn section_changes(&self, documents: &Documents) -> &[AlignedChange] {
         if self.section_geometry_available(documents) {
-            &self.changes
+            self.projected_changes()
         } else {
             &[]
         }
@@ -1463,18 +1564,20 @@ impl Editor {
         let split = matches!(viewport.layout, Layout::Split);
         let comparison_ready = self.section_layout_ready(documents);
         let geometry_available = self.can_render_comparison(current_lines);
-        let changes = if geometry_available {
-            self.changes.as_ref()
-        } else {
-            &[]
-        };
+        let changes = self.section_changes(documents);
         let old_lines = self.index.line_count();
-        let rows = viewport.project_rows(
+        let mut rows = viewport.project_rows(
             changes,
             geometry_available.then_some(&self.section_folds),
             old_lines,
             current_lines,
         );
+        if comparison_ready && self.section_diff.is_some() {
+            let current = documents.text(pane.buffer_id).unwrap();
+            for row in rows.iter_mut().flatten() {
+                row.compare_indentation(&self.index, current);
+            }
+        }
         let unified_rows = (!split).then(|| {
             rows.iter()
                 .map(|row| {
@@ -1625,32 +1728,65 @@ impl Editor {
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
             let marker = if let Some(hunks) = project_hunks {
-                project_hunk_at(changes, hunks, row.unfolded_row, viewport.layout)
-                    .map(ProjectHunk::marker)
-            } else if row.changed {
+                let raw = row
+                    .original
+                    .map(|line| (line, true))
+                    .or_else(|| row.current.map(|line| (line, false)));
+                raw.and_then(|(line, baseline)| {
+                    let raw = section_source_row(&self.changes, viewport.layout, line, baseline);
+                    project_hunk_at(&self.changes, hunks, raw, viewport.layout)
+                })
+                .map(ProjectHunk::marker)
+            } else if row.changed || row.indentation.is_some() {
                 staged_marker
             } else {
                 None
             };
-            if let Some(line) = row.original {
-                render_line(
+            let inline = self
+                .section_diff
+                .as_ref()
+                .filter(|_| row.replacement && comparison_ready);
+            for (line, output, hit, width, gutter, change) in [
+                (
+                    row.original,
                     &mut before,
-                    line,
+                    old_hit.as_deref(),
                     old_area.width,
                     old_gutter,
-                    row.changed.then_some(ChangedLine::Deleted),
-                    marker,
-                );
-            }
-            if let Some(line) = row.current {
-                render_line(
+                    ChangedLine::Deleted,
+                ),
+                (
+                    row.current,
                     &mut after,
-                    line,
+                    current_hit.as_deref(),
                     current_area.width,
                     current_gutter,
-                    row.changed.then_some(ChangedLine::Added),
-                    marker,
-                );
+                    ChangedLine::Added,
+                ),
+            ] {
+                let Some(line) = line else { continue };
+                if let Some((_, _, arrow)) = row.indentation {
+                    prepend_gutter(output, line, gutter, Some(change), marker);
+                    if gutter > 0 {
+                        output.spans[1].text = arrow.into();
+                    }
+                } else if let (Some(diff), Some(hit)) = (inline, hit) {
+                    let ranges = match change {
+                        ChangedLine::Deleted => &diff.removed,
+                        ChangedLine::Added => &diff.added,
+                    };
+                    change.paint_ranges(&mut output.spans, hit, ranges);
+                    prepend_gutter(output, line, gutter, Some(change), marker);
+                } else {
+                    render_line(
+                        output,
+                        line,
+                        width,
+                        gutter,
+                        row.changed.then_some(change),
+                        marker,
+                    );
+                }
             }
             if !split
                 && !row.changed
@@ -1669,7 +1805,11 @@ impl Editor {
                     (old_hit, current_hit, to, from)
                 };
                 target.clear();
-                target.extend(source.iter().map(|position| position - from + to));
+                target.extend(
+                    source.iter().map(|position| {
+                        row.map_column(position - from, self.baseline_focused) + to
+                    }),
+                );
             }
             self.baseline_hit.positions.push(old_hit);
             self.worktree.positions.push(current_hit);
