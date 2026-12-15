@@ -527,7 +527,7 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
         editor.render_section(&mut frame, &mut documents, viewport, true, None);
         editor
             .index
-            .execute_command(BASELINE_VIEW, "text.goto-word")
+            .execute_command(BASELINE_VIEW, "goto-word")
             .unwrap();
         frame.rows.fill(FrameRow::default());
         editor.render_section(&mut frame, &mut documents, viewport, true, None);

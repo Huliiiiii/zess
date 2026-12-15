@@ -41,12 +41,9 @@ fn gf_prefers_an_existing_literal_filename_over_a_line_and_column_suffix() {
 #[test]
 fn line_insertion_preserves_crlf_when_saved() {
     for (commands, expected) in [
-        (
-            &["text.insert", "text.insert-newline"][..],
-            "\r\nfirst\r\nsecond\r\n",
-        ),
-        (&["text.open-above"][..], "\r\nfirst\r\nsecond\r\n"),
-        (&["text.open-below"][..], "first\r\n\r\nsecond\r\n"),
+        (&["insert", "insert-newline"][..], "\r\nfirst\r\nsecond\r\n"),
+        (&["open-above"][..], "\r\nfirst\r\nsecond\r\n"),
+        (&["open-below"][..], "first\r\n\r\nsecond\r\n"),
     ] {
         let fixture = Fixture::new();
         let path = fixture.write("source.txt", "first\r\nsecond\r\n");
@@ -54,9 +51,7 @@ fn line_insertion_preserves_crlf_when_saved() {
         for command in commands {
             session.execute_command(command, &Value::Null).unwrap();
         }
-        session
-            .execute_command("text.escape", &Value::Null)
-            .unwrap();
+        session.execute_command("escape", &Value::Null).unwrap();
         session.command("w").unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), expected, "{commands:?}");
     }
@@ -165,7 +160,7 @@ fn script_commands_can_forward_counted_text_actions() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "register-command \"custom-right\" 'workspace \"Move right\"\n  lambda : argument\n    obj 'type \"action\" 'name \"text.move-right\"\nmap-modal \"text\" \"z\" \"custom-right\"\n",
+        "register-command \"custom-right\" 'workspace \"Move right\"\n  lambda : argument\n    obj 'type \"action\" 'name \"move-right\"\nmap-modal \"text\" \"z\" \"custom-right\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();
@@ -287,7 +282,7 @@ fn publishing_updated_bindings_clears_the_previous_prefix() {
         .unwrap()
         .load(&scripts.write(
             "updated-keys.w",
-            "map-modal \"text\" \"z\" \"text.move-right\"\n",
+            "map-modal \"text\" \"z\" \"move-right\"\n",
         ))
         .unwrap();
     session.snapshot();

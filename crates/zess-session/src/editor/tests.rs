@@ -246,11 +246,7 @@ fn system_copy_uses_the_same_command_for_default_and_custom_bindings() {
     let content = "中文 clipboard\nsecond line\n";
     fs::write(&path, content).unwrap();
     let config = fixture.0.join("config.w");
-    fs::write(
-        &config,
-        "map-modal \"text\" \"y\" \"text.yank-to-clipboard\"\n",
-    )
-    .unwrap();
+    fs::write(&config, "map-modal \"text\" \"y\" \"yank-to-clipboard\"\n").unwrap();
     for custom in [false, true] {
         let mut session = Session::new(
             fixture.0.clone(),
@@ -273,12 +269,12 @@ fn system_copy_uses_the_same_command_for_default_and_custom_bindings() {
                     .into_iter()
                     .find(|binding| binding.keys == ["space", "y"])
                     .unwrap();
-                assert_eq!(binding.command, "text.yank-to-clipboard");
+                assert_eq!(binding.command, "yank-to-clipboard");
             });
             session.scripts.as_ref().unwrap().with_commands(|catalog| {
                 let command = catalog
                     .iter()
-                    .find(|command| command.id == "text.yank-to-clipboard")
+                    .find(|command| command.id == "yank-to-clipboard")
                     .unwrap();
                 assert_eq!(
                     command.description,

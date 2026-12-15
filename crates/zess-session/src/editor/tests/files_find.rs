@@ -384,8 +384,8 @@ require "zess/ui"
 register-command "ask" 'workspace "Ask for input"
   lambda : argument
     request-mini-buffer "answer" ""
-map-key "text" "insert" "x" "text.insert-newline"
-map-key "text" "prompt" "y" "text.insert-newline"
+map-key "text" "insert" "x" "insert-newline"
+map-key "text" "prompt" "y" "insert-newline"
 "#,
         ))
         .unwrap();

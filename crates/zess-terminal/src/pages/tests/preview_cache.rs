@@ -677,7 +677,7 @@ fn a_focused_stale_preview_stops_receiving_text_operations() {
     assert!(pages.preview_text().is_none());
     assert!(
         pages
-            .text_command("text.yank-to-clipboard", 1, zess_text::Registers::default())
+            .text_command("yank-to-clipboard", 1, zess_text::Registers::default())
             .is_none()
     );
     assert!(pages.paste("discarded").is_none());

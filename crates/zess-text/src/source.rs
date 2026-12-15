@@ -32,9 +32,9 @@ impl SourceCopyCommand {
 
     pub const fn command(self) -> &'static str {
         match self {
-            Self::SymbolName => "text.copy-symbol-name",
-            Self::RelativePath => "text.copy-relative-path",
-            Self::RelativePathWithLocation => "text.copy-relative-path-with-location",
+            Self::SymbolName => "copy-symbol-name",
+            Self::RelativePath => "copy-relative-path",
+            Self::RelativePathWithLocation => "copy-relative-path-with-location",
         }
     }
 

@@ -132,9 +132,9 @@ fn clipboard_replies_follow_received_writes_and_reads_in_order() {
 fn local_editor_and_server_share_the_windows_primary_selection() {
     let mut registry = Registry::<()>::default();
     for (key, command) in [
-        ("\"", "text.select-register"),
-        ("p", "text.paste-after"),
-        ("y", "text.yank"),
+        ("\"", "select-register"),
+        ("p", "paste-after"),
+        ("y", "yank"),
     ] {
         registry.register_action(
             command,

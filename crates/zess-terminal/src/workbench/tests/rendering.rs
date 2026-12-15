@@ -60,7 +60,7 @@ fn diagnostic_jump_ignores_ranges_while_local_edits_are_pending() {
     let jump = |workbench: &mut Workbench| {
         workbench
             .native(
-                "text.goto-first-diagnostic",
+                "goto-first-diagnostic",
                 Value::Null,
                 &state,
                 &mut Vec::new(),
@@ -174,7 +174,7 @@ fn document_status_uses_the_local_cursor_position_after_resize() {
     }
 
     workbench
-        .native("text.move-right", Value::Null, &state, &mut Vec::new())
+        .native("move-right", Value::Null, &state, &mut Vec::new())
         .unwrap();
     let frame = workbench.render(&state, 80, 10).unwrap();
     assert!(
@@ -418,7 +418,7 @@ fn git_status_counts_and_padding_follow_the_pane_background() {
 #[test]
 fn split_panes_keep_the_active_mode_label_whole() {
     for (kind, select, escape) in [
-        ("text", "text.select-mode", "text.escape"),
+        ("text", "select-mode", "escape"),
         ("files", "data.select-mode", "data.escape"),
         ("git", "data.select-mode", "data.escape"),
     ] {
@@ -536,7 +536,7 @@ fn interactive_previews_use_their_mode_without_the_filename_in_the_statusline() 
 fn the_document_register_prompt_stays_visible_until_cancelled() {
     let (mut workbench, state) = document();
     workbench
-        .native("text.select-register", Value::Null, &state, &mut Vec::new())
+        .native("select-register", Value::Null, &state, &mut Vec::new())
         .unwrap();
     let frame = workbench.render(&state, 80, 10).unwrap();
     assert_eq!(frame.prompt, "Register: type a name · Esc to cancel");
@@ -554,10 +554,7 @@ fn text_object_hints_follow_pending_input_in_documents_and_preview_text() {
     for preview in [false, true] {
         let (mut workbench, state) = document();
         let mut registry = zess_plugin::Registry::<()>::default();
-        for (key, command) in [
-            ("i", "text.textobject-inside"),
-            ("a", "text.textobject-around"),
-        ] {
+        for (key, command) in [("i", "textobject-inside"), ("a", "textobject-around")] {
             registry.register_action(
                 command,
                 "",

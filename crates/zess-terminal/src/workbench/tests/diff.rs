@@ -481,21 +481,21 @@ fn text_bindings(workbench: &mut Workbench) {
             registry.binding("git-diff-editor", mode, &motion.keys(), motion.id());
         }
         for (scope, keys, command) in [
-            ("text", &["h"][..], "text.move-left"),
-            ("text", &["l"][..], "text.move-right"),
-            ("text", &["j"][..], "text.move-down"),
-            ("text", &["k"][..], "text.move-up"),
-            ("text", &["Up"][..], "text.move-up"),
-            ("text", &["v"][..], "text.select-mode"),
-            ("text", &["m", "i"][..], "text.textobject-inside"),
-            ("text", &["y"][..], "text.yank"),
-            ("text", &["space", "y"][..], "text.yank-to-clipboard"),
-            ("text", &["ctrl-y", "s"][..], "text.copy-symbol-name"),
-            ("text", &["ctrl-y", "p"][..], "text.copy-relative-path"),
+            ("text", &["h"][..], "move-left"),
+            ("text", &["l"][..], "move-right"),
+            ("text", &["j"][..], "move-down"),
+            ("text", &["k"][..], "move-up"),
+            ("text", &["Up"][..], "move-up"),
+            ("text", &["v"][..], "select-mode"),
+            ("text", &["m", "i"][..], "textobject-inside"),
+            ("text", &["y"][..], "yank"),
+            ("text", &["space", "y"][..], "yank-to-clipboard"),
+            ("text", &["ctrl-y", "s"][..], "copy-symbol-name"),
+            ("text", &["ctrl-y", "p"][..], "copy-relative-path"),
             (
                 "text",
                 &["ctrl-y", "l"][..],
-                "text.copy-relative-path-with-location",
+                "copy-relative-path-with-location",
             ),
             ("diff-formatted", &["space", "t"][..], "diff.toggle-text"),
             (
@@ -531,11 +531,11 @@ fn modal_diff_bindings(workbench: &mut Workbench) {
         ("global", "normal", ":", "command-prompt"),
         ("global", "prompt", "Esc", "prompt.cancel"),
         ("global", "prompt", "Enter", "prompt.submit"),
-        ("text", "normal", "i", "text.insert"),
-        ("text", "normal", "v", "text.select-mode"),
-        ("text", "normal", "Esc", "text.escape"),
-        ("text", "select", "Esc", "text.escape"),
-        ("text", "insert", "Esc", "text.escape"),
+        ("text", "normal", "i", "insert"),
+        ("text", "normal", "v", "select-mode"),
+        ("text", "normal", "Esc", "escape"),
+        ("text", "select", "Esc", "escape"),
+        ("text", "insert", "Esc", "escape"),
         ("diff", "normal", "Esc", "diff.cancel-range-selection"),
     ] {
         registry.register_action(
@@ -1895,10 +1895,10 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     let frame = workbench.render(&state, 100, 12).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "Ω");
     mouse(&mut workbench, &state, &frame, MouseKind::Release, "Ω");
-    command(&mut workbench, &state, "text.goto-line-start");
+    command(&mut workbench, &state, "goto-line-start");
 
     workbench.key("v", &state, 100).unwrap();
-    command(&mut workbench, &state, "text.select-register");
+    command(&mut workbench, &state, "select-register");
     workbench.key("+", &state, 100).unwrap();
     for key in ["j", "l"] {
         workbench.key(key, &state, 100).unwrap();
@@ -1969,7 +1969,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
 
     command(&mut workbench, &state, "git-diff.toggle-layout");
     workbench.render(&state, 100, 12).unwrap();
-    let effects = command(&mut workbench, &state, "text.yank-to-clipboard");
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { primary: false, text } if text == "Ω\nbet"
     )));
@@ -2148,9 +2148,9 @@ fn project_diff_opens_the_worktree_at_the_focused_baseline_line() {
         "old opening",
     );
     let source = workbench.active_pane().unwrap();
-    command(&mut workbench, &state, "text.count-1");
-    command(&mut workbench, &state, "text.count-7");
-    command(&mut workbench, &state, "text.goto-file-start");
+    command(&mut workbench, &state, "count-1");
+    command(&mut workbench, &state, "count-7");
+    command(&mut workbench, &state, "goto-file-start");
     let (baseline, _) = workbench.active_git_baseline().unwrap();
     assert_eq!(
         baseline
@@ -2178,14 +2178,14 @@ fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
     let pane = workbench.active_pane().unwrap();
 
     workbench.key("l", &state, 100).unwrap();
-    command(&mut workbench, &state, "text.count-4");
+    command(&mut workbench, &state, "count-4");
     workbench.key("j", &state, 100).unwrap();
     assert_eq!(
         workbench.documents.position(pane.buffer_id, pane.view_id),
         Some((4, 1))
     );
 
-    command(&mut workbench, &state, "text.count-2");
+    command(&mut workbench, &state, "count-2");
     workbench.key("j", &state, 100).unwrap();
     assert_eq!(
         workbench.documents.position(pane.buffer_id, pane.view_id),
@@ -2195,7 +2195,7 @@ fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
     assert_fold_marker(&workbench, &frame);
 
     workbench.key("v", &state, 100).unwrap();
-    command(&mut workbench, &state, "text.count-2");
+    command(&mut workbench, &state, "count-2");
     workbench.key("Up", &state, 100).unwrap();
     let selections = workbench
         .documents
@@ -2805,7 +2805,7 @@ fn window_focus_moves_through_both_diff_sides_between_the_sidebar_and_a_split() 
     command(&mut workbench, &state, "data.move-down");
     command(&mut workbench, &state, "git-diff.toggle-layout");
     command(&mut workbench, &state, "focus-right");
-    command(&mut workbench, &state, "text.move-down");
+    command(&mut workbench, &state, "move-down");
     let project = workbench.active_pane().unwrap();
     assert_eq!(project.buffer_id, 8);
     command(&mut workbench, &state, "vsplit");
@@ -2946,14 +2946,14 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 8, .. }]
     ));
-    command(&mut workbench, &state, "text.move-up");
+    command(&mut workbench, &state, "move-up");
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:alpha.txt")
     );
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
     workbench.render(&state, 100, 12).unwrap();
-    command(&mut workbench, &state, "text.page-half-down");
+    command(&mut workbench, &state, "page-half-down");
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:beta.txt")
@@ -3087,9 +3087,9 @@ fn project_diff_navigates_syntax_objects_on_the_focused_source_side() {
     ] {
         command(&mut workbench, &state, direction);
         assert_eq!(workbench.active_git_baseline().is_some(), baseline);
-        command(&mut workbench, &state, "text.goto-file-start");
-        command(&mut workbench, &state, "text.goto-next-function");
-        command(&mut workbench, &state, "text.yank");
+        command(&mut workbench, &state, "goto-file-start");
+        command(&mut workbench, &state, "goto-next-function");
+        command(&mut workbench, &state, "yank");
         let mut document = workbench.documents.draft("");
         document.execute(1, TextCommand::PasteBefore).unwrap();
         assert_eq!(document.text(), expected);
@@ -4081,7 +4081,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
                 && request.rows == [PatchRow(3)..=PatchRow(4)]
     ));
     workbench.key("k", &state, 100).unwrap();
-    command(&mut workbench, &state, "text.escape");
+    command(&mut workbench, &state, "escape");
     assert!(matches!(
         command(&mut workbench, &state, "git-diff.unstage-hunk").as_slice(),
         [Effect::Command(CommandAction::ApplyPagePatch { subscription_id, request })]
@@ -4222,9 +4222,9 @@ fn an_updated_git_status_keeps_the_project_diffs_unsaved_worktree_text() {
     show_project_file(&mut workbench, &state, &unstaged, 7, "base\n", "on disk\n");
     let frame = workbench.render(&state, 100, 18).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "on disk");
-    command(&mut workbench, &state, "text.insert");
+    command(&mut workbench, &state, "insert");
     workbench.paste("unsaved ", &state).unwrap();
-    command(&mut workbench, &state, "text.escape");
+    command(&mut workbench, &state, "escape");
     assert_eq!(workbench.documents.modified(7), Some(true));
 
     let generation = sidebar_generation(&workbench);
@@ -4957,8 +4957,8 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
     let (mut workbench, state) = browser();
     let mut registry = Registry::<()>::default();
     for (scope, mode, keys, name) in [
-        ("text", "normal", &["i"][..], "text.insert"),
-        ("text", "insert", &["Esc"][..], "text.escape"),
+        ("text", "normal", &["i"][..], "insert"),
+        ("text", "insert", &["Esc"][..], "escape"),
         (
             "git-diff-editor",
             "normal",
@@ -5358,7 +5358,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
             })
     );
     assert!(matches!(
-        command(&mut workbench, &state, "text.delete").as_slice(),
+        command(&mut workbench, &state, "delete").as_slice(),
         [Effect::Notice(message)] if message == "buffer is read-only"
     ));
     assert!(
@@ -5382,7 +5382,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     command(&mut workbench, &state, "focus-left");
     let frame = workbench.render(&state, 100, 18).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "context");
-    command(&mut workbench, &state, "text.delete");
+    command(&mut workbench, &state, "delete");
     assert_eq!(
         workbench.documents.text(pane.buffer_id).unwrap().text(),
         "intro\n+after\nontext\nlast\n"
@@ -6024,29 +6024,13 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
     assert!(workbench.active_git_baseline().unwrap().0.readonly());
 
     workbench.key("j", &state, 100).unwrap();
-    assert_eq!(
-        workbench
-            .active_git_baseline()
-            .unwrap()
-            .0
-            .view(BASELINE_VIEW)
-            .cursor()
-            .0,
-        1
-    );
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(text.view(BASELINE_VIEW).cursor().0, 1);
     for key in HunkMotion::First.keys() {
         workbench.key(key, &state, 100).unwrap();
     }
-    assert_eq!(
-        workbench
-            .active_git_baseline()
-            .unwrap()
-            .0
-            .view(BASELINE_VIEW)
-            .cursor()
-            .0,
-        0
-    );
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(text.view(BASELINE_VIEW).cursor().0, 0);
     for key in ["j", "v", "l", "l", "space"] {
         workbench.key(key, &state, 100).unwrap();
     }
@@ -6064,7 +6048,7 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
             .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
             .is_err()
     );
-    command(&mut workbench, &state, "text.select-all");
+    command(&mut workbench, &state, "select-all");
     workbench.key("C-g", &state, 100).unwrap();
     assert!(
         matches!(workbench.key("s", &state, 100).unwrap().as_slice(),

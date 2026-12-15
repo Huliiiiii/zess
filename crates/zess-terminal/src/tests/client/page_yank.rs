@@ -151,8 +151,8 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
         ("files", "y", "files.yank-content"),
         ("files", "Esc", "data.escape"),
         ("files", "\"", "data.select-register"),
-        ("text", "\"", "text.select-register"),
-        ("text", "p", "text.paste-after"),
+        ("text", "\"", "select-register"),
+        ("text", "p", "paste-after"),
         ("text", "x", "replace-register"),
     ] {
         registry.binding(scope, "normal", &[key], command);
@@ -160,8 +160,8 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
     for command in [
         "data.escape",
         "data.select-register",
-        "text.select-register",
-        "text.paste-after",
+        "select-register",
+        "paste-after",
     ] {
         registry.register_action(
             command,

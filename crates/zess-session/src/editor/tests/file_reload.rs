@@ -191,13 +191,9 @@ fn write_quit_retains_edits_when_the_file_has_changed_on_disk() {
     let mut session = fixture.session(std::slice::from_ref(&path));
     let view = session.client_state.focus;
     let buffer = session.client_state.views[&view].location.buffer;
-    session
-        .execute_command("text.insert", &Value::Null)
-        .unwrap();
+    session.execute_command("insert", &Value::Null).unwrap();
     session.input("!");
-    session
-        .execute_command("text.escape", &Value::Null)
-        .unwrap();
+    session.execute_command("escape", &Value::Null).unwrap();
 
     let modified_at = fs::metadata(&path).unwrap().modified().unwrap();
     fs::write(&path, "external\n").unwrap();
@@ -224,25 +220,17 @@ fn saving_a_stale_file_layer_preserves_the_other_buffers_write() {
     let mut session = fixture.session(std::slice::from_ref(&path));
     let parent = session.client_state.focus;
     let buffer_id = session.client_state.views[&parent].location.buffer;
-    session
-        .execute_command("text.insert", &Value::Null)
-        .unwrap();
+    session.execute_command("insert", &Value::Null).unwrap();
     session.input("a");
-    session
-        .execute_command("text.escape", &Value::Null)
-        .unwrap();
+    session.execute_command("escape", &Value::Null).unwrap();
     session.open_file_layer(parent, "note.txt", 0).unwrap();
     let layer_buffer = session.client_state.views[&session.client_state.focus]
         .location
         .buffer;
     assert_ne!(buffer_id, layer_buffer);
-    session
-        .execute_command("text.insert", &Value::Null)
-        .unwrap();
+    session.execute_command("insert", &Value::Null).unwrap();
     session.input("b");
-    session
-        .execute_command("text.escape", &Value::Null)
-        .unwrap();
+    session.execute_command("escape", &Value::Null).unwrap();
 
     let Buffer::Text(text) = &session.buffers[&buffer_id] else {
         unreachable!()
@@ -262,13 +250,9 @@ fn writing_a_new_file_preserves_contents_created_after_opening() {
     let fixture = Fixture::new();
     let path = fixture.0.join("new.txt");
     let mut session = fixture.session(std::slice::from_ref(&path));
-    session
-        .execute_command("text.insert", &Value::Null)
-        .unwrap();
+    session.execute_command("insert", &Value::Null).unwrap();
     session.input("!");
-    session
-        .execute_command("text.escape", &Value::Null)
-        .unwrap();
+    session.execute_command("escape", &Value::Null).unwrap();
     fs::write(&path, "external\n").unwrap();
 
     let error = session.command("w").unwrap_err();

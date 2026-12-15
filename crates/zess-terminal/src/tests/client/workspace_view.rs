@@ -927,8 +927,8 @@ fn reconnect_preserves_the_latest_cursor_position_after_a_save_confirmation_is_l
     };
     let mut registry = Registry::<()>::default();
     for (key, command, description) in [
-        ("Left", "text.move-left", "Move left"),
-        ("Right", "text.move-right", "Move right"),
+        ("Left", "move-left", "Move left"),
+        ("Right", "move-right", "Move right"),
     ] {
         registry.register_action(
             command,

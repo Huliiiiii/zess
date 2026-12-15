@@ -17,10 +17,10 @@ impl DiagnosticDirection {
 
     pub const fn command(self) -> &'static str {
         match self {
-            Self::Previous => "text.goto-prev-diagnostic",
-            Self::Next => "text.goto-next-diagnostic",
-            Self::First => "text.goto-first-diagnostic",
-            Self::Last => "text.goto-last-diagnostic",
+            Self::Previous => "goto-prev-diagnostic",
+            Self::Next => "goto-next-diagnostic",
+            Self::First => "goto-first-diagnostic",
+            Self::Last => "goto-last-diagnostic",
         }
     }
 

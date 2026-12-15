@@ -151,7 +151,7 @@ fn document(state: &SessionSnapshot) -> &ViewContent {
 fn a_second_terminal_cannot_take_over_a_pending_clipboard_read() {
     let server = start_clipboard_server(|_| {});
     let (mut first, original) = Client::attach(&server, "A");
-    first.send(&first.command(RequestId(1), "text.paste-after"));
+    first.send(&first.command(RequestId(1), "paste-after"));
     let read_id = loop {
         if let ServerMessage::ClipboardRead { id, .. } = first.receive() {
             break id;
@@ -180,7 +180,7 @@ fn a_second_terminal_cannot_take_over_a_pending_clipboard_read() {
         request_id: RequestId(1),
         server_instance: second.instance.clone(),
     });
-    second.send(&second.command(RequestId(1), "text.move-left"));
+    second.send(&second.command(RequestId(1), "move-left"));
     assert_eq!(second.result(RequestId(1)), CommandOutcome::Applied);
     let state = second.snapshot_without_device_requests();
     assert_eq!(document(&state), document(&original));
@@ -204,7 +204,7 @@ fn reconnecting_while_the_old_transport_is_open_preserves_the_pending_clipboard_
     let server = start_clipboard_server(|_| {});
     let (mut old, state) = Client::attach(&server, "clipboard-reconnect");
     let request_id = RequestId(1);
-    old.send(&old.command(request_id, "text.paste-after"));
+    old.send(&old.command(request_id, "paste-after"));
     let read_id = loop {
         if let ServerMessage::ClipboardRead { id, .. } = old.receive() {
             break id;
@@ -274,7 +274,7 @@ fn a_pending_clipboard_command_survives_early_acknowledgment_and_replay() {
     let (mut client, _) = Client::attach(&server, client_id);
     let request_id = RequestId(1);
     let instance = client.instance.clone();
-    client.send(&client.command(request_id, "text.paste-after"));
+    client.send(&client.command(request_id, "paste-after"));
     let read_id = loop {
         if let ServerMessage::ClipboardRead { id, .. } = client.receive() {
             break id;
@@ -292,7 +292,7 @@ fn a_pending_clipboard_command_survives_early_acknowledgment_and_replay() {
     } if received == request_id));
     assert!(matches!(client.receive(), ServerMessage::ClipboardRead { id, .. } if id == read_id));
 
-    client.send(&client.command(request_id, "text.paste-after"));
+    client.send(&client.command(request_id, "paste-after"));
     assert!(matches!(client.receive(), ServerMessage::ClipboardRead { id, .. } if id == read_id));
     assert!(matches!(client.receive(), ServerMessage::CommandResult {
         request_id: received, result: OperationResult::Pending, ..
@@ -307,10 +307,7 @@ fn a_pending_clipboard_command_survives_early_acknowledgment_and_replay() {
 
 #[test]
 fn clipboard_effects_arrive_before_the_command_result() {
-    for (command, read) in [
-        ("text.paste-after", true),
-        ("text.yank-to-clipboard", false),
-    ] {
+    for (command, read) in [("paste-after", true), ("yank-to-clipboard", false)] {
         let server = start_clipboard_server(|_| {});
         let (mut client, _) = Client::attach(&server, "device-order");
         client.send(&client.command(RequestId(1), command));

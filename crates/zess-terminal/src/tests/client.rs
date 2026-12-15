@@ -1318,10 +1318,7 @@ fn exit_preserves_pending_document_edits_while_the_workspace_is_unavailable() {
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
-    for (mode, key, name) in [
-        ("normal", "i", "text.insert"),
-        ("insert", "Esc", "text.escape"),
-    ] {
+    for (mode, key, name) in [("normal", "i", "insert"), ("insert", "Esc", "escape")] {
         registry.register_action(
             name,
             "",

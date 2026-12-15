@@ -201,14 +201,14 @@ fn rendering_and_editing_continue_while_syntax_catches_up() {
     let frame = buffer.render(1, 40, 2, false);
     assert_eq!(styled_text(&frame, "keyword.function"), "fn");
 
-    buffer.execute_command(1, "text.goto-file-end").unwrap();
-    buffer.execute_command(1, "text.append-line-end").unwrap();
+    buffer.execute_command(1, "goto-file-end").unwrap();
+    buffer.execute_command(1, "append-line-end").unwrap();
     buffer.paste_text(1, " // i").unwrap();
     assert_eq!(wait_for_request(&mut buffer), "\nfn example() {} // i");
     buffer.input_text(1, "n").unwrap();
     buffer.input_text(1, "k").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
-    buffer.execute_command(1, "text.goto-file-start").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
+    buffer.execute_command(1, "goto-file-start").unwrap();
     resume.send(()).unwrap();
 
     assert_eq!(wait_for_request(&mut buffer), "\nfn example() {} // ink");
@@ -267,7 +267,7 @@ fn file_names_use_the_complete_language_catalog() {
 fn indentation_uses_the_detected_language_configuration() {
     for (path, indented) in [("example.py", "    x"), ("example.json", "  x")] {
         let mut buffer = TextBuffer::new_with_path("x", Path::new(path));
-        buffer.execute_command(1, "text.indent").unwrap();
+        buffer.execute_command(1, "indent").unwrap();
         assert_eq!(buffer.text(), indented, "{path}");
     }
 }
@@ -276,12 +276,8 @@ fn indentation_uses_the_detected_language_configuration() {
 fn explicit_language_comments_use_the_catalog_rules() {
     let mut buffer = TextBuffer::new_with_path("print(1)", Path::new("notes.txt"));
     buffer.set_language(Some("lua")).unwrap();
-    buffer
-        .execute_command(1, "text.toggle-line-comments")
-        .unwrap();
+    buffer.execute_command(1, "toggle-line-comments").unwrap();
     assert_eq!(buffer.text(), "-- print(1)");
-    buffer
-        .execute_command(1, "text.toggle-line-comments")
-        .unwrap();
+    buffer.execute_command(1, "toggle-line-comments").unwrap();
     assert_eq!(buffer.text(), "print(1)");
 }

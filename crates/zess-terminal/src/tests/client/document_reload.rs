@@ -43,8 +43,8 @@ fn two_file_state() -> SessionSnapshot {
 fn reload_bindings() -> Registry<()> {
     let mut registry = Registry::default();
     for (scope, mode, key, command) in [
-        ("text", "normal", "i", "text.insert"),
-        ("text", "insert", "Esc", "text.escape"),
+        ("text", "normal", "i", "insert"),
+        ("text", "insert", "Esc", "escape"),
         ("text", "normal", ":", "command-prompt"),
         ("text", "normal", "r", "reload"),
         ("global", "prompt", "Enter", "prompt.submit"),

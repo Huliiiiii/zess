@@ -260,7 +260,7 @@ fn pasted_text_stays_in_insert_mode_and_undoes_as_one_edit() {
     text.paste_text(view, "界\ntext").unwrap();
     assert_eq!(text.text(), "界\ntextoriginal");
     assert_eq!(text.view(view).mode(), "insert");
-    session.execute_command("text.undo", &json!({})).unwrap();
+    session.execute_command("undo", &json!({})).unwrap();
     assert_eq!(
         session
             .buffers
@@ -281,7 +281,7 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
     let target = CommandTarget::View { view_id, buffer_id };
     let paste = CommandAction::Invoke {
         target: target.clone(),
-        name: "text.paste-after".into(),
+        name: "paste-after".into(),
         argument: json!({}),
     };
     for key in ["\"", "+"] {
@@ -335,7 +335,7 @@ fn clipboard_paste_operations_finish_only_after_the_read_reply() {
             "move",
             &CommandAction::Invoke {
                 target,
-                name: "text.move-left".into(),
+                name: "move-left".into(),
                 argument: json!({})
             }
         ),
@@ -364,7 +364,7 @@ fn cancelled_clipboard_reads_cannot_change_text_after_late_replies() {
                     view_id,
                     buffer_id: buffer
                 },
-                name: "text.paste-after".into(),
+                name: "paste-after".into(),
                 argument: json!({})
             }
         ),
@@ -653,7 +653,7 @@ fn a_background_text_action_edits_its_origin_buffer() {
         .request(
             origin,
             HostRequest::Action {
-                name: "text.delete-without-yank".into(),
+                name: "delete-without-yank".into(),
                 argument: Value::Null,
             },
         )

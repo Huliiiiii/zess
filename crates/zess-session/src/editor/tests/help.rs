@@ -425,18 +425,18 @@ fn bracket_prefix_hints_cover_the_effective_text_and_git_commands() {
         for (prefix, diagnostic, edge_diagnostic, newline, motion, edge_hunk, direction) in [
             (
                 "[",
-                "text.goto-prev-diagnostic",
-                "text.goto-first-diagnostic",
-                "text.add-newline-above",
+                "goto-prev-diagnostic",
+                "goto-first-diagnostic",
+                "add-newline-above",
                 zess_plugin::HunkMotion::Previous,
                 zess_plugin::HunkMotion::First,
                 "previous",
             ),
             (
                 "]",
-                "text.goto-next-diagnostic",
-                "text.goto-last-diagnostic",
-                "text.add-newline-below",
+                "goto-next-diagnostic",
+                "goto-last-diagnostic",
+                "add-newline-below",
                 zess_plugin::HunkMotion::Next,
                 zess_plugin::HunkMotion::Last,
                 "next",
@@ -472,7 +472,7 @@ fn bracket_prefix_hints_cover_the_effective_text_and_git_commands() {
                     ("p", "paragraph"),
                     ("x", "xml-element"),
                 ]
-                .map(|(key, object)| (key, format!("text.goto-{direction}-{object}"))),
+                .map(|(key, object)| (key, format!("goto-{direction}-{object}"))),
             );
             assert_eq!(hints.len(), 13, "{mode} {prefix}");
             for (key, command) in commands {
@@ -543,7 +543,7 @@ fn diff_previews_inherit_text_selection_and_only_formatted_diffs_offer_a_text_to
         &["global", "text", "git-diff-editor", "git-project-diff"],
     ] {
         for mode in ["normal", "select"] {
-            for (key, command) in [("a", "text.append"), ("v", "text.select-mode")] {
+            for (key, command) in [("a", "append"), ("v", "select-mode")] {
                 assert!(matches!(
                     keymap.resolve(scopes, mode, &[key.into()]),
                     KeyResolution::Command(resolved) if resolved == command
@@ -573,7 +573,7 @@ fn git_diff_escape_uses_the_focused_editing_mode() {
         for mode in ["normal", "select", "insert"] {
             assert!(matches!(
                 keymap.resolve(&scopes, mode, &escape),
-                KeyResolution::Command("text.escape")
+                KeyResolution::Command("escape")
             ));
         }
     }
@@ -891,7 +891,7 @@ fn command_line_entries_exclude_internal_actions() {
         "preview.focus",
         "diff.select-hunk",
         "prompt.submit",
-        "text.move-right",
+        "move-right",
         "data.count-1",
         "command-prompt",
         "key-sequence-cancel",

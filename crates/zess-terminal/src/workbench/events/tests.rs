@@ -12,12 +12,12 @@ fn registered_hooks_report_the_key_and_resulting_preview_selection() {
     let mut workbench = Workbench::default();
     let mut registry = Registry::<()>::default();
     registry.register_action(
-        "text.move-right",
+        "move-right",
         "Move right",
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
-    registry.binding("text", "normal", &["l"], "text.move-right");
+    registry.binding("text", "normal", &["l"], "move-right");
     workbench.set_catalog(registry.binding_catalog());
     workbench.pages.open("files", json!({}));
     let subscription_id = workbench.pages.subscription().unwrap();

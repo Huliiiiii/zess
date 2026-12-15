@@ -283,7 +283,7 @@ pub struct BufferSummary {
 
 pub const DEFINITION_KEY_SCOPE: &str = "lsp-definition";
 pub use zess_plugin::FILTER_LIST_KEY_SCOPE;
-pub const GOTO_DEFINITION_COMMAND: &str = "text.goto-definition";
+pub const GOTO_DEFINITION_COMMAND: &str = "goto-definition";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

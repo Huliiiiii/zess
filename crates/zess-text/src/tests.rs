@@ -505,24 +505,22 @@ fn preview_highlighting_remains_aligned_after_multibyte_text() {
 #[test]
 fn surround_and_comment_operations_use_the_current_selection() {
     let mut buffer = TextBuffer::new_with_path("one\ntwo\n", Path::new("test.rs"));
-    buffer.execute_command(1, "text.select-lines").unwrap();
-    buffer.execute_command(1, "text.toggle-comments").unwrap();
+    buffer.execute_command(1, "select-lines").unwrap();
+    buffer.execute_command(1, "toggle-comments").unwrap();
     assert_eq!(buffer.text(), "// one\ntwo\n");
-    buffer.execute_command(1, "text.toggle-comments").unwrap();
+    buffer.execute_command(1, "toggle-comments").unwrap();
     assert_eq!(buffer.text(), "one\ntwo\n");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.surround-add").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "surround-add").unwrap();
     buffer.input_text(1, "(").unwrap();
     assert_eq!(buffer.text(), "(one\ntwo\n)");
-    buffer
-        .execute_command(1, "text.collapse-selection")
-        .unwrap();
-    buffer.execute_command(1, "text.move-left").unwrap();
-    buffer.execute_command(1, "text.surround-replace").unwrap();
+    buffer.execute_command(1, "collapse-selection").unwrap();
+    buffer.execute_command(1, "move-left").unwrap();
+    buffer.execute_command(1, "surround-replace").unwrap();
     buffer.input_text(1, "(").unwrap();
     buffer.input_text(1, "[").unwrap();
     assert_eq!(buffer.text(), "[one\ntwo\n]");
-    buffer.execute_command(1, "text.surround-delete").unwrap();
+    buffer.execute_command(1, "surround-delete").unwrap();
     buffer.input_text(1, "[").unwrap();
     assert_eq!(buffer.text(), "one\ntwo\n");
 }
@@ -530,8 +528,8 @@ fn surround_and_comment_operations_use_the_current_selection() {
 #[test]
 fn toggling_rust_documentation_comments_removes_the_complete_token() {
     let mut buffer = TextBuffer::new_with_path("/// docs\n", Path::new("test.rs"));
-    buffer.execute_command(1, "text.select-lines").unwrap();
-    buffer.execute_command(1, "text.toggle-comments").unwrap();
+    buffer.execute_command(1, "select-lines").unwrap();
+    buffer.execute_command(1, "toggle-comments").unwrap();
     assert_eq!(buffer.text(), "docs\n");
 }
 
@@ -569,9 +567,9 @@ fn widening_the_viewport_or_shortening_content_clamps_horizontal_scroll() {
 #[test]
 fn backspace_at_the_start_of_a_document_preserves_its_version() {
     let mut buffer = TextBuffer::new("text");
-    buffer.execute_command(1, "text.insert").unwrap();
+    buffer.execute_command(1, "insert").unwrap();
     let version = buffer.version();
-    let effect = buffer.execute_command(1, "text.delete-backward").unwrap();
+    let effect = buffer.execute_command(1, "delete-backward").unwrap();
     assert!(!effect.changed);
     assert_eq!(buffer.version(), version);
     assert_eq!(buffer.text(), "text");
@@ -595,7 +593,7 @@ fn clipboard_copy_preserves_selection_order_and_newlines_in_readonly_buffers() {
     let selection = buffer.views[&1].selection.clone();
     let version = buffer.version();
 
-    let effect = buffer.execute_command(1, "text.yank-to-clipboard").unwrap();
+    let effect = buffer.execute_command(1, "yank-to-clipboard").unwrap();
 
     assert_eq!(effect.clipboard.as_deref(), Some("中文\n\n末尾"));
     assert!(!effect.changed);
@@ -614,9 +612,9 @@ fn clipboard_copy_preserves_selection_order_and_newlines_in_readonly_buffers() {
 
 #[test]
 fn ordinary_yank_and_edits_keep_using_internal_registers() {
-    for command in ["text.yank", "text.delete", "text.change"] {
+    for command in ["yank", "delete", "change"] {
         let mut buffer = TextBuffer::new("中文");
-        buffer.execute_command(1, "text.select-all").unwrap();
+        buffer.execute_command(1, "select-all").unwrap();
 
         let effect = buffer.execute_command(1, command).unwrap();
 
@@ -625,10 +623,7 @@ fn ordinary_yank_and_edits_keep_using_internal_registers() {
             buffer.registers.values.lock().unwrap().get(&'"').unwrap(),
             &["中文"]
         );
-        assert_eq!(
-            buffer.text(),
-            if command == "text.yank" { "中文" } else { "" }
-        );
+        assert_eq!(buffer.text(), if command == "yank" { "中文" } else { "" });
     }
 }
 
@@ -643,32 +638,32 @@ fn joining_multiple_selections_is_one_undoable_edit() {
     );
     let selection = buffer.views[&1].selection.clone();
 
-    assert!(buffer.execute_command(1, "text.join").unwrap().changed);
+    assert!(buffer.execute_command(1, "join").unwrap().changed);
     assert_eq!(buffer.text(), "one two\r\nthree four");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), original);
     assert_eq!(buffer.views[&1].selection.ranges(), selection.ranges());
     assert_eq!(buffer.views[&1].selection.primary_index(), 1);
-    buffer.execute_command(1, "text.redo").unwrap();
+    buffer.execute_command(1, "redo").unwrap();
     assert_eq!(buffer.text(), "one two\r\nthree four");
 }
 
 #[test]
 fn joining_lines_uses_selection_bounds_and_ignores_the_count_like_helix() {
     let mut buffer = TextBuffer::new("one\n two\n three\n four");
-    buffer.execute_command(1, "text.count-3").unwrap();
-    buffer.execute_command(1, "text.join").unwrap();
+    buffer.execute_command(1, "count-3").unwrap();
+    buffer.execute_command(1, "join").unwrap();
     assert_eq!(buffer.text(), "one two\n three\n four");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.join").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "join").unwrap();
     assert_eq!(buffer.text(), "one two three four");
 }
 
 #[test]
 fn joining_and_selecting_spaces_skips_blank_joined_lines() {
     let mut buffer = TextBuffer::new("one\n  \ntwo\n three");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.join-select-space").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "join-select-space").unwrap();
     assert_eq!(buffer.text(), "one two three");
     assert_eq!(
         buffer.views[&1].selection.ranges(),
@@ -682,13 +677,13 @@ fn joining_rust_comments_removes_matching_comment_leaders() {
         "/// one\n /// two\n // three\n // four",
         Path::new("sample.rs"),
     );
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.join").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "join").unwrap();
     assert_eq!(buffer.text(), "/// one two // three four");
 }
 
 fn choose_register(buffer: &mut TextBuffer, name: &str) {
-    buffer.execute_command(1, "text.select-register").unwrap();
+    buffer.execute_command(1, "select-register").unwrap();
     buffer.input_text(1, name).unwrap();
 }
 
@@ -697,36 +692,36 @@ fn named_registers_are_shared_across_buffers_and_selected_for_one_command() {
     let registers = Registers::default();
     let mut source = TextBuffer::new("named");
     source.set_registers(registers.clone());
-    source.execute_command(1, "text.select-all").unwrap();
+    source.execute_command(1, "select-all").unwrap();
     choose_register(&mut source, "a");
-    source.execute_command(1, "text.yank").unwrap();
+    source.execute_command(1, "yank").unwrap();
     let mut target = TextBuffer::new("X");
     target.set_registers(registers);
-    target.execute_command(1, "text.yank").unwrap();
+    target.execute_command(1, "yank").unwrap();
     choose_register(&mut target, "a");
-    target.execute_command(1, "text.paste-after").unwrap();
+    target.execute_command(1, "paste-after").unwrap();
     assert_eq!(target.text(), "Xnamed");
     assert_eq!(target.views[&1].selection.ranges(), &[Range::new(1, 6)]);
-    target.execute_command(1, "text.paste-after").unwrap();
+    target.execute_command(1, "paste-after").unwrap();
     assert_eq!(target.text(), "XnamedX");
     choose_register(&mut target, "a");
-    target.execute_command(1, "text.move-left").unwrap();
-    target.execute_command(1, "text.paste-before").unwrap();
+    target.execute_command(1, "move-left").unwrap();
+    target.execute_command(1, "paste-before").unwrap();
     assert_eq!(target.text(), "XnameXdX");
 }
 
 #[test]
 fn deleting_to_the_black_hole_preserves_the_default_register() {
     let mut buffer = TextBuffer::new("ab");
-    buffer.execute_command(1, "text.yank").unwrap();
-    buffer.execute_command(1, "text.move-right").unwrap();
+    buffer.execute_command(1, "yank").unwrap();
+    buffer.execute_command(1, "move-right").unwrap();
     choose_register(&mut buffer, "_");
-    buffer.execute_command(1, "text.delete").unwrap();
+    buffer.execute_command(1, "delete").unwrap();
     assert_eq!(buffer.text(), "a");
     choose_register(&mut buffer, "_");
-    buffer.execute_command(1, "text.paste-after").unwrap();
+    buffer.execute_command(1, "paste-after").unwrap();
     assert_eq!(buffer.text(), "a");
-    buffer.execute_command(1, "text.paste-after").unwrap();
+    buffer.execute_command(1, "paste-after").unwrap();
     assert_eq!(buffer.text(), "aa");
 }
 
@@ -739,17 +734,17 @@ fn special_registers_read_current_selection_indices_contents_and_file_path() {
         0,
     );
     choose_register(&mut buffer, "#");
-    buffer.execute_command(1, "text.replace-with-yank").unwrap();
+    buffer.execute_command(1, "replace-with-yank").unwrap();
     assert_eq!(buffer.text(), "1 2");
     choose_register(&mut buffer, ".");
-    buffer.execute_command(1, "text.paste-after").unwrap();
+    buffer.execute_command(1, "paste-after").unwrap();
     assert_eq!(buffer.text(), "11 22");
-    buffer.execute_command(1, "text.keep-primary").unwrap();
+    buffer.execute_command(1, "keep-primary").unwrap();
     choose_register(&mut buffer, "%");
-    buffer.execute_command(1, "text.paste-after").unwrap();
+    buffer.execute_command(1, "paste-after").unwrap();
     assert_eq!(buffer.text(), "11sample.txt 22");
     choose_register(&mut buffer, "#");
-    assert!(buffer.execute_command(1, "text.yank").is_err());
+    assert!(buffer.execute_command(1, "yank").is_err());
     assert_eq!(buffer.text(), "11sample.txt 22");
 }
 
@@ -758,13 +753,13 @@ fn linewise_paste_inserts_complete_lines_and_selects_the_inserted_text() {
     let registers = Registers::default();
     let mut source = TextBuffer::new("one\ntwo\n");
     source.set_registers(registers.clone());
-    source.execute_command(1, "text.select-lines").unwrap();
-    source.execute_command(1, "text.yank").unwrap();
+    source.execute_command(1, "select-lines").unwrap();
+    source.execute_command(1, "yank").unwrap();
     let mut target = TextBuffer::new("abc\ndef");
     target.set_registers(registers);
-    target.execute_command(1, "text.move-right").unwrap();
-    target.execute_command(1, "text.count-2").unwrap();
-    target.execute_command(1, "text.paste-after").unwrap();
+    target.execute_command(1, "move-right").unwrap();
+    target.execute_command(1, "count-2").unwrap();
+    target.execute_command(1, "paste-after").unwrap();
     assert_eq!(target.text(), "abc\none\none\ndef");
     assert_eq!(target.views[&1].selection.ranges(), &[Range::new(4, 12)]);
 }
@@ -774,29 +769,29 @@ fn searches_use_shared_registers_across_buffers() {
     let registers = Registers::default();
     let mut source = TextBuffer::new("alpha beta");
     source.set_registers(registers.clone());
-    source.execute_command(1, "text.search-forward").unwrap();
+    source.execute_command(1, "search-forward").unwrap();
     source
         .submit_prompt(1, TextPromptKind::SearchForward, "beta")
         .unwrap();
     let mut target = TextBuffer::new("beta alpha beta");
     target.set_registers(registers);
-    target.execute_command(1, "text.search-next").unwrap();
+    target.execute_command(1, "search-next").unwrap();
     assert_eq!(target.views[&1].selection.ranges(), &[Range::new(11, 15)]);
     choose_register(&mut target, "/");
-    target.execute_command(1, "text.paste-before").unwrap();
+    target.execute_command(1, "paste-before").unwrap();
     assert_eq!(target.text(), "beta alpha betabeta");
 }
 
 #[test]
 fn language_indentation_applies_to_tab_and_selected_lines() {
     let mut buffer = TextBuffer::new_with_path("x", Path::new("example.w"));
-    buffer.execute_command(1, "text.insert").unwrap();
-    buffer.execute_command(1, "text.insert-tab").unwrap();
+    buffer.execute_command(1, "insert").unwrap();
+    buffer.execute_command(1, "insert-tab").unwrap();
     assert_eq!(buffer.text(), "  x");
-    buffer.execute_command(1, "text.escape").unwrap();
-    buffer.execute_command(1, "text.indent").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
+    buffer.execute_command(1, "indent").unwrap();
     assert_eq!(buffer.text(), "    x");
-    buffer.execute_command(1, "text.unindent").unwrap();
+    buffer.execute_command(1, "unindent").unwrap();
     assert_eq!(buffer.text(), "  x");
 }
 
@@ -819,10 +814,10 @@ fn scheme_and_wisp_files_use_two_space_indentation() {
             })
         );
         assert_eq!(rendered_text(&buffer.render(1, 10, 1, false)), "  x");
-        buffer.execute_command(1, "text.unindent").unwrap();
+        buffer.execute_command(1, "unindent").unwrap();
         assert_eq!(buffer.text(), "x");
-        buffer.execute_command(1, "text.count-2").unwrap();
-        buffer.execute_command(1, "text.indent").unwrap();
+        buffer.execute_command(1, "count-2").unwrap();
+        buffer.execute_command(1, "indent").unwrap();
         assert_eq!(buffer.text(), "    x");
     }
 }
@@ -831,10 +826,10 @@ fn scheme_and_wisp_files_use_two_space_indentation() {
 fn explicit_language_controls_indentation_after_file_detection() {
     let mut buffer = TextBuffer::new_with_path("x", Path::new("example.rs"));
     buffer.set_language(Some("scheme")).unwrap();
-    buffer.execute_command(1, "text.indent").unwrap();
+    buffer.execute_command(1, "indent").unwrap();
     assert_eq!(buffer.text(), "  x");
     buffer.set_language(None).unwrap();
-    buffer.execute_command(1, "text.indent").unwrap();
+    buffer.execute_command(1, "indent").unwrap();
     assert_eq!(buffer.text(), "    x");
 }
 
@@ -855,33 +850,33 @@ fn indentation_changes_each_selected_line_once_and_respects_the_count() {
         SmallVec::from_vec(vec![Range::new(0, 1), Range::new(2, 3), Range::new(5, 11)]),
         0,
     );
-    buffer.execute_command(1, "text.count-2").unwrap();
-    buffer.execute_command(1, "text.indent").unwrap();
+    buffer.execute_command(1, "count-2").unwrap();
+    buffer.execute_command(1, "indent").unwrap();
     assert_eq!(buffer.text(), "        a b\n\n        c\n       \td");
-    buffer.execute_command(1, "text.count-2").unwrap();
-    buffer.execute_command(1, "text.unindent").unwrap();
+    buffer.execute_command(1, "count-2").unwrap();
+    buffer.execute_command(1, "unindent").unwrap();
     assert_eq!(buffer.text(), "a b\n\nc\nd");
 }
 
 #[test]
 fn case_conversion_handles_unicode_expansion_and_undo() {
     let mut buffer = TextBuffer::new("aß中");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.uppercase").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "uppercase").unwrap();
     assert_eq!(buffer.text(), "ASS中");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "aß中");
-    buffer.execute_command(1, "text.switch-case").unwrap();
+    buffer.execute_command(1, "switch-case").unwrap();
     assert_eq!(buffer.text(), "ASS中");
-    buffer.execute_command(1, "text.lowercase").unwrap();
+    buffer.execute_command(1, "lowercase").unwrap();
     assert_eq!(buffer.text(), "ass中");
 }
 
 #[test]
 fn splitting_selections_on_newlines_preserves_line_contents() {
     let mut buffer = TextBuffer::new("ab\r\ncd\nef");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.split-lines").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "split-lines").unwrap();
     assert_eq!(
         buffer.views[&1]
             .selection
@@ -894,44 +889,44 @@ fn splitting_selections_on_newlines_preserves_line_contents() {
 #[test]
 fn flipping_selections_swaps_the_anchor_and_cursor() {
     let mut buffer = TextBuffer::new("abc");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.flip-selections").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "flip-selections").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(3, 0)]);
 }
 
 #[test]
 fn bracket_matching_extends_selections_in_select_mode() {
     let mut buffer = TextBuffer::new("(a(b)c)");
-    buffer.execute_command(1, "text.match-brackets").unwrap();
+    buffer.execute_command(1, "match-brackets").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(6, 7)]);
-    buffer.execute_command(1, "text.select-mode").unwrap();
-    buffer.execute_command(1, "text.match-brackets").unwrap();
+    buffer.execute_command(1, "select-mode").unwrap();
+    buffer.execute_command(1, "match-brackets").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(7, 0)]);
 }
 
 #[test]
 fn editing_commands_leave_select_mode_so_subsequent_movement_does_not_extend() {
     for command in [
-        "text.delete",
-        "text.delete-without-yank",
-        "text.yank",
-        "text.yank-to-clipboard",
-        "text.paste-before",
-        "text.paste-after",
-        "text.replace-with-yank",
-        "text.indent",
-        "text.unindent",
-        "text.switch-case",
-        "text.lowercase",
-        "text.uppercase",
+        "delete",
+        "delete-without-yank",
+        "yank",
+        "yank-to-clipboard",
+        "paste-before",
+        "paste-after",
+        "replace-with-yank",
+        "indent",
+        "unindent",
+        "switch-case",
+        "lowercase",
+        "uppercase",
     ] {
         let mut buffer = TextBuffer::new("ab cd");
-        buffer.execute_command(1, "text.yank").unwrap();
-        buffer.execute_command(1, "text.select-all").unwrap();
-        buffer.execute_command(1, "text.select-mode").unwrap();
+        buffer.execute_command(1, "yank").unwrap();
+        buffer.execute_command(1, "select-all").unwrap();
+        buffer.execute_command(1, "select-mode").unwrap();
         buffer.execute_command(1, command).unwrap();
         assert_eq!(buffer.view(1).mode(), "normal", "{command}");
-        buffer.execute_command(1, "text.move-left").unwrap();
+        buffer.execute_command(1, "move-left").unwrap();
         assert!(buffer.views[&1].selection.primary().len() <= 1, "{command}");
     }
 }
@@ -939,15 +934,13 @@ fn editing_commands_leave_select_mode_so_subsequent_movement_does_not_extend() {
 #[test]
 fn changing_without_yanking_preserves_the_default_register() {
     let mut buffer = TextBuffer::new("ab");
-    buffer.execute_command(1, "text.yank").unwrap();
-    buffer.execute_command(1, "text.move-right").unwrap();
-    buffer
-        .execute_command(1, "text.change-without-yank")
-        .unwrap();
+    buffer.execute_command(1, "yank").unwrap();
+    buffer.execute_command(1, "move-right").unwrap();
+    buffer.execute_command(1, "change-without-yank").unwrap();
     assert_eq!(buffer.view(1).mode(), "insert");
     buffer.input_text(1, "c").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
-    buffer.execute_command(1, "text.paste-after").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
+    buffer.execute_command(1, "paste-after").unwrap();
     assert_eq!(buffer.text(), "aca");
 }
 
@@ -955,11 +948,11 @@ fn changing_without_yanking_preserves_the_default_register() {
 fn clipboard_registers_read_and_write_the_requested_selection() {
     let mut buffer = TextBuffer::new("ab");
     choose_register(&mut buffer, "+");
-    let effect = buffer.execute_command(1, "text.yank").unwrap();
+    let effect = buffer.execute_command(1, "yank").unwrap();
     assert_eq!(effect.clipboard.as_deref(), Some("a"));
     choose_register(&mut buffer, "+");
     let request = buffer
-        .execute_command(1, "text.paste-after")
+        .execute_command(1, "paste-after")
         .unwrap()
         .clipboard_read
         .unwrap();
@@ -969,11 +962,11 @@ fn clipboard_registers_read_and_write_the_requested_selection() {
         .unwrap();
     assert_eq!(buffer.text(), "aXb");
     choose_register(&mut buffer, "*");
-    let effect = buffer.execute_command(1, "text.yank").unwrap();
+    let effect = buffer.execute_command(1, "yank").unwrap();
     assert_eq!(effect.primary_clipboard.as_deref(), Some("X"));
     choose_register(&mut buffer, "*");
     let request = buffer
-        .execute_command(1, "text.paste-after")
+        .execute_command(1, "paste-after")
         .unwrap()
         .clipboard_read
         .unwrap();
@@ -987,10 +980,10 @@ fn clipboard_registers_read_and_write_the_requested_selection() {
 #[test]
 fn joining_a_readonly_buffer_keeps_its_text_and_selections() {
     let mut buffer = TextBuffer::new("a\n b");
-    buffer.execute_command(1, "text.select-all").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
     let selection = buffer.views[&1].selection.clone();
     buffer.set_readonly(true);
-    let effect = buffer.execute_command(1, "text.join").unwrap();
+    let effect = buffer.execute_command(1, "join").unwrap();
     assert!(!effect.changed);
     assert_eq!(effect.message.as_deref(), Some("buffer is read-only"));
     assert_eq!(buffer.text(), "a\n b");
@@ -999,14 +992,14 @@ fn joining_a_readonly_buffer_keeps_its_text_and_selections() {
 
 #[test]
 fn changing_whole_lines_keeps_the_following_line_separate_and_inherits_its_indentation() {
-    for command in ["text.change", "text.change-without-yank"] {
+    for command in ["change", "change-without-yank"] {
         let mut buffer = TextBuffer::new("one\n  two\n");
-        buffer.execute_command(1, "text.select-lines").unwrap();
+        buffer.execute_command(1, "select-lines").unwrap();
         buffer.execute_command(1, command).unwrap();
         buffer.input_text(1, "X").unwrap();
-        buffer.execute_command(1, "text.escape").unwrap();
+        buffer.execute_command(1, "escape").unwrap();
         assert_eq!(buffer.text(), "  X\n  two\n", "{command}");
-        buffer.execute_command(1, "text.undo").unwrap();
+        buffer.execute_command(1, "undo").unwrap();
         assert_eq!(buffer.text(), "one\n  two\n", "{command}");
     }
 }
@@ -1014,37 +1007,37 @@ fn changing_whole_lines_keeps_the_following_line_separate_and_inherits_its_inden
 #[test]
 fn cancelling_register_selection_discards_the_count_and_keeps_select_mode() {
     let mut buffer = TextBuffer::new("abcd");
-    buffer.execute_command(1, "text.select-mode").unwrap();
-    buffer.execute_command(1, "text.count-2").unwrap();
-    buffer.execute_command(1, "text.select-register").unwrap();
+    buffer.execute_command(1, "select-mode").unwrap();
+    buffer.execute_command(1, "count-2").unwrap();
+    buffer.execute_command(1, "select-register").unwrap();
     buffer.input_text(1, "Esc").unwrap();
     assert_eq!(buffer.view(1).mode(), "select");
     assert!(!buffer.has_pending_input(1));
-    buffer.execute_command(1, "text.move-right").unwrap();
+    buffer.execute_command(1, "move-right").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(0, 2)]);
 }
 
 #[test]
 fn pending_commands_explain_the_expected_input_and_allow_escape_to_cancel() {
     for (command, label) in [
-        ("text.select-register", "Register: type a name"),
-        ("text.find-forward", "Find forward: type a character"),
-        ("text.find-backward", "Find backward: type a character"),
-        ("text.till-forward", "Till forward: type a character"),
-        ("text.till-backward", "Till backward: type a character"),
-        ("text.replace-character", "Replace: type a character"),
-        ("text.textobject-inside", "Inside: type a text object"),
-        ("text.textobject-around", "Around: type a text object"),
-        ("text.surround-add", "Add surround: type a delimiter"),
+        ("select-register", "Register: type a name"),
+        ("find-forward", "Find forward: type a character"),
+        ("find-backward", "Find backward: type a character"),
+        ("till-forward", "Till forward: type a character"),
+        ("till-backward", "Till backward: type a character"),
+        ("replace-character", "Replace: type a character"),
+        ("textobject-inside", "Inside: type a text object"),
+        ("textobject-around", "Around: type a text object"),
+        ("surround-add", "Add surround: type a delimiter"),
         (
-            "text.surround-replace",
+            "surround-replace",
             "Replace surround: type the old delimiter",
         ),
-        ("text.surround-delete", "Delete surround: type a delimiter"),
+        ("surround-delete", "Delete surround: type a delimiter"),
     ] {
         let mut buffer = TextBuffer::new("(alpha beta)");
-        buffer.execute_command(1, "text.select-mode").unwrap();
-        buffer.execute_command(1, "text.count-2").unwrap();
+        buffer.execute_command(1, "select-mode").unwrap();
+        buffer.execute_command(1, "count-2").unwrap();
         buffer.execute_command(1, command).unwrap();
         assert!(buffer.has_pending_input(1), "{command}");
         assert_eq!(
@@ -1071,18 +1064,18 @@ fn selected_registers_remain_visible_until_used_or_cleared() {
     let mut buffer = TextBuffer::new("alpha");
     choose_register(&mut buffer, "a");
     assert_eq!(buffer.pending_input(1), "Register \"a");
-    buffer.execute_command(1, "text.yank").unwrap();
+    buffer.execute_command(1, "yank").unwrap();
     assert!(buffer.pending_input(1).is_empty());
     choose_register(&mut buffer, "a");
-    buffer.execute_command(1, "text.escape").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
     assert!(buffer.pending_input(1).is_empty());
 }
 
 #[test]
 fn replacing_a_surround_explains_when_to_enter_the_new_delimiter() {
     let mut buffer = TextBuffer::new("(alpha)");
-    buffer.execute_command(1, "text.move-right").unwrap();
-    buffer.execute_command(1, "text.surround-replace").unwrap();
+    buffer.execute_command(1, "move-right").unwrap();
+    buffer.execute_command(1, "surround-replace").unwrap();
     buffer.input_text(1, "(").unwrap();
     assert_eq!(
         buffer.pending_input(1),
@@ -1097,7 +1090,7 @@ fn replacing_a_surround_explains_when_to_enter_the_new_delimiter() {
 fn word_jump_prompts_show_which_label_letter_is_still_needed() {
     let mut buffer = TextBuffer::new("alpha beta");
     buffer.render(1, 40, 2, true);
-    buffer.execute_command(1, "text.goto-word").unwrap();
+    buffer.execute_command(1, "goto-word").unwrap();
     assert_eq!(
         buffer.pending_input(1),
         "Goto word: type a two-letter label · Esc to cancel"
@@ -1115,18 +1108,14 @@ fn word_jump_prompts_show_which_label_letter_is_still_needed() {
 #[test]
 fn selecting_lines_extends_in_the_requested_direction() {
     let mut buffer = TextBuffer::new("a\nb\nc\nd");
-    buffer.execute_command(1, "text.move-down").unwrap();
-    buffer
-        .execute_command(1, "text.select-lines-above")
-        .unwrap();
+    buffer.execute_command(1, "move-down").unwrap();
+    buffer.execute_command(1, "select-lines-above").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(4, 2)]);
-    buffer
-        .execute_command(1, "text.select-lines-above")
-        .unwrap();
+    buffer.execute_command(1, "select-lines-above").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(4, 0)]);
-    buffer.execute_command(1, "text.extend-lines").unwrap();
+    buffer.execute_command(1, "extend-lines").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(4, 0)]);
-    buffer.execute_command(1, "text.select-lines").unwrap();
+    buffer.execute_command(1, "select-lines").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(0, 6)]);
 }
 
@@ -1135,24 +1124,24 @@ fn repeating_insert_replays_text_deletion_newlines_tabs_and_cursor_movement() {
     let history = InsertHistory::default();
     let mut source = TextBuffer::new("");
     source.set_insert_history(history.clone());
-    source.execute_command(1, "text.insert").unwrap();
+    source.execute_command(1, "insert").unwrap();
     for ch in ["a", "b", "c"] {
         source.input_text(1, ch).unwrap();
     }
-    source.execute_command(1, "text.delete-backward").unwrap();
+    source.execute_command(1, "delete-backward").unwrap();
     source.input_text(1, "X").unwrap();
-    source.execute_command(1, "text.insert-newline").unwrap();
+    source.execute_command(1, "insert-newline").unwrap();
     source.input_text(1, "y").unwrap();
     source.input_text(1, "z").unwrap();
-    source.execute_command(1, "text.move-left").unwrap();
-    source.execute_command(1, "text.delete-backward").unwrap();
+    source.execute_command(1, "move-left").unwrap();
+    source.execute_command(1, "delete-backward").unwrap();
     source.input_text(1, "Q").unwrap();
-    source.execute_command(1, "text.insert-tab").unwrap();
-    source.execute_command(1, "text.escape").unwrap();
+    source.execute_command(1, "insert-tab").unwrap();
+    source.execute_command(1, "escape").unwrap();
     assert_eq!(source.text(), "abX\nQ    z");
     let mut target = TextBuffer::new("tail");
     target.set_insert_history(history);
-    target.execute_command(1, "text.repeat-insert").unwrap();
+    target.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(target.text(), "abX\nQ    ztail");
     assert_eq!(target.view(1).mode(), "normal");
 }
@@ -1160,49 +1149,49 @@ fn repeating_insert_replays_text_deletion_newlines_tabs_and_cursor_movement() {
 #[test]
 fn repeating_insert_replays_typed_and_pasted_text_in_order() {
     let mut buffer = TextBuffer::new("");
-    buffer.execute_command(1, "text.append").unwrap();
+    buffer.execute_command(1, "append").unwrap();
     buffer.input_text(1, "A").unwrap();
     buffer.paste_text(1, "b\nβ").unwrap();
     buffer.input_text(1, "C").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
     assert_eq!(buffer.text(), "Ab\nβC");
 
-    buffer.execute_command(1, "text.repeat-insert").unwrap();
+    buffer.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(buffer.text(), "Ab\nβCAb\nβC");
 }
 
 #[test]
 fn repeated_insertions_preserve_the_original_sequence_and_have_separate_undo_steps() {
     let mut buffer = TextBuffer::new("z");
-    buffer.execute_command(1, "text.append").unwrap();
+    buffer.execute_command(1, "append").unwrap();
     buffer.input_text(1, "a").unwrap();
     buffer.input_text(1, "b").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
-    buffer.execute_command(1, "text.count-2").unwrap();
-    buffer.execute_command(1, "text.repeat-insert").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
+    buffer.execute_command(1, "count-2").unwrap();
+    buffer.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(buffer.text(), "zababab");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "zabab");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "zab");
-    buffer.execute_command(1, "text.repeat-insert").unwrap();
+    buffer.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(buffer.text(), "zabab");
-    buffer.execute_command(1, "text.undo").unwrap();
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "z");
 }
 
 #[test]
 fn repeating_open_lines_preserves_the_entry_command_and_its_count() {
     let mut buffer = TextBuffer::new("base");
-    buffer.execute_command(1, "text.count-2").unwrap();
-    buffer.execute_command(1, "text.open-below").unwrap();
+    buffer.execute_command(1, "count-2").unwrap();
+    buffer.execute_command(1, "open-below").unwrap();
     buffer.input_text(1, "X").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
     assert_eq!(buffer.text(), "base\n\nX");
-    buffer.execute_command(1, "text.repeat-insert").unwrap();
+    buffer.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(buffer.text(), "base\n\nX\n\nX");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "base\n\nX");
 }
 
@@ -1210,14 +1199,14 @@ fn repeating_open_lines_preserves_the_entry_command_and_its_count() {
 fn repeating_change_uses_the_current_selection_and_original_register() {
     let mut buffer = TextBuffer::new("ab");
     choose_register(&mut buffer, "a");
-    buffer.execute_command(1, "text.change").unwrap();
+    buffer.execute_command(1, "change").unwrap();
     buffer.input_text(1, "X").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
-    buffer.execute_command(1, "text.move-right").unwrap();
-    buffer.execute_command(1, "text.repeat-insert").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
+    buffer.execute_command(1, "move-right").unwrap();
+    buffer.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(buffer.text(), "XX");
     choose_register(&mut buffer, "a");
-    buffer.execute_command(1, "text.paste-after").unwrap();
+    buffer.execute_command(1, "paste-after").unwrap();
     assert_eq!(buffer.text(), "XXb");
 }
 
@@ -1226,32 +1215,32 @@ fn unfinished_insertions_and_other_views_do_not_replace_the_completed_history() 
     let history = InsertHistory::default();
     let mut source = TextBuffer::new("");
     source.set_insert_history(history.clone());
-    source.execute_command(1, "text.insert").unwrap();
+    source.execute_command(1, "insert").unwrap();
     source.input_text(1, "A").unwrap();
-    source.execute_command(1, "text.escape").unwrap();
-    source.execute_command(1, "text.append").unwrap();
+    source.execute_command(1, "escape").unwrap();
+    source.execute_command(1, "append").unwrap();
     source.input_text(1, "B").unwrap();
     source.clone_view(1, 2);
-    source.execute_command(2, "text.escape").unwrap();
+    source.execute_command(2, "escape").unwrap();
     let mut target = TextBuffer::new("");
     target.set_insert_history(history);
-    target.execute_command(1, "text.repeat-insert").unwrap();
+    target.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(target.text(), "A");
     assert_eq!(source.text(), "AB");
     assert_eq!(source.view(1).mode(), "insert");
     source.input_text(1, "C").unwrap();
-    source.execute_command(1, "text.escape").unwrap();
-    target.execute_command(1, "text.repeat-insert").unwrap();
+    source.execute_command(1, "escape").unwrap();
+    target.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(target.text(), "ABC");
 }
 
 #[test]
 fn readonly_discards_the_unfinished_insertion_but_preserves_repeat_history() {
     let mut buffer = TextBuffer::new("");
-    buffer.execute_command(1, "text.insert").unwrap();
+    buffer.execute_command(1, "insert").unwrap();
     buffer.input_text(1, "A").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
-    buffer.execute_command(1, "text.append").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
+    buffer.execute_command(1, "append").unwrap();
     buffer.input_text(1, "B").unwrap();
     buffer.set_readonly(true);
     assert_eq!(buffer.text(), "AB");
@@ -1262,9 +1251,9 @@ fn readonly_discards_the_unfinished_insertion_but_preserves_repeat_history() {
     ));
 
     buffer.set_readonly(false);
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "A");
-    buffer.execute_command(1, "text.repeat-insert").unwrap();
+    buffer.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(buffer.text(), "AA");
 }
 
@@ -1273,15 +1262,15 @@ fn readonly_discards_unfinished_insertions_in_all_views() {
     let history = InsertHistory::default();
     let mut completed = TextBuffer::new("");
     completed.set_insert_history(history.clone());
-    completed.execute_command(1, "text.insert").unwrap();
+    completed.execute_command(1, "insert").unwrap();
     completed.input_text(1, "A").unwrap();
-    completed.execute_command(1, "text.escape").unwrap();
+    completed.execute_command(1, "escape").unwrap();
 
     let mut buffer = TextBuffer::new("");
     buffer.set_insert_history(history);
-    buffer.execute_command(1, "text.insert").unwrap();
+    buffer.execute_command(1, "insert").unwrap();
     buffer.input_text(1, "B").unwrap();
-    buffer.execute_command(2, "text.insert").unwrap();
+    buffer.execute_command(2, "insert").unwrap();
     buffer.input_text(2, "C").unwrap();
     buffer.set_readonly(true);
     assert_eq!(buffer.text(), "CB");
@@ -1293,58 +1282,53 @@ fn readonly_discards_unfinished_insertions_in_all_views() {
         ));
     }
     buffer.set_readonly(false);
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "B");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "");
-    buffer.execute_command(1, "text.repeat-insert").unwrap();
+    buffer.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(buffer.text(), "A");
 }
 
 #[test]
 fn insertions_in_different_views_have_separate_undo_transactions() {
     let mut buffer = TextBuffer::new("");
-    buffer.execute_command(1, "text.insert").unwrap();
+    buffer.execute_command(1, "insert").unwrap();
     buffer.input_text(1, "A").unwrap();
-    buffer.execute_command(2, "text.insert").unwrap();
+    buffer.execute_command(2, "insert").unwrap();
     buffer.input_text(2, "B").unwrap();
     buffer.remove_view(2);
     buffer.input_text(1, "C").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
     assert_eq!(buffer.text(), "BAC");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "BA");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "A");
-    buffer.execute_command(1, "text.undo").unwrap();
+    buffer.execute_command(1, "undo").unwrap();
     assert_eq!(buffer.text(), "");
 }
 
 #[test]
 fn repeat_insert_rejects_reentry_without_corrupting_the_recording() {
     let mut buffer = TextBuffer::new("");
-    buffer.execute_command(1, "text.insert").unwrap();
+    buffer.execute_command(1, "insert").unwrap();
     buffer.input_text(1, "A").unwrap();
-    assert!(buffer.execute_command(1, "text.repeat-insert").is_err());
+    assert!(buffer.execute_command(1, "repeat-insert").is_err());
     buffer.input_text(1, "B").unwrap();
-    buffer.execute_command(1, "text.escape").unwrap();
-    buffer.execute_command(1, "text.repeat-insert").unwrap();
+    buffer.execute_command(1, "escape").unwrap();
+    buffer.execute_command(1, "repeat-insert").unwrap();
     assert_eq!(buffer.text(), "AABB");
     buffer.set_readonly(true);
-    assert!(
-        !buffer
-            .execute_command(1, "text.repeat-insert")
-            .unwrap()
-            .changed
-    );
+    assert!(!buffer.execute_command(1, "repeat-insert").unwrap().changed);
     assert_eq!(buffer.text(), "AABB");
 }
 
 #[test]
 fn selection_pattern_previews_always_start_from_the_original_selection() {
     let mut buffer = TextBuffer::new("red blue red");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.select-regex").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "select-regex").unwrap();
     buffer
         .preview_prompt(1, TextPromptKind::Select, "red")
         .unwrap();
@@ -1370,9 +1354,9 @@ fn selection_pattern_previews_always_start_from_the_original_selection() {
 #[test]
 fn cancelling_selection_patterns_restores_the_original_selection_and_mode() {
     let mut buffer = TextBuffer::new("red blue red");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.select-mode").unwrap();
-    buffer.execute_command(1, "text.select-regex").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "select-mode").unwrap();
+    buffer.execute_command(1, "select-regex").unwrap();
     buffer.input_text(1, "r").unwrap();
     assert_eq!(buffer.view(1).selection_count(), 2);
     buffer.input_text(1, "Esc").unwrap();
@@ -1384,8 +1368,8 @@ fn cancelling_selection_patterns_restores_the_original_selection_and_mode() {
 #[test]
 fn invalid_or_unmatched_selection_patterns_keep_the_original_selection() {
     let mut buffer = TextBuffer::new("red blue red");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.select-regex").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "select-regex").unwrap();
     for pattern in ["[", "missing", ""] {
         buffer
             .preview_prompt(1, TextPromptKind::Select, "red")
@@ -1413,9 +1397,9 @@ fn invalid_or_unmatched_selection_patterns_keep_the_original_selection() {
 #[test]
 fn selection_patterns_use_document_boundaries_instead_of_selection_boundaries() {
     let mut buffer = TextBuffer::new("prefix\nalpha\nsuffix");
-    buffer.execute_command(1, "text.move-down").unwrap();
-    buffer.execute_command(1, "text.select-lines").unwrap();
-    buffer.execute_command(1, "text.select-regex").unwrap();
+    buffer.execute_command(1, "move-down").unwrap();
+    buffer.execute_command(1, "select-lines").unwrap();
+    buffer.execute_command(1, "select-regex").unwrap();
     buffer
         .submit_prompt(1, TextPromptKind::Select, "^|$")
         .unwrap();
@@ -1425,9 +1409,9 @@ fn selection_patterns_use_document_boundaries_instead_of_selection_boundaries() 
     );
 
     let mut buffer = TextBuffer::new("foobar");
-    buffer.execute_command(1, "text.count-3").unwrap();
-    buffer.execute_command(1, "text.move-right").unwrap();
-    buffer.execute_command(1, "text.select-regex").unwrap();
+    buffer.execute_command(1, "count-3").unwrap();
+    buffer.execute_command(1, "move-right").unwrap();
+    buffer.execute_command(1, "select-regex").unwrap();
     let error = buffer
         .submit_prompt(1, TextPromptKind::Select, r"\b")
         .unwrap_err();
@@ -1438,8 +1422,8 @@ fn selection_patterns_use_document_boundaries_instead_of_selection_boundaries() 
 #[test]
 fn selection_patterns_follow_helix_smart_case_and_crlf_line_anchors() {
     let mut buffer = TextBuffer::new("Alpha\r\nalpha\r\n");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.select-regex").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "select-regex").unwrap();
     buffer
         .preview_prompt(1, TextPromptKind::Select, "^alpha$")
         .unwrap();
@@ -1456,8 +1440,8 @@ fn selection_patterns_follow_helix_smart_case_and_crlf_line_anchors() {
 #[test]
 fn splitting_patterns_preserve_empty_fragments_as_block_cursors() {
     let mut buffer = TextBuffer::new(",a,,b,");
-    buffer.execute_command(1, "text.select-all").unwrap();
-    buffer.execute_command(1, "text.split-regex").unwrap();
+    buffer.execute_command(1, "select-all").unwrap();
+    buffer.execute_command(1, "split-regex").unwrap();
     buffer
         .preview_prompt(1, TextPromptKind::Split, "a")
         .unwrap();
@@ -1477,10 +1461,10 @@ fn splitting_patterns_preserve_empty_fragments_as_block_cursors() {
 fn word_jump_labels_choose_nearby_words_in_both_directions() {
     let mut buffer = TextBuffer::new("alpha beta gamma");
     buffer
-        .execute_command(1, "text.move-word-start-forward")
+        .execute_command(1, "move-word-start-forward")
         .unwrap();
     buffer.render(1, 40, 2, true);
-    buffer.execute_command(1, "text.goto-word").unwrap();
+    buffer.execute_command(1, "goto-word").unwrap();
     let rendered = buffer.render(1, 40, 2, true);
     assert_eq!(rendered_text(&rendered), "abpha aata acmma");
     assert!(
@@ -1506,7 +1490,7 @@ fn word_jump_skips_hidden_source_lines_in_a_projected_view() {
     let mut buffer = TextBuffer::new("alpha\nhidden\nomega");
     buffer.goto_line(1, 1);
     buffer.render_projected(1, 40, vec![0..1, 2..3], true, None);
-    buffer.execute_command(1, "text.goto-word").unwrap();
+    buffer.execute_command(1, "goto-word").unwrap();
     let rendered = buffer.render_projected(1, 40, vec![0..1, 2..3], true, None);
     assert_eq!(rendered_text(&rendered), "abpha\naaega");
 
@@ -1520,11 +1504,11 @@ fn word_jump_skips_hidden_source_lines_in_a_projected_view() {
 fn word_jumps_extend_the_primary_selection_in_select_mode() {
     let mut buffer = TextBuffer::new("alpha beta gamma");
     buffer
-        .execute_command(1, "text.move-word-start-forward")
+        .execute_command(1, "move-word-start-forward")
         .unwrap();
-    buffer.execute_command(1, "text.select-mode").unwrap();
+    buffer.execute_command(1, "select-mode").unwrap();
     buffer.render(1, 40, 2, true);
-    buffer.execute_command(1, "text.goto-word").unwrap();
+    buffer.execute_command(1, "goto-word").unwrap();
     buffer.input_text(1, "a").unwrap();
     buffer.input_text(1, "c").unwrap();
     assert_eq!(buffer.views[&1].selection.ranges(), &[Range::new(0, 16)]);
@@ -1536,7 +1520,7 @@ fn word_jump_cancellation_restores_text_without_moving_the_selection() {
     for keys in [["Esc", ""], ["z", ""], ["a", "z"], ["a", "Esc"]] {
         let mut buffer = TextBuffer::new("alpha beta");
         buffer.render(1, 40, 2, true);
-        buffer.execute_command(1, "text.goto-word").unwrap();
+        buffer.execute_command(1, "goto-word").unwrap();
         for key in keys.into_iter().filter(|key| !key.is_empty()) {
             buffer.input_text(1, key).unwrap();
         }
@@ -1552,7 +1536,7 @@ fn word_jump_labels_only_cover_visible_words_with_multiple_graphemes() {
     buffer.render(1, 40, 1, true);
     buffer.scroll_view(1, 0, 1);
     buffer.render(1, 40, 1, true);
-    buffer.execute_command(1, "text.goto-word").unwrap();
+    buffer.execute_command(1, "goto-word").unwrap();
     assert_eq!(
         rendered_text(&buffer.render(1, 40, 1, true)),
         "aata a == ab"
@@ -2096,9 +2080,7 @@ fn syntax_object_motions_apply_the_count_to_each_selection_and_extend_in_select_
         )
         .unwrap();
     buffer.push_command_count(1, 2);
-    let effect = buffer
-        .execute_command(1, "text.goto-next-function")
-        .unwrap();
+    let effect = buffer.execute_command(1, "goto-next-function").unwrap();
     assert_eq!(effect.message, None);
     assert_eq!(buffer.view(1).command_count().value(), None);
     let selection = buffer.view(1).selection();
@@ -2111,18 +2093,14 @@ fn syntax_object_motions_apply_the_count_to_each_selection_and_extend_in_select_
     buffer.goto_line(1, 8);
     buffer.execute(1, TextCommand::SelectMode).unwrap();
     let anchor = buffer.view(1).selection().primary().anchor;
-    buffer
-        .execute_command(1, "text.goto-previous-function")
-        .unwrap();
+    buffer.execute_command(1, "goto-previous-function").unwrap();
     assert_eq!(
         buffer.view(1).selection().primary(),
         Range::new(anchor, source.find("fn four()").unwrap())
     );
 
     let selection = buffer.view(1).selection().clone();
-    let effect = buffer
-        .execute_command(1, "text.goto-next-xml-element")
-        .unwrap();
+    let effect = buffer.execute_command(1, "goto-next-xml-element").unwrap();
     assert_eq!(effect.message, None);
     assert_eq!(buffer.view(1).selection(), &selection);
 }
@@ -2143,9 +2121,7 @@ fn missing_runtime_keeps_text_editable() {
         );
         assert!(buffer.syntax_error().is_some());
         assert!(buffer.outline().is_empty());
-        let effect = buffer
-            .execute_command(1, "text.goto-next-function")
-            .unwrap();
+        let effect = buffer.execute_command(1, "goto-next-function").unwrap();
         assert!(
             effect
                 .message
@@ -2202,7 +2178,7 @@ fn zero_width_graphemes_keep_following_text_aligned_with_mouse_selection() {
     assert_eq!(frame.hit_positions[0], [0, 1, 2]);
 
     buffer.select_at(1, frame.hit_positions[0][2], false);
-    buffer.execute_command(1, "text.delete").unwrap();
+    buffer.execute_command(1, "delete").unwrap();
 
     assert_eq!(buffer.text(), "a\u{200b}");
 }
@@ -2271,7 +2247,7 @@ fn counted_half_pages_extend_text_selections_and_scroll_the_viewport() {
 #[test]
 fn search_previews_and_submission_use_the_original_selection() {
     let mut buffer = TextBuffer::new("red blue red blue");
-    buffer.execute_command(1, "text.search-forward").unwrap();
+    buffer.execute_command(1, "search-forward").unwrap();
     buffer
         .preview_prompt(1, TextPromptKind::SearchForward, "blue")
         .unwrap();
@@ -2293,7 +2269,7 @@ fn searches_follow_smart_case_and_crlf_line_anchors() {
         ("^Alpha$", Range::new(15, 20)),
     ] {
         let mut buffer = TextBuffer::new("prefix\r\nALPHA\r\nAlpha\r\nalpha\r\n");
-        buffer.execute_command(1, "text.search-forward").unwrap();
+        buffer.execute_command(1, "search-forward").unwrap();
         buffer
             .submit_prompt(1, TextPromptKind::SearchForward, pattern)
             .unwrap();
@@ -2320,9 +2296,9 @@ fn searches_start_outside_the_primary_range_and_preserve_its_direction() {
         buffer.views.get_mut(&1).unwrap().selection =
             Selection::single(selection.anchor, selection.head);
         let command = if prompt == TextPromptKind::SearchForward {
-            "text.search-forward"
+            "search-forward"
         } else {
-            "text.search-backward"
+            "search-backward"
         };
         buffer.execute_command(1, command).unwrap();
         buffer.submit_prompt(1, prompt, "blue").unwrap();
@@ -2338,7 +2314,7 @@ fn ordinary_searches_preserve_secondary_selections() {
         SmallVec::from_vec(vec![Range::new(0, 3), Range::new(9, 12)]),
         0,
     );
-    buffer.execute_command(1, "text.search-forward").unwrap();
+    buffer.execute_command(1, "search-forward").unwrap();
     buffer
         .submit_prompt(1, TextPromptKind::SearchForward, "blue")
         .unwrap();
@@ -2353,8 +2329,8 @@ fn select_mode_adds_the_prompt_match_and_repeated_searches_move_only_the_primary
     let mut buffer = TextBuffer::new("red blue red blue");
     buffer.ensure_view(1);
     buffer.views.get_mut(&1).unwrap().selection = Selection::single(0, 3);
-    buffer.execute_command(1, "text.select-mode").unwrap();
-    buffer.execute_command(1, "text.search-forward").unwrap();
+    buffer.execute_command(1, "select-mode").unwrap();
+    buffer.execute_command(1, "search-forward").unwrap();
     buffer
         .preview_prompt(1, TextPromptKind::SearchForward, "blue")
         .unwrap();
@@ -2365,12 +2341,12 @@ fn select_mode_adds_the_prompt_match_and_repeated_searches_move_only_the_primary
         buffer.views[&1].selection.ranges(),
         &[Range::new(0, 3), Range::new(4, 8)]
     );
-    buffer.execute_command(1, "text.search-next").unwrap();
+    buffer.execute_command(1, "search-next").unwrap();
     assert_eq!(
         buffer.views[&1].selection.ranges(),
         &[Range::new(0, 3), Range::new(13, 17)]
     );
-    buffer.execute_command(1, "text.search-previous").unwrap();
+    buffer.execute_command(1, "search-previous").unwrap();
     assert_eq!(
         buffer.views[&1].selection.ranges(),
         &[Range::new(0, 3), Range::new(4, 8)]
@@ -2380,10 +2356,10 @@ fn select_mode_adds_the_prompt_match_and_repeated_searches_move_only_the_primary
 #[test]
 fn cancelling_a_search_restores_the_selection_mode_and_viewport() {
     let mut buffer = TextBuffer::new(&format!("{}target\n", "line\n".repeat(80)));
-    buffer.execute_command(1, "text.select-mode").unwrap();
+    buffer.execute_command(1, "select-mode").unwrap();
     buffer.render(1, 20, 4, true);
     let original = buffer.views[&1].clone();
-    buffer.execute_command(1, "text.search-forward").unwrap();
+    buffer.execute_command(1, "search-forward").unwrap();
     buffer
         .preview_prompt(1, TextPromptKind::SearchForward, "target")
         .unwrap();

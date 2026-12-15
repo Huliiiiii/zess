@@ -2226,7 +2226,7 @@ impl Workbench {
             .and_then(Value::as_str)
             .unwrap_or("");
         match name {
-            "text.goto-file" => {
+            "goto-file" => {
                 let source = self.active_pane().context("no active document pane")?;
                 let (source_path, references) = if let Some((text, _)) = self.active_git_baseline()
                 {

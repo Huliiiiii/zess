@@ -3429,7 +3429,7 @@ impl Session {
             .get_mut(&buffer)
             .and_then(Buffer::text)
             .unwrap()
-            .execute_command(child, "text.insert")?;
+            .execute_command(child, "insert")?;
         Ok(())
     }
 

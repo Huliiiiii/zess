@@ -978,29 +978,29 @@ impl Workbench {
             "preview.return" => {
                 self.close_git_comparison(pane);
             }
-            "text.move-down" | "text.move-up"
-                if project.move_across_sections(name == "text.move-down", &mut self.documents) =>
+            "move-down" | "move-up"
+                if project.move_across_sections(name == "move-down", &mut self.documents) =>
             {
                 self.sync_git_project_sidebar();
                 self.activate_git_project();
                 self.read_git_project(ProjectRead::Active);
             }
-            "text.move-down" | "text.move-up" if project.active_unavailable() => {}
-            "text.move-down" | "text.move-up" => {
+            "move-down" | "move-up" if project.active_unavailable() => {}
+            "move-down" | "move-up" => {
                 let Some(editor) = project
                     .active_editor_mut()
                     .filter(|editor| editor.pane == pane)
                 else {
                     anyhow::bail!("wait for the Git comparison to finish");
                 };
-                return editor.move_across_folds(&mut self.documents, name == "text.move-down");
+                return editor.move_across_folds(&mut self.documents, name == "move-down");
             }
-            "text.escape"
+            "escape"
                 if project
                     .active_editor()
                     .is_none_or(|editor| self.documents.text(editor.pane.buffer_id).is_none()) => {}
-            "text.page-half-down" | "text.page-half-up"
-                if project.half_page(name == "text.page-half-down", &mut self.documents) =>
+            "page-half-down" | "page-half-up"
+                if project.half_page(name == "page-half-down", &mut self.documents) =>
             {
                 self.sync_git_project_sidebar();
                 self.activate_git_project();

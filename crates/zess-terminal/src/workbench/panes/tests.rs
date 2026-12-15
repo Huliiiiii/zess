@@ -822,7 +822,7 @@ fn closing_a_split_releases_its_selections_in_every_visited_buffer() {
         .unwrap();
     let mut effects = Vec::new();
     workbench
-        .native("text.move-right", Value::Null, &state, &mut effects)
+        .native("move-right", Value::Null, &state, &mut effects)
         .unwrap();
     workbench
         .native("vsplit", Value::Null, &state, &mut effects)
@@ -876,7 +876,7 @@ fn open_document(state: &SessionSnapshot) -> Workbench {
 fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
     let state = state();
     let mut registry = Registry::<()>::default();
-    for command in ["text.insert", "buffer-next", "quit"] {
+    for command in ["insert", "buffer-next", "quit"] {
         registry.register_action(
             command,
             command,
@@ -888,7 +888,7 @@ fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
     workbench.set_catalog(registry.binding_catalog());
     let mut effects = Vec::new();
     workbench
-        .command("text.insert".into(), Value::Null, &state, &mut effects)
+        .command("insert".into(), Value::Null, &state, &mut effects)
         .unwrap();
     workbench.paste("edit", &state).unwrap();
     workbench
@@ -913,7 +913,7 @@ fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
 fn interrupting_a_counted_command_clears_its_count_and_register() {
     let mut registry = Registry::<()>::default();
     for command in [
-        "text.move-right",
+        "move-right",
         "command-prompt",
         "prompt.cancel",
         "vsplit",
@@ -926,7 +926,7 @@ fn interrupting_a_counted_command_clears_its_count_and_register() {
             CommandImplementation::Native,
         );
     }
-    registry.binding("text", "select", &["l"], "text.move-right");
+    registry.binding("text", "select", &["l"], "move-right");
     registry.binding("global", "select", &[":"], "command-prompt");
     registry.binding("global", "prompt", &["Esc"], "prompt.cancel");
     registry.binding("global", "select", &["C-w", "v"], "vsplit");
@@ -943,10 +943,10 @@ fn interrupting_a_counted_command_clears_its_count_and_register() {
         workbench.set_catalog(registry.binding_catalog());
         let mut effects = Vec::new();
         workbench
-            .native("text.select-mode", Value::Null, &state, &mut effects)
+            .native("select-mode", Value::Null, &state, &mut effects)
             .unwrap();
         workbench
-            .native("text.select-register", Value::Null, &state, &mut effects)
+            .native("select-register", Value::Null, &state, &mut effects)
             .unwrap();
         for key in ["+", "2", "0"] {
             workbench.key(key, &state, 80).unwrap();
@@ -1026,7 +1026,7 @@ fn write_quit_keeps_its_pane_open_with_later_local_edits() {
         "focus-next",
         "buffer-next",
         "write-quit",
-        "text.insert",
+        "insert",
     ] {
         registry.register_action(
             command,
@@ -1071,7 +1071,7 @@ fn write_quit_keeps_its_pane_open_with_later_local_edits() {
         };
 
         workbench
-            .command("text.insert".into(), Value::Null, &state, &mut effects)
+            .command("insert".into(), Value::Null, &state, &mut effects)
             .unwrap();
         workbench.paste("Y", &state).unwrap();
         workbench
@@ -1228,7 +1228,7 @@ fn write_quit_closes_its_pane_after_earlier_saves_fail(tc: TestCase) {
 fn clipboard_command(workbench: &mut Workbench, command: &str, state: &SessionSnapshot) -> u64 {
     let mut effects = Vec::new();
     workbench
-        .native("text.select-register", Value::Null, state, &mut effects)
+        .native("select-register", Value::Null, state, &mut effects)
         .unwrap();
     workbench.key("+", state, 80).unwrap();
     workbench
@@ -1244,7 +1244,7 @@ fn clipboard_command(workbench: &mut Workbench, command: &str, state: &SessionSn
 fn a_clipboard_reply_after_the_document_closes_leaves_the_replacement_untouched() {
     let mut state = state();
     let mut workbench = open_document(&state);
-    let id = clipboard_command(&mut workbench, "text.paste-after", &state);
+    let id = clipboard_command(&mut workbench, "paste-after", &state);
     state.buffers.retain(|buffer| buffer.id != 7);
     state.workspace.current = Some(8);
     state.workspace.buffers = vec![8];
@@ -1281,7 +1281,7 @@ fn closing_the_document_dismisses_its_search_prompt() {
         let mut workbench = open_document(&state);
         workbench.set_catalog(registry.binding_catalog());
         workbench
-            .native("text.search-forward", Value::Null, &state, &mut Vec::new())
+            .native("search-forward", Value::Null, &state, &mut Vec::new())
             .unwrap();
         assert!(workbench.editor.prompt_active());
         if suspended {
@@ -1321,7 +1321,7 @@ fn clipboard_search_only_moves_the_selection_in_the_preview_that_requested_it() 
         update
     };
     workbench.apply_resource(preview("first"), &state).unwrap();
-    let id = clipboard_command(&mut workbench, "text.search-next", &state);
+    let id = clipboard_command(&mut workbench, "search-next", &state);
     workbench.apply_resource(preview("second"), &state).unwrap();
     let selection = workbench.pages.event_selection().unwrap();
     workbench
@@ -1329,7 +1329,7 @@ fn clipboard_search_only_moves_the_selection_in_the_preview_that_requested_it() 
         .unwrap();
     assert_eq!(workbench.pages.event_selection().unwrap(), selection);
 
-    let id = clipboard_command(&mut workbench, "text.search-next", &state);
+    let id = clipboard_command(&mut workbench, "search-next", &state);
     workbench.apply_resource(preview("second"), &state).unwrap();
     workbench
         .paste_clipboard(id, Ok("c".into()), &state)
@@ -1341,7 +1341,7 @@ fn clipboard_search_only_moves_the_selection_in_the_preview_that_requested_it() 
 fn an_invalid_clipboard_search_pattern_reports_an_editing_error() {
     let state = state();
     let mut workbench = open_document(&state);
-    let id = clipboard_command(&mut workbench, "text.search-next", &state);
+    let id = clipboard_command(&mut workbench, "search-next", &state);
     let effects = workbench
         .paste_clipboard(id, Ok("[".into()), &state)
         .unwrap();
@@ -1362,7 +1362,7 @@ fn edits_to_a_closed_buffer_can_be_copied_before_discarding_them() {
     workbench.synchronize(&state);
     workbench.apply_document(snapshot(7, "猫"), &state).unwrap();
     workbench
-        .native("text.append", Value::Null, &state, &mut Vec::new())
+        .native("append", Value::Null, &state, &mut Vec::new())
         .unwrap();
     workbench.paste("犬", &state).unwrap();
     workbench
@@ -1410,7 +1410,7 @@ fn edits_to_a_closed_buffer_can_be_copied_before_discarding_them() {
         .unwrap();
     assert!(workbench.detach_synchronized());
     workbench
-        .native("text.paste-after", Value::Null, &state, &mut effects)
+        .native("paste-after", Value::Null, &state, &mut effects)
         .unwrap();
     assert_eq!(workbench.documents.text(8).unwrap().text(), "猫犬");
 }
