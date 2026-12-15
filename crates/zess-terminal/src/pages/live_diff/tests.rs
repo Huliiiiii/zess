@@ -112,6 +112,88 @@ fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_di
 }
 
 #[test]
+fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_changes() {
+    let (mut editor, mut documents) = legacy_preview_with_matching_context();
+    let pane = editor.pane;
+    documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.replace_line_range(pane.view_id, 1..2, "    context 02\n".into())
+        })
+        .unwrap();
+    let wait = |editor: &mut Editor, documents: &Documents| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !editor.section_layout_ready(documents) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Git comparison did not finish"
+            );
+            editor.poll_section(documents);
+            std::thread::yield_now();
+        }
+    };
+    let render = |editor: &mut Editor, documents: &mut Documents| {
+        let mut frame = Frame {
+            width: 48,
+            height: 3,
+            rows: vec![FrameRow::default(); 3],
+            ..Frame::default()
+        };
+        let viewport = SectionViewport {
+            body: PreviewArea {
+                x: 0,
+                y: 0,
+                width: 48,
+                height: 3,
+            },
+            first_display_row: 0,
+            layout: Layout::Unified,
+        };
+        editor.render_section(&mut frame, documents, viewport, false, None);
+        frame.rows
+    };
+    wait(&mut editor, &documents);
+    let before = render(&mut editor, &mut documents);
+    assert!(
+        before[1]
+            .spans
+            .iter()
+            .any(|span| span.text == "new" && span.style == "diff.added")
+    );
+    assert!(before[2].spans.iter().any(|span| span.text == "→"));
+
+    let Source::Worktree(index) = &editor.source else {
+        panic!("the preview should compare the worktree to the index");
+    };
+    editor.set_baseline(IndexSnapshot {
+        index: index.clone(),
+        text: documents.text(pane.buffer_id).unwrap().text(),
+    });
+    assert_eq!(render(&mut editor, &mut documents), before);
+
+    documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.replace_line_range(pane.view_id, 0..1, "new longer opening\n".into())
+        })
+        .unwrap();
+    let edited = render(&mut editor, &mut documents);
+    assert!(
+        !edited[1]
+            .spans
+            .iter()
+            .any(|span| span.text == "new" && span.style == "diff.added")
+    );
+    wait(&mut editor, &documents);
+    let refreshed = render(&mut editor, &mut documents);
+    assert!(
+        refreshed[1]
+            .spans
+            .iter()
+            .any(|span| span.text.trim() == "longer" && span.style == "diff.added")
+    );
+    assert!(!refreshed[2].spans.iter().any(|span| span.text == "→"));
+}
+
+#[test]
 fn resizing_the_git_preview_keeps_both_sides_at_the_same_comparison_line() {
     let (mut editor, mut documents) = legacy_preview_with_matching_context();
     for (width, height) in [(82, 24), (124, 40)] {

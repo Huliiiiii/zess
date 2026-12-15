@@ -990,11 +990,14 @@ impl Editor {
         self.index.text()
     }
 
+    fn comparison_matches_document(&self, documents: &Documents) -> bool {
+        documents
+            .text(self.pane.buffer_id)
+            .is_some_and(|document| self.compared_document == Some(ComparedDocument::new(document)))
+    }
+
     pub(crate) fn section_layout_ready(&self, documents: &Documents) -> bool {
-        self.pending_baseline.is_none()
-            && documents.text(self.pane.buffer_id).is_some_and(|document| {
-                self.compared_document == Some(ComparedDocument::new(document))
-            })
+        self.pending_baseline.is_none() && self.comparison_matches_document(documents)
     }
 
     pub(crate) fn section_geometry_available(&self, documents: &Documents) -> bool {
@@ -1562,7 +1565,7 @@ impl Editor {
         };
         let (old_area, current_area) = viewport.source_areas();
         let split = matches!(viewport.layout, Layout::Split);
-        let comparison_ready = self.section_layout_ready(documents);
+        let comparison_ready = self.comparison_matches_document(documents);
         let geometry_available = self.can_render_comparison(current_lines);
         let changes = self.section_changes(documents);
         let old_lines = self.index.line_count();
