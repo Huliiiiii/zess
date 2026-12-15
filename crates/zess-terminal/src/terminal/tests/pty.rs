@@ -5,7 +5,39 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use crossterm::event::{KeyCode, KeyModifiers};
+
 use super::*;
+
+fn read_terminal_output(mut master: File) -> Vec<u8> {
+    let mut bytes = vec![];
+    let mut buffer = [0; 4096];
+    let mut enhanced = true;
+    let mut sent_keys = false;
+    loop {
+        let count = match master.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+            Err(error) => panic!("read PTY: {error}"),
+        };
+        for &byte in &buffer[..count] {
+            bytes.push(byte);
+            if bytes.ends_with(b"\x1b[?u\x1b[c") {
+                // Only the first terminal supports the keyboard protocol.
+                if enhanced {
+                    master.write_all(b"\x1b[?0u").unwrap();
+                    enhanced = false;
+                }
+                master.write_all(b"\x1b[?1;2c").unwrap();
+            } else if !sent_keys && bytes.ends_with(b"\x1b[>1u") {
+                master.write_all(b"\x1b[27u:\x1b[58;3u").unwrap();
+                sent_keys = true;
+            }
+        }
+    }
+    bytes
+}
 
 fn attributes(fd: i32) -> libc::termios {
     let mut attributes = unsafe { std::mem::zeroed() };
@@ -45,6 +77,17 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
         "terminal::tests::pty::terminal_lifetimes_preserve_the_callers_input_and_protocol_state";
     if std::env::var_os("ZESS_TERMINAL_PTY_TEST").is_some() {
         let mut terminal = CrosstermTerminal::enter().unwrap();
+        for (code, modifiers) in [
+            (KeyCode::Esc, KeyModifiers::NONE),
+            (KeyCode::Char(':'), KeyModifiers::NONE),
+            (KeyCode::Char(':'), KeyModifiers::ALT),
+        ] {
+            let event = terminal.poll_event(Duration::from_secs(2)).unwrap();
+            let Some(Event::Key(key)) = event else {
+                panic!("expected a key event, got {event:?}");
+            };
+            assert_eq!((key.code, key.modifiers), (code, modifiers));
+        }
         terminal.set_mouse_capture(true).unwrap();
         terminal.suspend().unwrap();
         assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
@@ -83,7 +126,7 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
         },
         0
     );
-    let mut master = unsafe { File::from_raw_fd(master) };
+    let master = unsafe { File::from_raw_fd(master) };
     let slave = unsafe { File::from_raw_fd(slave) };
     let original = attributes(slave.as_raw_fd());
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -103,19 +146,7 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
     }
     let mut child = command.spawn().unwrap();
     drop(command);
-    let output = std::thread::spawn(move || {
-        let mut bytes = vec![];
-        let mut buffer = [0; 4096];
-        loop {
-            match master.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => bytes.extend_from_slice(&buffer[..count]),
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
-                Err(error) => panic!("read PTY: {error}"),
-            }
-        }
-        bytes
-    });
+    let output = std::thread::spawn(move || read_terminal_output(master));
     let deadline = Instant::now() + Duration::from_secs(10);
     while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -156,5 +187,12 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
     assert_eq!(entered, output.matches("\x1b[?1049l").count());
     assert_eq!(output.matches("\x1b[?1004h").count(), 3);
     assert_eq!(output.matches("\x1b[?1004l").count(), 3);
-    assert!(!output.contains("\x1b[<u"));
+    assert_eq!(output.matches("\x1b[?u").count(), 2);
+    assert_eq!(output.matches("\x1b[>1u").count(), 2);
+    assert_eq!(output.matches("\x1b[<1u").count(), 2);
+    for screen in output.split("\x1b[?1049h").skip(1).take(2) {
+        let (screen, _) = screen.split_once("\x1b[?1049l").unwrap();
+        let (_, after_push) = screen.split_once("\x1b[>1u").unwrap();
+        assert!(after_push.contains("\x1b[<1u"));
+    }
 }

@@ -30,7 +30,7 @@ fn a_failed_focus_restore_still_releases_the_screen_and_paste_mode() {
         fail_next: false,
         bytes: vec![],
     };
-    screen.activate(&mut writer).unwrap();
+    screen.activate(&mut writer, true).unwrap();
     writer.bytes.clear();
     writer.fail_next = true;
     let error = screen.restore(&mut writer).unwrap_err();
@@ -40,6 +40,7 @@ fn a_failed_focus_restore_still_releases_the_screen_and_paste_mode() {
     );
     let output = String::from_utf8(writer.bytes.clone()).unwrap();
     assert!(output.contains("\x1b[?2004l"));
+    assert!(output.contains("\x1b[<1u"));
     assert!(output.contains("\x1b[?25h"));
     assert!(output.contains("\x1b[?1049l"));
     writer.bytes.clear();

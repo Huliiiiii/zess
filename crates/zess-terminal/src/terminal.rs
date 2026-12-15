@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll, Waker},
@@ -13,7 +13,8 @@ use crossterm::{
     cursor::{Hide, SetCursorStyle, Show},
     event::{
         DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event,
-        EventStream,
+        EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     style::{Attribute, ResetColor, SetAttribute},
@@ -92,12 +93,21 @@ struct ScreenState {
     alternate_screen: bool,
     bracketed_paste: bool,
     focus_reporting: bool,
+    restore_keyboard: Option<PopKeyboardEnhancementFlags>,
 }
 
 impl ScreenState {
-    fn activate(&mut self, writer: &mut impl Write) -> Result<()> {
+    fn activate(&mut self, writer: &mut impl Write, enhance_keyboard: bool) -> Result<()> {
         self.alternate_screen = true;
         execute!(writer, EnterAlternateScreen).context("enter terminal alternate screen")?;
+        if enhance_keyboard {
+            execute!(
+                writer,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .context("enable unambiguous Escape key reporting")?;
+            self.restore_keyboard = Some(PopKeyboardEnhancementFlags);
+        }
         self.bracketed_paste = true;
         execute!(writer, Hide, Clear(ClearType::All), EnableBracketedPaste)
             .context("initialize terminal screen")?;
@@ -126,14 +136,25 @@ impl ScreenState {
             Ok(())
         };
         let screen = if self.alternate_screen {
+            // The keyboard protocol stack belongs to the alternate screen.
+            let keyboard = if let Some(pop) = self.restore_keyboard {
+                let result = execute!(writer, pop);
+                if result.is_ok() {
+                    self.restore_keyboard = None;
+                }
+                result
+            } else {
+                Ok(())
+            };
             let style = execute!(writer, ResetColor, SetAttribute(Attribute::Reset));
             let shape = execute!(writer, SetCursorStyle::DefaultUserShape);
             let cursor = execute!(writer, Show);
             let leave = execute!(writer, LeaveAlternateScreen);
             if leave.is_ok() {
                 self.alternate_screen = false;
+                self.restore_keyboard = None;
             }
-            style.and(shape).and(cursor).and(leave)
+            keyboard.and(style).and(shape).and(cursor).and(leave)
         } else {
             Ok(())
         };
@@ -145,6 +166,7 @@ pub struct CrosstermTerminal {
     writer: io::Stdout,
     mode: NativeMode,
     screen: ScreenState,
+    supports_keyboard_enhancement: Option<bool>,
     mouse_capture: bool,
     suspended_mouse_capture: Option<bool>,
     events: Option<EventStream>,
@@ -157,6 +179,7 @@ impl CrosstermTerminal {
             writer: io::stdout(),
             mode: NativeMode::default(),
             screen: ScreenState::default(),
+            supports_keyboard_enhancement: None,
             mouse_capture: false,
             suspended_mouse_capture: None,
             events: None,
@@ -168,7 +191,11 @@ impl CrosstermTerminal {
 
     fn activate(&mut self) -> Result<()> {
         self.mode.enter().context("enable terminal input mode")?;
-        self.screen.activate(&mut self.writer)
+        // The query reads terminal replies and must precede the first event stream.
+        let enhance_keyboard = *self.supports_keyboard_enhancement.get_or_insert_with(|| {
+            self.writer.is_terminal() && terminal::supports_keyboard_enhancement().unwrap_or(false)
+        });
+        self.screen.activate(&mut self.writer, enhance_keyboard)
     }
 
     pub(super) fn restore(&mut self) -> Result<()> {
