@@ -1128,11 +1128,75 @@ impl ProjectDiff {
         position
     }
 
-    fn scroll(&mut self, delta: isize, documents: &Documents) {
+    // A cached layout remains usable during a refresh. An unavailable comparison
+    // has a known height of one header and one message row.
+    fn loaded_rows(&self, file: usize, documents: &Documents) -> Option<usize> {
+        let Some(editor) = self.editor(file) else {
+            return self.sections.contains_key(&self.key(file)?).then_some(2);
+        };
+        if !editor.section_geometry_available(documents) {
+            return None;
+        }
+        if let Some(path) = self.combined_path(file)
+            && !self.combined.contains_key(path)
+        {
+            let staged = self.files[file].staged.as_ref()?;
+            let cached = self.sections.get(&(DiffSide::Staged, staged.clone()))?;
+            if let Ok(staged) = &cached.content
+                && !staged.section_layout_ready(documents)
+            {
+                return None;
+            }
+        }
+        Some(1 + editor.section_len(documents, self.effective_layout()))
+    }
+
+    fn scroll(
+        &mut self,
+        direction: ScrollDirection,
+        distance: usize,
+        height: usize,
+        documents: &Documents,
+    ) {
         self.hunk_jump = None;
         if self.files.is_empty() {
             return;
         }
+        self.direction = direction;
+        let delta = match direction {
+            ScrollDirection::Up => {
+                let mut available = self.top.row;
+                for file in (0..self.top.file).rev() {
+                    if available >= distance {
+                        break;
+                    }
+                    let Some(rows) = self.loaded_rows(file, documents) else {
+                        break;
+                    };
+                    available += rows;
+                }
+                -isize::try_from(distance.min(available)).unwrap_or(isize::MAX)
+            }
+            ScrollDirection::Down => {
+                // Only the header and loading row may enter at the bottom.
+                let keep = height.saturating_sub(2);
+                let mut available = 0usize;
+                let mut row = self.top.row;
+                let mut step = distance;
+                for file in self.top.file..self.files.len() {
+                    let Some(rows) = self.loaded_rows(file, documents) else {
+                        step = available.saturating_sub(keep);
+                        break;
+                    };
+                    available += rows.saturating_sub(row);
+                    if available >= distance.saturating_add(keep) {
+                        break;
+                    }
+                    row = 0;
+                }
+                isize::try_from(step).unwrap_or(isize::MAX)
+            }
+        };
         let next = self.shifted(self.top, delta, documents);
         if !self.has_text_selection() && (next.file != self.top.file || self.active != next.file) {
             self.active = next.file;
@@ -1497,44 +1561,46 @@ impl ProjectDiff {
         if height == 0 {
             return None;
         }
-        let mut remaining = height;
+        let margin = height.div_ceil(2);
         let mut row = self.top.row;
+        let mut distance = 0;
+        let mut below = None;
         for file in self.top.file..self.files.len() {
+            if distance >= height && matches!(self.direction, ScrollDirection::Up) {
+                if distance - height <= margin {
+                    below = self.needed(file);
+                }
+                break;
+            }
             if let Some(target) = self.needed(file) {
                 return Some(target);
             }
-            if self
-                .editor(file)
-                .is_some_and(|editor| !editor.section_layout_ready(documents))
-            {
-                // Wait for the real layout before looking beyond this section.
-                return None;
+            distance += self.loaded_rows(file, documents)?.saturating_sub(row);
+            if distance >= 2 * height {
+                break;
             }
-            let rows = self.rows(file, documents).saturating_sub(row);
-            if remaining <= rows {
-                let margin = height.div_ceil(2);
-                let above = if self.top.row <= margin {
-                    self.top
-                        .file
-                        .checked_sub(1)
-                        .and_then(|file| self.needed(file))
-                } else {
-                    None
-                };
-                let below = if rows - remaining <= margin {
-                    self.needed(file + 1)
-                } else {
-                    None
-                };
-                return match self.direction {
-                    ScrollDirection::Up => above.or(below),
-                    ScrollDirection::Down => below.or(above),
-                };
-            }
-            remaining -= rows;
             row = 0;
         }
-        None
+
+        match self.direction {
+            ScrollDirection::Up => {
+                let mut distance = self.top.row;
+                for file in (0..self.top.file).rev() {
+                    if distance >= height {
+                        break;
+                    }
+                    if let Some(target) = self.needed(file) {
+                        return Some(target);
+                    }
+                    distance += self.loaded_rows(file, documents)?;
+                }
+                below
+            }
+            ScrollDirection::Down if self.top.row <= margin => {
+                self.needed(self.top.file.checked_sub(1)?)
+            }
+            ScrollDirection::Down => None,
+        }
     }
 
     pub(super) fn update_baseline(
@@ -1862,10 +1928,14 @@ impl ProjectDiff {
         let Some(area) = area else {
             return Ok(false);
         };
-        let distance = isize::try_from(scroll_lines).unwrap_or(isize::MAX);
+        let height = area.height.saturating_sub(1);
         match event.kind {
-            MouseKind::ScrollUp => self.scroll(-distance, documents),
-            MouseKind::ScrollDown => self.scroll(distance, documents),
+            MouseKind::ScrollUp => {
+                self.scroll(ScrollDirection::Up, scroll_lines, height, documents);
+            }
+            MouseKind::ScrollDown => {
+                self.scroll(ScrollDirection::Down, scroll_lines, height, documents);
+            }
             MouseKind::Press | MouseKind::DoubleClick if !self.files.is_empty() => {
                 self.hunk_jump = None;
                 self.clear_text_selection(documents)?;

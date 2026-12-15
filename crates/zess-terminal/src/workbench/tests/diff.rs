@@ -1314,29 +1314,11 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
 }
 
 #[test]
-fn project_diff_prefetches_only_adjacent_offscreen_files_in_scroll_order() {
-    let state = SessionSnapshot {
-        editor_options: zess_plugin::EditorOptions {
-            mouse: true,
-            scroll_lines: 4,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut workbench = Workbench {
-        panes: Some(DocumentPanes::new(1, 7)),
-        ..Default::default()
-    };
+fn project_diff_prefetches_past_cached_files_in_scroll_order() {
+    let (mut workbench, mut state) =
+        open_project_diff_for(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+    state.editor_options.scroll_lines = 4;
     workbench.set_terminal_focused(false);
-    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
-    publish_sidebar(
-        &mut workbench,
-        &state,
-        subscription,
-        generation,
-        DiffSide::Unstaged,
-        &["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"],
-    );
     comparison_reads(&workbench);
     command(&mut workbench, &state, "data.move-down");
     comparison_reads(&workbench);
@@ -1380,6 +1362,33 @@ fn project_diff_prefetches_only_adjacent_offscreen_files_in_scroll_order() {
         "below old\n",
         "below current\n",
     );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let reads = loop {
+        workbench.poll_git_comparison();
+        workbench.render(&state, 100, 12).unwrap();
+        let reads = comparison_reads(&workbench);
+        if !reads.is_empty() {
+            break reads;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Expected another comparison request after loading d.txt"
+        );
+        std::thread::yield_now();
+    };
+    let [next] = reads.try_into().unwrap();
+    assert_eq!(next.3.path, "e.txt");
+    publish_git_update(
+        &mut workbench,
+        &state,
+        next.0,
+        next.1,
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Unavailable(
+            GitComparisonUnavailable::Binary,
+        )),
+        Vec::new(),
+        None,
+    );
     workbench.render(&state, 100, 12).unwrap();
     let [above] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(above.3.path, "b.txt");
@@ -1421,7 +1430,7 @@ fn selecting_project_diff_files_reuses_or_supersedes_pending_prefetch() {
         &["a.txt", "b.txt", "c.txt"],
     );
     let [first] = comparison_reads(&workbench).try_into().unwrap();
-    let additions = "added line\n".repeat(10);
+    let additions = "added line\n".repeat(14);
     publish_project_file(
         &mut workbench,
         &state,
@@ -1496,6 +1505,127 @@ fn open_project_diff_for(files: &[&str]) -> (Workbench, SessionSnapshot) {
         files,
     );
     (workbench, state)
+}
+
+#[test]
+fn scrolling_down_keeps_loaded_rows_visible_until_the_next_diff_arrives() {
+    let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt", "gamma.txt"]);
+    state.editor_options.scroll_lines = 40;
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "original",
+        numbered_lines("alpha", 0..30).trim_end(),
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "original");
+    assert!(comparison_reads(&workbench).is_empty());
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "alpha 00",
+    );
+    let blocked = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&blocked, "alpha 29").1, 7);
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(beta.3.path, "beta.txt");
+    mouse(
+        &mut workbench,
+        &state,
+        &blocked,
+        MouseKind::ScrollDown,
+        "alpha 29",
+    );
+    let waiting = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&waiting, "alpha 29").1, 7);
+    assert!(comparison_reads(&workbench).is_empty());
+
+    publish_project_file(&mut workbench, &state, &beta, 8, "beta old", "beta new");
+    let ready = project_frame_with_deletion(&mut workbench, &state, "beta old");
+    assert_eq!(hit(&ready, "alpha 29").1, 7);
+    assert_eq!(hit(&ready, "beta old").1, 9);
+    state.editor_options.scroll_lines = 1;
+    mouse(
+        &mut workbench,
+        &state,
+        &ready,
+        MouseKind::ScrollDown,
+        "alpha 29",
+    );
+    let resumed = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&resumed, "beta new").1, 9);
+}
+
+#[test]
+fn scrolling_up_prefetches_the_previous_diff_and_stops_at_the_loaded_header() {
+    let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    workbench.set_terminal_focused(false);
+    comparison_reads(&workbench);
+    command(&mut workbench, &state, "data.move-down");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        7,
+        "beta old",
+        &numbered_lines("beta", 0..30),
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "beta old");
+    state.editor_options.scroll_lines = 8;
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "beta 00",
+    );
+    let down = workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+    workbench.set_terminal_focused(true);
+    state.editor_options.scroll_lines = 1;
+    mouse(
+        &mut workbench,
+        &state,
+        &down,
+        MouseKind::ScrollUp,
+        "beta 08",
+    );
+    let up = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&up, "beta 08").1, hit(&down, "beta 08").1 + 1);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(alpha.3.path, "alpha.txt");
+
+    state.editor_options.scroll_lines = 20;
+    mouse(&mut workbench, &state, &up, MouseKind::ScrollUp, "beta 08");
+    let blocked = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&blocked, "beta old").1, 1);
+    publish_git_update(
+        &mut workbench,
+        &state,
+        alpha.0,
+        alpha.1,
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Unavailable(
+            GitComparisonUnavailable::Binary,
+        )),
+        Vec::new(),
+        None,
+    );
+    let ready = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&ready, "beta old").1, 1);
+    mouse(
+        &mut workbench,
+        &state,
+        &ready,
+        MouseKind::ScrollUp,
+        "beta old",
+    );
+    let resumed = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&resumed, "beta old").1, 3);
 }
 
 #[test]
@@ -1883,7 +2013,8 @@ fn assert_fold_marker(workbench: &Workbench, frame: &Frame) -> u16 {
 fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_finishes() {
     use crate::workbench::git::CursorHunk;
 
-    let (mut workbench, state) = show_folded_project_diff();
+    let (mut workbench, mut state) = show_folded_project_diff();
+    state.editor_options.scroll_lines = 1;
     modal_diff_bindings(&mut workbench);
     let before = workbench.render(&state, 100, 12).unwrap();
     let fold = assert_fold_marker(&workbench, &before);
@@ -1902,6 +2033,23 @@ fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_fin
     assert_eq!(hit(&waiting, "#new opening").1, current);
     assert_eq!(assert_fold_marker(&workbench, &waiting), fold);
     assert!(workbench.git_cursor_hunk(&state).is_none());
+
+    mouse(
+        &mut workbench,
+        &state,
+        &waiting,
+        MouseKind::ScrollDown,
+        "#new opening",
+    );
+    let scrolled = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&scrolled, "#new opening").1 + 1, current);
+    mouse(
+        &mut workbench,
+        &state,
+        &scrolled,
+        MouseKind::ScrollUp,
+        "#new opening",
+    );
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -1922,6 +2070,29 @@ fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_fin
     assert_eq!(hit(&updated, "old opening").1, original);
     assert_eq!(hit(&updated, "#new opening").1, current);
     assert_eq!(assert_fold_marker(&workbench, &updated), fold);
+}
+
+#[test]
+fn scrolling_down_uses_the_visible_diff_while_a_refresh_is_pending() {
+    let (mut workbench, mut state) = show_folded_project_diff();
+    state.editor_options.scroll_lines = 1;
+    workbench.refresh_git_comparison();
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(refresh.3.path, "review.txt");
+
+    let before = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &before,
+        MouseKind::ScrollDown,
+        "old opening",
+    );
+    let after = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(
+        hit(&after, "old opening").1 + 1,
+        hit(&before, "old opening").1
+    );
 }
 
 #[test]

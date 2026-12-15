@@ -815,7 +815,7 @@ impl Editor {
             .is_some_and(|document| self.compared_document == Some(ComparedDocument::new(document)))
     }
 
-    fn section_geometry_available(&self, documents: &Documents) -> bool {
+    pub(crate) fn section_geometry_available(&self, documents: &Documents) -> bool {
         documents
             .line_count(self.pane.buffer_id)
             .is_some_and(|lines| self.can_render_comparison(lines))
