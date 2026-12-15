@@ -3,8 +3,8 @@ use zess_git::{DiffSide, DiffTarget};
 use zess_protocol::{
     document::DocumentChange,
     resource::{
-        GitComparisonOutcome, GitComparisonUnavailable, PageId, PageInput, PageSource,
-        ProjectSymbol, ResourceEvent, ResourceRequest, ResourceUpdate, ResourceUpdateKind,
+        GitComparisonOutcome, GitComparisonUnavailable, ProjectSymbol, ResourceEvent,
+        ResourceRequest, ResourceUpdate, ResourceUpdateKind,
     },
 };
 
@@ -37,21 +37,6 @@ fn scan(session: &mut Session, targets: &[(DiffSide, &str)]) -> ResourceUpdate {
         }
         assert!(Instant::now() < deadline, "symbol scan did not finish");
         thread::yield_now();
-    }
-}
-
-fn sidebar_input(generation: u64) -> PageInput {
-    PageInput {
-        generation,
-        selection: zess_plugin::ItemSelection::default(),
-        register: None,
-        mode: "normal".into(),
-        filter: None,
-        source_buffer: None,
-        width: 80,
-        active: true,
-        preview_width: 40,
-        preview_height: 24,
     }
 }
 
@@ -122,19 +107,7 @@ fn symbol_navigation_rejects_rows_from_before_a_live_disk_or_index_change() {
         git(&fixture, &["add", "symbol.rs"]);
         let mut session = fixture.session(std::slice::from_ref(&path));
         let buffer = session.workspace_document_at(&path).unwrap();
-        session.handle_resource(ResourceRequest::Subscribe {
-            subscription_id: 1,
-            page_id: PageId {
-                context_epoch: 0,
-                sequence: 1,
-            },
-            clone_from: None,
-            source: PageSource {
-                kind: "git-sidebar".into(),
-                argument: Value::Null,
-            },
-            input: sidebar_input(0),
-        });
+        subscribe_sidebar(&mut session);
         let side = if matches!(changed, Changed::Index) {
             DiffSide::Staged
         } else {

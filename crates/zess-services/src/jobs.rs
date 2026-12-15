@@ -168,6 +168,12 @@ impl JobScheduler {
                                     &task.cancellation,
                                     status_progress.as_ref(),
                                 );
+                                #[cfg(test)]
+                                if request.is_comparison()
+                                    && let Some(hook) = &workspace.read_hook
+                                {
+                                    hook(request.operation());
+                                }
                                 let _ = result.send(value);
                             }
                             TaskKind::Filesystem { path, result } => {

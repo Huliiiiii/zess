@@ -110,7 +110,10 @@ impl Session {
                     self.publish_git_comparison_outcome(
                         subscription,
                         generation,
-                        GitComparisonOutcome::Symbol { document, version },
+                        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Symbol {
+                            document,
+                            version,
+                        }),
                     );
                     continue;
                 }
@@ -122,7 +125,11 @@ impl Session {
             if document.comparison.is_temporary() {
                 let _ = self.close_page_document(document.buffer_id, false);
             }
-            self.publish_git_comparison_outcome(subscription, generation, outcome);
+            self.publish_git_comparison_outcome(
+                subscription,
+                generation,
+                ResourceUpdateKind::GitComparison(outcome),
+            );
         }
     }
 }

@@ -18,7 +18,8 @@ use zess_protocol::{
     bindings::BindingCommand,
     document::DocumentEvent,
     resource::{
-        FilterKind, PageCacheEntry, PageDocument, PageId, ResourceCacheInvalidation, ResourceUpdate,
+        FilterKind, PageCacheEntry, PageDocument, PageId, ResourceCacheInvalidation,
+        ResourceUpdate, ResourceUpdateKind,
     },
     workspace_view::{
         Axis, Direction, DocumentLayer, DocumentPane, DocumentPanes, DocumentViewState, PanePages,
@@ -1999,40 +2000,29 @@ impl Workbench {
         }
     }
 
-    pub(super) fn apply_resource(
+    fn apply_git_sidebar_update(
         &mut self,
         update: ResourceUpdate,
         state: &SessionSnapshot,
     ) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
-        if let zess_protocol::resource::ResourceUpdateKind::GitComparison(
-            zess_protocol::resource::GitComparisonOutcome::Document(document)
-            | zess_protocol::resource::GitComparisonOutcome::Symbol { document, .. },
-        ) = &update.kind
-            && document.comparison.is_temporary()
-        {
-            self.comparison_documents.insert(document.buffer_id);
-        }
         let subscription_id = update.subscription_id;
-        if self.git_gutter_subscription(subscription_id) {
-            let changes = self.apply_git_gutter_update(update, state);
-            if self.apply_git_worktree_changes(&changes) {
-                self.refresh_open_git_project(state);
+        match update.kind {
+            ResourceUpdateKind::ProjectComparison {
+                request_id,
+                outcome,
+            } => {
+                self.complete_project_comparison(request_id, outcome, &state.workspace_root);
             }
-            return Ok(effects);
-        }
-        if self.git_sidebar_subscription(subscription_id) {
-            let comparison_update = matches!(
-                update.kind,
-                zess_protocol::resource::ResourceUpdateKind::GitComparison(_)
-            );
-            let publication = self.git.as_mut().unwrap().pages.apply(update);
-            if comparison_update {
+            ResourceUpdateKind::GitComparison(_) => {
+                let publication = self.git.as_mut().unwrap().pages.apply(update);
                 let Some(outcome) = publication.git_comparison else {
                     return Ok(effects);
                 };
                 self.complete_git_comparison(outcome, state, &mut effects);
-            } else {
+            }
+            _ => {
+                let publication = self.git.as_mut().unwrap().pages.apply(update);
                 self.apply_git_worktree_changes(&publication.git_worktree_changes);
                 for request in publication.requests {
                     match request {
@@ -2060,8 +2050,33 @@ impl Workbench {
                 }
                 self.update_git_project(state);
             }
-            self.page_effects(state, &mut effects)?;
-            self.reconcile_text_prompt(state);
+        }
+        self.page_effects(state, &mut effects)?;
+        self.reconcile_text_prompt(state);
+        Ok(effects)
+    }
+
+    pub(super) fn apply_resource(
+        &mut self,
+        update: ResourceUpdate,
+        state: &SessionSnapshot,
+    ) -> Result<Vec<Effect>> {
+        let mut effects = Vec::new();
+        if let Some(buffer_id) = update.kind.temporary_comparison_document() {
+            self.comparison_documents.insert(buffer_id);
+        }
+        let subscription_id = update.subscription_id;
+        if self.git_sidebar_subscription(subscription_id) {
+            return self.apply_git_sidebar_update(update, state);
+        }
+        if matches!(update.kind, ResourceUpdateKind::ProjectComparison { .. }) {
+            return Ok(effects);
+        }
+        if self.git_gutter_subscription(subscription_id) {
+            let changes = self.apply_git_gutter_update(update, state);
+            if self.apply_git_worktree_changes(&changes) {
+                self.refresh_open_git_project(state);
+            }
             return Ok(effects);
         }
         let searching_diff = self.pages.subscription() == Some(subscription_id)

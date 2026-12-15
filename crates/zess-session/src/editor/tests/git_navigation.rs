@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use super::*;
+use zess_protocol::resource::{PageId, PageInput, PageSource, ResourceRequest};
 
 mod diff_rendering;
 mod file_actions;
@@ -11,6 +12,7 @@ mod multi_file_diff;
 mod page_return;
 mod patch_revision;
 mod preview_loading;
+mod project_comparisons;
 mod project_symbols;
 mod remote;
 mod staging;
@@ -18,6 +20,37 @@ mod temporary_navigation;
 mod toggle_view;
 mod totals;
 mod tree;
+
+fn sidebar_input(generation: u64) -> PageInput {
+    PageInput {
+        generation,
+        selection: zess_plugin::ItemSelection::default(),
+        register: None,
+        mode: "normal".into(),
+        filter: None,
+        source_buffer: None,
+        width: 80,
+        active: true,
+        preview_width: 40,
+        preview_height: 24,
+    }
+}
+
+fn subscribe_sidebar(session: &mut Session) {
+    session.handle_resource(ResourceRequest::Subscribe {
+        subscription_id: 1,
+        page_id: PageId {
+            context_epoch: 0,
+            sequence: 1,
+        },
+        clone_from: None,
+        source: PageSource {
+            kind: "git-sidebar".into(),
+            argument: Value::Null,
+        },
+        input: sidebar_input(0),
+    });
+}
 
 fn trailing_text(row: &DisplayRow) -> String {
     row.cells

@@ -1092,6 +1092,26 @@ impl Pages {
         self.update(ResourceEvent::OpenGitComparison { side, target });
     }
 
+    pub(crate) fn request_project_comparison(
+        &self,
+        subscription_id: u64,
+        request_id: u64,
+        side: zess_git::DiffSide,
+        target: zess_git::DiffTarget,
+    ) {
+        self.transport
+            .requests
+            .borrow_mut()
+            .push(ClientMessage::Resource {
+                request: ResourceRequest::ProjectComparison {
+                    subscription_id,
+                    request_id,
+                    side,
+                    target,
+                },
+            });
+    }
+
     pub(crate) fn open_git_symbol(
         &mut self,
         side: zess_git::DiffSide,

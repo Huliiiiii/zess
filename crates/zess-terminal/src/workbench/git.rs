@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome, GitComparisonUnavailable};
 use zess_ui::Frame;
@@ -28,10 +26,6 @@ enum ComparisonIntent {
     Open,
     Reconnect,
     Refresh,
-    Project {
-        revision: u64,
-        loading_deadline: Instant,
-    },
     Symbol {
         revision: u64,
         selected: SymbolSelection,
@@ -69,6 +63,7 @@ pub(super) struct Sidebar {
     visible: bool,
     focused: bool,
     query: ComparisonQuery,
+    next_project_request_id: u64,
     comparison: Option<DiffEditor>,
     project: Option<ProjectDiff>,
     project_requested: bool,
@@ -85,6 +80,7 @@ impl Sidebar {
             visible,
             focused: visible,
             query: ComparisonQuery::Idle,
+            next_project_request_id: 0,
             comparison: None,
             project: None,
             project_requested: visible,
@@ -211,6 +207,9 @@ impl Workbench {
     }
 
     pub(super) fn reading_git_worktree(&self, path: &str) -> bool {
+        if let Some(project) = self.git.as_ref().and_then(|git| git.project.as_ref()) {
+            return project.reading_worktree(path);
+        }
         matches!(
             self.git.as_ref().map(|git| &git.query),
             Some(ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request))
@@ -871,20 +870,6 @@ impl Workbench {
                 return;
             }
         };
-        if let ComparisonIntent::Project {
-            revision,
-            loading_deadline,
-        } = request.intent
-        {
-            self.finish_git_project_read(
-                request,
-                revision,
-                loading_deadline,
-                outcome,
-                &state.workspace_root,
-            );
-            return;
-        }
         if let ComparisonIntent::Symbol { revision, selected } = request.intent {
             self.receive_git_project_symbol(
                 request,

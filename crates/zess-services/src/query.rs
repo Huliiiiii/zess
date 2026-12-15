@@ -67,6 +67,15 @@ pub enum QueryRequest {
 }
 
 impl QueryRequest {
+    pub(crate) const fn is_comparison(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadComparisonFile { .. }
+                | Self::IndexDocument { .. }
+                | Self::StagedDocument { .. }
+        )
+    }
+
     /// Names the query in diagnostics. Subscriptions identify the source with `QueryWatch`.
     pub const fn operation(&self) -> &'static str {
         match self {
@@ -119,14 +128,14 @@ pub enum FileRead {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ComparisonFile {
     Missing,
     Binary,
     Text(helix_core::Rope),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum IndexDocument {
     Present(zess_git::ComparisonContent<zess_git::IndexSnapshot>),
     Deleted(zess_git::ComparisonContent<zess_git::IndexSnapshot>),

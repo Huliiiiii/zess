@@ -55,15 +55,15 @@ impl ProjectFile {
     }
 }
 
+struct PendingComparison {
+    key: ComparisonKey,
+    revision: u64,
+}
+
 struct CachedSection {
     revision: u64,
     loading_deadline: Instant,
     content: Result<DiffEditor, GitComparisonUnavailable>,
-}
-
-struct SectionLoading<'a> {
-    text: &'a str,
-    comparison: Option<(&'a DiffTarget, Instant)>,
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +158,7 @@ pub(super) struct ProjectDiff {
     files: Vec<ProjectFile>,
     explicit_comparison: Option<(String, DiffSide)>,
     sections: HashMap<ComparisonKey, CachedSection>,
+    pending: HashMap<u64, PendingComparison>,
     combined: HashMap<String, CombinedSection>,
     path_revisions: HashMap<String, u64>,
     pub(super) previous: Option<DocumentPane>,
@@ -187,6 +188,7 @@ impl ProjectDiff {
             files: Vec::new(),
             explicit_comparison: None,
             sections: HashMap::new(),
+            pending: HashMap::new(),
             combined: HashMap::new(),
             path_revisions: HashMap::new(),
             revision: 0,
@@ -533,18 +535,29 @@ impl ProjectDiff {
         changed
     }
 
+    pub(super) fn reading_worktree(&self, path: &str) -> bool {
+        self.pending
+            .values()
+            .any(|read| read.key.0 == DiffSide::Unstaged && read.key.1.path == path)
+    }
+
+    fn next_read(&self, file: usize) -> Option<ComparisonKey> {
+        self.needed(file)
+            .filter(|key| !self.pending.values().any(|read| &read.key == key))
+    }
+
     fn selection_read(&self) -> Option<ComparisonKey> {
         let selection = self
             .text_selection
             .as_ref()
             .filter(|selection| !selection.stale)?;
         if let Some((file, _)) = selection.pending_head
-            && let Some(target) = self.needed(file)
+            && let Some(target) = self.next_read(file)
         {
             return Some(target);
         }
         let (start, end) = selection.bounds();
-        (start.file..=end.file).find_map(|file| self.needed(file))
+        (start.file..=end.file).find_map(|file| self.next_read(file))
     }
 
     pub(super) const fn has_text_selection(&self) -> bool {
@@ -1043,9 +1056,11 @@ impl ProjectDiff {
                 .iter()
                 .any(|file| &file.path == path && file.staged.is_some() && file.unstaged.is_some())
         });
-        self.sections.retain(|(side, target), _| {
+        let included = |(side, target): &ComparisonKey| {
             files.iter().any(|file| file.target(*side) == Some(target))
-        });
+        };
+        self.sections.retain(|key, _| included(key));
+        self.pending.retain(|_, read| included(&read.key));
     }
 
     pub(super) fn has_clean_retained_worktree(&self, documents: &Documents) -> bool {
@@ -1058,6 +1073,8 @@ impl ProjectDiff {
     pub(super) fn invalidate_comparisons(&mut self, paths: Option<&[String]>) {
         self.revision += 1;
         if let Some(paths) = paths {
+            self.pending
+                .retain(|_, read| !paths.contains(&read.key.1.path));
             for path in paths {
                 self.path_revisions.insert(path.clone(), self.revision);
             }
@@ -1072,6 +1089,7 @@ impl ProjectDiff {
         } else {
             self.hunk_jump = self.hunk_jump.take().filter(|jump| jump.patch.is_some());
             self.invalidate_selection();
+            self.pending.clear();
             self.default_revision = self.revision;
             self.path_revisions.clear();
         }
@@ -1555,7 +1573,7 @@ impl ProjectDiff {
     }
 
     fn viewport_read(&self, documents: &Documents) -> Option<ComparisonKey> {
-        if let Some(target) = self.needed(self.active) {
+        if let Some(target) = self.next_read(self.active) {
             return Some(target);
         }
         let height = self.area?.height.saturating_sub(1);
@@ -1569,14 +1587,25 @@ impl ProjectDiff {
         for file in self.top.file..self.files.len() {
             if distance >= height && matches!(self.direction, ScrollDirection::Up) {
                 if distance - height <= margin {
-                    below = self.needed(file);
+                    below = self.next_read(file);
                 }
                 break;
             }
-            if let Some(target) = self.needed(file) {
+            if let Some(target) = self.next_read(file) {
                 return Some(target);
             }
-            distance += self.loaded_rows(file, documents)?.saturating_sub(row);
+            if let Some(rows) = self.loaded_rows(file, documents) {
+                distance += rows.saturating_sub(row);
+            } else if self.editor(file).is_none() && distance < height {
+                // Visible placeholders can load concurrently, but their height
+                // cannot predict which offscreen files to prefetch.
+                distance += self.rows(file, documents).saturating_sub(row);
+                if distance >= height {
+                    break;
+                }
+            } else {
+                return None;
+            }
             if distance >= 2 * height {
                 break;
             }
@@ -1590,7 +1619,7 @@ impl ProjectDiff {
                     if distance >= height {
                         break;
                     }
-                    if let Some(target) = self.needed(file) {
+                    if let Some(target) = self.next_read(file) {
                         return Some(target);
                     }
                     distance += self.loaded_rows(file, documents)?;
@@ -1598,7 +1627,7 @@ impl ProjectDiff {
                 below
             }
             ScrollDirection::Down if self.top.row <= margin => {
-                self.needed(self.top.file.checked_sub(1)?)
+                self.next_read(self.top.file.checked_sub(1)?)
             }
             ScrollDirection::Down => None,
         }
@@ -1711,7 +1740,7 @@ impl ProjectDiff {
         area: PreviewArea,
         documents: &mut Documents,
         focused: bool,
-        loading: &SectionLoading<'_>,
+        loading: &str,
         statuslines: &mut Statuslines,
     ) {
         self.area = Some(area);
@@ -1809,25 +1838,16 @@ impl ProjectDiff {
                         selected.as_ref(),
                     );
                 }
-                cache if row == 1 && body_height > 0 && body.width > 0 => {
-                    let deadline = loading
-                        .comparison
-                        .filter(|(pending, _)| *pending == &key.1)
-                        .map(|(_, deadline)| deadline)
-                        .or_else(|| {
-                            let cache = cache.as_ref()?;
-                            let editor = cache.content.as_ref().ok()?;
-                            (cache.revision == revision
-                                && documents.is_waiting_for_document(editor.pane.buffer_id))
-                            .then_some(cache.loading_deadline)
-                        });
-                    let message = if let Some(deadline) = deadline {
-                        (!loading.text.is_empty() && statuslines.show_loading_at(deadline))
-                            .then_some((loading.text, "status"))
-                    } else {
-                        cache
-                            .and_then(|cached| cached.content.as_ref().err())
-                            .map(|error| (comparison_message(error), "error"))
+                Some(cache) if row == 1 && body_height > 0 && body.width > 0 => {
+                    let message = match &cache.content {
+                        Ok(editor) => {
+                            let show_loading = cache.revision == revision
+                                && !loading.is_empty()
+                                && documents.is_waiting_for_document(editor.pane.buffer_id)
+                                && statuslines.show_loading_at(cache.loading_deadline);
+                            show_loading.then_some((loading, "status"))
+                        }
+                        Err(error) => Some((comparison_message(error), "error")),
                     };
                     if let Some((text, style)) = message {
                         add_rows(
@@ -2305,10 +2325,12 @@ impl Workbench {
             buffer: document.buffer_id,
             revision,
         };
+        let key = (request.side, request.target);
+        let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
+        project.pending.retain(|_, read| read.key != key);
         self.finish_git_project_read(
-            request,
+            key,
             revision,
-            Instant::now() + LOADING_DELAY,
             GitComparisonOutcome::Document(document),
             workspace,
         );
@@ -2486,59 +2508,42 @@ impl Workbench {
     }
 
     pub(super) fn read_git_project(&mut self, scope: ProjectRead) {
+        const MAX_PENDING: usize = 4;
+
         let Some(git) = &mut self.git else {
             return;
         };
-        let Some(project) = &git.project else {
+        let (Some(project), Some(subscription_id)) = (&mut git.project, git.pages.subscription())
+        else {
             return;
         };
-        if matches!(&git.query, ComparisonQuery::Reading(request)
-            if matches!(request.intent, ComparisonIntent::Symbol { .. }))
-        {
-            return;
-        }
-        let target = match scope {
-            ProjectRead::Active => project.needed(project.active),
-            ProjectRead::Hunk => project
-                .hunk_jump
-                .as_ref()
-                .and_then(|jump| project.needed(jump.file)),
-            ProjectRead::Selection if matches!(git.query, ComparisonQuery::Idle) => {
-                project.selection_read()
-            }
-            ProjectRead::Viewport if matches!(git.query, ComparisonQuery::Idle) => {
-                project.viewport_read(&self.documents)
-            }
-            ProjectRead::Selection | ProjectRead::Viewport => return,
+        // Leave room for a foreground request when the user selects another file.
+        let limit = match scope {
+            ProjectRead::Viewport => MAX_PENDING - 1,
+            _ => MAX_PENDING,
         };
-        let Some((side, target)) = target else {
-            return;
-        };
-        let revision = project.revision(&target.path);
-        if let ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request) =
-            &git.query
-        {
-            let same = request.side == side
-                && request.target == target
-                && matches!(request.intent, ComparisonIntent::Project { revision: current, .. } if current == revision);
-            if same {
-                return;
-            }
+        while project.pending.len() < limit {
+            let key = match scope {
+                ProjectRead::Active => project.next_read(project.active),
+                ProjectRead::Hunk => project
+                    .hunk_jump
+                    .as_ref()
+                    .and_then(|jump| project.next_read(jump.file)),
+                ProjectRead::Selection => project.selection_read(),
+                ProjectRead::Viewport => project.viewport_read(&self.documents),
+            };
+            let Some(key) = key else {
+                break;
+            };
+            git.next_project_request_id += 1;
+            let request_id = git.next_project_request_id;
+            git.pages
+                .request_project_comparison(subscription_id, request_id, key.0, key.1.clone());
+            let revision = project.revision(&key.1.path);
+            project
+                .pending
+                .insert(request_id, PendingComparison { key, revision });
         }
-        let loading_deadline = Instant::now() + LOADING_DELAY;
-        if matches!(scope, ProjectRead::Selection | ProjectRead::Viewport) {
-            // A read started after rendering may become visible without incoming events.
-            self.statuslines.wake_at(loading_deadline);
-        }
-        git.read_comparison(ComparisonRequest {
-            view_id: Some(project.view_id),
-            side,
-            target,
-            intent: ComparisonIntent::Project {
-                revision,
-                loading_deadline,
-            },
-        });
     }
 
     pub(super) fn sync_git_project_sidebar(&mut self) {
@@ -2574,22 +2579,31 @@ impl Workbench {
         }
     }
 
-    pub(super) fn finish_git_project_read(
+    pub(in crate::workbench) fn complete_project_comparison(
         &mut self,
-        request: ComparisonRequest,
-        revision: u64,
-        loading_deadline: Instant,
+        request_id: u64,
         outcome: GitComparisonOutcome,
         workspace: &str,
     ) {
-        let git = self.git.as_ref().unwrap();
-        let Some(_) = git.project.as_ref().filter(|project| {
-            project.revision(&request.target.path) == revision
-                && request.view_id == Some(project.view_id)
-                && project.includes(request.side, &request.target)
-        }) else {
+        let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) else {
             return;
         };
+        let Some(PendingComparison { key, revision }) = project.pending.remove(&request_id) else {
+            return;
+        };
+        if project.revision(&key.1.path) != revision || !project.includes(key.0, &key.1) {
+            return;
+        }
+        self.finish_git_project_read(key, revision, outcome, workspace);
+    }
+
+    fn finish_git_project_read(
+        &mut self,
+        key: ComparisonKey,
+        revision: u64,
+        outcome: GitComparisonOutcome,
+        workspace: &str,
+    ) {
         let comparison_lines = match &outcome {
             GitComparisonOutcome::Document(document) => match &document.comparison {
                 GitComparison::Unstaged { target, baseline } => Some(self.publish_git_worktree(
@@ -2603,7 +2617,6 @@ impl Workbench {
             _ => None,
         };
         let project = self.git.as_mut().unwrap().project.as_mut().unwrap();
-        let key = (request.side, request.target);
         let active = project.key(project.active).as_ref() == Some(&key);
         let mut content = match outcome {
             GitComparisonOutcome::Unavailable(reason) => Err(reason),
@@ -2645,13 +2658,15 @@ impl Workbench {
             key,
             CachedSection {
                 revision,
-                loading_deadline,
+                loading_deadline: Instant::now() + LOADING_DELAY,
                 content,
             },
         );
         if active {
             self.activate_git_project();
         }
+        self.read_git_project(ProjectRead::Active);
+        self.read_git_project(ProjectRead::Hunk);
         self.read_git_project(ProjectRead::Selection);
     }
 
@@ -2694,10 +2709,6 @@ impl Workbench {
         clippy::similar_names,
         reason = "content is the StatusContent field of the StatusContext being built"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The project frame uses the active section and its revision for the loading indicator, statusline, and prefetch decision."
-    )]
     pub(super) fn render_git_project(
         &mut self,
         frame: &mut Frame,
@@ -2711,32 +2722,16 @@ impl Workbench {
         let project = git.project.as_mut().unwrap();
         let view_id = project.view_id;
         let config = self.editor.catalog().map(|catalog| &catalog.status);
-        let loading = SectionLoading {
-            text: loading_text(
-                config,
-                config.and_then(|config| config.view_options.get("diff")),
-            ),
-            comparison: match &git.query {
-                ComparisonQuery::Reading(request) if request.view_id == Some(view_id) => {
-                    match request.intent {
-                        ComparisonIntent::Project {
-                            revision,
-                            loading_deadline,
-                        } if revision == project.revision(&request.target.path) => {
-                            Some((&request.target, loading_deadline))
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            },
-        };
+        let loading = loading_text(
+            config,
+            config.and_then(|config| config.view_options.get("diff")),
+        );
         project.render(
             frame,
             area,
             &mut self.documents,
             focused,
-            &loading,
+            loading,
             &mut self.statuslines,
         );
         if area.height > 0

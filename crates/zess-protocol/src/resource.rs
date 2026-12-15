@@ -235,6 +235,13 @@ pub enum ResourceRequest {
         subscription_id: u64,
         targets: Vec<(zess_git::DiffSide, zess_git::DiffTarget)>,
     },
+    /// Supersedes only a pending project comparison for the same side and target.
+    ProjectComparison {
+        subscription_id: u64,
+        request_id: u64,
+        side: zess_git::DiffSide,
+        target: zess_git::DiffTarget,
+    },
     Update {
         subscription_id: u64,
         input: PageInput,
@@ -357,6 +364,27 @@ pub enum ResourceUpdateKind {
     GitComparison(GitComparisonOutcome),
     SubscriptionRejected,
     ProjectSymbols(Vec<ProjectSymbol>),
+    ProjectComparison {
+        request_id: u64,
+        outcome: GitComparisonOutcome,
+    },
+}
+
+impl ResourceUpdateKind {
+    pub const fn temporary_comparison_document(&self) -> Option<u64> {
+        let (Self::GitComparison(outcome) | Self::ProjectComparison { outcome, .. }) = self else {
+            return None;
+        };
+        match outcome {
+            GitComparisonOutcome::Document(document)
+            | GitComparisonOutcome::Symbol { document, .. }
+                if document.comparison.is_temporary() =>
+            {
+                Some(document.buffer_id)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

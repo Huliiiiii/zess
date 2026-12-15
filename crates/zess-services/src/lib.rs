@@ -10,6 +10,7 @@ use zess_platform::{
     WatchBackend,
 };
 
+mod comparison_cache;
 mod file_watch;
 mod filesystem;
 mod fs_cache;
@@ -33,6 +34,7 @@ pub use script_jobs::ScriptJobs;
 mod watcher;
 mod workspace;
 
+use comparison_cache::ComparisonCache;
 pub use filesystem::{AppliedOperations, DirectoryEntry, DirectoryEntryKind, FileOperation};
 use fs_cache::FsCache;
 use jobs::{Cancellation, Job, JobScheduler};
@@ -75,6 +77,7 @@ pub struct NativeServices {
     git_worktree: Option<Arc<zess_git::GitWorktreeSnapshot>>,
     git_comparison_changes: std::collections::BTreeMap<String, zess_git::GitStatusRevision>,
     git_write_counts: Option<(QueryTask, zess_git::GitStatusRevision)>,
+    comparisons: ComparisonCache,
     filesystem: FsCache,
     queries: Queries,
     next_handle: u64,
@@ -124,6 +127,7 @@ impl NativeServices {
             workspace: Workspace {
                 root,
                 index_writes: watcher::IndexWrites::new(filesystem.clone()),
+                comparison_revision: Arc::default(),
                 filesystem,
                 processes,
                 watches,
@@ -135,6 +139,7 @@ impl NativeServices {
             git_worktree: None,
             git_comparison_changes: BTreeMap::default(),
             git_write_counts: None,
+            comparisons: ComparisonCache::default(),
             filesystem: FsCache::default(),
             queries: Queries::default(),
             next_handle: 1,
@@ -198,6 +203,7 @@ impl NativeServices {
         snapshot: &mut zess_git::GitWorktreeSnapshot,
         affected: Option<&[String]>,
     ) -> Result<Option<Arc<zess_git::GitWorktreeSnapshot>>> {
+        self.workspace.invalidate_comparisons();
         let previous = self.git_worktree.clone();
         if let Some(affected) = affected {
             for path in affected {
@@ -257,6 +263,7 @@ impl NativeServices {
 
     pub fn invalidate_fs(&mut self) {
         self.filesystem.invalidate();
+        self.workspace.invalidate_comparisons();
     }
 
     /// Returns a current List/Preview snapshot without I/O or scheduling.
@@ -274,6 +281,7 @@ impl NativeServices {
         };
         let (changed, result) = self.queries.poll(scheduler);
         for key in changed {
+            self.comparisons.invalidate(&key);
             if let QueryKey::Filesystem(path) = key {
                 self.filesystem.invalidate_path(&path);
             }
@@ -405,6 +413,7 @@ impl NativeServices {
         self.git_write_counts = None;
         self.drain_query_drops();
         self.filesystem.cancel_all();
+        self.comparisons.cancel_all();
         for (_, job) in self.jobs.drain() {
             job.cancel();
         }
@@ -484,14 +493,16 @@ impl NativeServices {
             self.filesystem.start(&request, handle, scheduler, query)?;
         } else {
             let registration = query.registration();
-            self.jobs.insert(
-                handle,
-                BackgroundJob {
-                    state: BackgroundState::WaitingRegistration { registration },
-                    request,
-                    query,
-                },
-            );
+            let job = BackgroundJob {
+                state: BackgroundState::WaitingRegistration { registration },
+                request,
+                query,
+            };
+            if job.request.is_comparison() {
+                self.comparisons.start(handle, job);
+            } else {
+                self.jobs.insert(handle, job);
+            }
         }
         Ok(QueryTask {
             id: Some(handle),
@@ -515,6 +526,19 @@ impl NativeServices {
     }
 
     fn poll_query_handle(&mut self, handle: u64) -> Result<QueryPoll> {
+        if let Some(query) = self.comparisons.query(handle) {
+            let query = match query {
+                Ok(query) => query,
+                Err(error) => return Ok(QueryPoll::Ready(Err(error.into()))),
+            };
+            self.refresh_query(&query);
+            return self.comparisons.poll(
+                handle,
+                &query.key,
+                self.scheduler.as_ref().unwrap(),
+                &self.workspace.comparison_revision,
+            );
+        }
         if let Some(query) = self.filesystem.query(handle) {
             self.refresh_query(&query);
             drop(query);
@@ -584,6 +608,7 @@ impl NativeServices {
 
     fn cancel_query_handle(&mut self, handle: u64) {
         self.filesystem.cancel(handle);
+        self.comparisons.cancel(handle);
         if let Some(job) = self.jobs.remove(&handle) {
             job.cancel();
         }
@@ -633,7 +658,7 @@ impl NativeServices {
                 "calls": handle,
                 "next_handle": self.next_handle,
                 "cached_paths": self.filesystem.len(),
-                "jobs": self.jobs.len() + self.filesystem.jobs(),
+                "jobs": self.jobs.len() + self.filesystem.jobs() + self.comparisons.jobs(),
                 "observed_queries": self.queries.len(),
                 "watched_paths": self.queries.watched_paths()
             })),

@@ -26,11 +26,18 @@ const fn page_query(kind: FilterKind, text: String) -> Query {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ComparisonRequest {
+    Navigation,
+    Symbol(SymbolSourceFingerprint),
+    Project { request_id: u64 },
+}
+
 enum WorktreeSource {
     LiveDiff,
     GitComparison {
         target: zess_git::DiffTarget,
-        symbol: Option<SymbolSourceFingerprint>,
+        request: ComparisonRequest,
     },
 }
 
@@ -48,7 +55,7 @@ enum WorktreeRead {
 
 #[expect(
     clippy::large_enum_variant,
-    reason = "Each page has one pending source navigation, which carries its worktree read state inline between the index and file queries."
+    reason = "Pending source reads carry their worktree state inline between the index and file queries."
 )]
 enum PendingSourceTarget {
     Commit {
@@ -61,7 +68,7 @@ enum PendingSourceTarget {
     },
     StagedComparison {
         target: zess_git::DiffTarget,
-        symbol: Option<SymbolSourceFingerprint>,
+        request: ComparisonRequest,
     },
 }
 
@@ -70,6 +77,37 @@ struct PendingSource {
     generation: u64,
     line: usize,
     target: PendingSourceTarget,
+}
+
+impl PendingSource {
+    fn poll(
+        &mut self,
+        services: &mut NativeServices,
+    ) -> Option<Result<zess_services::QueryResult>> {
+        match services.poll_query(&mut self.task) {
+            Ok(zess_services::QueryPoll::Pending) => None,
+            Ok(zess_services::QueryPoll::Ready(result)) => Some(result),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    const fn project_target(&self) -> Option<(zess_git::DiffSide, &zess_git::DiffTarget)> {
+        match &self.target {
+            PendingSourceTarget::StagedComparison {
+                target,
+                request: ComparisonRequest::Project { .. },
+            } => Some((zess_git::DiffSide::Staged, target)),
+            PendingSourceTarget::Worktree {
+                source:
+                    WorktreeSource::GitComparison {
+                        target,
+                        request: ComparisonRequest::Project { .. },
+                    },
+                ..
+            } => Some((zess_git::DiffSide::Unstaged, target)),
+            _ => None,
+        }
+    }
 }
 
 enum SourceNavigation {
@@ -102,6 +140,7 @@ struct Subscription {
     git_worktree: Option<(zess_git::GitStatusRevision, zess_git::GitLineCountPhase)>,
     files_git: Option<FileGitPublication>,
     source_navigation: Option<SourceNavigation>,
+    project_comparisons: Vec<PendingSource>,
     patches: patches::PublishedPatches,
 }
 
@@ -135,6 +174,14 @@ impl FileGitPublication {
 }
 
 impl Subscription {
+    fn queue_source_read(&mut self, pending: PendingSource) {
+        if pending.project_target().is_some() {
+            self.project_comparisons.push(pending);
+        } else {
+            self.source_navigation = Some(SourceNavigation::Reading(pending));
+        }
+    }
+
     fn effective_options(&self, runtime: &ScriptRuntime) -> Value {
         runtime.view_options_with_overrides(self.source.kind.as_str(), Some(&self.options))
     }
@@ -374,13 +421,8 @@ impl Session {
             {
                 unpublished.push(document.buffer_id);
             }
-            if let ResourceUpdateKind::GitComparison(
-                zess_protocol::resource::GitComparisonOutcome::Document(document)
-                | zess_protocol::resource::GitComparisonOutcome::Symbol { document, .. },
-            ) = &update.kind
-                && document.comparison.is_temporary()
-            {
-                unpublished.push(document.buffer_id);
+            if let Some(buffer_id) = update.kind.temporary_comparison_document() {
+                unpublished.push(buffer_id);
             }
             false
         });
@@ -392,6 +434,7 @@ impl Session {
         for buffer in unpublished {
             let _ = self.close_page_document(buffer, false);
         }
+        page.project_comparisons.clear();
         page.wake_at = None;
         page.watches.clear();
         self.client_state.resources.cache.release_page(page.page_id);
@@ -708,6 +751,7 @@ impl Session {
                         git_worktree: None,
                         files_git: None,
                         source_navigation: None,
+                        project_comparisons: Vec::new(),
                         patches: patches::PublishedPatches::default(),
                     },
                     event,
@@ -1194,9 +1238,9 @@ impl Session {
             return;
         }
         let generation = input.generation;
-        let symbol = match &event {
-            ResourceEvent::OpenGitSymbol { source, .. } => Some(*source),
-            _ => None,
+        let comparison = match &event {
+            ResourceEvent::OpenGitSymbol { source, .. } => ComparisonRequest::Symbol(*source),
+            _ => ComparisonRequest::Navigation,
         };
         let discarded_symbol = if event.supersedes_source_navigation()
             && (page.source.kind.as_str() != "git-sidebar"
@@ -1264,7 +1308,7 @@ impl Session {
             }
             ResourceEvent::OpenGitComparison { side, target }
             | ResourceEvent::OpenGitSymbol { side, target, .. } => {
-                self.queue_page_comparison(subscription_id, generation, side, target, symbol);
+                self.queue_page_comparison(subscription_id, generation, side, target, comparison);
                 return;
             }
 
@@ -1339,9 +1383,9 @@ impl Session {
         generation: u64,
         side: zess_git::DiffSide,
         target: zess_git::DiffTarget,
-        symbol: Option<SymbolSourceFingerprint>,
+        request: ComparisonRequest,
     ) {
-        let result = self.start_git_comparison(side, target, generation, symbol);
+        let result = self.start_git_comparison(side, target, generation, request);
         match result {
             Ok(pending) => {
                 let page = self
@@ -1350,10 +1394,10 @@ impl Session {
                     .active
                     .get_mut(&subscription_id)
                     .unwrap();
-                page.source_navigation = Some(SourceNavigation::Reading(pending));
+                page.queue_source_read(pending);
             }
             Err(error) => {
-                self.publish_git_comparison(subscription_id, generation, None, Err(error));
+                self.publish_git_comparison(subscription_id, generation, request, Err(error));
             }
         }
     }
@@ -1383,6 +1427,28 @@ impl Session {
                 0,
                 self.start_project_symbols(subscription_id, targets),
             ),
+            ResourceRequest::ProjectComparison {
+                subscription_id,
+                request_id,
+                side,
+                target,
+            } => {
+                let Some(page) = self.client_state.resources.active.get_mut(&subscription_id)
+                else {
+                    return;
+                };
+                let generation = page.input.generation;
+                page.project_comparisons
+                    .retain(|pending| pending.project_target() != Some((side, &target)));
+                self.queue_page_comparison(
+                    subscription_id,
+                    generation,
+                    side,
+                    target,
+                    ComparisonRequest::Project { request_id },
+                );
+                return;
+            }
             ResourceRequest::CacheInterest { entries } => {
                 self.client_state.resources.cache.set_interest(entries);
                 return;

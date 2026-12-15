@@ -924,8 +924,6 @@ impl<'a> Plan<'a> {
                 plan.watch_filesystem(workspace, relative)?;
             }
             QueryKey::WorkspaceSearch
-            | QueryKey::GitIndexDocument(_)
-            | QueryKey::GitStagedDocument(_)
             | QueryKey::GitCommitFiles { .. }
             | QueryKey::GitBlob { .. }
             | QueryKey::GitCommitDiff { .. }
@@ -935,6 +933,8 @@ impl<'a> Plan<'a> {
             } => {}
             QueryKey::GitStatus
             | QueryKey::GitDecorations
+            | QueryKey::GitIndexDocument(_)
+            | QueryKey::GitStagedDocument(_)
             | QueryKey::GitLog
             | QueryKey::GitDiff { .. }
             | QueryKey::GitDiffFiles {
@@ -960,20 +960,29 @@ impl<'a> Plan<'a> {
                             plan.exact_and_tree(&original)?;
                         }
                     }
+                    QueryKey::GitIndexDocument(path) => {
+                        anyhow::ensure!(
+                            path.starts_with(&workspace.root),
+                            "document is outside the Git workspace"
+                        );
+                        plan.watch_comparison_file(path, repository.unwrap_or(&workspace.root))?;
+                    }
+                    QueryKey::GitStagedDocument(target) => {
+                        plan.watch_comparison_file(
+                            &workspace.path(&target.path)?,
+                            repository.unwrap_or(&workspace.root),
+                        )?;
+                        if let Some(original) = &target.original_path {
+                            plan.exact(&workspace.path(original)?)?;
+                        }
+                    }
                     QueryKey::GitDiffFiles { files, .. } => {
                         for target in files {
                             let path = workspace.path(&target.path)?;
-                            plan.exact(&path)?;
-                            for directory in path
-                                .parent()
-                                .context("Git target has no parent")?
-                                .ancestors()
-                            {
-                                plan.exact(&directory.join(".gitattributes"))?;
-                                if directory == repository.unwrap_or(&workspace.root) {
-                                    break;
-                                }
-                            }
+                            plan.watch_comparison_file(
+                                &path,
+                                repository.unwrap_or(&workspace.root),
+                            )?;
                             if let Some(original) = &target.original_path {
                                 plan.exact(&workspace.path(original)?)?;
                             }
@@ -983,8 +992,6 @@ impl<'a> Plan<'a> {
                     QueryKey::OpenFile(_)
                     | QueryKey::Filesystem(_)
                     | QueryKey::WorkspaceSearch
-                    | QueryKey::GitIndexDocument(_)
-                    | QueryKey::GitStagedDocument(_)
                     | QueryKey::GitCommitFiles { .. }
                     | QueryKey::GitBlob { .. }
                     | QueryKey::GitCommitDiff { .. } => unreachable!(),
@@ -992,6 +999,21 @@ impl<'a> Plan<'a> {
             }
         }
         Ok(plan)
+    }
+
+    fn watch_comparison_file(&mut self, path: &Path, root: &Path) -> Result<()> {
+        self.exact(path)?;
+        for directory in path
+            .parent()
+            .context("Git target has no parent")?
+            .ancestors()
+        {
+            self.exact(&directory.join(".gitattributes"))?;
+            if directory == root {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn watch_filesystem(&mut self, workspace: &Workspace, relative: &Path) -> Result<()> {

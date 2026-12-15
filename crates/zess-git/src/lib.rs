@@ -62,7 +62,7 @@ fn git_query_output(output: Output, query: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ComparisonContent<T> {
     Text(T),
     Binary,

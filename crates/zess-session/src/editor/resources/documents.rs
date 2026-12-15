@@ -147,13 +147,13 @@ impl Session {
         side: DiffSide,
         target: DiffTarget,
         generation: u64,
-        symbol: Option<SymbolSourceFingerprint>,
+        request: ComparisonRequest,
     ) -> Result<PendingSource> {
         if side == DiffSide::Unstaged {
             let path = target.path.clone();
             return self.start_worktree_source(
                 &path,
-                WorktreeSource::GitComparison { target, symbol },
+                WorktreeSource::GitComparison { target, request },
                 generation,
                 0,
             );
@@ -168,7 +168,7 @@ impl Session {
             task,
             generation,
             line: 0,
-            target: PendingSourceTarget::StagedComparison { target, symbol },
+            target: PendingSourceTarget::StagedComparison { target, request },
         })
     }
 
@@ -384,7 +384,7 @@ impl Session {
         &mut self,
         id: u64,
         generation: u64,
-        symbol: Option<SymbolSourceFingerprint>,
+        request: ComparisonRequest,
         result: Result<ComparisonContent<GitComparisonDocument>>,
     ) {
         let outcome = match result {
@@ -396,28 +396,36 @@ impl Session {
                 error: zess_error::ErrorReport::capture(&error),
             }),
         };
-        let outcome = if let Some(symbol) = symbol {
-            self.validate_symbol_navigation(id, generation, symbol, outcome)
-        } else {
-            Some(outcome)
+        let kind = match request {
+            ComparisonRequest::Navigation => ResourceUpdateKind::GitComparison(outcome),
+            ComparisonRequest::Symbol(symbol) => {
+                let Some(outcome) =
+                    self.validate_symbol_navigation(id, generation, symbol, outcome)
+                else {
+                    return;
+                };
+                ResourceUpdateKind::GitComparison(outcome)
+            }
+            ComparisonRequest::Project { request_id } => ResourceUpdateKind::ProjectComparison {
+                request_id,
+                outcome,
+            },
         };
-        if let Some(outcome) = outcome {
-            self.publish_git_comparison_outcome(id, generation, outcome);
-        }
+        self.publish_git_comparison_outcome(id, generation, kind);
     }
 
     pub(super) fn publish_git_comparison_outcome(
         &mut self,
         id: u64,
         generation: u64,
-        outcome: GitComparisonOutcome,
+        kind: ResourceUpdateKind,
     ) {
         self.client_state
             .resources
             .updates
             .push(ResourcePublication::ordered(ResourceUpdate {
                 cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                kind: ResourceUpdateKind::GitComparison(outcome),
+                kind,
                 subscription_id: id,
                 generation,
                 document_scoped: self.client_state.resources.active[&id]
@@ -540,7 +548,7 @@ impl Session {
                 });
                 self.publish_source_navigation(id, generation, document);
             }
-            WorktreeSource::GitComparison { target, symbol } => {
+            WorktreeSource::GitComparison { target, request } => {
                 let comparison = result.and_then(|outcome| match outcome {
                     WorktreeSourceOutcome::Document {
                         buffer_id,
@@ -555,7 +563,7 @@ impl Session {
                     WorktreeSourceOutcome::Binary => Ok(ComparisonContent::Binary),
                     WorktreeSourceOutcome::Reading { .. } => unreachable!(),
                 });
-                self.publish_git_comparison(id, generation, symbol, comparison);
+                self.publish_git_comparison(id, generation, request, comparison);
             }
         }
     }
@@ -565,13 +573,17 @@ impl Session {
         {
             let mut services = self.services.borrow_mut();
             for (&id, page) in &mut self.client_state.resources.active {
+                let comparisons = &mut page.project_comparisons;
+                for index in (0..comparisons.len()).rev() {
+                    if let Some(result) = comparisons[index].poll(&mut services) {
+                        completed.push((id, comparisons.swap_remove(index), result));
+                    }
+                }
                 let Some(SourceNavigation::Reading(pending)) = &mut page.source_navigation else {
                     continue;
                 };
-                let result = match services.poll_query(&mut pending.task) {
-                    Ok(zess_services::QueryPoll::Pending) => continue,
-                    Ok(zess_services::QueryPoll::Ready(result)) => result,
-                    Err(error) => Err(error),
+                let Some(result) = pending.poll(&mut services) else {
+                    continue;
                 };
                 let Some(SourceNavigation::Reading(pending)) = page.source_navigation.take() else {
                     unreachable!("the source read was just polled");
@@ -595,20 +607,19 @@ impl Session {
                                 .active
                                 .get_mut(&id)
                                 .unwrap()
-                                .source_navigation =
-                                Some(SourceNavigation::Reading(PendingSource {
+                                .queue_source_read(PendingSource {
                                     task,
                                     generation,
                                     line,
                                     target: PendingSourceTarget::Worktree { path, source, read },
-                                }));
+                                });
                         }
                         result => {
                             self.publish_worktree_source(id, generation, line, source, result);
                         }
                     }
                 }
-                PendingSourceTarget::StagedComparison { target, symbol } => {
+                PendingSourceTarget::StagedComparison { target, request } => {
                     let comparison = result.and_then(|result| match result {
                         QueryResult::StagedDocument(ComparisonContent::Text(snapshot)) => self
                             .staged_comparison(id, target, snapshot)
@@ -618,7 +629,7 @@ impl Session {
                         }
                         _ => bail!("Git comparison query returned another kind of result"),
                     });
-                    self.publish_git_comparison(id, generation, symbol, comparison);
+                    self.publish_git_comparison(id, generation, request, comparison);
                 }
                 PendingSourceTarget::Commit { fullscreen } => {
                     let document = result.and_then(|result| match result {

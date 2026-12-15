@@ -5,7 +5,7 @@ use crate::{
     live_diff::{UnsupportedIndexEntry, parse_index_entry},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StagedDiff {
     pub original: String,
     pub staged: String,

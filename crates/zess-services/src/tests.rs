@@ -13,6 +13,7 @@ use zess_platform::{NativeFileSystem, SystemProcessRunner, WatchBackend, WatchEv
 use super::{NativeServices, Observation, QueryPoll, QueryRequest, QueryResult, QueryTask};
 use zess_git::GitStatusRevision;
 
+mod comparisons;
 mod git_queries;
 mod observations;
 
@@ -250,6 +251,26 @@ fn ready_query(services: &mut NativeServices, task: &mut QueryTask) -> QueryResu
         }
         thread::yield_now();
     }
+}
+
+fn staged_text(
+    services: &mut NativeServices,
+    path: &str,
+    original_path: Option<String>,
+) -> (String, String) {
+    let target = zess_git::DiffTarget {
+        path: path.into(),
+        original_path,
+    };
+    let mut task = services
+        .start_query(QueryRequest::StagedDocument { target })
+        .unwrap();
+    let QueryResult::StagedDocument(zess_git::ComparisonContent::Text(diff)) =
+        ready_query(services, &mut task)
+    else {
+        panic!("expected a staged comparison");
+    };
+    (diff.original, diff.staged)
 }
 
 fn ready_status(services: &mut NativeServices, mut task: QueryTask) -> (GitStatusRevision, Value) {
@@ -1728,6 +1749,7 @@ fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_st
     let mut decorations = observe(&mut services, "git.decorations", &json!({}));
     let handle = services.start_query(QueryRequest::Status {}).unwrap();
     ready_status(&mut services, handle);
+    assert_eq!(staged_text(&mut services, "note.txt", None).1, "original\n");
     let entries = services.git_worktree().unwrap().entries.clone();
     let mut task = services
         .start_file_mutation(zess_git::mutation::FileMutationRequest {
@@ -1750,6 +1772,10 @@ fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_st
         thread::yield_now();
     };
     assert_eq!(written.entries[0].status.porcelain_codes(), ("M", " "));
+    assert_eq!(
+        staged_text(&mut services, "note.txt", None).1,
+        "internal change\n"
+    );
     services
         .observe_git_write(&mut written, Some(&["note.txt".into()]))
         .unwrap();

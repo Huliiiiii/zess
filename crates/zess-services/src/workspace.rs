@@ -1,5 +1,6 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use zess_git::{ComparisonContent, GitWorktreeSnapshot};
@@ -32,11 +33,16 @@ pub(crate) struct Workspace {
     pub(crate) git_queries: std::sync::Arc<dyn zess_git::GitQueries>,
     pub(crate) git_colors: std::sync::Arc<std::sync::Mutex<crate::git_colors::GitColors>>,
     pub(crate) index_writes: crate::watcher::IndexWrites,
+    pub(crate) comparison_revision: std::sync::Arc<AtomicU64>,
     #[cfg(test)]
     pub(crate) read_hook: Option<ReadHook>,
 }
 
 impl Workspace {
+    pub(crate) fn invalidate_comparisons(&self) {
+        self.comparison_revision.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn write_git<T>(
         &self,
         execution: &Cancellation,
@@ -48,7 +54,9 @@ impl Workspace {
         let before = pending
             .as_ref()
             .and_then(|_| repository.git_index_inventory(execution).ok());
-        let value = run(&repository)?;
+        let value = run(&repository);
+        self.invalidate_comparisons();
+        let value = value?;
         let covered = before
             .zip(affected_index_paths)
             .and_then(|(before, affected)| {
