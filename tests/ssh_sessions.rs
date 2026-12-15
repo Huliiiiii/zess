@@ -735,6 +735,13 @@ impl Drop for RemoteSession {
 #[test]
 #[ignore = "requires an isolated localhost SSH fixture through ZESS_TEST_SSH_CONFIG and tmux"]
 fn exiting_a_remote_session_waits_for_the_idle_local_ssh_transport() -> Result<()> {
+    for command in [":ex", ":q"] {
+        exit_remote_session(command)?;
+    }
+    Ok(())
+}
+
+fn exit_remote_session(exit_command: &str) -> Result<()> {
     use zess_ipc::{
         SocketPath, Stream,
         platform::{DaemonControl, NativeDaemonControl},
@@ -772,7 +779,7 @@ fn exiting_a_remote_session_waits_for_the_idle_local_ssh_transport() -> Result<(
     let process = NativeDaemonControl.watch(&local)?;
     drop(local);
 
-    fixture.literal(":ex")?;
+    fixture.literal(exit_command)?;
     fixture.keys(&["Enter"])?;
     fixture.wait_terminal_exit()?;
     let status = fixture.tmux(&[
@@ -789,7 +796,7 @@ fn exiting_a_remote_session_waits_for_the_idle_local_ssh_transport() -> Result<(
             .entries()?
             .iter()
             .all(|session| session["session_id"] != id),
-        "remote session still exists after :ex"
+        "remote session still exists after {exit_command}"
     );
     fixture.sessions.clear();
     Ok(())

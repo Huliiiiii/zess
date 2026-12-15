@@ -10,8 +10,8 @@ use zess_protocol::{
 
 use super::{
     ATTACH_TIMEOUT, ClientUiState, Connection, ConnectionFactory, ConnectionPage,
-    ConnectionProgress, ConnectionStream, ConnectionTask, MAX_CONNECT_ATTEMPTS, RECONNECT_INTERVAL,
-    RemoteStateCache,
+    ConnectionProgress, ConnectionStream, ConnectionTask, EXIT_NOTICE_TIMEOUT,
+    MAX_CONNECT_ATTEMPTS, RECONNECT_INTERVAL, RemoteStateCache,
 };
 
 #[derive(Clone, Copy)]
@@ -56,6 +56,7 @@ pub(super) struct LiveConnection {
     transport: Connection,
     attaching: Option<Attaching>,
     resync_deadline: Option<Instant>,
+    exit_deadline: Option<Instant>,
 }
 
 impl LiveConnection {
@@ -251,6 +252,7 @@ impl ClientConnection {
                                     attempts,
                                 }),
                                 resync_deadline: None,
+                                exit_deadline: None,
                             },
                         }
                     }
@@ -311,9 +313,27 @@ impl ClientConnection {
             .wait_for_server_exit()
     }
 
-    pub(super) fn poll(mut self, ui: &mut ClientUiState) -> (Self, Vec<ServerMessage>) {
+    pub(super) fn await_exit_notice(&mut self) {
+        let link = self
+            .link_mut()
+            .expect("an accepted exit request should belong to the attached connection");
+        link.exit_deadline = Some(Instant::now() + EXIT_NOTICE_TIMEOUT);
+    }
+
+    pub(super) const fn waiting_for_exit(&self) -> bool {
+        matches!(self, Self::Live { link, .. } if link.exit_deadline.is_some())
+    }
+
+    pub(super) const fn draining(&self) -> bool {
+        matches!(self, Self::Live { link, .. } if link.exit_deadline.is_some() || !link.transport.writable())
+    }
+
+    pub(super) fn poll(mut self, ui: &mut ClientUiState) -> Result<(Self, Vec<ServerMessage>)> {
         match self.active_mut().map(Connection::poll).transpose() {
-            Ok(messages) => (self, messages.unwrap_or_default()),
+            Ok(messages) => Ok((self, messages.unwrap_or_default())),
+            Err(error) if self.waiting_for_exit() => Err(error
+                .into_cause()
+                .context("exit was accepted but the server did not confirm it")),
             Err(error) => {
                 let source = ErrorReport::from_error(&error);
                 let connection = self.disconnected_after(error);
@@ -324,7 +344,7 @@ impl ClientConnection {
                     });
                 }
                 ui.dirty = true;
-                (connection, Vec::new())
+                Ok((connection, Vec::new()))
             }
         }
     }
@@ -565,12 +585,19 @@ impl ClientConnection {
         ))
     }
 
-    pub(super) fn expire(self, now: Instant, ui: &mut ClientUiState) -> Self {
+    pub(super) fn expire(self, now: Instant, ui: &mut ClientUiState) -> Result<Self> {
         let Self::Live { link, .. } = &self else {
-            return self;
+            return Ok(self);
         };
+        if let Some(deadline) = link.exit_deadline {
+            anyhow::ensure!(
+                now < deadline,
+                "timed out waiting for the server to confirm exit"
+            );
+            return Ok(self);
+        }
         if !link.read_idle(now) {
-            return self;
+            return Ok(self);
         }
         let (message, notice) = if link
             .attaching
@@ -587,10 +614,10 @@ impl ClientConnection {
                 "Timed out synchronizing session state; reconnecting",
             )
         } else {
-            return self;
+            return Ok(self);
         };
         ui.show_notice(notice);
-        self.disconnected_after(ConnectionError::retryable(anyhow::anyhow!(message)))
+        Ok(self.disconnected_after(ConnectionError::retryable(anyhow::anyhow!(message))))
     }
 
     pub(super) fn cancel(self, page: &mut ConnectionPage) -> Result<Option<Self>> {

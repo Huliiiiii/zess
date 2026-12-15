@@ -2706,14 +2706,18 @@ fn the_client_starts_using_a_pending_session_after_confirmation() {
 }
 
 #[test]
-fn buffered_server_exit_is_delivered_when_the_result_ack_cannot_be_written() {
+fn server_exit_is_delivered_when_its_frame_arrives_after_a_failed_ack() {
     let phase = Arc::new(Phase::default());
-    let mut stream = ScriptedStream::new(
-        phase.clone(),
-        vec![(1, vec![ServerMessage::Exited])],
-        Some(1),
-    );
+    let mut stream = ScriptedStream::new(phase.clone(), Vec::new(), Some(3));
     stream.write_error_at = Some(1);
+    let frame = framing::encode(&ServerMessage::Exited).unwrap();
+    let (prefix, suffix) = frame.split_at(frame.len() / 2);
+    stream
+        .batches
+        .push_back((2, prefix.iter().copied().collect()));
+    stream
+        .batches
+        .push_back((3, suffix.iter().copied().collect()));
     let mut connection = Connection::connect(
         Box::new(stream),
         Arc::default(),
@@ -2734,11 +2738,308 @@ fn buffered_server_exit_is_delivered_when_the_result_ack_cannot_be_written() {
         })
         .unwrap();
     phase.store(1, Ordering::SeqCst);
+    assert!(connection.poll().unwrap().is_empty());
+    phase.store(2, Ordering::SeqCst);
+    assert!(connection.poll().unwrap().is_empty());
 
+    phase.store(3, Ordering::SeqCst);
     assert!(matches!(
         connection.poll().unwrap().as_slice(),
         [ServerMessage::Exited]
     ));
+    let error = connection.poll().unwrap_err();
+    assert!(error.is_retriable());
+    assert_eq!(
+        error
+            .into_cause()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn edits_and_resize_during_a_write_failure_reach_the_reattached_session() {
+    let phase = Arc::new(Phase::default());
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "insert",
+        "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.binding("text", "normal", &["i"], "insert");
+    let state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    let bindings = registry.binding_catalog();
+    let updated_document = DocumentSnapshot {
+        buffer_id: 7,
+        version: 2,
+        modified: true,
+        readonly: false,
+        language: None,
+        path: None,
+        history: zess_protocol::document::DocumentHistory::default(),
+        text: "remote edit".into(),
+    };
+    let mut first = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![
+                    attached(),
+                    snapshot_with_bindings(1, state.clone(), bindings.clone()),
+                    document_contents(),
+                ],
+            ),
+            (
+                3,
+                vec![ServerMessage::Document(DocumentEvent::Snapshot(
+                    updated_document.clone(),
+                ))],
+            ),
+        ],
+        Some(5),
+    );
+    first.write_error_at = Some(2);
+    let events = VecDeque::from([
+        None,
+        Some(Event::Resize(90, 26)),
+        key(KeyCode::Char('i')),
+        Some(Event::Paste("offline edit".into())),
+        Some(Event::Resize(100, 30)),
+        None,
+        None,
+    ]);
+    let second = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![
+                    attached(),
+                    snapshot_with_bindings(1, state, bindings),
+                    ServerMessage::Document(DocumentEvent::Snapshot(updated_document)),
+                ],
+            ),
+            (events.len(), vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = second.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events,
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([first, second])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+
+    let sent = messages(&output);
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        ClientMessage::Attach {
+            width: 100,
+            height: 30,
+            ..
+        }
+    )));
+    assert!(sent.iter().any(|message| matches!(message,
+        ClientMessage::Document(DocumentRequest::Edit { buffer_id: 7, base_version: 2, changes, .. })
+            if matches!(changes.as_slice(), [change] if change.insert == "offline edit")
+    )));
+}
+
+fn exit_snapshot(revision: u64, quit: bool) -> ServerMessage {
+    let mut registry = Registry::<()>::default();
+    registry.register_command(
+        "exit",
+        "Stop the server",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "normal", &["x"], "exit");
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    if quit {
+        state.client_actions.push(zess_protocol::ClientAction {
+            id: 9,
+            kind: zess_protocol::ClientActionKind::Close {
+                buffer_id: 7,
+                force: false,
+            },
+        });
+    }
+    snapshot_with_bindings(revision, state, registry.binding_catalog())
+}
+
+#[test]
+fn accepted_exit_waits_for_confirmation_without_submitting_more_input() {
+    use zess_protocol::ClientExitDisposition;
+
+    let detached = |disposition| Some(ServerMessage::Detached { disposition });
+    for (quit, ending, process_waits) in [
+        (false, Some(ServerMessage::Exited), 1),
+        (true, detached(ClientExitDisposition::Stopping), 1),
+        (true, detached(ClientExitDisposition::Retained), 0),
+        (false, None, 0),
+    ] {
+        let phase = Arc::new(Phase::default());
+        let events = VecDeque::from([
+            None,
+            key(KeyCode::Char('x')),
+            None,
+            key(KeyCode::Char('x')),
+            None,
+            None,
+        ]);
+        let closed_without_confirmation = ending.is_none();
+        let mut batches = vec![(0, vec![attached(), exit_snapshot(1, quit)])];
+        if let Some(ending) = ending {
+            batches.push((events.len(), vec![ending]));
+        }
+        let mut stream = ScriptedStream::new(phase.clone(), batches, Some(events.len()));
+        stream.reply = Box::new(|message| match message {
+            ClientMessage::Command {
+                request_id,
+                server_instance,
+                action: CommandAction::StopSession { .. } | CommandAction::ClientExit { .. },
+            } => Some(ServerMessage::CommandResult {
+                request_id,
+                server_instance,
+                result: OperationResult::Completed {
+                    outcome: CommandOutcome::Applied,
+                    state_revision: 1,
+                },
+            }),
+            _ => None,
+        });
+        let output = stream.output.clone();
+        let waited = stream.waited.clone();
+        let attempts: Arc<Mutex<Vec<Option<SessionId>>>> = Arc::default();
+        let factory = SessionTrackingFactory {
+            scripted: ScriptedFactory(VecDeque::from([stream])),
+            attempts: attempts.clone(),
+        };
+        let mut terminal = ScriptedTerminal {
+            phase,
+            events,
+            wait_at: None,
+            output: Vec::new(),
+            mouse: false,
+        };
+        let result = run_connection_with_devices(factory, &[], &mut terminal, &mut UnusedClipboard);
+        assert_eq!(result.is_err(), closed_without_confirmation);
+        assert_eq!(*attempts.lock().unwrap(), [None]);
+        assert_eq!(waited.load(Ordering::SeqCst), process_waits);
+        let sent = messages(&output);
+        let actions = sent
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Command { action, .. } => Some(action),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if quit {
+            assert!(matches!(
+                actions.as_slice(),
+                [CommandAction::ClientExit { action_id: 9, .. }]
+            ));
+        } else {
+            assert!(matches!(
+                actions.as_slice(),
+                [CommandAction::StopSession { .. }]
+            ));
+        }
+    }
+}
+
+#[test]
+fn replayed_client_exit_does_not_wait_for_an_exit_notice_on_the_new_connection() {
+    let phase = Arc::new(Phase::default());
+    let first = ScriptedStream::new(
+        phase.clone(),
+        vec![(0, vec![attached(), exit_snapshot(1, true)])],
+        Some(2),
+    );
+    let initial_output = first.output.clone();
+    let events = VecDeque::from([None, None, None, key(KeyCode::Char('x')), None, None]);
+    let mut second = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (0, vec![attached(), exit_snapshot(2, false)]),
+            (events.len(), vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    second.reply = Box::new(|message| match message {
+        ClientMessage::QueryOperation {
+            request_id,
+            server_instance,
+        } => Some(ServerMessage::CommandResult {
+            request_id,
+            server_instance,
+            result: OperationResult::Completed {
+                outcome: CommandOutcome::Applied,
+                state_revision: 1,
+            },
+        }),
+        _ => None,
+    });
+    let reconnected_output = second.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events,
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([first, second])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+
+    let initial = messages(&initial_output);
+    let request_id = initial
+        .iter()
+        .find_map(|message| match message {
+            ClientMessage::Command {
+                request_id,
+                action: CommandAction::ClientExit { action_id: 9, .. },
+                ..
+            } => Some(*request_id),
+            _ => None,
+        })
+        .expect("the initial connection should submit the quit request");
+    let reconnected = messages(&reconnected_output);
+    assert!(reconnected.iter().any(|message| matches!(message,
+        ClientMessage::QueryOperation { request_id: queried, .. } if *queried == request_id
+    )));
+    assert!(reconnected.iter().any(|message| matches!(
+        message,
+        ClientMessage::Command {
+            action: CommandAction::StopSession { .. },
+            ..
+        }
+    )));
 }
 
 #[test]

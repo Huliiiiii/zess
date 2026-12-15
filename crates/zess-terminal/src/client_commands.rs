@@ -194,6 +194,7 @@ pub(super) enum ReplayAfter {
 struct PendingOperation {
     completion: OperationCompletion,
     interaction: u64,
+    awaits_exit_notice: bool,
 }
 
 pub(super) struct ClientCommands {
@@ -233,6 +234,12 @@ impl ClientCommands {
 
     pub(super) fn is_idle(&self) -> bool {
         self.queued.is_empty() && self.operations.is_empty()
+    }
+
+    pub(super) fn has_pending_exit(&self) -> bool {
+        self.operations
+            .values()
+            .any(|operation| operation.awaits_exit_notice)
     }
 
     pub(super) fn enqueue(&mut self, action: CommandAction, completion: OperationCompletion) {
@@ -401,6 +408,10 @@ impl ClientCommands {
                 .checked_add(1)
                 .context("client request ID sequence exhausted")?;
             let request_id = RequestId(sequence);
+            let awaits_exit_notice = matches!(
+                action,
+                CommandAction::ClientExit { .. } | CommandAction::StopSession { .. }
+            );
             let message = ClientMessage::Command {
                 request_id,
                 server_instance: server.clone(),
@@ -420,6 +431,7 @@ impl ClientCommands {
                 PendingOperation {
                     completion,
                     interaction: command.interaction,
+                    awaits_exit_notice,
                 },
             );
             active.send(&message)?;
@@ -428,13 +440,18 @@ impl ClientCommands {
     }
 
     pub(super) fn query_outstanding(
-        &self,
+        &mut self,
         active: &mut Connection,
         server: &ServerInstanceId,
         after: &ReplayAfter,
     ) -> Result<()> {
-        for (request_id, operation) in &self.operations {
-            if matches!(after, ReplayAfter::Attach)
+        let reattached = matches!(after, ReplayAfter::Attach);
+        for (request_id, operation) in &mut self.operations {
+            if reattached {
+                // A command result can be replayed on attach, but its exit notice cannot.
+                operation.awaits_exit_notice = false;
+            }
+            if reattached
                 || matches!(
                     operation.completion,
                     OperationCompletion::OpenDocument { .. }
@@ -731,6 +748,10 @@ impl ClientCommands {
             } if !connection.synchronized() => {}
             OperationResult::Completed { outcome, .. } => {
                 if let Some(operation) = self.take_operation(request_id) {
+                    if operation.awaits_exit_notice && matches!(outcome, CommandOutcome::Applied) {
+                        connection.await_exit_notice();
+                        ui.show_notice("Waiting for the server to confirm exit…");
+                    }
                     let interaction = operation.interaction;
                     self.complete_operation(
                         operation,

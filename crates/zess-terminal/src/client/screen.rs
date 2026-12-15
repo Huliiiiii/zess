@@ -253,7 +253,10 @@ impl ClientScreen {
             }
             return Ok(InputOutcome::Continue);
         }
-        if !editing || session.detach.blocks_input() {
+        if !editing
+            || session.detach.blocks_input()
+            || (connection.draining() && session.commands.has_pending_exit())
+        {
             return Ok(InputOutcome::Continue);
         }
         self.dispatch_workbench(event, terminal, synchronized, session, ui)

@@ -56,13 +56,15 @@ pub(super) fn run_client<C: Clipboard>(
         };
         connection = next;
 
-        session.submit_commands(&mut connection, &mut ui)?;
+        if !connection.draining() {
+            session.submit_commands(&mut connection, &mut ui)?;
+        }
         match session.receive(connection, &screen, &mut ui, !files.is_empty())? {
             ControlFlow::Continue(next) => connection = next,
             ControlFlow::Break(factory) => return Ok(factory),
         }
         let now = Instant::now();
-        connection = connection.expire(now, &mut ui);
+        connection = connection.expire(now, &mut ui)?;
         if let Some(error) = session
             .clipboard
             .poll(provider, terminal.writer(), &mut connection)?
@@ -73,7 +75,9 @@ pub(super) fn run_client<C: Clipboard>(
         session.update_page_availability(&connection);
         let editing = screen.editing(&connection, &session);
         session.apply_effects(&connection, &mut screen, &mut ui, launcher, &wake)?;
-        session.synchronize_workspace(&mut connection, &mut ui)?;
+        if !connection.draining() {
+            session.synchronize_workspace(&mut connection, &mut ui)?;
+        }
         ui.dirty |=
             session.workbench.poll_syntax() || session.workbench.statuslines.loading_due(now);
         screen.render(terminal, &connection, &mut session, &mut ui, editing)?;
@@ -85,6 +89,9 @@ pub(super) fn run_client<C: Clipboard>(
         let Some(event) = terminal.poll_event(poll_timeout)? else {
             continue;
         };
+        if connection.waiting_for_exit() {
+            continue;
+        }
         match screen.dispatch(
             event,
             terminal,
@@ -166,7 +173,7 @@ impl<C: Clipboard> ClientSession<C> {
     }
 
     const fn synchronized(&self, connection: &ClientConnection) -> bool {
-        connection.synchronized() && self.remote.is_some()
+        connection.synchronized() && !connection.draining() && self.remote.is_some()
     }
 
     #[expect(

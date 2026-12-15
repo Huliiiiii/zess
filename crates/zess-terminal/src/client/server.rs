@@ -25,7 +25,7 @@ impl<C: Clipboard> ClientSession<C> {
         ui: &mut ClientUiState,
         opening_files: bool,
     ) -> Result<ControlFlow<Option<Box<dyn ConnectionFactory>>, ClientConnection>> {
-        let (mut connection, messages) = connection.poll(ui);
+        let (mut connection, messages) = connection.poll(ui)?;
         for message in messages {
             let Some(message) = screen.focus.filter_message(message) else {
                 continue;

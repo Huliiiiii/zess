@@ -81,6 +81,7 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(3);
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 const SERVER_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+const EXIT_NOTICE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Run the terminal client connected to a local zess server socket.
 pub fn run(socket: &SocketPath) -> Result<()> {
@@ -359,6 +360,7 @@ struct Connection {
     message_stream: zess_protocol::chunks::MessageStream,
     output: VecDeque<Vec<u8>>,
     written: usize,
+    write_error: Option<(anyhow::Error, Instant)>,
     transport_error: Option<anyhow::Error>,
     last_read: Option<Instant>,
     pending_attach: Option<ClientMessage>,
@@ -391,6 +393,7 @@ impl Connection {
             message_stream: zess_protocol::chunks::MessageStream::default(),
             output: VecDeque::new(),
             written: 0,
+            write_error: None,
             transport_error: None,
             last_read: None,
             pending_attach: Some(ClientMessage::Attach {
@@ -411,6 +414,9 @@ impl Connection {
     }
 
     fn send(&mut self, message: &ClientMessage) -> serde_json::Result<()> {
+        if !self.writable() {
+            return Ok(());
+        }
         let was_empty = self.output.is_empty();
         let bytes = framing::encode(message)?;
         if bytes.len() > MAX_INPUT_BYTES && message.can_chunk() {
@@ -435,19 +441,20 @@ impl Connection {
         anyhow::anyhow!("server closed the connection")
     }
 
+    const fn writable(&self) -> bool {
+        self.write_error.is_none() && self.transport_error.is_none()
+    }
+
     fn flush_output(&mut self) {
         // Limit work per UI turn even while the peer is continuously writable.
         let mut budget = 64 * 1024;
-        while budget > 0 && self.transport_error.is_none() {
+        while budget > 0 {
             let Some(message) = self.output.front() else {
                 break;
             };
             let end = message.len().min(self.written + budget);
-            match self.stream.write(&message[self.written..end]) {
-                Ok(0) => {
-                    self.transport_error = Some(Self::peer_closed());
-                    break;
-                }
+            let error = match self.stream.write(&message[self.written..end]) {
+                Ok(0) => Self::peer_closed(),
                 Ok(count) => {
                     budget -= count;
                     self.written += count;
@@ -455,14 +462,14 @@ impl Connection {
                         self.output.pop_front();
                         self.written = 0;
                     }
+                    continue;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    self.transport_error = Some(error.into());
-                    break;
-                }
-            }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => error.into(),
+            };
+            self.write_error = Some((error, Instant::now() + SERVER_EXIT_TIMEOUT));
+            break;
         }
         if budget == 0 && !self.output.is_empty() {
             self.wake.signal();
@@ -472,13 +479,19 @@ impl Connection {
     fn poll(&mut self) -> Result<Vec<ServerMessage>, ConnectionError> {
         const READS_PER_TURN: usize = 8;
 
-        self.flush_output();
+        if let Some(error) = self.transport_error.take() {
+            return Err(ConnectionError::retryable(error));
+        }
+        if self.writable() {
+            self.flush_output();
+        }
         let mut messages = Vec::new();
         let mut bytes = [0; 8192];
+        let mut read_error = None;
         for read in 1..=READS_PER_TURN {
             match self.stream.read(&mut bytes) {
                 Ok(0) => {
-                    self.transport_error.get_or_insert_with(Self::peer_closed);
+                    read_error = Some(Self::peer_closed());
                     break;
                 }
                 Ok(count) => {
@@ -531,18 +544,27 @@ impl Connection {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    self.transport_error.get_or_insert_with(|| error.into());
+                    read_error = Some(error.into());
                     break;
                 }
             }
         }
-        // A final Exited or Detached can still be readable after a failed write.
-        if messages.is_empty()
-            && let Some(error) = self.transport_error.take()
-        {
-            return Err(ConnectionError::retryable(error));
-        }
-        if self.transport_error.is_some() {
+        // The reader may publish a final Exited or Detached after a failed write.
+        let write_timed_out = self
+            .write_error
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline);
+        if read_error.is_some() || write_timed_out {
+            let error = self
+                .write_error
+                .take()
+                .map(|(error, _)| error)
+                .or(read_error)
+                .expect("an ended read or expired write deadline should record a transport error");
+            if messages.is_empty() {
+                return Err(ConnectionError::retryable(error));
+            }
+            self.transport_error = Some(error);
             self.wake.signal();
         }
         Ok(messages)
