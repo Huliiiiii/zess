@@ -63,6 +63,55 @@ fn legacy_preview_with_matching_context() -> (Editor, Documents) {
 }
 
 #[test]
+fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_diff_is_ready() {
+    let (mut editor, mut documents) = legacy_preview_with_matching_context();
+    let original = editor.index.text();
+    let previous_rows = editor.section_len(&documents, Layout::Unified);
+    let current = documents.text(editor.pane.buffer_id).unwrap().text();
+    let Source::Worktree(index) = &editor.source else {
+        panic!("the preview should compare the worktree to the index");
+    };
+    editor.set_baseline(IndexSnapshot {
+        index: index.clone(),
+        text: current.clone(),
+    });
+
+    assert_eq!(editor.index.text(), original);
+    assert_eq!(
+        editor.section_len(&documents, Layout::Unified),
+        previous_rows
+    );
+    assert!(
+        editor
+            .restore_hunk_at(SectionSource::Current, 0, &mut documents)
+            .is_err()
+    );
+    assert_eq!(
+        documents.text(editor.pane.buffer_id).unwrap().text(),
+        current
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !editor.section_layout_ready(&documents) {
+        assert_eq!(editor.index.text(), original);
+        assert_eq!(
+            editor.section_len(&documents, Layout::Unified),
+            previous_rows
+        );
+        assert!(std::time::Instant::now() < deadline);
+        editor.poll_comparison(&documents);
+        std::thread::yield_now();
+    }
+    assert_eq!(editor.index.text(), current);
+    let current_rows = documents.line_count(editor.pane.buffer_id).unwrap();
+    assert_ne!(previous_rows, current_rows);
+    assert_eq!(
+        editor.section_len(&documents, Layout::Unified),
+        current_rows
+    );
+}
+
+#[test]
 fn resizing_the_git_preview_keeps_both_sides_at_the_same_comparison_line() {
     let (mut editor, mut documents) = legacy_preview_with_matching_context();
     for (width, height) in [(82, 24), (124, 40)] {
@@ -360,7 +409,7 @@ fn a_hunk_under_the_old_side_cursor_can_be_staged_and_restored_in_either_layout(
     };
     let baseline = "before\nold first\nold second\ncontext\nindex tail\n";
     let current = "before\nnew first\nnew second\ncontext\nlive tail\n";
-    for layout in [Layout::Split, Layout::Unified] {
+    let open = |layout| {
         let mut editor = Editor::comparison(
             pane,
             GitComparison::Unstaged {
@@ -448,14 +497,21 @@ fn a_hunk_under_the_old_side_cursor_can_be_staged_and_restored_in_either_layout(
             Some(DiffSide::Unstaged)
         );
 
+        (editor, documents)
+    };
+
+    for layout in [Layout::Split, Layout::Unified] {
+        let (mut editor, mut documents) = open(layout);
         editor.stage_hunk(&mut documents).unwrap();
         let requests = documents.requests();
         let [DocumentRequest::Stage { request, .. }] = requests.as_slice() else {
             panic!("expected a stage request for the hunk, got {requests:?}");
         };
         assert_eq!(request.lines, std::slice::from_ref(&(1..=2)));
+        assert!(editor.restore_hunk(&mut documents).is_err());
         assert_eq!(documents.text(pane.buffer_id).unwrap().text(), current);
 
+        let (mut editor, mut documents) = open(layout);
         editor.restore_hunk(&mut documents).unwrap();
         assert_eq!(
             documents.text(pane.buffer_id).unwrap().text(),

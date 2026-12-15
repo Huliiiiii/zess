@@ -97,13 +97,21 @@ impl Gutter {
         });
     }
 
-    fn publish(&mut self, file: File, baseline: IndexSnapshot) -> ComparisonLines {
+    fn publish(
+        &mut self,
+        file: File,
+        baseline: IndexSnapshot,
+        predicted: Option<ComparisonLines>,
+    ) -> ComparisonLines {
         let previous = self.cache.remove(&file.buffer);
-        let lines = previous
+        let previous = previous
             .filter(|cached| cached.path == file.path)
-            .and_then(|cached| cached.comparison)
-            .filter(|comparison| comparison.baseline.text == baseline.text)
-            .map_or_else(ComparisonLines::default, |comparison| comparison.lines);
+            .and_then(|cached| cached.comparison);
+        let lines = predicted.unwrap_or_else(|| match previous {
+            Some(previous) if previous.baseline.text == baseline.text => previous.lines,
+            Some(previous) => ComparisonLines::replacing(&previous.lines),
+            None => ComparisonLines::default(),
+        });
         self.cache.insert(
             file.buffer,
             CachedComparison {
@@ -132,7 +140,7 @@ impl Gutter {
 }
 
 impl Workbench {
-    fn read_git_gutter(&mut self) {
+    pub(super) fn read_git_gutter(&mut self) {
         if let Some(file) = self.git_gutter.as_ref().and_then(Gutter::next_read)
             && !self.reading_git_worktree(&file.path)
         {
@@ -209,9 +217,10 @@ impl Workbench {
         buffer: u64,
         path: &str,
         baseline: &IndexSnapshot,
+        predicted: Option<ComparisonLines>,
     ) -> ComparisonLines {
         if root.is_empty() {
-            return ComparisonLines::default();
+            return predicted.unwrap_or_default();
         }
         self.git_gutter_for(root).publish(
             File {
@@ -219,6 +228,7 @@ impl Workbench {
                 path: path.into(),
             },
             baseline.clone(),
+            predicted,
         )
     }
 
@@ -328,6 +338,12 @@ impl Workbench {
                 changed |= comparison
                     .lines
                     .poll(document, move || baseline.text.clone());
+                if let Some(index) = self.documents.optimistic_index(pane.buffer_id)
+                    && index.expected == comparison.baseline.index
+                {
+                    let text = index.text.clone();
+                    changed |= index.lines.poll(document, move || (*text).clone());
+                }
             }
         }
         changed
@@ -362,12 +378,21 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Option<&ComparisonLines> {
         let comparison = self.git_gutter_comparison(pane, state)?;
+        if let Some(index) = self.documents.optimistic_index(pane.buffer_id)
+            && index.expected == comparison.baseline.index
+            && self
+                .documents
+                .text(pane.buffer_id)
+                .is_some_and(|doc| index.lines.ready(doc))
+        {
+            return Some(&index.lines);
+        }
         Some(&comparison.lines)
     }
 
     pub(super) fn git_gutter_has_hunk(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {
-        self.git_gutter_comparison(pane, state)
-            .is_some_and(|comparison| comparison.lines.has_worktree_hunk(pane, &self.documents))
+        self.git_gutter_lines(pane, state)
+            .is_some_and(|lines| lines.has_worktree_hunk(pane, &self.documents))
     }
 
     pub(super) fn git_gutter_command(
@@ -379,26 +404,35 @@ impl Workbench {
         let Some(path) = file_path(state, pane.buffer_id) else {
             return Ok(false);
         };
-        let Some(comparison) = self
+        let Some(gutter) = self
             .git_gutter
             .as_ref()
             .filter(|gutter| gutter.workspace == state.workspace_root)
-            .and_then(|gutter| gutter.comparison(pane.buffer_id, &path))
         else {
+            return Ok(false);
+        };
+        let Some(comparison) = gutter.comparison(pane.buffer_id, &path) else {
             return Ok(false);
         };
         match name {
             "diff.apply-selection" => {
-                stage_worktree_selection(pane, &comparison.baseline.index, &mut self.documents)?;
-            }
-            "git-diff.stage-hunk" => {
-                comparison.lines.stage_hunk(
+                stage_worktree_selection(
                     pane,
                     &comparison.baseline.index,
+                    comparison.baseline.text.clone(),
                     &mut self.documents,
                 )?;
             }
+            "git-diff.stage-hunk" => {
+                comparison
+                    .lines
+                    .stage_hunk(pane, &comparison.baseline, &mut self.documents)?;
+            }
             "git-diff.restore-hunk" => {
+                ensure!(
+                    gutter.cache[&pane.buffer_id].revision == gutter.revision,
+                    "wait for the Git comparison to finish"
+                );
                 comparison.lines.restore_hunk(
                     pane,
                     &comparison.baseline.text,
@@ -406,9 +440,8 @@ impl Workbench {
                 )?;
             }
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
-                comparison
-                    .lines
-                    .move_worktree_hunk(pane, motion, &mut self.documents)?;
+                let lines = self.git_gutter_lines(pane, state).unwrap().clone();
+                lines.move_worktree_hunk(pane, motion, &mut self.documents)?;
             }
             _ => return Ok(false),
         }

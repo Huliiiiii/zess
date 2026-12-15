@@ -510,6 +510,7 @@ impl Pages {
             page.previews.focus_live_diff();
             if let Some(editor) = &mut page.live_diff
                 && Some(&editor.primary) == page.position.selection.primary.as_ref()
+                && !editor.awaiting_baseline
             {
                 editor.fallback = false;
                 if page.previews.focused_slot() != before.as_deref() {
@@ -618,9 +619,13 @@ impl Pages {
                 if let Some(lines) = comparison_lines {
                     editor.share_comparison_lines(lines.clone());
                 }
-            } else if page.live_diff_visible() {
-                // Retry after the index changed outside this editor.
+            } else {
+                editor.invalidate_baseline();
                 page.live_diff_request = None;
+                if !page.live_diff_visible() {
+                    return;
+                }
+                // Retry after the index changed outside this editor.
                 self.request_live_diff(false);
             }
         }

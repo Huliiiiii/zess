@@ -3,7 +3,7 @@ use std::{
     ops::{Range, RangeInclusive},
     path::Path,
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
 
@@ -17,7 +17,7 @@ use zess_protocol::{
 use zess_text::{RenderResult, TextBuffer, TextEffect};
 use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
 
-use crate::documents::Documents;
+use crate::documents::{Documents, OptimisticIndex};
 use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, diff_line_number};
 
 use super::presentation::{put_row, put_rows};
@@ -253,6 +253,7 @@ fn selected_worktree_lines(
 fn stage_worktree_lines(
     pane: DocumentPane,
     index: &IndexIdentity,
+    baseline: String,
     documents: &mut Documents,
     lines: Vec<RangeInclusive<usize>>,
 ) -> Result<()> {
@@ -262,21 +263,24 @@ fn stage_worktree_lines(
             index: index.clone(),
             lines,
         },
+        baseline,
     )
 }
 
 pub(crate) fn stage_worktree_selection(
     pane: DocumentPane,
     index: &IndexIdentity,
+    baseline: String,
     documents: &mut Documents,
 ) -> Result<()> {
     let lines = selected_worktree_lines(pane, documents)?;
-    stage_worktree_lines(pane, index, documents, lines)
+    stage_worktree_lines(pane, index, baseline, documents, lines)
 }
 
 fn stage_worktree_change(
     pane: DocumentPane,
     index: &IndexIdentity,
+    baseline: String,
     documents: &mut Documents,
     change: &LineChange,
 ) -> Result<()> {
@@ -287,6 +291,7 @@ fn stage_worktree_change(
     stage_worktree_lines(
         pane,
         index,
+        baseline,
         documents,
         std::iter::once(lines.start..=lines.end - 1).collect(),
     )
@@ -298,6 +303,10 @@ fn restore_worktree_change(
     lines: Range<usize>,
     replacement: String,
 ) -> Result<()> {
+    ensure!(
+        !documents.is_staging(pane.buffer_id),
+        "wait for Git to finish staging this file"
+    );
     ensure!(
         !documents.is_reloading(pane.buffer_id),
         "wait for the document to reload"
@@ -326,6 +335,7 @@ impl ComparedDocument {
 #[derive(Default)]
 struct ComparisonWork {
     completed: Option<(ComparedDocument, Rc<[AlignedChange]>)>,
+    previous: Option<(ComparedDocument, Rc<[AlignedChange]>)>,
     running: Option<mpsc::Receiver<(ComparedDocument, Vec<AlignedChange>)>>,
 }
 
@@ -333,6 +343,25 @@ struct ComparisonWork {
 pub(crate) struct ComparisonLines(Rc<RefCell<ComparisonWork>>);
 
 impl ComparisonLines {
+    pub(crate) fn replacing(previous: &Self) -> Self {
+        let work = previous.0.borrow();
+        Self(Rc::new(RefCell::new(ComparisonWork {
+            previous: work.completed.as_ref().or(work.previous.as_ref()).cloned(),
+            ..ComparisonWork::default()
+        })))
+    }
+
+    pub(crate) fn set_changes(&self, document: &TextBuffer, changes: Vec<LineChange>) {
+        self.0.borrow_mut().completed = Some((
+            ComparedDocument::new(document),
+            AlignedChange::project(changes).into(),
+        ));
+    }
+
+    pub(crate) fn ready(&self, document: &TextBuffer) -> bool {
+        self.completed(document.version()).is_some()
+    }
+
     pub(crate) fn poll(
         &self,
         modified: &TextBuffer,
@@ -344,6 +373,7 @@ impl ComparisonLines {
             match receiver.try_recv() {
                 Ok((version, changes)) => {
                     work.running = None;
+                    work.previous = None;
                     work.completed = Some((version, changes.into()));
                     completed = true;
                 }
@@ -378,7 +408,7 @@ impl ComparisonLines {
 
     pub(crate) fn line_mark(&self, lines: usize, line: usize) -> Option<ChangedLine> {
         let work = self.0.borrow();
-        let (compared, changes) = work.completed.as_ref()?;
+        let (compared, changes) = work.completed.as_ref().or(work.previous.as_ref())?;
         if compared.lines != lines {
             return None;
         }
@@ -464,13 +494,19 @@ impl ComparisonLines {
     pub(crate) fn stage_hunk(
         &self,
         pane: DocumentPane,
-        index: &IndexIdentity,
+        baseline: &IndexSnapshot,
         documents: &mut Documents,
     ) -> Result<()> {
         let change = self
             .worktree_hunk(pane, documents)
             .map_err(anyhow::Error::msg)?;
-        stage_worktree_change(pane, index, documents, &change)
+        stage_worktree_change(
+            pane,
+            &baseline.index,
+            baseline.text.clone(),
+            documents,
+            &change,
+        )
     }
 
     pub(crate) fn restore_hunk(
@@ -694,6 +730,9 @@ pub(crate) struct Editor {
     section_folds: project::SectionFolds,
     compared_document: Option<ComparedDocument>,
     comparison_lines: ComparisonLines,
+    pending_baseline: Option<(Arc<String>, ComparisonLines)>,
+    pub(super) awaiting_baseline: bool,
+    optimistic: Option<(Rc<OptimisticIndex>, ComparisonLines)>,
 }
 
 fn span(text: impl Into<String>, style: &str) -> Span {
@@ -854,6 +893,9 @@ impl Editor {
             section_folds: project::SectionFolds::default(),
             compared_document: None,
             comparison_lines: ComparisonLines::default(),
+            pending_baseline: None,
+            awaiting_baseline: false,
+            optimistic: None,
         }
     }
 
@@ -1030,26 +1072,78 @@ impl Editor {
         self.layout.set_or_toggle(layout);
     }
 
+    pub(crate) const fn invalidate_baseline(&mut self) {
+        self.awaiting_baseline = matches!(self.source, Source::Worktree(_));
+    }
+
+    const fn worktree_action_ready(&self) -> bool {
+        self.pending_baseline.is_none() && self.optimistic.is_none()
+    }
+
     pub(crate) fn set_baseline(&mut self, baseline: IndexSnapshot) {
         if !matches!(self.source, Source::Worktree(_)) {
             return;
         }
-        if self.index.rope() != baseline.text.as_str() {
-            self.index.replace_readonly(&baseline.text).unwrap();
-            self.changes = Rc::default();
-            self.section_folds.clear();
-            self.compared_document = None;
-            self.comparison_lines = ComparisonLines::default();
+        self.awaiting_baseline = false;
+        if self.optimistic_index().is_some_and(|stage| {
+            stage.expected == baseline.index && *stage.baseline == baseline.text
+        }) {
+            return;
+        }
+        self.optimistic = None;
+        if self.index.rope() == baseline.text.as_str() {
+            self.pending_baseline = None;
+        } else if self
+            .pending_baseline
+            .as_ref()
+            .is_none_or(|(text, _)| **text != baseline.text)
+        {
+            self.pending_baseline = Some((Arc::new(baseline.text), ComparisonLines::default()));
         }
         self.source = Source::Worktree(baseline.index);
     }
 
     pub(crate) fn share_comparison_lines(&mut self, lines: ComparisonLines) {
-        if matches!(self.source, Source::Worktree(_))
-            && !Rc::ptr_eq(&self.comparison_lines.0, &lines.0)
-        {
+        if !matches!(self.source, Source::Worktree(_)) {
+            return;
+        }
+        if let Some((_, original)) = &mut self.optimistic {
+            *original = lines;
+        } else if let Some((_, pending)) = &mut self.pending_baseline {
+            *pending = lines;
+        } else {
             self.comparison_lines = lines;
-            self.compared_document = None;
+        }
+    }
+
+    pub(crate) fn optimistic_index(&self) -> Option<&OptimisticIndex> {
+        self.optimistic.as_ref().map(|(index, _)| index.as_ref())
+    }
+
+    fn sync_optimistic_index(&mut self, documents: &Documents, document: &TextBuffer) {
+        let Source::Worktree(identity) = &self.source else {
+            return;
+        };
+        let predicted = documents
+            .optimistic_index(self.pane.buffer_id)
+            .filter(|stage| stage.expected == *identity);
+        if let Some((previous, _)) = &self.optimistic {
+            if predicted.is_some_and(|stage| Rc::ptr_eq(stage, previous)) {
+                return;
+            }
+            let (previous, lines) = self.optimistic.take().unwrap();
+            self.pending_baseline = Some((previous.baseline.clone(), lines));
+        }
+        if let Some(stage) = predicted
+            && self.pending_baseline.is_none()
+            && self.index.rope() == stage.baseline.as_str()
+        {
+            let text = stage.text.clone();
+            stage.lines.poll(document, move || (*text).clone());
+            if stage.lines.ready(document) {
+                self.optimistic = Some((stage.clone(), self.comparison_lines.clone()));
+                self.pending_baseline = Some((stage.text.clone(), stage.lines.clone()));
+            }
         }
     }
 
@@ -1058,8 +1152,15 @@ impl Editor {
         let Some(document) = documents.text(self.pane.buffer_id) else {
             return syntax_changed;
         };
+        self.sync_optimistic_index(documents, document);
         let compared = ComparedDocument::new(document);
-        let changes = if let Source::Staged { hunks, .. } = &self.source
+        let changes = if let Some((baseline, lines)) = &self.pending_baseline {
+            let baseline = baseline.clone();
+            lines.poll(document, move || (*baseline).clone());
+            lines
+                .completed(compared.version)
+                .map(|changes| Rc::clone(&changes))
+        } else if let Source::Staged { hunks, .. } = &self.source
             && !hunks.is_empty()
         {
             if self.compared_document == Some(compared) {
@@ -1083,6 +1184,11 @@ impl Editor {
         let Some(changes) = changes else {
             return syntax_changed;
         };
+        if let Some((baseline, lines)) = self.pending_baseline.take() {
+            self.index.replace_readonly(&baseline).unwrap();
+            self.comparison_lines = lines;
+            self.section_folds.clear();
+        }
         self.compared_document = Some(compared);
         self.changes = changes;
         self.section_folds.rebuild(
@@ -1103,6 +1209,9 @@ impl Editor {
     }
 
     pub(crate) fn selection_side(&self, documents: &Documents) -> Option<DiffSide> {
+        if self.pending_baseline.is_some() {
+            return None;
+        }
         match self.source {
             Source::Worktree(_) => (!self.baseline_focused
                 && self
@@ -1126,14 +1235,22 @@ impl Editor {
     }
 
     pub(crate) fn stage(&self, documents: &mut Documents) -> Result<()> {
-        let Source::Worktree(index) = &self.source else {
-            anyhow::bail!("use the unstage-hunk command in a staged comparison");
-        };
         ensure!(
             !self.baseline_focused,
             "select lines on the new side of the Git comparison"
         );
-        stage_worktree_selection(self.pane, index, documents)
+        self.stage_selected_worktree_lines(documents)
+    }
+
+    pub(crate) fn stage_selected_worktree_lines(&self, documents: &mut Documents) -> Result<()> {
+        let Source::Worktree(index) = &self.source else {
+            anyhow::bail!("use the unstage-hunk command in a staged comparison");
+        };
+        ensure!(
+            self.worktree_action_ready(),
+            "wait for the Git comparison to finish"
+        );
+        stage_worktree_selection(self.pane, index, self.index.text(), documents)
     }
 
     pub(crate) fn cursor_source_line(
@@ -1159,11 +1276,15 @@ impl Editor {
         let Source::Worktree(index) = &self.source else {
             anyhow::bail!("open an unstaged comparison to stage a hunk");
         };
+        ensure!(
+            self.section_layout_ready(documents) && self.worktree_action_ready(),
+            "wait for the Git comparison to finish"
+        );
         let change = self
             .comparison_lines
             .worktree_hunk_at(self.pane, source, line, documents)
             .map_err(anyhow::Error::msg)?;
-        stage_worktree_change(self.pane, index, documents, &change)
+        stage_worktree_change(self.pane, index, self.index.text(), documents, &change)
     }
 
     pub(crate) fn stage_hunk(&self, documents: &mut Documents) -> Result<()> {
@@ -1180,6 +1301,12 @@ impl Editor {
         ensure!(
             matches!(self.source, Source::Worktree(_)),
             "open an unstaged comparison to restore a hunk"
+        );
+        ensure!(
+            !self.awaiting_baseline
+                && self.section_layout_ready(documents)
+                && self.worktree_action_ready(),
+            "wait for the Git comparison to finish"
         );
         let change = self
             .comparison_lines
@@ -1340,6 +1467,9 @@ impl Editor {
     }
 
     pub(crate) fn cursor_hunk_side(&self, documents: &Documents) -> Option<DiffSide> {
+        if self.pending_baseline.is_some() {
+            return None;
+        }
         let (source, line) = self.cursor_source_line(documents).ok()?;
         match self.source {
             Source::Worktree(_) => self

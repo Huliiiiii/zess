@@ -3,10 +3,13 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, mpsc},
+    thread,
 };
 
 use anyhow::{Context, Result, ensure};
-use zess_git::IndexSnapshot;
+use zess_git::{IndexIdentity, IndexSnapshot, LineChange, compare_lines, select_lines};
 use zess_plugin::CommandCount;
 use zess_protocol::{
     CommandAction,
@@ -20,8 +23,35 @@ use zess_text::{
     DocumentStep, InsertHistory, Registers, RenderResult, TextBuffer, TextCommand, TextEffect,
 };
 
+use crate::pages::live_diff::ComparisonLines;
+
 #[cfg(test)]
 mod tests;
+
+pub(crate) struct OptimisticIndex {
+    pub(crate) sequence: u64,
+    pub(crate) expected: IndexIdentity,
+    pub(crate) baseline: Arc<String>,
+    pub(crate) head: Option<Arc<String>>,
+    pub(crate) text: Arc<String>,
+    pub(crate) staged: Vec<LineChange>,
+    pub(crate) lines: ComparisonLines,
+}
+
+struct PredictedChanges {
+    baseline: String,
+    head: Option<String>,
+    text: String,
+    staged: Vec<LineChange>,
+    unstaged: Vec<LineChange>,
+}
+
+enum StagePrediction {
+    Queued { baseline: String, contents: String },
+    Running(mpsc::Receiver<PredictedChanges>),
+    Ready(Rc<OptimisticIndex>),
+    Unavailable,
+}
 
 enum Action {
     Step(DocumentStep),
@@ -32,6 +62,8 @@ enum Action {
     },
     Stage {
         request: DocumentStage,
+        version: u64,
+        prediction: StagePrediction,
         view_id: u64,
         cursor: Option<(usize, usize)>,
     },
@@ -112,6 +144,12 @@ impl Replica {
         for step in self.text.take_document_steps() {
             self.queue(Action::Step(step));
         }
+    }
+
+    fn is_staging(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|pending| matches!(pending.action, Action::Stage { .. }))
     }
 
     fn has_pending(&self) -> bool {
@@ -322,6 +360,7 @@ pub(super) struct StagedDocument {
     pub(super) buffer_id: u64,
     pub(super) advance_view: Option<u64>,
     pub(super) baseline: IndexSnapshot,
+    pub(super) predicted_lines: Option<ComparisonLines>,
     pub(super) git_worktree: Result<zess_git::GitStageUpdate, zess_error::ErrorReport>,
 }
 
@@ -570,6 +609,51 @@ impl Documents {
         Ok(update)
     }
 
+    fn receive_stage(
+        &mut self,
+        buffer_id: u64,
+        sequence: u64,
+        version: u64,
+        baseline: IndexSnapshot,
+        git_worktree: Result<zess_git::GitStageUpdate, zess_error::ErrorReport>,
+    ) -> Result<DocumentUpdate> {
+        let Some(doc) = self.copies.get_mut(&buffer_id) else {
+            return Ok(DocumentUpdate::default());
+        };
+        let Some(Action::Stage {
+            view_id,
+            cursor,
+            version: staged_version,
+            prediction,
+            ..
+        }) = doc.sent_action(sequence)
+        else {
+            return Ok(DocumentUpdate::default());
+        };
+        let predicted_lines = match prediction {
+            StagePrediction::Ready(predicted) if *predicted.text == baseline.text => {
+                Some(predicted.lines.clone())
+            }
+            _ => None,
+        };
+        let advance_view = (*staged_version == doc.text.version()
+            && doc.views.contains(view_id)
+            && Some(doc.text.view(*view_id).cursor()) == *cursor)
+            .then_some(*view_id);
+        let conflicted = doc.complete(version, doc.modified)?;
+        Ok(DocumentUpdate {
+            staged: Some(StagedDocument {
+                buffer_id,
+                advance_view: advance_view.filter(|_| !conflicted),
+                baseline,
+                predicted_lines,
+                git_worktree,
+            }),
+            notice: conflicted.then(|| conflict_notice(buffer_id)),
+            ..DocumentUpdate::default()
+        })
+    }
+
     fn apply_event(&mut self, event: DocumentEvent) -> Result<DocumentUpdate> {
         let mut update = DocumentUpdate::default();
         update.notice = match event {
@@ -623,27 +707,13 @@ impl Documents {
                 text,
                 git_worktree,
             } => {
-                let Some(doc) = self.copies.get_mut(&buffer_id) else {
-                    return Ok(update);
-                };
-                let Some(Action::Stage {
-                    view_id, cursor, ..
-                }) = doc.sent_action(sequence)
-                else {
-                    return Ok(update);
-                };
-                let advance_view = (doc.views.contains(view_id)
-                    && Some(doc.text.view(*view_id).cursor()) == *cursor)
-                    .then_some(*view_id);
-                let modified = doc.modified;
-                let conflicted = doc.complete(version, modified)?;
-                update.staged = Some(StagedDocument {
+                return self.receive_stage(
                     buffer_id,
-                    advance_view,
-                    baseline: IndexSnapshot { index, text },
+                    sequence,
+                    version,
+                    IndexSnapshot { index, text },
                     git_worktree,
-                });
-                conflicted.then(|| conflict_notice(buffer_id))
+                );
             }
             DocumentEvent::Conflict {
                 buffer_id,
@@ -655,6 +725,9 @@ impl Documents {
                 };
                 if doc.sent_action(sequence).is_none() {
                     return Ok(update);
+                }
+                if doc.is_staging() {
+                    update.stage_failed = Some(buffer_id);
                 }
                 doc.reset_dispatch();
                 doc.observed = None;
@@ -970,7 +1043,12 @@ impl Documents {
         Ok(())
     }
 
-    pub(super) fn stage(&mut self, pane: DocumentPane, request: DocumentStage) -> Result<()> {
+    pub(super) fn stage(
+        &mut self,
+        pane: DocumentPane,
+        request: DocumentStage,
+        baseline: String,
+    ) -> Result<()> {
         let cursor = self.position(pane.buffer_id, pane.view_id);
         let doc = self
             .copies
@@ -982,13 +1060,127 @@ impl Documents {
             matches!(doc.recovery, Recovery::Ready),
             "resolve the document conflict before staging"
         );
+        ensure!(
+            !doc.is_staging(),
+            "wait for Git to finish staging this file"
+        );
         doc.queue_recorded_steps();
         doc.queue(Action::Stage {
             request,
+            version: doc.text.version(),
+            prediction: StagePrediction::Queued {
+                baseline,
+                contents: doc.text.text(),
+            },
             view_id: pane.view_id,
             cursor,
         });
         Ok(())
+    }
+
+    pub(crate) fn is_staging(&self, buffer: u64) -> bool {
+        self.copies.get(&buffer).is_some_and(Replica::is_staging)
+    }
+
+    pub(crate) fn optimistic_index(&self, buffer: u64) -> Option<&Rc<OptimisticIndex>> {
+        let doc = self.copies.get(&buffer)?;
+        if !matches!(doc.recovery, Recovery::Ready) {
+            return None;
+        }
+        doc.pending
+            .iter()
+            .find_map(|pending| match &pending.action {
+                Action::Stage {
+                    prediction: StagePrediction::Ready(index),
+                    ..
+                } => Some(index),
+                _ => None,
+            })
+    }
+
+    pub(super) fn poll_optimistic_indexes(
+        &mut self,
+        stage_head: impl Fn(u64, &Documents, &str) -> Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        let mut jobs = Vec::new();
+        for (&buffer, doc) in &self.copies {
+            if !matches!(doc.recovery, Recovery::Ready) {
+                continue;
+            }
+            for (position, pending) in doc.pending.iter().enumerate() {
+                let Action::Stage { prediction, .. } = &pending.action else {
+                    continue;
+                };
+                let head = match prediction {
+                    StagePrediction::Queued { baseline, .. } => stage_head(buffer, self, baseline),
+                    StagePrediction::Running(_) => None,
+                    StagePrediction::Ready(_) | StagePrediction::Unavailable => break,
+                };
+                jobs.push((buffer, position, head));
+                break;
+            }
+        }
+        for (buffer, position, head) in jobs {
+            let doc = self.copies.get_mut(&buffer).unwrap();
+            let pending = &mut doc.pending[position];
+            let Action::Stage {
+                request,
+                version,
+                prediction,
+                ..
+            } = &mut pending.action
+            else {
+                unreachable!("only staged document requests have predictions");
+            };
+            match prediction {
+                StagePrediction::Queued { baseline, contents } => {
+                    let baseline = std::mem::take(baseline);
+                    let contents = std::mem::take(contents);
+                    let selection = request.lines.clone();
+                    let (tx, rx) = mpsc::channel();
+                    *prediction = StagePrediction::Running(rx);
+                    thread::spawn(move || {
+                        let Ok(text) = select_lines(&baseline, &contents, &selection) else {
+                            return;
+                        };
+                        let staged = compare_lines(head.as_ref().unwrap_or(&baseline), &text);
+                        let unstaged = compare_lines(&text, &contents);
+                        let _ = tx.send(PredictedChanges {
+                            baseline,
+                            head,
+                            text,
+                            staged,
+                            unstaged,
+                        });
+                    });
+                }
+                StagePrediction::Running(receiver) => match receiver.try_recv() {
+                    Ok(result) => {
+                        let lines = ComparisonLines::default();
+                        if *version == doc.text.version() {
+                            lines.set_changes(&doc.text, result.unstaged);
+                        }
+                        *prediction = StagePrediction::Ready(Rc::new(OptimisticIndex {
+                            sequence: pending.sequence,
+                            expected: request.index.clone(),
+                            baseline: Arc::new(result.baseline),
+                            head: result.head.map(Arc::new),
+                            text: Arc::new(result.text),
+                            staged: result.staged,
+                            lines,
+                        }));
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        *prediction = StagePrediction::Unavailable;
+                    }
+                },
+                StagePrediction::Ready(_) | StagePrediction::Unavailable => {}
+            }
+        }
+        changed
     }
 
     pub(crate) fn render(

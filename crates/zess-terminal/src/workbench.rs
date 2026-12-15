@@ -1152,7 +1152,8 @@ impl Workbench {
     }
 
     pub(super) fn poll_syntax(&mut self) -> bool {
-        let mut changed = self.documents.poll_syntax()
+        let mut changed = self.poll_optimistic_indexes()
+            | self.documents.poll_syntax()
             | self.pages.poll_syntax()
             | self.pages.poll_outline(&mut self.documents)
             | self.pages.poll_live_diff(&self.documents);
@@ -1223,6 +1224,7 @@ impl Workbench {
                     self.update_git_comparison(
                         staged.buffer_id,
                         &staged.baseline,
+                        staged.predicted_lines,
                         state,
                         !comparison_already_invalidated,
                     );
@@ -1235,16 +1237,7 @@ impl Workbench {
             self.refresh_open_git_project(state);
         }
         if let Some(buffer) = stage_failed {
-            for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
-                pages.update_live_diff(buffer, None, None);
-            }
-            if self
-                .active_pane()
-                .is_some_and(|pane| pane.buffer_id == buffer)
-            {
-                self.refresh_git_comparison();
-                self.refresh_git_gutter();
-            }
+            self.revalidate_git_document_comparison(buffer, state);
         }
         self.prune_saved_git_worktree_comparisons(state);
         self.restore_document_positions(&mut effects)?;

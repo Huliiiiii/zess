@@ -542,6 +542,10 @@ impl Pages {
         }
     }
 
+    pub(crate) fn awaiting_git_worktree(&self) -> bool {
+        self.transport.git_worktree.borrow().required.is_some()
+    }
+
     pub(crate) fn request_git_worktree(&self, subscription_id: u64) {
         self.transport.request_git_worktree(subscription_id);
     }

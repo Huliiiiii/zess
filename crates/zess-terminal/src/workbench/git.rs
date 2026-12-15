@@ -689,7 +689,7 @@ impl Workbench {
         path: &str,
         baseline: &IndexSnapshot,
     ) -> ComparisonLines {
-        let lines = self.cache_git_worktree(workspace, buffer, path, baseline);
+        let lines = self.cache_git_worktree(workspace, buffer, path, baseline, None);
         self.apply_worktree_baseline_to_views(buffer, baseline, Some(&lines));
         lines
     }
@@ -698,9 +698,13 @@ impl Workbench {
         &mut self,
         buffer: u64,
         baseline: &IndexSnapshot,
+        predicted_lines: Option<ComparisonLines>,
         state: &SessionSnapshot,
         invalidate_comparison: bool,
     ) {
+        if let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) {
+            project.confirm_stage(buffer, &self.documents);
+        }
         if let Some(path) = super::git_gutter::file_path(state, buffer) {
             if invalidate_comparison && let Some(git) = &mut self.git {
                 git.query = match std::mem::take(&mut git.query) {
@@ -712,15 +716,30 @@ impl Workbench {
                     query => query,
                 };
             }
-            self.publish_git_worktree(&state.workspace_root, buffer, &path, baseline);
+            let lines = self.cache_git_worktree(
+                &state.workspace_root,
+                buffer,
+                &path,
+                baseline,
+                predicted_lines,
+            );
+            self.apply_worktree_baseline_to_views(buffer, baseline, Some(&lines));
             if invalidate_comparison
                 && let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut())
             {
                 project.invalidate_comparisons(Some(&[path.into_owned()]));
             }
         } else {
-            self.apply_worktree_baseline_to_views(buffer, baseline, None);
+            self.apply_worktree_baseline_to_views(buffer, baseline, predicted_lines.as_ref());
         }
+    }
+
+    pub(super) fn poll_optimistic_indexes(&mut self) -> bool {
+        let project = self.git.as_ref().and_then(|git| git.project.as_ref());
+        self.documents
+            .poll_optimistic_indexes(|buffer, documents, baseline| {
+                project.and_then(|project| project.stage_head(buffer, documents, baseline))
+            })
     }
 
     pub(super) fn revalidate_git_document_comparison(
@@ -729,10 +748,18 @@ impl Workbench {
         state: &SessionSnapshot,
     ) {
         for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
+            pages.poll_live_diff(&self.documents);
             pages.update_live_diff(buffer, None, None);
+        }
+        self.poll_git_comparison();
+        if let Some(editor) = self.git.as_mut().and_then(|git| git.comparison.as_mut())
+            && editor.pane.buffer_id == buffer
+        {
+            editor.invalidate_baseline();
         }
         if let Some(path) = super::git_gutter::file_path(state, buffer) {
             self.invalidate_git_sidebar_comparison(Some(&[path.into_owned()]));
+            self.read_git_gutter();
         }
     }
 
@@ -740,14 +767,17 @@ impl Workbench {
         let Some(git) = &mut self.git else {
             return false;
         };
-        let project_changed = git
-            .project
-            .as_mut()
-            .is_some_and(|project| project.poll(&mut self.documents));
+        let previous = git.active_editor().map(|editor| editor.pane);
+        let project_changed = git.project.as_mut().is_some_and(|project| {
+            project.poll(&mut self.documents, git.pages.awaiting_git_worktree())
+        });
         let comparison_changed = git
             .comparison
             .as_mut()
             .is_some_and(|editor| editor.poll_comparison(&self.documents));
+        if previous != git.active_editor().map(|editor| editor.pane) {
+            self.activate_git_project();
+        }
         let hunk_changed = self.poll_git_project_hunk_jump();
         self.read_git_project(ProjectRead::Selection);
         project_changed || comparison_changed || hunk_changed

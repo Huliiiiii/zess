@@ -53,6 +53,18 @@ impl ProjectFile {
             DiffSide::Unstaged => self.unstaged.as_ref(),
         }
     }
+
+    fn editor<'a>(
+        &self,
+        side: DiffSide,
+        sections: &'a HashMap<ComparisonKey, CachedSection>,
+    ) -> Option<&'a DiffEditor> {
+        sections
+            .get(&(side, self.target(side)?.clone()))?
+            .content
+            .as_ref()
+            .ok()
+    }
 }
 
 struct PendingComparison {
@@ -258,8 +270,10 @@ impl ProjectDiff {
 
     fn combined_path(&self, file: usize) -> Option<&str> {
         let file = self.files.get(file)?;
-        (file.staged.is_some() && file.unstaged.is_some() && self.explicit_side(file).is_none())
-            .then_some(&file.path)
+        (self.explicit_side(file).is_none()
+            && ((file.staged.is_some() && file.unstaged.is_some())
+                || self.combined.contains_key(&file.path)))
+        .then_some(&file.path)
     }
 
     fn editor(&self, file: usize) -> Option<&DiffEditor> {
@@ -896,8 +910,31 @@ impl ProjectDiff {
     }
 
     pub(super) fn active_fresh(&self) -> bool {
-        self.key(self.active).is_some_and(|key| self.fresh(&key))
-            && self.needed(self.active).is_none()
+        let Some(file) = self.files.get(self.active) else {
+            return false;
+        };
+        if self.needed(self.active).is_some() {
+            return false;
+        }
+        let unstaged = file.editor(DiffSide::Unstaged, &self.sections);
+        if unstaged.is_some_and(|editor| editor.optimistic_index().is_some()) {
+            return false;
+        }
+        let Some(combined) = self.combined.get(&file.path) else {
+            return true;
+        };
+        if combined.is_optimistic() {
+            return false;
+        }
+        if self.explicit_side(file).is_some() {
+            return true;
+        }
+        let (Some(staged), Some(unstaged)) =
+            (file.editor(DiffSide::Staged, &self.sections), unstaged)
+        else {
+            return false;
+        };
+        combined.matches_sources(staged, unstaged)
     }
 
     pub(super) fn active_unavailable(&self) -> bool {
@@ -1051,11 +1088,8 @@ impl ProjectDiff {
             self.text_selection = selection;
         }
         let files = &self.files;
-        self.combined.retain(|path, _| {
-            files
-                .iter()
-                .any(|file| &file.path == path && file.staged.is_some() && file.unstaged.is_some())
-        });
+        self.combined
+            .retain(|path, _| files.iter().any(|file| &file.path == path));
         let included = |(side, target): &ComparisonKey| {
             files.iter().any(|file| file.target(*side) == Some(target))
         };
@@ -1379,6 +1413,14 @@ impl ProjectDiff {
     fn enter(&mut self, documents: &mut Documents) -> bool {
         let layout = self.effective_layout();
         if let Some(SectionEntry::SourceLine(line)) = self.enter_row {
+            // A retained section still displays the previous document while the
+            // remaining side loads. Apply the source line to its replacement.
+            if let Some(file) = self.files.get(self.active)
+                && (file.staged.is_none() || file.unstaged.is_none())
+                && self.combined.contains_key(&file.path)
+            {
+                return false;
+            }
             let Some(editor) = self
                 .active_editor_mut()
                 .filter(|editor| editor.section_layout_ready(documents))
@@ -1651,41 +1693,128 @@ impl ProjectDiff {
         }
     }
 
-    pub(super) fn poll(&mut self, documents: &mut Documents) -> bool {
+    pub(super) fn stage_head(
+        &self,
+        buffer: u64,
+        documents: &Documents,
+        baseline: &str,
+    ) -> Option<String> {
+        let ((_, target), _) = self.sections.iter().find(|((side, _), cache)| {
+            *side == DiffSide::Unstaged
+                && cache
+                    .content
+                    .as_ref()
+                    .is_ok_and(|editor| editor.pane.buffer_id == buffer)
+        })?;
+        let file = &self.files[self.file(&target.path)?];
+        let key = (DiffSide::Staged, file.staged.clone()?);
+        if !self.fresh(&key) {
+            return None;
+        }
+        let editor = self.sections.get(&key)?.content.as_ref().ok()?;
+        (documents.text(editor.pane.buffer_id)?.rope() == baseline).then(|| editor.baseline_text())
+    }
+
+    pub(super) fn confirm_stage(&mut self, buffer: u64, documents: &Documents) {
+        for ((side, target), section) in &mut self.sections {
+            let Ok(editor) = &mut section.content else {
+                continue;
+            };
+            if *side != DiffSide::Unstaged || editor.pane.buffer_id != buffer {
+                continue;
+            }
+            if let Some(combined) = self.combined.get_mut(&target.path) {
+                combined.confirm_stage();
+            } else if let Some(combined) = CombinedSection::retain_worktree(editor, documents) {
+                // If the receipt beats the prediction, keep the worktree layout
+                // until the staged comparison loads.
+                self.combined.insert(target.path.clone(), combined);
+            }
+        }
+    }
+
+    pub(super) fn poll(&mut self, documents: &mut Documents, awaiting_worktree: bool) -> bool {
         let mut changed = self.update_selection_sources(documents);
+        let mut has_predictions = false;
         for cache in self.sections.values_mut() {
             if let Ok(editor) = &mut cache.content {
                 changed |= editor.poll_comparison(documents);
+                has_predictions |= editor.optimistic_index().is_some();
             }
         }
         for file in &self.files {
-            let (Some(staged), Some(unstaged)) = (&file.staged, &file.unstaged) else {
-                continue;
-            };
-            let staged = (DiffSide::Staged, staged.clone());
-            let unstaged = (DiffSide::Unstaged, unstaged.clone());
-            if !self.fresh(&staged) || !self.fresh(&unstaged) {
+            if !has_predictions
+                && (file.staged.is_none() || file.unstaged.is_none())
+                && !self.combined.contains_key(&file.path)
+            {
                 continue;
             }
-            let (Ok(staged), Ok(unstaged)) = (
-                &self.sections[&staged].content,
-                &self.sections[&unstaged].content,
-            ) else {
+            if awaiting_worktree
+                && self
+                    .combined
+                    .get(&file.path)
+                    .is_some_and(CombinedSection::stage_confirmed)
+            {
+                continue;
+            }
+            let worktree = file.editor(DiffSide::Unstaged, &self.sections);
+            let prediction = worktree.and_then(DiffEditor::optimistic_index);
+            if file.staged.is_some() && prediction.is_some_and(|index| index.head.is_none()) {
+                continue;
+            }
+            if prediction.is_some_and(|index| index.staged.is_empty()) {
                 changed |= self.combined.remove(&file.path).is_some();
                 continue;
-            };
+            }
+            let optimistic = prediction.is_some();
+            let rollback = self.combined.get(&file.path).is_some_and(|section| {
+                section.is_optimistic()
+                    && !section.stage_confirmed()
+                    && documents
+                        .optimistic_index(section.editor.pane.buffer_id)
+                        .is_none()
+            });
+            if !optimistic
+                && !rollback
+                && [DiffSide::Staged, DiffSide::Unstaged]
+                    .into_iter()
+                    .any(|side| {
+                        file.target(side)
+                            .is_some_and(|target| !self.fresh(&(side, target.clone())))
+                    })
+            {
+                continue;
+            }
+            let published = file.editor(DiffSide::Staged, &self.sections);
+            if !optimistic && (published.is_none() || worktree.is_none()) {
+                if published
+                    .or(worktree)
+                    .is_none_or(|editor| editor.section_layout_ready(documents))
+                {
+                    changed |= self.combined.remove(&file.path).is_some();
+                }
+                continue;
+            }
+            let worktree = worktree.expect("a combined comparison requires a worktree editor");
+            if !worktree.section_layout_ready(documents)
+                || !optimistic
+                    && published.is_some_and(|editor| !editor.section_layout_ready(documents))
+            {
+                continue;
+            }
             if let Some(combined) = self.combined.get_mut(&file.path)
-                && combined.matches_sources(staged, unstaged)
+                && (combined.matches_prediction(worktree)
+                    || published.is_some_and(|editor| combined.matches_sources(editor, worktree)))
             {
                 changed |= combined.editor.poll_section_syntax();
                 continue;
             }
             let previous = self.combined.remove(&file.path);
             let was_combined = previous.is_some();
-            if let Some(mut combined) =
-                CombinedSection::update(previous, staged, unstaged, documents, self.folds_open)
+            if let Some(combined) =
+                CombinedSection::update(previous, published, worktree, documents, self.folds_open)
             {
-                changed |= !was_combined || combined.editor.poll_section_syntax();
+                changed = true;
                 self.combined.insert(file.path.clone(), combined);
             } else {
                 changed |= was_combined;
@@ -2473,6 +2602,14 @@ impl Workbench {
             project.active_fresh(),
             "wait for the Git comparison to finish"
         );
+        if let Some(worktree) =
+            project.files[project.active].editor(DiffSide::Unstaged, &project.sections)
+        {
+            anyhow::ensure!(
+                !self.documents.is_staging(worktree.pane.buffer_id),
+                "wait for Git to finish staging this file"
+            );
+        }
         if name == "diff.apply-selection" {
             if let Some(request) = project.combined_selection(&self.documents)? {
                 let subscription_id = git
@@ -2483,6 +2620,16 @@ impl Workbench {
                     subscription_id,
                     request,
                 }));
+                return Ok(true);
+            }
+            if project
+                .combined_path(project.active)
+                .is_some_and(|path| project.combined.contains_key(path))
+                && let Some(editor) =
+                    project.files[project.active].editor(DiffSide::Unstaged, &project.sections)
+                && !editor.is_worktree_deleted()
+            {
+                editor.stage_selected_worktree_lines(&mut self.documents)?;
                 return Ok(true);
             }
             return Ok(false);

@@ -57,6 +57,7 @@ impl SectionRow {
     }
 }
 
+#[derive(Clone)]
 struct SectionFold {
     original: Range<usize>,
     modified_start: usize,
@@ -95,7 +96,7 @@ impl SectionFold {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SectionFolds {
     folds: Vec<SectionFold>,
     default_open: bool,
@@ -485,9 +486,15 @@ fn project_hunk_at(
         .then_some(hunks[index])
 }
 
+enum StagedComparison {
+    Published(Rc<[AlignedChange]>),
+    Optimistic(u64),
+    Confirmed,
+}
+
 pub(crate) struct CombinedSection {
     pub(crate) editor: Editor,
-    staged: Rc<[AlignedChange]>,
+    staged: StagedComparison,
     unstaged: Rc<[AlignedChange]>,
     pub(crate) hunks: Vec<ProjectHunk>,
 }
@@ -617,12 +624,61 @@ impl CombinedSection {
     }
 
     pub(crate) fn matches_sources(&self, staged: &Editor, unstaged: &Editor) -> bool {
-        Rc::ptr_eq(&self.staged, &staged.changes) && Rc::ptr_eq(&self.unstaged, &unstaged.changes)
+        matches!(&self.staged, StagedComparison::Published(changes) if Rc::ptr_eq(changes, &staged.changes))
+            && Rc::ptr_eq(&self.unstaged, &unstaged.changes)
+            && unstaged.pending_baseline.is_none()
+            && unstaged.optimistic_index().is_none()
+    }
+
+    pub(crate) const fn is_optimistic(&self) -> bool {
+        !matches!(self.staged, StagedComparison::Published(_))
+    }
+
+    pub(crate) fn retain_worktree(unstaged: &mut Editor, documents: &Documents) -> Option<Self> {
+        let Source::Worktree(identity) = &unstaged.source else {
+            return None;
+        };
+        if !unstaged.section_layout_ready(documents) || unstaged.optimistic_index().is_some() {
+            return None;
+        }
+        let mut replacement = Editor::new_comparison(
+            unstaged.pane,
+            String::new(),
+            unstaged.target.clone(),
+            Source::Worktree(identity.clone()),
+            &unstaged.index.text(),
+        );
+        replacement.changes = unstaged.changes.clone();
+        replacement.compared_document = unstaged.compared_document;
+        replacement.comparison_lines = unstaged.comparison_lines.clone();
+        replacement.section_folds = unstaged.section_folds.clone();
+        let editor = std::mem::replace(unstaged, replacement);
+        let (_, hunks) = combine_project_changes(&[], &editor.changes);
+        Some(Self {
+            staged: StagedComparison::Confirmed,
+            unstaged: editor.changes.clone(),
+            editor,
+            hunks,
+        })
+    }
+
+    pub(crate) fn confirm_stage(&mut self) {
+        self.staged = StagedComparison::Confirmed;
+    }
+
+    pub(crate) const fn stage_confirmed(&self) -> bool {
+        matches!(self.staged, StagedComparison::Confirmed)
+    }
+
+    pub(crate) fn matches_prediction(&self, unstaged: &Editor) -> bool {
+        matches!(self.staged, StagedComparison::Optimistic(sequence)
+            if unstaged.optimistic_index().is_some_and(|index| index.sequence == sequence))
+            && Rc::ptr_eq(&self.unstaged, &unstaged.changes)
     }
 
     pub(crate) fn update(
         previous: Option<Self>,
-        staged: &Editor,
+        staged: Option<&Editor>,
         unstaged: &Editor,
         documents: &Documents,
         folds_open: bool,
@@ -632,20 +688,35 @@ impl CombinedSection {
             Source::WorktreeDeletion(identity) => Source::WorktreeDeletion(identity.clone()),
             Source::Staged { .. } => return None,
         };
-        if !staged.section_layout_ready(documents) || !unstaged.section_layout_ready(documents) {
-            return previous;
-        }
-        // Only compose snapshots that share the exact same Index text.
-        if documents.text(staged.pane.buffer_id)?.rope() != unstaged.index.rope() {
-            return None;
-        }
-        let (changes, hunks) = combine_project_changes(&staged.changes, &unstaged.changes);
+        let head;
+        let predicted;
+        let (baseline, changes, staged) = if let Some(index) = unstaged.optimistic_index() {
+            predicted = AlignedChange::project(index.staged.clone());
+            (
+                index.head.as_ref().unwrap_or(&index.baseline).as_str(),
+                predicted.as_slice(),
+                StagedComparison::Optimistic(index.sequence),
+            )
+        } else {
+            let staged = staged?;
+            // Only compose snapshots that share the exact same Index text.
+            if documents.text(staged.pane.buffer_id)?.rope() != unstaged.index.rope() {
+                return None;
+            }
+            head = staged.index.text();
+            (
+                head.as_str(),
+                staged.changes.as_ref(),
+                StagedComparison::Published(staged.changes.clone()),
+            )
+        };
+        let (changes, hunks) = combine_project_changes(changes, &unstaged.changes);
         let mut editor = if let Some(previous) = previous {
             let mut editor = previous.editor;
             editor.baseline_focused |= matches!(source, Source::WorktreeDeletion(_));
             editor.source = source;
-            if editor.index.rope() != staged.index.rope() {
-                editor.index.replace_readonly(&staged.index.text()).ok()?;
+            if editor.index.rope() != baseline {
+                editor.index.replace_readonly(baseline).ok()?;
             }
             editor
         } else {
@@ -654,7 +725,7 @@ impl CombinedSection {
                 String::new(),
                 unstaged.target.clone(),
                 source,
-                &staged.index.text(),
+                baseline,
             )
         };
         editor.pane = unstaged.pane;
@@ -668,7 +739,7 @@ impl CombinedSection {
         );
         Some(Self {
             editor,
-            staged: staged.changes.clone(),
+            staged,
             unstaged: unstaged.changes.clone(),
             hunks,
         })
@@ -814,10 +885,15 @@ impl Editor {
         mapped
     }
 
+    pub(crate) fn baseline_text(&self) -> String {
+        self.index.text()
+    }
+
     pub(crate) fn section_layout_ready(&self, documents: &Documents) -> bool {
-        documents
-            .text(self.pane.buffer_id)
-            .is_some_and(|document| self.compared_document == Some(ComparedDocument::new(document)))
+        self.pending_baseline.is_none()
+            && documents.text(self.pane.buffer_id).is_some_and(|document| {
+                self.compared_document == Some(ComparedDocument::new(document))
+            })
     }
 
     pub(crate) fn section_geometry_available(&self, documents: &Documents) -> bool {

@@ -127,7 +127,7 @@ pub fn compare_lines(original: &str, modified: &str) -> Vec<LineChange> {
         .collect()
 }
 
-fn select_lines(
+pub fn select_lines(
     original: &str,
     modified: &str,
     selection: &[RangeInclusive<usize>],

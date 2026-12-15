@@ -3652,6 +3652,91 @@ fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
 }
 
 #[test]
+fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
+    let mut state = SessionSnapshot::default();
+    state.editor_options.mouse = true;
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = ["a.txt"];
+    let before = git_worktree_snapshot(&state, &files, &[], &files);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        before.clone(),
+        &[],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let context = "unchanged\n".repeat(30);
+    let old = format!("{context}old ending\n");
+    let new = format!("{context}new ending\n");
+    publish_project_file(&mut workbench, &state, &read, 7, &old, &new);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old ending");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "new ending",
+    );
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 30);
+    command(&mut workbench, &state, "git-diff.stage-hunk");
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            sequence,
+            version,
+            ..
+        },
+    ] = workbench.documents.requests()[..]
+    else {
+        panic!("the last hunk should produce a stage request");
+    };
+    let written = index_snapshot("a.txt", "written", &new);
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id,
+                sequence,
+                version,
+                index: written.index,
+                text: written.text,
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &files, &files, &[]),
+                    Some(&before),
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(staged.2, DiffSide::Staged);
+    publish_project_file(&mut workbench, &state, &staged, 9, &old, &new);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_git_comparison();
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        if frame
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| span.style == "added.marker.staged")
+        {
+            assert_eq!(frame.cursor.unwrap().1, hit(&frame, "new ending").1);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
+    assert_eq!(workbench.documents.position(9, 1).unwrap().0, 30);
+}
+
+#[test]
 fn staging_the_last_hunk_of_a_file_skips_staged_files_while_loading_the_next_change() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
@@ -3702,6 +3787,8 @@ fn staging_the_last_hunk_of_a_file_skips_staged_files_while_loading_the_next_cha
         )
         .unwrap();
     workbench.poll_git_comparison();
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&frame, "old a").1 < hit(&frame, "new a").1);
     let reads = comparison_reads(&workbench);
     let last = reads.iter().find(|read| read.3.path == "c.txt").unwrap();
     assert_eq!(
@@ -5223,6 +5310,20 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
     ));
     assert!(workbench.documents.requests().is_empty());
     assert!(workbench.documents.text(7).unwrap().text().contains('Y'));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while workbench
+        .pages
+        .live_editor()
+        .unwrap()
+        .optimistic_index()
+        .is_none()
+    {
+        assert!(std::time::Instant::now() < deadline);
+        workbench.poll_syntax();
+        std::thread::yield_now();
+    }
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert!(hit(&frame, "Xworking").0 < hit(&frame, "Y").0);
     let stage_base = git_worktree_snapshot(&state, &["note.txt"], &[], &["note.txt"]);
     assert!(
         workbench
@@ -6499,4 +6600,103 @@ fn focusing_a_scrolled_mapped_preview_selects_the_visible_change_block() {
         patch(&mut workbench, &state).rows,
         [PatchRow(7)..=PatchRow(7), PatchRow(8)..=PatchRow(8)]
     );
+}
+
+#[test]
+fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
+    for succeeds in [false, true] {
+        let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(
+            &mut workbench,
+            &state,
+            &read,
+            7,
+            "first\ncontext\nsecond\n",
+            "new first\ncontext\nnew second\n",
+        );
+        let frame = project_frame_with_deletion(&mut workbench, &state, "first");
+        let positions =
+            |frame: &Frame| ["new first", "context", "new second"].map(|line| hit(frame, line));
+        let original = positions(&frame);
+        let has_marker = |frame: &Frame, line: &str, style: &str| {
+            let row = hit(frame, line).1;
+            frame.rows[usize::from(row)]
+                .spans
+                .iter()
+                .any(|span| span.style == style)
+        };
+        assert!(has_marker(&frame, "new first", "added.marker"));
+        assert!(has_marker(&frame, "new second", "added.marker"));
+        command(&mut workbench, &state, "git-sidebar.focus-editor");
+        command(&mut workbench, &state, "git-diff.stage-hunk");
+        let [
+            DocumentRequest::Stage {
+                buffer_id,
+                sequence,
+                version,
+                ..
+            },
+        ] = workbench.documents.requests()[..]
+        else {
+            panic!("the selected hunk should produce one stage request");
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            workbench.poll_syntax();
+            let frame = workbench.render(&state, 100, 12).unwrap();
+            assert_eq!(positions(&frame), original);
+            assert!(has_marker(&frame, "new second", "added.marker"));
+            if has_marker(&frame, "new first", "added.marker.staged") {
+                break;
+            }
+            assert!(has_marker(&frame, "new first", "added.marker"));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut effects = Vec::new();
+        assert!(
+            workbench
+                .native("git-diff.unstage-hunk", Value::Null, &state, &mut effects)
+                .is_err()
+        );
+        assert!(effects.is_empty());
+
+        let receipt = if succeeds {
+            let written = index_snapshot("alpha.txt", "written", "new first\ncontext\nsecond\n");
+            DocumentEvent::Staged {
+                buffer_id,
+                sequence,
+                version,
+                index: written.index,
+                text: written.text,
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &["alpha.txt"], &["alpha.txt"], &["alpha.txt"]),
+                    None,
+                )),
+            }
+        } else {
+            DocumentEvent::Failed {
+                buffer_id,
+                sequence,
+                error: zess_error::ErrorReport::message("index changed"),
+            }
+        };
+        workbench.apply_document(receipt, &state).unwrap();
+        workbench.poll_syntax();
+        assert_eq!(
+            workbench.documents.position(7, 1).unwrap().0,
+            if succeeds { 2 } else { 0 }
+        );
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(positions(&frame), original);
+        let marker = if succeeds {
+            "added.marker.staged"
+        } else {
+            "added.marker"
+        };
+        assert!(has_marker(&frame, "new first", marker));
+        assert!(has_marker(&frame, "new second", "added.marker"));
+    }
 }
