@@ -1,26 +1,22 @@
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    fmt::Write as _,
-    io::{self, Write},
-    ops::Range,
-};
+use std::{borrow::Cow, collections::HashMap, fmt::Write as _, io::Write, ops::Range};
 
 use anyhow::{Context, Result};
 use crossterm::{
     SynchronizedUpdate,
     cursor::{Hide, MoveTo, SetCursorStyle, Show},
     queue,
-    style::{Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor},
+    style::{Attribute, Colored, Print, ResetColor, SetAttribute, SetBackgroundColor},
     terminal::{Clear, ClearType},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_error::ErrorReport;
 use zess_protocol::SessionStatus;
-use zess_ui::{CursorShape, Frame, FrameRow, Span, TextStyle, fitting_prefix};
+use zess_ui::{CursorShape, Frame, FrameRow, Span, StyleAttribute, TextStyle, fitting_prefix};
 
 use crate::style;
+
+const BLOCK_CURSOR_STYLE: &str = "cursor.primary";
 
 pub(super) fn sanitize(text: &str) -> Cow<'_, str> {
     if !text.chars().any(char::is_control) {
@@ -62,6 +58,12 @@ impl<'a> TerminalRow<'a> {
     }
 
     pub(super) fn style(&self, span: &Span) -> TextStyle {
+        if span.style == BLOCK_CURSOR_STYLE && Colored::ansi_color_disabled_memoized() {
+            return TextStyle {
+                attributes: vec![StyleAttribute::Reverse],
+                ..TextStyle::default()
+            };
+        }
         let resolve = |role: &str| style::resolve_in(role, self.styles);
         let mut base = self
             .styles
@@ -243,10 +245,10 @@ pub struct TerminalRows {
 }
 
 impl TerminalRows {
-    pub(super) fn write(
+    fn write(
         &mut self,
         stdout: &mut impl Write,
-        rows: &[FrameRow],
+        rows: Vec<FrameRow>,
         styles: &HashMap<String, TextStyle>,
         (width, height): (u16, u16),
     ) -> Result<()> {
@@ -320,8 +322,7 @@ impl TerminalRows {
         }
 
         self.size = (width, height);
-        self.rows.clear();
-        self.rows.extend_from_slice(rows);
+        self.rows = rows;
         self.styles.clone_from(styles);
         Ok(())
     }
@@ -340,7 +341,7 @@ impl TerminalRows {
 
         let mut previous = std::mem::take(self);
         stdout
-            .sync_update(|stdout| previous.write(stdout, rows, styles, size))
+            .sync_update(|stdout| previous.write(stdout, rows.to_vec(), styles, size))
             .context("flush terminal rows")??;
         *self = previous;
         Ok(())
@@ -505,32 +506,48 @@ pub(super) struct PresentedFrame {
 
 const MAX_ERROR_ROWS: u16 = 6;
 
-fn write_cursor(
-    stdout: &mut impl Write,
-    position: Option<(u16, u16)>,
-    shape: &CursorShape,
-    (width, height): (u16, u16),
-    on_prompt: bool,
-) -> io::Result<()> {
-    if let Some((x, y)) = position
-        && width > 0
-        && height > 0
-    {
-        let x = x.min(width - 1);
-        let y = if on_prompt {
-            height - 1
-        } else {
-            y.min(height.saturating_sub(2))
-        };
-        let style = match shape {
-            CursorShape::Block => SetCursorStyle::SteadyBlock,
-            CursorShape::Bar => SetCursorStyle::SteadyBar,
-            CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
-        };
-        queue!(stdout, style, MoveTo(x, y), Show)
-    } else {
-        queue!(stdout, Hide)
+fn paint_block_cursor(row: &mut FrameRow, column: usize, width: usize) {
+    for span in &mut row.spans {
+        if let Cow::Owned(text) = sanitize(&span.text) {
+            span.text = text;
+        }
     }
+    let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+    let (prefix, cells) = clip_to_width(&text, column);
+    let glyph = text[prefix.len()..].graphemes(true).next();
+    let cursor = |glyph: &str| Span {
+        text: glyph.into(),
+        style: BLOCK_CURSOR_STYLE.into(),
+        base_style: None,
+    };
+    let Some(glyph) = glyph.filter(|glyph| cells + glyph.width() <= width) else {
+        row.spans = zess_ui::clip_spans(std::mem::take(&mut row.spans), column);
+        row.spans.push(cursor(" "));
+        return;
+    };
+
+    // A single grapheme can span multiple syntax or diff styles.
+    let mut split_at = |mut byte: usize| {
+        for (index, span) in row.spans.iter_mut().enumerate() {
+            if byte == 0 {
+                return index;
+            }
+            if byte < span.text.len() {
+                let tail = Span {
+                    text: span.text.split_off(byte),
+                    style: span.style.clone(),
+                    base_style: span.base_style.clone(),
+                };
+                row.spans.insert(index + 1, tail);
+                return index + 1;
+            }
+            byte -= span.text.len();
+        }
+        row.spans.len()
+    };
+    let first = split_at(prefix.len());
+    let end = split_at(prefix.len() + glyph.len());
+    row.spans.splice(first..end, [cursor(glyph)]);
 }
 
 #[expect(
@@ -587,9 +604,8 @@ pub(super) fn render(
     };
     let footer = TerminalFooter::new(frame, width, on_prompt, footer_notice);
     let same_footer = previous.as_ref().is_some_and(|old| old.footer == footer);
-    let mut body_rows = Cow::Borrowed(frame.rows.as_slice());
     let mut error_start = body_height;
-    if let Some(errors) = errors {
+    let mut body_rows = if let Some(errors) = errors {
         let limit = usize::from(body_height.min(MAX_ERROR_ROWS));
         let accompanying = accompanying.filter(|_| limit > 1);
         let mut rows = wrapped_error_rows(
@@ -618,30 +634,57 @@ pub(super) fn render(
                 }],
             }
         }));
-        body_rows = Cow::Owned(visible);
-    }
+        visible
+    } else {
+        frame.rows.clone()
+    };
+
+    let cursor = frame.cursor.and_then(|(x, y)| {
+        if footer_notice.is_some() || width == 0 || height == 0 {
+            return None;
+        }
+        let x = x.min(width - 1);
+        let y = if on_prompt {
+            height - 1
+        } else {
+            let row = y.min(height.saturating_sub(2));
+            if errors.is_some() && row >= error_start {
+                return None;
+            }
+            row
+        };
+        let style = match frame.cursor_shape {
+            CursorShape::Block if !on_prompt && body_height > 0 => {
+                let row = usize::from(y);
+                if row >= body_rows.len() {
+                    body_rows.resize_with(row + 1, FrameRow::default);
+                }
+                paint_block_cursor(&mut body_rows[row], usize::from(x), usize::from(width));
+                None
+            }
+            CursorShape::Block => Some(SetCursorStyle::SteadyBlock),
+            CursorShape::Bar => Some(SetCursorStyle::SteadyBar),
+            CursorShape::Underline => Some(SetCursorStyle::SteadyUnderScore),
+        };
+        Some((x, y, style))
+    });
 
     stdout
         .sync_update(|stdout| {
-            body.write(stdout, &body_rows, &frame.styles, (width, body_height))?;
+            queue!(stdout, Hide)?;
+            body.write(stdout, body_rows, &frame.styles, (width, body_height))?;
 
             if height > 0 && !same_footer {
                 footer.write(stdout, width, height - 1)?;
             }
 
-            let cursor = frame.cursor.filter(|&(_, y)| {
-                footer_notice.is_none()
-                    && (errors.is_none()
-                        || on_prompt
-                        || y.min(body_height.saturating_sub(1)) < error_start)
-            });
-            write_cursor(
-                stdout,
-                cursor,
-                &frame.cursor_shape,
-                (width, height),
-                on_prompt,
-            )?;
+            if let Some((x, y, style)) = cursor {
+                if let Some(style) = style {
+                    queue!(stdout, style, MoveTo(x, y), Show)?;
+                } else {
+                    queue!(stdout, MoveTo(x, y))?;
+                }
+            }
 
             queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
             Ok::<_, anyhow::Error>(())

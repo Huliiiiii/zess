@@ -7,7 +7,7 @@ use std::{
 };
 
 use zess_ipc::Listener;
-use zess_ui::{FrameRow, Span, TextStyle};
+use zess_ui::{CursorShape, FrameRow, Span, TextStyle};
 
 use super::*;
 
@@ -96,6 +96,9 @@ fn a_frame_is_presented_after_all_rows_are_written() {
     let frame = Frame {
         width: 20,
         height: 3,
+        cursor: Some((3, 1)),
+        cursor_shape: CursorShape::Bar,
+        status: "ready".into(),
         rows: vec![FrameRow {
             spans: vec![zess_ui::Span {
                 base_style: None,
@@ -109,11 +112,64 @@ fn a_frame_is_presented_after_all_rows_are_written() {
     render(&mut output, &frame, 20, 3, None, &mut None).unwrap();
     let output = String::from_utf8(output).unwrap();
     let begin = output.find("\u{1b}[?2026h").unwrap();
+    let hide = output.find("\x1b[?25l").unwrap();
+    let first_move = output.find("\x1b[1;1H").unwrap();
     let content = output.find("commit history").unwrap();
+    let footer = output.find("ready").unwrap();
+    let show = output.find("\x1b[?25h").unwrap();
     let end = output.find("\u{1b}[?2026l").unwrap();
-    assert!(begin < content && content < end);
+    assert!(begin < hide && hide < first_move && first_move < content);
+    assert!(content < footer && footer < show && show < end);
+    assert!(output[..show].ends_with("\x1b[2;4H"));
     assert_eq!(output.matches("\u{1b}[?2026h").count(), 1);
     assert_eq!(output.matches("\u{1b}[?2026l").count(), 1);
+}
+
+#[test]
+fn moving_the_block_cursor_restores_the_previous_cell_and_keeps_the_terminal_cursor_hidden() {
+    crossterm::style::force_color_output(true);
+    let mut decoded = zess_ui::AnsiText::parse("中a\x1b[31m\u{301}b");
+    decoded.styles.insert(
+        "cursor".into(),
+        TextStyle {
+            background: Some(zess_ui::StyleColor::Indexed(201)),
+            ..Default::default()
+        },
+    );
+    let mut frame = Frame {
+        width: 12,
+        height: 3,
+        styles: decoded.styles,
+        rows: decoded.rows,
+        cursor: Some((2, 0)),
+        ..Default::default()
+    };
+    let mut presented = None;
+    let mut output = Vec::new();
+    render(&mut output, &frame, 12, 3, None, &mut presented).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("\x1b[?25l"));
+    assert!(!output.contains("\x1b[?25h"));
+    assert!(output.contains("\x1b[48;5;201ma\u{301}\x1b["));
+    assert!(output.rfind("\x1b[1;3H").unwrap() > output.find("a\u{301}").unwrap());
+
+    frame.cursor = Some((3, 1));
+    let mut output = Vec::new();
+    render(&mut output, &frame, 12, 3, None, &mut presented).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("\x1b[1;3H"));
+    assert!(output.contains("\x1b[49ma\x1b[0m\x1b[38;5;1m\x1b[49m\u{301}"));
+    assert!(output.contains("\x1b[49m   \x1b["));
+    assert!(output.contains("\x1b[48;5;201m \x1b["));
+    assert!(!output.contains("\x1b[?25h"));
+    assert!(output.rfind("\x1b[2;4H").unwrap() > output.find("\x1b[48;5;201m").unwrap());
+
+    frame.cursor_shape = CursorShape::Underline;
+    let mut output = Vec::new();
+    render(&mut output, &frame, 12, 3, None, &mut presented).unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("\x1b[2;1H\x1b[K"));
+    assert!(output.contains("\x1b[4 q\x1b[2;4H\x1b[?25h"));
 }
 
 #[test]
@@ -275,7 +331,7 @@ fn a_theme_change_repaints_empty_rows_and_the_space_after_text() {
     }];
     let mut screen = TerminalRows::default();
     screen
-        .write(&mut Vec::new(), &rows, &HashMap::new(), (5, 2))
+        .present(&mut Vec::new(), &rows, &HashMap::new(), (5, 2))
         .unwrap();
 
     let styles = HashMap::from([
@@ -303,7 +359,7 @@ fn a_theme_change_repaints_empty_rows_and_the_space_after_text() {
         ),
     ]);
     let mut output = Vec::new();
-    screen.write(&mut output, &rows, &styles, (5, 2)).unwrap();
+    screen.present(&mut output, &rows, &styles, (5, 2)).unwrap();
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("\x1b[38;2;203;166;247m\x1b[48;2;30;30;46mfn"));
     assert!(output.contains("\x1b[1;3H\x1b[48;2;30;30;46m   "));
@@ -311,7 +367,7 @@ fn a_theme_change_repaints_empty_rows_and_the_space_after_text() {
 
     let mut output = Vec::new();
     screen
-        .write(&mut output, &rows, &HashMap::new(), (5, 2))
+        .present(&mut output, &rows, &HashMap::new(), (5, 2))
         .unwrap();
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("\x1b[1;3H\x1b[K"));

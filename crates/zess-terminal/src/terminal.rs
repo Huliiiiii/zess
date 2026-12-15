@@ -163,7 +163,7 @@ impl ScreenState {
 }
 
 pub struct CrosstermTerminal {
-    writer: io::Stdout,
+    writer: io::BufWriter<io::Stdout>,
     mode: NativeMode,
     screen: ScreenState,
     supports_keyboard_enhancement: Option<bool>,
@@ -176,7 +176,7 @@ pub struct CrosstermTerminal {
 impl CrosstermTerminal {
     pub fn enter() -> Result<Self> {
         let mut terminal = Self {
-            writer: io::stdout(),
+            writer: io::BufWriter::with_capacity(4 * 1024, io::stdout()),
             mode: NativeMode::default(),
             screen: ScreenState::default(),
             supports_keyboard_enhancement: None,
@@ -193,7 +193,8 @@ impl CrosstermTerminal {
         self.mode.enter().context("enable terminal input mode")?;
         // The query reads terminal replies and must precede the first event stream.
         let enhance_keyboard = *self.supports_keyboard_enhancement.get_or_insert_with(|| {
-            self.writer.is_terminal() && terminal::supports_keyboard_enhancement().unwrap_or(false)
+            self.writer.get_ref().is_terminal()
+                && terminal::supports_keyboard_enhancement().unwrap_or(false)
         });
         self.screen.activate(&mut self.writer, enhance_keyboard)
     }
@@ -208,7 +209,7 @@ impl CrosstermTerminal {
 }
 
 impl TerminalIo for CrosstermTerminal {
-    type Writer = io::Stdout;
+    type Writer = io::BufWriter<io::Stdout>;
 
     fn writer(&mut self) -> &mut Self::Writer {
         &mut self.writer
