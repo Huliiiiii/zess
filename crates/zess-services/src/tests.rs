@@ -1,15 +1,16 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use zess_platform::{NativeFileSystem, SystemProcessRunner};
-use zess_watcher::{WatchBackend, WatchEvent, WatchHandle};
+use zess_watcher::{WatchBackend, WatchEvent, WatchEventKind, WatchHandle};
 
 use super::{NativeServices, Observation, QueryPoll, QueryRequest, QueryResult, QueryTask};
 use zess_git::GitStatusRevision;
@@ -21,64 +22,85 @@ mod observations;
 struct QuietWatch;
 
 impl WatchHandle for QuietWatch {
-    fn refresh(&mut self) -> anyhow::Result<()> {
+    fn watch(&mut self, _path: &Path, _recursive: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn unwatch(&mut self, _path: &Path) -> anyhow::Result<()> {
         Ok(())
     }
 }
 
 impl WatchBackend for QuietWatch {
-    fn watch(
+    fn create(
         &self,
-        _path: &Path,
-        _recursive: bool,
         _callback: Box<dyn Fn(anyhow::Result<WatchEvent>) + Send>,
     ) -> anyhow::Result<Box<dyn WatchHandle>> {
         Ok(Box::new(Self))
     }
 }
 
-struct WatchedPath {
-    path: PathBuf,
+struct ManualWatch {
+    paths: HashMap<PathBuf, bool>,
     callback: Box<dyn Fn(anyhow::Result<WatchEvent>) + Send>,
 }
 
+struct ManualHandle(Arc<Mutex<ManualWatch>>);
+
+impl WatchHandle for ManualHandle {
+    fn watch(&mut self, path: &Path, recursive: bool) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .paths
+            .insert(path.to_owned(), recursive);
+        Ok(())
+    }
+
+    fn unwatch(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.0.lock().unwrap().paths.remove(path);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
-struct ManualWatches(Mutex<Vec<WatchedPath>>);
+pub(crate) struct ManualWatches(Mutex<Weak<Mutex<ManualWatch>>>);
 
 impl ManualWatches {
-    fn git_event(
-        &self,
-        directory: &Path,
-        relative: &str,
-        kind: impl Fn() -> zess_watcher::WatchEventKind,
-    ) {
-        let entries = self.0.lock().unwrap();
-        let mut delivered = false;
-        for watch in entries.iter().filter(|watch| watch.path == directory) {
-            delivered = true;
-            (watch.callback)(Ok(WatchEvent {
-                paths: vec![directory.join(relative)],
-                kind: kind(),
-                rescan: false,
-            }));
+    pub(crate) fn emit(&self, event: WatchEvent) {
+        let handle = self.0.lock().unwrap().upgrade().unwrap();
+        let watch = handle.lock().unwrap();
+        for path in &event.paths {
+            let covered = watch.paths.iter().any(|(root, &recursive)| {
+                path == root
+                    || path.parent() == Some(root.as_path())
+                    || recursive && path.starts_with(root)
+            });
+            assert!(covered, "no active watch covers {}", path.display());
         }
-        drop(entries);
-        assert!(delivered, "the index directory should have a watch");
+        (watch.callback)(Ok(event));
+    }
+
+    pub(crate) fn file_event(&self, path: PathBuf, kind: WatchEventKind) {
+        self.emit(WatchEvent {
+            paths: vec![path],
+            kind,
+            rescan: false,
+        });
     }
 }
 
 impl WatchBackend for ManualWatches {
-    fn watch(
+    fn create(
         &self,
-        path: &Path,
-        _recursive: bool,
         callback: Box<dyn Fn(anyhow::Result<WatchEvent>) + Send>,
     ) -> anyhow::Result<Box<dyn WatchHandle>> {
-        self.0.lock().unwrap().push(WatchedPath {
-            path: path.to_owned(),
+        let watch = Arc::new(Mutex::new(ManualWatch {
+            paths: HashMap::new(),
             callback,
-        });
-        Ok(Box::new(QuietWatch))
+        }));
+        *self.0.lock().unwrap() = Arc::downgrade(&watch);
+        Ok(Box::new(ManualHandle(watch)))
     }
 }
 
@@ -318,7 +340,7 @@ fn wait_for_change_before(
     observation.acknowledge();
 }
 
-fn wait_for_change(services: &mut NativeServices, observation: &mut Observation) {
+pub(crate) fn wait_for_change(services: &mut NativeServices, observation: &mut Observation) {
     wait_for_change_before(services, observation, Instant::now() + TIMEOUT);
 }
 
@@ -1782,10 +1804,10 @@ fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_st
         .observe_git_write(&mut written, Some(&["note.txt".into()]))
         .unwrap();
     let metadata = fixture.0.join(".git");
-    watches.git_event(&metadata, "objects/1a/tmp_obj_created", || Create);
-    watches.git_event(&metadata, "objects/1a/new_blob", || Create);
-    watches.git_event(&metadata, "zess-index-private/index", || Remove);
-    watches.git_event(&metadata, "index", || ModifyData);
+    watches.file_event(metadata.join("objects/1a/tmp_obj_created"), Create);
+    watches.file_event(metadata.join("objects/1a/new_blob"), Create);
+    watches.file_event(metadata.join("zess-index-private/index"), Remove);
+    watches.file_event(metadata.join("index"), ModifyData);
     wait_for_change(&mut services, &mut decorations);
     let result = services.call("git.decorations", &json!({}));
     assert_eq!(result["entries"][0]["staging_status"], "staged", "{result}");
@@ -1809,7 +1831,7 @@ fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_st
 
     fs::write(&path, "external change on the same path\n").unwrap();
     git(&fixture.0, &["add", "note.txt"]);
-    watches.git_event(&metadata, "index", || ModifyData);
+    watches.file_event(metadata.join("index"), ModifyData);
     wait_for_change(&mut services, &mut observation);
     let handle = services.start_query(QueryRequest::Status {}).unwrap();
     let (scan, status) = ready_status(&mut services, handle);
@@ -1817,7 +1839,7 @@ fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_st
     assert_eq!(status["entries"][0]["index"], "M");
     assert_eq!(status["entries"][0]["worktree"], " ");
     for relative in ["HEAD", "refs/heads/main", "objects/info/alternates"] {
-        watches.git_event(&metadata, relative, || ModifyData);
+        watches.file_event(metadata.join(relative), ModifyData);
         wait_for_change(&mut services, &mut observation);
     }
 }
@@ -2358,31 +2380,39 @@ fn empty_diff_pager_commands_are_rejected() {
 #[test]
 fn diff_observations_ignore_other_files_and_keep_watching_after_status_is_released() {
     let fixture = Fixture::new();
-    fs::write(fixture.0.join("note.txt"), "old\n").unwrap();
-    fs::write(fixture.0.join("other.txt"), "old\n").unwrap();
+    let nested = fixture.0.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("note.txt"), "old\n").unwrap();
+    fs::write(nested.join("other.txt"), "old\n").unwrap();
     git(&fixture.0, &["init", "--quiet"]);
     git(&fixture.0, &["add", "."]);
     git(&fixture.0, &["commit", "--quiet", "-m", "baseline"]);
     let mut services = fixture.services();
-    let mut diff = observe(&mut services, "git.diff", &json!({"path":"note.txt"}));
+    let args = json!({"path":"nested/note.txt"});
+    let mut diff = observe(&mut services, "git.diff", &args);
     let mut status = observe(&mut services, "git.status", &json!({}));
-    fs::write(fixture.0.join("other.txt"), "changed\n").unwrap();
+    fs::write(nested.join("other.txt"), "changed\n").unwrap();
     wait_for_change(&mut services, &mut status);
     assert!(!diff.changed());
     drop(status);
 
-    fs::write(fixture.0.join("replacement.txt"), "new\n").unwrap();
-    fs::rename(
-        fixture.0.join("replacement.txt"),
-        fixture.0.join("note.txt"),
-    )
-    .unwrap();
+    fs::write(nested.join("replacement.txt"), "new\n").unwrap();
+    fs::rename(nested.join("replacement.txt"), nested.join("note.txt")).unwrap();
     wait_for_change(&mut services, &mut diff);
-    let result = services.call("git.diff", &json!({"path":"note.txt"}));
-    assert_eq!(result["path"], "note.txt");
+    let result = services.call("git.diff", &args);
+    assert_eq!(result["path"], "nested/note.txt");
     assert_eq!(
         hunk_lines(result["text"].as_str().unwrap()),
         ["@@ -1 +1 @@", "-old", "+new"]
+    );
+
+    fs::write(nested.join("note.txt"), "updated\n").unwrap();
+    wait_for_change(&mut services, &mut diff);
+    let result = services.call("git.diff", &args);
+    assert_eq!(result["path"], "nested/note.txt");
+    assert_eq!(
+        hunk_lines(result["text"].as_str().unwrap()),
+        ["@@ -1 +1 @@", "-old", "+updated"]
     );
     drop(diff);
     assert_eq!(

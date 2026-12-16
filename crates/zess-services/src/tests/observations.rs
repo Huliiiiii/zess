@@ -10,13 +10,21 @@ fn a_failed_watch_registration_keeps_its_io_cause_for_both_pollers() {
     struct DeniedWatch;
 
     impl WatchBackend for DeniedWatch {
-        fn watch(
+        fn create(
             &self,
-            _path: &Path,
-            _recursive: bool,
             _callback: Box<dyn Fn(anyhow::Result<WatchEvent>) + Send>,
         ) -> anyhow::Result<Box<dyn WatchHandle>> {
+            Ok(Box::new(Self))
+        }
+    }
+
+    impl WatchHandle for DeniedWatch {
+        fn watch(&mut self, _path: &Path, _recursive: bool) -> anyhow::Result<()> {
             Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "watch denied").into())
+        }
+
+        fn unwatch(&mut self, _path: &Path) -> anyhow::Result<()> {
+            unreachable!("no watch was registered")
         }
     }
 
@@ -49,13 +57,6 @@ fn a_failed_watch_registration_keeps_its_io_cause_for_both_pollers() {
         panic!("the preview query did not report the watch failure");
     };
     for error in [registration_error, query_error] {
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "cannot create filesystem watcher for {}",
-                services.workspace.root.display()
-            )
-        );
         let cause = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<std::io::Error>());

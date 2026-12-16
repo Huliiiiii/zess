@@ -109,7 +109,7 @@ fn file_change_during_a_shared_read_discards_the_old_result_for_both_subscribers
     probe.wait_for_task(&mut services, &mut first);
     let mut second = services.start_query(request).unwrap();
     fs::write(&path, "after").unwrap();
-    watches.git_event(&fixture.0, "note.txt", || ModifyData);
+    watches.file_event(path, ModifyData);
     probe.release();
     assert_eq!(comparison_text(&mut services, &mut first), "after");
     assert_eq!(comparison_text(&mut services, &mut second), "after");
@@ -148,7 +148,7 @@ fn staged_comparisons_distinguish_original_paths_and_follow_index_changes() {
     assert_eq!(probe.count(), 2);
     fs::write(&path, "updated\n").unwrap();
     git(&fixture.0, &["add", "new.txt"]);
-    watches.git_event(&fixture.0.join(".git"), "index", || ModifyData);
+    watches.file_event(fixture.0.join(".git/index"), ModifyData);
     assert_eq!(
         staged_text(&mut services, "new.txt", Some("old.txt".into())),
         ("baseline\n".into(), "updated\n".into())

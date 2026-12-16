@@ -128,7 +128,6 @@ impl NativeServices {
                 comparison_revision: Arc::default(),
                 filesystem,
                 processes,
-                watches,
                 git_queries,
                 git_colors: Arc::default(),
                 #[cfg(test)]
@@ -139,7 +138,7 @@ impl NativeServices {
             git_write_counts: None,
             comparisons: ComparisonCache::default(),
             filesystem: FsCache::default(),
-            queries: Queries::default(),
+            queries: Queries::new(watches),
             next_handle: 1,
             jobs: HashMap::new(),
             query_drops: Arc::default(),

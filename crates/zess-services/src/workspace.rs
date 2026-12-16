@@ -29,7 +29,6 @@ pub(crate) struct Workspace {
     pub(crate) root: PathBuf,
     pub(crate) filesystem: std::sync::Arc<dyn zess_platform::FileSystem>,
     pub(crate) processes: std::sync::Arc<dyn zess_platform::ProcessRunner>,
-    pub(crate) watches: std::sync::Arc<dyn zess_watcher::WatchBackend>,
     pub(crate) git_queries: std::sync::Arc<dyn zess_git::GitQueries>,
     pub(crate) git_colors: std::sync::Arc<std::sync::Mutex<crate::git_colors::GitColors>>,
     pub(crate) index_writes: crate::watcher::IndexWrites,

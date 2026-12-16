@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use zess_git::ignore::IgnoreFiles;
 use zess_git::{DiffSource, DiffTarget};
 use zess_platform::FileSystem;
 use zess_plugin::QueryWatch;
-use zess_watcher::{WatchBackend, WatchEvent, WatchEventKind, WatchHandle};
+use zess_watcher::{Watch, WatchBackend, WatchEvent, WatchEventKind, WatchLease, WatchRegistry};
 
 use crate::QueryRequest;
 use crate::fs_cache;
@@ -189,10 +189,6 @@ impl Query {
                 *self.signal.invalidation.lock().unwrap(),
                 Invalidation::Clean
             )
-            && binding
-                .watches
-                .iter()
-                .all(|watch| !watch.owner.stale.load(Ordering::Relaxed))
     }
 }
 
@@ -248,7 +244,7 @@ impl Observation {
 }
 
 struct Binding {
-    watches: Vec<WatchLease>,
+    watch: Option<WatchLease>,
     registration: Arc<Registration>,
     last_invalidation: Option<Instant>,
 }
@@ -266,7 +262,7 @@ impl RegistrationAttempt {
         }
     }
 
-    fn publish(self, result: Result<Vec<WatchLease>>) -> Result<(), SharedError> {
+    fn publish(self, result: Result<WatchLease>) -> Result<(), SharedError> {
         let Some(query) = self.query.upgrade() else {
             return Ok(());
         };
@@ -275,16 +271,14 @@ impl RegistrationAttempt {
             return Ok(());
         }
         match result {
-            Ok(watches) => {
-                // Keep the previous leases until all replacement watches succeeded.
-                let previous = std::mem::replace(&mut binding.watches, watches);
+            Ok(watch) => {
+                let previous = binding.watch.replace(watch);
                 *self.registration.0.lock().unwrap() = RegistrationState::Ready;
                 // Editor files are read before registration and need an initial refresh.
                 if binding.last_invalidation.is_none() && matches!(query.key, QueryKey::OpenFile(_))
                 {
                     query.signal.revision.fetch_add(1, Ordering::Relaxed);
                 }
-                // Releasing a lease can wait for a watcher callback to finish.
                 drop(binding);
                 drop(previous);
                 Ok(())
@@ -303,25 +297,22 @@ enum Preparation {
     #[default]
     Idle,
     WaitingQueue(RegistrationAttempt),
+    Reconciling(Job<Result<()>>),
     Running {
         attempt: RegistrationAttempt,
-        job: Job<Result<Vec<WatchLease>>>,
+        job: Job<Result<WatchLease>>,
     },
 }
 
 struct WatchRequest {
-    registry: Arc<Mutex<WatchRegistry>>,
+    registry: WatchRegistry,
     query: Weak<Query>,
     signal: Arc<Signal>,
     key: QueryKey,
 }
 
 impl WatchRequest {
-    fn execute(
-        &self,
-        workspace: &Workspace,
-        cancellation: &Cancellation,
-    ) -> Result<Vec<WatchLease>> {
+    fn execute(&self, workspace: &Workspace, cancellation: &Cancellation) -> Result<WatchLease> {
         let check = || {
             cancellation.check()?;
             anyhow::ensure!(
@@ -332,69 +323,48 @@ impl WatchRequest {
         };
         check()?;
         let plan = Plan::new(workspace, &self.key)?;
-        let metadata = Arc::<[PathBuf]>::from(plan.metadata);
-        // On a failed registration, release the registry before dropping any leases.
-        let mut watches = Vec::new();
-        let mut registry = self.registry.lock().unwrap();
-        for dependency in plan.dependencies {
-            check()?;
-            watches.push(
-                registry.subscribe(
-                    dependency,
-                    &self.signal,
-                    metadata.clone(),
-                    matches!(self.key, QueryKey::GitLog),
-                    matches!(
-                        self.key,
-                        QueryKey::GitStatus
-                            | QueryKey::GitDiff { .. }
-                            | QueryKey::GitDiffFiles {
-                                source: DiffSource::Changes { .. },
-                                ..
-                            }
-                    )
-                    .then(|| workspace.index_writes.clone()),
-                    workspace.watches.as_ref(),
-                )?,
-            );
-        }
-        drop(registry);
         check()?;
-        Ok(watches)
+        let listener = Listener {
+            signal: Arc::downgrade(&self.signal),
+            metadata: plan.metadata,
+            history: matches!(self.key, QueryKey::GitLog),
+            index_writes: matches!(
+                self.key,
+                QueryKey::GitStatus
+                    | QueryKey::GitDiff { .. }
+                    | QueryKey::GitDiffFiles {
+                        source: DiffSource::Changes { .. },
+                        ..
+                    }
+            )
+            .then(|| workspace.index_writes.clone()),
+        };
+        self.registry
+            .subscribe(plan.dependencies, move |event, watch| {
+                listener.notify(event, watch);
+            })
     }
 }
 
 pub(crate) struct Queries {
     entries: HashMap<QueryKey, Weak<Query>>,
-    registry: Arc<Mutex<WatchRegistry>>,
+    registry: WatchRegistry,
     pending: VecDeque<RegistrationAttempt>,
     preparation: Preparation,
     errors: VecDeque<SharedError>,
-    backend_error: Arc<Mutex<Option<anyhow::Error>>>,
-    watched_paths: Arc<AtomicUsize>,
-}
-
-impl Default for Queries {
-    fn default() -> Self {
-        let backend_error = Arc::new(Mutex::new(None));
-        let watched_paths = Arc::new(AtomicUsize::new(0));
-        Self {
-            entries: HashMap::new(),
-            registry: Arc::new(Mutex::new(WatchRegistry {
-                error: backend_error.clone(),
-                watched_paths: watched_paths.clone(),
-                ..WatchRegistry::default()
-            })),
-            pending: VecDeque::new(),
-            preparation: Preparation::Idle,
-            errors: VecDeque::new(),
-            backend_error,
-            watched_paths,
-        }
-    }
 }
 
 impl Queries {
+    pub(crate) fn new(backend: Arc<dyn WatchBackend>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            registry: WatchRegistry::new(backend),
+            pending: VecDeque::new(),
+            preparation: Preparation::Idle,
+            errors: VecDeque::new(),
+        }
+    }
+
     pub(crate) fn acquire(
         &mut self,
         key: QueryKey,
@@ -413,7 +383,7 @@ impl Queries {
             key: key.clone(),
             signal: Arc::default(),
             binding: Mutex::new(Binding {
-                watches: Vec::new(),
+                watch: None,
                 registration: Arc::new(Registration::new()),
                 last_invalidation: None,
             }),
@@ -425,6 +395,17 @@ impl Queries {
     }
 
     pub(crate) fn advance(&mut self, scheduler: &JobScheduler) {
+        if let Preparation::Reconciling(job) = &self.preparation {
+            match job.result.try_recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.errors.push_back(SharedError::from(error)),
+                Err(TryRecvError::Empty) => return,
+                Err(error @ TryRecvError::Disconnected) => {
+                    self.errors.push_back(SharedError::from(anyhow!(error)));
+                }
+            }
+            self.preparation = Preparation::Idle;
+        }
         if let Preparation::Running { attempt, job } = &self.preparation {
             if attempt.query.strong_count() == 0 {
                 job.cancel();
@@ -450,12 +431,20 @@ impl Queries {
             let attempt = match std::mem::take(&mut self.preparation) {
                 Preparation::Idle => {
                     let Some(attempt) = self.pending.pop_front() else {
+                        if self.registry.needs_reconcile() {
+                            let registry = self.registry.clone();
+                            match scheduler.start_task(move |_, _| registry.reconcile()) {
+                                Ok(Some(job)) => self.preparation = Preparation::Reconciling(job),
+                                Ok(None) => {}
+                                Err(error) => self.errors.push_back(SharedError::from(error)),
+                            }
+                        }
                         return;
                     };
                     attempt
                 }
                 Preparation::WaitingQueue(attempt) => attempt,
-                Preparation::Running { .. } => unreachable!(),
+                Preparation::Running { .. } | Preparation::Reconciling(_) => unreachable!(),
             };
             let Some(query) = attempt.query.upgrade() else {
                 continue;
@@ -530,7 +519,7 @@ impl Queries {
             .errors
             .pop_front()
             .map(anyhow::Error::from)
-            .or_else(|| self.backend_error.lock().unwrap().take());
+            .or_else(|| self.registry.take_error());
         (changed, error.map_or(Ok(()), Err))
     }
 
@@ -542,7 +531,7 @@ impl Queries {
     }
 
     pub(crate) fn watched_paths(&self) -> usize {
-        self.watched_paths.load(Ordering::Relaxed)
+        self.registry.watched_paths()
     }
 }
 
@@ -554,45 +543,15 @@ impl Drop for Queries {
     }
 }
 
-#[derive(Eq, Hash, PartialEq)]
-struct WatchSpec {
-    path: PathBuf,
-    recursive: bool,
-}
-
-#[derive(PartialEq)]
-enum Filter {
-    Exact(PathBuf),
-    Directory(PathBuf),
-    Tree(PathBuf),
-}
-
-impl Filter {
-    fn matches(&self, path: &Path) -> bool {
-        match self {
-            Self::Exact(target) => target.starts_with(path),
-            Self::Directory(directory) => path == directory || path.parent() == Some(directory),
-            Self::Tree(directory) => path.starts_with(directory),
-        }
-    }
-}
-
-#[derive(PartialEq)]
-struct Dependency {
-    spec: WatchSpec,
-    filter: Filter,
-}
-
 struct Listener {
     signal: Weak<Signal>,
-    filter: Filter,
-    metadata: Arc<[PathBuf]>,
+    metadata: Vec<PathBuf>,
     history: bool,
     index_writes: Option<IndexWrites>,
 }
 
 impl Listener {
-    fn notify(&self, event: &WatchEvent) {
+    fn notify(&self, event: &WatchEvent, watch: &Watch) {
         let accepted = event.rescan
             || event.paths.is_empty()
             || event.paths.iter().any(|path| {
@@ -635,7 +594,7 @@ impl Listener {
                     || git_metadata && lock_file
                     || shared_index_refresh
                     || self.history && index_change)
-                    && self.filter.matches(path)
+                    && watch.matches(path)
             });
         if accepted && let Some(signal) = self.signal.upgrade() {
             if let Some(writes) = &self.index_writes
@@ -768,142 +727,9 @@ impl Drop for PendingIndexWrite {
     }
 }
 
-struct PhysicalWatch {
-    watched_paths: Arc<AtomicUsize>,
-    watcher: Mutex<Box<dyn WatchHandle>>,
-    stale: Arc<AtomicBool>,
-    listeners: Arc<Mutex<HashMap<u64, Listener>>>,
-}
-
-struct WatchLease {
-    owner: Arc<PhysicalWatch>,
-    listener: u64,
-}
-
-impl Drop for PhysicalWatch {
-    fn drop(&mut self) {
-        self.watched_paths.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl Drop for WatchLease {
-    fn drop(&mut self) {
-        self.owner.listeners.lock().unwrap().remove(&self.listener);
-    }
-}
-
-#[derive(Default)]
-struct WatchRegistry {
-    entries: HashMap<WatchSpec, Weak<PhysicalWatch>>,
-    error: Arc<Mutex<Option<anyhow::Error>>>,
-    next_listener: u64,
-    watched_paths: Arc<AtomicUsize>,
-}
-
-impl WatchRegistry {
-    fn subscribe(
-        &mut self,
-        dependency: Dependency,
-        signal: &Arc<Signal>,
-        metadata: Arc<[PathBuf]>,
-        history: bool,
-        index_writes: Option<IndexWrites>,
-        backend: &dyn WatchBackend,
-    ) -> Result<WatchLease> {
-        self.entries.retain(|_, watch| watch.strong_count() > 0);
-        let spec = dependency.spec;
-        let owner = if let Some(owner) = self.entries.get(&spec).and_then(Weak::upgrade) {
-            if owner.stale.swap(false, Ordering::Relaxed)
-                && let Err(error) = owner.watcher.lock().unwrap().refresh()
-            {
-                owner.stale.store(true, Ordering::Relaxed);
-                return Err(error).with_context(|| {
-                    format!("cannot refresh filesystem watch in {}", spec.path.display())
-                });
-            }
-            owner
-        } else {
-            let listeners = Arc::new(Mutex::new(HashMap::<u64, Listener>::new()));
-            let incoming = listeners.clone();
-            let error = self.error.clone();
-            let path = spec.path.clone();
-            let stale = Arc::new(AtomicBool::new(false));
-            let changed_inode = stale.clone();
-            let watcher = backend
-                .watch(
-                    &spec.path,
-                    spec.recursive,
-                    Box::new(move |event| {
-                        let listeners = incoming.lock().unwrap();
-                        match event {
-                            Ok(event) => {
-                                if matches!(event.kind, WatchEventKind::Access) {
-                                    return;
-                                }
-                                if !event.rescan
-                                    && matches!(
-                                        event.kind,
-                                        WatchEventKind::Remove | WatchEventKind::Rename
-                                    )
-                                    && event.paths.contains(&path)
-                                {
-                                    changed_inode.store(true, Ordering::Relaxed);
-                                }
-                                for listener in listeners.values() {
-                                    listener.notify(&event);
-                                }
-                            }
-                            Err(cause) => {
-                                changed_inode.store(true, Ordering::Relaxed);
-                                let failure = cause.context(format!(
-                                    "filesystem watcher failed for {}",
-                                    path.display()
-                                ));
-                                *error.lock().unwrap() = Some(failure);
-                                for listener in listeners.values() {
-                                    if let Some(signal) = listener.signal.upgrade() {
-                                        signal.invalidate();
-                                    }
-                                }
-                            }
-                        }
-                    }),
-                )
-                .with_context(|| {
-                    format!(
-                        "cannot create filesystem watcher for {}",
-                        spec.path.display()
-                    )
-                })?;
-            self.watched_paths.fetch_add(1, Ordering::Relaxed);
-            let owner = Arc::new(PhysicalWatch {
-                watched_paths: self.watched_paths.clone(),
-                watcher: Mutex::new(watcher),
-                stale,
-                listeners,
-            });
-            self.entries.insert(spec, Arc::downgrade(&owner));
-            owner
-        };
-        self.next_listener += 1;
-        let listener = self.next_listener;
-        owner.listeners.lock().unwrap().insert(
-            listener,
-            Listener {
-                signal: Arc::downgrade(signal),
-                filter: dependency.filter,
-                metadata,
-                history,
-                index_writes,
-            },
-        );
-        Ok(WatchLease { owner, listener })
-    }
-}
-
 struct Plan<'a> {
     filesystem: &'a dyn FileSystem,
-    dependencies: Vec<Dependency>,
+    dependencies: Vec<Watch>,
     metadata: Vec<PathBuf>,
 }
 
@@ -1087,16 +913,11 @@ impl<'a> Plan<'a> {
             .filesystem
             .canonicalize(path)
             .with_context(|| format!("cannot resolve watch directory {}", path.display()))?;
-        let spec = WatchSpec {
-            path: path.clone(),
-            recursive,
-        };
-        let filter = if recursive {
-            Filter::Tree(path)
+        self.push(if recursive {
+            Watch::Tree(path)
         } else {
-            Filter::Directory(path)
-        };
-        self.push(Dependency { spec, filter });
+            Watch::Directory(path)
+        });
         Ok(())
     }
 
@@ -1165,13 +986,7 @@ impl<'a> Plan<'a> {
             .filesystem
             .canonicalize(directory)
             .with_context(|| format!("cannot resolve watch directory {}", directory.display()))?;
-        self.push(Dependency {
-            spec: WatchSpec {
-                path: directory.clone(),
-                recursive: false,
-            },
-            filter: Filter::Exact(directory.join(target)),
-        });
+        self.push(Watch::Exact(directory.join(target)));
         Ok(())
     }
 
@@ -1198,7 +1013,7 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    fn push(&mut self, dependency: Dependency) {
+    fn push(&mut self, dependency: Watch) {
         if !self.dependencies.contains(&dependency) {
             self.dependencies.push(dependency);
         }
