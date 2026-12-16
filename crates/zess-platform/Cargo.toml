@@ -9,7 +9,6 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 etcetera.workspace = true
-notify.workspace = true
 ignore.workspace = true
 tempfile.workspace = true
 

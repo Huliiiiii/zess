@@ -5,10 +5,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use zess_platform::{
-    FileSystem, NativeFileSystem, NativeWatchBackend, ProcessRunner, SystemProcessRunner,
-    WatchBackend,
-};
+use zess_platform::{FileSystem, NativeFileSystem, ProcessRunner, SystemProcessRunner};
+use zess_watcher::{NativeWatchBackend, WatchBackend};
 
 mod comparison_cache;
 mod file_watch;

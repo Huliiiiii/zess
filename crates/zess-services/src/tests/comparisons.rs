@@ -1,5 +1,5 @@
 use zess_git::ComparisonContent;
-use zess_platform::WatchEventKind::ModifyData;
+use zess_watcher::WatchEventKind::ModifyData;
 
 use super::*;
 use crate::{ComparisonFile, FileRead, IndexDocument};

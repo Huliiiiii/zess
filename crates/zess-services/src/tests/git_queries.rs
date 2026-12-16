@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use zess_git::{BlobRead, Execution, GitQueries, LineStats, RepositoryLocation};
-use zess_platform::{NativeFileSystem, NativeWatchBackend, SystemProcessRunner};
+use zess_platform::{NativeFileSystem, SystemProcessRunner};
+use zess_watcher::NativeWatchBackend;
 
 use super::*;
 

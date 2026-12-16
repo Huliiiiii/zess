@@ -2,11 +2,12 @@ use super::*;
 use std::sync::{Mutex, mpsc};
 use zess_git::patch::PatchRow;
 use zess_platform::{
-    Cancellation, NativeFileSystem, NativeWatchBackend, OwnedProcess, ProcessError, ProcessRunner,
-    ProcessSpec, SystemProcessRunner,
+    Cancellation, NativeFileSystem, OwnedProcess, ProcessError, ProcessRunner, ProcessSpec,
+    SystemProcessRunner,
 };
 use zess_protocol::resource::{PageInput, PagePatch, PageSource, ResourceRequest};
 use zess_protocol::{CommandAction, CommandOutcome};
+use zess_watcher::NativeWatchBackend;
 
 struct PauseGitApply(Mutex<mpsc::Receiver<()>>);
 

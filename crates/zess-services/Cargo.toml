@@ -9,6 +9,7 @@ workspace = true
 [dependencies]
 zess-error.workspace = true
 zess-platform.workspace = true
+zess-watcher.workspace = true
 zess-git.workspace = true
 helix-core.workspace = true
 zess-filter.workspace = true

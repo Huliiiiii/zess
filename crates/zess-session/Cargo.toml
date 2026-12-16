@@ -31,5 +31,6 @@ unicode-width.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]
+zess-watcher.workspace = true
 hegel.workspace = true
 insta.workspace = true

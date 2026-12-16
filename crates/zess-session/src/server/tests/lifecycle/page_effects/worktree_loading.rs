@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use zess_git::{DiffSide, DiffTarget};
 use zess_platform::{
-    DirectoryEntry, FileSystem, NativeFileSystem, NativeWatchBackend, SystemProcessRunner,
-    WalkOptions,
+    DirectoryEntry, FileSystem, NativeFileSystem, SystemProcessRunner, WalkOptions,
 };
 use zess_protocol::document::{DocumentChange, DocumentEvent, DocumentRequest};
 use zess_protocol::resource::{GitComparisonOutcome, ResourceEvent, ResourceUpdateKind};
 use zess_services::NativeServices;
+use zess_watcher::NativeWatchBackend;
 
 use super::*;
 

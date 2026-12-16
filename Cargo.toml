@@ -79,6 +79,7 @@ zess-build = { path = "crates/zess-build" }
 zess-error = { path = "crates/zess-error" }
 zess-filter = { path = "crates/zess-filter" }
 zess-platform = { path = "crates/zess-platform" }
+zess-watcher = { path = "crates/zess-watcher" }
 zess-remote = { path = "crates/zess-remote" }
 zess-ui = { path = "crates/zess-ui" }
 zess-protocol = { path = "crates/zess-protocol" }

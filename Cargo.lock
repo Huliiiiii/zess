@@ -3999,7 +3999,6 @@ dependencies = [
  "etcetera",
  "ignore",
  "libc",
- "notify",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -4104,6 +4103,7 @@ dependencies = [
  "zess-platform",
  "zess-plugin",
  "zess-ui",
+ "zess-watcher",
 ]
 
 [[package]]
@@ -4134,6 +4134,7 @@ dependencies = [
  "zess-services",
  "zess-text",
  "zess-ui",
+ "zess-watcher",
 ]
 
 [[package]]
@@ -4194,6 +4195,14 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.2",
  "vte",
+]
+
+[[package]]
+name = "zess-watcher"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "notify",
 ]
 
 [[package]]

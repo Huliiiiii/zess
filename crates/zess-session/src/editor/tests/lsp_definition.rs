@@ -4,10 +4,11 @@ use std::{
 };
 
 use zess_platform::{
-    Cancellation, NativeFileSystem, NativeWatchBackend, OutputMode, OwnedProcess, ProcessError,
-    ProcessRunner, ProcessSpec, SystemProcessRunner,
+    Cancellation, NativeFileSystem, OutputMode, OwnedProcess, ProcessError, ProcessRunner,
+    ProcessSpec, SystemProcessRunner,
 };
 use zess_protocol::{CommandAction, CommandOutcome, document::DocumentChange};
+use zess_watcher::NativeWatchBackend;
 
 use super::*;
 

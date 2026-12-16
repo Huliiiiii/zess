@@ -9,8 +9,9 @@ use anyhow::{Context, Result, anyhow};
 use zess_error::SharedError;
 use zess_git::ignore::IgnoreFiles;
 use zess_git::{DiffSource, DiffTarget};
-use zess_platform::{FileSystem, WatchBackend, WatchEvent, WatchEventKind, WatchHandle};
+use zess_platform::FileSystem;
 use zess_plugin::QueryWatch;
+use zess_watcher::{WatchBackend, WatchEvent, WatchEventKind, WatchHandle};
 
 use crate::QueryRequest;
 use crate::fs_cache;

@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use zess_platform::{NativeFileSystem, SystemProcessRunner, WatchBackend, WatchEvent, WatchHandle};
+use zess_platform::{NativeFileSystem, SystemProcessRunner};
+use zess_watcher::{WatchBackend, WatchEvent, WatchHandle};
 
 use super::{NativeServices, Observation, QueryPoll, QueryRequest, QueryResult, QueryTask};
 use zess_git::GitStatusRevision;
@@ -49,7 +50,7 @@ impl ManualWatches {
         &self,
         directory: &Path,
         relative: &str,
-        kind: impl Fn() -> zess_platform::WatchEventKind,
+        kind: impl Fn() -> zess_watcher::WatchEventKind,
     ) {
         let entries = self.0.lock().unwrap();
         let mut delivered = false;
@@ -595,9 +596,10 @@ fn directory_previews_default_non_boolean_ignore_options_to_false() {
 #[test]
 fn git_status_lists_changes_when_the_palette_cannot_be_read() {
     use zess_platform::{
-        Cancellation, NativeFileSystem, NativeWatchBackend, OwnedProcess, ProcessRunner,
-        ProcessSpec, SystemProcessRunner,
+        Cancellation, NativeFileSystem, OwnedProcess, ProcessRunner, ProcessSpec,
+        SystemProcessRunner,
     };
+    use zess_watcher::NativeWatchBackend;
 
     struct UnavailablePalette;
 
@@ -1728,7 +1730,7 @@ fn status_lists_changed_files_before_counting_their_lines() {
 
 #[test]
 fn an_index_notification_reuses_the_confirmed_write_but_observes_a_later_same_status_write() {
-    use zess_platform::WatchEventKind::{Create, ModifyData, Remove};
+    use zess_watcher::WatchEventKind::{Create, ModifyData, Remove};
 
     let fixture = Fixture::new();
     git(&fixture.0, &["init", "--quiet"]);
