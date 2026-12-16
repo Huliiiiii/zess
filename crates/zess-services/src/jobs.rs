@@ -100,14 +100,10 @@ struct Task {
     kind: TaskKind,
 }
 
-type ProjectSymbolsTask = Box<dyn FnOnce(&Workspace, &Cancellation) + Send>;
+type ServiceTask = Box<dyn FnOnce(&Workspace, &Cancellation) + Send>;
 
 enum TaskKind {
-    ProjectSymbols(ProjectSymbolsTask),
-    Watches {
-        request: crate::watcher::WatchRequest,
-        result: mpsc::Sender<Result<Vec<crate::watcher::WatchLease>>>,
-    },
+    Service(ServiceTask),
     Background {
         request: QueryRequest,
         result: mpsc::Sender<Result<QueryResult>>,
@@ -153,11 +149,7 @@ impl JobScheduler {
                         }
 
                         match task.kind {
-                            TaskKind::ProjectSymbols(scan) => scan(&workspace, &task.cancellation),
-                            TaskKind::Watches { request, result } => {
-                                let value = request.execute(&workspace, &task.cancellation);
-                                let _ = result.send(value);
-                            }
+                            TaskKind::Service(run) => run(&workspace, &task.cancellation),
                             TaskKind::Background {
                                 request,
                                 result,
@@ -193,25 +185,18 @@ impl JobScheduler {
         })
     }
 
-    pub(crate) fn start_project_symbols<T>(
+    pub(crate) fn start_task<T>(
         &self,
-        scan: impl FnOnce(&Workspace, &Cancellation) -> T + Send + 'static,
+        run: impl FnOnce(&Workspace, &Cancellation) -> T + Send + 'static,
     ) -> Result<Option<Job<T>>>
     where
         T: Send + 'static,
     {
         self.enqueue(|result| {
-            TaskKind::ProjectSymbols(Box::new(move |workspace, cancellation| {
-                let _ = result.send(scan(workspace, cancellation));
+            TaskKind::Service(Box::new(move |workspace, cancellation| {
+                let _ = result.send(run(workspace, cancellation));
             }))
         })
-    }
-
-    pub(crate) fn start_watch(
-        &self,
-        request: crate::watcher::WatchRequest,
-    ) -> Result<Option<Job<Result<Vec<crate::watcher::WatchLease>>>>> {
-        self.enqueue(|result| TaskKind::Watches { request, result })
     }
 
     pub(crate) fn try_start(

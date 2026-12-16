@@ -150,7 +150,7 @@ impl NativeServices {
             .scheduler
             .as_ref()
             .unwrap()
-            .start_project_symbols(move |workspace, cancellation| {
+            .start_task(move |workspace, cancellation| {
                 let repository = workspace.repository()?;
                 let documents = MultiBuffer::new(sources);
                 let mut symbols = Vec::new();
@@ -185,7 +185,7 @@ impl NativeServices {
             .scheduler
             .as_ref()
             .context("Git comparison did not initialize background workers")?
-            .start_project_symbols(move |workspace, cancellation| {
+            .start_task(move |workspace, cancellation| {
                 cancellation.check()?;
                 if fingerprint(&text) != expected {
                     return Ok(false);

@@ -308,7 +308,7 @@ enum Preparation {
     },
 }
 
-pub(crate) struct WatchRequest {
+struct WatchRequest {
     registry: Arc<Mutex<WatchRegistry>>,
     query: Weak<Query>,
     signal: Arc<Signal>,
@@ -316,7 +316,7 @@ pub(crate) struct WatchRequest {
 }
 
 impl WatchRequest {
-    pub(crate) fn execute(
+    fn execute(
         &self,
         workspace: &Workspace,
         cancellation: &Cancellation,
@@ -468,7 +468,9 @@ impl Queries {
                 signal: query.signal.clone(),
                 key: query.key.clone(),
             };
-            self.preparation = match scheduler.start_watch(request) {
+            self.preparation = match scheduler
+                .start_task(move |workspace, cancellation| request.execute(workspace, cancellation))
+            {
                 Ok(Some(job)) => Preparation::Running { attempt, job },
                 Ok(None) => Preparation::WaitingQueue(attempt),
                 Err(error) => {
@@ -772,7 +774,7 @@ struct PhysicalWatch {
     listeners: Arc<Mutex<HashMap<u64, Listener>>>,
 }
 
-pub(crate) struct WatchLease {
+struct WatchLease {
     owner: Arc<PhysicalWatch>,
     listener: u64,
 }
