@@ -34,25 +34,33 @@ fn matching_tokens<'a>(
         .collect()
 }
 
-fn punctuation(text: &str) -> Vec<(usize, &str)> {
-    text.split_word_bound_indices()
-        .rev()
+fn punctuation(text: &str, reverse: bool) -> Vec<(usize, &str)> {
+    let mut tokens: Vec<_> = text
+        .split_word_bound_indices()
         .filter(|(_, token)| {
             !token
                 .chars()
                 .any(|c| c.is_alphanumeric() || c.is_whitespace())
         })
-        .collect()
+        .collect();
+    if reverse {
+        tokens.reverse();
+    }
+    tokens
 }
 
-fn matches(before: &str, after: &str) -> Vec<(usize, usize, usize)> {
-    let words = matching_tokens(
-        before.unicode_word_indices().collect(),
-        after.unicode_word_indices().collect(),
-    );
+fn matches(
+    before: &str,
+    after: &str,
+    words: &[(usize, usize, usize)],
+) -> Vec<(usize, usize, usize)> {
     let mut matches = Vec::new();
     let (mut a, mut b) = (0, 0);
-    for (i, j, len) in words.into_iter().chain([(before.len(), after.len(), 0)]) {
+    for (i, j, len) in words
+        .iter()
+        .copied()
+        .chain([(before.len(), after.len(), 0)])
+    {
         let left = &before[a..i];
         let right = &after[b..j];
         if left == right {
@@ -60,13 +68,14 @@ fn matches(before: &str, after: &str) -> Vec<(usize, usize, usize)> {
         } else {
             // Prefer punctuation nearest the next matched word. Otherwise a
             // deleted call can claim the opening parenthesis of a later tuple.
-            let punctuation = matching_tokens(punctuation(left), punctuation(right));
-            matches.extend(
-                punctuation
-                    .into_iter()
-                    .rev()
-                    .map(|(x, y, n)| (a + x, b + y, n)),
-            );
+            // After the last word, prefer its own closing punctuation over a later line's.
+            let reverse = len > 0;
+            let mut punctuation =
+                matching_tokens(punctuation(left, reverse), punctuation(right, reverse));
+            if reverse {
+                punctuation.reverse();
+            }
+            matches.extend(punctuation.into_iter().map(|(x, y, n)| (a + x, b + y, n)));
             matches.push((i, j, len));
         }
         a = i + len;
@@ -75,12 +84,60 @@ fn matches(before: &str, after: &str) -> Vec<(usize, usize, usize)> {
     matches
 }
 
+fn highlighted_ranges(
+    text: &str,
+    words: impl Iterator<Item = usize>,
+    changes: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut previous_end = 0;
+    let (mut cursor, mut offset) = (0, 0);
+    // A matching bracket alone doesn't make a deleted or inserted line a rewrite.
+    for word in words {
+        if word < previous_end {
+            continue;
+        }
+        let start = text[previous_end..word]
+            .rfind('\n')
+            .map_or(previous_end, |i| previous_end + i + 1);
+        let end = text[word..].find('\n').map_or(text.len(), |i| word + i);
+        previous_end = end;
+        let first = changes.partition_point(|change| change.end <= start);
+        for change in &changes[first..] {
+            if change.start >= end {
+                break;
+            }
+            let mut from = change.start.max(start);
+            let mut to = change.end.min(end);
+            let part = &text[from..to];
+            // Keep changes consisting solely of spaces, such as an extra space in a string.
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                from = to - part.trim_start().len();
+                to = from + trimmed.len();
+            }
+            offset += text[cursor..from].chars().count();
+            let next = offset + text[from..to].chars().count();
+            ranges.push(offset..next);
+            cursor = to;
+            offset = next;
+        }
+    }
+    ranges
+}
+
 pub(super) fn changed_ranges(before: &str, after: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let words = matching_tokens(
+        before.unicode_word_indices().collect(),
+        after.unicode_word_indices().collect(),
+    );
+    if words.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let mut removed = Vec::new();
     let mut added = Vec::new();
     let (mut a, mut b) = (0, 0);
-    let (mut old_offset, mut new_offset) = (0, 0);
-    for (i, j, len) in matches(before, after) {
+    for (i, j, len) in matches(before, after, &words) {
         let left = &before[a..i];
         let right = &after[b..j];
         let prefix = left
@@ -94,25 +151,23 @@ pub(super) fn changed_ranges(before: &str, after: &str) -> (Vec<Range<usize>>, V
             .rev()
             .zip(right[prefix..].graphemes(true).rev())
             .take_while(|(x, y)| x == y)
-            .map(|(x, _)| x.chars().count())
+            .map(|(x, _)| x.len())
             .sum::<usize>();
-        let prefix = left[..prefix].chars().count();
-        let matched = before[i..i + len].chars().count();
-        for (gap, offset, ranges) in [
-            (left, &mut old_offset, &mut removed),
-            (right, &mut new_offset, &mut added),
+        for (range, ranges) in [
+            (a + prefix..i - suffix, &mut removed),
+            (b + prefix..j - suffix, &mut added),
         ] {
-            let end = *offset + gap.chars().count();
-            let range = *offset + prefix..end - suffix;
             if !range.is_empty() {
                 ranges.push(range);
             }
-            *offset = end + matched;
         }
         a = i + len;
         b = j + len;
     }
-    (removed, added)
+    (
+        highlighted_ranges(before, words.iter().map(|&(i, _, _)| i), &removed),
+        highlighted_ranges(after, words.iter().map(|&(_, j, _)| j), &added),
+    )
 }
 
 #[cfg(test)]
@@ -125,7 +180,7 @@ mod tests {
         let after = "(Some(a), Some(b))\n";
         let (removed, added) = changed_ranges(before, after);
         let removed: Vec<_> = removed.into_iter().map(|range| &before[range]).collect();
-        assert_eq!(removed, ["let x = f(y);\n", "x, ", "\n", ",\n"]);
+        assert_eq!(removed, ["x,", ","]);
         assert!(added.is_empty());
     }
 

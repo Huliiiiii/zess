@@ -209,8 +209,10 @@ fn span_at(frame: &Frame, column: u16, row: u16) -> &Span {
 fn diff_styles() -> HashMap<String, TextStyle> {
     let mut styles: HashMap<_, _> = [
         ("diff.added", 22),
+        ("diff.added.word", 28),
         ("diff.added.gutter", 29),
         ("diff.deleted", 52),
+        ("diff.deleted.word", 88),
         ("diff.deleted.gutter", 124),
         ("diff.deleted.selected", 130),
     ]
@@ -3150,12 +3152,14 @@ fn assert_inline_diff(frame: &Frame, prefix: &str, word: &str, role: &str) {
     let word_start = column + u16::try_from(prefix.width()).expect("the prefix fits in the frame");
     let marker = assert_diff_gutter(frame, column, row, role);
     let terminal = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
-    let changed = crate::style::resolve_in(role, &frame.styles).background;
-    assert!(changed.is_some());
-    assert_eq!(terminal.style(marker).background, changed);
-    assert_ne!(
+    let line = crate::style::resolve_in(role, &frame.styles).background;
+    let changed = crate::style::resolve_in(&format!("{role}.word"), &frame.styles).background;
+    assert!(line.is_some() && changed.is_some());
+    assert_ne!(line, changed);
+    assert_eq!(terminal.style(marker).background, line);
+    assert_eq!(
         terminal.style(span_at(frame, column + 1, row)).background,
-        changed
+        line
     );
     assert_eq!(
         terminal.style(span_at(frame, word_start, row)).background,
@@ -3177,9 +3181,9 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     );
     let frame = project_frame_with_deletion(&mut workbench, &state, "let (removed, id)");
     let (x, y) = hit(&frame, "removed");
-    assert_eq!(span_at(&frame, x, y).style, "diff.deleted");
+    assert_eq!(span_at(&frame, x, y).style, "diff.deleted.word");
     let (x, y) = hit(&frame, "if ready");
-    assert_ne!(span_at(&frame, x, y).style, "diff.deleted");
+    assert_eq!(span_at(&frame, x, y).style, "diff.deleted");
     let (x, y) = hit(&frame, "read(id)");
     assert_eq!(y, hit(&frame, "let (id)").1 + 1);
     assert_eq!(hit(&frame, "←").1, y);
@@ -3234,9 +3238,9 @@ fn project_diff_matches_return_values_across_a_blank_line() {
     );
     let frame = project_frame_with_deletion(&mut workbench, &state, "let snapshot = load();");
     let (x, y) = hit(&frame, "(Some(id), Some(history))");
-    assert_ne!(span_at(&frame, x + 1, y).style, "diff.added");
+    assert_eq!(span_at(&frame, x + 1, y).style, "diff.added");
     let (x, y) = hit(&frame, "snapshot, Some(id)");
-    assert_eq!(span_at(&frame, x, y).style, "diff.deleted");
+    assert_eq!(span_at(&frame, x, y).style, "diff.deleted.word");
 }
 
 #[test]
@@ -3273,6 +3277,56 @@ fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
 }
 
 #[test]
+fn project_diff_highlights_only_inserted_words_on_a_replaced_line() {
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "column: Ident,\n",
+        "column: &'a Ident,\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "column: Ident,");
+    assert_solid_diff_line(&frame, "column: Ident,", frame.width, "diff.deleted");
+    let (x, y) = hit(&frame, "&'a");
+    let word = span_at(&frame, x, y);
+    assert_eq!(word.text, "&'a");
+    assert_eq!(word.style, "diff.added.word");
+    for column in [x - 1, x + 3, x + 4, frame.width - 1] {
+        assert_eq!(span_at(&frame, column, y).style, "diff.added");
+    }
+}
+
+#[test]
+fn project_diff_keeps_deleted_function_lines_uniform_after_a_rewritten_header() {
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "impl<'a> ScalarField<'a> {\n    fn get(&'a self) -> &'a Ident {\n        &self.column\n    }\n\n",
+        "impl ScalarField<'_> {\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "impl<'a>");
+    let (x, y) = hit(&frame, "impl<'a>");
+    assert_eq!(span_at(&frame, x + 4, y).style, "diff.deleted.word");
+    let (x, y) = hit(&frame, "'_>");
+    assert_eq!(span_at(&frame, x + 1, y).style, "diff.added.word");
+    let (x, y) = hit(&frame, "    fn get");
+    for row in y..y + 4 {
+        for column in x..frame.width {
+            assert_eq!(span_at(&frame, column, row).style, "diff.deleted");
+        }
+    }
+}
+
+#[test]
 fn project_diff_highlights_words_after_a_tab_and_a_wide_character() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
@@ -3285,7 +3339,7 @@ fn project_diff_highlights_words_after_a_tab_and_a_wide_character() {
         "\t界 new end\n",
     );
     let frame = project_frame_with_deletion(&mut workbench, &state, "界 old end");
-    for (word, role) in [("old", "diff.deleted"), ("new", "diff.added")] {
+    for (word, role) in [("old", "diff.deleted.word"), ("new", "diff.added.word")] {
         let (x, y) = hit(&frame, word);
         let span = span_at(&frame, x, y);
         assert_eq!(span.text, word);

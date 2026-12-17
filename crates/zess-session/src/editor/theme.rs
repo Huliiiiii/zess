@@ -13,7 +13,9 @@ const fn rgb(hex: u32) -> StyleColor {
 
 struct DiffPalette {
     added_line: StyleColor,
+    added_word: StyleColor,
     deleted_line: StyleColor,
+    deleted_word: StyleColor,
     selected_deleted_line: StyleColor,
 }
 
@@ -26,8 +28,10 @@ impl DiffPalette {
     ) {
         for (role, background) in [
             ("diff.added", self.added_line),
+            ("diff.added.word", self.added_word),
             ("diff.added.gutter", added_gutter),
             ("diff.deleted", self.deleted_line),
+            ("diff.deleted.word", self.deleted_word),
             ("diff.deleted.gutter", deleted_gutter),
             ("diff.deleted.selected", self.selected_deleted_line),
         ] {
@@ -160,7 +164,9 @@ impl Palette {
 
 const DEFAULT_DIFF: DiffPalette = DiffPalette {
     added_line: rgb(0x1e3928),
+    added_word: rgb(0x295937),
     deleted_line: rgb(0x431f28),
+    deleted_word: rgb(0x692832),
     selected_deleted_line: rgb(0x703343),
 };
 
@@ -182,7 +188,9 @@ const CATPPUCCIN_LATTE: Palette = Palette {
     purple: rgb(0x7933d5),
     diff: DiffPalette {
         added_line: rgb(0xd1e3d3),
+        added_word: rgb(0xa9d6ae),
         deleted_line: rgb(0xebd1db),
+        deleted_word: rgb(0xefa9bb),
         selected_deleted_line: rgb(0xe8bbc8),
     },
 };
@@ -202,7 +210,9 @@ const CATPPUCCIN_FRAPPE: Palette = Palette {
     purple: rgb(0xca9ee6),
     diff: DiffPalette {
         added_line: rgb(0x3c4d43),
+        added_word: rgb(0x4b684b),
         deleted_line: rgb(0x503c4b),
+        deleted_word: rgb(0x73404d),
         selected_deleted_line: rgb(0x654657),
     },
 };
@@ -222,7 +232,9 @@ const CATPPUCCIN_MACCHIATO: Palette = Palette {
     purple: rgb(0xc6a0f6),
     diff: DiffPalette {
         added_line: rgb(0x354637),
+        added_word: rgb(0x466443),
         deleted_line: rgb(0x483043),
+        deleted_word: rgb(0x71364d),
         selected_deleted_line: rgb(0x623b50),
     },
 };
@@ -242,7 +254,9 @@ const CATPPUCCIN_MOCHA: Palette = Palette {
     purple: rgb(0xcba6f7),
     diff: DiffPalette {
         added_line: rgb(0x344839),
+        added_word: rgb(0x446a49),
         deleted_line: rgb(0x492d3c),
+        deleted_word: rgb(0x703245),
         selected_deleted_line: rgb(0x723f56),
     },
 };
@@ -264,7 +278,9 @@ const ZED_ONE_DARK: Palette = Palette {
     purple: rgb(0xb477cf),
     diff: DiffPalette {
         added_line: rgb(0x39473a),
+        added_word: rgb(0x486747),
         deleted_line: rgb(0x4f363c),
+        deleted_word: rgb(0x71383f),
         selected_deleted_line: rgb(0x73454c),
     },
 };

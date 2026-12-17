@@ -62,8 +62,7 @@ impl ChangedLine {
         }
     }
 
-    fn paint_span(self, text: &mut Span) {
-        let style = self.body_style();
+    fn paint_span(self, text: &mut Span, style: &str) {
         match text.style.as_str() {
             "" => text.style = style.into(),
             SELECTION_STYLE if matches!(self, Self::Deleted) => {
@@ -76,8 +75,12 @@ impl ChangedLine {
 
     pub(crate) fn paint(self, spans: &mut Vec<Span>, width: usize) {
         for text in &mut *spans {
-            self.paint_span(text);
+            self.paint_span(text, self.body_style());
         }
+        self.pad(spans, width);
+    }
+
+    fn pad(self, spans: &mut Vec<Span>, width: usize) {
         let remaining = width.saturating_sub(spans_width(spans));
         if remaining > 0 {
             spans.push(Span {
@@ -91,17 +94,22 @@ impl ChangedLine {
     pub(crate) fn paint_ranges(
         self,
         spans: &mut Vec<Span>,
+        width: usize,
         positions: &[usize],
         ranges: &[Range<usize>],
     ) {
         let Some((&first, &last)) = positions.first().zip(positions.last()) else {
-            return;
+            return self.paint(spans, width);
         };
         let index = ranges.partition_point(|range| range.end <= first);
         if ranges.get(index).is_none_or(|range| range.start > last) {
-            return;
+            return self.paint(spans, width);
         }
 
+        let word_style = match self {
+            Self::Added => "diff.added.word",
+            Self::Deleted => "diff.deleted.word",
+        };
         let mut ranges = ranges[index..].iter().peekable();
         let mut column = 0;
         for span in std::mem::take(spans) {
@@ -122,13 +130,17 @@ impl ChangedLine {
                     style: span.style.clone(),
                     base_style: span.base_style.clone(),
                 };
-                if changed {
-                    self.paint_span(&mut part);
-                }
+                let style = if changed {
+                    word_style
+                } else {
+                    self.body_style()
+                };
+                self.paint_span(&mut part, style);
                 spans.push(part);
                 previous = Some(changed);
             }
         }
+        self.pad(spans, width);
     }
 }
 

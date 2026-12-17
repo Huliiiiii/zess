@@ -2018,7 +2018,7 @@ impl Editor {
                         ChangedLine::Deleted => &diff.removed,
                         ChangedLine::Added => &diff.added,
                     };
-                    change.paint_ranges(&mut output.spans, hit, ranges);
+                    change.paint_ranges(&mut output.spans, width - gutter, hit, ranges);
                     prepend_gutter(output, line, gutter, Some(change), marker);
                 } else {
                     render_line(

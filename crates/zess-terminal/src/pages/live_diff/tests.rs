@@ -157,7 +157,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
         before[1]
             .spans
             .iter()
-            .any(|span| span.text == "new" && span.style == "diff.added")
+            .any(|span| span.text == "new" && span.style == "diff.added.word")
     );
     assert!(before[2].spans.iter().any(|span| span.text == "→"));
 
@@ -180,7 +180,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
         !edited[1]
             .spans
             .iter()
-            .any(|span| span.text == "new" && span.style == "diff.added")
+            .any(|span| span.text == "new" && span.style == "diff.added.word")
     );
     wait(&mut editor, &documents);
     let refreshed = render(&mut editor, &mut documents);
@@ -188,7 +188,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
         refreshed[1]
             .spans
             .iter()
-            .any(|span| span.text.trim() == "longer" && span.style == "diff.added")
+            .any(|span| span.text.trim() == "longer" && span.style == "diff.added.word")
     );
     assert!(!refreshed[2].spans.iter().any(|span| span.text == "→"));
 }
