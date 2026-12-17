@@ -1365,6 +1365,9 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) {
         let target = target.into();
+        if !effect.changed {
+            self.promote_git_project_selection(target);
+        }
         if let Some(message) = effect.message {
             effects.push(Effect::Notice(message));
         }
@@ -2800,7 +2803,7 @@ impl Workbench {
             return Ok(effects);
         } else if self.git_project_selection_mode().is_some() {
             anyhow::bail!(
-                "paste is unavailable with a cross-file selection; press Escape to clear it"
+                "paste is unavailable with this Project Diff selection; press Escape to clear it"
             );
         } else if let Some((baseline, pane)) = self.active_git_baseline_mut() {
             let effect = baseline.paste_text(BASELINE_VIEW, text)?;

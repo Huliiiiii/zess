@@ -25,7 +25,7 @@ use super::presentation::{put_row, put_rows};
 mod project;
 mod section_diff;
 mod words;
-pub(crate) use project::{CombinedSection, ProjectHunk, SectionViewport};
+pub(crate) use project::{CombinedSection, ProjectHunk, SectionSelection, SectionViewport};
 #[cfg(test)]
 mod tests;
 

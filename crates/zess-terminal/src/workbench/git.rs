@@ -994,6 +994,8 @@ impl Workbench {
             "preview.return" => {
                 self.close_git_comparison(pane);
             }
+            "move-left" | "move-right"
+                if project.move_across_line_break(name == "move-right", &mut self.documents) => {}
             "move-down" | "move-up"
                 if project.move_across_sections(name == "move-down", &mut self.documents) =>
             {

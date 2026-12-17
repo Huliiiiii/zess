@@ -1011,6 +1011,10 @@ impl TextBuffer {
         next_grapheme_boundary(self.rope.slice(..), offset)
     }
 
+    pub fn previous_grapheme_boundary(&self, offset: usize) -> usize {
+        prev_grapheme_boundary(self.rope.slice(..), offset)
+    }
+
     pub fn selection_anchor(&self, id: u64) -> usize {
         let range = self.view(id).selection().primary();
         if range.head < range.anchor {
@@ -1402,6 +1406,48 @@ impl TextBuffer {
                 ..view
             },
         );
+    }
+
+    /// Returns the visual column a vertical motion should preserve across short lines.
+    pub fn vertical_column(&self, id: u64) -> u32 {
+        let range = self.view(id).selection().primary();
+        if let Some((_, column)) = range.old_visual_position {
+            return column;
+        }
+        let slice = self.rope.slice(..);
+        let cursor = range.cursor(slice);
+        let (position, _) = helix_core::visual_offset_from_block(
+            slice,
+            slice.line_to_char(slice.char_to_line(cursor)),
+            cursor,
+            &TextFormat::default(),
+            &TextAnnotations::default(),
+        );
+        u32::try_from(position.col).unwrap_or(u32::MAX)
+    }
+
+    /// Continues a vertical motion from another buffer at the requested visual column.
+    pub fn goto_vertical_line(&mut self, id: u64, line: usize, column: u32) {
+        let slice = self.rope.slice(..);
+        let mut range = Range::point(slice.line_to_char(line));
+        range.old_visual_position = Some((0, column));
+        // Let Helix clamp the column at the line ending just as it does for j/k.
+        let target = movement::move_vertically(
+            slice,
+            range,
+            Direction::Forward,
+            0,
+            Movement::Move,
+            &TextFormat::default(),
+            &mut TextAnnotations::default(),
+        );
+        self.select_at(id, target.cursor(slice), false);
+        self.views
+            .get_mut(&id)
+            .unwrap()
+            .selection
+            .primary_mut()
+            .old_visual_position = target.old_visual_position;
     }
 
     pub fn goto_line(&mut self, id: u64, line: usize) {

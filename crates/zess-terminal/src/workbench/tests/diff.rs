@@ -497,6 +497,7 @@ fn text_bindings(workbench: &mut Workbench) {
             ("text", &["j"][..], "move-down"),
             ("text", &["k"][..], "move-up"),
             ("text", &["Up"][..], "move-up"),
+            ("text", &["Down"][..], "move-down"),
             ("text", &["v"][..], "select-mode"),
             ("text", &["m", "i"][..], "textobject-inside"),
             ("text", &["y"][..], "yank"),
@@ -1983,6 +1984,149 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
 }
 
 #[test]
+fn unified_selection_includes_deletions_between_current_lines_and_blocks_edits() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "shared\nold Ω\nend",
+        "shared\nnew text\nend",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old Ω");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "shared");
+    mouse(&mut workbench, &state, &frame, MouseKind::Release, "shared");
+    for key in ["v", "j", "j", "l"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(workbench.git_selection_side(&state).is_none());
+    for name in ["delete", "diff.apply-selection"] {
+        let mut effects = Vec::new();
+        assert!(
+            workbench
+                .native(name, Value::Null, &state, &mut effects)
+                .is_err()
+        );
+        assert!(effects.is_empty());
+        assert!(workbench.documents.requests().is_empty());
+    }
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "shared\nold Ω\nne"
+    )));
+}
+
+#[test]
+fn counted_selection_between_deletions_includes_the_intervening_addition() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "old first\nshared\nold last",
+        "new first\nshared\nnew last",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old first");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "old first",
+    );
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Release,
+        "old first",
+    );
+    workbench.key("v", &state, 100).unwrap();
+    command(&mut workbench, &state, "count-3");
+    workbench.key("j", &state, 100).unwrap();
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "old first\nnew first\nshared\no"
+    )));
+}
+
+#[test]
+fn unified_source_selections_copy_intervening_deletions_once() {
+    for (commands, expected) in [
+        (
+            &[
+                "select-mode",
+                "move-word-end-forward",
+                "move-word-end-forward",
+            ][..],
+            "first\nremoved\nlast",
+        ),
+        (&["count-2", "select-lines"][..], "first\nremoved\nlast"),
+        (&["select-mode", "page-half-down"][..], "first\nremoved\nl"),
+    ] {
+        let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(
+            &mut workbench,
+            &state,
+            &read,
+            7,
+            "first\nremoved\nlast",
+            "first\nlast",
+        );
+        let frame = project_frame_with_deletion(&mut workbench, &state, "removed");
+        mouse(&mut workbench, &state, &frame, MouseKind::Press, "first");
+        mouse(&mut workbench, &state, &frame, MouseKind::Release, "first");
+        for name in commands {
+            command(&mut workbench, &state, name);
+        }
+        let effects = command(&mut workbench, &state, "yank-to-clipboard");
+        assert!(
+            effects.iter().any(|effect| matches!(effect,
+                Effect::ClipboardWrite { primary: false, text } if text == expected
+            )),
+            "{commands:?}"
+        );
+    }
+}
+
+#[test]
+fn unified_horizontal_selection_crosses_the_line_ending_before_an_addition() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &read, 7, "old Ω\r\n", "new\r\n");
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old Ω");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "new");
+    mouse(&mut workbench, &state, &frame, MouseKind::Release, "new");
+    for key in ["v", "h", "h"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "Ω\r\nn"
+    )));
+}
+
+#[test]
+fn dragging_from_an_addition_to_a_deletion_copies_both_in_display_order() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 7, "old Ω", "new text");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "w text");
+    mouse(&mut workbench, &state, &frame, MouseKind::Drag, "Ω");
+    mouse(&mut workbench, &state, &frame, MouseKind::Release, "Ω");
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "Ω\nnew"
+    )));
+}
+
+#[test]
 fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
     state.styles = diff_styles();
@@ -1996,7 +2140,7 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
         "alpha\tΩ\n",
     );
     let [beta] = comparison_reads(&workbench).try_into().unwrap();
-    show_project_file(&mut workbench, &state, &beta, 8, "before B", "beta live");
+    show_project_file(&mut workbench, &state, &beta, 8, "original B", "beta live");
     let frame = workbench.render(&state, 100, 12).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "Ω");
     mouse(&mut workbench, &state, &frame, MouseKind::Release, "Ω");
@@ -2023,7 +2167,7 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
 
     let effects = workbench.key("y", &state, 100).unwrap();
     assert!(effects.iter().any(|effect| matches!(effect,
-        Effect::ClipboardWrite { primary: false, text } if text == "alpha\tΩ\nbe"
+        Effect::ClipboardWrite { primary: false, text } if text == "alpha\tΩ\nor"
     )));
     assert_eq!(workbench.key_context(&state).mode, ModeId::NORMAL);
 }
@@ -2076,7 +2220,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
     workbench.render(&state, 100, 12).unwrap();
     let effects = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(effects.iter().any(|effect| matches!(effect,
-        Effect::ClipboardWrite { primary: false, text } if text == "Ω\nbet"
+        Effect::ClipboardWrite { primary: false, text } if text == "Ω\nbefore B\nbet"
     )));
 }
 
@@ -3217,13 +3361,16 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert!(comparison_reads(&workbench).is_empty());
     assert!(workbench.documents.requests().is_empty());
 
-    for key in ["space", "a"] {
+    assert!(workbench.active_git_baseline().is_some());
+    for key in ["j", "space", "a"] {
         assert!(workbench.key(key, &state, 100).unwrap().is_empty());
     }
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 8, .. }]
     ));
+    command(&mut workbench, &state, "move-up");
+    assert!(workbench.active_git_baseline().is_some());
     command(&mut workbench, &state, "move-up");
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
@@ -4443,13 +4590,19 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     ));
     workbench.key("k", &state, 100).unwrap();
     command(&mut workbench, &state, "escape");
-    assert!(matches!(
-        command(&mut workbench, &state, "git-diff.unstage-hunk").as_slice(),
-        [Effect::Command(CommandAction::ApplyPagePatch { subscription_id, request })]
-            if *subscription_id == subscription && request.revision == 7
-                && request.target == staged.3
-                && request.rows == [PatchRow(3)..=PatchRow(4)]
-    ));
+    for baseline in [false, true] {
+        if baseline {
+            workbench.key("k", &state, 100).unwrap();
+        }
+        assert_eq!(workbench.active_git_baseline().is_some(), baseline);
+        assert!(matches!(
+            command(&mut workbench, &state, "git-diff.unstage-hunk").as_slice(),
+            [Effect::Command(CommandAction::ApplyPagePatch { subscription_id, request })]
+                if *subscription_id == subscription && request.revision == 7
+                    && request.target == staged.3
+                    && request.rows == [PatchRow(3)..=PatchRow(4)]
+        ));
+    }
     mouse(
         &mut workbench,
         &state,
@@ -5579,6 +5732,159 @@ fn built_in_diff_yanks_source_text_with_ordinary_selections() {
         patch(&mut workbench, &state).rows,
         [PatchRow(4)..=PatchRow(4)]
     );
+}
+
+#[test]
+fn unified_project_diff_moves_through_removed_lines_and_preserves_the_target_column() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "first\nearlier\nsecond\nthird\nshared line\nx\nremoved line\nlast",
+        "first\nsecond\nthird\nshared line\nadded line\nlast",
+    );
+    let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "removed line", 18);
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "shared line",
+    );
+    let pane = workbench.active_pane().unwrap();
+    for _ in 0..3 {
+        workbench.key("l", &state, 100).unwrap();
+    }
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((3, 3)));
+    for (key, baseline, position) in [
+        ("j", true, (5, 1)),
+        ("Down", true, (6, 3)),
+        ("j", false, (4, 3)),
+        ("k", true, (6, 3)),
+        ("Up", true, (5, 1)),
+        ("k", false, (3, 3)),
+    ] {
+        workbench.key(key, &state, 100).unwrap();
+        let old = workbench.active_git_baseline();
+        assert_eq!(old.is_some(), baseline, "{key} to {position:?}");
+        let cursor = if let Some((text, _)) = old {
+            text.view(BASELINE_VIEW).cursor()
+        } else {
+            workbench.documents.position(7, pane.view_id).unwrap()
+        };
+        assert_eq!(cursor, position);
+    }
+    command(&mut workbench, &state, "count-2");
+    workbench.key("j", &state, 100).unwrap();
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), (6, 3));
+    command(&mut workbench, &state, "git-diff.stage-hunk");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 7, request, .. }]
+            if request.lines == std::slice::from_ref(&(4..=4))
+    ));
+}
+
+#[test]
+fn unified_project_diff_moves_across_the_line_break_between_removed_and_added_text() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let pane = workbench.active_pane().unwrap();
+    workbench.key("h", &state, 100).unwrap();
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), (0, "old opening".len()));
+    workbench.key("l", &state, 100).unwrap();
+    assert!(workbench.active_git_baseline().is_none());
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 0)));
+}
+
+#[test]
+fn unified_project_diff_keeps_selection_on_the_baseline_while_the_worktree_shrinks() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let frame = workbench.render(&state, 100, 48).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "old closing",
+    );
+    workbench.key("v", &state, 100).unwrap();
+    let pane = workbench.active_pane().unwrap();
+    workbench
+        .documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.replace_line_range(pane.view_id, 1..text.line_count(), String::new())
+        })
+        .unwrap();
+
+    workbench.key("k", &state, 100).unwrap();
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    let selection = &text.selections(BASELINE_VIEW)[0];
+    assert_eq!((selection.anchor_row, selection.row), (19, 18));
+}
+
+#[test]
+fn unified_project_diff_half_page_scroll_lands_on_the_visible_source() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let baseline = format!("start\n{}end", numbered_lines("removed", 1..=10));
+    publish_project_file(&mut workbench, &state, &read, 7, &baseline, "start\nend");
+    project_frame_with_deletion(&mut workbench, &state, "removed 01");
+    command(&mut workbench, &state, "focus-right");
+    let pane = workbench.active_pane().unwrap();
+    workbench.key("l", &state, 100).unwrap();
+
+    command(&mut workbench, &state, "page-half-down");
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    let height = workbench.editor_area(100, 12).height;
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), ((height - 1) / 2, 1));
+
+    command(&mut workbench, &state, "page-half-up");
+    assert!(workbench.active_git_baseline().is_none());
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 1)));
+}
+
+#[test]
+fn unified_project_diff_visits_deletions_on_both_sides_of_a_file_boundary() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        GitComparison::UnstagedDeletion {
+            target: alpha.3.clone(),
+            baseline: index_snapshot("alpha.txt", &"a".repeat(40), "removed first\nremoved end"),
+        },
+    );
+    workbench.documents.requests();
+    publish_project_snapshot(&mut workbench, &state, 7, alpha.2, "");
+    project_frame_with_deletion(&mut workbench, &state, "removed end");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        8,
+        "removed start\nnext",
+        "next",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "removed start");
+    command(&mut workbench, &state, "focus-right");
+
+    for (key, buffer, row) in [("j", 7, 1), ("j", 8, 0), ("k", 7, 1)] {
+        workbench.key(key, &state, 100).unwrap();
+        let (text, pane) = workbench.active_git_baseline().unwrap();
+        assert_eq!(
+            (pane.buffer_id, text.view(BASELINE_VIEW).cursor().0),
+            (buffer, row)
+        );
+    }
 }
 
 #[test]

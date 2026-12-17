@@ -606,14 +606,11 @@ fn a_hunk_under_the_old_side_cursor_can_be_staged_and_restored_in_either_layout(
     }
 }
 
-#[test]
-fn project_diff_jumps_to_words_on_the_visible_source_rows() {
+fn staged_comparison(baseline: &str, current: &str) -> (Editor, Documents) {
     let pane = DocumentPane {
         buffer_id: 7,
         view_id: 1,
     };
-    let baseline = "before\nprevious\nvisible\nfollowing\n";
-    let current = "before\nprevious\nvisible\nadded\nfollowing\n";
     let mut editor = Editor::comparison(
         pane,
         GitComparison::Staged {
@@ -640,6 +637,14 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
     }));
     editor.compared_document = documents.text(pane.buffer_id).map(ComparedDocument::new);
     editor.changes = AlignedChange::project(compare_lines(baseline, current)).into();
+    (editor, documents)
+}
+
+#[test]
+fn project_diff_jumps_to_words_on_the_visible_source_rows() {
+    let baseline = "before\nprevious\nvisible\nfollowing\n";
+    let current = "before\nprevious\nvisible\nadded\nfollowing\n";
+    let (mut editor, mut documents) = staged_comparison(baseline, current);
     editor.baseline_focused = true;
     let area = PreviewArea {
         x: 0,
@@ -689,38 +694,9 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
 
 #[test]
 fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
-    let pane = DocumentPane {
-        buffer_id: 7,
-        view_id: 1,
-    };
     let baseline = "old\r\n\t界x\r\n";
     let current = "new-new\r\n\t界x\r\n";
-    let mut editor = Editor::comparison(
-        pane,
-        GitComparison::Staged {
-            target: DiffTarget {
-                path: "note.txt".into(),
-                original_path: None,
-            },
-            baseline: baseline.into(),
-            patch_revision: None,
-            hunks: Vec::new(),
-        },
-    );
-    let mut documents = Documents::default();
-    documents.open(pane.buffer_id);
-    documents.receive(DocumentEvent::Snapshot(DocumentSnapshot {
-        buffer_id: pane.buffer_id,
-        version: 1,
-        modified: false,
-        readonly: true,
-        language: None,
-        path: None,
-        text: current.into(),
-        history: zess_protocol::document::DocumentHistory::default(),
-    }));
-    editor.compared_document = documents.text(pane.buffer_id).map(ComparedDocument::new);
-    editor.changes = AlignedChange::project(compare_lines(baseline, current)).into();
+    let (mut editor, mut documents) = staged_comparison(baseline, current);
     let area = PreviewArea {
         x: 0,
         y: 0,
@@ -734,29 +710,46 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
         ..Frame::default()
     };
     let local = editor.index.view(BASELINE_VIEW).selection().primary();
-    editor.render_section(
-        &mut frame,
-        &mut documents,
-        SectionViewport {
-            body: area,
-            first_display_row: 0,
-            layout: Layout::Unified,
-        },
-        false,
-        Some(&(SectionSource::Baseline, 1..10)),
-    );
-
-    let selected_text = |row: usize| {
-        frame.rows[row]
-            .spans
-            .iter()
-            .filter(|span| matches!(span.style.as_str(), "selection" | "diff.deleted.selected"))
-            .map(|span| span.text.as_str())
-            .collect::<String>()
-    };
-    assert_eq!(selected_text(0), "ld ");
-    assert_eq!(selected_text(1), "");
-    assert_eq!(selected_text(2), "    界x ");
+    for (selection, baseline_focused, expected) in [
+        (
+            SectionSelection::Source {
+                source: SectionSource::Baseline,
+                range: 1..10,
+            },
+            false,
+            ["ld ", "", "    界x "],
+        ),
+        (
+            SectionSelection::Unified {
+                original: Some(1..5),
+                current: Some(0..11),
+            },
+            true,
+            ["ld ", "new-new ", "    界"],
+        ),
+    ] {
+        editor.baseline_focused = baseline_focused;
+        frame.rows.fill(FrameRow::default());
+        editor.render_section(
+            &mut frame,
+            &mut documents,
+            SectionViewport {
+                body: area,
+                first_display_row: 0,
+                layout: Layout::Unified,
+            },
+            false,
+            Some(&selection),
+        );
+        let selected_text = frame.rows.iter().map(|row| {
+            row.spans
+                .iter()
+                .filter(|span| matches!(span.style.as_str(), "selection" | "diff.deleted.selected"))
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        });
+        assert_eq!(selected_text.collect::<Vec<_>>(), expected);
+    }
     assert_eq!(frame.cursor, None);
     assert_eq!(
         editor.index.view(BASELINE_VIEW).selection().primary(),

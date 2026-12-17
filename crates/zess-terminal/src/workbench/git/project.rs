@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    ops::Range,
     task::Poll,
     time::Instant,
 };
@@ -12,7 +11,9 @@ use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 
 use super::*;
 use crate::{
-    pages::live_diff::{CombinedSection, Layout, ProjectHunk, SectionSource, SectionViewport},
+    pages::live_diff::{
+        CombinedSection, Layout, ProjectHunk, SectionSelection, SectionSource, SectionViewport,
+    },
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
 };
@@ -32,8 +33,8 @@ struct SectionCursor {
 enum SectionEntry {
     Row(usize),
     Baseline(usize),
+    Vertical { row: usize, column: u32 },
     SourceLine(usize),
-    End,
 }
 
 type ComparisonKey = (DiffSide, DiffTarget);
@@ -105,9 +106,10 @@ struct HunkJump {
     destination: Option<(usize, usize)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy)]
 struct SelectionPoint {
     file: usize,
+    source: SectionSource,
     offset: usize,
 }
 
@@ -115,13 +117,21 @@ struct SelectionPoint {
 struct SourceRevision {
     buffer: u64,
     version: u64,
+    baseline: u64,
 }
 
 #[derive(Clone, Copy)]
 struct SelectionAnchor {
     point: SelectionPoint,
-    source: SectionSource,
+    layout: Layout,
     revision: SourceRevision,
+}
+
+enum SelectionMotion {
+    Source,
+    Unified(SectionSource, usize),
+    File(usize),
+    Edge,
 }
 
 struct ProjectSelection {
@@ -147,21 +157,11 @@ impl ProjectSelection {
 
     fn bounds(&self) -> (SelectionPoint, SelectionPoint) {
         let anchor = self.anchor.point;
-        (anchor.min(self.head), anchor.max(self.head))
-    }
-
-    fn range(&self, file: usize, text: &zess_text::TextBuffer) -> Option<Range<usize>> {
-        let (start, end) = self.bounds();
-        if self.stale || !(start.file..=end.file).contains(&file) {
-            return None;
-        }
-        let start = if file == start.file { start.offset } else { 0 };
-        let end = if file == end.file {
-            text.grapheme_end(end.offset)
+        if (anchor.file, anchor.offset) <= (self.head.file, self.head.offset) {
+            (anchor, self.head)
         } else {
-            text.rope().len_chars()
-        };
-        Some(start..end)
+            (self.head, anchor)
+        }
     }
 }
 
@@ -501,17 +501,15 @@ impl ProjectDiff {
         Ok(true)
     }
 
-    fn source_revision(
-        &self,
-        file: usize,
-        source: SectionSource,
-        documents: &Documents,
-    ) -> Option<SourceRevision> {
+    fn source_revision(&self, file: usize, documents: &Documents) -> Option<SourceRevision> {
         let editor = self.editor(file)?;
-        let text = editor.section_source(documents, source)?;
+        let text = documents.text(editor.pane.buffer_id)?;
         Some(SourceRevision {
             buffer: editor.pane.buffer_id,
             version: text.version(),
+            baseline: editor
+                .section_source(documents, SectionSource::Baseline)?
+                .version(),
         })
     }
 
@@ -533,7 +531,7 @@ impl ProjectDiff {
                 .sources
                 .retain(|file, _| (start.file..=end.file).contains(file));
             for file in start.file..=end.file {
-                let revision = self.source_revision(file, selection.anchor.source, documents);
+                let revision = self.source_revision(file, documents);
                 if let Some(previous) = selection.sources.get(&file) {
                     if Some(*previous) != revision {
                         selection.stale = true;
@@ -605,7 +603,7 @@ impl ProjectDiff {
             .expect("moving the Project Diff selection requires an anchor");
         selection.head = head;
         selection.pending_head = None;
-        let source = selection.anchor.source;
+        let source = head.source;
         self.active = head.file;
         self.enter_row = None;
         self.editor_mut(head.file)
@@ -628,23 +626,45 @@ impl ProjectDiff {
         let Some((file, command)) = selection.pending_head else {
             return false;
         };
-        let source = selection.anchor.source;
         if !self.active_fresh() {
             return false;
         }
-        let Some(text) = self
-            .editor(file)
-            .and_then(|editor| editor.section_source(documents, source))
-        else {
+        let Some(editor) = self.editor(file) else {
             return false;
         };
-        let offset = match command {
-            TextCommand::MoveDown | TextCommand::MoveRight => 0,
-            TextCommand::MoveUp => text.line_to_char(text.line_count().saturating_sub(1)),
-            TextCommand::MoveLeft => text.rope().len_chars().saturating_sub(1),
-            _ => unreachable!("only directional movement crosses a Project Diff file boundary"),
+        let down = matches!(command, TextCommand::MoveDown | TextCommand::MoveRight);
+        let (source, line) = if selection.anchor.layout == Layout::Unified {
+            let row = if down {
+                0
+            } else {
+                editor
+                    .section_len(documents, Layout::Unified)
+                    .saturating_sub(1)
+            };
+            editor.unified_line(documents, row)
+        } else {
+            let source = selection.anchor.point.source;
+            let Some(text) = editor.section_source(documents, source) else {
+                return false;
+            };
+            (source, if down { 0 } else { text.line_count() - 1 })
         };
-        self.move_selection_head(documents, SelectionPoint { file, offset });
+        let Some(text) = editor.section_source(documents, source) else {
+            return false;
+        };
+        let offset = if command == TextCommand::MoveLeft {
+            text.previous_grapheme_boundary(text.line_to_char(line + 1))
+        } else {
+            text.line_to_char(line)
+        };
+        self.move_selection_head(
+            documents,
+            SelectionPoint {
+                file,
+                source,
+                offset,
+            },
+        );
         let _ = self.execute_at_head(documents, TextCommand::Escape);
         true
     }
@@ -698,10 +718,80 @@ impl ProjectDiff {
             "Project Diff selection changed; press Escape and select again"
         );
         if let Some((file, _)) = selection.pending_head {
-            self.selection_source(file, selection.anchor.source, documents)?;
+            self.selection_source(file, selection.anchor.point.source, documents)?;
             anyhow::bail!("wait for the selected Git comparison to finish");
         }
         Ok(())
+    }
+
+    fn selection_target(
+        &self,
+        documents: &Documents,
+        command: TextCommand,
+        head: SelectionPoint,
+        layout: Layout,
+        count: usize,
+    ) -> SelectionMotion {
+        let editor = self
+            .active_editor()
+            .expect("the active selection has a comparison");
+        let text = editor
+            .section_source(documents, head.source)
+            .expect("the selection head belongs to a loaded source");
+        let down = matches!(command, TextCommand::MoveDown | TextCommand::MoveRight);
+        let line = text.rope().char_to_line(head.offset);
+        let crosses_line = match command {
+            TextCommand::MoveLeft => head.offset == text.line_to_char(line),
+            TextCommand::MoveRight => text.grapheme_end(head.offset) == text.line_to_char(line + 1),
+            TextCommand::MoveDown | TextCommand::MoveUp => true,
+            _ => false,
+        };
+        if !crosses_line {
+            return SelectionMotion::Source;
+        }
+        if layout == Layout::Unified {
+            if !editor.section_geometry_available(documents) {
+                return SelectionMotion::Source;
+            }
+            if let Some((source, row)) = editor.unified_motion(documents, down, count) {
+                let target = editor
+                    .section_source(documents, source)
+                    .expect("a displayed row belongs to a loaded source");
+                let offset = target.line_to_char(row);
+                // A selection cannot include the empty row after a trailing newline.
+                if !down || offset < target.rope().len_chars() {
+                    let local = !self.has_text_selection()
+                        && source == head.source
+                        && !editor.selection_crosses_sources(
+                            documents,
+                            source,
+                            head.offset,
+                            offset,
+                        );
+                    return if local {
+                        SelectionMotion::Source
+                    } else {
+                        SelectionMotion::Unified(source, row)
+                    };
+                }
+            }
+        } else {
+            let at_edge = match command {
+                TextCommand::MoveLeft => head.offset == 0,
+                TextCommand::MoveRight => text.grapheme_end(head.offset) == text.rope().len_chars(),
+                _ => editor.at_section_source_edge(documents, down),
+            };
+            if !at_edge {
+                return SelectionMotion::Source;
+            }
+        }
+        if down && self.active + 1 < self.files.len() {
+            SelectionMotion::File(self.active + 1)
+        } else if !down && self.active > 0 {
+            SelectionMotion::File(self.active - 1)
+        } else {
+            SelectionMotion::Edge
+        }
     }
 
     pub(super) fn selection_motion(
@@ -733,53 +823,65 @@ impl ProjectDiff {
         }
         let register = view.selected_register();
         let down = matches!(command, TextCommand::MoveDown | TextCommand::MoveRight);
-        let at_edge = match command {
-            TextCommand::MoveDown | TextCommand::MoveUp => {
-                editor.at_section_source_edge(documents, down)
-            }
-            TextCommand::MoveLeft => cursor == 0,
-            TextCommand::MoveRight => text.grapheme_end(cursor) == text.rope().len_chars(),
-            _ => false,
+        let vertical = matches!(command, TextCommand::MoveDown | TextCommand::MoveUp);
+        let layout = self.text_selection.as_ref().map_or_else(
+            || self.effective_layout(),
+            |selection| selection.anchor.layout,
+        );
+        let head = SelectionPoint {
+            file: self.active,
+            source,
+            offset: cursor,
         };
-        let next = if at_edge && down && self.active + 1 < self.files.len() {
-            Some(self.active + 1)
-        } else if at_edge && !down && self.active > 0 {
-            Some(self.active - 1)
+        let count = if vertical {
+            view.command_count().value().unwrap_or(1)
         } else {
-            None
+            1
         };
-        if let Some(next) = next {
-            if extending {
-                self.execute_at_head(documents, TextCommand::Escape)?;
-            } else {
-                let anchor = SelectionAnchor {
-                    point: SelectionPoint {
-                        file: self.active,
-                        offset: text.selection_anchor(view_id),
-                    },
-                    source,
-                    revision: self
-                        .source_revision(self.active, source, documents)
-                        .expect("the selected source is loaded"),
-                };
-                let head = SelectionPoint {
-                    file: self.active,
-                    offset: cursor,
-                };
-                self.execute_at_head(documents, TextCommand::Escape)?;
-                self.text_selection = Some(ProjectSelection::new(anchor, head));
-            }
-            let selection = self.text_selection.as_mut().unwrap();
+        let target = self.selection_target(documents, command, head, layout, count);
+        if matches!(target, SelectionMotion::Source | SelectionMotion::Edge) && !extending {
+            return Ok(false);
+        }
+        let column = vertical.then(|| text.vertical_column(view_id));
+        if !extending {
+            let anchor = SelectionAnchor {
+                point: SelectionPoint {
+                    offset: text.selection_anchor(view_id),
+                    ..head
+                },
+                layout,
+                revision: self
+                    .source_revision(self.active, documents)
+                    .expect("the selected source is loaded"),
+            };
+            self.text_selection = Some(ProjectSelection::new(anchor, head));
+        }
+        let selection = self.text_selection.as_mut().unwrap();
+        selection.register = register.or(selection.register);
+        if let SelectionMotion::File(next) = target {
             selection.pending_head = Some((next, command));
-            selection.register = register.or(selection.register);
+            self.execute_at_head(documents, TextCommand::Escape)?;
             self.active = next;
             self.cursor = None;
             self.enter_selection_head(documents);
-        } else if extending {
-            if let Some(register) = register {
-                self.text_selection.as_mut().unwrap().register = Some(register);
+        } else if let SelectionMotion::Unified(source, line) = target {
+            self.execute_at_head(documents, TextCommand::Escape)?;
+            let editor = self.active_editor_mut().unwrap();
+            if let Some(column) = column {
+                editor.goto_vertical_point(documents, source, line, column);
+            } else {
+                editor.cross_line_break(documents, source, line, down);
             }
-            let vertical = matches!(command, TextCommand::MoveDown | TextCommand::MoveUp);
+            let (source, offset) = self
+                .active_source(documents)
+                .expect("the target source has a cursor");
+            self.text_selection.as_mut().unwrap().head = SelectionPoint {
+                file: self.active,
+                source,
+                offset,
+            };
+            self.update_selection_sources(documents);
+        } else if matches!(target, SelectionMotion::Source) {
             let moved = vertical
                 && self
                     .active_editor_mut()
@@ -792,10 +894,33 @@ impl ProjectDiff {
                 self.text_selection.as_mut().unwrap().head.offset = offset;
             }
             self.update_selection_sources(documents);
-        } else {
-            return Ok(false);
         }
+        self.restore_source_selection(documents, zess_text::TextMode::Select);
         Ok(true)
+    }
+
+    fn restore_source_selection(&mut self, documents: &mut Documents, mode: zess_text::TextMode) {
+        let Some(selection) = &self.text_selection else {
+            return;
+        };
+        let anchor = selection.anchor.point;
+        let head = selection.head;
+        if selection.stale
+            || selection.pending_head.is_some()
+            || anchor.file != head.file
+            || selection.anchor.layout != Layout::Unified
+            || anchor.source != head.source
+        {
+            return;
+        }
+        let editor = self
+            .active_editor_mut()
+            .expect("the selection head belongs to a loaded comparison");
+        if editor.selection_crosses_sources(documents, anchor.source, anchor.offset, head.offset) {
+            return;
+        }
+        editor.set_section_selection(documents, anchor.source, anchor.offset, head.offset, mode);
+        self.text_selection = None;
     }
 
     fn clear_text_selection(&mut self, documents: &mut Documents) -> Result<()> {
@@ -811,27 +936,67 @@ impl ProjectDiff {
         Ok(())
     }
 
+    fn section_selection(&self, file: usize, documents: &Documents) -> Option<SectionSelection> {
+        let selection = self.text_selection.as_ref()?;
+        let (mut start, mut end) = selection.bounds();
+        if selection.stale || !(start.file..=end.file).contains(&file) {
+            return None;
+        }
+        let editor = self.editor(file)?;
+        let baseline = editor.section_source(documents, SectionSource::Baseline)?;
+        if selection.anchor.layout == Layout::Split {
+            let source = start.source;
+            let text = editor.section_source(documents, source)?;
+            let start = if file == start.file { start.offset } else { 0 };
+            let end = if file == end.file {
+                text.grapheme_end(end.offset)
+            } else {
+                text.rope().len_chars()
+            };
+            return Some(SectionSelection::Source {
+                source,
+                range: start..end,
+            });
+        }
+        let current = documents.text(editor.pane.buffer_id)?;
+        let boundary = |point: SelectionPoint, inclusive| {
+            editor.unified_boundary(documents, point.source, point.offset, inclusive)
+        };
+        if start.file == end.file && boundary(start, false) > boundary(end, false) {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let (left, old_left) = if file == start.file {
+            boundary(start, false)
+        } else {
+            (0, 0)
+        };
+        let (right, old_right) = if file == end.file {
+            boundary(end, true)
+        } else {
+            (current.rope().len_chars(), baseline.rope().len_chars())
+        };
+        Some(SectionSelection::Unified {
+            original: (old_left < old_right).then_some(old_left..old_right),
+            current: (left < right).then_some(left..right),
+        })
+    }
+
     fn selected_text(&self, documents: &Documents) -> Result<(String, char)> {
         let selection = self
             .text_selection
             .as_ref()
             .expect("yank has a Project Diff selection");
         self.ensure_selection_head_ready(selection, documents)?;
-        let source = selection.anchor.source;
         let (start, end) = selection.bounds();
         let mut content = String::new();
         let mut register = selection.register;
         for file in start.file..=end.file {
+            let source = if file == selection.head.file {
+                selection.head.source
+            } else {
+                SectionSource::Baseline
+            };
             let (editor, text) = self.selection_source(file, source, documents)?;
-            let range = selection
-                .range(file, text)
-                .expect("each file is in the selected range");
-            if file != start.file && !content.ends_with('\n') {
-                content.push('\n');
-            }
-            for chunk in text.rope().slice(range).chunks() {
-                content.push_str(chunk);
-            }
             if file == selection.head.file {
                 let view = if source == SectionSource::Baseline {
                     BASELINE_VIEW
@@ -839,6 +1004,40 @@ impl ProjectDiff {
                     editor.pane.view_id
                 };
                 register = text.view(view).selected_register().or(register);
+            }
+            let selected = self
+                .section_selection(file, documents)
+                .context("wait for the selected comparison to finish")?;
+            let mut append = |source, range: std::ops::Range<usize>| -> Result<()> {
+                if range.is_empty() {
+                    return Ok(());
+                }
+                let text = editor
+                    .section_source(documents, source)
+                    .context("selected source is unavailable")?;
+                if !content.is_empty() && !content.ends_with('\n') {
+                    content.push('\n');
+                }
+                for chunk in text.rope().slice(range).chunks() {
+                    content.push_str(chunk);
+                }
+                Ok(())
+            };
+            match selected {
+                SectionSelection::Source { source, range } => append(source, range)?,
+                SectionSelection::Unified { original, current } => {
+                    let mut current = current.unwrap_or_default();
+                    if let Some(original) = original {
+                        for (insertion, deletion) in editor.unified_deletions(documents, original) {
+                            if !current.is_empty() {
+                                append(SectionSource::Current, current.start..insertion)?;
+                                current.start = insertion;
+                            }
+                            append(SectionSource::Baseline, deletion)?;
+                        }
+                    }
+                    append(SectionSource::Current, current)?;
+                }
             }
         }
         Ok((content, register.unwrap_or('"')))
@@ -1252,7 +1451,11 @@ impl ProjectDiff {
         let next = self.shifted(self.top, delta, documents);
         if !self.has_text_selection() && (next.file != self.top.file || self.active != next.file) {
             self.active = next.file;
-            self.enter_row = Some(SectionEntry::Row(next.row.saturating_sub(1)));
+            let row = next.row.saturating_sub(1);
+            self.enter_row = Some(match self.effective_layout() {
+                Layout::Unified => SectionEntry::Vertical { row, column: 0 },
+                Layout::Split => SectionEntry::Row(row),
+            });
         }
         self.set_top(next);
     }
@@ -1326,33 +1529,119 @@ impl ProjectDiff {
         })
     }
 
-    pub(super) fn move_across_sections(&mut self, down: bool, documents: &mut Documents) -> bool {
-        let at_edge = self.active_editor().map_or_else(
-            || self.active_unavailable(),
-            |editor| editor.at_section_edge(documents, down),
-        );
-        if !at_edge {
+    pub(super) fn move_across_line_break(
+        &mut self,
+        right: bool,
+        documents: &mut Documents,
+    ) -> bool {
+        if self.effective_layout() != Layout::Unified {
             return false;
         }
-        let (next, entry) = if down && self.active + 1 < self.files.len() {
-            (self.active + 1, SectionEntry::Row(0))
-        } else if !down && self.active > 0 {
-            (self.active - 1, SectionEntry::End)
-        } else {
+        let Some(editor) = self.active_editor_mut() else {
             return false;
         };
-        if let Some(editor) = self.active_editor_mut() {
-            if let Some(text) = editor.active_baseline_mut() {
-                text.cancel_pending_command(BASELINE_VIEW);
-            } else {
-                let pane = editor.pane;
-                documents.edit_existing_view(pane.buffer_id, pane.view_id, |text| {
-                    text.cancel_pending_command(pane.view_id);
-                });
-            }
+        let Some((source, cursor)) = editor.section_point(documents) else {
+            return false;
+        };
+        let text = editor
+            .section_source(documents, source)
+            .expect("the cursor belongs to a loaded source");
+        let view = text.view(if source == SectionSource::Baseline {
+            BASELINE_VIEW
+        } else {
+            editor.pane.view_id
+        });
+        if view.mode() != "normal"
+            || view.selection_count() != 1
+            || view.command_count().value().unwrap_or(1) != 1
+        {
+            return false;
         }
+        let line = text.rope().char_to_line(cursor);
+        let crosses_line = if right {
+            text.grapheme_end(cursor) == text.line_to_char(line + 1)
+        } else {
+            cursor == text.line_to_char(line)
+        };
+        if !crosses_line {
+            return false;
+        }
+        let Some((target, row)) = editor.unified_motion(documents, right, 1) else {
+            return false;
+        };
+        editor.take_hunk_count(documents);
+        editor.cross_line_break(documents, target, row, right);
+        true
+    }
+
+    fn take_vertical_motion(&mut self, documents: &mut Documents) -> Option<(usize, u32)> {
+        let unified = matches!(self.effective_layout(), Layout::Unified);
+        let Some(editor) = self.active_editor_mut() else {
+            return Some((1, 0));
+        };
+        let take = |text: &mut zess_text::TextBuffer, view_id| {
+            let view = text.view(view_id);
+            let multiple_cursors = unified && view.selection_count() != 1;
+            if view.mode() != "normal" || multiple_cursors {
+                return None;
+            }
+            let count = view.command_count().value().unwrap_or(1);
+            let column = if unified {
+                text.vertical_column(view_id)
+            } else {
+                0
+            };
+            text.cancel_pending_command(view_id);
+            Some((count, column))
+        };
+        if let Some(text) = editor.active_baseline_mut() {
+            take(text, BASELINE_VIEW)
+        } else {
+            let pane = editor.pane;
+            documents
+                .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
+                    take(text, pane.view_id)
+                })
+                .unwrap_or(Some((1, 0)))
+        }
+    }
+
+    pub(super) fn move_across_sections(&mut self, down: bool, documents: &mut Documents) -> bool {
+        let layout = self.effective_layout();
+        if let Some(editor) = self.active_editor() {
+            if !editor.section_geometry_available(documents) {
+                return false;
+            }
+            if matches!(layout, Layout::Split) && !editor.at_section_edge(documents, down) {
+                return false;
+            }
+        } else if !self.active_unavailable() {
+            return false;
+        }
+        let Some((count, column)) = self.take_vertical_motion(documents) else {
+            return false;
+        };
+        let unified = matches!(layout, Layout::Unified);
+        if unified
+            && let Some(editor) = self.active_editor_mut()
+            && let Some((source, line)) = editor.unified_motion(documents, down, count)
+        {
+            editor.goto_vertical_point(documents, source, line, column);
+            return true;
+        }
+        let (next, row) = if down && self.active + 1 < self.files.len() {
+            (self.active + 1, 0)
+        } else if !down && self.active > 0 {
+            (self.active - 1, usize::MAX)
+        } else {
+            return unified;
+        };
         self.active = next;
-        self.enter_row = Some(entry);
+        self.enter_row = Some(if unified {
+            SectionEntry::Vertical { row, column }
+        } else {
+            SectionEntry::Row(row)
+        });
         self.cursor = None;
         true
     }
@@ -1361,32 +1650,12 @@ impl ProjectDiff {
         if self.files.is_empty() {
             return false;
         }
-        let take_count = |text: &mut zess_text::TextBuffer, view_id| {
-            let view = text.view(view_id);
-            if view.mode() != "normal" {
-                return None;
-            }
-            let count = view.command_count().value().unwrap_or(1);
-            text.cancel_pending_command(view_id);
-            Some(count)
-        };
-        let mut baseline = false;
-        let count = self.active_editor_mut().map_or(Some(1), |editor| {
-            if let Some(text) = editor.active_baseline_mut() {
-                baseline = true;
-                take_count(text, BASELINE_VIEW)
-            } else {
-                let pane = editor.pane;
-                documents
-                    .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
-                        take_count(text, pane.view_id)
-                    })
-                    .unwrap_or(Some(1))
-            }
-        });
-        let Some(count) = count else {
+        let Some((count, column)) = self.take_vertical_motion(documents) else {
             return false;
         };
+        let baseline = self
+            .active_editor()
+            .is_some_and(|editor| editor.active_baseline().is_some());
         let direction = if down {
             ScrollDirection::Down
         } else {
@@ -1400,7 +1669,9 @@ impl ProjectDiff {
         let target = self.shifted(cursor, delta, documents);
         self.set_top(self.shifted(self.top, delta, documents));
         let row = target.row.saturating_sub(1);
-        self.enter_row = if target.file == self.active && baseline {
+        self.enter_row = if matches!(self.effective_layout(), Layout::Unified) {
+            Some(SectionEntry::Vertical { row, column })
+        } else if target.file == self.active && baseline {
             Some(SectionEntry::Baseline(row))
         } else {
             Some(SectionEntry::Row(row))
@@ -1432,17 +1703,24 @@ impl ProjectDiff {
             self.cursor = self.source_cursor(documents);
             return true;
         }
-        let (row, baseline) = match self.enter_row {
-            Some(SectionEntry::Row(row)) => (row, false),
-            Some(SectionEntry::Baseline(row)) => (row, true),
-            Some(SectionEntry::End) => (self.rows(self.active, documents).saturating_sub(2), false),
+        let (row, baseline, column) = match self.enter_row {
+            Some(SectionEntry::Row(row)) => (row, false, None),
+            Some(SectionEntry::Baseline(row)) => (row, true, None),
+            Some(SectionEntry::Vertical { row, column }) => (row, false, Some(column)),
             Some(SectionEntry::SourceLine(_)) => unreachable!("a source line enters above"),
             None => return false,
         };
         if let Some(editor) = self.active_editor_mut()
             && editor.section_layout_ready(documents)
         {
-            editor.goto_section_row(documents, layout, row, baseline);
+            if let Some(column) = column
+                && matches!(layout, Layout::Unified)
+            {
+                let (source, line) = editor.unified_line(documents, row);
+                editor.goto_vertical_point(documents, source, line, column);
+            } else {
+                editor.goto_section_row(documents, layout, row, baseline);
+            }
             self.enter_row = None;
             self.cursor = (self.active == self.top.file)
                 .then(|| self.source_cursor(documents))
@@ -1932,11 +2210,7 @@ impl ProjectDiff {
                 return;
             };
             let revision = self.revision(&key.1.path);
-            let selected = self.text_selection.as_ref().and_then(|selection| {
-                let source = selection.anchor.source;
-                let text = self.editor(file)?.section_source(documents, source)?;
-                Some((source, selection.range(file, text)?))
-            });
+            let selected = self.section_selection(file, documents);
             let section_focused = self.active == file && focused;
             if let Some(path) = self.combined_path(file).map(str::to_owned)
                 && let Some(combined) = self.combined.get_mut(&path)
@@ -2040,36 +2314,60 @@ impl ProjectDiff {
                 area.and_then(|area| self.section_at_screen_row(area, event.row, documents))
             {
                 let file = position.file;
-                if file == anchor.point.file && !self.has_text_selection() {
+                let hit = self.editor(file).and_then(|editor| {
+                    editor.section_hit(
+                        event,
+                        (anchor.layout == Layout::Split).then_some(anchor.point.source),
+                    )
+                });
+                let local = file == anchor.point.file
+                    && !self.has_text_selection()
+                    && (anchor.layout == Layout::Split
+                        || hit.is_some_and(|(source, offset)| {
+                            let editor = self.editor(file).unwrap();
+                            anchor.point.source == source
+                                && !editor.selection_crosses_sources(
+                                    documents,
+                                    source,
+                                    offset,
+                                    anchor.point.offset,
+                                )
+                        }));
+                if local {
                     if let Some(editor) = self.editor_mut(file) {
                         editor.mouse(event, scroll_lines, documents)?;
                     }
-                } else if self.needed(file).is_none() {
-                    let hit = self
-                        .editor(file)
-                        .and_then(|editor| editor.section_hit(event, Some(anchor.source)));
-                    if let Some((_, offset)) = hit {
-                        if !self.has_text_selection() {
-                            if self.source_revision(anchor.point.file, anchor.source, documents)
-                                != Some(anchor.revision)
-                            {
-                                self.drag = None;
-                                return Ok(true);
-                            }
-                            let head = anchor.point;
-                            self.text_selection = Some(ProjectSelection::new(anchor, head));
-                            self.move_selection_head(documents, head);
-                            self.execute_at_head(documents, TextCommand::Escape)?;
-                        }
-                        self.update_selection_sources(documents);
-                        if self
-                            .text_selection
-                            .as_ref()
-                            .is_some_and(|selection| !selection.stale)
+                } else if self.needed(file).is_none()
+                    && let Some((source, offset)) = hit
+                {
+                    if !self.has_text_selection() {
+                        if self.source_revision(anchor.point.file, documents)
+                            != Some(anchor.revision)
                         {
-                            self.move_selection_head(documents, SelectionPoint { file, offset });
-                            self.execute_at_head(documents, TextCommand::Escape)?;
+                            self.drag = None;
+                            return Ok(true);
                         }
+                        let head = anchor.point;
+                        self.text_selection = Some(ProjectSelection::new(anchor, head));
+                        self.move_selection_head(documents, head);
+                        self.execute_at_head(documents, TextCommand::Escape)?;
+                    }
+                    self.update_selection_sources(documents);
+                    if self
+                        .text_selection
+                        .as_ref()
+                        .is_some_and(|selection| !selection.stale)
+                    {
+                        self.move_selection_head(
+                            documents,
+                            SelectionPoint {
+                                file,
+                                source,
+                                offset,
+                            },
+                        );
+                        self.execute_at_head(documents, TextCommand::Escape)?;
+                        self.restore_source_selection(documents, zess_text::TextMode::Normal);
                     }
                 }
             }
@@ -2119,14 +2417,11 @@ impl ProjectDiff {
                                     Some(SelectionAnchor {
                                         point: SelectionPoint {
                                             file: position.file,
+                                            source,
                                             offset,
                                         },
-                                        source,
-                                        revision: self.source_revision(
-                                            position.file,
-                                            source,
-                                            documents,
-                                        )?,
+                                        layout,
+                                        revision: self.source_revision(position.file, documents)?,
                                     })
                                 });
                         }
@@ -2141,6 +2436,71 @@ impl ProjectDiff {
 }
 
 impl Workbench {
+    pub(in crate::workbench) fn promote_git_project_selection(&mut self, target: TextTarget) {
+        if !self.active_git_project() {
+            return;
+        }
+        let Some(project) = self.git.as_mut().and_then(|git| git.project.as_mut()) else {
+            return;
+        };
+        if project.has_text_selection() || project.effective_layout() != Layout::Unified {
+            return;
+        }
+        let Some(editor) = project.active_editor() else {
+            return;
+        };
+        let (source, view_id) = match target {
+            TextTarget::Document(pane) if pane == editor.pane => {
+                (SectionSource::Current, pane.view_id)
+            }
+            TextTarget::GitBaseline(pane) if pane == editor.pane => {
+                (SectionSource::Baseline, BASELINE_VIEW)
+            }
+            _ => return,
+        };
+        let Some(text) = editor.section_source(&self.documents, source) else {
+            return;
+        };
+        let view = text.view(view_id);
+        if view.mode() == "insert" || view.selection_count() != 1 {
+            return;
+        }
+        let anchor = text.selection_anchor(view_id);
+        let cursor = view.selection().primary().cursor(text.rope().slice(..));
+        if anchor == cursor
+            || !editor.selection_crosses_sources(&self.documents, source, anchor, cursor)
+        {
+            return;
+        }
+        let file = project.active;
+        let anchor = SelectionAnchor {
+            point: SelectionPoint {
+                file,
+                source,
+                offset: anchor,
+            },
+            layout: Layout::Unified,
+            revision: project
+                .source_revision(file, &self.documents)
+                .expect("the selected source is loaded"),
+        };
+        let head = SelectionPoint {
+            file,
+            source,
+            offset: cursor,
+        };
+        let mut selection = ProjectSelection::new(anchor, head);
+        selection.register = view.selected_register();
+        project.text_selection = Some(selection);
+        project.active_editor_mut().unwrap().set_section_selection(
+            &mut self.documents,
+            source,
+            cursor,
+            cursor,
+            zess_text::TextMode::Normal,
+        );
+    }
+
     pub(in crate::workbench) fn git_project_selection_mode(&self) -> Option<&str> {
         if self.active_git_project() && self.git.as_ref()?.project.as_ref()?.has_text_selection() {
             Some("select")
@@ -2176,7 +2536,22 @@ impl Workbench {
             command @ (TextCommand::MoveDown
             | TextCommand::MoveUp
             | TextCommand::MoveLeft
-            | TextCommand::MoveRight),
+            | TextCommand::MoveRight
+            | TextCommand::MoveWordStartForward
+            | TextCommand::MoveWordStartBackward
+            | TextCommand::MoveWordEndForward
+            | TextCommand::MoveLongWordStartForward
+            | TextCommand::MoveLongWordStartBackward
+            | TextCommand::MoveLongWordEndForward
+            | TextCommand::GotoLineStart
+            | TextCommand::GotoLineEnd
+            | TextCommand::GotoFirstNonwhitespace
+            | TextCommand::GotoFileStart
+            | TextCommand::GotoFileEnd
+            | TextCommand::GotoNextParagraph
+            | TextCommand::GotoPreviousParagraph
+            | TextCommand::PageHalfDown
+            | TextCommand::PageHalfUp),
         ) = command
             && project.selection_motion(&mut self.documents, command)?
         {
@@ -2222,24 +2597,6 @@ impl Workbench {
                     .clear_text_selection(&mut self.documents)?;
             }
             Some(
-                TextCommand::MoveWordStartForward
-                | TextCommand::MoveWordStartBackward
-                | TextCommand::MoveWordEndForward
-                | TextCommand::MoveLongWordStartForward
-                | TextCommand::MoveLongWordStartBackward
-                | TextCommand::MoveLongWordEndForward
-                | TextCommand::GotoLineStart
-                | TextCommand::GotoLineEnd
-                | TextCommand::GotoFirstNonwhitespace
-                | TextCommand::GotoFileStart
-                | TextCommand::GotoFileEnd
-                | TextCommand::GotoNextParagraph
-                | TextCommand::GotoPreviousParagraph,
-            ) => {
-                let command = command.unwrap();
-                project.selection_motion(&mut self.documents, command)?;
-            }
-            Some(
                 TextCommand::SelectRegister
                 | TextCommand::Count0
                 | TextCommand::Count1
@@ -2255,7 +2612,7 @@ impl Workbench {
                 return Ok(false);
             }
             Some(_) => anyhow::bail!(
-                "command is unavailable with a cross-file selection; press Escape to clear it"
+                "command is unavailable with this Project Diff selection; press Escape to clear it"
             ),
             None if matches!(
                 name,
@@ -2272,7 +2629,7 @@ impl Workbench {
             ) =>
             {
                 anyhow::bail!(
-                    "command is unavailable with a cross-file selection; press Escape to clear it"
+                    "command is unavailable with this Project Diff selection; press Escape to clear it"
                 );
             }
             None => return Ok(false),
