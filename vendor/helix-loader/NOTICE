@@ -6,3 +6,4 @@ Zess changes:
 - One-time injection of an isolated runtime directory.
 - Public wrappers for building and fetching an explicitly configured grammar.
 - Use the equivalent cc::Tool::get_envs API with the locked cc version.
+- Load temporary copies of grammar DLLs on Windows so the originals can be rebuilt.

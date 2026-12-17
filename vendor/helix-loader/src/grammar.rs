@@ -65,6 +65,34 @@ pub enum GrammarSource {
 const BUILD_TARGET: &str = env!("BUILD_TARGET");
 const REMOTE_NAME: &str = "origin";
 
+#[cfg(windows)]
+fn shadow_copy(library_path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
+    };
+
+    let mut source = fs::File::open(library_path)?;
+    let copy = tempfile::Builder::new()
+        .prefix("zess-grammar-")
+        .suffix(".dll")
+        .disable_cleanup(true)
+        .make(|path| {
+            fs::File::options()
+                .create_new(true)
+                .access_mode(GENERIC_READ)
+                .attributes(FILE_ATTRIBUTE_TEMPORARY)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(path)
+        })?;
+
+    // Windows cannot load a DLL while a writable handle is open.
+    let mut writer = fs::File::options().write(true).open(copy.path())?;
+    std::io::copy(&mut source, &mut writer)?;
+    Ok(copy)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn get_language(name: &str) -> Result<Option<Grammar>> {
     unimplemented!()
@@ -79,7 +107,14 @@ pub fn get_language(name: &str) -> Result<Option<Grammar>> {
         return Ok(None);
     }
 
-    let grammar = unsafe { Grammar::new(name, &library_path) }?;
+    #[cfg(windows)]
+    let library_path = shadow_copy(&library_path)
+        .with_context(|| format!("Failed to copy grammar library {}", library_path.display()))?;
+    let grammar = unsafe { Grammar::new(name, library_path.as_ref()) }?;
+    // Grammar::new keeps the library loaded for the life of the process.
+    // Keep the read handle just as long so Windows deletes the copy on exit.
+    #[cfg(windows)]
+    std::mem::forget(library_path.into_file());
     Ok(Some(grammar))
 }
 

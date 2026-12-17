@@ -173,6 +173,47 @@ fn building_the_bundled_grammar_installs_inherited_language_queries() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn loading_a_grammar_leaves_its_dll_writable() {
+    const SOURCE: &str = "ZESS_TEST_RUST_DLL";
+    if let Some(source) = env::var_os(SOURCE) {
+        let runtime = tempfile::tempdir().unwrap();
+        let grammars = runtime.path().join("grammars");
+        std::fs::create_dir(&grammars).unwrap();
+        let dll = grammars.join("rust.dll");
+        std::fs::copy(&source, &dll).unwrap();
+        initialize(Some(runtime.path())).unwrap();
+        let grammar = helix_loader::grammar::get_language("rust")
+            .unwrap()
+            .unwrap();
+
+        std::fs::copy(source, &dll).unwrap();
+        assert!(grammar.abi_version() > 0);
+        return;
+    }
+
+    initialize(None).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runtime::tests::loading_a_grammar_leaves_its_dll_writable",
+            "--nocapture",
+        ])
+        .env(SOURCE, helix_loader::runtime_file("grammars/rust.dll"))
+        .env("TMP", temporary.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(temporary.path().read_dir().unwrap().next().is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn runtime_lookup_survives_replacement_of_the_running_executable() {

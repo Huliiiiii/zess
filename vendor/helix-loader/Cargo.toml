@@ -28,3 +28,6 @@ cc = "1.10"
 threadpool = "1.0"
 tempfile = "3.27.0"
 tree-house-bindings = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

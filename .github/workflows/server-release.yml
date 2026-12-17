@@ -78,7 +78,7 @@ jobs:
         run: cargo test --locked --release --target x86_64-pc-windows-msvc -p zess-git --lib status_and_decorations_preserve_workspace_relative_git_paths
       - name: Test Windows Rust syntax
         if: runner.os == 'Windows'
-        run: cargo test --locked --release --target x86_64-pc-windows-msvc -p zess-text --lib tests::rust_highlighting_and_outline_use_the_runtime -- --exact
+        run: cargo test --locked --release --target x86_64-pc-windows-msvc -p zess-text --lib -- --exact tests::rust_highlighting_and_outline_use_the_runtime runtime::tests::loading_a_grammar_leaves_its_dll_writable
       - name: Test Windows session discovery
         if: runner.os == 'Windows'
         run: cargo test --locked --release --target x86_64-pc-windows-msvc --test session_manager discovery_
