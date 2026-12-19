@@ -387,10 +387,7 @@ impl Page {
     }
 
     fn modified(&self) -> bool {
-        self.transport
-            .modified_models
-            .borrow()
-            .contains(&self.position.model_id())
+        self.transport.modified(self.position.model_id())
     }
 
     fn snapshot(&self) -> PagePosition {
@@ -418,12 +415,30 @@ impl Page {
     }
 }
 
+// Keep each edit visible to the stack from enqueue until its command completes.
+pub(crate) struct PendingFileEdit {
+    model: PageId,
+    transport: Rc<PageTransport>,
+}
+
+impl Drop for PendingFileEdit {
+    fn drop(&mut self) {
+        let mut edits = self.transport.pending_file_edits.borrow_mut();
+        let index = edits
+            .iter()
+            .position(|&id| id == self.model)
+            .expect("each pending file edit should register its model once");
+        edits.swap_remove(index);
+    }
+}
+
 #[derive(Default)]
 struct PageTransport {
     identities: IdentityRegistry,
     outline_backend: RefCell<OutlineBackend>,
     context_epoch: Cell<u64>,
     modified_models: RefCell<HashSet<PageId>>,
+    pending_file_edits: RefCell<Vec<PageId>>,
     covered_subscriptions: RefCell<BTreeMap<PageId, (u64, PageId)>>,
     page_watermarks: RefCell<BTreeMap<u64, u64>>,
     subscription: Cell<u64>,
@@ -436,6 +451,11 @@ struct PageTransport {
 }
 
 impl PageTransport {
+    fn modified(&self, model: PageId) -> bool {
+        self.modified_models.borrow().contains(&model)
+            || self.pending_file_edits.borrow().contains(&model)
+    }
+
     fn cancel_project_symbols(&self, id: u64) {
         self.requests.borrow_mut().retain(|message| {
             !matches!(
@@ -1455,8 +1475,17 @@ impl Pages {
         copy
     }
 
+    pub(crate) fn restore_pending_file_edits(&self, modified: &BTreeSet<PageId>) {
+        // Attach refreshes model state even when the client keeps its local stack.
+        let pending = self.transport.pending_file_edits.borrow();
+        self.transport
+            .modified_models
+            .borrow_mut()
+            .extend(pending.iter().copied().filter(|id| modified.contains(id)));
+    }
+
     pub(crate) fn modified(&self, model: PageId) -> bool {
-        self.transport.modified_models.borrow().contains(&model)
+        self.transport.modified(model)
     }
 
     pub(crate) fn stack_page_info(&self, position: &PagePosition) -> (String, PageId, bool) {

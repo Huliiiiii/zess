@@ -8,9 +8,9 @@ use anyhow::{Context, Result, bail};
 use zess_ipc::{Interest, Listener, LocalIpc, ReadEvents, Readiness, SocketPath, Stream, framing};
 use zess_platform::{NativePlatform, Platform};
 use zess_protocol::{
-    ClientMessage, CommandAction, CommandOutcome, MAX_INPUT_BYTES, MAX_MESSAGE_BYTES,
-    OperationResult, RequestId, ServerInstanceId, ServerMessage, SessionDelta, SessionId,
-    SessionSnapshot, VersionInfo, resource::ResourceCacheInvalidation,
+    ClientMessage, CommandAction, CommandOutcome, CommandTarget, MAX_INPUT_BYTES,
+    MAX_MESSAGE_BYTES, OperationResult, RequestId, ServerInstanceId, ServerMessage, SessionDelta,
+    SessionId, SessionSnapshot, VersionInfo, resource::ResourceCacheInvalidation,
     workspace_view::WorkspaceView,
 };
 
@@ -1150,6 +1150,18 @@ impl SessionServer {
             &action,
             CommandAction::ClientExit { .. } | CommandAction::ForceClientExit { .. }
         );
+        let page_command = matches!(
+            &action,
+            CommandAction::PagePrompt { .. }
+                | CommandAction::Invoke {
+                    target: CommandTarget::Page { .. },
+                    ..
+                }
+                | CommandAction::Request {
+                    target: CommandTarget::Page { .. },
+                    ..
+                }
+        );
         let exit_policy = if another_attached {
             zess_plugin::OnClientExit::Keep
         } else {
@@ -1176,13 +1188,17 @@ impl SessionServer {
         }
         connection.send_clipboard_effects(&mut self.session)?;
         published.publish(&mut self.session, connection)?;
-        if matches!(
-            &result,
-            OperationResult::Completed {
-                outcome: CommandOutcome::PageApplied { .. },
-                ..
-            }
-        ) {
+        // The client releases its pending edit when the result arrives.
+        // Publish the model's modified flag first, even when no navigation occurred.
+        if page_command
+            || matches!(
+                &result,
+                OperationResult::Completed {
+                    outcome: CommandOutcome::PageApplied { .. },
+                    ..
+                }
+            )
+        {
             publish_resources(&mut self.session, Some(connection))?;
         }
         let exited = client_exit

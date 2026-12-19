@@ -1204,6 +1204,58 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
 }
 
 #[test]
+fn a_files_edit_publishes_the_modified_model_before_its_result() {
+    let server = Server::start("keep");
+    fs::write(server.root.join("note.txt"), "note").unwrap();
+    let (mut client, _) = Client::attach(&server, "client");
+    let page_id = PageId {
+        context_epoch: client.epoch,
+        sequence: 1,
+    };
+    let input = client.subscribe(1, page_id, "files", "note.txt");
+    client.command(
+        1,
+        CommandAction::Invoke {
+            target: CommandTarget::Page {
+                subscription_id: 1,
+                input,
+            },
+            name: "files.delete".into(),
+            argument: json!({}),
+        },
+    );
+    let mut modified = false;
+    loop {
+        match receive(&mut client.reader) {
+            ServerMessage::Resource { update } if update.subscription_id == 1 => {
+                if let Some(value) = update.output.modified {
+                    modified = value;
+                }
+            }
+            ServerMessage::CommandResult {
+                request_id: RequestId(1),
+                result,
+                ..
+            } => {
+                assert!(
+                    matches!(
+                        result,
+                        OperationResult::Completed {
+                            outcome: CommandOutcome::Applied,
+                            ..
+                        }
+                    ),
+                    "{result:?}"
+                );
+                assert!(modified);
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
 fn a_page_document_survives_lost_delivery_until_its_result_is_acknowledged() {
     for save_view in [false, true] {
         let server = Server::start("keep");

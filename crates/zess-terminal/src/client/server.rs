@@ -196,6 +196,11 @@ impl<C: Clipboard> ClientSession<C> {
                 let previous_epoch = self.workbench.pages.attach(epoch, &remote.server_instance);
                 if reconnecting {
                     self.workbench.reconnect();
+                    if let Some(saved) = &workspace_view {
+                        self.workbench
+                            .pages
+                            .restore_pending_file_edits(&saved.modified_models);
+                    }
                 }
                 let state = &remote.state;
                 if (!reconnecting || (previous_epoch != epoch && !keep_local_position))

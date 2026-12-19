@@ -8,6 +8,70 @@ use zess_ui::{Display, DisplayRow};
 use super::*;
 
 #[test]
+fn the_manager_keeps_files_until_all_edits_finish() {
+    use crate::client_commands::OperationCompletion;
+
+    let state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    let mut registry = Registry::<()>::default();
+    registry.buffer_command("files.delete", "", "files", "delete");
+    let mut workbench = workbench::Workbench::default();
+    workbench.set_catalog(registry.binding_catalog());
+    workbench.synchronize(&state);
+    workbench
+        .apply_request(
+            HostRequest::OpenBuffer {
+                focus: false,
+                kind: "files".into(),
+                argument: serde_json::Value::Null,
+            },
+            &state,
+        )
+        .unwrap();
+    let delete = CommandAction::Invoke {
+        target: workbench.pages.command_target(None).unwrap(),
+        name: "files.delete".into(),
+        argument: serde_json::Value::Null,
+    };
+    let deletion = OperationCompletion::for_action(&delete, &workbench);
+    assert!(
+        workbench
+            .pages
+            .modified(workbench.pages.active_page_id().unwrap())
+    );
+    let create = workbench
+        .pages
+        .submit_input("create", None, "new.txt", false)
+        .unwrap();
+    let creation = OperationCompletion::for_action(&create, &workbench);
+    let find = workbench
+        .pages
+        .submit_input("find", None, "query", false)
+        .unwrap();
+    let _search = OperationCompletion::for_action(&find, &workbench);
+
+    let action = |name: &str| HostRequest::Action {
+        name: name.into(),
+        argument: serde_json::Value::Null,
+    };
+    workbench
+        .apply_request(action("stack.open-manager"), &state)
+        .unwrap();
+    workbench
+        .apply_request(action("data.move-down"), &state)
+        .unwrap();
+    assert!(workbench.apply_request(action("delete"), &state).is_err());
+    drop(deletion);
+    assert!(workbench.apply_request(action("delete"), &state).is_err());
+    drop(creation);
+    workbench.apply_request(action("delete"), &state).unwrap();
+    assert_eq!(workbench.workspace_view(&state).stack_pages().count(), 0);
+}
+
+#[test]
 fn a_submitted_force_exit_blocks_edits_until_failure() {
     let phase = Arc::new(Phase::default());
     let state = view_state(

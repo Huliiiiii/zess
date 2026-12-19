@@ -6,17 +6,19 @@ use std::{
 use zess_filter::Case;
 use zess_git::GitStatusRevision;
 use zess_plugin::{
-    FileBadges, FileEdit, FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing,
-    ItemNavigation, ItemSelection, ModeId, PageCachePolicy, PathFilter, WorkspaceFileTree,
-    file_tree_parent, set_file_tree_expanded, workspace_file_row, write_workspace_file_row,
+    BindingCatalog, BindingCommand, FileBadges, FileEdit, FileTree, FileTreeDirectory, FileTreeKey,
+    FileTreeListing, HostRequest, ItemNavigation, ItemSelection, ModeId, PageCachePolicy,
+    PathFilter, WorkspaceFileTree, file_tree_parent, set_file_tree_expanded, workspace_file_row,
+    write_workspace_file_row,
 };
 use zess_protocol::resource::{
     CachedDirectory, PageCacheEntry, PageCacheKey, PageId, ResourceEvent, ResourceUpdate,
 };
+use zess_protocol::{CommandAction, CommandTarget};
 use zess_ui::DisplayRow;
 
 use super::{
-    Page, PageRows, Pages,
+    Page, PageRows, Pages, PendingFileEdit,
     cache::{self, Cache},
     filter::filter_query,
 };
@@ -681,6 +683,55 @@ impl Page {
 }
 
 impl Pages {
+    pub(crate) fn track_file_edit(
+        &self,
+        action: &CommandAction,
+        catalog: Option<&BindingCatalog>,
+    ) -> Option<PendingFileEdit> {
+        let page = self.stack.last()?;
+        if page.position.source.kind.as_str() != "files" {
+            return None;
+        }
+        let subscription = match action {
+            CommandAction::PagePrompt {
+                subscription_id,
+                purpose,
+                text,
+                cancelled: false,
+                ..
+            } if !text.is_empty() && matches!(purpose.as_str(), "create" | "rename") => {
+                *subscription_id
+            }
+            CommandAction::Invoke {
+                target:
+                    CommandTarget::Page {
+                        subscription_id, ..
+                    },
+                name,
+                ..
+            } if matches!(catalog?.implementation(name), Some(BindingCommand::BufferEvent { kind, event }) if kind == "files" && event == "delete") => {
+                *subscription_id
+            }
+            CommandAction::Request {
+                target:
+                    CommandTarget::Page {
+                        subscription_id, ..
+                    },
+                request: HostRequest::BufferEvent { kind, event, .. },
+            } if kind == "files" && event == "delete" => *subscription_id,
+            _ => return None,
+        };
+        if page.subscription_id() != Some(subscription) {
+            return None;
+        }
+        let model = page.position.model_id();
+        self.transport.pending_file_edits.borrow_mut().push(model);
+        Some(PendingFileEdit {
+            model,
+            transport: self.transport.clone(),
+        })
+    }
+
     pub(super) fn apply_workspace_file_badges(
         &mut self,
         scan: GitStatusRevision,

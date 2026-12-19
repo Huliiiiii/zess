@@ -8,12 +8,17 @@ use zess_protocol::{
     OperationResult, RequestId, ServerInstanceId, ServerMessage, editor_events::EventSource,
 };
 
-use super::{ClientConnection, ClientUiState, Connection, RemoteStateCache, workbench};
+use super::{
+    ClientConnection, ClientUiState, Connection, RemoteStateCache, pages::PendingFileEdit,
+    workbench,
+};
 
 pub(super) enum OperationCompletion {
     None,
     Theme,
-    PageCommand,
+    PageCommand {
+        _edit: Option<PendingFileEdit>,
+    },
     SavePage {
         model: zess_protocol::resource::PageId,
     },
@@ -27,6 +32,7 @@ pub(super) enum OperationCompletion {
         acknowledged_change: Option<ClientActionKind>,
     },
     PagePrompt {
+        _edit: Option<PendingFileEdit>,
         subscription_id: u64,
         purpose: String,
     },
@@ -45,7 +51,7 @@ pub(super) enum OperationCompletion {
 }
 
 impl OperationCompletion {
-    pub(super) fn for_action(action: &CommandAction) -> Self {
+    pub(super) fn for_action(action: &CommandAction, workbench: &workbench::Workbench) -> Self {
         match action {
             CommandAction::SetTheme { .. } => Self::Theme,
             CommandAction::SavePage { model } => Self::SavePage { model: *model },
@@ -67,6 +73,9 @@ impl OperationCompletion {
                 purpose,
                 ..
             } => Self::PagePrompt {
+                _edit: workbench
+                    .pages
+                    .track_file_edit(action, workbench.editor.catalog()),
                 subscription_id: *subscription_id,
                 purpose: purpose.clone(),
             },
@@ -77,7 +86,11 @@ impl OperationCompletion {
             | CommandAction::Request {
                 target: CommandTarget::Page { .. },
                 ..
-            } => Self::PageCommand,
+            } => Self::PageCommand {
+                _edit: workbench
+                    .pages
+                    .track_file_edit(action, workbench.editor.catalog()),
+            },
             CommandAction::DiscardDocument { buffer_id } => Self::Reload {
                 buffer_id: *buffer_id,
             },
@@ -103,6 +116,7 @@ impl OperationCompletion {
             Self::PagePrompt {
                 subscription_id,
                 purpose,
+                ..
             } => workbench.page_prompt_result(
                 *subscription_id,
                 purpose,
@@ -114,7 +128,7 @@ impl OperationCompletion {
             Self::Reload { buffer_id } => workbench.documents.cancel_queued_reload(*buffer_id),
             Self::None
             | Self::GitPatch { .. }
-            | Self::PageCommand
+            | Self::PageCommand { .. }
             | Self::Definition
             | Self::WorkspaceAction { .. }
             | Self::OpenDocument { .. }
@@ -551,7 +565,7 @@ impl ClientCommands {
                         | OperationCompletion::DocumentLocationOpened { .. }
                         | OperationCompletion::DiscardScratch { .. }
                         | OperationCompletion::SavePage { .. }
-                        | OperationCompletion::PageCommand
+                        | OperationCompletion::PageCommand { .. }
                         | OperationCompletion::GitPatch { .. }
                         | OperationCompletion::Definition
                         | OperationCompletion::PagePrompt { .. }
@@ -644,6 +658,7 @@ impl ClientCommands {
             OperationCompletion::PagePrompt {
                 subscription_id,
                 purpose,
+                ..
             } => {
                 workbench.page_prompt_result(subscription_id, &purpose, outcome);
                 ui.dirty = true;
@@ -675,7 +690,7 @@ impl ClientCommands {
                 }
             }
             OperationCompletion::None
-            | OperationCompletion::PageCommand
+            | OperationCompletion::PageCommand { .. }
             | OperationCompletion::Definition
             | OperationCompletion::WorkspaceAction { .. } => {}
         }
@@ -798,6 +813,7 @@ impl ClientCommands {
             OperationCompletion::PagePrompt {
                 subscription_id,
                 purpose,
+                ..
             } => {
                 workbench.page_prompt_result(
                     subscription_id,
@@ -809,7 +825,7 @@ impl ClientCommands {
             }
             OperationCompletion::None
             | OperationCompletion::GitPatch { .. }
-            | OperationCompletion::PageCommand
+            | OperationCompletion::PageCommand { .. }
             | OperationCompletion::Definition
             | OperationCompletion::OpenDocument { .. }
             | OperationCompletion::DocumentLocationOpened { .. }

@@ -211,7 +211,7 @@ impl<C: Clipboard> ClientSession<C> {
         while let Some(effect) = self.effects.pop_front() {
             match effect {
                 workbench::Effect::Command(action) => {
-                    let completion = OperationCompletion::for_action(&action);
+                    let completion = OperationCompletion::for_action(&action, &self.workbench);
                     if synchronized {
                         if let CommandAction::SetTheme { name, .. } = &action {
                             self.workbench
@@ -383,7 +383,7 @@ impl<C: Clipboard> ClientSession<C> {
                             continue;
                         }
                         let reason = "Workspace unavailable; command was not submitted";
-                        OperationCompletion::for_action(action).not_submitted(
+                        OperationCompletion::for_action(action, &self.workbench).not_submitted(
                             &mut self.workbench,
                             self.commands.interaction(),
                             reason,

@@ -544,7 +544,7 @@ mod tests {
         else {
             panic!("removing the last diff entry should request a discard");
         };
-        let completion = OperationCompletion::for_action(&action);
+        let completion = OperationCompletion::for_action(&action, &workbench);
         commands.enqueue(action, completion);
         commands.update_stack_documents(&mut workbench);
         assert!(!commands.is_idle());
