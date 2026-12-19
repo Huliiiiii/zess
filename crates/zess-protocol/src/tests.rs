@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn pane_stacks_survive_saving_and_reattaching() {
+fn pane_stacks_roundtrip_through_save_workspace_view_and_attached_messages() {
     use workspace_view::{DocumentViewState, Layer, LayerContent, ProjectPosition, WorkspaceView};
 
     let saved = WorkspaceView {
