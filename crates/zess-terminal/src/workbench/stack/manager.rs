@@ -1,30 +1,127 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
-use crate::workbench::presentation::span;
-use zess_plugin::{ItemSelection, ModeId, PreviewArea};
-use zess_protocol::workspace_view::ManagerPosition;
+use zess_plugin::{ItemSelection, ModeId, PreviewArea, RowRange};
+use zess_protocol::{
+    BufferKind, SessionSnapshot,
+    workspace_view::{Layer, LayerContent, ManagerPosition},
+};
 use zess_ui::{
-    CursorShape, DisplayRow, Frame, FrameRow, HalfPageScroll, ItemJump, JumpInput, MouseEvent,
-    MouseKind, RowStyle, ScrollDirection, ScrollMode, fit, item_label, scroll_limit_with_margin,
-    scroll_with_margin,
+    CursorShape, DisplayRow, Frame, FrameRow, ItemJump, JumpInput, MouseEvent, MouseKind, RowStyle,
+    ScrollMode, fit, item_label, scroll_limit_with_margin, scroll_with_margin,
 };
 
+use super::StackState;
+use crate::items::{ItemChange, Items, Rows};
+use crate::workbench::{Workbench, presentation::span};
+
 pub(in crate::workbench) struct Row {
-    pub id: u64,
+    id: u64,
     pub title: String,
-    pub modified: bool,
+    modified: bool,
 }
 
-struct Jump {
-    labels: ItemJump,
-    ids: Vec<u64>,
+impl StackState {
+    pub(in crate::workbench) fn manager_rows(
+        &mut self,
+        host: u64,
+    ) -> Option<(&mut Manager, &[Layer])> {
+        let manager = self.managers.get_mut(&host)?;
+        let layers = self.layers.get(&manager.position.target)?;
+        manager.reconcile(layers);
+        Some((manager, layers))
+    }
+}
+
+impl Workbench {
+    pub(in crate::workbench) fn stack_rows<'a>(
+        &'a self,
+        target: u64,
+        state: &'a SessionSnapshot,
+    ) -> Option<impl ExactSizeIterator<Item = Row> + 'a> {
+        let layers = self.stack.layers.get(&target)?;
+        let mut paths = HashMap::new();
+        let mut names = HashMap::new();
+        for layer in layers {
+            let LayerContent::Document { buffer_id, .. } = &layer.content else {
+                continue;
+            };
+            if paths.contains_key(buffer_id) {
+                continue;
+            }
+            let Some(buffer) = state.buffers.iter().find(|b| b.id == *buffer_id) else {
+                continue;
+            };
+            let path = match &buffer.kind {
+                BufferKind::Text { path } => path.as_deref(),
+                _ => None,
+            };
+            let name = path
+                .and_then(|p| Path::new(p).file_name()?.to_str())
+                .unwrap_or("[scratch]");
+            if let Some(path) = path {
+                let unique = names.entry(name).or_insert(Some(path));
+                if *unique != Some(path) {
+                    *unique = None;
+                }
+            }
+            paths.insert(*buffer_id, (name, path, buffer.modified));
+        }
+
+        Some(layers.iter().rev().map(move |layer| {
+            let (title, modified) = match &layer.content {
+                LayerContent::Document { buffer_id, .. } => {
+                    let (name, path, modified) =
+                        paths
+                            .get(buffer_id)
+                            .copied()
+                            .unwrap_or(("[scratch]", None, false));
+                    let title = if let Some(path) = path
+                        && names[name].is_none()
+                    {
+                        Path::new(path)
+                            .strip_prefix(&state.workspace_root)
+                            .ok()
+                            .and_then(|p| p.to_str())
+                            .unwrap_or(path)
+                    } else {
+                        name
+                    };
+                    (
+                        title.to_owned(),
+                        self.documents.modified(*buffer_id).unwrap_or(modified),
+                    )
+                }
+                LayerContent::Manager(_) => ("Stack Manager".into(), false),
+                LayerContent::Page(page) => {
+                    let (title, _, modified) = self
+                        .pane_pages(target)
+                        .unwrap_or(&self.pages)
+                        .stack_page_info(page);
+                    (title, modified)
+                }
+                LayerContent::ProjectDiff { buffer_ids, .. } => (
+                    "Project Diff".into(),
+                    buffer_ids
+                        .iter()
+                        .any(|&id| self.documents.modified(id) == Some(true)),
+                ),
+                LayerContent::GitSidebar { .. } => ("Git".into(), false),
+            };
+            Row {
+                id: layer.id,
+                title,
+                modified,
+            }
+        }))
+    }
 }
 
 pub(in crate::workbench) struct Manager {
     pub position: ManagerPosition,
     height: usize,
     scroll_mode: ScrollMode,
-    jump: Option<Jump>,
+    jump: Option<ItemJump>,
 }
 
 impl Manager {
@@ -54,7 +151,8 @@ impl Manager {
         }
     }
 
-    pub fn selected(&self, rows: &[Row]) -> Vec<u64> {
+    pub(super) fn selected(&self, layers: &[Layer], range: RowRange) -> Vec<u64> {
+        let rows = layers.iter().rev().map(|layer| layer.id);
         let ids = self
             .position
             .selection
@@ -62,17 +160,36 @@ impl Manager {
             .iter()
             .filter_map(|id| id.parse::<u64>().ok())
             .collect::<HashSet<_>>();
-        let mut selected: Vec<_> = rows
-            .iter()
-            .map(|row| row.id)
-            .filter(|id| ids.contains(id))
-            .collect();
-        if selected.is_empty()
-            && let Some(row) = rows.first()
-        {
-            selected.push(row.id);
+        match range {
+            RowRange::All => rows.collect(),
+            RowRange::Selection => rows.filter(|id| ids.contains(id)).collect(),
+            RowRange::BeforeSelection => {
+                let end = rows.clone().position(|id| ids.contains(&id)).unwrap_or(0);
+                rows.take(end).collect()
+            }
+            RowRange::AfterSelection => {
+                let start = rows
+                    .clone()
+                    .rposition(|id| ids.contains(&id))
+                    .map_or(layers.len(), |index| index + 1);
+                rows.skip(start).collect()
+            }
         }
-        selected
+    }
+
+    pub(super) fn select_range(&mut self, layers: &[Layer], range: RowRange) {
+        match range {
+            RowRange::Selection => {}
+            RowRange::All => {
+                self.navigate("data.select-all", 1, layers);
+            }
+            RowRange::BeforeSelection | RowRange::AfterSelection => {
+                let ids = self.selected(layers, range);
+                if !ids.is_empty() {
+                    self.select(&ids);
+                }
+            }
+        }
     }
 
     pub fn select(&mut self, ids: &[u64]) {
@@ -86,36 +203,48 @@ impl Manager {
         self.scroll_mode = ScrollMode::FollowSelection;
     }
 
-    fn index(mut ids: impl Iterator<Item = u64>, id: Option<&str>) -> Option<usize> {
-        let id = id?.parse::<u64>().ok()?;
-        ids.position(|row| row == id)
-    }
-
-    fn reconcile(&mut self, rows: &[Row]) -> usize {
+    fn reconcile(&mut self, layers: &[Layer]) {
         let selection = &mut self.position.selection;
-        let Some(primary) =
-            Self::index(rows.iter().map(|row| row.id), selection.primary.as_deref())
-        else {
-            let selected = self.selected(rows);
-            self.select(&selected);
-            return rows
-                .iter()
-                .position(|row| Some(&row.id) == selected.first())
-                .unwrap_or(0);
-        };
-        let ids: HashSet<_> = rows.iter().map(|row| row.id).collect();
+        if selection.selected.is_empty() {
+            return;
+        }
+
+        let rows = Rows::Stack(layers);
+        let primary = rows.position(selection.primary.as_deref());
+        let single = primary.is_some()
+            && selection.selected.len() == 1
+            && selection.selected.first() == selection.primary.as_ref()
+            && selection.anchor == selection.primary;
+        if single {
+            return;
+        }
+
+        let ids = layers.iter().map(|layer| layer.id).collect::<HashSet<_>>();
         selection
             .selected
             .retain(|id| id.parse().is_ok_and(|id: u64| ids.contains(&id)));
-        if Self::index(rows.iter().map(|row| row.id), selection.anchor.as_deref()).is_none() {
+        if primary.is_none() {
+            selection.primary = selection
+                .selected
+                .first()
+                .cloned()
+                .or_else(|| layers.last().map(|layer| layer.id.to_string()));
+            if selection.selected.is_empty() {
+                selection.selected.extend(selection.primary.iter().cloned());
+                self.position.selecting = false;
+            }
+            self.scroll_mode = ScrollMode::FollowSelection;
+        }
+        if rows.position(selection.anchor.as_deref()).is_none() {
             selection.anchor.clone_from(&selection.primary);
         }
-        primary
     }
 
-    fn viewport(&mut self, rows: &[Row], height: usize) -> usize {
+    pub(in crate::workbench) fn viewport(&mut self, layers: &[Layer], height: usize) {
         self.height = height;
-        let primary = self.reconcile(rows);
+        let primary = Rows::Stack(layers)
+            .position(self.position.selection.primary.as_deref())
+            .unwrap_or(0);
         self.position.scroll = match self.scroll_mode {
             ScrollMode::FollowSelection => {
                 scroll_with_margin(self.position.scroll, primary, height, 5)
@@ -123,128 +252,61 @@ impl Manager {
             ScrollMode::UserControlled => {
                 self.position
                     .scroll
-                    .min(scroll_limit_with_margin(rows.len(), height, 5))
+                    .min(scroll_limit_with_margin(layers.len(), height, 5))
             }
         };
-        primary
     }
 
-    fn choose(&mut self, ids: impl Iterator<Item = u64> + Clone, target: usize, extend: bool) {
-        let selection = &mut self.position.selection;
-        let primary = ids
-            .clone()
-            .nth(target)
-            .expect("the target belongs to the manager's rows")
-            .to_string();
-        if extend || self.position.selecting {
-            let anchor = Self::index(ids.clone(), selection.anchor.as_deref()).unwrap_or(target);
-            selection.selected = ids
-                .skip(anchor.min(target))
-                .take(anchor.abs_diff(target) + 1)
-                .map(|id| id.to_string())
-                .collect();
-        } else {
-            selection.selected = vec![primary.clone()];
-            selection.anchor = Some(primary.clone());
+    const fn items<'a>(&'a mut self, layers: &'a [Layer]) -> Items<'a> {
+        Items {
+            rows: Rows::Stack(layers),
+            selection: &mut self.position.selection,
+            selecting: self.position.selecting,
+            scroll: &mut self.position.scroll,
+            height: self.height,
         }
-        selection.primary = Some(primary);
-        self.position.scroll = scroll_with_margin(self.position.scroll, target, self.height, 5);
-        self.scroll_mode = ScrollMode::FollowSelection;
     }
 
-    pub fn feed_key(&mut self, key: &str) -> bool {
-        let Some(Jump { labels, ids }) = self.jump.take() else {
+    pub fn feed_key(&mut self, key: &str, layers: &[Layer]) -> bool {
+        let Some(jump) = self.jump.take() else {
             return false;
         };
-        match labels.input(key) {
-            JumpInput::Waiting(labels) => self.jump = Some(Jump { labels, ids }),
+        match jump.input(key) {
+            JumpInput::Waiting(labels) => self.jump = Some(labels),
             JumpInput::Cancelled => {}
             JumpInput::Selected(id) => {
-                let target = Self::index(ids.iter().copied(), Some(&id))
-                    .expect("a labelled row belongs to the jump's stack");
-                self.choose(ids.iter().copied(), target, false);
+                if let Some(target) = Rows::Stack(layers).position(Some(&id)) {
+                    self.items(layers).choose(target, false);
+                    self.scroll_mode = ScrollMode::FollowSelection;
+                }
             }
         }
         true
     }
 
-    pub fn navigate(&mut self, name: &str, count: usize, rows: &[Row]) -> bool {
-        if rows.is_empty() {
-            return false;
+    pub(super) fn navigate(&mut self, name: &str, count: usize, layers: &[Layer]) -> bool {
+        if name == "data.goto-word" {
+            let visible = layers
+                .iter()
+                .rev()
+                .skip(self.position.scroll)
+                .take(self.height)
+                .map(|layer| layer.id.to_string())
+                .collect::<Vec<_>>();
+            self.jump = ItemJump::new(visible.iter().map(String::as_str));
+            return true;
         }
-        let count = count.max(1);
-        let current = self.reconcile(rows);
-        let last = rows.len() - 1;
-        let selection = &mut self.position.selection;
-        let target = match name {
-            "data.goto-word" => {
-                let visible = rows
-                    .iter()
-                    .skip(self.position.scroll)
-                    .take(self.height)
-                    .map(|row| row.id.to_string())
-                    .collect::<Vec<_>>();
-                self.jump = ItemJump::new(visible.iter().map(String::as_str)).map(|labels| Jump {
-                    labels,
-                    ids: rows.iter().map(|row| row.id).collect(),
-                });
-                return true;
-            }
-            "data.escape" | "data.keep-primary" => {
-                self.select(&[rows[current].id]);
-                return true;
-            }
-            "data.select-mode" => {
-                self.position.selecting = !self.position.selecting;
-                selection.anchor.clone_from(&selection.primary);
-                return true;
-            }
-            "data.select-all" => {
-                selection.selected = rows.iter().map(|row| row.id.to_string()).collect();
-                return true;
-            }
-            "data.move-up" => current.saturating_sub(count),
-            "data.move-down" | "data.extend-lines" => current.saturating_add(count),
-            "data.goto-first" => count - 1,
-            "data.goto-last" => {
-                if count > 1 {
-                    count - 1
-                } else {
-                    last
-                }
-            }
-            "data.page-half-up" | "data.page-half-down" => {
-                let direction = if name == "data.page-half-up" {
-                    ScrollDirection::Up
-                } else {
-                    ScrollDirection::Down
-                };
-                let scroll = HalfPageScroll::new(self.height, count, direction);
-                self.position.scroll = scroll.target_row(self.position.scroll);
-                scroll.target_row(current)
-            }
-            "data.copy-selection-down" => {
-                let target = (current + 1).min(last);
-                let id = rows[target].id.to_string();
-                if !selection.selected.contains(&id) {
-                    selection.selected.push(id.clone());
-                }
-                selection.primary = Some(id.clone());
-                selection.anchor = Some(id);
-                self.scroll_mode = ScrollMode::FollowSelection;
-                return true;
-            }
-            _ => return false,
-        };
-        self.choose(
-            rows.iter().map(|row| row.id),
-            target.min(last),
-            name == "data.extend-lines",
-        );
+
+        match self.items(layers).navigate(name, count) {
+            Some(ItemChange::Mode(selecting)) => self.position.selecting = selecting,
+            Some(ItemChange::Select(_)) => self.scroll_mode = ScrollMode::FollowSelection,
+            Some(ItemChange::Unchanged) => {}
+            None => return false,
+        }
         true
     }
 
-    pub fn mouse(&mut self, event: &MouseEvent, rows: &[Row], lines: usize) {
+    pub fn mouse(&mut self, event: &MouseEvent, rows: &[Layer], lines: usize) {
         self.jump = None;
         match event.kind {
             MouseKind::ScrollDown | MouseKind::ScrollUp => {
@@ -264,11 +326,9 @@ impl Manager {
                 let row = usize::from(event.row);
                 let target = self.position.scroll.saturating_add(row);
                 if row < self.height && target < rows.len() {
-                    self.choose(
-                        rows.iter().map(|row| row.id),
-                        target,
-                        event.kind == MouseKind::Drag,
-                    );
+                    self.items(rows)
+                        .choose(target, event.kind == MouseKind::Drag);
+                    self.scroll_mode = ScrollMode::FollowSelection;
                 }
             }
             MouseKind::Release => {}
@@ -276,30 +336,28 @@ impl Manager {
     }
 
     pub fn render(
-        &mut self,
-        items: &[Row],
+        &self,
+        items: impl ExactSizeIterator<Item = Row>,
         frame: &mut Frame,
         area: PreviewArea,
         focused: bool,
         caret: bool,
     ) -> Vec<FrameRow> {
-        let primary = self.viewport(items, area.height);
         let mut rows = Vec::with_capacity(area.height);
         let digits = items.len().to_string().len();
         let gutter = (digits + 2).min(area.width - 1);
         let width = area.width - gutter;
-        let jump = self.jump.as_ref().map(|jump| &jump.labels);
+        let jump = self.jump.as_ref();
         if focused && let Some(jump) = jump {
             frame.prompt = jump.prompt();
         }
         for (index, item) in items
-            .iter()
             .enumerate()
             .skip(self.position.scroll)
             .take(area.height)
         {
-            let current = index == primary && focused;
             let id = item.id.to_string();
+            let current = focused && self.position.selection.primary.as_ref() == Some(&id);
             let style = if self.position.selection.selected.contains(&id) {
                 RowStyle::named(zess_ui::SELECTION_STYLE)
             } else {

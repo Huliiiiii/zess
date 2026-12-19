@@ -342,29 +342,17 @@ impl Page {
     }
 
     fn choose(&mut self, row: usize, extend: bool, height: usize) -> bool {
-        let Some(target) = self.display.rows.get(row).filter(|row| !row.id.is_empty()) else {
-            return false;
-        };
-        let selection = &mut self.position.selection;
-        if extend || self.position.mode == ModeId::SELECT {
-            let anchor = self
-                .display
-                .rows
-                .iter()
-                .position(|row| Some(&row.id) == selection.anchor.as_ref())
-                .unwrap_or(row);
-            selection.selected = self.display.rows[anchor.min(row)..=anchor.max(row)]
-                .iter()
-                .filter(|row| !row.id.is_empty())
-                .map(|row| row.id.clone())
-                .collect();
-        } else {
-            selection.selected = vec![target.id.clone()];
-            selection.anchor = Some(target.id.clone());
+        self.items(height).choose(row, extend)
+    }
+
+    fn items(&mut self, height: usize) -> crate::items::Items<'_> {
+        crate::items::Items {
+            rows: crate::items::Rows::Page(&self.display.rows),
+            selection: &mut self.position.selection,
+            selecting: self.position.mode == ModeId::SELECT,
+            scroll: &mut self.position.scroll,
+            height,
         }
-        selection.primary = Some(target.id.clone());
-        self.position.scroll = zess_ui::scroll_with_margin(self.position.scroll, row, height, 5);
-        true
     }
 
     fn measure_display(&mut self) {
@@ -1815,6 +1803,15 @@ impl Pages {
         true
     }
 
+    pub(crate) fn escape_closes_page(&self) -> bool {
+        self.stack.last().is_some_and(|page| {
+            page.previews.focused_slot().is_none()
+                && page.position.mode == ModeId::NORMAL
+                && page.position.selection.selected.len() <= 1
+                && !matches!(page.rows, PageRows::LocalItems)
+        })
+    }
+
     pub(crate) fn command(&mut self, name: &str, count: usize) -> bool {
         let count = count.max(1);
         if self.outline_command(name) || self.workspace_search_command(name) {
@@ -1849,60 +1846,10 @@ impl Pages {
                 if name == "preview.return" {
                     return true;
                 }
-                if page.position.mode == ModeId::NORMAL
-                    && page.position.selection.selected.len() <= 1
-                {
-                    if matches!(page.rows, PageRows::LocalItems) {
-                        return true;
-                    }
+                if self.escape_closes_page() {
                     return self.close(false);
                 }
-                page.position.mode = ModeId::NORMAL;
-                let primary = page.position.selection.primary.clone();
-                page.position.selection = ItemSelection {
-                    selected: primary.iter().cloned().collect(),
-                    anchor: primary.clone(),
-                    primary,
-                };
-                self.update(ResourceEvent::ModeChanged);
-                true
-            }
-            "data.select-mode" => {
-                page.position.mode = if page.position.mode == ModeId::SELECT {
-                    ModeId::NORMAL
-                } else {
-                    ModeId::SELECT
-                };
-                page.position
-                    .selection
-                    .anchor
-                    .clone_from(&page.position.selection.primary);
-                self.update(ResourceEvent::ModeChanged);
-                true
-            }
-            "data.keep-primary" => {
-                page.position.selection.selected =
-                    page.position.selection.primary.iter().cloned().collect();
-                page.position
-                    .selection
-                    .anchor
-                    .clone_from(&page.position.selection.primary);
-                page.position.mode = ModeId::NORMAL;
-                self.update(ResourceEvent::ModeChanged);
-                true
-            }
-            "data.select-all" => {
-                page.position.selection.selected = page
-                    .display
-                    .rows
-                    .iter()
-                    .filter(|row| !row.id.is_empty())
-                    .map(|row| row.id.clone())
-                    .collect();
-                self.update(ResourceEvent::Select {
-                    navigation: ItemNavigation::Jump,
-                });
-                true
+                self.navigate_items(name, count)
             }
             "data.refresh" => {
                 self.update(ResourceEvent::Refresh);
@@ -2038,91 +1985,20 @@ impl Pages {
             return false;
         };
         let height = page.item_rows(self.height).len();
-        let rows = &page.display.rows;
-        let primary = page.position.selection.primary.as_ref();
-        let current = rows
-            .iter()
-            .position(|row| Some(&row.id) == primary)
-            .unwrap_or(0);
-        let step = |down: bool, count: usize| {
-            if down {
-                rows.iter()
-                    .enumerate()
-                    .skip(current + 1)
-                    .filter(|(_, row)| !row.id.is_empty())
-                    .take(count)
-                    .last()
-                    .map(|(row, _)| row)
-            } else {
-                rows.iter()
-                    .enumerate()
-                    .take(current)
-                    .rev()
-                    .filter(|(_, row)| !row.id.is_empty())
-                    .take(count)
-                    .last()
-                    .map(|(row, _)| row)
-            }
-            .unwrap_or(current)
-        };
-        let mut page_scroll = None;
-        let target = match name {
-            "data.move-down" | "data.extend-lines" => step(true, count),
-            "data.move-up" => step(false, count),
-            "data.goto-first" | "data.goto-last" if count > 1 => rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| !row.id.is_empty())
-                .take(count)
-                .last()
-                .map_or(0, |(row, _)| row),
-            "data.goto-first" => rows.iter().position(|row| !row.id.is_empty()).unwrap_or(0),
-            "data.goto-last" => rows.iter().rposition(|row| !row.id.is_empty()).unwrap_or(0),
-            "data.page-half-down" | "data.page-half-up" => {
-                let down = name == "data.page-half-down";
-                let direction = if down {
-                    zess_ui::ScrollDirection::Down
+        match page.items(height).navigate(name, count) {
+            Some(crate::items::ItemChange::Mode(selecting)) => {
+                page.position.mode = if selecting {
+                    ModeId::SELECT
                 } else {
-                    zess_ui::ScrollDirection::Up
+                    ModeId::NORMAL
                 };
-                let scroll = zess_ui::HalfPageScroll::new(height, count, direction);
-                let target = step(down, scroll.distance());
-                page_scroll = Some(scroll.viewport_start(page.position.scroll, target, 5));
-                target
+                self.update(ResourceEvent::ModeChanged);
             }
-            "data.copy-selection-down" => {
-                let target = step(true, 1);
-                if let Some(row) = rows.get(target) {
-                    let selection = &mut page.position.selection;
-                    if !selection.selected.contains(&row.id) {
-                        selection.selected.push(row.id.clone());
-                    }
-                    selection.primary = Some(row.id.clone());
-                    selection.anchor = Some(row.id.clone());
-                    page.position.scroll =
-                        zess_ui::scroll_with_margin(page.position.scroll, target, height, 5);
-                    self.update(ResourceEvent::Select {
-                        navigation: ItemNavigation::Step,
-                    });
-                }
-                return true;
+            Some(crate::items::ItemChange::Select(navigation)) => {
+                self.update(ResourceEvent::Select { navigation });
             }
-            _ => return false,
-        };
-        if page.choose(target, name == "data.extend-lines", height) {
-            if let Some(scroll) = page_scroll {
-                page.position.scroll = scroll;
-            }
-            let navigation = if count == 1
-                && matches!(
-                    name,
-                    "data.move-up" | "data.move-down" | "data.extend-lines"
-                ) {
-                ItemNavigation::Step
-            } else {
-                ItemNavigation::Jump
-            };
-            self.update(ResourceEvent::Select { navigation });
+            Some(crate::items::ItemChange::Unchanged) => {}
+            None => return false,
         }
         true
     }

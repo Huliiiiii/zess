@@ -250,14 +250,12 @@ impl Workbench {
             row: u16::try_from(y.saturating_sub(area.y).min(area.height.saturating_sub(1)))
                 .expect("the mouse row is within the pane height"),
         };
-        let hit = if let Some(manager) = self.stack_manager(pane.view_id) {
+        let hit = if self.stack_manager(pane.view_id).is_some() {
             if !state.editor_options.mouse || (dragging && self.page_drag.is_none()) {
                 return Ok(Some(PageMouseHit::Handled));
             }
-            if let Some(rows) = self.stack_rows(manager.position.target, state) {
-                self.stack_manager_mut(pane.view_id)
-                    .expect("the pane still displays the manager")
-                    .mouse(&local, &rows, scroll_lines);
+            if let Some((manager, layers)) = self.stack.manager_rows(pane.view_id) {
+                manager.mouse(&local, layers, scroll_lines);
             }
             PageMouseHit::Handled
         } else {

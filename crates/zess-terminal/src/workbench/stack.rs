@@ -1,5 +1,5 @@
 use super::*;
-use manager::{Manager, Row};
+use manager::Manager;
 use zess_protocol::workspace_view::{Layer, LayerContent, ProjectPosition, SidebarPosition};
 mod commands;
 pub(super) mod manager;
@@ -53,22 +53,9 @@ impl StackState {
     }
 }
 
-fn direction(name: &str) -> Option<Direction> {
-    match name {
-        "left" => Some(Direction::Left),
-        "right" => Some(Direction::Right),
-        "up" => Some(Direction::Up),
-        "down" => Some(Direction::Down),
-        _ => None,
-    }
-}
-
 impl Workbench {
     pub(super) fn stack_manager(&self, view: u64) -> Option<&Manager> {
         self.stack.managers.get(&view)
-    }
-    pub(super) fn stack_manager_mut(&mut self, view: u64) -> Option<&mut Manager> {
-        self.stack.managers.get_mut(&view)
     }
     pub(super) fn active_manager(&self) -> Option<&Manager> {
         self.stack_manager(self.active_pane()?.view_id)
@@ -89,76 +76,6 @@ impl Workbench {
             self.other_pages.get(&view)
         }
     }
-    pub(super) fn stack_rows(&self, target: u64, state: &SessionSnapshot) -> Option<Vec<Row>> {
-        let layers = self.stack.layers.get(&target)?;
-        let mut rows = Vec::with_capacity(layers.len());
-        let mut paths = BTreeMap::new();
-        for layer in layers.iter().rev() {
-            let (title, modified) = match &layer.content {
-                LayerContent::Document { buffer_id, .. } => {
-                    let buffer = state.buffers.iter().find(|b| b.id == *buffer_id);
-                    let path = buffer.and_then(|b| match &b.kind {
-                        BufferKind::Text { path } => path.as_deref(),
-                        _ => None,
-                    });
-                    let name = path
-                        .and_then(|p| std::path::Path::new(p).file_name()?.to_str())
-                        .unwrap_or("[scratch]");
-                    if let Some(path) = path {
-                        paths
-                            .entry(name)
-                            .or_insert_with(BTreeMap::new)
-                            .insert(layer.id, path);
-                    }
-                    (
-                        name.to_owned(),
-                        self.documents
-                            .modified(*buffer_id)
-                            .unwrap_or_else(|| buffer.is_some_and(|b| b.modified)),
-                    )
-                }
-                LayerContent::Manager(_) => ("Stack Manager".into(), false),
-                LayerContent::Page(page) => {
-                    let (title, _, modified) = self
-                        .pane_pages(target)
-                        .unwrap_or(&self.pages)
-                        .stack_page_info(page);
-                    (title, modified)
-                }
-                LayerContent::ProjectDiff { buffer_ids, .. } => (
-                    "Project Diff".into(),
-                    buffer_ids
-                        .iter()
-                        .any(|&id| self.documents.modified(id) == Some(true)),
-                ),
-                LayerContent::GitSidebar { .. } => ("Git".into(), false),
-            };
-            rows.push(Row {
-                id: layer.id,
-                title,
-                modified,
-            });
-        }
-        paths.retain(|_, group| {
-            let mut values = group.values();
-            let first = values.next();
-            values.any(|path| Some(path) != first)
-        });
-        for row in &mut rows {
-            if let Some(group) = paths.get(row.title.as_str())
-                && let Some(path) = group.get(&row.id)
-            {
-                row.title = std::path::Path::new(path)
-                    .strip_prefix(&state.workspace_root)
-                    .ok()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or(path)
-                    .to_owned();
-            }
-        }
-        Some(rows)
-    }
-
     // The visible text and item views own the live cursor until the next structural edit.
     fn capture_stack(&mut self, pane: DocumentPane) {
         let DocumentPane {

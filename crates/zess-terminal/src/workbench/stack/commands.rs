@@ -1,4 +1,5 @@
 use super::*;
+use zess_plugin::StackCommand;
 
 impl Workbench {
     fn open_manager(&mut self, view: u64) -> Result<()> {
@@ -6,8 +7,19 @@ impl Workbench {
             zess_plugin::Placement::Current => view,
             zess_plugin::Placement::Split(side) => self.split_stack(view, side),
         };
-        self.stack
-            .push(host, LayerContent::Manager(Manager::new(view).position));
+        let mut manager = Manager::new(view);
+        let mut layer = self
+            .stack
+            .layer(LayerContent::Manager(manager.position.clone()));
+        let primary = if host == view {
+            layer.id
+        } else {
+            self.stack_top(view)
+                .expect("the stack being managed has a visible layer")
+        };
+        manager.select(&[primary]);
+        layer.content = LayerContent::Manager(manager.position);
+        self.stack.layers.get_mut(&host).unwrap().push(layer);
         self.project_stacks()
     }
 
@@ -40,8 +52,7 @@ impl Workbench {
         self.project_stacks()
     }
 
-    fn move_to_row(&mut self, view: u64, ids: &[u64], arg: &str) -> Result<()> {
-        let row = arg.parse::<usize>().context("expected a destination row")?;
+    fn move_to_row(&mut self, view: u64, ids: &[u64], row: usize) -> Result<()> {
         let end = self.stack.layers[&view].len() - ids.len() + 1;
         ensure!(
             (1..=end).contains(&row),
@@ -239,33 +250,27 @@ impl Workbench {
         Ok(true)
     }
 
-    fn selected_layers(&mut self, host: u64, rows: &[Row], name: &str, arg: &str) -> Vec<u64> {
-        let count = std::mem::take(&mut self.page_count).value().unwrap_or(1);
+    fn navigate_manager(&mut self, host: u64, name: &str) -> Result<bool> {
+        if let Some(digit) = page_count_digit(name) {
+            self.page_count.push(digit);
+            return Ok(true);
+        }
+        if name == "data.refresh" {
+            anyhow::bail!("the Stack Manager does not support refresh");
+        }
         if name == "data.select-register" {
             self.stack.choosing_register = true;
-            return vec![];
+            return Ok(true);
         }
-        let manager = self
-            .stack_manager_mut(host)
-            .expect("row selection requires an active manager");
-        if name.starts_with("data.") && manager.navigate(name, count, rows) {
-            return vec![];
+        let Some((manager, layers)) = self.stack.manager_rows(host) else {
+            return Ok(false);
+        };
+        let count = self.page_count.value().unwrap_or(1);
+        let handled = manager.navigate(name, count, layers);
+        if handled {
+            self.page_count.clear();
         }
-        let selected = manager.selected(rows);
-        match arg {
-            "before-selection" => rows
-                .iter()
-                .take_while(|r| !selected.contains(&r.id))
-                .map(|r| r.id)
-                .collect(),
-            "after-selection" => rows
-                .iter()
-                .rev()
-                .take_while(|r| !selected.contains(&r.id))
-                .map(|r| r.id)
-                .collect(),
-            _ => selected,
-        }
+        Ok(handled)
     }
 
     pub(in crate::workbench) fn stack_command(
@@ -280,9 +285,8 @@ impl Workbench {
         };
         let host = pane.view_id;
         let manager = self.active_manager().map(|m| m.position.target);
-        let closing = matches!(name, "quit" | "quit!" | "write-quit");
-        let is_stack = name.starts_with("stack.");
-        if manager.is_none() && !is_stack && !closing && name != "write" {
+        let closing = matches!(name, "quit" | "quit!" | "write-quit" | "write");
+        if manager.is_none() && !name.starts_with("stack.") && !closing {
             return Ok(false);
         }
         if self.draft.is_some()
@@ -291,74 +295,104 @@ impl Workbench {
         {
             return Ok(false);
         }
-        if manager.is_some()
-            && let Some(digit) = page_count_digit(name)
-        {
-            self.page_count.push(digit);
-            return Ok(true);
+        if closing {
+            self.capture_stacks();
+            return self.write_or_close_layer(
+                host,
+                name,
+                argument.unwrap_or_default(),
+                state,
+                effects,
+            );
         }
-        self.capture_stacks();
-        if name == "stack.open-manager" {
+        let Some(command) = StackCommand::parse(name, argument)? else {
+            if manager.is_some() {
+                return self.navigate_manager(host, name);
+            }
+            return Ok(false);
+        };
+        self.page_count.clear();
+        if command == StackCommand::OpenManager {
+            self.capture_stacks();
             self.open_manager(host)?;
             return Ok(true);
         }
-        let arg = argument.unwrap_or_default();
-        if closing || name == "write" {
-            return self.write_or_close_layer(host, name, arg, state, effects);
-        }
-        if manager.is_some() && name == "undo" {
+        if command == StackCommand::Undo {
+            self.capture_stacks();
             self.undo_stack(state, effects)?;
             return Ok(true);
         }
         let view = manager.unwrap_or(host);
         let ids = if manager.is_some() {
-            let Some(rows) = self.stack_rows(view, state) else {
-                return Ok(name.starts_with("data.")
-                    || is_stack
-                    || matches!(
-                        name,
-                        "delete" | "delete-without-yank" | "yank" | "paste-before" | "paste-after"
-                    ));
+            let Some((manager, layers)) = self.stack.manager_rows(host) else {
+                return Ok(true);
             };
-            self.selected_layers(host, &rows, name, arg)
-        } else {
-            vec![self.stack_top(host).unwrap()]
-        };
-        if ids.is_empty() {
-            return Ok(true);
-        }
-        let register = self.stack.register.take().unwrap_or('"');
-        if let Some(side) = name
-            .strip_prefix("stack.split-")
-            .or_else(|| name.strip_prefix("stack.move-"))
-            .and_then(direction)
-        {
-            self.move_direction(view, &ids, side, name.starts_with("stack.split-"))?;
-            return Ok(true);
-        }
-        ensure!(manager.is_some(), "open the Stack Manager to select layers");
-        match name {
-            "stack.move-to" => self.move_to_row(view, &ids, arg)?,
-            "stack.save-and-remove" => self.save_layers(ids, true, state, effects)?,
-            "stack.force-remove" | "delete-without-yank" => {
-                self.remove_layers(&ids, name == "stack.force-remove", state, effects)?;
+            if let StackCommand::Select(range) = command {
+                manager.select_range(layers, range);
+                return Ok(true);
             }
-            "delete" | "yank" => {
+            let ids = manager.selected(layers, command.range());
+            if ids.is_empty()
+                && !matches!(
+                    command,
+                    StackCommand::PasteBefore | StackCommand::PasteAfter
+                )
+            {
+                return Ok(true);
+            }
+            self.capture_stacks();
+            ids
+        } else {
+            ensure!(
+                matches!(command, StackCommand::Move(_) | StackCommand::Split(_)),
+                "open the Stack Manager to select layers"
+            );
+            self.capture_stacks();
+            vec![
+                self.stack_top(host)
+                    .expect("a captured pane has a visible layer"),
+            ]
+        };
+        self.apply_to_layers(view, ids, command, state, effects)?;
+        Ok(true)
+    }
+
+    fn apply_to_layers(
+        &mut self,
+        view: u64,
+        ids: Vec<u64>,
+        command: StackCommand,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<()> {
+        let register = self.stack.register.take().unwrap_or('"');
+        match command {
+            StackCommand::Move(side) | StackCommand::Split(side) => {
+                self.move_direction(view, &ids, side, matches!(command, StackCommand::Split(_)))?;
+            }
+            StackCommand::MoveTo(row) => self.move_to_row(view, &ids, row)?,
+            StackCommand::SaveAndRemove => self.save_layers(ids, true, state, effects)?,
+            StackCommand::ForceRemove | StackCommand::DeleteWithoutYank(_) => {
+                self.remove_layers(&ids, command == StackCommand::ForceRemove, state, effects)?;
+            }
+            StackCommand::Delete(_) | StackCommand::Yank(_) => {
                 let entries = self.stack.layers[&view]
                     .iter()
                     .filter(|l| ids.contains(&l.id))
                     .map(|l| l.content.clone())
                     .collect();
-                if name == "delete" {
+                if matches!(command, StackCommand::Delete(_)) {
                     self.remove_layers(&ids, false, state, effects)?;
                 }
                 self.stack.registers.insert(register, entries);
             }
-            "paste-before" | "paste-after" => {
-                self.paste_layers(view, &ids, register, name == "paste-before")?;
+            StackCommand::PasteBefore | StackCommand::PasteAfter => {
+                self.paste_layers(view, &ids, register, command == StackCommand::PasteBefore)?;
             }
-            _ => return Ok(name.starts_with("data.")),
+            StackCommand::Select(_) | StackCommand::OpenManager | StackCommand::Undo => {
+                unreachable!()
+            }
         }
-        Ok(true)
+        Ok(())
     }
 }

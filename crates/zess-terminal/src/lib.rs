@@ -36,6 +36,7 @@ mod clipboard_write;
 mod connection;
 mod documents;
 mod editor;
+mod items;
 mod pages;
 mod presentation;
 mod session_menu;

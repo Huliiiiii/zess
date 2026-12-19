@@ -2732,8 +2732,8 @@ impl Workbench {
         if !editor_focused
             && self
                 .active_pane()
-                .and_then(|pane| self.stack_manager_mut(pane.view_id))
-                .is_some_and(|manager| manager.feed_key(key))
+                .and_then(|pane| self.stack.manager_rows(pane.view_id))
+                .is_some_and(|(manager, layers)| manager.feed_key(key, layers))
         {
             return Ok(effects);
         }

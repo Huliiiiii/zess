@@ -150,9 +150,9 @@ impl Workbench {
         pane: DocumentPane,
         focused: bool,
     ) -> bool {
-        let Some(manager) = self.stack_manager(pane.view_id) else {
+        if self.stack_manager(pane.view_id).is_none() {
             return false;
-        };
+        }
         if area.width == 0 || area.height == 0 {
             return true;
         }
@@ -172,18 +172,17 @@ impl Workbench {
         let mut rows;
         let mut content = StatusContent::None;
         let mut mode = "normal";
-        if let Some(items) = self.stack_rows(manager.position.target, state) {
+        if let Some((manager, layers)) = self.stack.manager_rows(pane.view_id) {
+            manager.viewport(layers, height);
             let caret = focused && !self.editor.prompt_active() && !self.editor.help_focused();
             let manager = self
-                .stack_manager_mut(pane.view_id)
+                .stack_manager(pane.view_id)
                 .expect("the pane still displays the manager");
-            rows = manager.render(
-                &items,
-                frame,
-                PreviewArea { height, ..area },
-                focused,
-                caret,
-            );
+            let items = self
+                .stack_rows(manager.position.target, state)
+                .expect("the manager's target was just used to compute its viewport");
+            let item_count = items.len();
+            rows = manager.render(items, frame, PreviewArea { height, ..area }, focused, caret);
             let position = &manager.position;
             if position.selecting {
                 mode = "select";
@@ -191,7 +190,7 @@ impl Workbench {
             content = StatusContent::Items {
                 selection_count: position.selection.selected.len(),
                 primary: position.selection.primary.clone(),
-                item_count: items.len(),
+                item_count,
             };
         } else {
             rows = vec![FrameRow {
@@ -212,23 +211,25 @@ impl Workbench {
                 content,
                 ..Default::default()
             };
-            let spans = self
-                .editor
-                .catalog()
-                .and_then(|catalog| catalog.status.format_local(status_name, &status_context))
-                .map_or_else(
-                    || {
-                        vec![span(
-                            fit(" Stack Manager", area.width),
-                            if status_context.active {
-                                "status"
-                            } else {
-                                "status.inactive"
-                            },
-                        )]
+            let config = self.editor.catalog().map(|catalog| &catalog.status);
+            let spans = if config.is_some() {
+                self.statuslines.render(
+                    Target::Manager(pane.view_id),
+                    config,
+                    status_name,
+                    status_context,
+                    None,
+                )
+            } else {
+                vec![span(
+                    fit(" Stack Manager", area.width),
+                    if status_context.active {
+                        "status"
+                    } else {
+                        "status.inactive"
                     },
-                    |line| line.render(area.width, 0, status_context.active),
-                );
+                )]
+            };
             rows.push(FrameRow { spans });
         }
         add_rows(frame, area, rows);

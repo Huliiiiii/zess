@@ -5,6 +5,8 @@ use zess_protocol::{
 
 use super::*;
 
+mod manager;
+
 fn documents(buffers: &[u64]) -> (Workbench, SessionSnapshot) {
     let state = SessionSnapshot {
         workspace: ClientWorkspace {
@@ -119,7 +121,7 @@ fn pasting_a_selection_inserts_fresh_layers_once_and_undo_preserves_the_original
     native(&mut workbench, &state, "paste-before");
 
     assert_eq!(buffers(&workbench, 1), [7, 8, 9, 8, 9]);
-    let rows = workbench.stack_rows(1, &state).unwrap();
+    let rows = workbench.stack_rows(1, &state).unwrap().collect::<Vec<_>>();
     assert_eq!(rows[1].title, "9.rs");
     assert_eq!(rows[3].title, "9.rs");
     let pasted = ids(&workbench, 1);

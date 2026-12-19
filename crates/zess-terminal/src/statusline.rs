@@ -21,6 +21,7 @@ pub(crate) fn loading_text<'a>(
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Target {
     Document(u64),
+    Manager(u64),
     Page(u64),
     LocalPage(zess_protocol::resource::PageId),
     PreviewGroup(u64),
