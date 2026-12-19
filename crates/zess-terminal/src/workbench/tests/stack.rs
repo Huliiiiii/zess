@@ -7,6 +7,19 @@ use super::*;
 
 mod manager;
 
+fn snapshot(buffer_id: u64) -> DocumentEvent {
+    DocumentEvent::Snapshot(DocumentSnapshot {
+        buffer_id,
+        version: 1,
+        text: "abcdefghi".into(),
+        path: Some(format!("/project/{buffer_id}.rs")),
+        language: None,
+        modified: false,
+        readonly: false,
+        history: zess_protocol::document::DocumentHistory::default(),
+    })
+}
+
 fn documents(buffers: &[u64]) -> (Workbench, SessionSnapshot) {
     let state = SessionSnapshot {
         workspace: ClientWorkspace {
@@ -42,19 +55,7 @@ fn documents(buffers: &[u64]) -> (Workbench, SessionSnapshot) {
             workbench.document_opened(1, buffer_id, &state);
         }
         workbench
-            .apply_document(
-                DocumentEvent::Snapshot(DocumentSnapshot {
-                    buffer_id,
-                    version: 1,
-                    text: "abcdefghi".into(),
-                    path: Some(format!("/project/{buffer_id}.rs")),
-                    language: None,
-                    modified: false,
-                    readonly: false,
-                    history: zess_protocol::document::DocumentHistory::default(),
-                }),
-                &state,
-            )
+            .apply_document(snapshot(buffer_id), &state)
             .unwrap();
     }
     (workbench, state)
@@ -344,6 +345,31 @@ fn returning_from_a_second_visit_to_the_same_document_restores_the_first_cursor(
 }
 
 #[test]
+fn edits_after_reconnect_move_the_cursor_of_a_covered_visit_to_the_same_document() {
+    let (mut workbench, state) = documents(&[7]);
+    let pane = workbench.active_document(&state).unwrap();
+    workbench
+        .documents
+        .edit(7, pane.view_id, |text| {
+            text.select_at(pane.view_id, 6, false);
+            Ok(TextEffect::default())
+        })
+        .unwrap();
+    workbench
+        .document_location_opened(pane, 7, Some(2), 1, &state)
+        .unwrap();
+    let saved = workbench.workspace_view(&state);
+
+    let mut restored = Workbench::default();
+    restored.restore(&saved, &state).unwrap();
+    restored.apply_document(snapshot(7), &state).unwrap();
+    assert_eq!(restored.documents.position(7, pane.view_id), Some((0, 2)));
+    restored.paste("xy", &state).unwrap();
+    native(&mut restored, &state, "quit");
+    assert_eq!(restored.documents.position(7, pane.view_id), Some((0, 8)));
+}
+
+#[test]
 fn scrolling_the_manager_keeps_absolute_numbers_and_clicks_select_the_displayed_layer() {
     let (mut workbench, state) = documents(&[7, 8, 9, 10, 11]);
     native(&mut workbench, &state, "stack.open-manager");
@@ -368,13 +394,32 @@ fn scrolling_the_manager_keeps_absolute_numbers_and_clicks_select_the_displayed_
 }
 
 #[test]
+fn restoring_a_stack_skips_discarded_scratch_documents_without_reusing_layer_ids() {
+    let (mut workbench, mut state) = documents(&[7, 8, 9]);
+    state.buffers[1].kind = BufferKind::Text { path: None };
+    let last_id = workbench.stack_top(1).unwrap();
+    native(&mut workbench, &state, "quit");
+    let saved = workbench.workspace_view(&state);
+
+    state.buffers.retain(|buffer| buffer.id != 8);
+    state.workspace.buffers.retain(|&id| id != 8);
+    let mut restored = Workbench::default();
+    restored.restore(&saved, &state).unwrap();
+    assert_eq!(buffers(&restored, 1), [7]);
+    assert_eq!(restored.active_pane().unwrap().buffer_id, 7);
+    assert!(!restored.documents.is_waiting_for_document(8));
+
+    restored.document_opened(1, 9, &state);
+    assert!(restored.stack_top(1).unwrap() > last_id);
+}
+
+#[test]
 fn restoring_a_manager_keeps_the_covered_documents_and_its_selection() {
     let (mut workbench, state) = documents(&[7, 8, 9]);
     native(&mut workbench, &state, "stack.open-manager");
     native(&mut workbench, &state, "data.move-down");
     native(&mut workbench, &state, "data.extend-lines");
-    let mut saved = workbench.workspace_view(&state);
-    saved.documents.retain(|view| view.buffer_id == 9);
+    let saved = workbench.workspace_view(&state);
     assert_eq!(saved.stack_documents().collect::<Vec<_>>(), [7, 8, 9]);
 
     let mut restored = Workbench::default();

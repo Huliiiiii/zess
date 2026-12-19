@@ -4,7 +4,7 @@ use zess_protocol::{
     BufferSummary, ClientMessage, ClientWorkspace, TextRange,
     document::{DocumentRequest, DocumentSnapshot},
     resource::{PageDocument, PageSplit, ResourceEvent, ResourceRequest},
-    workspace_view::DocumentView,
+    workspace_view::{Layer, LayerContent},
 };
 use zess_ui::{Display, DisplayRow, Frame};
 
@@ -602,11 +602,7 @@ fn split_pages_show_the_same_rows_immediately_and_restore_independent_selections
     assert_eq!(workbench.pages.subscription(), Some(target));
     let saved = workbench.workspace_view(&state);
     let focused = saved.text_panes.as_ref().unwrap().active().view_id;
-    let positions: Vec<_> = saved
-        .pages
-        .iter()
-        .map(|pane| &pane.pages.stack[0])
-        .collect();
+    let positions: Vec<_> = saved.stack_pages().collect();
     assert_eq!(
         positions[0].selection.primary.as_deref(),
         Some("first item")
@@ -615,12 +611,10 @@ fn split_pages_show_the_same_rows_immediately_and_restore_independent_selections
         positions[1].selection.primary.as_deref(),
         Some("second item")
     );
-    let focused = saved
-        .pages
-        .iter()
-        .find(|pane| pane.view_id == focused)
-        .unwrap();
-    assert_eq!(focused.pages.stack[0].page_id, cloned.1);
+    let LayerContent::Page(page) = &saved.stacks[&focused].last().unwrap().content else {
+        panic!("expected a focused page");
+    };
+    assert_eq!(page.page_id, cloned.1);
 
     let mut restored = Workbench::default();
     let checkpoint = serde_json::to_vec(&ClientMessage::SaveWorkspaceView {
@@ -632,7 +626,7 @@ fn split_pages_show_the_same_rows_immediately_and_restore_independent_selections
         panic!("expected a workspace checkpoint");
     };
     restored.restore(&view, &state).unwrap();
-    assert_eq!(restored.workspace_view(&state).pages, saved.pages);
+    assert_eq!(restored.workspace_view(&state).stacks, saved.stacks);
     let subscriptions = |workbench: &mut Workbench| {
         workbench
             .pages
@@ -762,28 +756,35 @@ fn restoring_a_view_after_document_shrink_preserves_its_positions_within_the_doc
     let state = state();
     let saved = WorkspaceView {
         text_panes: Some(DocumentPanes::new(1, 7)),
-        documents: vec![DocumentView {
-            buffer_id: 7,
-            view_id: 1,
-            state: DocumentViewState {
-                ranges: vec![
-                    TextRange { anchor: 2, head: 3 },
-                    TextRange { anchor: 7, head: 9 },
-                    TextRange {
-                        anchor: 10,
-                        head: 10,
-                    },
-                    TextRange {
-                        anchor: 13,
-                        head: 13,
-                    },
-                ],
-                primary: 3,
-                mode: "select".into(),
-                scroll: 1,
-                horizontal_scroll: 2,
-            },
-        }],
+        layer_watermark: 1,
+        stacks: [(
+            1,
+            vec![Layer {
+                id: 1,
+                content: LayerContent::Document {
+                    buffer_id: 7,
+                    position: Some(DocumentViewState {
+                        ranges: vec![
+                            TextRange { anchor: 2, head: 3 },
+                            TextRange { anchor: 7, head: 9 },
+                            TextRange {
+                                anchor: 10,
+                                head: 10,
+                            },
+                            TextRange {
+                                anchor: 13,
+                                head: 13,
+                            },
+                        ],
+                        primary: 3,
+                        mode: "select".into(),
+                        scroll: 1,
+                        horizontal_scroll: 2,
+                    }),
+                },
+            }],
+        )]
+        .into(),
         ..Default::default()
     };
     let mut workbench = Workbench::default();
@@ -795,11 +796,10 @@ fn restoring_a_view_after_document_shrink_preserves_its_positions_within_the_doc
 
     assert!(effects.is_empty());
     assert_eq!(
-        workbench.workspace_view(&state).documents,
-        [DocumentView {
+        workbench.workspace_view(&state).stacks[&1][0].content,
+        LayerContent::Document {
             buffer_id: 7,
-            view_id: 1,
-            state: DocumentViewState {
+            position: Some(DocumentViewState {
                 ranges: vec![
                     TextRange { anchor: 2, head: 3 },
                     TextRange { anchor: 7, head: 8 },
@@ -809,8 +809,8 @@ fn restoring_a_view_after_document_shrink_preserves_its_positions_within_the_doc
                 mode: "select".into(),
                 scroll: 1,
                 horizontal_scroll: 2,
-            },
-        }]
+            }),
+        }
     );
 }
 

@@ -53,8 +53,7 @@ impl Terminals {
                 if let Some(panes) = &mut view.text_panes {
                     panes.replace_buffer(layer.buffer_id, layer.previous.buffer_id);
                 }
-                view.documents
-                    .retain(|document| document.buffer_id != layer.buffer_id);
+                view.page_document_position = None;
             }
             let restore_buffer = workspace_view
                 .as_ref()

@@ -185,7 +185,14 @@ fn clicks_follow_rendered_graphemes_after_horizontal_scrolling() {
 
     let view = terminal.active_view();
     let mut saved = terminal.workbench.workspace_view(&terminal.state);
-    saved.documents[0].state.horizontal_scroll = 4;
+    let zess_protocol::workspace_view::LayerContent::Document {
+        position: Some(position),
+        ..
+    } = &mut saved.stacks.get_mut(&view).unwrap()[0].content
+    else {
+        panic!("expected a document position");
+    };
+    position.horizontal_scroll = 4;
     terminal.workbench.restore(&saved, &terminal.state).unwrap();
     terminal
         .workbench

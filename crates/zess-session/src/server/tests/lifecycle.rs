@@ -370,7 +370,7 @@ fn an_attached_terminal_requires_a_matching_session_id_to_reconnect() {
 #[test]
 fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
     use zess_protocol::workspace_view::{
-        Axis, DocumentPanes, DocumentView, DocumentViewState, WorkspaceDraft, WorkspaceView,
+        Axis, DocumentPanes, DocumentViewState, Layer, LayerContent, WorkspaceDraft, WorkspaceView,
     };
 
     let server = Server::start("stop-if-unused");
@@ -404,17 +404,24 @@ fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
     let (_, pane) = text_panes.split(Axis::Vertical);
     let view = WorkspaceView {
         text_panes: Some(text_panes),
-        documents: vec![DocumentView {
-            buffer_id,
-            view_id: pane.view_id,
-            state: DocumentViewState {
-                ranges: vec![zess_protocol::TextRange { anchor: 0, head: 0 }],
-                primary: 0,
-                mode: "insert".into(),
-                scroll: 0,
-                horizontal_scroll: 0,
-            },
-        }],
+        layer_watermark: 1,
+        stacks: [(
+            pane.view_id,
+            vec![Layer {
+                id: 1,
+                content: LayerContent::Document {
+                    buffer_id,
+                    position: Some(DocumentViewState {
+                        ranges: vec![zess_protocol::TextRange { anchor: 0, head: 0 }],
+                        primary: 0,
+                        mode: "insert".into(),
+                        scroll: 0,
+                        horizontal_scroll: 0,
+                    }),
+                },
+            }],
+        )]
+        .into(),
         draft: Some(WorkspaceDraft {
             purpose: "commit-message".into(),
             text: "界".repeat(MAX_INPUT_BYTES / 3 + 1),

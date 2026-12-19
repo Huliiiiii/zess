@@ -1364,6 +1364,10 @@ impl Pages {
             .collect()
     }
 
+    pub(crate) const fn navigated(&self) -> bool {
+        self.navigated
+    }
+
     pub(crate) fn take_navigation(&mut self) -> Option<Vec<PagePosition>> {
         std::mem::take(&mut self.navigated).then(|| self.stack_positions())
     }

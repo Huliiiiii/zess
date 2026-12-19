@@ -431,9 +431,7 @@ fn inactive_files_view_can_retry_a_partial_save_after_the_original_view_closes()
 #[test]
 fn an_unsubscribed_files_clone_retains_its_clients_model_until_discarded() {
     use zess_protocol::resource::{PageId, PageSource, PageSplit, ResourceRequest};
-    use zess_protocol::workspace_view::{
-        Layer, LayerContent, PagePosition, PanePages, WorkspaceView, pages::PageWorkspace,
-    };
+    use zess_protocol::workspace_view::{Layer, LayerContent, PagePosition, WorkspaceView};
 
     let fixture = files_save_fixture();
     let mut session = fixture.session(&[]);
@@ -469,14 +467,6 @@ fn an_unsubscribed_files_clone_retains_its_clients_model_until_discarded() {
         preview: None,
     };
     let mut view = WorkspaceView {
-        pages: vec![PanePages {
-            view_id: 1,
-            pages: PageWorkspace {
-                stack: vec![page.clone()],
-                suspended: true,
-                ..PageWorkspace::default()
-            },
-        }],
         stacks: [(
             1,
             vec![Layer {
@@ -491,11 +481,11 @@ fn an_unsubscribed_files_clone_retains_its_clients_model_until_discarded() {
     session.detach_resources(Some(&view), |_| false);
     assert!(session.modified());
     session.refresh_modified_page_models(&mut view);
-    assert_eq!(view.pages[0].pages.modified_models, [model].into());
+    assert_eq!(view.modified_models, [model].into());
 
     session.select_client("second", None);
     session.refresh_modified_page_models(&mut view);
-    assert!(view.pages[0].pages.modified_models.is_empty());
+    assert!(view.modified_models.is_empty());
     subscribe_files_page(&mut session, model, None);
     session.handle_resource(ResourceRequest::DiscardModel { model });
     assert!(session.modified());

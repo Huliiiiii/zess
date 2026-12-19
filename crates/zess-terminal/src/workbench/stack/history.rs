@@ -244,18 +244,11 @@ impl Workbench {
         &self,
         entries: impl Iterator<Item = &'a LayerContent>,
     ) -> Result<()> {
-        for entry in entries {
-            let buffers = match entry {
-                LayerContent::Document { buffer_id, .. } => std::slice::from_ref(buffer_id),
-                LayerContent::ProjectDiff { buffer_ids, .. } => buffer_ids.as_slice(),
-                _ => continue,
-            };
-            for &id in buffers {
-                ensure!(
-                    !self.documents.is_reloading(id),
-                    "Document {id} is reloading."
-                );
-            }
+        for &id in entries.flat_map(LayerContent::document_ids) {
+            ensure!(
+                !self.documents.is_reloading(id),
+                "Document {id} is reloading."
+            );
         }
         Ok(())
     }

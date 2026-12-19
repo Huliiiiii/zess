@@ -815,72 +815,75 @@ impl Workbench {
         self.pages.restore_page_watermarks(&saved.page_watermarks);
         self.pages.take_requests();
         self.other_pages.clear();
-        let closed_layer = saved.page_document.filter(|layer| {
-            !is_document(state, layer.buffer_id) || is_workspace_document(state, layer.buffer_id)
+        self.page_document = saved.page_document.filter(|layer| {
+            is_document(state, layer.buffer_id) && !is_workspace_document(state, layer.buffer_id)
         });
-        if let Some(mut panes) = saved.text_panes.clone() {
-            if let Some(layer) = closed_layer {
-                panes.replace_buffer(layer.buffer_id, layer.previous.buffer_id);
-            }
-            let restored = panes.panes();
-            if restored
-                .iter()
-                .all(|pane| is_document(state, pane.buffer_id))
-            {
-                let previous = self.panes.replace(panes);
-                for pane in previous.iter().flat_map(DocumentPanes::panes) {
-                    if !restored.iter().any(|other| other.view_id == pane.view_id) {
-                        self.remove_pane_view(pane.view_id);
-                    }
-                }
-                for pane in restored {
-                    self.documents.open(pane.buffer_id);
-                }
-            }
+        self.restore_stacks(saved, state);
+        if let Some(layer) = self.page_document
+            && let Some(position) = &saved.page_document_position
+        {
+            self.positions
+                .insert((layer.buffer_id, layer.previous.view_id), position.clone());
         }
-        for buffer_id in saved.stack_documents().filter(|&id| is_document(state, id)) {
-            self.documents.open(buffer_id);
-        }
-        for view in &saved.documents {
-            if is_document(state, view.buffer_id) {
-                self.documents.open(view.buffer_id);
-                self.positions
-                    .insert((view.buffer_id, view.view_id), view.state.clone());
-            }
-        }
-        self.page_document = saved.page_document;
+
         let active = self.active_pane().map_or(0, |pane| pane.view_id);
-        if let Some(pane) = saved.pages.iter().find(|pane| pane.view_id == active) {
-            self.pages.restore(pane.pages.clone());
-        }
-        if let Some(panes) = &self.panes {
-            self.pages.set_source_buffer(Some(panes.active().buffer_id));
-            for pane in panes
-                .panes()
-                .into_iter()
-                .filter(|pane| pane.view_id != active)
-            {
-                if let Some(saved) = saved
-                    .pages
-                    .iter()
-                    .find(|saved| saved.view_id == pane.view_id)
-                {
-                    let mut pages = self.pages.sibling();
-                    pages.set_focused(false);
-                    pages.set_source_buffer(Some(pane.buffer_id));
-                    pages.restore(saved.pages.clone());
-                    self.other_pages.insert(pane.view_id, pages);
-                }
+        let layout = self.panes.as_ref().map_or_default(DocumentPanes::panes);
+        let views = layout
+            .iter()
+            .map(|pane| pane.view_id)
+            .filter(|&id| id != active);
+        for view_id in std::iter::once(active).chain(views) {
+            use zess_protocol::workspace_view::{LayerContent, pages::PageWorkspace};
+
+            let pages = if view_id == active {
+                &mut self.pages
+            } else {
+                let mut pages = self.pages.sibling();
+                pages.set_focused(false);
+                self.other_pages.entry(view_id).or_insert(pages)
+            };
+            let source = layout.iter().find(|item| item.view_id == view_id);
+            pages.set_source_buffer(source.map(|item| item.buffer_id));
+
+            let layers = self
+                .stack
+                .layers
+                .get(&view_id)
+                .map_or(&[][..], Vec::as_slice);
+            let mut workspace = PageWorkspace::default();
+            if let Some(saved) = saved.pages.iter().find(|item| item.view_id == view_id) {
+                workspace.cached.clone_from(&saved.cached);
+                workspace.inactive_tabs.clone_from(&saved.inactive_tabs);
             }
+            workspace.stack = layers
+                .iter()
+                .filter_map(|layer| match &layer.content {
+                    LayerContent::Page(position) => Some(position.as_ref().clone()),
+                    _ => None,
+                })
+                .collect();
+            if workspace.positions().next().is_none() {
+                continue;
+            }
+            let covered = !matches!(
+                layers.last().map(|layer| &layer.content),
+                Some(LayerContent::Page(_))
+            ) || self
+                .page_document
+                .is_some_and(|layer| layer.previous.view_id == view_id);
+            workspace.suspended = covered;
+            workspace.modified_models = workspace
+                .positions()
+                .map(zess_protocol::workspace_view::PagePosition::model_id)
+                .filter(|id| saved.modified_models.contains(id))
+                .collect();
+            pages.restore(workspace);
         }
-        if let Some(layer) = closed_layer {
-            self.page_document_closed(layer.buffer_id);
-        }
+
         self.draft = None;
         if let Some(draft) = &saved.draft {
             self.restore_draft(draft)?;
         }
-        self.restore_stacks(&saved.stacks);
         self.sync_git_stack();
         self.reconcile_text_prompt(state);
         Ok(())
@@ -891,42 +894,20 @@ impl Workbench {
     }
 
     pub(super) fn workspace_view(&self, state: &SessionSnapshot) -> WorkspaceView {
-        let ids = self.panes.as_ref().map_or_default(|panes| {
-            panes
-                .panes()
-                .into_iter()
-                .map(|p| p.view_id)
-                .collect::<Vec<_>>()
-        });
-        let mut pages = self
-            .other_pages
-            .iter()
-            .map(|(&view_id, pages)| (view_id, pages))
-            .chain([(
-                self.active_pane().map_or(0, |pane| pane.view_id),
-                &self.pages,
-            )])
-            .map(|(view_id, pages)| PanePages {
-                view_id,
-                pages: pages.snapshot(),
-            })
-            .filter(|pane| pane.pages.positions().next().is_some())
-            .collect::<Vec<_>>();
-        pages.sort_unstable_by_key(|pane| pane.view_id);
-        WorkspaceView {
-            stacks: self.snapshot_stacks(),
+        let mut saved = WorkspaceView {
             text_panes: self.persistent_git_panes(state),
-            documents: self
-                .documents
-                .view_states(&ids)
-                .into_iter()
-                .filter(|view| !self.comparison_documents.contains(&view.buffer_id))
-                .collect(),
-            pages,
+            layer_watermark: self.stack.next_id,
             page_watermarks: self.pages.page_watermarks(),
             page_document: self.page_document,
+            page_document_position: self.page_document.and_then(|layer| {
+                self.documents
+                    .view_state(layer.buffer_id, layer.previous.view_id)
+            }),
             draft: self.draft.as_ref().map(Draft::snapshot),
-        }
+            ..Default::default()
+        };
+        self.snapshot_stacks(&mut saved);
+        saved
     }
 
     pub(super) fn focus_opened(&mut self, state: &SessionSnapshot) {

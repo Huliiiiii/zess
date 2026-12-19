@@ -19,20 +19,13 @@ impl Workbench {
         let mut documents = BTreeMap::new();
         let mut pages = BTreeMap::new();
         for layer in layers {
-            let buffers = match &layer.content {
-                LayerContent::Document { buffer_id, .. } => std::slice::from_ref(buffer_id),
-                LayerContent::ProjectDiff { buffer_ids, .. } => buffer_ids.as_slice(),
-                LayerContent::Page(position) => {
-                    let model = position.model_id();
-                    pages
-                        .entry(model)
-                        .or_insert_with(|| self.pages.modified(model));
-                    continue;
-                }
-                LayerContent::Manager(_) | LayerContent::GitSidebar { .. } => continue,
-            };
-
-            for &id in buffers {
+            if let LayerContent::Page(position) = &layer.content {
+                let model = position.model_id();
+                pages
+                    .entry(model)
+                    .or_insert_with(|| self.pages.modified(model));
+            }
+            for &id in layer.content.document_ids() {
                 documents.entry(id).or_insert_with(|| {
                     self.documents.modified(id).unwrap_or_else(|| {
                         state

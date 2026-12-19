@@ -507,16 +507,24 @@ impl Session {
         workspace: &mut zess_protocol::workspace_view::WorkspaceView,
     ) {
         let resources = &self.client_state.resources;
-        let modified = resources
+        let modified: HashSet<_> = resources
             .active
             .values()
             .chain(resources.inactive.values())
             .filter(|page| resources.modified_buffers.contains(&page.buffer))
             .map(|page| page.model_id)
             .collect();
-        for pane in &mut workspace.pages {
-            pane.pages.set_modified_models(&modified);
-        }
+        workspace.modified_models = workspace
+            .stack_pages()
+            .chain(
+                workspace
+                    .pages
+                    .iter()
+                    .flat_map(zess_protocol::workspace_view::PanePages::positions),
+            )
+            .map(zess_protocol::workspace_view::PagePosition::model_id)
+            .filter(|id| modified.contains(id))
+            .collect();
     }
 
     pub(crate) fn detach_resources(
@@ -548,7 +556,7 @@ impl Session {
             let retained: HashSet<_> = workspace
                 .pages
                 .iter()
-                .flat_map(|pane| pane.pages.positions())
+                .flat_map(zess_protocol::workspace_view::PanePages::positions)
                 .map(|page| page.page_id)
                 .collect();
             // A covered clone may have never subscribed. Its source can still own the only model.

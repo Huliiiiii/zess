@@ -2,7 +2,7 @@ use zess_protocol::{
     TextRange,
     resource::{PageId, ResourceRequest},
     workspace_view::{
-        Axis, DocumentLayer, DocumentPane, DocumentPanes, DocumentView, DocumentViewState,
+        Axis, DocumentLayer, DocumentPane, DocumentPanes, DocumentViewState, Layer, LayerContent,
         WorkspaceView,
     },
 };
@@ -247,15 +247,12 @@ fn detach_is_resent_after_reconnect_and_workspace_save() {
     clippy::too_many_lines,
     reason = "The replayed open and workspace checkpoint share a page identity so the test can verify that the saved layer precedes acknowledgment."
 )]
-fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
+fn a_replayed_page_open_waits_for_the_covered_page_and_its_saved_layer() {
     use zess_plugin::HostRequest;
     use zess_protocol::{
         CommandOutcome,
         resource::{PageDocument, PageSource},
-        workspace_view::{
-            Layer, LayerContent, PanePages,
-            pages::{PagePosition, PageWorkspace},
-        },
+        workspace_view::PagePosition,
     };
 
     let phase = Arc::new(Phase::default());
@@ -284,6 +281,13 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
             event: "edit-layer".into(),
         },
     );
+    registry.register_action(
+        "quit",
+        "Close manager",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "normal", &["q"], "quit");
     registry.binding("global", "normal", &["o"], "files");
     registry.binding("files", "normal", &["e"], "files.edit-layer");
     let bindings = registry.binding_catalog();
@@ -304,62 +308,53 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         context_epoch: 5,
         sequence: 1,
     };
-    let mut saved = WorkspaceView {
-        documents: vec![DocumentView {
-            buffer_id: 7,
-            view_id: 3,
-            state: DocumentViewState {
-                ranges: vec![TextRange { anchor: 0, head: 0 }],
-                primary: 0,
-                mode: "normal".into(),
-                scroll: 0,
-                horizontal_scroll: 0,
-            },
-        }],
-        text_panes: Some(DocumentPanes::new(3, 7)),
-        pages: vec![PanePages {
-            view_id: 3,
-            pages: PageWorkspace {
-                stack: vec![PagePosition {
-                    page_id,
-                    clone_from: None,
-                    source: PageSource {
-                        kind: "files".into(),
-                        argument: serde_json::json!({}),
-                    },
-                    source_buffer: Some(7),
-                    selection: zess_plugin::ItemSelection::default(),
-                    scroll: 0,
-                    horizontal_scroll: 0,
-                    mode: "normal".into(),
-                    filter: None,
-                    files_expanded: None,
-                    inactive_tabs: Vec::new(),
-                    preview: None,
-                }],
-                ..Default::default()
-            },
-        }],
+    let mut panes = DocumentPanes::new(3, 7);
+    panes.allocate_view();
+    let saved = WorkspaceView {
+        text_panes: Some(panes),
+        layer_watermark: 2,
         page_watermarks: vec![page_id],
+        stacks: [(
+            3,
+            vec![
+                Layer {
+                    id: 1,
+                    content: LayerContent::Document {
+                        buffer_id: 7,
+                        position: Some(DocumentViewState {
+                            ranges: vec![TextRange { anchor: 0, head: 0 }],
+                            primary: 0,
+                            mode: "normal".into(),
+                            scroll: 0,
+                            horizontal_scroll: 0,
+                        }),
+                    },
+                },
+                Layer {
+                    id: 2,
+                    content: LayerContent::Page(Box::new(PagePosition {
+                        page_id,
+                        clone_from: None,
+                        source: PageSource {
+                            kind: "files".into(),
+                            argument: serde_json::json!({}),
+                        },
+                        source_buffer: Some(7),
+                        selection: zess_plugin::ItemSelection::default(),
+                        scroll: 0,
+                        horizontal_scroll: 0,
+                        mode: "normal".into(),
+                        filter: None,
+                        files_expanded: None,
+                        inactive_tabs: Vec::new(),
+                        preview: None,
+                    })),
+                },
+            ],
+        )]
+        .into(),
         ..Default::default()
     };
-
-    saved.stacks.insert(
-        3,
-        vec![
-            Layer {
-                id: 1,
-                content: LayerContent::Document {
-                    buffer_id: 7,
-                    position: Some(saved.documents[0].state.clone()),
-                },
-            },
-            Layer {
-                id: 2,
-                content: LayerContent::Page(Box::new(saved.pages[0].pages.stack[0].clone())),
-            },
-        ],
-    );
 
     state.buffers.push(BufferSummary {
         id: 8,
@@ -370,7 +365,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         definition_supported: false,
         diagnostics: None,
     });
-    let result = || ServerMessage::CommandResult {
+    let result = move || ServerMessage::CommandResult {
         request_id: RequestId(1),
         server_instance: ServerInstanceId("server".into()),
         result: OperationResult::Completed {
@@ -394,6 +389,16 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
     };
     let mut restored = saved.clone();
     restored.page_watermarks.push(other_terminal_page);
+    restored.layer_watermark = 3;
+    restored.stacks.get_mut(&3).unwrap().push(Layer {
+        id: 3,
+        content: LayerContent::Manager(zess_protocol::workspace_view::ManagerPosition {
+            target: 3,
+            selection: zess_plugin::ItemSelection::default(),
+            scroll: 0,
+            selecting: false,
+        }),
+    });
     let mut second = ScriptedStream::new(
         phase.clone(),
         vec![
@@ -411,8 +416,8 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
                     result(),
                 ],
             ),
-            (8, vec![ServerMessage::WorkspaceViewSaved]),
-            (11, vec![ServerMessage::Exited]),
+            (11, vec![ServerMessage::WorkspaceViewSaved]),
+            (14, vec![ServerMessage::Exited]),
         ],
         None,
     );
@@ -432,7 +437,15 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
     });
     let time = phase.clone();
     second.reply = Box::new(move |message| match message {
+        ClientMessage::QueryOperation {
+            request_id: RequestId(1),
+            ..
+        } if time.load(Ordering::SeqCst) >= 7 => Some(result()),
         ClientMessage::Document(DocumentRequest::Read { buffer_id: 8 }) => {
+            assert!(
+                time.load(Ordering::SeqCst) >= 7,
+                "the document opened while Files was still covered"
+            );
             let ServerMessage::Document(DocumentEvent::Snapshot(mut snapshot)) =
                 document_contents()
             else {
@@ -447,7 +460,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
             ..
         } => {
             assert!(
-                time.load(Ordering::SeqCst) >= 8,
+                time.load(Ordering::SeqCst) >= 11,
                 "result acknowledged before the workspace view was saved"
             );
             None
@@ -461,6 +474,9 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
             key(KeyCode::Char('o')),
             key(KeyCode::Char('e')),
             None,
+            None,
+            None,
+            key(KeyCode::Char('q')),
             None,
             None,
             None,
@@ -485,9 +501,17 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         request_id: RequestId(1), action: CommandAction::Invoke { name, .. }, ..
     } if name == "files.edit-layer")
     ));
-    assert!(messages(&first_output).iter().any(
-        |message| matches!(message, ClientMessage::SaveWorkspaceView { view } if view == &saved)
-    ));
+    let first_messages = messages(&first_output);
+    assert_eq!(
+        first_messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                ClientMessage::SaveWorkspaceView { view } => Some(view),
+                _ => None,
+            }),
+        Some(&saved)
+    );
     let messages = messages(&second_output);
     let saved_position = messages
         .iter()
@@ -496,15 +520,13 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
                 if view.page_document.is_some_and(|layer| layer.buffer_id == 8) =>
             {
                 assert!(view.page_watermarks.contains(&other_terminal_page));
-                view.documents
-                    .iter()
-                    .find(|document| document.buffer_id == 8)
+                view.page_document_position.as_ref()
             }
             _ => None,
         })
         .expect("the replayed layer was saved with a cursor position");
     assert_eq!(
-        saved_position.state.ranges,
+        saved_position.ranges,
         [TextRange {
             anchor: 11,
             head: 12
@@ -982,17 +1004,24 @@ fn reconnect_preserves_the_latest_cursor_position_after_a_save_confirmation_is_l
     let first_output = first.output.clone();
 
     let saved = WorkspaceView {
-        documents: vec![DocumentView {
-            buffer_id: 7,
-            view_id: 3,
-            state: DocumentViewState {
-                ranges: vec![TextRange { anchor: 1, head: 2 }],
-                primary: 0,
-                mode: "normal".into(),
-                scroll: 0,
-                horizontal_scroll: 0,
-            },
-        }],
+        layer_watermark: 1,
+        stacks: [(
+            3,
+            vec![Layer {
+                id: 1,
+                content: LayerContent::Document {
+                    buffer_id: 7,
+                    position: Some(DocumentViewState {
+                        ranges: vec![TextRange { anchor: 1, head: 2 }],
+                        primary: 0,
+                        mode: "normal".into(),
+                        scroll: 0,
+                        horizontal_scroll: 0,
+                    }),
+                },
+            }],
+        )]
+        .into(),
         text_panes: Some(DocumentPanes::new(3, 7)),
         ..Default::default()
     };
@@ -1049,7 +1078,14 @@ fn reconnect_preserves_the_latest_cursor_position_after_a_save_confirmation_is_l
             .collect::<Vec<_>>()
     };
     let mut original = saved.clone();
-    original.documents[0].state.ranges = vec![TextRange { anchor: 0, head: 1 }];
+    let LayerContent::Document {
+        position: Some(position),
+        ..
+    } = &mut original.stacks.get_mut(&3).unwrap()[0].content
+    else {
+        panic!("expected a document position");
+    };
+    position.ranges = vec![TextRange { anchor: 0, head: 1 }];
     assert_eq!(saved_views(&first_output), [original.clone(), saved]);
     assert_eq!(saved_views(&second_output), [original]);
 }

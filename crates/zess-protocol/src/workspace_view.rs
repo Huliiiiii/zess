@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use zess_plugin::ItemSelection;
@@ -18,13 +18,6 @@ pub struct DocumentViewState {
     pub mode: String,
     pub scroll: usize,
     pub horizontal_scroll: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DocumentView {
-    pub buffer_id: u64,
-    pub view_id: u64,
-    pub state: DocumentViewState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,6 +106,16 @@ pub enum LayerContent {
     },
 }
 
+impl LayerContent {
+    pub const fn document_ids(&self) -> &[u64] {
+        match self {
+            Self::Document { buffer_id, .. } => std::slice::from_ref(buffer_id),
+            Self::ProjectDiff { buffer_ids, .. } => buffer_ids.as_slice(),
+            Self::Page(_) | Self::Manager(_) | Self::GitSidebar { .. } => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: u64,
@@ -130,13 +133,22 @@ pub struct WorkspaceDraft {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PanePages {
     pub view_id: u64,
-    pub pages: pages::PageWorkspace,
+    pub cached: Vec<PagePosition>,
+    pub inactive_tabs: Vec<pages::PageTabPosition>,
+}
+
+impl PanePages {
+    pub fn positions(&self) -> impl Iterator<Item = &PagePosition> {
+        self.cached
+            .iter()
+            .chain(self.inactive_tabs.iter().flat_map(|tab| &tab.stack))
+            .flat_map(PagePosition::positions)
+    }
 }
 
 /// Client positions retained by the running Session for the next attachment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceView {
-    pub documents: Vec<DocumentView>,
     pub text_panes: Option<DocumentPanes>,
     #[serde(
         default,
@@ -144,9 +156,13 @@ pub struct WorkspaceView {
         deserialize_with = "deserialize_id_map"
     )]
     pub stacks: BTreeMap<u64, Vec<Layer>>,
+    /// Highest allocated layer ID, including layers that have been removed.
+    pub layer_watermark: u64,
     pub pages: Vec<PanePages>,
+    pub modified_models: BTreeSet<PageId>,
     pub page_watermarks: Vec<PageId>,
     pub page_document: Option<DocumentLayer>,
+    pub page_document_position: Option<DocumentViewState>,
     pub draft: Option<WorkspaceDraft>,
 }
 
@@ -155,11 +171,7 @@ impl WorkspaceView {
         self.stacks
             .values()
             .flatten()
-            .flat_map(|layer| match &layer.content {
-                LayerContent::Document { buffer_id, .. } => std::slice::from_ref(buffer_id),
-                LayerContent::ProjectDiff { buffer_ids, .. } => buffer_ids.as_slice(),
-                _ => &[],
-            })
+            .flat_map(|layer| layer.content.document_ids())
             .copied()
     }
 

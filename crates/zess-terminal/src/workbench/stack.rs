@@ -100,15 +100,9 @@ impl Workbench {
                 continue;
             };
             for layer in layers {
-                match &layer.content {
-                    LayerContent::Document { buffer_id, .. } => {
-                        documents.insert(*buffer_id);
-                    }
-                    LayerContent::ProjectDiff { buffer_ids, .. } => {
-                        documents.extend(buffer_ids);
-                        documents.extend(self.git_save_targets());
-                    }
-                    _ => {}
+                documents.extend(layer.content.document_ids());
+                if matches!(layer.content, LayerContent::ProjectDiff { .. }) {
+                    documents.extend(self.git_save_targets());
                 }
             }
         }
@@ -241,33 +235,194 @@ impl Workbench {
         }
     }
 
-    pub(super) fn snapshot_stacks(&self) -> Stacks {
-        let mut stacks = self.stack.layers.clone();
-        for (&view, layers) in &mut stacks {
+    pub(super) fn snapshot_stacks(&self, saved: &mut WorkspaceView) {
+        saved.stacks.clone_from(&self.stack.layers);
+        for pane in saved.text_panes.iter().flat_map(DocumentPanes::panes) {
+            let view = pane.view_id;
+            saved.stacks.entry(view).or_insert_with(|| {
+                let buffer_id = self
+                    .page_document
+                    .filter(|layer| layer.previous.view_id == view)
+                    .map_or(pane.buffer_id, |layer| layer.previous.buffer_id);
+                saved.layer_watermark += 1;
+                vec![Layer {
+                    id: saved.layer_watermark,
+                    content: LayerContent::Document {
+                        buffer_id,
+                        position: None,
+                    },
+                }]
+            });
+        }
+
+        for (&view, layers) in &mut saved.stacks {
             self.capture_layers(view, layers);
         }
-        stacks
-    }
-    pub(super) fn restore_stacks(&mut self, stacks: &Stacks) {
-        self.stack.layers.clone_from(stacks);
-        self.stack.next_id = self
-            .stack
-            .next_id
-            .max(stacks.values().flatten().map(|l| l.id).max().unwrap_or(0));
-        self.stack.managers.clear();
-        for layers in stacks.values() {
-            if let Some(Layer {
-                id,
-                content: LayerContent::Manager(position),
-                ..
-            }) = layers.last()
+
+        let active = self.active_pane().map_or(0, |pane| pane.view_id);
+        for (&view_id, pages) in self.other_pages.iter().chain([(&active, &self.pages)]) {
+            let workspace = pages.snapshot();
+            saved.modified_models.extend(workspace.modified_models);
+            if !workspace.cached.is_empty() || !workspace.inactive_tabs.is_empty() {
+                saved.pages.push(PanePages {
+                    view_id,
+                    cached: workspace.cached,
+                    inactive_tabs: workspace.inactive_tabs,
+                });
+            }
+
+            if pages.navigated()
+                && let Some(layers) = saved.stacks.get_mut(&view_id)
             {
-                self.stack
-                    .managers
-                    .insert(*id, Manager::restore(position.clone()));
+                layers.retain(|layer| match &layer.content {
+                    LayerContent::Page(page) => {
+                        workspace.stack.iter().any(|p| p.page_id == page.page_id)
+                    }
+                    _ => true,
+                });
+            }
+            for page in workspace.stack {
+                let layers = saved.stacks.entry(view_id).or_default();
+                if let Some(layer) = layers.iter_mut().find(|layer| {
+                    matches!(&layer.content, LayerContent::Page(previous) if previous.page_id == page.page_id)
+                }) {
+                    layer.content = LayerContent::Page(Box::new(page));
+                } else {
+                    saved.layer_watermark += 1;
+                    layers.push(Layer { id: saved.layer_watermark, content: LayerContent::Page(Box::new(page)) });
+                }
+            }
+        }
+        saved.pages.sort_unstable_by_key(|pane| pane.view_id);
+    }
+
+    pub(super) fn restore_stacks(&mut self, saved: &WorkspaceView, state: &SessionSnapshot) {
+        for (_, key) in std::mem::take(&mut self.stack.hidden) {
+            self.documents.remove_view(key);
+            self.positions.retain(|(_, view), _| *view != key);
+        }
+        self.stack.undo.clear();
+        self.stack.mounted.clear();
+        self.stack.managers.clear();
+        self.stack.next_id = self.stack.next_id.max(saved.layer_watermark);
+        self.stack.layers.clone_from(&saved.stacks);
+        let mut diffs = BTreeSet::new();
+        for layers in self.stack.layers.values_mut() {
+            layers.retain(|layer| {
+                self.stack.next_id = self.stack.next_id.max(layer.id);
+                match &layer.content {
+                    LayerContent::Document { buffer_id, .. } => is_document(state, *buffer_id),
+                    LayerContent::ProjectDiff { .. } => {
+                        diffs.insert(layer.id);
+                        true
+                    }
+                    _ => true,
+                }
+            });
+        }
+
+        if let Some(panes) = saved.text_panes.clone() {
+            self.restore_panes(panes, saved, state);
+        }
+
+        for buffer_id in saved.stack_documents().filter(|&id| is_document(state, id)) {
+            self.documents.open(buffer_id);
+        }
+        for (&view, layers) in &mut self.stack.layers {
+            let top = layers.last().map(|layer| layer.id);
+            for layer in layers {
+                match &mut layer.content {
+                    LayerContent::Document {
+                        buffer_id,
+                        position,
+                    } => {
+                        let key = if Some(layer.id) == top {
+                            self.stack.mounted.insert(view, (layer.id, *buffer_id));
+                            view
+                        } else {
+                            let Some(panes) = &mut self.panes else {
+                                continue;
+                            };
+                            let key = panes.allocate_view();
+                            self.stack.hidden.insert(layer.id, key);
+                            key
+                        };
+                        if let Some(position) = position {
+                            self.positions.insert((*buffer_id, key), position.clone());
+                        }
+                    }
+                    LayerContent::Manager(position) => {
+                        self.stack
+                            .managers
+                            .insert(layer.id, Manager::restore(position.clone()));
+                    }
+                    LayerContent::GitSidebar { target, .. } => {
+                        *target = target.filter(|id| diffs.contains(id));
+                    }
+                    _ => {}
+                }
             }
         }
     }
+
+    fn restore_panes(
+        &mut self,
+        mut panes: DocumentPanes,
+        saved: &WorkspaceView,
+        state: &SessionSnapshot,
+    ) {
+        for pane in panes.panes() {
+            let view = pane.view_id;
+            let layers = self.stack.layers.get(&view);
+            let temporary = self
+                .page_document
+                .is_some_and(|layer| layer.previous.view_id == view);
+            if layers.is_some_and(Vec::is_empty) && !temporary {
+                self.stack.layers.remove(&view);
+                if panes.close(view) {
+                    continue;
+                }
+            }
+            let buffer = self.stack.layers.get(&view).and_then(|layers| {
+                layers.iter().rev().find_map(|layer| match &layer.content {
+                    LayerContent::Document { buffer_id, .. } => Some(*buffer_id),
+                    _ => None,
+                })
+            });
+            let previous = saved
+                .page_document
+                .filter(|layer| layer.previous.view_id == view)
+                .map_or(pane.buffer_id, |layer| layer.previous.buffer_id);
+            let binding = if temporary {
+                pane.buffer_id
+            } else {
+                buffer.unwrap_or(previous)
+            };
+            if is_document(state, binding) {
+                panes.set_buffer(view, binding);
+            } else if let Some(current) =
+                state.workspace.current.filter(|&id| is_document(state, id))
+            {
+                panes.set_buffer(view, current);
+            }
+        }
+        let restored = panes.panes();
+        if restored
+            .iter()
+            .all(|pane| is_document(state, pane.buffer_id))
+        {
+            let previous = self.panes.replace(panes);
+            for pane in previous.iter().flat_map(DocumentPanes::panes) {
+                if !restored.iter().any(|other| other.view_id == pane.view_id) {
+                    self.remove_pane_view(pane.view_id);
+                }
+            }
+            for pane in restored {
+                self.documents.open(pane.buffer_id);
+            }
+        }
+    }
+
     pub(super) fn visit_document(&mut self, view: u64, buffer_id: u64) {
         if let Some(pane) = self
             .panes

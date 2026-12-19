@@ -9,7 +9,7 @@ use zess_plugin::{
 use zess_protocol::{
     ClientMessage,
     resource::{PageInput, PageMetadata, ResourceEvent, ResourceRequest},
-    workspace_view::pages::PagePosition,
+    workspace_view::{LayerContent, pages::PagePosition},
 };
 use zess_ui::{Display, DisplayRow};
 
@@ -134,14 +134,12 @@ impl Terminal {
     }
 
     fn page(&self, view_id: u64) -> PagePosition {
-        let pane = self
-            .workbench
-            .workspace_view(&self.state)
-            .pages
-            .into_iter()
-            .find(|pane| pane.view_id == view_id)
-            .unwrap();
-        pane.pages.stack.into_iter().last().unwrap()
+        let mut saved = self.workbench.workspace_view(&self.state);
+        let layer = saved.stacks.remove(&view_id).unwrap().pop().unwrap();
+        let LayerContent::Page(page) = layer.content else {
+            panic!("expected a visible page");
+        };
+        *page
     }
 
     fn active_page(&self) -> PagePosition {

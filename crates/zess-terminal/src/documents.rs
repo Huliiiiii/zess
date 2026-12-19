@@ -17,7 +17,7 @@ use zess_protocol::{
         DocumentEvent, DocumentHistoryAction, DocumentRequest, DocumentSnapshot, DocumentStream,
     },
     resource::DocumentStage,
-    workspace_view::{DocumentPane, DocumentView, DocumentViewState},
+    workspace_view::{DocumentPane, DocumentViewState},
 };
 use zess_text::{
     DocumentStep, InsertHistory, Registers, RenderResult, TextBuffer, TextCommand, TextEffect,
@@ -1395,23 +1395,5 @@ impl Documents {
 
     pub(crate) fn view_state(&self, buffer: u64, view: u64) -> Option<DocumentViewState> {
         Some(self.view(buffer, view)?.workspace_state())
-    }
-
-    pub(crate) fn view_states(&self, live_views: &[u64]) -> Vec<DocumentView> {
-        let mut states = Vec::new();
-        for (&buffer_id, doc) in &self.copies {
-            for &view_id in &doc.views {
-                if live_views.contains(&view_id)
-                    && let Some(state) = self.view_state(buffer_id, view_id)
-                {
-                    states.push(DocumentView {
-                        buffer_id,
-                        view_id,
-                        state,
-                    });
-                }
-            }
-        }
-        states
     }
 }
