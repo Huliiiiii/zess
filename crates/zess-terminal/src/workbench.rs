@@ -2206,10 +2206,6 @@ impl Workbench {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The dispatch resolves layer, page, and comparison commands before routing native actions using the focused pane and document."
-    )]
     fn native(
         &mut self,
         name: &str,
@@ -2217,9 +2213,31 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
-        if self.stack_command(name, &argument, state, effects)? {
+        let arg = match &argument["argument"] {
+            Value::String(value) => Some(value.as_str()),
+            Value::Null => None,
+            _ if self.active_manager().is_some() || name.starts_with("stack.") => {
+                anyhow::bail!("expected a string command argument")
+            }
+            _ => None,
+        };
+        if self.stack_command(name, arg, state, effects)? {
             return Ok(());
         }
+        self.native_action(name, argument, state, effects)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The dispatch resolves layer, page, and comparison commands before routing native actions using the focused pane and document."
+    )]
+    fn native_action(
+        &mut self,
+        name: &str,
+        argument: Value,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<()> {
         if name == "git" {
             if argument["argument"]
                 .as_str()
@@ -2586,22 +2604,20 @@ impl Workbench {
 
     fn command(
         &mut self,
-        name: String,
-        argument: Value,
+        mut call: zess_plugin::CommandInvocation,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
-        let name = if name == "git.files.toggle-layout" && self.git_sidebar_focused() {
-            "git.sidebar.toggle-layout".into()
-        } else {
-            name
-        };
+        if call.name == "git.files.toggle-layout" && self.git_sidebar_focused() {
+            call.name = "git.sidebar.toggle-layout".into();
+        }
+        let name = &call.name;
         let catalog = self
             .editor
             .catalog()
             .with_context(|| format!("unknown command: {name}"))?;
         let binding = catalog
-            .implementation(&name)
+            .implementation(name)
             .cloned()
             .with_context(|| format!("unknown command: {name}"))?;
         if matches!(binding, BindingCommand::OpenOutline)
@@ -2618,7 +2634,7 @@ impl Workbench {
             && let Some(buffer) = self.client_outline_source(state)
         {
             self.pages.set_source_buffer(Some(buffer));
-            self.pages.open(OUTLINE, argument);
+            self.pages.open(OUTLINE, call.script_argument());
             self.pages.poll_outline(&mut self.documents);
             return Ok(());
         }
@@ -2629,9 +2645,9 @@ impl Workbench {
             _ => None,
         };
         let git_tree = if self.git_sidebar_focused() {
-            self.git.as_mut().unwrap().pages.git_tree_command(&name)
+            self.git.as_mut().unwrap().pages.git_tree_command(name)
         } else {
-            self.pages.git_tree_command(&name)
+            self.pages.git_tree_command(name)
         };
         if git_tree {
             if self.git_sidebar_focused() {
@@ -2647,13 +2663,18 @@ impl Workbench {
             _ => self.pages.take_register(),
         };
         match binding {
-            BindingCommand::Native => self.native(&name, argument, state, effects),
+            BindingCommand::Native => {
+                if self.stack_command(name, call.argument.as_deref(), state, effects)? {
+                    return Ok(());
+                }
+                self.native_action(name, call.script_argument(), state, effects)
+            }
             BindingCommand::Request(HostRequest::Action {
                 name,
                 argument: registered,
             }) => {
                 let argument = if registered.is_null() {
-                    argument
+                    call.script_argument()
                 } else {
                     registered
                 };
@@ -2684,8 +2705,8 @@ impl Workbench {
                 }
                 effects.push(Effect::Command(CommandAction::Invoke {
                     target,
-                    name,
-                    argument,
+                    argument: call.script_argument(),
+                    name: call.name,
                 }));
                 Ok(())
             }
@@ -2734,7 +2755,7 @@ impl Workbench {
         let command_prompt_active = self.editor.command_prompt_active();
         if command_prompt_was_active
             && !command_prompt_active
-            && !matches!(&input, Ok(ClientInput::Command { .. }))
+            && !matches!(&input, Ok(ClientInput::Command(_)))
         {
             self.cancel_active_command(state);
         }
@@ -2749,8 +2770,8 @@ impl Workbench {
             }
             ClientInput::Consumed | ClientInput::CancelledKeySequence => {}
             ClientInput::Prompt(event) => self.notify_prompt(event, state, &mut effects),
-            ClientInput::Command { name, argument } => {
-                self.command(name, argument, state, &mut effects)?;
+            ClientInput::Command(call) => {
+                self.command(call, state, &mut effects)?;
             }
             ClientInput::Unbound => {
                 if self
@@ -2941,7 +2962,14 @@ impl Workbench {
             name,
         )?;
         let id = command.id.clone();
-        self.command(id, json!({}), state, effects)
+        self.command(
+            zess_plugin::CommandInvocation {
+                name: id,
+                argument: None,
+            },
+            state,
+            effects,
+        )
     }
 
     fn apply_mouse(

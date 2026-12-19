@@ -4,6 +4,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::{HostRequest, IdentityRegistry, KeyScopeId};
 
+pub struct CommandInvocation<T = String> {
+    pub name: T,
+    pub argument: Option<T>,
+}
+
+impl CommandInvocation<&str> {
+    pub fn into_owned(self) -> CommandInvocation {
+        CommandInvocation {
+            name: self.name.to_owned(),
+            argument: self.argument.map(str::to_owned),
+        }
+    }
+}
+
+impl<T: AsRef<str>> CommandInvocation<T> {
+    pub fn script_argument(&self) -> serde_json::Value {
+        match &self.argument {
+            Some(argument) => serde_json::json!({ "argument": argument.as_ref() }),
+            None => serde_json::json!({}),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CommandSurface {
     #[default]
@@ -49,6 +72,8 @@ pub struct CommandInfo {
     pub scope: CommandScope,
     #[serde(skip)]
     focused_scopes: Vec<KeyScopeId>,
+    #[serde(skip)]
+    pub(super) native: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) argument_completions: Vec<String>,
 }
@@ -136,9 +161,17 @@ pub struct CommandCatalog {
 }
 
 impl CommandCatalog {
-    pub(super) fn bind_scopes(&mut self, identities: &IdentityRegistry) {
+    pub(super) fn bind(
+        &mut self,
+        identities: &IdentityRegistry,
+        implementations: &BTreeMap<String, crate::BindingCommand>,
+    ) {
         for command in self.commands.values_mut() {
             command.bind_scopes(identities);
+            command.native = matches!(
+                implementations.get(&command.id),
+                Some(crate::BindingCommand::Native)
+            );
         }
     }
 
@@ -181,6 +214,7 @@ impl CommandCatalog {
         id: &str,
         description: &str,
         scope: CommandScope,
+        native: bool,
         identities: &IdentityRegistry,
     ) {
         let mut command = CommandInfo {
@@ -189,6 +223,7 @@ impl CommandCatalog {
             command_line: None,
             scope,
             focused_scopes: Vec::new(),
+            native,
             argument_completions: Vec::new(),
         };
         command.bind_scopes(identities);

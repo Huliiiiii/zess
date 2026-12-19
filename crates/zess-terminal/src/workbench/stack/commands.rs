@@ -2,13 +2,10 @@ use super::*;
 
 impl Workbench {
     fn open_manager(&mut self, view: u64) -> Result<()> {
-        let placement = self
-            .editor
-            .catalog()
-            .and_then(|c| c.status.view_options.get("stack-manager"))
-            .and_then(|options| options["placement"].as_str())
-            .and_then(direction);
-        let host = placement.map_or(view, |side| self.split_stack(view, side));
+        let host = match self.editor.manager_placement() {
+            zess_plugin::Placement::Current => view,
+            zess_plugin::Placement::Split(side) => self.split_stack(view, side),
+        };
         self.stack
             .push(host, LayerContent::Manager(Manager::new(view).position));
         self.project_stacks()
@@ -274,7 +271,7 @@ impl Workbench {
     pub(in crate::workbench) fn stack_command(
         &mut self,
         name: &str,
-        argument: &Value,
+        argument: Option<&str>,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
@@ -305,7 +302,7 @@ impl Workbench {
             self.open_manager(host)?;
             return Ok(true);
         }
-        let arg = argument["argument"].as_str().unwrap_or("");
+        let arg = argument.unwrap_or_default();
         if closing || name == "write" {
             return self.write_or_close_layer(host, name, arg, state, effects);
         }

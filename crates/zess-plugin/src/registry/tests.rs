@@ -82,6 +82,49 @@ fn default_yank_register_requires_one_writable_character() {
 }
 
 #[test]
+fn invalid_layout_options_are_rejected_at_startup_and_on_view_updates() {
+    for (kind, options) in [
+        ("stack-manager", serde_json::json!({"placement": "above"})),
+        ("git", serde_json::json!({"sidebar-side": "current"})),
+        ("git", serde_json::json!({"split-direction": 1})),
+    ] {
+        let mut registry = Registry::<()>::default();
+        assert!(
+            registry
+                .validate_view_options_value(Some(kind), &options)
+                .is_err()
+        );
+        registry.set_view_options(kind, options);
+        assert!(registry.validate_view_options().is_err());
+    }
+}
+
+#[test]
+fn binding_validation_follows_the_native_command_behind_an_alias() {
+    for (id, argument) in [
+        ("delete", "before"),
+        ("stack.move-to", "0"),
+        ("stack.force-remove", "all"),
+    ] {
+        let mut registry = Registry::default();
+        let scope = crate::CommandScope::focused(&["stack-manager"]);
+        registry.register_command(id, id, scope.clone(), CommandImplementation::Native);
+        registry.register_command_alias("custom", id);
+        registry.keymap.map_with_argument(
+            "stack-manager",
+            "normal",
+            vec!["x".into()],
+            Some("custom".into()),
+            Some(argument.into()),
+        );
+        assert!(registry.validate_bindings().is_err());
+
+        registry.register_command(id, id, scope, CommandImplementation::External(()));
+        registry.validate_bindings().unwrap();
+    }
+}
+
+#[test]
 fn aliases_follow_command_replacement_and_reassignment() {
     let mut registry = Registry::default();
     registry.register_command_alias("open", "files");

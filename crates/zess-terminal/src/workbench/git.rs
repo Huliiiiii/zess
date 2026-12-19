@@ -1324,7 +1324,14 @@ impl Workbench {
             "git-sidebar.open" => {
                 if let Some(git) = &mut self.git {
                     if git.pages.git_sidebar_directory_selected() {
-                        self.command("git.sidebar.right".into(), Value::Null, state, effects)?;
+                        self.command(
+                            zess_plugin::CommandInvocation {
+                                name: "git.sidebar.right".into(),
+                                argument: None,
+                            },
+                            state,
+                            effects,
+                        )?;
                     } else {
                         self.reveal_git_target(true, state)?;
                         self.jump_git_project(state)?;

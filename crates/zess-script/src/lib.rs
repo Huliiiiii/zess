@@ -884,19 +884,11 @@ impl ScriptRuntime {
         mode: ModeId,
         keys: &[String],
     ) -> KeyResolution {
-        self.with_keymap(|keymap| match keymap.resolve_ids(scopes, mode, keys) {
-            KeyResolution::Command(command) => KeyResolution::Command(command.to_owned()),
-            KeyResolution::Prefix => KeyResolution::Prefix,
-            KeyResolution::Unbound => KeyResolution::Unbound,
-        })
+        self.with_keymap(|keymap| keymap.resolve_ids(scopes, mode, keys).map(str::to_owned))
     }
 
     pub fn resolve_keys(&self, scopes: &[&str], mode: &str, keys: &[String]) -> KeyResolution {
-        self.with_keymap(|keymap| match keymap.resolve(scopes, mode, keys) {
-            KeyResolution::Command(command) => KeyResolution::Command(command.to_owned()),
-            KeyResolution::Prefix => KeyResolution::Prefix,
-            KeyResolution::Unbound => KeyResolution::Unbound,
-        })
+        self.with_keymap(|keymap| keymap.resolve(scopes, mode, keys).map(str::to_owned))
     }
 
     pub fn advance_key(
@@ -906,11 +898,7 @@ impl ScriptRuntime {
         mode: &str,
         key: &str,
     ) -> KeyResolution {
-        self.with_keymap(|keymap| match keymap.advance(state, scopes, mode, key) {
-            KeyResolution::Command(command) => KeyResolution::Command(command.to_owned()),
-            KeyResolution::Prefix => KeyResolution::Prefix,
-            KeyResolution::Unbound => KeyResolution::Unbound,
-        })
+        self.with_keymap(|keymap| keymap.advance(state, scopes, mode, key).map(str::to_owned))
     }
 
     pub fn validate_bindings(&self) -> Result<()> {

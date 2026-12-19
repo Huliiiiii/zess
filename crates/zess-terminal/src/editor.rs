@@ -4,7 +4,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_filter::{Query, QueryKind};
@@ -12,7 +11,9 @@ use zess_plugin::command_menu::{
     CommandGrid, Completion, CompletionDirection, binding_entries, command_prompt_selection,
     complete_command, render_key_hints,
 };
-use zess_plugin::{IdentityRegistry, KeyScopeId, ModeId};
+use zess_plugin::{
+    CommandInvocation, GitLayoutOptions, IdentityRegistry, KeyScopeId, ModeId, Placement,
+};
 use zess_protocol::bindings::{
     BindingCatalog, BindingCommand, CommandContext, CommandInfo, CommandSurface, HostRequest,
     KeyResolution, KeyState, Keymap,
@@ -41,7 +42,7 @@ pub(super) enum ClientInput {
     CancelledKeySequence,
     Unbound,
     Prompt(PromptEvent),
-    Command { name: String, argument: Value },
+    Command(CommandInvocation),
 }
 
 #[derive(Default)]
@@ -302,10 +303,13 @@ impl Prompt {
             Some(command) => command,
             None => self.resolve_command_line(catalog, name)?,
         };
-        Ok(ClientInput::Command {
-            name: command.id.clone(),
-            argument: json!({ "argument": argument.trim() }),
-        })
+        Ok(ClientInput::Command(
+            CommandInvocation {
+                name: command.id.as_str(),
+                argument: Some(argument.trim()),
+            }
+            .into_owned(),
+        ))
     }
 
     fn render(&self, catalog: &BindingCatalog, frame: &mut Frame) {
@@ -353,6 +357,8 @@ impl Prompt {
 }
 
 struct Bindings {
+    manager_placement: Placement,
+    git_options: GitLayoutOptions,
     catalog: BindingCatalog,
     keymap: Keymap,
 }
@@ -467,12 +473,42 @@ impl ClientEditor {
         if let Some(help) = &mut self.help {
             help.page.refresh(&catalog, &keymap);
         }
-        self.bindings = Some(Bindings { catalog, keymap });
+        let options = &catalog.status.view_options;
+        let manager_placement = options
+            .get("stack-manager")
+            .map(Placement::parse)
+            .transpose()
+            .expect("the session validates Stack Manager placement before publishing bindings")
+            .unwrap_or_default();
+        let git_options = options
+            .get("git")
+            .map(GitLayoutOptions::parse)
+            .transpose()
+            .expect("the session validates Git layout options before publishing bindings")
+            .unwrap_or_default();
+        self.bindings = Some(Bindings {
+            catalog,
+            keymap,
+            manager_placement,
+            git_options,
+        });
         self.prefix.clear();
         self.matching = KeyState::default();
         if let Some(prompt) = &mut self.prompt {
             prompt.completion = None;
         }
+    }
+
+    pub(super) fn manager_placement(&self) -> Placement {
+        self.bindings
+            .as_ref()
+            .map_or_default(|bindings| bindings.manager_placement)
+    }
+
+    pub(super) fn git_options(&self) -> GitLayoutOptions {
+        self.bindings
+            .as_ref()
+            .map_or_default(|bindings| bindings.git_options)
     }
 
     pub(super) fn catalog(&self) -> Option<&BindingCatalog> {
@@ -483,7 +519,9 @@ impl ClientEditor {
         if self.prompt_active() || self.help_focused() || !self.prefix.is_empty() {
             return None;
         }
-        let Bindings { catalog, keymap } = self.bindings.as_ref()?;
+        let Bindings {
+            catalog, keymap, ..
+        } = self.bindings.as_ref()?;
         let context_for_command = CommandContext {
             surface: self.surface,
             scopes: context.scopes,
@@ -798,15 +836,20 @@ impl ClientEditor {
             },
             command,
         )?;
-        let name = action.id.clone();
-        self.dispatch(name, binding.command_argument(), context, width, height)
+        let invocation = CommandInvocation {
+            name: action.id.as_str(),
+            argument: binding.argument,
+        };
+        self.dispatch(invocation.into_owned(), context, width, height)
     }
 
     fn open_help(&mut self, context: &KeyContext<'_>) {
         if self.help.is_some() {
             return;
         }
-        let Bindings { catalog, keymap } = self
+        let Bindings {
+            catalog, keymap, ..
+        } = self
             .bindings
             .as_ref()
             .expect("Help can only open from an installed binding catalog");
@@ -843,15 +886,14 @@ impl ClientEditor {
 
     fn dispatch(
         &mut self,
-        name: String,
-        argument: Value,
+        invocation: CommandInvocation,
         context: KeyContext<'_>,
         width: u16,
         height: u16,
     ) -> Result<ClientInput> {
         let catalog = &self.bindings.as_ref().unwrap().catalog;
-        let native = match catalog.implementation(&name) {
-            Some(BindingCommand::Native) => Some(name.as_str()),
+        let native = match catalog.implementation(&invocation.name) {
+            Some(BindingCommand::Native) => Some(invocation.name.as_str()),
             Some(BindingCommand::Request(HostRequest::Action { name, .. })) => Some(name.as_str()),
             _ => None,
         };
@@ -905,9 +947,7 @@ impl ClientEditor {
             Some("prompt.cancel") if self.prompt.is_some() => self.prompt = None,
             Some("prompt.submit") if self.prompt.is_some() => {
                 return match self.prompt.take().unwrap().submit(catalog, width, height)? {
-                    ClientInput::Command { name, argument } => {
-                        self.dispatch(name, argument, context, width, height)
-                    }
+                    ClientInput::Command(command) => self.dispatch(command, context, width, height),
                     input => Ok(input),
                 };
             }
@@ -919,7 +959,7 @@ impl ClientEditor {
             {
                 return Ok(self.prompt_event(PromptEvent::Changed));
             }
-            _ => return Ok(ClientInput::Command { name, argument }),
+            _ => return Ok(ClientInput::Command(invocation)),
         }
         Ok(ClientInput::Consumed)
     }
@@ -958,7 +998,10 @@ impl ClientEditor {
     }
 
     pub(super) fn render(&self, frame: &mut Frame, context: &KeyContext<'_>) {
-        let Some(Bindings { catalog, keymap }) = &self.bindings else {
+        let Some(Bindings {
+            catalog, keymap, ..
+        }) = &self.bindings
+        else {
             return;
         };
         if let Some(help) = &self.help {

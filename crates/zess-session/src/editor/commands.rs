@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::{CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion};
+use zess_plugin::{CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, StackCommand};
 use zess_text::{DiagnosticDirection, SourceCopyCommand};
 
 macro_rules! native_commands {
@@ -62,21 +62,6 @@ native_commands!(EditorCommand, EDITOR_COMMANDS, {
     FocusUp => ("focus-up", "Focus up"),
     FocusDown => ("focus-down", "Focus down"),
     FocusNext => ("focus-next", "Focus next window"),
-});
-
-native_commands!(StackCommand, STACK_COMMANDS, {
-    OpenManager => ("stack.open-manager", "Open the Stack Manager"),
-    SaveAndRemove => ("stack.save-and-remove", "Save and remove selected layers"),
-    ForceRemove => ("stack.force-remove", "Remove selected layers without saving"),
-    MoveTo => ("stack.move-to", "Move selected layers to a row"),
-    MoveLeft => ("stack.move-left", "Move layers to the pane on the left"),
-    MoveRight => ("stack.move-right", "Move layers to the pane on the right"),
-    MoveUp => ("stack.move-up", "Move layers to the pane above"),
-    MoveDown => ("stack.move-down", "Move layers to the pane below"),
-    SplitLeft => ("stack.split-left", "Move layers into a new pane on the left"),
-    SplitRight => ("stack.split-right", "Move layers into a new pane on the right"),
-    SplitUp => ("stack.split-up", "Move layers into a new pane above"),
-    SplitDown => ("stack.split-down", "Move layers into a new pane below"),
 });
 
 native_commands!(DataCommand, DATA_COMMANDS, {
@@ -161,8 +146,8 @@ const COUNT_COMMANDS: &[(u8, &str, &str)] = &[
 pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
     EDITOR_COMMANDS
         .iter()
-        .chain(STACK_COMMANDS)
         .copied()
+        .chain(StackCommand::action_infos())
         .filter(|(id, _)| {
             !matches!(
                 *id,
@@ -192,13 +177,17 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
 pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
     EDITOR_COMMANDS
         .iter()
-        .chain(STACK_COMMANDS)
-        .chain(DATA_COMMANDS)
-        .chain(HELP_COMMANDS)
-        .chain(PREVIEW_COMMANDS)
-        .chain(PROMPT_COMMANDS)
-        .chain(TEXT_COMMANDS)
         .copied()
+        .chain(StackCommand::action_infos())
+        .chain(
+            DATA_COMMANDS
+                .iter()
+                .chain(HELP_COMMANDS)
+                .chain(PREVIEW_COMMANDS)
+                .chain(PROMPT_COMMANDS)
+                .chain(TEXT_COMMANDS)
+                .copied(),
+        )
         .chain(DiffSelectionCommand::action_infos())
         .chain(SourceCopyCommand::ALL.map(|command| (command.command(), command.description())))
         .chain(
@@ -215,7 +204,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
 #[derive(Clone, Copy)]
 pub(super) enum NativeAction {
     Text(TextCommand),
-    Stack(StackCommand),
+    Stack,
     Prompt(PromptCommand),
     Data(DataCommand),
     Help(HelpCommand),
@@ -239,8 +228,8 @@ impl NativeAction {
         if let Some(command) = PromptCommand::parse(name) {
             return Ok(Self::Prompt(command));
         }
-        if let Some(command) = StackCommand::parse(name) {
-            return Ok(Self::Stack(command));
+        if StackCommand::action_infos().any(|(id, _)| id == name) {
+            return Ok(Self::Stack);
         }
         if let Some(command) = DataCommand::parse(name) {
             return Ok(Self::Data(command));
@@ -292,9 +281,14 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             | EditorCommand::StopSession
             | EditorCommand::RestartSession,
         ) => &["session-manager"][..],
-        NativeAction::Stack(
-            StackCommand::SaveAndRemove | StackCommand::ForceRemove | StackCommand::MoveTo,
-        ) => &["stack-manager"],
+        NativeAction::Stack
+            if matches!(
+                id,
+                "stack.save-and-remove" | "stack.force-remove" | "stack.move-to" | "data.select"
+            ) =>
+        {
+            &["stack-manager"]
+        }
         NativeAction::Text(command) if stack_edit_command(command) => &["text", "stack-manager"],
         NativeAction::Editor(EditorCommand::CloseWorkspaceSearch) => &["workspace-search"],
         NativeAction::Editor(
@@ -323,7 +317,7 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             | EditorCommand::KeySequenceCancel,
         )
         | NativeAction::Prompt(_) => &["global"],
-        NativeAction::Stack(_) | NativeAction::Editor(_) => return CommandScope::Workspace,
+        NativeAction::Stack | NativeAction::Editor(_) => return CommandScope::Workspace,
         NativeAction::Help(_) => &["help"],
         NativeAction::Data(DataCommand::Filter) => &[zess_protocol::FILTER_LIST_KEY_SCOPE],
         NativeAction::Data(DataCommand::MoveDown | DataCommand::MoveUp) => &["data", "files.find"],
@@ -398,7 +392,7 @@ impl Session {
         argument: &Value,
     ) -> Result<()> {
         match action {
-            NativeAction::Stack(_) => bail!("stack commands require a terminal client"),
+            NativeAction::Stack => bail!("stack commands require a terminal client"),
             NativeAction::Text(command) => self.text_command(origin, command),
             NativeAction::Prompt(command) => {
                 anyhow::ensure!(

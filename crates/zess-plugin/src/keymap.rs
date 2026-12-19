@@ -18,19 +18,20 @@ pub struct ResolvedBinding<'a> {
     pub scope: KeyScopeId,
 }
 
-impl ResolvedBinding<'_> {
-    pub fn command_argument(&self) -> serde_json::Value {
-        match self.argument {
-            Some(argument) => serde_json::json!({ "argument": argument }),
-            None => serde_json::json!({}),
-        }
-    }
-}
-
 pub enum KeyResolution<C = String> {
     Command(C),
     Prefix,
     Unbound,
+}
+
+impl<C> KeyResolution<C> {
+    pub fn map<T>(self, f: impl FnOnce(C) -> T) -> KeyResolution<T> {
+        match self {
+            Self::Command(command) => KeyResolution::Command(f(command)),
+            Self::Prefix => KeyResolution::Prefix,
+            Self::Unbound => KeyResolution::Unbound,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -334,11 +335,8 @@ impl Keymap {
         mode: ModeId,
         key: &str,
     ) -> KeyResolution<&'a str> {
-        match self.advance_binding_ids(state, scopes, mode, key) {
-            KeyResolution::Command(binding) => KeyResolution::Command(binding.command),
-            KeyResolution::Prefix => KeyResolution::Prefix,
-            KeyResolution::Unbound => KeyResolution::Unbound,
-        }
+        self.advance_binding_ids(state, scopes, mode, key)
+            .map(|binding| binding.command)
     }
 
     pub fn advance_binding_ids<'a>(

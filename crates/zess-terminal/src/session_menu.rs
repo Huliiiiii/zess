@@ -615,7 +615,7 @@ impl SessionManagerLayer {
                     height,
                 )?;
                 match input {
-                    ClientInput::Command { name, .. } => return self.command(&name, typed),
+                    ClientInput::Command(command) => return self.command(&command.name, typed),
                     ClientInput::Prompt(event) => return self.prompt_event(event),
                     ClientInput::CancelledKeySequence => self.count = CommandCount::default(),
                     _ => {}

@@ -16,10 +16,11 @@ use zess_plugin::command_menu::{
     Completion, CompletionDirection, command_prompt_selection, complete_command,
 };
 use zess_plugin::{
-    BufferId, CommandCount, FileSnapshot, HostRequest, IdentityRegistry, ItemNavigation,
-    ItemSelection, ItemSelectionSource, KeyScopeId, KeyState, ModeId, Navigation, PluginContext,
-    PluginInput, PreviewArea as Rect, PreviewContent, PreviewLayout, PreviewPane, QueryChanges,
-    QueryWatch, SelectionChange, SnapshotId, SnapshotPresentation, TextContext, ViewId,
+    BufferId, CommandCount, CommandInvocation, FileSnapshot, HostRequest, IdentityRegistry,
+    ItemNavigation, ItemSelection, ItemSelectionSource, KeyScopeId, KeyState, ModeId, Navigation,
+    PluginContext, PluginInput, PreviewArea as Rect, PreviewContent, PreviewLayout, PreviewPane,
+    QueryChanges, QueryWatch, SelectionChange, SnapshotId, SnapshotPresentation, TextContext,
+    ViewId,
 };
 use zess_plugins::builtin::BuiltinPlugins;
 use zess_protocol::{
@@ -280,7 +281,7 @@ impl KeySequence {
         scopes: &[KeyScopeId],
         mode: ModeId,
         key: &str,
-    ) -> (KeyResolution<(String, Value)>, Self) {
+    ) -> (KeyResolution<CommandInvocation>, Self) {
         let previous = std::mem::take(self);
         let mut matching = match &previous {
             Self::Idle => KeyState::default(),
@@ -288,13 +289,15 @@ impl KeySequence {
         };
         let context = matching.clone();
         let resolution = runtime.with_keymap(|keymap| {
-            match keymap.advance_binding_ids(&mut matching, scopes, mode, key) {
-                KeyResolution::Command(binding) => {
-                    KeyResolution::Command((binding.command.to_owned(), binding.command_argument()))
-                }
-                KeyResolution::Prefix => KeyResolution::Prefix,
-                KeyResolution::Unbound => KeyResolution::Unbound,
-            }
+            keymap
+                .advance_binding_ids(&mut matching, scopes, mode, key)
+                .map(|binding| {
+                    CommandInvocation {
+                        name: binding.command,
+                        argument: binding.argument,
+                    }
+                    .into_owned()
+                })
         });
         let previous = if matching.shares_context(&context) {
             previous
@@ -2188,9 +2191,9 @@ impl Session {
             }
         }
         match resolution {
-            KeyResolution::Command((command, argument)) => {
+            KeyResolution::Command(command) => {
                 self.client_state.key_sequence.clear();
-                self.execute_command(&command, &argument)
+                self.execute_command(&command.name, &command.script_argument())
             }
             KeyResolution::Prefix => Ok(()),
             KeyResolution::Unbound => self.unbound_input(key, !previous_state.keys().is_empty()),
@@ -2580,7 +2583,11 @@ impl Session {
                     Ok::<_, anyhow::Error>(command.id.clone())
                 })?
             };
-            let command = self.resolve_command(&id, &json!({"argument":argument.trim()}));
+            let invocation = CommandInvocation {
+                name: id.as_str(),
+                argument: Some(argument.trim()),
+            };
+            let command = self.resolve_command(invocation.name, &invocation.script_argument());
             self.execute_view_command(origin, command)
         })();
         if result.is_err() && self.active_prompt().is_none() {

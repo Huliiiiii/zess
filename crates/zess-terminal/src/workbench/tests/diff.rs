@@ -2494,8 +2494,10 @@ fn clicking_a_project_diff_fold_reveals_the_unchanged_source_lines() {
 
     workbench
         .command(
-            "git.diff.layout.toggle".into(),
-            Value::Null,
+            zess_plugin::CommandInvocation {
+                name: "git.diff.layout.toggle".into(),
+                argument: None,
+            },
             &state,
             &mut Vec::new(),
         )
@@ -6427,8 +6429,10 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
     let mut effects = Vec::new();
     workbench
         .command(
-            "git.diff.layout.toggle".into(),
-            Value::Null,
+            zess_plugin::CommandInvocation {
+                name: "git.diff.layout.toggle".into(),
+                argument: None,
+            },
             &state,
             &mut effects,
         )

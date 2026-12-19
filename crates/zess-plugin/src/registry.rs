@@ -262,8 +262,13 @@ impl<H> Registry<H> {
         implementation: CommandImplementation<H>,
     ) {
         self.catalog_revision += 1;
-        self.catalog
-            .register_action(id, description, scope, &self.identities);
+        self.catalog.register_action(
+            id,
+            description,
+            scope,
+            matches!(implementation, CommandImplementation::Native),
+            &self.identities,
+        );
         self.commands.insert(id.to_owned(), implementation);
     }
 
@@ -367,6 +372,15 @@ impl<H> Registry<H> {
         if !options.is_object() {
             return Err(anyhow!("view options must be an object"));
         }
+        match kind {
+            Some("stack-manager") => {
+                crate::Placement::parse(options)?;
+            }
+            Some("git") => {
+                crate::GitLayoutOptions::parse(options)?;
+            }
+            _ => {}
+        }
         if let Some(statusline) = options.get("statusline") {
             let statusline = statusline
                 .as_str()
@@ -443,13 +457,25 @@ impl<H> Registry<H> {
 
     pub fn validate_bindings_for(&self, scopes: &[&str], mode: &str) -> Result<()> {
         for binding in self.keymap.effective_bindings(scopes, mode) {
-            if self.catalog.resolve(binding.command).is_none() {
+            let Some(command) = self.catalog.resolve(binding.command) else {
                 return Err(anyhow!(
                     "unknown command {} in key mapping {} ({}, mode {mode})",
                     binding.command,
                     binding.keys.join(" "),
                     scopes.join(" -> ")
                 ));
+            };
+            if command.native
+                && (command.id.starts_with("stack.") || scopes.contains(&"stack-manager"))
+            {
+                crate::StackCommand::parse(&command.id, binding.argument).with_context(|| {
+                    format!(
+                        "invalid arguments for {} in key mapping {} ({}, mode {mode})",
+                        binding.command,
+                        binding.keys.join(" "),
+                        scopes.join(" -> ")
+                    )
+                })?;
             }
         }
         Ok(())

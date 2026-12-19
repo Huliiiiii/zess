@@ -133,7 +133,14 @@ fn command(terminal: &mut Terminal, name: &str) -> Vec<Effect> {
     let mut effects = Vec::new();
     terminal
         .workbench
-        .command(name.into(), Value::Null, &terminal.state, &mut effects)
+        .command(
+            zess_plugin::CommandInvocation {
+                name: name.into(),
+                argument: None,
+            },
+            &terminal.state,
+            &mut effects,
+        )
         .unwrap();
     effects
 }
@@ -445,8 +452,10 @@ fn reopening_a_directory_shows_its_cached_children_during_verification() {
     let error = terminal
         .workbench
         .command(
-            "tree.delete".into(),
-            Value::Null,
+            zess_plugin::CommandInvocation {
+                name: "tree.delete".into(),
+                argument: None,
+            },
             &terminal.state,
             &mut effects,
         )

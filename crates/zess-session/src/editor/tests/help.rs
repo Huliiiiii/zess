@@ -50,6 +50,7 @@ map-modal "stack-manager" (list "m" "t") (list "stack.move-to" "1")
         "yank",
         "undo",
         "data.select-all",
+        "data.select",
     ] {
         assert!(
             catalog
@@ -71,25 +72,26 @@ map-modal "stack-manager" (list "m" "t") (list "stack.move-to" "1")
         [
             (
                 "a".into(),
-                "Yank and delete selections (before-selection)".into()
+                "Yank and delete layers above the selection".into()
             ),
             (
                 "b".into(),
-                "Yank and delete selections (after-selection)".into()
+                "Yank and delete layers below the selection".into()
             ),
-            ("d".into(), "Delete selections without yanking".into()),
+            ("d".into(), "Delete selected layers without yanking".into()),
         ]
     );
     assert!(matches!(
         keymap.resolve(&scopes, "select", &["d".into()]),
         KeyResolution::Command("delete")
     ));
-    let binding = keymap
-        .effective_bindings(&scopes, "select")
-        .into_iter()
-        .find(|binding| binding.command == "stack.move-to")
-        .unwrap();
-    assert_eq!(binding.command_argument(), json!({"argument": "1"}));
+    let moves = zess_plugin::command_menu::binding_entries(
+        &catalog.commands,
+        keymap.effective_bindings(&scopes, "select"),
+        context,
+        &["m".into()],
+    );
+    assert!(moves.contains(&("t".into(), "Move selected layers to row 1".into())));
 }
 
 #[test]
@@ -970,6 +972,38 @@ fn command_arguments_are_submitted_without_completion() {
     assert_eq!(
         session.client_state.status.to_string(),
         "unknown language \"unknown-language\""
+    );
+}
+
+#[test]
+fn script_commands_receive_the_bound_argument_through_an_alias() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        r#"register-command "echo-arguments" 'workspace "Echo arguments" (lambda (argument) argument)
+register-command-alias "echo" "echo-arguments"
+map-key "text" "normal" "F5" (list "echo" "two words")
+map-key "text" "normal" "F6" "echo"
+"#,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    session.input("F5");
+    assert_eq!(
+        session.client_state.status.to_string(),
+        r#"{"argument":"two words"}"#
+    );
+    session.input("F6");
+    assert_eq!(session.client_state.status.to_string(), "{}");
+
+    session.command("echo two words").unwrap();
+    assert_eq!(
+        session.client_state.status.to_string(),
+        r#"{"argument":"two words"}"#
+    );
+    session.command("echo").unwrap();
+    assert_eq!(
+        session.client_state.status.to_string(),
+        r#"{"argument":""}"#
     );
 }
 

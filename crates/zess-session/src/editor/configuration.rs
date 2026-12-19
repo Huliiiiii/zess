@@ -84,23 +84,6 @@ impl Session {
         }
         runtime.validate_bindings()?;
         runtime.validate_view_options()?;
-        for (kind, option) in [
-            ("stack-manager", "placement"),
-            ("git", "sidebar-side"),
-            ("git", "split-direction"),
-        ] {
-            let options = runtime.view_options(kind);
-            let Some(value) = options.get(option) else {
-                continue;
-            };
-            if option == "placement" && value == "current" {
-                continue;
-            }
-            anyhow::ensure!(
-                matches!(value.as_str(), Some("left" | "right" | "up" | "down")),
-                "invalid {kind} {option}: {value}"
-            );
-        }
         runtime.validate_statusline_layouts()?;
         for name in runtime.theme_overrides().keys() {
             anyhow::ensure!(Theme::named(name).is_some(), "unknown theme {name:?}");

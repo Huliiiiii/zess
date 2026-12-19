@@ -38,7 +38,7 @@ impl BindingCatalog {
 
     /// Resolves command scopes and mappings in the consumer's identity registry.
     pub fn bind_keymap(&mut self, identities: &IdentityRegistry) -> Keymap {
-        self.commands.bind_scopes(identities);
+        self.commands.bind(identities, &self.implementations);
         Keymap::from_definition(&self.keymap, identities.clone())
     }
 

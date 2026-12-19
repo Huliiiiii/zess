@@ -1,54 +1,9 @@
 use serde::{Deserialize, Serialize};
+pub use zess_plugin::Direction;
 use zess_plugin::PreviewArea as Rect;
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Clone, Copy)]
-pub enum Direction {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-impl Direction {
-    pub fn adjacent<T: Copy + PartialEq>(self, root: T, rectangles: &[(T, Rect)]) -> Option<T> {
-        let (_, current) = rectangles.iter().find(|(id, _)| *id == root)?;
-        let horizontal = matches!(self, Self::Left | Self::Right);
-        rectangles
-            .iter()
-            .filter(|(id, rect)| {
-                *id != root
-                    && match self {
-                        Self::Left => rect.x + rect.width <= current.x,
-                        Self::Right => rect.x >= current.x + current.width,
-                        Self::Up => rect.y + rect.height <= current.y,
-                        Self::Down => rect.y >= current.y + current.height,
-                    }
-            })
-            .min_by_key(|(_, rect)| {
-                let gap = match self {
-                    Self::Left => current.x - rect.x - rect.width,
-                    Self::Right => rect.x - current.x - current.width,
-                    Self::Up => current.y - rect.y - rect.height,
-                    Self::Down => rect.y - current.y - current.height,
-                };
-                if horizontal {
-                    (
-                        gap,
-                        (rect.y * 2 + rect.height).abs_diff(current.y * 2 + current.height),
-                    )
-                } else {
-                    (
-                        gap,
-                        (rect.x * 2 + rect.width).abs_diff(current.x * 2 + current.width),
-                    )
-                }
-            })
-            .map(|(id, _)| *id)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -109,7 +109,7 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
         CommandScope::focused(&["git-diff-editor"]),
         HostRequest::Action {
             name: "git-diff.toggle-layout".into(),
-            argument: Value::Null,
+            argument: serde_json::Value::Null,
         },
     );
     registry.command_alias("git.diff-layout", "git.diff.layout.toggle");
@@ -197,7 +197,7 @@ fn session_manager_excludes_workspace_commands_from_completion_and_submit() {
     assert!(editor.paste("session.manager.a"));
     key(&mut editor, "Tab").unwrap();
     assert!(
-        matches!(key(&mut editor, "Enter").unwrap(), ClientInput::Command { name, .. } if name == "session.manager.attach")
+        matches!(key(&mut editor, "Enter").unwrap(), ClientInput::Command(CommandInvocation { name, .. }) if name == "session.manager.attach")
     );
 }
 
@@ -270,7 +270,7 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
 
     assert!(matches!(
         key(&mut editor, "Enter"),
-        ClientInput::Command { name, .. } if name == "git.yank-absolute-path"
+        ClientInput::Command(CommandInvocation { name, .. }) if name == "git.yank-absolute-path"
     ));
 }
 
@@ -536,11 +536,11 @@ fn key_hints_identify_the_script_that_receives_a_completed_chord() {
             .flat_map(|row| &row.spans)
             .any(|span| span.text.contains("Align selected lines"))
     );
-    let ClientInput::Command { name, argument } = send(&mut editor, "a") else {
+    let ClientInput::Command(CommandInvocation { name, argument }) = send(&mut editor, "a") else {
         panic!("no command")
     };
     assert_eq!(name, "custom.align");
-    assert_eq!(argument, json!({}));
+    assert_eq!(argument, None);
 }
 
 #[test]
@@ -560,11 +560,12 @@ fn a_key_binding_passes_its_argument_like_the_command_prompt() {
         for key in prefix {
             assert!(matches!(send(&mut editor, key), ClientInput::Consumed));
         }
-        let ClientInput::Command { name, argument } = send(&mut editor, last) else {
+        let ClientInput::Command(CommandInvocation { name, argument }) = send(&mut editor, last)
+        else {
             panic!("the binding and prompt should both submit the command")
         };
         assert_eq!(name, "custom.align");
-        assert_eq!(argument, json!({"argument": "1"}));
+        assert_eq!(argument.as_deref(), Some("1"));
     }
 }
 
@@ -586,8 +587,8 @@ fn enter_submits_the_highlighted_command_for_a_prefix_or_fuzzy_match() {
         assert_eq!(highlighted, "arrange-lines");
         assert!(matches!(
             send(&mut editor, "Enter"),
-            ClientInput::Command { name, argument }
-                if name == "custom.align" && argument == json!({ "argument": "" })
+            ClientInput::Command(CommandInvocation { name, argument })
+                if name == "custom.align" && argument.as_deref() == Some("")
         ));
     }
 }
@@ -611,7 +612,7 @@ fn enter_submits_the_command_selected_by_tab() {
     assert_eq!(frame(&editor).prompt, ":arrange-lines-reversed");
     assert!(matches!(
         send(&mut editor, "Enter"),
-        ClientInput::Command { name, .. } if name == "arrange-lines-reversed"
+        ClientInput::Command(CommandInvocation { name, .. }) if name == "arrange-lines-reversed"
     ));
 }
 
@@ -632,8 +633,8 @@ fn enter_preserves_a_typed_argument_when_an_argument_completion_is_shown() {
     );
     assert!(matches!(
         send(&mut editor, "Enter"),
-        ClientInput::Command { name, argument }
-            if name == "custom.align" && argument == json!({ "argument": "le" })
+        ClientInput::Command(CommandInvocation { name, argument })
+            if name == "custom.align" && argument.as_deref() == Some("le")
     ));
 }
 
@@ -647,11 +648,12 @@ fn command_completion_submits_the_registered_action_with_its_arguments() {
     assert_eq!(frame(&editor).prompt, ":arrange-lines");
     assert!(editor.paste(" row\r\n三"));
     assert_eq!(frame(&editor).prompt, ":arrange-lines row 三");
-    let ClientInput::Command { name, argument } = send(&mut editor, "Enter") else {
+    let ClientInput::Command(CommandInvocation { name, argument }) = send(&mut editor, "Enter")
+    else {
         panic!("no command")
     };
     assert_eq!(name, "custom.align");
-    assert_eq!(argument, json!({ "argument": "row 三" }));
+    assert_eq!(argument.as_deref(), Some("row 三"));
     assert!(!editor.prompt_active());
 }
 
@@ -687,11 +689,12 @@ fn keyboard_and_mouse_argument_completions_preserve_the_command_alias() {
         10,
     ));
     assert_eq!(frame(&editor).prompt, ":al  left");
-    let ClientInput::Command { name, argument } = send(&mut editor, "Enter") else {
+    let ClientInput::Command(CommandInvocation { name, argument }) = send(&mut editor, "Enter")
+    else {
         panic!("no command");
     };
     assert_eq!(name, "custom.align");
-    assert_eq!(argument, json!({ "argument": "left" }));
+    assert_eq!(argument.as_deref(), Some("left"));
 }
 
 #[test]
@@ -705,7 +708,7 @@ fn replacing_the_native_prompt_command_runs_the_registered_script() {
     );
     let mut editor = ClientEditor::default();
     editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
-    let ClientInput::Command { name, .. } = send(&mut editor, ":") else {
+    let ClientInput::Command(CommandInvocation { name, .. }) = send(&mut editor, ":") else {
         panic!("no command")
     };
     assert_eq!(name, "command-prompt");

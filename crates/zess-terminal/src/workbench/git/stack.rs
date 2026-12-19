@@ -36,22 +36,6 @@ impl Workbench {
         }
     }
 
-    fn git_direction(&self, option: &str, default: &'static str) -> &'static str {
-        match self
-            .editor
-            .catalog()
-            .and_then(|catalog| catalog.status.view_options.get("git"))
-            .and_then(|git| git.get(option))
-            .and_then(Value::as_str)
-        {
-            Some("left") => "left",
-            Some("right") => "right",
-            Some("up") => "up",
-            Some("down") => "down",
-            _ => default,
-        }
-    }
-
     pub(in crate::workbench) fn git_sidebar_pane(&self, view: u64) -> bool {
         self.visible_git().is_some()
             && self
@@ -88,7 +72,7 @@ impl Workbench {
     }
 
     pub(super) fn open_stack_git(&mut self, pane: DocumentPane, state: &SessionSnapshot) {
-        let side = self.git_direction("sidebar-side", "left");
+        let side = self.editor.git_options().sidebar_side;
         let target = self
             .git
             .as_ref()
@@ -137,7 +121,7 @@ impl Workbench {
         if same_stack && !focus {
             return Ok(false);
         }
-        let split = self.git_direction("split-direction", "right");
+        let split = self.editor.git_options().split_direction;
         if let Some(target) = target {
             self.reveal_stack_layer(target, same_stack.then_some(split))?;
         } else {

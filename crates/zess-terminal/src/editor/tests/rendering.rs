@@ -176,7 +176,7 @@ fn a_fuzzy_candidate_keeps_its_match_highlight_after_completion() {
         assert!(matches!(send(&mut editor, "Tab"), ClientInput::Consumed));
     }
 
-    let ClientInput::Command { name, .. } = send(&mut editor, "Enter") else {
+    let ClientInput::Command(CommandInvocation { name, .. }) = send(&mut editor, "Enter") else {
         panic!("no command");
     };
     assert_eq!(name, "custom.align");

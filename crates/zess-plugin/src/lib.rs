@@ -3,8 +3,8 @@ pub use identity::{BufferKindId, BufferKindName, IdentityRegistry, KeyScopeId, M
 
 mod command;
 pub use command::{
-    CommandCatalog, CommandContext, CommandImplementation, CommandInfo, CommandLineEntry,
-    CommandScope, CommandSurface,
+    CommandCatalog, CommandContext, CommandImplementation, CommandInfo, CommandInvocation,
+    CommandLineEntry, CommandScope, CommandSurface,
 };
 
 pub mod command_menu;
@@ -51,6 +51,12 @@ pub use host::{
     PreviewContent, PreviewLayout, PreviewPane, SnapshotId, SnapshotPresentation,
     validate_register_write,
 };
+
+mod stack;
+pub use stack::{RowRange, StackCommand};
+
+mod layout;
+pub use layout::{Direction, GitLayoutOptions, Placement};
 
 mod options;
 pub use options::{DEFAULT_PREVIEW_DEBOUNCE, EditorOptions, OnClientExit};

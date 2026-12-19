@@ -453,7 +453,7 @@ impl Workbench {
         )
     }
 
-    pub(super) fn push_stack_sidebar(&mut self, side: &str) -> u64 {
+    pub(super) fn push_stack_sidebar(&mut self, side: Direction) -> u64 {
         let view = self.active_pane().unwrap().view_id;
         let target = self
             .stack
@@ -462,7 +462,7 @@ impl Workbench {
             .and_then(|l| l.last())
             .filter(|l| matches!(l.content, LayerContent::ProjectDiff { .. }))
             .map(|l| l.id);
-        let new = self.split_stack(view, direction(side).unwrap_or(Direction::Left));
+        let new = self.split_stack(view, side);
         self.stack.push(
             new,
             LayerContent::GitSidebar {
@@ -484,7 +484,7 @@ impl Workbench {
             self.sync_git_stack();
         }
     }
-    pub(super) fn reveal_stack_layer(&mut self, id: u64, split: Option<&str>) -> Result<()> {
+    pub(super) fn reveal_stack_layer(&mut self, id: u64, split: Option<Direction>) -> Result<()> {
         let source = self
             .stack_layer_view(id)
             .context("the target layer was closed")?;
@@ -492,9 +492,7 @@ impl Workbench {
             return Ok(());
         }
         self.capture_stacks();
-        let target = split
-            .and_then(direction)
-            .map_or(source, |side| self.split_stack(source, side));
+        let target = split.map_or(source, |side| self.split_stack(source, side));
         let layers = self.stack.remove(&[id]);
         self.stack.layers.get_mut(&target).unwrap().extend(layers);
         self.project_stacks()

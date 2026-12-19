@@ -534,10 +534,20 @@ pub fn binding_entries(
             groups.insert(group, entries.len());
             let description =
                 command.map_or(binding.command, |command| command.description.as_str());
-            let label = match binding.argument {
+            let stack_label = if context.buffer_kind == Some("stack-manager")
+                && command.is_some_and(|command| command.native)
+            {
+                crate::StackCommand::parse(identity, binding.argument)
+                    .ok()
+                    .flatten()
+                    .and_then(crate::StackCommand::description)
+            } else {
+                None
+            };
+            let label = stack_label.unwrap_or_else(|| match binding.argument {
                 Some(argument) => format!("{description} ({argument})"),
                 None => description.to_owned(),
-            };
+            });
             entries.push((key.join(" "), label));
         }
     }
