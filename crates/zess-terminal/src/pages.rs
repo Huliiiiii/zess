@@ -873,28 +873,47 @@ impl Pages {
     }
 
     pub(crate) fn select_git_sidebar_item(&mut self, id: &str) {
+        self.select_git_sidebar_item_at(id, self.height, None);
+    }
+
+    pub(crate) fn select_git_sidebar_item_at(
+        &mut self,
+        id: &str,
+        height: u16,
+        position: Option<&mut zess_protocol::workspace_view::SidebarPosition>,
+    ) {
         let Some(page) = self.stack.last_mut() else {
             return;
         };
-        if page.position.selection.primary.as_deref() == Some(id) {
+        let selection = position
+            .as_ref()
+            .map_or(&page.position.selection, |state| &state.selection);
+        if selection.primary.as_deref() == Some(id) {
             return;
         }
         if page.has_local_git_files() && !page.reveal_git_file(id, self.height) {
             return;
         }
-        if let Some(row) = page.display.rows.iter().position(|row| row.id == id) {
-            let height = page.item_rows(self.height).len();
-            page.position.scroll =
-                zess_ui::scroll_with_margin(page.position.scroll, row, height, 5);
+        let row = page.display.rows.iter().position(|row| row.id == id);
+        let height = page.item_rows(height).len();
+        let current = position.is_none();
+        let (selection, scroll) = match position {
+            Some(state) => (&mut state.selection, &mut state.scroll),
+            None => (&mut page.position.selection, &mut page.position.scroll),
+        };
+        if let Some(row) = row {
+            *scroll = zess_ui::scroll_with_margin(*scroll, row, height, 5);
         }
-        page.position.selection = ItemSelection {
+        *selection = ItemSelection {
             primary: Some(id.into()),
             selected: vec![id.into()],
             anchor: Some(id.into()),
         };
-        self.update(ResourceEvent::Select {
-            navigation: ItemNavigation::Step,
-        });
+        if current {
+            self.update(ResourceEvent::Select {
+                navigation: ItemNavigation::Step,
+            });
+        }
     }
 
     pub(crate) fn label_width(&self) -> usize {

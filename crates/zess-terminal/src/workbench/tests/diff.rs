@@ -5075,12 +5075,7 @@ fn escape_ends_a_raw_diff_range_and_quit_returns_to_the_browser() {
     assert_eq!(workbench.pages.kind(), Some("git"));
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "The scroll crosses from the first comparison into a collapsed file and checks that the active document and sidebar selection follow the same file."
-)]
-fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
+fn project_diff_with_collapsed_sidebar_directory() -> (Workbench, SessionSnapshot) {
     let mut state = SessionSnapshot::default();
     state.editor_options.mouse = true;
     state.editor_options.scroll_lines = 4;
@@ -5156,6 +5151,50 @@ fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("directory:z")
     );
+    (workbench, state)
+}
+
+#[test]
+fn scrolling_a_diff_reveals_the_selected_file_in_a_short_inactive_sidebar() {
+    let (mut workbench, state) = project_diff_with_collapsed_sidebar_directory();
+    let sidebar = workbench.active_pane().unwrap().view_id;
+    command(&mut workbench, &state, "hsplit");
+    let focused = workbench.active_pane();
+    let frame = workbench.render(&state, 100, 10).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "alpha live",
+    );
+    assert_eq!(workbench.active_pane(), focused);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("directory:z")
+    );
+
+    workbench.focus_pane(sidebar);
+    let frame = workbench.render(&state, 100, 10).unwrap();
+    let (_, area) = workbench
+        .pane_rectangles(100, 10)
+        .into_iter()
+        .find(|(pane, _)| pane.view_id == sidebar)
+        .unwrap();
+    assert!(frame.rows.iter().enumerate().any(|(row, line)| {
+        let text: String = line.spans.iter().map(|span| span.text.as_str()).collect();
+        text.find("beta.txt")
+            .is_some_and(|offset| area.contains(text[..offset].width(), row))
+    }));
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:z/beta.txt")
+    );
+}
+
+#[test]
+fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
+    let (mut workbench, state) = project_diff_with_collapsed_sidebar_directory();
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
     workbench.activate_git_project();
     assert_eq!(

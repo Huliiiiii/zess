@@ -3384,6 +3384,7 @@ impl Workbench {
     }
 
     fn sync_git_sidebars(&mut self, layer: Option<u64>) {
+        let area = self.editor_area(self.width, self.editor.source_height(self.height));
         let Some(git) = &mut self.git else {
             return;
         };
@@ -3394,23 +3395,32 @@ impl Workbench {
             git.pages.select_git_sidebar_item(&id);
             return;
         }
-        for sidebar in self.stack.layers.values_mut().flatten() {
-            let workspace_view::LayerContent::GitSidebar { target, position } =
-                &mut sidebar.content
-            else {
-                continue;
-            };
-            if *target != layer {
-                continue;
-            }
-            if Some(sidebar.id) == git.sidebar_layer {
-                git.pages.select_git_sidebar_item(&id);
-            } else if position.selection.primary.as_ref() != Some(&id) {
-                position.selection = zess_plugin::ItemSelection {
-                    primary: Some(id.clone()),
-                    selected: vec![id.clone()],
-                    anchor: Some(id.clone()),
+        for (&view, layers) in &mut self.stack.layers {
+            for sidebar in layers {
+                let workspace_view::LayerContent::GitSidebar { target, position } =
+                    &mut sidebar.content
+                else {
+                    continue;
                 };
+                if *target != layer {
+                    continue;
+                }
+                if Some(sidebar.id) == git.sidebar_layer {
+                    git.pages.select_git_sidebar_item(&id);
+                } else if let Some((_, rect)) = self
+                    .panes
+                    .as_ref()
+                    .unwrap()
+                    .rectangles(area)
+                    .into_iter()
+                    .find(|(pane, _)| pane.view_id == view)
+                {
+                    let height = u16::try_from(rect.height)
+                        .expect("the sidebar fits the terminal height")
+                        + 1;
+                    git.pages
+                        .select_git_sidebar_item_at(&id, height, Some(position));
+                }
             }
         }
     }
