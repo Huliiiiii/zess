@@ -78,6 +78,9 @@ impl OperationCompletion {
                 target: CommandTarget::Page { .. },
                 ..
             } => Self::PageCommand,
+            CommandAction::DiscardDocument { buffer_id } => Self::Reload {
+                buffer_id: *buffer_id,
+            },
             CommandAction::DiscardScratch { buffer_id, .. } => Self::DiscardScratch {
                 buffer_id: *buffer_id,
             },
@@ -147,9 +150,9 @@ impl QueuedCommand {
             QueuedAction::Reload(buffer_id) => return CommandScope::Document(*buffer_id),
         };
         match action {
-            CommandAction::ClientExit { .. } | CommandAction::StopSession { .. } => {
-                CommandScope::Workspace
-            }
+            CommandAction::ClientExit { .. }
+            | CommandAction::ForceClientExit { .. }
+            | CommandAction::StopSession { .. } => CommandScope::Workspace,
             CommandAction::Request {
                 request: HostRequest::Action { name, .. },
                 ..
@@ -358,6 +361,29 @@ impl ClientCommands {
         false
     }
 
+    pub(super) fn synchronize_stack_documents(
+        &mut self,
+        workbench: &mut workbench::Workbench,
+        active: &mut Connection,
+    ) -> Result<()> {
+        if let Some(message) = self.update_stack_documents(workbench) {
+            active.send(&message)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_stack_documents(
+        &mut self,
+        workbench: &mut workbench::Workbench,
+    ) -> Option<ClientMessage> {
+        let buffers = workbench.stack_documents();
+        self.queued.retain(|queued| !matches!(
+            queued.action,
+            QueuedAction::Command(CommandAction::DiscardDocument { buffer_id }, _) if buffers.contains(&buffer_id)
+        ));
+        workbench.documents.update_stack_documents(buffers)
+    }
+
     fn ready_command(&mut self, workbench: &workbench::Workbench) -> Option<QueuedCommand> {
         let mut waiting_for_workspace = false;
         for (index, command) in self.queued.iter().enumerate() {
@@ -410,6 +436,12 @@ impl ClientCommands {
                     }
                 }
             };
+            if matches!(action, CommandAction::ForceClientExit { .. })
+                && command.interaction != self.interaction
+            {
+                ui.show_notice("Exit cancelled after further input.");
+                continue;
+            }
             let sequence = self.next_request_id;
             self.next_request_id = sequence
                 .checked_add(1)
@@ -417,7 +449,9 @@ impl ClientCommands {
             let request_id = RequestId(sequence);
             let awaits_exit_notice = matches!(
                 action,
-                CommandAction::ClientExit { .. } | CommandAction::StopSession { .. }
+                CommandAction::ClientExit { .. }
+                    | CommandAction::ForceClientExit { .. }
+                    | CommandAction::StopSession { .. }
             );
             let message = ClientMessage::Command {
                 request_id,
@@ -541,13 +575,15 @@ impl ClientCommands {
             OperationCompletion::DiscardScratch { buffer_id } => {
                 workbench.scratch_discard_result(buffer_id);
             }
-            OperationCompletion::Reload { buffer_id } => {
-                let version = match outcome {
-                    CommandOutcome::DocumentReloaded { version, .. } => Some(*version),
-                    _ => None,
-                };
-                workbench.documents.reload_result(buffer_id, version);
-            }
+            OperationCompletion::Reload { buffer_id } => match outcome {
+                CommandOutcome::ScratchDiscarded { .. } => {
+                    workbench.scratch_discard_result(buffer_id);
+                }
+                CommandOutcome::DocumentReloaded { version, .. } => {
+                    workbench.documents.reload_result(buffer_id, Some(*version));
+                }
+                _ => workbench.documents.reload_result(buffer_id, None),
+            },
             OperationCompletion::SavePage { model } => {
                 workbench.stack_page_saved(model, matches!(outcome, CommandOutcome::Applied));
                 workbench.finish_stack_save(state, effects)?;

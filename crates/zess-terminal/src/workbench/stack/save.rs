@@ -11,7 +11,7 @@ pub(super) struct PendingSave {
 }
 
 impl Workbench {
-    fn save_targets<'a>(
+    pub(in crate::workbench) fn save_targets<'a>(
         &self,
         layers: impl Iterator<Item = &'a Layer>,
         state: &SessionSnapshot,
@@ -434,6 +434,99 @@ mod tests {
                 path: None,
             }]
         );
+    }
+
+    fn stack_with_script_page() -> (Workbench, SessionSnapshot, u64, PageId) {
+        let (mut workbench, state, _) = mixed_stack();
+        workbench.pages.open("scripted", Value::Null);
+        let subscription_id = workbench.pages.subscription().unwrap();
+        workbench.pages.apply(ResourceUpdate {
+            cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+            kind: ResourceUpdateKind::Page,
+            subscription_id,
+            generation: 0,
+            document_scoped: false,
+            metadata: None,
+            document: None,
+            patch_revision: None,
+            output: zess_plugin::PluginOutput {
+                modified: Some(true),
+                ..Default::default()
+            },
+        });
+        let position = workbench.pages.stack_positions().pop().unwrap();
+        let model = position.model_id();
+        let id = workbench
+            .stack
+            .push(1, LayerContent::Page(Box::new(position)));
+        workbench.pages.suspend();
+        workbench.stack.push(
+            1,
+            LayerContent::Document {
+                buffer_id: 7,
+                position: None,
+            },
+        );
+
+        (workbench, state, id, model)
+    }
+
+    #[test]
+    fn force_closing_the_entire_stack_exits_with_only_its_dirty_targets() {
+        let (mut workbench, mut state, _, model) = stack_with_script_page();
+        let mut unrelated = state.buffers[0].clone();
+        unrelated.id = 9;
+        state.buffers.push(unrelated);
+        state.workspace.buffers.push(9);
+
+        let ids = workbench.stack.layers[&1]
+            .iter()
+            .map(|layer| layer.id)
+            .collect::<Vec<_>>();
+        let mut effects = Vec::new();
+        workbench
+            .remove_layers(&ids, true, &state, &mut effects)
+            .unwrap();
+        assert!(
+            matches!(effects.as_slice(), [Effect::Command(CommandAction::ForceClientExit { buffers, models })] if buffers == &[7, 8] && models == &[model])
+        );
+    }
+
+    #[test]
+    fn reopening_a_document_cancels_a_queued_discard_before_the_next_edit() {
+        use crate::client_commands::{ClientCommands, OperationCompletion};
+        use zess_protocol::{ClientMessage, resource::ResourceRequest};
+
+        let (mut workbench, state, ids) = mixed_stack();
+        let mut commands = ClientCommands::new();
+        let mut effects = Vec::new();
+        workbench
+            .remove_layers(&ids, true, &state, &mut effects)
+            .unwrap();
+        let Some(Effect::Command(action @ CommandAction::DiscardDocument { buffer_id: 8 })) =
+            effects.pop()
+        else {
+            panic!("removing the last diff entry should request a discard");
+        };
+        let completion = OperationCompletion::for_action(&action);
+        commands.enqueue(action, completion);
+        commands.update_stack_documents(&mut workbench);
+        assert!(!commands.is_idle());
+
+        workbench.document_opened(1, 8, &state);
+        let Some(ClientMessage::Resource {
+            request: ResourceRequest::StackDocuments { buffers },
+        }) = commands.update_stack_documents(&mut workbench)
+        else {
+            panic!("reopening the document should register its editing entry");
+        };
+        assert_eq!(buffers, [7, 8]);
+        assert!(commands.is_idle());
+        workbench
+            .documents
+            .execute(8, 1, TextCommand::Append)
+            .unwrap();
+        assert!(workbench.documents.input(8, 1, "x").unwrap().changed);
     }
 
     #[test]

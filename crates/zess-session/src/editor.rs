@@ -636,6 +636,44 @@ struct ClientState {
     insert_history: InsertHistory,
 }
 
+impl ClientState {
+    fn forget_buffer(
+        &mut self,
+        buffer: BufferId,
+        replacement: BufferId,
+        text_replacement: Option<BufferId>,
+    ) {
+        let pages: Vec<_> = self.views.pages().map(|page| page.main.id).collect();
+        for page in pages {
+            self.views
+                .navigation_mut(page)
+                .replace_buffer(buffer, replacement);
+        }
+        self.client_workspace.buffers.retain(|id| *id != buffer);
+        self.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer));
+        if self.last_text == Some(buffer) {
+            self.last_text = text_replacement;
+        }
+    }
+
+    fn replace_scratch(&mut self, buffer: BufferId, replacement: BufferId, text: &mut TextBuffer) {
+        for (id, view) in self.views.iter_mut() {
+            if view.location.buffer == buffer {
+                view.replace_location(ViewLocation::new(replacement));
+                text.ensure_view(id);
+            }
+        }
+        if self.client_workspace.current == Some(buffer) {
+            self.client_workspace
+                .apply(&zess_protocol::ClientActionKind::Open {
+                    buffer_id: replacement,
+                });
+            self.client_workspace.current = Some(replacement);
+        }
+        self.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Open { buffer_id } | zess_protocol::ClientActionKind::Activate { buffer_id } if buffer_id == buffer));
+    }
+}
+
 /// A session belongs to the server, independently of its terminal connections.
 pub struct Session {
     syntax_provider: Arc<dyn SyntaxProvider>,
@@ -864,16 +902,6 @@ impl Session {
                 text.set_insert_history(self.client_state.insert_history.clone());
             }
         }
-    }
-
-    pub(crate) fn retain_stack_documents(
-        &mut self,
-        view: &zess_protocol::workspace_view::WorkspaceView,
-    ) {
-        self.client_state.stack_documents.clear();
-        self.client_state
-            .stack_documents
-            .extend(view.stack_documents());
     }
 
     fn retained_by_other_client(&self, buffer: BufferId) -> bool {
@@ -3753,18 +3781,6 @@ impl Session {
     }
 
     fn forget_workspace_buffer(&mut self, buffer: BufferId, replacement: BufferId) {
-        let pages: Vec<_> = self
-            .client_state
-            .views
-            .pages()
-            .map(|page| page.main.id)
-            .collect();
-        for page in pages {
-            self.client_state
-                .views
-                .navigation_mut(page)
-                .replace_buffer(buffer, replacement);
-        }
         let text_replacement =
             matches!(self.buffers.get(&replacement), Some(Buffer::Text(_))).then_some(replacement);
         let retained = self.retained_by_other_client(buffer);
@@ -3777,13 +3793,7 @@ impl Session {
             }
         }
         self.client_state
-            .client_workspace
-            .buffers
-            .retain(|id| *id != buffer);
-        self.client_state.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Close { buffer_id, .. } if buffer_id == buffer));
-        if self.client_state.last_text == Some(buffer) {
-            self.client_state.last_text = text_replacement;
-        }
+            .forget_buffer(buffer, replacement, text_replacement);
         if !retained {
             self.remove_file_watch(buffer);
             self.buffers.remove(&buffer);
@@ -3804,30 +3814,12 @@ impl Session {
                     .contains(&replacement),
             "replacement document is no longer in the workspace"
         );
-        let mut views = Vec::new();
-        for (id, view) in self.client_state.views.iter_mut() {
-            if view.location.buffer == buffer {
-                view.replace_location(ViewLocation::new(replacement));
-                views.push(id);
-            }
-        }
         let text = self
             .buffers
             .get_mut(&replacement)
             .and_then(Buffer::text)
-            .unwrap();
-        for id in views {
-            text.ensure_view(id);
-        }
-        if self.client_state.client_workspace.current == Some(buffer) {
-            self.client_state
-                .client_workspace
-                .apply(&zess_protocol::ClientActionKind::Open {
-                    buffer_id: replacement,
-                });
-            self.client_state.client_workspace.current = Some(replacement);
-        }
-        self.client_state.client_actions.retain(|action| !matches!(action.kind, zess_protocol::ClientActionKind::Open { buffer_id } | zess_protocol::ClientActionKind::Activate { buffer_id } if buffer_id == buffer));
+            .expect("the replacement document is an open text buffer");
+        self.client_state.replace_scratch(buffer, replacement, text);
         self.forget_workspace_buffer(buffer, replacement);
         Ok(())
     }
@@ -3916,6 +3908,32 @@ impl Session {
             workspace.apply(&action.kind);
         }
         workspace
+    }
+
+    fn force_client_exit(
+        &mut self,
+        buffers: &[BufferId],
+        models: &[zess_protocol::resource::PageId],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            buffers
+                .iter()
+                .all(|id| self.client_state.stack_documents.contains(id)),
+            "the selected documents changed before exit"
+        );
+        let entries = std::mem::take(&mut self.client_state.stack_documents);
+        for &buffer in buffers {
+            if self.document(buffer).is_some_and(TextBuffer::modified)
+                && let Err(error) = self.discard_document(buffer)
+            {
+                self.client_state.stack_documents = entries;
+                return Err(error);
+            }
+        }
+        for &model in models {
+            self.discard_page_model(model);
+        }
+        Ok(())
     }
 
     fn client_exit(

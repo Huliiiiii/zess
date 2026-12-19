@@ -30,6 +30,22 @@ fn open() -> Documents {
 }
 
 #[test]
+fn reopening_a_submitted_discard_waits_for_the_fresh_document_before_editing() {
+    let mut docs = open();
+    docs.reload_submitted(7);
+    docs.open(7);
+    assert!(!docs.paste(7, 12, "x").unwrap().changed);
+    docs.reload_result(7, None);
+    assert_eq!(docs.requests(), [DocumentRequest::Read { buffer_id: 7 }]);
+    assert!(!docs.paste(7, 12, "x").unwrap().changed);
+
+    docs.receive(DocumentEvent::Snapshot(snapshot(19, "犬")));
+    docs.execute(7, 12, TextCommand::Append).unwrap();
+    assert!(docs.input(7, 12, "!").unwrap().changed);
+    assert_eq!(docs.text(7).unwrap().text(), "犬!");
+}
+
+#[test]
 fn queued_reload_keeps_the_last_edit_receipt_version_when_a_newer_snapshot_arrives() {
     let mut docs = open();
     let mut initial = snapshot(18, "猫");

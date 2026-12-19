@@ -220,6 +220,10 @@ pub enum ResourceRequest {
     GitWorktree {
         subscription_id: u64,
     },
+    /// Editable documents in all layers of this connection, including covered layers.
+    StackDocuments {
+        buffers: Vec<u64>,
+    },
     /// The inventory of this connection's retained page projections.
     CacheInterest {
         entries: Vec<PageCacheEntry>,

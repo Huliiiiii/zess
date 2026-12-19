@@ -488,7 +488,7 @@ impl Session {
         }
     }
 
-    fn discard_page_model(&mut self, model: PageId) {
+    pub(super) fn discard_page_model(&mut self, model: PageId) {
         let resources = &self.client_state.resources;
         let pages = resources
             .active
@@ -524,6 +524,7 @@ impl Session {
         workspace: Option<&zess_protocol::workspace_view::WorkspaceView>,
         retained_document: impl Fn(BufferId) -> bool,
     ) {
+        self.client_state.stack_documents.clear();
         self.client_state.resources.project_symbols.clear();
         let ids = self
             .client_state
@@ -1520,6 +1521,10 @@ impl Session {
                     target,
                     ComparisonRequest::Project { request_id },
                 );
+                return;
+            }
+            ResourceRequest::StackDocuments { buffers } => {
+                self.client_state.stack_documents = buffers.into_iter().collect();
                 return;
             }
             ResourceRequest::CacheInterest { entries } => {

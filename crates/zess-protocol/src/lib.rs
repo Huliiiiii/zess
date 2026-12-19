@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -611,6 +611,11 @@ pub enum CommandAction {
     ClientExit {
         action_id: u64,
         buffer_id: u64,
+    },
+    /// Exit after discarding only the unsaved targets of the last group of layers.
+    ForceClientExit {
+        buffers: Vec<u64>,
+        models: Vec<resource::PageId>,
     },
     StopSession {
         target: CommandTarget,

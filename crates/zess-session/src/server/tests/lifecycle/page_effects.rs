@@ -123,6 +123,12 @@ impl Client {
         }
     }
 
+    fn stack_documents(&mut self, buffers: Vec<u64>) {
+        self.send(&ClientMessage::Resource {
+            request: ResourceRequest::StackDocuments { buffers },
+        });
+    }
+
     fn command(&mut self, id: u64, action: CommandAction) {
         self.send(&ClientMessage::Command {
             request_id: RequestId(id),
@@ -148,6 +154,106 @@ impl Client {
         self.send(&ClientMessage::Detach);
         self.reader.read_to_end(&mut Vec::new()).unwrap();
     }
+}
+
+#[test]
+fn force_close_observes_live_entries_before_workspace_checkpoints() {
+    use zess_protocol::document::{DocumentChange, DocumentEvent, DocumentRequest};
+    use zess_protocol::workspace_view::{Layer, LayerContent};
+
+    let server = Server::start("keep");
+    let (mut first, _) = Client::attach(&server, "first");
+    let path = server.root.join("shared.txt");
+    fs::write(&path, "base").unwrap();
+    first.command(
+        1,
+        CommandAction::OpenDocument {
+            path: Some("shared.txt".into()),
+        },
+    );
+    let OperationResult::Completed {
+        outcome: CommandOutcome::DocumentOpened { buffer_id },
+        ..
+    } = first.result(1)
+    else {
+        panic!("the shared file should open");
+    };
+    let (mut second, _) = Client::attach(&server, "second");
+    let initial = documents::read_document(&mut second.stream, &mut second.reader, buffer_id);
+    second.stack_documents(vec![buffer_id]);
+    second.send(&ClientMessage::Document(DocumentRequest::Edit {
+        buffer_id,
+        sequence: 1,
+        base_version: initial.version,
+        origin: None,
+        changes: vec![DocumentChange {
+            start: 0,
+            end: 0,
+            insert: "edited ".into(),
+        }],
+    }));
+    assert!(matches!(
+        documents::event(&mut second.reader),
+        DocumentEvent::Applied { .. }
+    ));
+    first.command(2, CommandAction::DiscardDocument { buffer_id });
+    assert!(matches!(
+        first.result(2),
+        OperationResult::Completed {
+            outcome: CommandOutcome::Applied,
+            ..
+        }
+    ));
+    let shared = documents::read_document(&mut first.stream, &mut first.reader, buffer_id);
+    assert_eq!(shared.text, "edited base");
+    assert!(shared.modified);
+
+    second.send(&ClientMessage::SaveWorkspaceView {
+        view: WorkspaceView {
+            stacks: [(
+                1,
+                vec![Layer {
+                    id: 1,
+                    content: LayerContent::Document {
+                        buffer_id,
+                        position: None,
+                    },
+                }],
+            )]
+            .into(),
+            ..Default::default()
+        },
+    });
+    second.stack_documents(vec![]);
+    // The read orders the release before the other connection's discard.
+    let retained = documents::read_document(&mut second.stream, &mut second.reader, buffer_id);
+    assert_eq!(retained.text, "edited base");
+    first.stack_documents(vec![buffer_id]);
+    first.command(
+        3,
+        CommandAction::ForceClientExit {
+            buffers: vec![buffer_id],
+            models: vec![],
+        },
+    );
+    assert!(matches!(
+        first.result(3),
+        OperationResult::Completed {
+            outcome: CommandOutcome::Applied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        receive(&mut first.reader),
+        ServerMessage::Detached {
+            disposition: ClientExitDisposition::Retained
+        }
+    ));
+    let DocumentEvent::Snapshot(snapshot) = documents::event(&mut second.reader) else {
+        panic!("the subscribed reader should observe the discard");
+    };
+    assert_eq!(snapshot.text, "base");
+    assert!(!snapshot.modified);
 }
 
 #[test]

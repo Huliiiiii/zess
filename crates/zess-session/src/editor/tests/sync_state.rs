@@ -90,6 +90,42 @@ fn discarding_an_unused_scratch_rebinds_the_host_without_activating_a_pane() {
 }
 
 #[test]
+fn discarding_the_last_scratch_entry_invalidates_the_old_id_in_detached_hosts() {
+    use zess_protocol::{document::DocumentChange, resource::ResourceRequest};
+
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[]);
+    session.select_client("first", None);
+    let buffer_id = session.snapshot().views[0].buffer_id;
+    session
+        .edit_document(
+            buffer_id,
+            &[DocumentChange {
+                start: 0,
+                end: 0,
+                insert: "draft".into(),
+            }],
+            None,
+        )
+        .unwrap();
+    session.handle_resource(ResourceRequest::StackDocuments {
+        buffers: vec![buffer_id],
+    });
+    session.detach_resources(None, |_| false);
+    session.select_client("second", Some(buffer_id));
+    assert_eq!(session.document(buffer_id).unwrap().text(), "draft");
+    let Some(CommandOutcome::ScratchDiscarded { replacement, .. }) =
+        session.begin_operation("discard", &CommandAction::DiscardDocument { buffer_id })
+    else {
+        panic!("discarding the last scratch entry should replace its host");
+    };
+    assert!(session.document(buffer_id).is_none());
+    session.select_client("first", None);
+    assert_eq!(session.snapshot().views[0].buffer_id, replacement);
+    assert_eq!(session.document(replacement).unwrap().text(), "");
+}
+
+#[test]
 fn scrolled_text_retains_source_positions_syntax_and_selection() {
     let fixture = Fixture::new();
     let path = fixture.write(
@@ -812,7 +848,7 @@ fn closing_a_modified_buffer_requires_force() {
 #[test]
 fn discarding_a_diff_document_preserves_another_clients_covered_layer() {
     use zess_protocol::document::DocumentChange;
-    use zess_protocol::workspace_view::{Layer, LayerContent, WorkspaceView};
+    use zess_protocol::resource::ResourceRequest;
 
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "note");
@@ -831,25 +867,11 @@ fn discarding_a_diff_document_preserves_another_clients_covered_layer() {
             None,
         )
         .unwrap();
-    let stack = vec![
-        Layer {
-            id: 1,
-            content: LayerContent::ProjectDiff {
-                buffer_ids: vec![buffer_id],
-                position: zess_protocol::workspace_view::ProjectPosition::default(),
-            },
-        },
-        Layer {
-            id: 2,
-            content: LayerContent::Document {
-                buffer_id: session.client_state.client_workspace.current.unwrap(),
-                position: None,
-            },
-        },
-    ];
-    session.retain_stack_documents(&WorkspaceView {
-        stacks: BTreeMap::from([(1, stack)]),
-        ..WorkspaceView::default()
+    session.handle_resource(ResourceRequest::StackDocuments {
+        buffers: vec![
+            buffer_id,
+            session.client_state.client_workspace.current.unwrap(),
+        ],
     });
 
     let discard = CommandAction::DiscardDocument { buffer_id };
@@ -862,12 +884,26 @@ fn discarding_a_diff_document_preserves_another_clients_covered_layer() {
     assert_eq!(session.document(buffer_id).unwrap().text(), "shared note");
     assert!(session.document(buffer_id).unwrap().modified());
 
+    let version = session.document(buffer_id).unwrap().document_version();
+    fs::write(&path, "updated on disk").unwrap();
+    session.handle_resource(ResourceRequest::StackDocuments { buffers: vec![] });
     assert_eq!(
         session.begin_operation("discard-second", &discard),
         Some(CommandOutcome::Applied)
     );
-    assert!(session.document(buffer_id).is_none());
-    assert_eq!(fs::read_to_string(&path).unwrap(), "note");
+    let reopened = session.document(buffer_id).unwrap();
+    assert_eq!(reopened.text(), "updated on disk");
+    assert!(!reopened.modified());
+    assert!(reopened.document_version() > version);
+    assert!(
+        session
+            .change_document_history(
+                buffer_id,
+                &zess_protocol::document::DocumentHistoryAction::Undo
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "updated on disk");
 }
 
 #[test]

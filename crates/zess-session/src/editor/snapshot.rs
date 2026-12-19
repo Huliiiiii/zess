@@ -474,6 +474,9 @@ impl Session {
             } => self
                 .client_exit(*action_id, *buffer_id, exit_policy)
                 .map(|()| CommandOutcome::Applied),
+            CommandAction::ForceClientExit { buffers, models } => self
+                .force_client_exit(buffers, models)
+                .map(|()| CommandOutcome::Applied),
             CommandAction::StopSession { target } => {
                 self.target_session_command(target, |session| session.request_stop(false))
             }

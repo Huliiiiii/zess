@@ -55,7 +55,14 @@ impl Session {
             self.document_visible_to_client(buffer),
             "document is private to another client"
         );
-        self.client_state.stack_documents.remove(&buffer);
+        let editing = self.client_state.stack_documents.contains(&buffer)
+            || self
+                .parked_clients
+                .values()
+                .any(|client| client.stack_documents.contains(&buffer));
+        if editing {
+            return Ok(CommandOutcome::Applied);
+        }
         if self
             .client_state
             .resources
@@ -65,15 +72,40 @@ impl Session {
             self.finish_file_layer(buffer, true)?;
             return Ok(CommandOutcome::PageDocumentClosed { buffer_id: buffer });
         }
-        if self.projected_client_workspace().buffers.contains(&buffer) {
-            self.request_workspace_close(buffer, true)?;
-        } else if !self.retained_by_other_client(buffer) {
-            self.editable_document(buffer)?;
-            self.remove_file_watch(buffer);
-            self.buffers.remove(&buffer);
-            self.client_state.resources.workspace_changed = true;
+
+        let text = self.editable_document(buffer)?;
+        if text.path().is_some() {
+            // Workspace lists and subscriptions can still refer to this ID.
+            text.discard_changes()?;
+            self.client_state.status = self.finish_document_reload(buffer);
+            return Ok(CommandOutcome::Applied);
         }
-        Ok(CommandOutcome::Applied)
+
+        let replacement = self
+            .projected_client_workspace()
+            .buffers
+            .into_iter()
+            .find(|&id| {
+                id != buffer && self.is_switchable_buffer(id) && self.document(id).is_some()
+            })
+            .unwrap_or_else(|| self.add_scratch_buffer());
+        let text = self
+            .buffers
+            .get_mut(&replacement)
+            .and_then(Buffer::text)
+            .expect("the replacement scratch or workspace document is editable");
+        // A disconnected host may still point at an unnamed buffer inherited on attach.
+        for client in self.parked_clients.values_mut() {
+            client.replace_scratch(buffer, replacement, text);
+            client.forget_buffer(buffer, replacement, Some(replacement));
+        }
+        self.client_state.replace_scratch(buffer, replacement, text);
+        self.forget_workspace_buffer(buffer, replacement);
+        self.client_state.resources.workspace_changed = true;
+        Ok(CommandOutcome::ScratchDiscarded {
+            buffer_id: buffer,
+            replacement,
+        })
     }
 
     pub(crate) fn edit_document(

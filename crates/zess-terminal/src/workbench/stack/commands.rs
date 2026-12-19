@@ -76,6 +76,26 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        let last_group = self
+            .stack
+            .layers
+            .values()
+            .flatten()
+            .all(|layer| ids.contains(&layer.id));
+        if last_group && force {
+            let (buffers, models) = self.save_targets(self.stack.layers.values().flatten(), state);
+            effects.push(Effect::Command(CommandAction::ForceClientExit {
+                buffers: buffers
+                    .into_iter()
+                    .filter_map(|(id, modified)| modified.then_some(id))
+                    .collect(),
+                models: models
+                    .into_iter()
+                    .filter_map(|(id, modified)| modified.then_some(id))
+                    .collect(),
+            }));
+            return Ok(());
+        }
         self.check_removal(ids, force, state, effects)?;
         if self
             .stack

@@ -76,6 +76,29 @@ impl Workbench {
             self.other_pages.get(&view)
         }
     }
+    pub(crate) fn stack_documents(&self) -> BTreeSet<u64> {
+        let mut documents = BTreeSet::new();
+        for pane in self.panes.iter().flat_map(DocumentPanes::panes) {
+            let Some(layers) = self.stack.layers.get(&pane.view_id) else {
+                documents.insert(pane.buffer_id);
+                continue;
+            };
+            for layer in layers {
+                match &layer.content {
+                    LayerContent::Document { buffer_id, .. } => {
+                        documents.insert(*buffer_id);
+                    }
+                    LayerContent::ProjectDiff { buffer_ids, .. } => {
+                        documents.extend(buffer_ids);
+                        documents.extend(self.git_save_targets());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        documents
+    }
+
     // The visible text and item views own the live cursor until the next structural edit.
     fn capture_stack(&mut self, pane: DocumentPane) {
         let DocumentPane {

@@ -941,9 +941,6 @@ impl SessionServer {
                     another_attached,
                 );
                 self.session.select_client(client_id, None);
-                if let Some(view) = &terminal.workspace_view {
-                    self.session.retain_stack_documents(view);
-                }
                 if let Some(attached) = attachment {
                     attached.detach_resources(
                         &mut self.session,
@@ -1042,7 +1039,6 @@ impl SessionServer {
                 connection.send(&ServerMessage::FormattedStatusline { id, result })?;
             }
             ClientMessage::SaveWorkspaceView { view } => {
-                self.session.retain_stack_documents(&view);
                 terminal.workspace_view = Some(view);
                 connection.send(&ServerMessage::WorkspaceViewSaved)?;
             }
@@ -1150,7 +1146,10 @@ impl SessionServer {
             .expect("an attached client should have terminal state");
         let published = &mut terminal.published;
         let server_instance = &self.published.server_instance;
-        let client_exit = matches!(&action, CommandAction::ClientExit { .. });
+        let client_exit = matches!(
+            &action,
+            CommandAction::ClientExit { .. } | CommandAction::ForceClientExit { .. }
+        );
         let exit_policy = if another_attached {
             zess_plugin::OnClientExit::Keep
         } else {

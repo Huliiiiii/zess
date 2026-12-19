@@ -152,6 +152,8 @@ impl<C: Clipboard> ClientSession<C> {
         ui: &mut ClientUiState,
     ) -> Result<()> {
         if let (Some(active), Some(remote)) = (connection.synchronized_mut(), &self.remote) {
+            self.commands
+                .synchronize_stack_documents(&mut self.workbench, active)?;
             ui.dirty |= self
                 .commands
                 .queue_workspace_action(&remote.state, &mut self.workbench);
@@ -299,6 +301,8 @@ impl<C: Clipboard> ClientSession<C> {
         ui: &mut ClientUiState,
     ) -> Result<()> {
         if let (Some(active), Some(remote)) = (connection.synchronized_mut(), &self.remote) {
+            self.commands
+                .synchronize_stack_documents(&mut self.workbench, active)?;
             for request in self.workbench.documents.requests() {
                 active.send(&ClientMessage::Document(request))?;
             }

@@ -389,6 +389,7 @@ pub(crate) struct Documents {
     closed: BTreeMap<u64, ClosedEdits>,
     // Open documents remain subscribed until their workspace buffer closes.
     subscriptions: BTreeMap<u64, SubscriptionRead>,
+    stack_documents: BTreeSet<u64>,
     stream: DocumentStream,
     registers: Registers,
     history: InsertHistory,
@@ -502,7 +503,29 @@ impl Documents {
         }
     }
 
+    pub(super) fn update_stack_documents(
+        &mut self,
+        mut buffers: BTreeSet<u64>,
+    ) -> Option<zess_protocol::ClientMessage> {
+        // Keep the previous entry until its last local edit reaches the server.
+        buffers.extend(
+            self.copies
+                .iter()
+                .filter_map(|(&id, doc)| doc.has_pending().then_some(id)),
+        );
+        if self.stack_documents == buffers {
+            return None;
+        }
+        self.stack_documents = buffers;
+        Some(zess_protocol::ClientMessage::Resource {
+            request: zess_protocol::resource::ResourceRequest::StackDocuments {
+                buffers: self.stack_documents.iter().copied().collect(),
+            },
+        })
+    }
+
     pub(crate) fn reconnect(&mut self) {
+        self.stack_documents.clear();
         self.stream = DocumentStream::default();
         for read in self.subscriptions.values_mut() {
             *read = SubscriptionRead::Queued;
@@ -886,10 +909,9 @@ impl Documents {
         }
     }
 
+    // Both explicit reload and force-close can replace the entire replica.
     pub(super) fn reload_submitted(&mut self, buffer: u64) {
-        if let Some(doc) = self.copies.get_mut(&buffer)
-            && matches!(doc.reload, Some(Reload::Queued { .. }))
-        {
+        if let Some(doc) = self.copies.get_mut(&buffer) {
             doc.reload = Some(Reload::Submitted);
         }
     }

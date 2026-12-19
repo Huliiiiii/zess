@@ -961,6 +961,25 @@ impl TextBuffer {
         Ok(())
     }
 
+    /// Reopens the file without retaining edits in undo or redo history.
+    pub fn discard_changes(&mut self) -> Result<()> {
+        let path = self.path().context("buffer has no file name")?;
+        let mut fresh = Self::open_with_capabilities(
+            path,
+            self.filesystem.clone(),
+            self.syntax_provider.clone(),
+        )?;
+        fresh.version = self.version + 1;
+        fresh.document_version = self.document_version + 1;
+        fresh.registers = self.registers.clone();
+        fresh.insert_history = self.insert_history.clone();
+        for &id in self.views.keys() {
+            fresh.ensure_view(id);
+        }
+        *self = fresh;
+        Ok(())
+    }
+
     /// Applies a disk snapshot to every attached view, including hidden buffers.
     pub fn reload_contents(&mut self, target: PathBuf, contents: &str) {
         let selection = self
