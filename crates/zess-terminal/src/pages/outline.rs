@@ -263,8 +263,8 @@ impl Pages {
     }
 
     pub(super) fn open_multi_buffer_outline(&mut self, documents: ProjectDocuments) {
-        self.resume();
-        self.release(false);
+        self.suspended = false;
+        self.cover();
         let mut page = Page::new(
             self.transport.allocate_page(),
             PageSource {
@@ -275,6 +275,7 @@ impl Pages {
             self.transport.clone(),
         );
         page.set_project_symbols(documents);
+        self.navigated = true;
         self.stack.push(page);
         self.subscribe();
     }

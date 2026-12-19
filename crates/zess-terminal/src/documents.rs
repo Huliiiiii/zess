@@ -445,6 +445,17 @@ impl Documents {
         }
     }
 
+    pub(crate) fn move_view(&mut self, buffer: u64, from: u64, to: u64) {
+        let Some(doc) = self.copies.get_mut(&buffer) else {
+            return;
+        };
+        if from == to || !doc.views.remove(&from) {
+            return;
+        }
+        doc.views.insert(to);
+        doc.edit(|text| text.move_view(from, to));
+    }
+
     pub(crate) fn remove_view(&mut self, view: u64) {
         for doc in self.copies.values_mut() {
             doc.remove_view(view);

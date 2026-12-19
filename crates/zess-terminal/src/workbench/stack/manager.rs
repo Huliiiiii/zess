@@ -26,7 +26,7 @@ impl StackState {
         &mut self,
         host: u64,
     ) -> Option<(&mut Manager, &[Layer])> {
-        let manager = self.managers.get_mut(&host)?;
+        let manager = self.managers.get_mut(&self.layers.get(&host)?.last()?.id)?;
         let layers = self.layers.get(&manager.position.target)?;
         manager.reconcile(layers);
         Some((manager, layers))
@@ -212,8 +212,7 @@ impl Manager {
         let rows = Rows::Stack(layers);
         let primary = rows.position(selection.primary.as_deref());
         let single = primary.is_some()
-            && selection.selected.len() == 1
-            && selection.selected.first() == selection.primary.as_ref()
+            && selection.selected.as_slice() == selection.primary.as_slice()
             && selection.anchor == selection.primary;
         if single {
             return;

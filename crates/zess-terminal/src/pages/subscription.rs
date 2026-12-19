@@ -13,8 +13,6 @@ struct PendingSourceNavigation {
 
 pub(super) struct PageSubscription {
     pub(super) id: u64,
-    // An active page gets a new transport ID after reconnect.
-    pub(super) first_id: u64,
     pub(super) item_source_revision: Option<ItemSourceRevision>,
     pub(super) patch_revision: Option<u64>,
     generation: u64,
@@ -29,10 +27,9 @@ pub(super) enum PageReply {
 }
 
 impl PageSubscription {
-    const fn new(id: u64, first_id: u64) -> Self {
+    const fn new(id: u64) -> Self {
         Self {
             id,
-            first_id,
             item_source_revision: None,
             patch_revision: None,
             generation: 0,
@@ -229,6 +226,17 @@ impl Page {
     }
 }
 
+impl PageTransport {
+    pub(super) fn release_covered(&self, page_id: PageId) {
+        if let Some((subscription_id, _)) = self.covered_subscriptions.borrow_mut().remove(&page_id)
+        {
+            self.requests.borrow_mut().push(ClientMessage::Resource {
+                request: ResourceRequest::Release { subscription_id },
+            });
+        }
+    }
+}
+
 impl Pages {
     pub(super) fn subscribe(&mut self) {
         if self.suspended {
@@ -244,17 +252,14 @@ impl Pages {
         page.live_diff_request = None;
         page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
         let subscription_id = allocate_id(&self.transport.subscription);
-        let first_id = page
-            .subscription
-            .as_ref()
-            .map_or(subscription_id, |previous| previous.first_id);
         if let Some(previous) = &page.subscription {
             self.transport
                 .git_worktree
                 .borrow_mut()
                 .release_recovery(previous.id);
         }
-        page.subscription = Some(PageSubscription::new(subscription_id, first_id));
+        self.transport.release_covered(page.position.page_id);
+        page.subscription = Some(PageSubscription::new(subscription_id));
         page.preview_focus = PreviewFocus::Automatic;
         page.identity = None;
         page.revalidate_file_rows();
@@ -281,20 +286,45 @@ impl Pages {
             .push(ClientMessage::Resource { request });
     }
 
-    pub(crate) fn command_origin(&self) -> Option<(PageId, u64)> {
-        let page = self.stack.last()?;
-        Some((page.position.page_id, page.subscription.as_ref()?.first_id))
-    }
-
     pub(crate) fn command_result_subscription(&self, page_id: PageId, origin: u64) -> Option<u64> {
         let page = self.stack.last()?;
-        let subscription = page.subscription.as_ref()?;
-        (page.position.page_id == page_id
-            && (subscription.first_id..=subscription.id).contains(&origin))
-        .then_some(subscription.id)
+        if page.position.page_id != page_id || origin < page.activated_at {
+            return None;
+        }
+        page.subscription_id()
+    }
+
+    pub(crate) fn covers(&self, page_id: PageId) -> bool {
+        self.stack
+            .iter()
+            .chain(self.inactive_tabs.values().flatten())
+            .any(|page| page.position.page_id == page_id && page.subscription.is_none())
+    }
+
+    pub(super) fn cover(&mut self) {
+        self.abort_filter();
+        let Some(page) = self.stack.last_mut() else {
+            return;
+        };
+        let track_changes = matches!(page.rows, PageRows::Plugin(_) | PageRows::WorkspaceFiles(_))
+            && !page.is_git()
+            && !matches!(page.cache_policy, PageCachePolicy::GitFiles(_))
+            && page.position.source.kind.as_str() != zess_plugin::OUTLINE;
+        if !track_changes {
+            self.release(false);
+            return;
+        }
+        // Releasing a subscription also drops any unpublished model changes in the session.
+        if let Some(subscription) = page.subscription.take() {
+            self.transport.covered_subscriptions.borrow_mut().insert(
+                page.position.page_id,
+                (subscription.id, page.position.model_id()),
+            );
+        }
     }
 
     pub(crate) fn reconnect(&mut self) {
+        self.transport.covered_subscriptions.borrow_mut().clear();
         self.abort_filter();
         self.subscribe();
     }
@@ -347,7 +377,10 @@ impl Pages {
         subscribed_copy: bool,
     ) {
         let page_id = position.page_id;
-        self.discard_child_tabs(page_id);
+        self.transport.release_covered(page_id);
+        for child in position.inactive_tabs.iter().flat_map(|tab| &tab.stack) {
+            self.discard_stack_page(child, false, true);
+        }
         self.transport.file_cache.borrow_mut().forget_page(page_id);
         self.transport
             .render_cache
@@ -386,6 +419,10 @@ impl Pages {
             .filter(|page| !page.has_document_outline())
             .map(|page| {
                 let page_id = page.position.page_id;
+                self.transport
+                    .covered_subscriptions
+                    .borrow_mut()
+                    .remove(&page_id);
                 cache.forget_page(page_id);
                 if let Some(subscription) = page.subscription_id() {
                     self.transport

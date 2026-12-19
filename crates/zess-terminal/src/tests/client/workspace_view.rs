@@ -334,6 +334,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
                     mode: "normal".into(),
                     filter: None,
                     files_expanded: None,
+                    inactive_tabs: Vec::new(),
                     preview: None,
                 }],
                 ..Default::default()

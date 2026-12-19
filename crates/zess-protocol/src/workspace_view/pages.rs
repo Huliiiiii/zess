@@ -25,6 +25,8 @@ pub struct PagePosition<M = String> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_expanded: Option<BTreeSet<String>>,
     pub preview: Option<PreviewPosition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inactive_tabs: Vec<PageTabPosition>,
 }
 
 impl<M> PagePosition<M> {
@@ -45,7 +47,23 @@ impl<M> PagePosition<M> {
             filter: self.filter,
             files_expanded: self.files_expanded,
             preview: self.preview,
+            inactive_tabs: self.inactive_tabs,
         }
+    }
+}
+
+impl PagePosition {
+    pub fn positions(&self) -> impl Iterator<Item = &Self> {
+        let mut pending = Vec::new();
+        std::iter::successors(Some(self), move |page| {
+            pending.extend(
+                page.inactive_tabs
+                    .iter()
+                    .rev()
+                    .flat_map(|tab| tab.stack.iter().rev()),
+            );
+            pending.pop()
+        })
     }
 }
 
@@ -82,6 +100,7 @@ impl PageWorkspace {
             .iter()
             .chain(&self.cached)
             .chain(self.inactive_tabs.iter().flat_map(|tab| &tab.stack))
+            .flat_map(PagePosition::positions)
     }
 }
 use std::collections::BTreeSet;

@@ -160,6 +160,7 @@ struct Page {
     visible_preview: Option<PageCacheEntry>,
     visible_rows: Option<PageCacheEntry>,
     subscription: Option<PageSubscription>,
+    activated_at: u64,
     filter_edit: Option<PageFilterEdit>,
     pending_filter_anchors: Option<ItemAnchors>,
     preview_focus: PreviewFocus,
@@ -196,6 +197,7 @@ impl Page {
                 mode: ModeId::NORMAL,
                 filter: None,
                 files_expanded: None,
+                inactive_tabs: Vec::new(),
                 preview: None,
             },
             transport,
@@ -214,6 +216,7 @@ impl Page {
             visible_preview: None,
             visible_rows: None,
             subscription: None,
+            activated_at: 0,
             filter_edit: None,
             pending_filter_anchors: None,
             preview_focus: PreviewFocus::Automatic,
@@ -405,6 +408,7 @@ struct PageTransport {
     outline_backend: RefCell<OutlineBackend>,
     context_epoch: Cell<u64>,
     modified_models: RefCell<HashSet<PageId>>,
+    covered_subscriptions: RefCell<BTreeMap<PageId, (u64, PageId)>>,
     page_watermarks: RefCell<BTreeMap<u64, u64>>,
     subscription: Cell<u64>,
     diff_view: Cell<u64>,
@@ -458,12 +462,40 @@ fn allocate_id(counter: &Cell<u64>) -> u64 {
     next
 }
 
+type InactiveTabs = BTreeMap<(Option<PageId>, String, String), Vec<Page>>;
+
+struct PageResource {
+    page: Page,
+    width: u16,
+    height: u16,
+    inactive: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PageResources {
+    pages: BTreeMap<PageId, PageResource>,
+    inactive_tabs: InactiveTabs,
+}
+
+fn move_child_tabs(parent: PageId, from: &mut InactiveTabs, to: &mut InactiveTabs) {
+    let tabs = from
+        .extract_if(.., |(owner, _, _), _| *owner == Some(parent))
+        .collect::<Vec<_>>();
+    for (key, children) in tabs {
+        for child in &children {
+            move_child_tabs(child.position.page_id, from, to);
+        }
+        to.insert(key, children);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Pages {
     stack: Vec<Page>,
     suspended: bool,
     cached: Vec<Page>,
-    inactive_tabs: BTreeMap<(Option<PageId>, String, String), Vec<Page>>,
+    inactive_tabs: InactiveTabs,
+    navigated: bool,
     transport: Rc<PageTransport>,
     effects: Vec<HostRequest>,
     actions: Vec<CommandAction>,
@@ -886,6 +918,7 @@ impl Pages {
         server: &zess_protocol::ServerInstanceId,
     ) -> u64 {
         self.transport.git_worktree.borrow_mut().attach(server);
+        self.transport.covered_subscriptions.borrow_mut().clear();
         self.transport.context_epoch.replace(context_epoch)
     }
 
@@ -1270,63 +1303,124 @@ impl Pages {
         }
     }
 
-    pub(crate) fn stack_positions(&self) -> Vec<PagePosition> {
-        self.stack.iter().map(Page::snapshot).collect()
+    fn stack_position(&self, page: &Page) -> PagePosition {
+        let mut position = page.snapshot();
+        position.inactive_tabs = self
+            .inactive_tabs
+            .iter()
+            .filter(|((parent, _, _), _)| *parent == Some(position.page_id))
+            .map(|((parent, group, tab), children)| PageTabPosition {
+                parent: *parent,
+                group: group.clone(),
+                tab: tab.clone(),
+                stack: children
+                    .iter()
+                    .map(|child| self.stack_position(child))
+                    .collect(),
+            })
+            .collect();
+        position
     }
 
-    pub(crate) fn set_stack_positions(&mut self, positions: Vec<PagePosition>, suspended: bool) {
-        let previous = self.active_page_id().filter(|_| !self.suspended);
-        let next = positions
-            .last()
-            .filter(|_| !suspended)
-            .map(|position| position.page_id);
-        let switched = previous != next;
-        if switched && previous.is_some() {
-            self.release(false);
-        }
+    pub(crate) fn stack_positions(&self) -> Vec<PagePosition> {
+        self.stack
+            .iter()
+            .map(|page| self.stack_position(page))
+            .collect()
+    }
 
-        let mut pages = self
-            .stack
-            .drain(..)
-            .map(|page| (page.position.page_id, page))
-            .collect::<BTreeMap<_, _>>();
+    pub(crate) fn take_navigation(&mut self) -> Option<Vec<PagePosition>> {
+        std::mem::take(&mut self.navigated).then(|| self.stack_positions())
+    }
+
+    pub(crate) fn take_resources(&mut self, resources: &mut PageResources) {
+        for page in self.stack.drain(..) {
+            let id = page.position.page_id;
+            move_child_tabs(id, &mut self.inactive_tabs, &mut resources.inactive_tabs);
+            resources.pages.insert(
+                id,
+                PageResource {
+                    page,
+                    width: self.width,
+                    height: self.height,
+                    inactive: self.inactive,
+                },
+            );
+        }
+    }
+
+    fn restore_page(&mut self, mut position: PagePosition) -> Page {
+        self.restore_child_tabs(std::mem::take(&mut position.inactive_tabs));
+        Page::restore(position, &self.workspace, &self.transport)
+    }
+
+    fn restore_child_tabs(&mut self, tabs: Vec<PageTabPosition>) {
+        for tab in tabs {
+            if tab.stack.is_empty() {
+                continue;
+            }
+            let children = tab
+                .stack
+                .into_iter()
+                .map(|child| self.restore_page(child))
+                .collect();
+            self.inactive_tabs
+                .insert((tab.parent, tab.group, tab.tab), children);
+        }
+    }
+
+    pub(crate) fn set_stack_positions(
+        &mut self,
+        positions: Vec<PagePosition>,
+        suspended: bool,
+        resources: &mut PageResources,
+    ) {
+        let mut resized = false;
         for position in positions {
-            let page = pages
-                .remove(&position.page_id)
-                .or_else(|| {
-                    self.cached
-                        .iter()
-                        .position(|p| p.position.page_id == position.page_id)
-                        .map(|index| self.cached.remove(index))
-                })
-                .unwrap_or_else(|| Page::restore(position, &self.workspace, &self.transport));
+            let id = position.page_id;
+            let page = if let Some(resource) = resources.pages.remove(&id) {
+                move_child_tabs(id, &mut resources.inactive_tabs, &mut self.inactive_tabs);
+                resized = (resource.width, resource.height, resource.inactive)
+                    != (self.width, self.height, self.inactive);
+                resource.page
+            } else {
+                self.restore_page(position)
+            };
             self.stack.push(page);
         }
+        self.navigated = false;
         self.suspended = suspended;
-
-        if switched && next.is_some() {
+        if suspended {
+            return;
+        }
+        if self.subscription().is_none() {
             self.subscribe();
+        } else if resized && !self.has_multi_buffer_outline() {
+            self.update(ResourceEvent::Resize);
         }
     }
 
-    pub(crate) fn clone_stack_position<M: Clone>(
-        &self,
-        position: &PagePosition<M>,
-    ) -> PagePosition<M> {
-        PagePosition {
-            page_id: self.transport.allocate_page(),
-            clone_from: Some(PageSplit {
-                source: position.page_id,
-                model: position.model_id(),
-            }),
-            ..position.clone()
+    pub(crate) fn clone_stack_position(&self, position: &PagePosition) -> PagePosition {
+        let mut copy = position.clone();
+        copy.page_id = self.transport.allocate_page();
+        copy.clone_from = Some(PageSplit {
+            source: position.page_id,
+            model: position.model_id(),
+        });
+        for tab in &mut copy.inactive_tabs {
+            tab.parent = Some(copy.page_id);
+            for child in &mut tab.stack {
+                *child = self.clone_stack_position(child);
+            }
         }
+        copy
     }
 
-    pub(crate) fn stack_page_info(
-        &self,
-        position: &PagePosition,
-    ) -> (String, Option<PageId>, bool) {
+    pub(crate) fn modified(&self, model: PageId) -> bool {
+        self.transport.modified_models.borrow().contains(&model)
+    }
+
+    pub(crate) fn stack_page_info(&self, position: &PagePosition) -> (String, PageId, bool) {
         let kind = position.source.kind.as_str();
         let title = self
             .stack
@@ -1336,9 +1430,7 @@ impl Pages {
             .filter(|title| !title.is_empty())
             .unwrap_or(kind);
         let model = position.model_id();
-        let modified = self.transport.modified_models.borrow().contains(&model);
-        let editable = kind == "files" || modified;
-        (title.to_owned(), editable.then_some(model), modified)
+        (title.to_owned(), model, self.modified(model))
     }
 
     pub(crate) fn mark_stack_page_saved(&self, model: PageId) {
@@ -1349,8 +1441,10 @@ impl Pages {
         let source = self.stack.last().expect("split requires a visible page");
         let mut pages = self.sibling();
         pages.last_search.clone_from(&self.last_search);
-        let mut position = self.clone_stack_position(&source.position);
-        position.files_expanded = source.files_expansion();
+        let mut position = self
+            .clone_stack_position(&self.stack_position(source))
+            .map_mode(|_| source.position.mode);
+        pages.restore_child_tabs(std::mem::take(&mut position.inactive_tabs));
         let page_id = position.page_id;
         pages.stack.push(Page {
             position,
@@ -1384,7 +1478,7 @@ impl Pages {
     }
 
     pub(crate) fn suspend(&mut self) {
-        self.release(false);
+        self.cover();
         self.suspended = true;
     }
 
@@ -1397,6 +1491,10 @@ impl Pages {
 
     pub(crate) fn return_to_document(&mut self) {
         self.release(false);
+        for page in &self.stack {
+            self.transport.release_covered(page.position.page_id);
+        }
+        self.navigated = !self.stack.is_empty();
         self.cached.extend(
             self.stack
                 .drain(..)
@@ -1410,40 +1508,24 @@ impl Pages {
             kind: kind.into(),
             argument,
         };
-        if let Some(page) = self.stack.last()
-            && page.position.source == source
-        {
-            if !self.suspended {
-                return;
-            }
-            if !page.document_scoped || page.position.source_buffer == self.source_buffer {
-                let position = self.clone_stack_position(&page.snapshot());
-                self.stack
-                    .push(Page::restore(position, &self.workspace, &self.transport));
-                self.resume();
-                return;
-            }
-        }
-
+        self.navigated = true;
         let source_buffer = if self.suspended {
             self.suspended = false;
             self.source_buffer
         } else {
-            self.release(false);
+            self.cover();
             self.stack
                 .last()
                 .map_or(self.source_buffer, |page| page.position.source_buffer)
         };
-        let parent = self.active_page_id();
-        let tab = self.inactive_tabs.iter().find_map(|(address, stack)| {
-            let page = stack.first().unwrap();
-            (address.0 == parent
-                && page.position.source == source
-                && (!page.document_scoped || page.position.source_buffer == source_buffer))
-                .then(|| address.clone())
-        });
-        if let Some(tab) = tab {
-            self.stack.extend(self.inactive_tabs.remove(&tab).unwrap());
+        if let Some(page) = self.stack.iter().rev().find(|page| {
+            page.position.source == source
+                && (!page.document_scoped || page.position.source_buffer == source_buffer)
+        }) {
+            let mut position = self.clone_stack_position(&page.snapshot());
+            position.source_buffer = source_buffer;
+            self.stack
+                .push(Page::restore(position, &self.workspace, &self.transport));
             self.subscribe();
             return;
         }
@@ -1460,6 +1542,7 @@ impl Pages {
                 self.transport.clone(),
             )
         };
+        page.activated_at = self.transport.subscription.get() + 1;
         page.position.source_buffer = source_buffer;
         page.previews.set_root(&self.workspace);
         self.stack.push(page);
@@ -1470,6 +1553,10 @@ impl Pages {
         for page in stack {
             let page_id = page.position.page_id;
             self.discard_child_tabs(page_id);
+            self.transport
+                .covered_subscriptions
+                .borrow_mut()
+                .remove(&page_id);
             if page.has_local_outline() {
                 continue;
             }
@@ -1497,7 +1584,8 @@ impl Pages {
     }
 
     pub(crate) fn cache_stack_top(&mut self) {
-        self.suspend();
+        self.release(false);
+        self.suspended = true;
         if let Some(page) = self.stack.pop()
             && page.multi_buffer().is_none()
         {
@@ -1516,6 +1604,7 @@ impl Pages {
             return true;
         }
         self.release(force);
+        self.navigated = true;
         let page = self.stack.pop().unwrap();
         if force {
             self.discard_child_tabs(page.position.page_id);
@@ -1570,6 +1659,7 @@ impl Pages {
             .map(|index| self.stack[index].position.page_id);
 
         self.release(false);
+        self.navigated = true;
         let outgoing = self.stack.split_off(root);
         if let Some(replaced) = self
             .inactive_tabs
@@ -2165,15 +2255,20 @@ impl Pages {
     pub(crate) fn snapshot(&self) -> PageWorkspace {
         let mut workspace = PageWorkspace {
             stack: self.stack_positions(),
-            cached: self.cached.iter().map(Page::snapshot).collect(),
+            cached: self
+                .cached
+                .iter()
+                .map(|page| self.stack_position(page))
+                .collect(),
             inactive_tabs: self
                 .inactive_tabs
                 .iter()
+                .filter(|((parent, _, _), _)| parent.is_none())
                 .map(|((parent, group, tab), pages)| PageTabPosition {
                     parent: *parent,
                     group: group.clone(),
                     tab: tab.clone(),
-                    stack: pages.iter().map(Page::snapshot).collect(),
+                    stack: pages.iter().map(|page| self.stack_position(page)).collect(),
                 })
                 .collect(),
             suspended: self.suspended,
@@ -2183,12 +2278,9 @@ impl Pages {
         workspace
     }
 
-    pub(crate) fn restore(
-        &mut self,
-        workspace: PageWorkspace,
-        command_origin: Option<(PageId, u64)>,
-    ) {
+    pub(crate) fn restore(&mut self, workspace: PageWorkspace) {
         self.release(false);
+        self.navigated = false;
         self.suspended = workspace.suspended;
         {
             let mut watermarks = self.transport.page_watermarks.borrow_mut();
@@ -2204,40 +2296,19 @@ impl Pages {
             }
             modified.extend(workspace.modified_models);
         }
+        self.inactive_tabs.clear();
         self.stack = workspace
             .stack
             .into_iter()
-            .map(|position| Page::restore(position, &self.workspace, &self.transport))
+            .map(|position| self.restore_page(position))
             .collect();
         self.cached = workspace
             .cached
             .into_iter()
-            .map(|position| Page::restore(position, &self.workspace, &self.transport))
+            .map(|position| self.restore_page(position))
             .collect();
-        self.inactive_tabs = workspace
-            .inactive_tabs
-            .into_iter()
-            .filter(|tab| !tab.stack.is_empty())
-            .map(|tab| {
-                (
-                    (tab.parent, tab.group, tab.tab),
-                    tab.stack
-                        .into_iter()
-                        .map(|position| Page::restore(position, &self.workspace, &self.transport))
-                        .collect(),
-                )
-            })
-            .collect();
+        self.restore_child_tabs(workspace.inactive_tabs);
         self.subscribe();
-        if let Some((page_id, first_id)) = command_origin
-            && let Some(page) = self
-                .stack
-                .last_mut()
-                .filter(|page| page.position.page_id == page_id)
-            && let Some(subscription) = &mut page.subscription
-        {
-            subscription.first_id = first_id;
-        }
     }
 
     pub(crate) fn take_requests(&self) -> Vec<ClientMessage> {

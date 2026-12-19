@@ -205,6 +205,7 @@ struct PendingOperation {
     completion: OperationCompletion,
     interaction: u64,
     awaits_exit_notice: bool,
+    waiting_for_page: Option<zess_protocol::resource::PageId>,
 }
 
 pub(super) struct ClientCommands {
@@ -415,6 +416,45 @@ impl ClientCommands {
         None
     }
 
+    pub(super) fn resume_page_commands(
+        &mut self,
+        server: &ServerInstanceId,
+        active: &mut Connection,
+        workbench: &workbench::Workbench,
+        detaching: bool,
+    ) -> Result<()> {
+        let leaving = detaching
+            || self
+                .queued
+                .iter()
+                .any(|command| matches!(command.scope(), CommandScope::Workspace));
+        let mut ready = self
+            .operations
+            .iter()
+            .filter_map(|(&id, operation)| {
+                let page = operation.waiting_for_page?;
+                (leaving || !workbench.page_covered(page)).then_some(id)
+            })
+            .collect::<Vec<_>>();
+        ready.sort_unstable();
+        for request_id in ready {
+            if leaving {
+                self.take_operation(request_id);
+                self.acknowledge_result(active, server.clone(), request_id)?;
+            } else {
+                self.operations
+                    .get_mut(&request_id)
+                    .expect("each ready command should still be pending")
+                    .waiting_for_page = None;
+                active.send(&ClientMessage::QueryOperation {
+                    request_id,
+                    server_instance: server.clone(),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn submit_ready(
         &mut self,
         server: &ServerInstanceId,
@@ -473,6 +513,7 @@ impl ClientCommands {
                     completion,
                     interaction: command.interaction,
                     awaits_exit_notice,
+                    waiting_for_page: None,
                 },
             );
             active.send(&message)?;
@@ -797,6 +838,20 @@ impl ClientCommands {
                 ..
             } if !connection.synchronized() => {}
             OperationResult::Completed { outcome, .. } => {
+                // The session retains private page documents until their command result is acknowledged.
+                if let CommandOutcome::PageApplied {
+                    page_id,
+                    navigation,
+                    document,
+                    ..
+                } = &outcome
+                    && (!navigation.is_empty() || document.is_some())
+                    && workbench.page_covered(*page_id)
+                    && let Some(operation) = self.operations.get_mut(&request_id)
+                {
+                    operation.waiting_for_page = Some(*page_id);
+                    return Ok(effects);
+                }
                 if let Some(operation) = self.take_operation(request_id) {
                     if operation.awaits_exit_notice && matches!(outcome, CommandOutcome::Applied) {
                         connection.await_exit_notice();

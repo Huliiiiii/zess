@@ -166,13 +166,8 @@ impl Page {
             self.options = metadata.options;
         }
         if let Some(modified) = output.modified {
-            let model = self.position.model_id();
-            let mut models = self.transport.modified_models.borrow_mut();
-            if modified {
-                models.insert(model);
-            } else {
-                models.remove(&model);
-            }
+            self.transport
+                .set_modified(self.position.model_id(), modified);
         }
 
         let waiting_for_rows = !rows_unchanged
@@ -335,6 +330,15 @@ impl Page {
 }
 
 impl PageTransport {
+    fn set_modified(&self, model: PageId, modified: bool) {
+        let mut models = self.modified_models.borrow_mut();
+        if modified {
+            models.insert(model);
+        } else {
+            models.remove(&model);
+        }
+    }
+
     fn apply_git_worktree(
         &self,
         workspace: &str,
@@ -479,6 +483,22 @@ impl Pages {
         (unhandled, retry_preview)
     }
 
+    fn apply_background_update(&mut self, update: &ResourceUpdate) {
+        if let Some(modified) = update.output.modified
+            && let Some(&(_, model)) = self
+                .transport
+                .covered_subscriptions
+                .borrow()
+                .values()
+                .find(|(subscription, _)| *subscription == update.subscription_id)
+        {
+            self.transport.set_modified(model, modified);
+        }
+        if let Some(document) = &update.document {
+            self.discard_document(document);
+        }
+    }
+
     pub(crate) fn apply(&mut self, mut update: ResourceUpdate) -> PagePublication {
         if let ResourceUpdateKind::ProjectSymbols(symbols) = update.kind {
             if self.subscription() == Some(update.subscription_id) {
@@ -491,6 +511,7 @@ impl Pages {
                 return PagePublication::default();
             }
             self.release(false);
+            self.navigated = true;
             let page = self.stack.pop().unwrap();
             if page.multi_buffer().is_none() {
                 self.cached.push(page);
@@ -508,9 +529,7 @@ impl Pages {
                 .accept(&update, page.position.selection.primary.as_deref())?;
             Some((page, reply))
         }) else {
-            if let Some(document) = update.document {
-                self.discard_document(&document);
-            }
+            self.apply_background_update(&update);
             return PagePublication::default();
         };
         if matches!(reply, PageReply::SourceNavigation) {

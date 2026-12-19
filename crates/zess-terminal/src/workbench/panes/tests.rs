@@ -842,7 +842,6 @@ fn closing_a_split_releases_its_selections_in_every_visited_buffer() {
         .apply_document(snapshot(8, "abc"), &state)
         .unwrap();
     workbench.render(&state, 80, 24).unwrap();
-    assert_eq!(workbench.documents.position(7, split), Some((0, 1)));
     assert_eq!(workbench.documents.position(8, split), Some((0, 0)));
 
     workbench

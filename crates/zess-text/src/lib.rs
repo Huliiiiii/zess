@@ -1406,6 +1406,23 @@ impl TextBuffer {
         self.views.remove(&id);
     }
 
+    /// Moves a view and its open edit group, replacing any view at the destination.
+    pub fn move_view(&mut self, from: u64, to: u64) {
+        if from == to {
+            return;
+        }
+        let Some(view) = self.views.remove(&from) else {
+            return;
+        };
+        self.remove_view(to);
+        if let EditTransaction::Active(group) = &mut self.group
+            && group.owner == EditOwner::View(from)
+        {
+            group.owner = EditOwner::View(to);
+        }
+        self.views.insert(to, view);
+    }
+
     pub fn clone_view(&mut self, from: u64, to: u64) {
         self.ensure_view(from);
 

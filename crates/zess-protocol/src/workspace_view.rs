@@ -8,7 +8,7 @@ use crate::{TextRange, resource::PageId};
 pub mod layout;
 pub mod pages;
 
-pub use layout::{Axis, Direction, DocumentPane, DocumentPanes};
+pub use layout::{Axis, Direction, DocumentPane, DocumentPanes, PanePosition};
 pub use pages::PagePosition;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,6 +134,7 @@ impl WorkspaceView {
                 LayerContent::Page(page) => Some(page.as_ref()),
                 _ => None,
             })
+            .flat_map(PagePosition::positions)
     }
 }
 

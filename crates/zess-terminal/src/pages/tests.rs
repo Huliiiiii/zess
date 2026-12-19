@@ -56,6 +56,15 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
     }
 }
 
+fn project_pages(pages: &mut Pages, positions: Vec<PagePosition>, suspended: bool) {
+    if suspended || pages.active_page_id() != positions.last().map(|position| position.page_id) {
+        pages.suspend();
+    }
+    let mut resources = PageResources::default();
+    pages.take_resources(&mut resources);
+    pages.set_stack_positions(positions, suspended, &mut resources);
+}
+
 #[test]
 fn rearranging_hidden_pages_preserves_the_visible_subscription() {
     let mut pages = Pages::default();
@@ -67,13 +76,13 @@ fn rearranging_hidden_pages_preserves_the_visible_subscription() {
 
     let mut positions = pages.stack_positions();
     positions.swap(0, 1);
-    pages.set_stack_positions(positions.clone(), false);
+    project_pages(&mut pages, positions.clone(), false);
 
     assert_eq!(pages.stack_positions(), positions);
     assert_eq!(pages.subscription(), Some(subscription));
     assert!(pages.take_requests().is_empty());
 
-    pages.set_stack_positions(positions.clone(), true);
+    project_pages(&mut pages, positions.clone(), true);
     assert_eq!(pages.stack_positions(), positions);
     assert!(matches!(
         pages.take_requests().as_slice(),
@@ -92,11 +101,11 @@ fn a_restored_hidden_files_copy_reports_pending_changes_without_subscribing() {
     pages.apply(update);
     let original = pages.stack_positions().pop().unwrap();
     let copy = pages.clone_stack_position(&original);
-    pages.set_stack_positions(vec![copy.clone()], true);
+    project_pages(&mut pages, vec![copy.clone()], true);
     let snapshot = serde_json::to_value(pages.snapshot()).unwrap();
 
     let mut restored = Pages::default();
-    restored.restore(serde_json::from_value(snapshot).unwrap(), None);
+    restored.restore(serde_json::from_value(snapshot).unwrap());
     assert!(restored.take_requests().is_empty());
     assert!(restored.stack_page_info(&copy).2);
 
@@ -108,13 +117,13 @@ fn a_restored_hidden_files_copy_reports_pending_changes_without_subscribing() {
     let mut stale = rows(restored.subscription().unwrap(), 0, &["note.txt"]);
     stale.output.modified = Some(true);
     restored.apply(stale);
-    restored.set_stack_positions(vec![original.clone()], true);
+    project_pages(&mut restored, vec![original.clone()], true);
     assert!(!restored.stack_page_info(&original).2);
     assert!(restored.snapshot().modified_models.is_empty());
 }
 
 #[test]
-fn reopening_a_covered_source_creates_a_second_view_of_the_same_model() {
+fn reopening_a_covered_or_visible_source_creates_independent_views_of_the_same_model() {
     let mut pages = Pages::default();
     pages.open("files", Value::Null);
     let original = pages.active_page_id().unwrap();
@@ -131,16 +140,24 @@ fn reopening_a_covered_source_creates_a_second_view_of_the_same_model() {
         }] if *page_id == second && origin.model == original
     ));
 
+    pages.apply(rows(pages.subscription().unwrap(), 0, &["second"]));
     pages.open("files", Value::Null);
+    let third = pages.active_page_id().unwrap();
+    assert_ne!(third, second);
+    assert_ne!(third, original);
+    pages.apply(rows(pages.subscription().unwrap(), 0, &["third"]));
+
+    let positions = pages.stack_positions();
     assert_eq!(
-        pages
-            .stack_positions()
+        positions
             .iter()
             .map(|page| page.page_id)
             .collect::<Vec<_>>(),
-        [original, second]
+        [original, second, third]
     );
-    assert!(pages.take_requests().is_empty());
+    assert!(positions.iter().all(|page| page.model_id() == original));
+    assert_eq!(positions[1].selection.primary.as_deref(), Some("second"));
+    assert_eq!(positions[2].selection.primary.as_deref(), Some("third"));
 }
 
 #[test]
@@ -182,33 +199,60 @@ fn saving_a_files_copy_clears_the_hidden_originals_modified_state() {
     let pasted = sibling.clone_stack_position(&copy);
     assert_ne!(pasted.page_id, copy.page_id);
     assert_ne!(pasted.page_id, original.page_id);
-    sibling.set_stack_positions(vec![pasted.clone()], false);
+    project_pages(&mut sibling, vec![pasted.clone()], false);
     let (_, model, modified) = sibling.stack_page_info(&pasted);
-    assert_eq!(model, Some(original.page_id));
+    assert_eq!(model, original.page_id);
     assert!(modified);
 
-    sibling.mark_stack_page_saved(model.unwrap());
+    sibling.mark_stack_page_saved(model);
     assert!(!pages.stack_page_info(&original).2);
     assert!(!sibling.stack_page_info(&pasted).2);
+}
+
+#[test]
+fn a_late_edit_updates_the_hidden_model_after_moving_to_another_pane() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    let origin = pages.subscription().unwrap();
+    pages.open("git", Value::Null);
+    let mut positions = pages.stack_positions();
+    let covered = positions.remove(0);
+    let mut resources = PageResources::default();
+    pages.take_resources(&mut resources);
+    pages.set_stack_positions(positions, false, &mut resources);
+    let mut sibling = pages.sibling();
+    sibling.set_stack_positions(vec![covered.clone()], true, &mut resources);
+
+    let mut update = rows(origin, 0, &["file"]);
+    update.output.modified = Some(true);
+    pages.apply(update);
+    assert!(sibling.stack_page_info(&covered).2);
+    assert_eq!(pages.scope(), Some("git"));
 }
 
 #[test]
 fn an_unsubscribed_copy_keeps_the_files_model_until_its_last_view_is_removed() {
     let mut pages = Pages::default();
     pages.open("files", Value::Null);
-    let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
+    let subscription = pages.subscription().unwrap();
+    let mut update = rows(subscription, 0, &["note.txt"]);
     update.output.modified = Some(true);
     pages.apply(update);
     let original = pages.stack_positions().pop().unwrap();
     let copy = pages.clone_stack_position(&original);
-    pages.set_stack_positions(vec![copy.clone()], true);
+    project_pages(&mut pages, vec![copy.clone()], true);
     pages.take_requests();
 
     pages.discard_stack_page(&original, false, false);
-    assert!(pages.take_requests().is_empty());
+    assert!(matches!(
+        pages.take_requests().as_slice(),
+        [ClientMessage::Resource {
+            request: ResourceRequest::Release { subscription_id },
+        }] if *subscription_id == subscription
+    ));
     assert!(pages.stack_page_info(&copy).2);
 
-    pages.set_stack_positions(Vec::new(), false);
+    project_pages(&mut pages, Vec::new(), false);
     pages.discard_stack_page(&copy, true, false);
     assert!(matches!(
         pages.take_requests().as_slice(),
@@ -220,7 +264,7 @@ fn an_unsubscribed_copy_keeps_the_files_model_until_its_last_view_is_removed() {
 }
 
 #[test]
-fn moving_a_project_outline_to_another_pane_resubscribes_to_the_same_targets() {
+fn moving_a_visible_project_outline_to_another_pane_keeps_its_subscription() {
     let targets = vec![(
         DiffSide::Staged,
         DiffTarget {
@@ -229,19 +273,17 @@ fn moving_a_project_outline_to_another_pane_resubscribes_to_the_same_targets() {
         },
     )];
     let mut pages = Pages::default();
-    pages.open_project_symbols(targets.clone());
+    pages.open_project_symbols(targets);
+    let subscription = pages.subscription().unwrap();
     let positions = pages.stack_positions();
-    pages.set_stack_positions(Vec::new(), false);
+    let mut resources = PageResources::default();
+    pages.take_resources(&mut resources);
     pages.take_requests();
 
     let mut sibling = pages.sibling();
-    sibling.set_stack_positions(positions, false);
-    assert!(matches!(
-        sibling.take_requests().as_slice(),
-        [ClientMessage::Resource {
-            request: ResourceRequest::ProjectSymbols { targets: requested, .. },
-        }] if *requested == targets
-    ));
+    sibling.set_stack_positions(positions, false, &mut resources);
+    assert_eq!(sibling.subscription(), Some(subscription));
+    assert!(sibling.take_requests().is_empty());
 }
 
 #[test]
@@ -973,6 +1015,49 @@ fn reopening_files_shows_cached_rows_before_the_new_subscription_finishes_loadin
 }
 
 #[test]
+fn moving_and_copying_a_page_preserve_its_inactive_tabs_and_their_selection() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    pages.open("git-history", Value::Null);
+    let history = pages.active_page_id().unwrap();
+    let origin = pages.subscription().unwrap();
+    pages.apply(rows(origin, 0, &["commit"]));
+    pages.switch_page(
+        "git",
+        "history",
+        "changes",
+        "git",
+        &Value::Null,
+        Some(&PageNavigationSource {
+            kind: "git-history".into(),
+            tab_kind: "git-history".into(),
+        }),
+    );
+
+    let mut positions = pages.stack_positions();
+    let parent = positions.remove(0);
+    let copy = pages.clone_stack_position(&parent);
+    let mut resources = PageResources::default();
+    pages.take_resources(&mut resources);
+    pages.set_stack_positions(positions, false, &mut resources);
+    let mut destination = pages.sibling();
+    destination.set_stack_positions(vec![parent, copy], false, &mut resources);
+
+    let positions = destination.stack_positions();
+    let moved_tab = &positions[0].inactive_tabs[0];
+    let copied_tab = &positions[1].inactive_tabs[0];
+    assert_eq!(moved_tab.stack[0].page_id, history);
+    assert_eq!(copied_tab.parent, Some(positions[1].page_id));
+    assert_ne!(copied_tab.stack[0].page_id, history);
+    assert_eq!(copied_tab.stack[0].model_id(), history);
+    assert_eq!(
+        copied_tab.stack[0].selection.primary.as_deref(),
+        Some("commit")
+    );
+    assert!(destination.covers(history));
+}
+
+#[test]
 fn returning_to_a_restored_tab_recovers_its_child_page_and_return_point() {
     let mut pages = Pages::default();
     pages.open("files", json!({}));
@@ -1011,7 +1096,7 @@ fn returning_to_a_restored_tab_recovers_its_child_page_and_return_point() {
     assert_eq!(pages.scope(), Some("git"));
     let saved = serde_json::to_value(pages.snapshot()).unwrap();
     let mut restored = Pages::default();
-    restored.restore(serde_json::from_value(saved).unwrap(), None);
+    restored.restore(serde_json::from_value(saved).unwrap());
     restored.take_requests();
 
     assert!(restored.request(
@@ -2085,7 +2170,7 @@ fn restoring_a_preview_waits_for_its_content_before_scrolling() {
     assert_eq!(workspace.stack[0].preview.as_ref().unwrap().scroll, 9);
     assert_eq!(pages.scope(), Some("files"));
 
-    pages.restore(workspace, None);
+    pages.restore(workspace);
     publish_preview(&mut pages, preview(true));
     render_preview(&mut pages);
     publish_preview(&mut pages, preview(false));

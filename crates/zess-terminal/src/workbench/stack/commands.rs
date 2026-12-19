@@ -166,7 +166,7 @@ impl Workbench {
         for pane in layout.panes() {
             if !edit.layers.contains_key(&pane.view_id) {
                 if let Some(pages) = self.pages_mut(pane.view_id) {
-                    pages.set_stack_positions(vec![], false);
+                    pages.take_resources(&mut crate::pages::PageResources::default());
                 }
                 self.remove_pane_view(pane.view_id);
             }

@@ -803,13 +803,6 @@ impl Workbench {
     }
 
     pub(super) fn restore(&mut self, saved: &WorkspaceView, state: &SessionSnapshot) -> Result<()> {
-        let previous_view = self.active_pane().map_or(0, |pane| pane.view_id);
-        let command_origins: BTreeMap<_, _> = self
-            .other_pages
-            .iter()
-            .chain([(&previous_view, &self.pages)])
-            .filter_map(|(&view_id, pages)| Some((view_id, pages.command_origin()?)))
-            .collect();
         self.pages = self.pages.sibling();
         self.pages.restore_page_watermarks(&saved.page_watermarks);
         self.pages.take_requests();
@@ -850,8 +843,7 @@ impl Workbench {
         self.page_document = saved.page_document;
         let active = self.active_pane().map_or(0, |pane| pane.view_id);
         if let Some(pane) = saved.pages.iter().find(|pane| pane.view_id == active) {
-            self.pages
-                .restore(pane.pages.clone(), command_origins.get(&active).copied());
+            self.pages.restore(pane.pages.clone());
         }
         if let Some(panes) = &self.panes {
             self.pages.set_source_buffer(Some(panes.active().buffer_id));
@@ -868,10 +860,7 @@ impl Workbench {
                     let mut pages = self.pages.sibling();
                     pages.set_focused(false);
                     pages.set_source_buffer(Some(pane.buffer_id));
-                    pages.restore(
-                        saved.pages.clone(),
-                        command_origins.get(&pane.view_id).copied(),
-                    );
+                    pages.restore(saved.pages.clone());
                     self.other_pages.insert(pane.view_id, pages);
                 }
             }
@@ -1008,15 +997,10 @@ impl Workbench {
             let replacement = panes.active().buffer_id;
             return self.discard_unused_scratch(buffer_id, replacement, state);
         };
-        let replace_scratch = self.stack.layers.get(&view_id).is_none_or(|layers| {
-            layers.len() == 1
-                && matches!(
-                    layers[0].content,
-                    zess_protocol::workspace_view::LayerContent::Document { .. }
-                )
-        }) && self
-            .pages_mut(view_id)
-            .is_some_and(|pages| pages.is_empty())
+        let replace_scratch = self.stack.is_initial_document(view_id)
+            && self
+                .pages_mut(view_id)
+                .is_some_and(|pages| pages.is_empty())
             && previous.buffer_id != buffer_id
             && state.buffers.iter().any(|buffer| {
                 buffer.id == previous.buffer_id
@@ -1030,6 +1014,7 @@ impl Workbench {
             self.visit_document(view_id, buffer_id);
         }
         self.panes.as_mut().unwrap().set_buffer(view_id, buffer_id);
+        self.initialize_stack(DocumentPane { view_id, buffer_id });
         self.documents.open(buffer_id);
         if let Some(pages) = self.pages_mut(view_id) {
             pages.set_source_buffer(Some(buffer_id));
@@ -1998,6 +1983,13 @@ impl Workbench {
                 .insert((document.buffer_id, previous.view_id), document.line);
         }
         Ok(true)
+    }
+
+    pub(super) fn page_covered(&self, page_id: PageId) -> bool {
+        self.other_pages
+            .values()
+            .chain([&self.pages])
+            .any(|pages| pages.covers(page_id))
     }
 
     pub(super) fn apply_page_result(

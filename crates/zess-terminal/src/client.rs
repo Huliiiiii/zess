@@ -157,6 +157,12 @@ impl<C: Clipboard> ClientSession<C> {
             ui.dirty |= self
                 .commands
                 .queue_workspace_action(&remote.state, &mut self.workbench);
+            self.commands.resume_page_commands(
+                &remote.server_instance,
+                active,
+                &self.workbench,
+                self.detach.requested(),
+            )?;
             self.commands
                 .submit_ready(&remote.server_instance, active, &mut self.workbench, ui)?;
         }

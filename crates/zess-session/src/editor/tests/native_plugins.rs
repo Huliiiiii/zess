@@ -465,6 +465,7 @@ fn an_unsubscribed_files_clone_retains_its_clients_model_until_discarded() {
         mode: "normal".into(),
         filter: None,
         files_expanded: None,
+        inactive_tabs: Vec::new(),
         preview: None,
     };
     let mut view = WorkspaceView {

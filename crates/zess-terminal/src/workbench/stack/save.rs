@@ -23,10 +23,10 @@ impl Workbench {
                 LayerContent::Document { buffer_id, .. } => std::slice::from_ref(buffer_id),
                 LayerContent::ProjectDiff { buffer_ids, .. } => buffer_ids.as_slice(),
                 LayerContent::Page(position) => {
-                    let (_, model, modified) = self.pages.stack_page_info(position);
-                    if let Some(model) = model {
-                        pages.insert(model, modified);
-                    }
+                    let model = position.model_id();
+                    pages
+                        .entry(model)
+                        .or_insert_with(|| self.pages.modified(model));
                     continue;
                 }
                 LayerContent::Manager(_) | LayerContent::GitSidebar { .. } => continue,
@@ -490,6 +490,22 @@ mod tests {
         assert!(
             matches!(effects.as_slice(), [Effect::Command(CommandAction::ForceClientExit { buffers, models })] if buffers == &[7, 8] && models == &[model])
         );
+    }
+
+    #[test]
+    fn a_covered_script_page_can_close_after_its_model_is_saved() {
+        let (mut workbench, state, id, model) = stack_with_script_page();
+        let mut effects = Vec::new();
+        workbench
+            .save_layers(vec![id], true, &state, &mut effects)
+            .unwrap();
+        assert!(
+            matches!(effects.as_slice(), [Effect::Command(CommandAction::SavePage { model: saved })] if *saved == model)
+        );
+        assert_eq!(workbench.stack_layer_view(id), Some(1));
+        workbench.stack_page_saved(model, true);
+        workbench.finish_stack_save(&state, &mut effects).unwrap();
+        assert!(workbench.stack_layer_view(id).is_none());
     }
 
     #[test]

@@ -76,6 +76,7 @@ impl Workbench {
     }
 
     pub(super) fn split_pane(&mut self, axis: Axis, state: &SessionSnapshot) -> Result<()> {
+        self.capture_stacks();
         let initial_page = self.panes.is_none();
         let mut panes = if let Some(panes) = &self.panes {
             panes.clone()
@@ -118,6 +119,7 @@ impl Workbench {
         } else if git_layer {
             self.split_git_layer(source.view_id, target.view_id);
         }
+        self.initialize_stack(target);
         self.pages.set_source_buffer(Some(target.buffer_id));
         self.page_count.clear();
         Ok(())

@@ -15,7 +15,11 @@ struct Edit {
 #[derive(Default)]
 pub(super) struct StackState {
     pub(super) layers: Stacks,
-    next_id: u64,
+    pub(super) next_id: u64,
+    // A mounted text view uses the pane's key. Covered views stay in TextBuffer
+    // so edits from another pane keep their selections in sync.
+    mounted: BTreeMap<u64, (u64, u64)>,
+    hidden: BTreeMap<u64, u64>,
     managers: BTreeMap<u64, Manager>,
     registers: BTreeMap<char, Vec<LayerContent>>,
     choosing_register: bool,
@@ -47,15 +51,28 @@ impl StackState {
             .collect()
     }
 
+    pub(super) fn is_initial_document(&self, view: u64) -> bool {
+        self.undo.is_empty()
+            && self.layers.get(&view).is_none_or(|layers| {
+                matches!(
+                    layers.as_slice(),
+                    [Layer {
+                        content: LayerContent::Document { .. },
+                        ..
+                    }]
+                )
+            })
+    }
+
     pub(super) fn forget(&mut self, view: u64) {
         self.layers.remove(&view);
-        self.managers.remove(&view);
+        self.mounted.remove(&view);
     }
 }
 
 impl Workbench {
     pub(super) fn stack_manager(&self, view: u64) -> Option<&Manager> {
-        self.stack.managers.get(&view)
+        self.stack.managers.get(&self.stack_top(view)?)
     }
     pub(super) fn active_manager(&self) -> Option<&Manager> {
         self.stack_manager(self.active_pane()?.view_id)
@@ -99,96 +116,111 @@ impl Workbench {
         documents
     }
 
-    // The visible text and item views own the live cursor until the next structural edit.
-    fn capture_stack(&mut self, pane: DocumentPane) {
-        let DocumentPane {
-            view_id: view,
-            buffer_id,
-        } = pane;
-        let pages = self.pane_pages(view).map_or_default(Pages::stack_positions);
-        let mut layers = self.stack.layers.remove(&view).unwrap_or_default();
-        if layers.is_empty() {
-            layers.push(self.stack.layer(LayerContent::Document {
-                buffer_id,
-                position: None,
-            }));
-        }
-        if let Some(Layer {
-            content:
+    pub(super) fn initialize_stack(&mut self, pane: DocumentPane) {
+        let view = pane.view_id;
+        if !self.stack.layers.contains_key(&view) {
+            let id = self.stack.push(
+                view,
                 LayerContent::Document {
-                    buffer_id: id,
-                    position,
+                    buffer_id: pane.buffer_id,
+                    position: None,
                 },
-            ..
-        }) = layers.last_mut()
-            && *id == buffer_id
-        {
-            *position = self
-                .documents
-                .view_state(buffer_id, view)
-                .or_else(|| self.positions.get(&(buffer_id, view)).cloned())
-                .or_else(|| position.take());
+            );
+            self.stack.mounted.insert(view, (id, pane.buffer_id));
         }
-        if let Some(Layer {
-            content: LayerContent::Manager(position),
-            ..
-        }) = layers.last_mut()
-            && let Some(manager) = self.stack_manager(view)
-        {
-            position.clone_from(&manager.position);
-        }
-        let top = layers.last().map(|layer| layer.id);
-        for layer in &mut layers {
-            self.capture_git_layer(layer, Some(layer.id) == top);
-        }
+    }
+
+    fn page_navigation(&mut self, pane: DocumentPane) -> bool {
+        let view = pane.view_id;
+        let Some(pages) = self.pages_mut(view).and_then(Pages::take_navigation) else {
+            return false;
+        };
+        self.initialize_stack(pane);
+        let layers = self.stack.layers.get_mut(&view).unwrap();
         layers.retain(|layer| match &layer.content {
-            LayerContent::Page(position) => {
-                pages.iter().any(|next| next.page_id == position.page_id)
-            }
+            LayerContent::Page(position) => pages.iter().any(|p| p.page_id == position.page_id),
             _ => true,
         });
         for page in pages {
+            let layers = self.stack.layers.get_mut(&view).unwrap();
             if let Some(old) = layers
                 .iter_mut()
                 .find(|l| matches!(&l.content,LayerContent::Page(p) if p.page_id==page.page_id))
             {
                 old.content = LayerContent::Page(Box::new(page));
             } else {
-                layers.push(self.stack.layer(LayerContent::Page(Box::new(page))));
+                self.stack.push(view, LayerContent::Page(Box::new(page)));
             }
         }
-        self.stack.layers.insert(view, layers);
+        true
     }
 
     pub(super) fn sync_stack_pages(&mut self) -> Result<()> {
-        let Some(layout) = &self.panes else {
+        if self.page_document.is_some() {
             return Ok(());
-        };
-        let mut reveal = false;
-        for pane in layout.panes() {
-            let view = pane.view_id;
-            let current = self
-                .pane_pages(view)
-                .and_then(|pages| pages.scope().and_then(|_| pages.active_page_id()));
-            let previous = self
-                .stack
-                .layers
-                .get(&view)
-                .and_then(|layers| layers.last())
-                .and_then(|layer| match &layer.content {
-                    LayerContent::Page(p) => Some(p.page_id),
-                    _ => None,
-                });
-            if current != previous && self.page_document.is_none() {
-                reveal = true;
-                break;
-            }
         }
-        if reveal {
-            self.capture_stacks();
+        let mut changed = false;
+        for pane in self.panes.as_ref().map_or_default(DocumentPanes::panes) {
+            changed |= self.page_navigation(pane);
+        }
+        if changed {
             self.project_stacks()?;
         }
         Ok(())
+    }
+
+    fn capture_layers(&self, view: u64, layers: &mut [Layer]) {
+        let top = layers.last().map(|layer| layer.id);
+        for layer in layers {
+            match &mut layer.content {
+                LayerContent::Document {
+                    buffer_id,
+                    position,
+                } => {
+                    let key = self
+                        .stack
+                        .hidden
+                        .get(&layer.id)
+                        .copied()
+                        .or_else(|| (Some(layer.id) == top).then_some(view));
+                    if let Some(key) = key
+                        && let Some(state) = self
+                            .documents
+                            .view_state(*buffer_id, key)
+                            .or_else(|| self.positions.get(&(*buffer_id, key)).cloned())
+                    {
+                        *position = Some(state);
+                    }
+                }
+                LayerContent::Manager(position) => {
+                    if let Some(manager) = self.stack.managers.get(&layer.id) {
+                        position.clone_from(&manager.position);
+                    }
+                }
+                _ => self.capture_git_layer(layer, Some(layer.id) == top),
+            }
+        }
+    }
+
+    fn capture_stack(&mut self, pane: DocumentPane) {
+        let view = pane.view_id;
+        self.initialize_stack(pane);
+        self.page_navigation(pane);
+        let mut layers = self.stack.layers.remove(&view).unwrap();
+        self.capture_layers(view, &mut layers);
+        let mut pages = self
+            .pane_pages(view)
+            .map_or_default(Pages::stack_positions)
+            .into_iter();
+        for layer in &mut layers {
+            if let LayerContent::Page(position) = &mut layer.content
+                && let Some(page) = pages.next()
+            {
+                debug_assert_eq!(page.page_id, position.page_id);
+                **position = page;
+            }
+        }
+        self.stack.layers.insert(view, layers);
     }
 
     pub(super) fn capture_stacks(&mut self) {
@@ -198,29 +230,11 @@ impl Workbench {
             }
         }
     }
+
     pub(super) fn snapshot_stacks(&self) -> Stacks {
         let mut stacks = self.stack.layers.clone();
         for (&view, layers) in &mut stacks {
-            for layer in &mut *layers {
-                self.capture_git_layer(layer, self.stack_top(view) == Some(layer.id));
-            }
-            if let Some(manager) = self.stack_manager(view)
-                && let Some(layer) = layers.last_mut()
-            {
-                layer.content = LayerContent::Manager(manager.position.clone());
-            }
-            if let Some(Layer {
-                content:
-                    LayerContent::Document {
-                        buffer_id,
-                        position,
-                    },
-                ..
-            }) = layers.last_mut()
-                && let Some(state) = self.documents.view_state(*buffer_id, view)
-            {
-                *position = Some(state);
-            }
+            self.capture_layers(view, layers);
         }
         stacks
     }
@@ -231,15 +245,16 @@ impl Workbench {
             .next_id
             .max(stacks.values().flatten().map(|l| l.id).max().unwrap_or(0));
         self.stack.managers.clear();
-        for (&view, layers) in stacks {
+        for layers in stacks.values() {
             if let Some(Layer {
+                id,
                 content: LayerContent::Manager(position),
                 ..
             }) = layers.last()
             {
                 self.stack
                     .managers
-                    .insert(view, Manager::restore(position.clone()));
+                    .insert(*id, Manager::restore(position.clone()));
             }
         }
     }
@@ -250,14 +265,15 @@ impl Workbench {
             .and_then(|p| p.panes().into_iter().find(|p| p.view_id == view))
         {
             self.capture_stack(pane);
-            self.stack.push(
+            let id = self.stack.push(
                 view,
                 LayerContent::Document {
                     buffer_id,
                     position: None,
                 },
             );
-            self.stack.managers.remove(&view);
+            self.unmount_documents();
+            self.stack.mounted.insert(view, (id, buffer_id));
             if let Some(pages) = self.pages_mut(view)
                 && !pages.is_empty()
             {
@@ -283,27 +299,93 @@ impl Workbench {
         target.view_id
     }
 
-    fn project_stacks(&mut self) -> Result<()> {
-        let panes = self.panes.as_ref().unwrap().panes();
-        for pane in &panes {
-            let view = pane.view_id;
-            let visible = self
-                .stack
-                .layers
-                .get(&view)
-                .and_then(|s| s.last())
-                .and_then(|l| match &l.content {
-                    LayerContent::Page(p) => Some(p.page_id),
-                    _ => None,
-                });
-            if let Some(pages) = self.pages_mut(view)
-                && pages.active_page_id().is_some()
-                && pages.active_page_id() != visible
-            {
-                pages.suspend();
+    fn move_document_view(&mut self, buffer: u64, from: u64, to: u64) {
+        self.documents.move_view(buffer, from, to);
+        if let Some(state) = self.positions.remove(&(buffer, from)) {
+            self.positions.insert((buffer, to), state);
+        }
+        if let Some(line) = self.initial_lines.remove(&(buffer, from)) {
+            self.initial_lines.insert((buffer, to), line);
+        }
+    }
+
+    fn unmount_documents(&mut self) {
+        let mounted = std::mem::take(&mut self.stack.mounted);
+        for (view, (id, buffer)) in mounted {
+            if self.stack_top(view) == Some(id) {
+                self.stack.mounted.insert(view, (id, buffer));
+                continue;
+            }
+            let hidden = self.panes.as_mut().unwrap().allocate_view();
+            self.move_document_view(buffer, view, hidden);
+            self.stack.hidden.insert(id, hidden);
+        }
+    }
+
+    fn restore_hidden_views(&mut self) -> Result<()> {
+        self.unmount_documents();
+        let live: BTreeSet<_> = self.stack.layers.values().flatten().map(|l| l.id).collect();
+        self.stack.managers.retain(|id, _| live.contains(id));
+        self.stack.hidden.retain(|id, key| {
+            if live.contains(id) {
+                return true;
+            }
+            self.documents.remove_view(*key);
+            self.positions.retain(|(_, view), _| view != key);
+            self.initial_lines.retain(|(_, view), _| view != key);
+            false
+        });
+        for layers in self.stack.layers.values() {
+            for layer in layers.iter().rev().skip(1) {
+                let LayerContent::Document {
+                    buffer_id,
+                    position: Some(position),
+                } = &layer.content
+                else {
+                    continue;
+                };
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.stack.hidden.entry(layer.id)
+                {
+                    let key = self.panes.as_mut().unwrap().allocate_view();
+                    entry.insert(key);
+                    self.documents.open(*buffer_id);
+                    if self.documents.contains(*buffer_id) {
+                        self.documents
+                            .restore_deferred_view(*buffer_id, key, position.clone())?;
+                    } else {
+                        self.positions.insert((*buffer_id, key), position.clone());
+                    }
+                }
             }
         }
-        self.stack.managers.clear();
+        Ok(())
+    }
+
+    fn project_stacks(&mut self) -> Result<()> {
+        self.restore_hidden_views()?;
+        let mut resources = crate::pages::PageResources::default();
+        let panes = self.panes.as_ref().unwrap().panes();
+        let visible: BTreeSet<_> = self
+            .stack
+            .layers
+            .values()
+            .filter_map(|layers| match &layers.last()?.content {
+                LayerContent::Page(p) => Some(p.page_id),
+                _ => None,
+            })
+            .collect();
+        for pane in &panes {
+            if let Some(pages) = self.pages_mut(pane.view_id) {
+                if pages
+                    .active_page_id()
+                    .is_some_and(|id| !visible.contains(&id))
+                {
+                    pages.suspend();
+                }
+                pages.take_resources(&mut resources);
+            }
+        }
         self.sync_git_stack();
         for pane in panes {
             let view = pane.view_id;
@@ -315,28 +397,46 @@ impl Workbench {
                     _ => None,
                 })
                 .collect();
-            let top = layers.last().map(|l| l.content.clone());
-            let suspended = !matches!(top, Some(LayerContent::Page(_)));
+            let top = layers.last().cloned();
+            let suspended = !matches!(
+                top.as_ref().map(|l| &l.content),
+                Some(LayerContent::Page(_))
+            );
             if let Some(pages) = self.pages_mut(view) {
-                pages.set_stack_positions(positions, suspended);
+                pages.set_stack_positions(positions, suspended, &mut resources);
             }
             match top {
                 None => {
                     self.close_pane(view);
                 }
-                Some(LayerContent::Manager(position)) => {
-                    self.stack.managers.insert(view, Manager::restore(position));
-                }
-                Some(LayerContent::Document {
-                    buffer_id,
-                    position,
+                Some(Layer {
+                    id,
+                    content: LayerContent::Manager(position),
                 }) => {
+                    self.stack
+                        .managers
+                        .entry(id)
+                        .or_insert_with(|| Manager::restore(position));
+                }
+                Some(Layer {
+                    id,
+                    content:
+                        LayerContent::Document {
+                            buffer_id,
+                            position,
+                        },
+                }) => {
+                    if self.stack.mounted.insert(view, (id, buffer_id)).is_some() {
+                        continue;
+                    }
                     self.panes.as_mut().unwrap().set_buffer(view, buffer_id);
                     self.documents.open(buffer_id);
                     if let Some(pages) = self.pages_mut(view) {
                         pages.set_source_buffer(Some(buffer_id));
                     }
-                    if let Some(position) = position {
+                    if let Some(key) = self.stack.hidden.remove(&id) {
+                        self.move_document_view(buffer_id, key, view);
+                    } else if let Some(position) = position {
                         if self.documents.contains(buffer_id) {
                             self.documents
                                 .restore_deferred_view(buffer_id, view, position)?;
@@ -361,9 +461,10 @@ impl Workbench {
         }
     }
     pub(super) fn split_manager(&mut self, view: u64, manager: Manager) {
-        self.stack
+        let id = self
+            .stack
             .push(view, LayerContent::Manager(manager.position.clone()));
-        self.stack.managers.insert(view, manager);
+        self.stack.managers.insert(id, manager);
     }
     pub(super) fn split_git_layer(&mut self, source: u64, target: u64) {
         let mut layer = self.stack.layers[&source]
@@ -380,17 +481,19 @@ impl Workbench {
 
     pub(super) fn push_stack_diff(&mut self, view: u64) -> u64 {
         self.capture_stacks();
-        self.stack.managers.remove(&view);
+
         if let Some(pages) = self.pages_mut(view) {
             pages.suspend();
         }
-        self.stack.push(
+        let id = self.stack.push(
             view,
             LayerContent::ProjectDiff {
                 buffer_ids: Vec::new(),
                 position: ProjectPosition::default(),
             },
-        )
+        );
+        self.unmount_documents();
+        id
     }
 
     pub(super) fn push_stack_sidebar(&mut self, side: Direction) -> u64 {
