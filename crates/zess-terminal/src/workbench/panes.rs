@@ -120,6 +120,11 @@ impl Workbench {
             self.split_git_layer(source.view_id, target.view_id);
         }
         self.initialize_stack(target);
+        let inserted = self.stack.layers[&target.view_id]
+            .iter()
+            .map(|layer| layer.id)
+            .collect();
+        self.record_insert(inserted, source.view_id);
         self.pages.set_source_buffer(Some(target.buffer_id));
         self.page_count.clear();
         Ok(())

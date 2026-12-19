@@ -890,6 +890,13 @@ fn open_document(state: &SessionSnapshot) -> Workbench {
     workbench
 }
 
+fn invocation(name: &str) -> zess_plugin::CommandInvocation {
+    zess_plugin::CommandInvocation {
+        name: name.into(),
+        argument: None,
+    }
+}
+
 #[test]
 fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
     let state = state();
@@ -906,25 +913,11 @@ fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
     workbench.set_catalog(registry.binding_catalog());
     let mut effects = Vec::new();
     workbench
-        .command(
-            zess_plugin::CommandInvocation {
-                name: "insert".into(),
-                argument: None,
-            },
-            &state,
-            &mut effects,
-        )
+        .command(invocation("insert"), &state, &mut effects)
         .unwrap();
     workbench.paste("edit", &state).unwrap();
     workbench
-        .command(
-            zess_plugin::CommandInvocation {
-                name: "buffer-next".into(),
-                argument: None,
-            },
-            &state,
-            &mut effects,
-        )
+        .command(invocation("buffer-next"), &state, &mut effects)
         .unwrap();
     workbench
         .apply_document(snapshot(8, "another document"), &state)
@@ -932,28 +925,14 @@ fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
 
     workbench
-        .command(
-            zess_plugin::CommandInvocation {
-                name: "quit".into(),
-                argument: None,
-            },
-            &state,
-            &mut effects,
-        )
+        .command(invocation("quit"), &state, &mut effects)
         .unwrap();
     assert!(effects.is_empty());
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
     assert_eq!(workbench.documents.modified(7), Some(true));
 
     workbench
-        .command(
-            zess_plugin::CommandInvocation {
-                name: "quit".into(),
-                argument: None,
-            },
-            &state,
-            &mut effects,
-        )
+        .command(invocation("quit"), &state, &mut effects)
         .unwrap();
     assert!(matches!(
         effects.as_slice(),
@@ -1095,14 +1074,7 @@ fn write_quit_keeps_its_pane_open_with_later_local_edits() {
         let mut effects = Vec::new();
         for command in ["vsplit", "buffer-next", "focus-next"] {
             workbench
-                .command(
-                    zess_plugin::CommandInvocation {
-                        name: command.into(),
-                        argument: None,
-                    },
-                    &state,
-                    &mut effects,
-                )
+                .command(invocation(command), &state, &mut effects)
                 .unwrap();
         }
         assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
@@ -1133,25 +1105,11 @@ fn write_quit_keeps_its_pane_open_with_later_local_edits() {
         };
 
         workbench
-            .command(
-                zess_plugin::CommandInvocation {
-                    name: "insert".into(),
-                    argument: None,
-                },
-                &state,
-                &mut effects,
-            )
+            .command(invocation("insert"), &state, &mut effects)
             .unwrap();
         workbench.paste("Y", &state).unwrap();
         workbench
-            .command(
-                zess_plugin::CommandInvocation {
-                    name: "focus-next".into(),
-                    argument: None,
-                },
-                &state,
-                &mut effects,
-            )
+            .command(invocation("focus-next"), &state, &mut effects)
             .unwrap();
         assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
         let panes = workbench.workspace_view(&state).text_panes;
@@ -1229,14 +1187,7 @@ fn write_quit_closes_its_pane_after_earlier_saves_fail(tc: TestCase) {
     );
     let mut effects = Vec::new();
     workbench
-        .command(
-            zess_plugin::CommandInvocation {
-                name: "vsplit".into(),
-                argument: None,
-            },
-            &state,
-            &mut effects,
-        )
+        .command(invocation("vsplit"), &state, &mut effects)
         .unwrap();
     for (i, (command, _)) in saves.iter().enumerate() {
         workbench
@@ -1251,14 +1202,7 @@ fn write_quit_closes_its_pane_after_earlier_saves_fail(tc: TestCase) {
             .unwrap();
     }
     workbench
-        .command(
-            zess_plugin::CommandInvocation {
-                name: "focus-next".into(),
-                argument: None,
-            },
-            &state,
-            &mut effects,
-        )
+        .command(invocation("focus-next"), &state, &mut effects)
         .unwrap();
     assert!(effects.is_empty());
     let survivor = workbench.active_pane().unwrap();

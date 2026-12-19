@@ -462,8 +462,15 @@ impl Documents {
         }
     }
 
-    pub(crate) fn retain(&mut self, buffers: &[u64]) {
-        self.subscriptions.retain(|id, _| buffers.contains(id));
+    pub(crate) fn retain(&mut self, buffers: &[u64]) -> Vec<u64> {
+        let mut removed = Vec::new();
+        self.subscriptions.retain(|id, _| {
+            let keep = buffers.contains(id);
+            if !keep {
+                removed.push(*id);
+            }
+            keep
+        });
         self.copies.retain(|id, doc| {
             if buffers.contains(id) {
                 return true;
@@ -479,6 +486,7 @@ impl Documents {
             }
             false
         });
+        removed
     }
 
     pub(crate) const fn has_closed_edits(&self) -> bool {

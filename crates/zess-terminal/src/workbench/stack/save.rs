@@ -144,6 +144,12 @@ impl Workbench {
             .flatten()
             .filter(|layer| selected.contains(&layer.id));
         let (buffers, models) = self.save_targets(layers, state);
+        for &buffer_id in buffers.keys() {
+            ensure!(
+                self.documents.contains(buffer_id),
+                "Document {buffer_id} is loading."
+            );
+        }
         let mut documents = BTreeMap::new();
         for (&buffer_id, &modified) in &buffers {
             if modified {
@@ -506,6 +512,22 @@ mod tests {
         workbench.stack_page_saved(model, true);
         workbench.finish_stack_save(&state, &mut effects).unwrap();
         assert!(workbench.stack_layer_view(id).is_none());
+    }
+
+    #[test]
+    fn undo_waits_for_an_in_flight_discard_before_restoring_the_layer() {
+        let (mut workbench, state, ids) = mixed_stack();
+        let mut effects = Vec::new();
+        workbench
+            .remove_layers(&ids, true, &state, &mut effects)
+            .unwrap();
+        workbench.documents.reload_submitted(8);
+        assert!(workbench.undo_stack(&state, &mut effects).is_err());
+        assert!(workbench.stack_layer_view(ids[1]).is_none());
+
+        workbench.scratch_discard_result(8);
+        workbench.undo_stack(&state, &mut effects).unwrap();
+        assert!(!workbench.stack_documents().contains(&8));
     }
 
     #[test]

@@ -30,26 +30,19 @@ impl Workbench {
         side: Direction,
         split: bool,
     ) -> Result<()> {
+        let previous_focus = self.active_pane().unwrap().view_id;
         let target = if split {
-            self.remember_edit();
             self.split_stack(source, side)
         } else {
             let area = self.editor_area(self.width, self.editor.source_height(self.height));
-            let target = self
-                .panes
+            self.panes
                 .as_ref()
                 .unwrap()
                 .neighbor(source, side, area)
-                .context("no adjacent pane in that direction")?;
-            self.remember_edit();
-            target
+                .context("no adjacent pane in that direction")?
         };
-        let moved = self.stack.remove(ids);
-        self.stack.layers.get_mut(&target).unwrap().extend(moved);
-        if self.stack.layers[&source].is_empty() {
-            self.focus_pane(target);
-        }
-        self.project_stacks()
+        let index = self.stack.layers[&target].len();
+        self.move_layers(source, ids, target, index, previous_focus)
     }
 
     fn move_to_row(&mut self, view: u64, ids: &[u64], row: usize) -> Result<()> {
@@ -58,15 +51,13 @@ impl Workbench {
             (1..=end).contains(&row),
             "destination row must be between 1 and {end}"
         );
-        self.remember_edit();
-        let moved = self.stack.remove(ids);
-        let index = end - row;
-        self.stack
-            .layers
-            .get_mut(&view)
-            .unwrap()
-            .splice(index..index, moved);
-        self.project_stacks()
+        self.move_layers(
+            view,
+            ids,
+            view,
+            end - row,
+            self.active_pane().unwrap().view_id,
+        )
     }
 
     pub(in crate::workbench) fn remove_layers(
@@ -75,7 +66,11 @@ impl Workbench {
         force: bool,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        if ids.is_empty() || !ids.iter().all(|&id| self.stack_layer_view(id).is_some()) {
+            return Ok(false);
+        }
+        let active = self.active_pane().context("no active pane")?;
         let last_group = self
             .stack
             .layers
@@ -94,105 +89,29 @@ impl Workbench {
                     .filter_map(|(id, modified)| modified.then_some(id))
                     .collect(),
             }));
-            return Ok(());
+            return Ok(true);
+        }
+        if last_group {
+            return Ok(self.request_stack_exit(active, false, state, effects));
         }
         self.check_removal(ids, force, state, effects)?;
-        if self
-            .stack
-            .layers
-            .values()
-            .flatten()
-            .all(|l| ids.contains(&l.id))
-        {
-            let pane = self.active_pane().context("no active pane")?;
-            self.request_stack_exit(pane, force, state, effects);
-            return Ok(());
-        }
-        self.remember_edit();
-        let removed = self.stack.remove(ids);
-        self.project_stacks()?;
-        self.release_removed_pages(removed);
-        Ok(())
-    }
-
-    fn release_removed_pages(&mut self, removed: Vec<Layer>) {
-        for layer in removed {
-            if let LayerContent::Page(page) = layer.content {
-                let model = page.model_id();
-                let last = !self.stack.layers.values().flatten().any(|layer| {
-                    let LayerContent::Page(other) = &layer.content else {
-                        return false;
-                    };
-                    other.model_id() == model
-                });
-                let subscribed_copy = self.stack.layers.iter().any(|(&view, layers)| {
-                    let Some(LayerContent::Page(visible)) =
-                        layers.last().map(|layer| &layer.content)
-                    else {
-                        return false;
-                    };
-                    visible.model_id() == model
-                        && self
-                            .pane_pages(view)
-                            .is_some_and(|pages| pages.subscription().is_some())
-                });
-                self.pages.discard_stack_page(&page, last, subscribed_copy);
-            }
-        }
-    }
-
-    fn undo_stack(&mut self, state: &SessionSnapshot, effects: &mut Vec<Effect>) -> Result<()> {
-        let edit = self.stack.undo.last().context("no stack edit to undo")?;
-        let retained = edit
-            .layers
-            .values()
-            .flatten()
-            .map(|l| l.id)
-            .collect::<BTreeSet<_>>();
-        let removed = self
-            .stack
-            .layers
-            .values()
-            .flatten()
-            .filter(|l| !retained.contains(&l.id))
-            .map(|l| l.id)
-            .collect::<Vec<_>>();
-        self.check_removal(&removed, false, state, effects)?;
-        let removed = self.stack.remove(&removed);
-        let mut edit = self.stack.undo.pop().unwrap();
-        let layout = self.panes.as_ref().unwrap();
-        let previous = layout.active().view_id;
-        edit.layout.preserve_next_view(layout);
-        for pane in layout.panes() {
-            if !edit.layers.contains_key(&pane.view_id) {
-                if let Some(pages) = self.pages_mut(pane.view_id) {
-                    pages.take_resources(&mut crate::pages::PageResources::default());
-                }
-                self.remove_pane_view(pane.view_id);
-            }
-        }
-        self.panes = Some(edit.layout);
-        self.set_page_focus(previous);
-        self.other_pages
-            .retain(|view, _| edit.layers.contains_key(view));
-        for &view in edit.layers.keys() {
-            if self.active_pane().unwrap().view_id != view && !self.other_pages.contains_key(&view)
-            {
-                let mut pages = self.pages.sibling();
-                pages.set_focused(false);
-                self.other_pages.insert(view, pages);
-            }
-        }
-        self.stack.layers = edit.layers;
-        self.project_stacks()?;
-        self.release_removed_pages(removed);
-        Ok(())
+        let layers = &self.stack.layers[&active.view_id];
+        let cache_page = !force
+            && layers.len() > 1
+            && matches!(
+                (ids, layers.last()),
+                ([id], Some(Layer { id: top, content: LayerContent::Page(page) }))
+                    if id == top && !self.pages.modified(page.model_id())
+            );
+        self.detach_layers(ids, cache_page)?;
+        Ok(true)
     }
 
     fn paste_layers(&mut self, view: u64, ids: &[u64], register: char, before: bool) -> Result<()> {
         let Some(entries) = self.stack.registers.get(&register).cloned() else {
             return Ok(());
         };
+        self.check_restore(entries.iter())?;
         let layers = &self.stack.layers[&view];
         let at = if before {
             layers
@@ -203,7 +122,6 @@ impl Workbench {
             layers.iter().position(|l| ids.contains(&l.id))
         }
         .unwrap_or(layers.len());
-        self.remember_edit();
         let copied = entries
             .into_iter()
             .map(|mut content| {
@@ -215,11 +133,13 @@ impl Workbench {
                 self.stack.layer(content)
             })
             .collect::<Vec<_>>();
+        let inserted = copied.iter().map(|layer| layer.id).collect();
         self.stack
             .layers
             .get_mut(&view)
             .unwrap()
             .splice(at..at, copied);
+        self.record_insert(inserted, self.active_pane().unwrap().view_id);
         self.project_stacks()
     }
 
@@ -247,25 +167,15 @@ impl Workbench {
                 let path = (!arg.is_empty()).then(|| arg.to_owned());
                 self.save_layer_as(id, path)?;
             }
-            LayerContent::Document { .. }
-                if name == "write" || (layers.len() == 1 && self.stack.layers.len() == 1) =>
-            {
+            LayerContent::Document { .. } | LayerContent::Page(_) if name == "write" => {
                 return Ok(false);
             }
-            LayerContent::Page(_) if name == "write" => return Ok(false),
-            LayerContent::Page(page)
-                if name == "quit" && layers.len() > 1 && !self.pages.stack_page_info(page).2 =>
-            {
-                self.remember_edit();
-                self.stack.remove(&[id]);
-                self.pages.cache_stack_top();
-                self.project_stacks()?;
-            }
-            LayerContent::GitSidebar { .. } if self.stack.layers.len() > 1 => return Ok(false),
             _ if matches!(name, "write" | "write-quit") => {
                 self.save_layers(vec![id], name == "write-quit", state, effects)?;
             }
-            _ => self.remove_layers(&[id], name == "quit!", state, effects)?,
+            _ => {
+                self.remove_layers(&[id], name == "quit!", state, effects)?;
+            }
         }
         Ok(true)
     }
@@ -401,10 +311,11 @@ impl Workbench {
                     .filter(|l| ids.contains(&l.id))
                     .map(|l| l.content.clone())
                     .collect();
-                if matches!(command, StackCommand::Delete(_)) {
-                    self.remove_layers(&ids, false, state, effects)?;
+                if matches!(command, StackCommand::Yank(_))
+                    || self.remove_layers(&ids, false, state, effects)?
+                {
+                    self.stack.registers.insert(register, entries);
                 }
-                self.stack.registers.insert(register, entries);
             }
             StackCommand::PasteBefore | StackCommand::PasteAfter => {
                 self.paste_layers(view, &ids, register, command == StackCommand::PasteBefore)?;

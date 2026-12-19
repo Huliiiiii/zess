@@ -277,9 +277,19 @@ impl Workbench {
         .then_some(pane)
     }
 
+    fn exit_buffer(pane: DocumentPane, state: &SessionSnapshot) -> u64 {
+        if is_workspace_document(state, pane.buffer_id) {
+            pane.buffer_id
+        } else {
+            // A staged comparison can display a snapshot outside the workspace.
+            state.workspace.current.unwrap_or(pane.buffer_id)
+        }
+    }
+
     pub(super) fn is_last_document_pane(&self, buffer_id: u64, state: &SessionSnapshot) -> bool {
-        self.active_document(state)
-            .is_some_and(|pane| pane.buffer_id == buffer_id)
+        self.active_pane()
+            .is_some_and(|pane| Self::exit_buffer(pane, state) == buffer_id)
+            && is_document(state, buffer_id)
             && self
                 .panes
                 .as_ref()
@@ -733,7 +743,14 @@ impl Workbench {
         {
             self.page_document_closed(layer.buffer_id);
         }
-        self.documents.retain(&documents);
+        if let Some(old) = self.host_document
+            && !documents.contains(&old)
+        {
+            self.host_document = host_view(state).map(|view| view.buffer_id);
+        }
+        for id in self.documents.retain(&documents) {
+            self.stack.invalidate_document(id);
+        }
         self.retain_git_gutter(state, &documents);
         self.positions
             .retain(|(buffer, _), _| documents.contains(buffer));
@@ -742,16 +759,7 @@ impl Workbench {
         let host = host_view(state);
         let host_text = host.filter(|view| documents.contains(&view.buffer_id));
         if let Some(view) = host_text {
-            let mut host_document = self.host_document;
-            while let Some(scratch) = host_document
-                && !documents.contains(&scratch)
-                && let Some(&replacement) = self.discarding_scratch.get(&scratch)
-            {
-                host_document = Some(replacement);
-            }
-            if host_document == Some(view.buffer_id) {
-                self.host_document = Some(view.buffer_id);
-            } else if self.host_document != Some(view.buffer_id) && self.page_document.is_none() {
+            if self.host_document != Some(view.buffer_id) && self.page_document.is_none() {
                 let panes = self
                     .panes
                     .get_or_insert_with(|| DocumentPanes::new(view.view_id, view.buffer_id));
@@ -1107,6 +1115,7 @@ impl Workbench {
     }
 
     pub(super) fn scratch_discard_result(&mut self, buffer_id: u64) {
+        self.stack.invalidate_document(buffer_id);
         self.discarding_scratch.remove(&buffer_id);
     }
 
@@ -1367,36 +1376,41 @@ impl Workbench {
         force: bool,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
-    ) {
+    ) -> bool {
         if !force {
             if let Some(notice) = self.documents.closed_notice() {
                 effects.push(Effect::Notice(notice));
-                return;
+                return false;
             }
-            if state.buffers.iter().any(|buffer| {
-                self.documents
-                    .modified(buffer.id)
-                    .unwrap_or(buffer.modified)
-            }) {
+            let (documents, models) =
+                self.save_targets(self.stack.layers.values().flatten(), state);
+            let unsaved = documents
+                .values()
+                .chain(models.values())
+                .any(|&modified| modified)
+                || state.buffers.iter().any(|buffer| {
+                    self.documents
+                        .modified(buffer.id)
+                        .unwrap_or(buffer.modified)
+                });
+            if unsaved {
                 effects.push(Effect::Notice(
                     "unsaved buffers; save them before quitting".into(),
                 ));
-                return;
+                return false;
             }
         }
+        let buffer_id = Self::exit_buffer(pane, state);
         let target = state
             .views
             .iter()
-            .find(|v| v.buffer_id == pane.buffer_id)
-            .map_or(
-                CommandTarget::Document {
-                    buffer_id: pane.buffer_id,
-                },
-                |v| CommandTarget::View {
-                    view_id: v.view_id,
-                    buffer_id: v.buffer_id,
-                },
-            );
+            .find(|view| view.buffer_id == buffer_id)
+            .map_or(CommandTarget::Document { buffer_id }, |view| {
+                CommandTarget::View {
+                    view_id: view.view_id,
+                    buffer_id,
+                }
+            });
         let action = CommandAction::Request {
             target,
             request: HostRequest::Action {
@@ -1405,6 +1419,7 @@ impl Workbench {
             },
         };
         effects.push(Effect::Command(action));
+        true
     }
 
     fn text_effect(
@@ -1745,6 +1760,17 @@ impl Workbench {
                 ) {
                     self.focus_git_sidebar(false);
                 }
+                if matches!(
+                    request,
+                    HostRequest::Close
+                        | HostRequest::Navigate {
+                            navigation: Navigation::Back
+                        }
+                ) && let Some(pane) = self.active_pane()
+                    && self.close_page_layer(pane.view_id, false, state, effects)?
+                {
+                    return Ok(());
+                }
                 if !self.pages.request(&request, 1) {
                     let mut target = self.target(state, register)?;
                     if let HostRequest::BufferEvent { kind, event, .. } = &request
@@ -2017,6 +2043,15 @@ impl Workbench {
                 }
                 self.focus_git_sidebar(false);
             }
+            if matches!(navigation, Navigation::Back)
+                && let Some(view) = self
+                    .background_page(subscription_id)
+                    .or_else(|| self.active_pane().map(|pane| pane.view_id))
+                && self.close_page_layer(view, false, state, &mut effects)?
+            {
+                applied = true;
+                break;
+            }
             let pages = if let Some(view) = self.background_page(subscription_id) {
                 self.other_pages.get_mut(&view).unwrap()
             } else if self.pages.subscription() == Some(subscription_id) {
@@ -2206,17 +2241,14 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         let arg = match &argument["argument"] {
-            Value::String(value) => Some(value.as_str()),
+            Value::String(value) => Some(value.clone()),
             Value::Null => None,
             _ if self.active_manager().is_some() || name.starts_with("stack.") => {
                 anyhow::bail!("expected a string command argument")
             }
             _ => None,
         };
-        if self.stack_command(name, arg, state, effects)? {
-            return Ok(());
-        }
-        self.native_action(name, argument, state, effects)
+        self.native_action(name, arg.as_deref(), || argument, state, effects)
     }
 
     #[expect(
@@ -2226,22 +2258,24 @@ impl Workbench {
     fn native_action(
         &mut self,
         name: &str,
-        argument: Value,
+        arg: Option<&str>,
+        payload: impl FnOnce() -> Value,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        if self.stack_command(name, arg, state, effects)? {
+            return Ok(());
+        }
+        let arg = arg.unwrap_or_default();
         if name == "git" {
-            if argument["argument"]
-                .as_str()
-                .is_none_or(|arg| arg.trim().is_empty())
-            {
+            if arg.trim().is_empty() {
                 self.pages.open("git", json!({}));
             } else {
                 effects.push(Effect::Command(CommandAction::Request {
                     target: self.target(state, None)?,
                     request: HostRequest::Action {
                         name: name.into(),
-                        argument,
+                        argument: payload(),
                     },
                 }));
             }
@@ -2290,7 +2324,11 @@ impl Workbench {
                 self.pages.kind() == Some("workspace-search"),
                 "workspace search is not active"
             );
-            self.pages.close(false);
+            if let Some(pane) = self.active_pane() {
+                self.close_page_layer(pane.view_id, false, state, effects)?;
+            } else {
+                self.pages.close(false);
+            }
             return Ok(());
         }
         let doc = self.active_document(state);
@@ -2316,13 +2354,9 @@ impl Workbench {
             return Ok(());
         }
         let page_focused = self.pages.scope().is_some() && !self.git_sidebar_focused();
-        if page_focused && self.focused_page_command(name, effects)? {
+        if page_focused && self.focused_page_command(name, state, effects)? {
             return Ok(());
         }
-        let arg = argument
-            .get("argument")
-            .and_then(Value::as_str)
-            .unwrap_or("");
         match name {
             "goto-file" => {
                 let source = self.active_pane().context("no active document pane")?;
@@ -2509,7 +2543,7 @@ impl Workbench {
                     target,
                     request: HostRequest::Action {
                         name: name.into(),
-                        argument,
+                        argument: payload(),
                     },
                 }));
             }
@@ -2553,7 +2587,12 @@ impl Workbench {
         Ok(())
     }
 
-    fn focused_page_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
+    fn focused_page_command(
+        &mut self,
+        name: &str,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool> {
         if let Some(digit) = page_count_digit(name) {
             self.page_count.push(digit);
             return Ok(true);
@@ -2570,16 +2609,42 @@ impl Workbench {
             );
             return Ok(true);
         }
-        if self.pages.command(name, count) {
-            if matches!(name, "q" | "q!" | "quit" | "quit!")
-                && self.pages.is_empty()
-                && let Some(pane) = self.active_pane()
-            {
-                self.close_pane(pane.view_id);
-            }
+        if (matches!(
+            name,
+            "q" | "q!" | "quit" | "quit!" | "git-commit-files.back"
+        ) || name == "data.escape" && self.pages.escape_closes_page())
+            && let Some(view) = self.active_pane()
+            && self.close_page_layer(view.view_id, name.ends_with('!'), state, effects)?
+        {
             return Ok(true);
         }
-        Ok(false)
+        Ok(self.pages.command(name, count))
+    }
+
+    fn close_page_layer(
+        &mut self,
+        view: u64,
+        force: bool,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool> {
+        self.capture_stacks();
+        let Some(layer) = self
+            .stack
+            .layers
+            .get(&view)
+            .and_then(|layers| layers.last())
+        else {
+            return Ok(false);
+        };
+        if !matches!(
+            layer.content,
+            zess_protocol::workspace_view::LayerContent::Page(_)
+        ) {
+            return Ok(false);
+        }
+        self.remove_layers(&[layer.id], force, state, effects)?;
+        Ok(true)
     }
 
     fn client_outline_source(&self, state: &SessionSnapshot) -> Option<u64> {
@@ -2604,12 +2669,10 @@ impl Workbench {
             call.name = "git.sidebar.toggle-layout".into();
         }
         let name = &call.name;
-        let catalog = self
+        let binding = self
             .editor
             .catalog()
-            .with_context(|| format!("unknown command: {name}"))?;
-        let binding = catalog
-            .implementation(name)
+            .and_then(|catalog| catalog.implementation(name))
             .cloned()
             .with_context(|| format!("unknown command: {name}"))?;
         if matches!(binding, BindingCommand::OpenOutline)
@@ -2636,12 +2699,7 @@ impl Workbench {
             BindingCommand::Request(HostRequest::Action { name, .. }) => Some(name.as_str()),
             _ => None,
         };
-        let git_tree = if self.git_sidebar_focused() {
-            self.git.as_mut().unwrap().pages.git_tree_command(name)
-        } else {
-            self.pages.git_tree_command(name)
-        };
-        if git_tree {
+        if self.focused_pages_mut().git_tree_command(name) {
             if self.git_sidebar_focused() {
                 self.jump_git_project(state)?;
             }
@@ -2651,26 +2709,25 @@ impl Workbench {
             Some(name) if name == "data.select-register" || page_count_digit(name).is_some() => {
                 None
             }
-            _ if self.git_sidebar_focused() => self.git.as_mut().unwrap().pages.take_register(),
-            _ => self.pages.take_register(),
+            _ => self.focused_pages_mut().take_register(),
+        };
+        let mut invoke = |workbench: &mut Self, name: &str| {
+            workbench.native_action(
+                name,
+                call.argument.as_deref(),
+                || call.script_argument(),
+                state,
+                effects,
+            )
         };
         match binding {
-            BindingCommand::Native => {
-                if self.stack_command(name, call.argument.as_deref(), state, effects)? {
-                    return Ok(());
-                }
-                self.native_action(name, call.script_argument(), state, effects)
-            }
-            BindingCommand::Request(HostRequest::Action {
-                name,
-                argument: registered,
-            }) => {
-                let argument = if registered.is_null() {
-                    call.script_argument()
+            BindingCommand::Native => invoke(self, name),
+            BindingCommand::Request(HostRequest::Action { name, argument }) => {
+                if argument.is_null() {
+                    invoke(self, &name)
                 } else {
-                    registered
-                };
-                self.native(&name, argument, state, effects)
+                    self.native(&name, argument, state, effects)
+                }
             }
             BindingCommand::Request(request) => {
                 self.host_request(request, state, register, effects)

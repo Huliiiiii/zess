@@ -487,10 +487,10 @@ impl ClientEditor {
             .expect("the session validates Git layout options before publishing bindings")
             .unwrap_or_default();
         self.bindings = Some(Bindings {
-            catalog,
-            keymap,
             manager_placement,
             git_options,
+            catalog,
+            keymap,
         });
         self.prefix.clear();
         self.matching = KeyState::default();

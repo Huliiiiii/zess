@@ -1,16 +1,13 @@
 use super::*;
+use history::Edit;
 use manager::Manager;
 use zess_protocol::workspace_view::{Layer, LayerContent, ProjectPosition, SidebarPosition};
 mod commands;
+mod history;
 pub(super) mod manager;
 mod save;
 
 type Stacks = BTreeMap<u64, Vec<Layer>>;
-
-struct Edit {
-    layout: DocumentPanes,
-    layers: Stacks,
-}
 
 #[derive(Default)]
 pub(super) struct StackState {
@@ -19,7 +16,7 @@ pub(super) struct StackState {
     // A mounted text view uses the pane's key. Covered views stay in TextBuffer
     // so edits from another pane keep their selections in sync.
     mounted: BTreeMap<u64, (u64, u64)>,
-    hidden: BTreeMap<u64, u64>,
+    pub(super) hidden: BTreeMap<u64, u64>,
     managers: BTreeMap<u64, Manager>,
     registers: BTreeMap<char, Vec<LayerContent>>,
     choosing_register: bool,
@@ -37,7 +34,7 @@ impl StackState {
         }
     }
 
-    fn push(&mut self, view: u64, content: LayerContent) -> u64 {
+    pub(super) fn push(&mut self, view: u64, content: LayerContent) -> u64 {
         let layer = self.layer(content);
         let id = layer.id;
         self.layers.entry(view).or_default().push(layer);
@@ -65,7 +62,9 @@ impl StackState {
     }
 
     pub(super) fn forget(&mut self, view: u64) {
-        self.layers.remove(&view);
+        if let Some(layers) = self.layers.remove(&view) {
+            self.forget_layers(&layers.iter().map(|l| l.id).collect::<Vec<_>>());
+        }
         self.mounted.remove(&view);
     }
 }
@@ -137,10 +136,21 @@ impl Workbench {
         };
         self.initialize_stack(pane);
         let layers = self.stack.layers.get_mut(&view).unwrap();
-        layers.retain(|layer| match &layer.content {
-            LayerContent::Page(position) => pages.iter().any(|p| p.page_id == position.page_id),
-            _ => true,
-        });
+        let removed = layers
+            .extract_if(.., |layer| {
+                matches!(&layer.content, LayerContent::Page(position)
+                    if !pages.iter().any(|p| p.page_id == position.page_id))
+            })
+            .map(|layer| layer.id)
+            .collect::<Vec<_>>();
+        self.stack.forget_layers(&removed);
+        if pages.is_empty()
+            && self.stack.layers[&view].is_empty()
+            && let Some(layout) = &self.panes
+            && layout.panes().len() > 1
+        {
+            self.stack.remember_closed_pane(layout.pane_position(view));
+        }
         for page in pages {
             let layers = self.stack.layers.get_mut(&view).unwrap();
             if let Some(old) = layers
@@ -281,13 +291,6 @@ impl Workbench {
             }
             self.sync_git_stack();
         }
-    }
-
-    fn remember_edit(&mut self) {
-        self.stack.undo.push(Edit {
-            layout: self.panes.clone().unwrap(),
-            layers: self.stack.layers.clone(),
-        });
     }
 
     fn split_stack(&mut self, view: u64, side: Direction) -> u64 {

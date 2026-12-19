@@ -255,6 +255,24 @@ fn moving_the_last_layer_back_closes_its_pane_and_focus_follows_the_layer() {
         })
     );
     assert_eq!(ids(&workbench, 1), [original[0], original[2], original[1]]);
+
+    native(&mut workbench, &state, "stack.open-manager");
+    let later = workbench.stack_top(1).unwrap();
+    native(&mut workbench, &state, "undo");
+    assert_eq!(
+        workbench
+            .panes
+            .as_ref()
+            .unwrap()
+            .panes()
+            .iter()
+            .map(|pane| pane.view_id)
+            .collect::<Vec<_>>(),
+        [1, right]
+    );
+    assert_eq!(workbench.active_pane().unwrap().view_id, right);
+    assert_eq!(ids(&workbench, 1), [original[0], original[2], later]);
+    assert_eq!(ids(&workbench, right), [original[1]]);
 }
 
 #[test]
@@ -281,6 +299,26 @@ fn a_blocked_delete_preserves_the_selection_and_the_previous_yank() {
 
     native(&mut workbench, &state, "paste-before");
     assert_eq!(buffers(&workbench, 1), [7, 8, 7]);
+}
+
+#[test]
+fn undoing_a_close_after_reopening_a_cached_page_restores_an_independent_view() {
+    let (mut workbench, state) = documents(&[7]);
+    workbench.pages.open("files", Value::Null);
+    workbench.sync_stack_pages().unwrap();
+    let original = workbench.stack_top(1).unwrap();
+    native(&mut workbench, &state, "quit");
+    workbench.pages.open("files", Value::Null);
+    workbench.sync_stack_pages().unwrap();
+    let reopened = workbench.stack_top(1).unwrap();
+
+    native(&mut workbench, &state, "stack.open-manager");
+    let manager = workbench.stack_top(1).unwrap();
+    native(&mut workbench, &state, "undo");
+    assert_eq!(&ids(&workbench, 1)[1..], &[original, reopened, manager]);
+    let pages = workbench.pages.stack_positions();
+    assert_ne!(pages[0].page_id, pages[1].page_id);
+    assert_eq!(pages[0].model_id(), pages[1].model_id());
 }
 
 #[test]
@@ -371,4 +409,276 @@ fn a_separate_manager_keeps_its_target_when_the_last_layer_is_deleted_and_restor
     assert_eq!(ids(&workbench, 1), original);
     assert_eq!(workbench.active_pane().unwrap().view_id, host);
     assert_eq!(workbench.active_manager().unwrap().position.target, 1);
+}
+
+#[test]
+fn undoing_a_paste_keeps_the_manager_opened_after_it_and_skips_an_unchanged_move() {
+    let (mut workbench, state) = documents(&[7]);
+    native(&mut workbench, &state, "stack.open-manager");
+    let original = ids(&workbench, 1);
+    native(&mut workbench, &state, "yank");
+    native(&mut workbench, &state, "paste-after");
+    native(&mut workbench, &state, "stack.open-manager");
+    let latest = workbench.stack_top(1).unwrap();
+    assert_eq!(ids(&workbench, 1).len(), 4);
+    workbench
+        .native(
+            "stack.move-to",
+            json!({"argument": "1"}),
+            &state,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, 1), [original[0], original[1], latest]);
+}
+
+#[test]
+fn undoing_a_split_restores_the_moved_view_and_keeps_later_visits_in_the_new_pane() {
+    let (mut workbench, state) = documents(&[7, 8]);
+    let original = ids(&workbench, 1);
+    native(&mut workbench, &state, "stack.split-right");
+    let right = workbench.active_pane().unwrap().view_id;
+    workbench
+        .documents
+        .edit(8, right, |text| {
+            text.select_at(right, 5, false);
+            Ok(TextEffect::default())
+        })
+        .unwrap();
+    workbench.document_opened(right, 7, &state);
+    native(&mut workbench, &state, "stack.open-manager");
+    let later = ids(&workbench, right);
+
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, right), &later[1..]);
+    assert_eq!(ids(&workbench, 1), original);
+    assert_eq!(workbench.active_pane().unwrap().view_id, 1);
+    assert_eq!(workbench.documents.position(8, 1), Some((0, 5)));
+}
+
+#[test]
+fn undoing_a_move_restores_noncontiguous_layers_to_their_original_positions() {
+    let (mut workbench, state) = documents(&[7, 8, 9, 10]);
+    native(&mut workbench, &state, "stack.open-manager");
+    let original = ids(&workbench, 1);
+    workbench
+        .stack
+        .manager_rows(1)
+        .unwrap()
+        .0
+        .select(&[original[2], original[0]]);
+    workbench
+        .native(
+            "stack.move-to",
+            json!({"argument": "2"}),
+            &state,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(buffers(&workbench, 1), [8, 10, 7, 9]);
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, 1), original);
+}
+
+#[test]
+fn undoing_a_paste_can_be_retried_when_the_dirty_document_has_another_view() {
+    let (mut workbench, state) = documents(&[7]);
+    native(&mut workbench, &state, "stack.open-manager");
+    native(&mut workbench, &state, "data.goto-last");
+    native(&mut workbench, &state, "delete");
+    native(&mut workbench, &state, "paste-before");
+    workbench
+        .documents
+        .edit(7, 1, |text| text.execute(1, TextCommand::Delete))
+        .unwrap();
+    native(&mut workbench, &state, "stack.open-manager");
+    let before = ids(&workbench, 1);
+    assert!(
+        workbench
+            .native("undo", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    assert_eq!(ids(&workbench, 1), before);
+
+    workbench.document_opened(1, 7, &state);
+    let visit = workbench.stack_top(1).unwrap();
+    native(&mut workbench, &state, "stack.open-manager");
+    let manager = workbench.stack_top(1).unwrap();
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, 1), [before[0], before[2], visit, manager]);
+}
+
+#[test]
+fn a_refused_exit_keeps_the_previous_yank_when_deleting_the_entire_stack() {
+    let (mut workbench, mut state) = documents(&[7, 8]);
+    native(&mut workbench, &state, "stack.open-manager");
+    native(&mut workbench, &state, "data.goto-last");
+    native(&mut workbench, &state, "yank");
+    native(&mut workbench, &state, "data.select-all");
+    let original = ids(&workbench, 1);
+    state.buffers.push(BufferSummary {
+        id: 9,
+        kind: BufferKind::Text { path: None },
+        modified: true,
+        definition_supported: false,
+        diagnostics: None,
+    });
+
+    let mut effects = Vec::new();
+    workbench
+        .native("delete", Value::Null, &state, &mut effects)
+        .unwrap();
+    assert!(matches!(effects.as_slice(), [Effect::Notice(_)]));
+    assert_eq!(ids(&workbench, 1), original);
+    native(&mut workbench, &state, "paste-after");
+    assert_eq!(buffers(&workbench, 1), [7, 7, 8]);
+}
+
+#[test]
+fn undo_skips_a_split_when_navigation_has_already_closed_its_only_layer() {
+    let (mut workbench, state) = documents(&[7, 8]);
+    let original = ids(&workbench, 1);
+    native(&mut workbench, &state, "stack.split-right");
+    let right = workbench.active_pane().unwrap().view_id;
+    workbench
+        .pages
+        .open("workspace-search", json!({"pattern": "abc"}));
+    workbench.sync_stack_pages().unwrap();
+    native(&mut workbench, &state, "stack.split-right");
+    assert!(workbench.pages.close(false));
+    workbench.sync_stack_pages().unwrap();
+
+    native(&mut workbench, &state, "stack.open-manager");
+    let manager = workbench.stack_top(right).unwrap();
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, 1), original);
+    assert_eq!(ids(&workbench, right), [manager]);
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 2);
+}
+
+#[test]
+fn undo_restores_only_the_surviving_layers_of_a_move_after_page_navigation() {
+    let (mut workbench, state) = documents(&[7, 8]);
+    workbench
+        .pages
+        .open("workspace-search", json!({"pattern": "abc"}));
+    workbench.sync_stack_pages().unwrap();
+    native(&mut workbench, &state, "stack.open-manager");
+    let original = ids(&workbench, 1);
+    workbench
+        .stack
+        .manager_rows(1)
+        .unwrap()
+        .0
+        .select(&original[1..3]);
+    native(&mut workbench, &state, "stack.split-right");
+    assert!(workbench.pages.close(false));
+    workbench.sync_stack_pages().unwrap();
+    workbench.focus_pane(1);
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, 1), [original[0], original[1], original[3]]);
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+}
+
+#[test]
+fn undo_reopens_the_source_pane_when_navigation_closed_it_after_a_move() {
+    let (mut workbench, state) = documents(&[7]);
+    workbench
+        .pages
+        .open("workspace-search", json!({"pattern": "abc"}));
+    workbench.sync_stack_pages().unwrap();
+    native(&mut workbench, &state, "stack.split-right");
+    let right = workbench.active_pane().unwrap().view_id;
+    workbench.document_opened(right, 7, &state);
+    let visit = workbench.stack_top(right).unwrap();
+    workbench.render(&state, 80, 24).unwrap();
+    native(&mut workbench, &state, "stack.move-left");
+    workbench.focus_pane(right);
+    assert!(workbench.pages.close(false));
+    workbench.sync_stack_pages().unwrap();
+    native(&mut workbench, &state, "stack.open-manager");
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, right), [visit]);
+    assert_eq!(buffers(&workbench, 1), [7]);
+}
+
+#[test]
+fn closing_workspace_search_and_undoing_the_split_restore_the_same_layer() {
+    let (mut workbench, state) = documents(&[7]);
+    workbench
+        .pages
+        .open("workspace-search", json!({"pattern": "abc"}));
+    workbench.sync_stack_pages().unwrap();
+    let search = workbench.stack_top(1).unwrap();
+    native(&mut workbench, &state, "stack.split-right");
+    let right = workbench.active_pane().unwrap().view_id;
+    native(&mut workbench, &state, "workspace.search.close");
+    assert!(workbench.stack_layer_view(search).is_none());
+
+    native(&mut workbench, &state, "stack.open-manager");
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, right), [search]);
+    workbench.focus_pane(1);
+    native(&mut workbench, &state, "undo");
+    assert_eq!(workbench.stack_layer_view(search), Some(1));
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+}
+
+#[test]
+fn escape_and_back_keep_the_last_files_layer_when_exit_is_blocked() {
+    let (mut workbench, mut state) = documents(&[7]);
+    workbench.pages.open("files", Value::Null);
+    workbench.sync_stack_pages().unwrap();
+    native(&mut workbench, &state, "stack.split-right");
+    let pane = workbench.active_pane().unwrap().view_id;
+    let files = workbench.stack_top(pane).unwrap();
+    workbench.focus_pane(1);
+    native(&mut workbench, &state, "quit");
+    let mut unsaved = state.buffers[0].clone();
+    unsaved.id = 8;
+    unsaved.modified = true;
+    state.buffers.push(unsaved);
+
+    let mut effects = Vec::new();
+    workbench
+        .native("data.escape", Value::Null, &state, &mut effects)
+        .unwrap();
+    workbench
+        .host_request(
+            HostRequest::Navigate {
+                navigation: Navigation::Back,
+            },
+            &state,
+            None,
+            &mut effects,
+        )
+        .unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Notice(_), Effect::Notice(_)]
+    ));
+    assert_eq!(workbench.stack_top(pane), Some(files));
+    assert_eq!(workbench.pages.scope(), Some("files"));
+}
+
+#[test]
+fn quitting_the_last_comparison_uses_the_workspace_document() {
+    let (mut workbench, state) = documents(&[7]);
+    workbench.panes.as_mut().unwrap().set_buffer(1, 8);
+    let mut effects = Vec::new();
+    workbench.request_stack_exit(
+        workbench.active_pane().unwrap(),
+        false,
+        &state,
+        &mut effects,
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Command(CommandAction::Request {
+            target: CommandTarget::Document { buffer_id: 7 },
+            ..
+        })]
+    ));
+    assert!(workbench.is_last_document_pane(7, &state));
 }
