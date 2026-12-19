@@ -7,6 +7,104 @@ use zess_ui::{Display, DisplayRow};
 
 use super::*;
 
+#[test]
+fn a_submitted_force_exit_blocks_edits_until_failure() {
+    let phase = Arc::new(Phase::default());
+    let state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "quit!",
+        "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "normal", &["q"], "quit!");
+    let events = VecDeque::from([
+        key(KeyCode::Char('q')),
+        None,
+        Some(Event::Paste("blocked".into())),
+        None,
+        None,
+        Some(Event::Paste("accepted".into())),
+        None,
+        None,
+    ]);
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![
+                    attached(),
+                    snapshot_with_bindings(1, state, registry.binding_catalog()),
+                    document_contents(),
+                ],
+            ),
+            (
+                4,
+                vec![ServerMessage::CommandResult {
+                    request_id: RequestId(1),
+                    server_instance: ServerInstanceId("server".into()),
+                    result: OperationResult::Completed {
+                        outcome: CommandOutcome::Failed {
+                            error: zess_error::ErrorReport::message("exit failed"),
+                        },
+                        state_revision: 1,
+                    },
+                }],
+            ),
+            (events.len(), vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = stream.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events,
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+    let sent = messages(&output);
+    assert!(sent.iter().any(|message| matches!(
+        message,
+        ClientMessage::Command {
+            request_id: RequestId(1),
+            action: CommandAction::ForceClientExit { .. },
+            ..
+        }
+    )));
+    let edits = sent
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::Document(DocumentRequest::Edit { changes, .. }) => {
+                Some(changes.as_slice())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        edits,
+        [&DocumentChange {
+            start: 0,
+            end: 0,
+            insert: "accepted".into()
+        }]
+    );
+}
+
 fn exit_target(message: &ClientMessage) -> Option<&CommandTarget> {
     match message {
         ClientMessage::Command {

@@ -255,7 +255,7 @@ impl ClientScreen {
         }
         if !editing
             || session.detach.blocks_input()
-            || (connection.draining() && session.commands.has_pending_exit())
+            || session.commands.blocks_input(connection.draining())
         {
             return Ok(InputOutcome::Continue);
         }

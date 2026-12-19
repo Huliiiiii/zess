@@ -926,6 +926,14 @@ impl Workbench {
         }
     }
 
+    fn is_discarding_scratch(&self, state: &SessionSnapshot, buffer_id: u64) -> bool {
+        self.discarding_scratch.contains_key(&buffer_id)
+            || (self.documents.is_reloading(buffer_id)
+                && state.buffers.iter().any(|buffer| {
+                    buffer.id == buffer_id && matches!(buffer.kind, BufferKind::Text { path: None })
+                }))
+    }
+
     fn discard_unused_scratch(
         &mut self,
         buffer_id: u64,
@@ -1711,7 +1719,7 @@ impl Workbench {
                 effects.extend(self.yank(register.unwrap_or('"'), values)?);
             }
             HostRequest::FocusText { buffer_id, .. }
-                if self.discarding_scratch.contains_key(&buffer_id) => {}
+                if self.is_discarding_scratch(state, buffer_id) => {}
             HostRequest::FocusText { buffer_id, line } if is_document(state, buffer_id) => {
                 if let Some(pane) = self.active_pane() {
                     self.visit_document(pane.view_id, buffer_id);
@@ -2458,7 +2466,7 @@ impl Workbench {
                     .iter()
                     .filter_map(|buffer| {
                         (is_document(state, buffer.id)
-                            && !self.discarding_scratch.contains_key(&buffer.id))
+                            && !self.is_discarding_scratch(state, buffer.id))
                         .then_some(buffer.id)
                     })
                     .collect();

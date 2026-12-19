@@ -515,6 +515,11 @@ mod tests {
             .remove_layers(&ids, true, &state, &mut effects)
             .unwrap();
         workbench.documents.reload_submitted(8);
+        assert!(
+            workbench
+                .native("buffer", json!({"argument": "8"}), &state, &mut effects)
+                .is_err()
+        );
         assert!(workbench.undo_stack(&state, &mut effects).is_err());
         assert!(workbench.stack_layer_view(ids[1]).is_none());
 

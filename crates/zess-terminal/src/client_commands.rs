@@ -201,10 +201,16 @@ pub(super) enum ReplayAfter {
     Resync,
 }
 
+enum ExitNotice {
+    None,
+    Normal,
+    Forced,
+}
+
 struct PendingOperation {
     completion: OperationCompletion,
     interaction: u64,
-    awaits_exit_notice: bool,
+    exit_notice: ExitNotice,
     waiting_for_page: Option<zess_protocol::resource::PageId>,
 }
 
@@ -247,10 +253,14 @@ impl ClientCommands {
         self.queued.is_empty() && self.operations.is_empty()
     }
 
-    pub(super) fn has_pending_exit(&self) -> bool {
+    pub(super) fn blocks_input(&self, draining: bool) -> bool {
         self.operations
             .values()
-            .any(|operation| operation.awaits_exit_notice)
+            .any(|operation| match operation.exit_notice {
+                ExitNotice::None => false,
+                ExitNotice::Normal => draining,
+                ExitNotice::Forced => true,
+            })
     }
 
     pub(super) fn enqueue(&mut self, action: CommandAction, completion: OperationCompletion) {
@@ -487,12 +497,13 @@ impl ClientCommands {
                 .checked_add(1)
                 .context("client request ID sequence exhausted")?;
             let request_id = RequestId(sequence);
-            let awaits_exit_notice = matches!(
-                action,
-                CommandAction::ClientExit { .. }
-                    | CommandAction::ForceClientExit { .. }
-                    | CommandAction::StopSession { .. }
-            );
+            let exit_notice = match action {
+                CommandAction::ForceClientExit { .. } => ExitNotice::Forced,
+                CommandAction::ClientExit { .. } | CommandAction::StopSession { .. } => {
+                    ExitNotice::Normal
+                }
+                _ => ExitNotice::None,
+            };
             let message = ClientMessage::Command {
                 request_id,
                 server_instance: server.clone(),
@@ -512,7 +523,7 @@ impl ClientCommands {
                 PendingOperation {
                     completion,
                     interaction: command.interaction,
-                    awaits_exit_notice,
+                    exit_notice,
                     waiting_for_page: None,
                 },
             );
@@ -531,7 +542,7 @@ impl ClientCommands {
         for (request_id, operation) in &mut self.operations {
             if reattached {
                 // A command result can be replayed on attach, but its exit notice cannot.
-                operation.awaits_exit_notice = false;
+                operation.exit_notice = ExitNotice::None;
             }
             if reattached
                 || matches!(
@@ -853,7 +864,9 @@ impl ClientCommands {
                     return Ok(effects);
                 }
                 if let Some(operation) = self.take_operation(request_id) {
-                    if operation.awaits_exit_notice && matches!(outcome, CommandOutcome::Applied) {
+                    if !matches!(operation.exit_notice, ExitNotice::None)
+                        && matches!(outcome, CommandOutcome::Applied)
+                    {
                         connection.await_exit_notice();
                         ui.show_notice("Waiting for the server to confirm exit…");
                     }
