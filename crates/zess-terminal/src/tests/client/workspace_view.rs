@@ -253,7 +253,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         CommandOutcome,
         resource::{PageDocument, PageSource},
         workspace_view::{
-            PanePages,
+            Layer, LayerContent, PanePages,
             pages::{PagePosition, PageWorkspace},
         },
     };
@@ -304,7 +304,7 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         context_epoch: 5,
         sequence: 1,
     };
-    let saved = WorkspaceView {
+    let mut saved = WorkspaceView {
         documents: vec![DocumentView {
             buffer_id: 7,
             view_id: 3,
@@ -342,6 +342,23 @@ fn a_replayed_page_open_is_acknowledged_after_the_layer_is_saved() {
         page_watermarks: vec![page_id],
         ..Default::default()
     };
+
+    saved.stacks.insert(
+        3,
+        vec![
+            Layer {
+                id: 1,
+                content: LayerContent::Document {
+                    buffer_id: 7,
+                    position: Some(saved.documents[0].state.clone()),
+                },
+            },
+            Layer {
+                id: 2,
+                content: LayerContent::Page(Box::new(saved.pages[0].pages.stack[0].clone())),
+            },
+        ],
+    );
 
     state.buffers.push(BufferSummary {
         id: 8,

@@ -810,6 +810,67 @@ fn closing_a_modified_buffer_requires_force() {
 }
 
 #[test]
+fn discarding_a_diff_document_preserves_another_clients_covered_layer() {
+    use zess_protocol::document::DocumentChange;
+    use zess_protocol::workspace_view::{Layer, LayerContent, WorkspaceView};
+
+    let fixture = Fixture::new();
+    let path = fixture.write("note.txt", "note");
+    let mut session = fixture.session(&[]);
+    session.select_client("first", None);
+    session.select_client("second", None);
+    let buffer_id = session.load_file(&path).unwrap();
+    session
+        .edit_document(
+            buffer_id,
+            &[DocumentChange {
+                start: 0,
+                end: 0,
+                insert: "shared ".into(),
+            }],
+            None,
+        )
+        .unwrap();
+    let stack = vec![
+        Layer {
+            id: 1,
+            content: LayerContent::ProjectDiff {
+                buffer_ids: vec![buffer_id],
+                position: zess_protocol::workspace_view::ProjectPosition::default(),
+            },
+        },
+        Layer {
+            id: 2,
+            content: LayerContent::Document {
+                buffer_id: session.client_state.client_workspace.current.unwrap(),
+                position: None,
+            },
+        },
+    ];
+    session.retain_stack_documents(&WorkspaceView {
+        stacks: BTreeMap::from([(1, stack)]),
+        ..WorkspaceView::default()
+    });
+
+    let discard = CommandAction::DiscardDocument { buffer_id };
+    session.select_client("first", None);
+    assert_eq!(
+        session.begin_operation("discard-first", &discard),
+        Some(CommandOutcome::Applied)
+    );
+    session.select_client("second", None);
+    assert_eq!(session.document(buffer_id).unwrap().text(), "shared note");
+    assert!(session.document(buffer_id).unwrap().modified());
+
+    assert_eq!(
+        session.begin_operation("discard-second", &discard),
+        Some(CommandOutcome::Applied)
+    );
+    assert!(session.document(buffer_id).is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "note");
+}
+
+#[test]
 fn closing_the_last_file_opens_a_scratch_buffer() {
     let fixture = Fixture::new();
     let path = fixture.write("note.txt", "note");

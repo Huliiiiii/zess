@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn pane_stacks_survive_saving_and_reattaching() {
+    use workspace_view::{DocumentViewState, Layer, LayerContent, ProjectPosition, WorkspaceView};
+
+    let saved = WorkspaceView {
+        stacks: [(
+            7,
+            vec![
+                Layer {
+                    id: 3,
+                    content: LayerContent::Document {
+                        buffer_id: 42,
+                        position: None,
+                    },
+                },
+                Layer {
+                    id: 4,
+                    content: LayerContent::ProjectDiff {
+                        buffer_ids: vec![42],
+                        position: ProjectPosition {
+                            documents: [(
+                                42,
+                                DocumentViewState {
+                                    ranges: vec![],
+                                    primary: 0,
+                                    mode: "normal".into(),
+                                    scroll: 1,
+                                    horizontal_scroll: 0,
+                                },
+                            )]
+                            .into(),
+                            ..Default::default()
+                        },
+                    },
+                },
+            ],
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let request = ClientMessage::SaveWorkspaceView {
+        view: saved.clone(),
+    };
+    let bytes = serde_json::to_vec(&request).unwrap();
+    let ClientMessage::SaveWorkspaceView { view } = serde_json::from_slice(&bytes).unwrap() else {
+        unreachable!()
+    };
+    let reply = ServerMessage::Attached {
+        server_instance: ServerInstanceId("server".into()),
+        context_epoch: 2,
+        workspace_view: Some(view),
+        documents: Vec::new(),
+    };
+    let bytes = serde_json::to_vec(&reply).unwrap();
+    let ServerMessage::Attached { workspace_view, .. } = serde_json::from_slice(&bytes).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(workspace_view, Some(saved));
+}
+
+#[test]
 fn page_source_encodes_and_decodes_the_plugin_kind_as_a_string() {
     let payload = serde_json::json!({
         "kind": "plugin/候補",

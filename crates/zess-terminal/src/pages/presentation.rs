@@ -1542,13 +1542,18 @@ impl Page {
                 kind: kind.into(),
                 title: title.into(),
                 active,
-                modified: self.modified,
+                modified: self.modified(),
                 loading,
                 view_id,
                 buffer_id,
                 width,
                 right_inset: inset,
-                mode: Some(self.identities.mode_name(position.mode).to_string()),
+                mode: Some(
+                    self.transport
+                        .identities
+                        .mode_name(position.mode)
+                        .to_string(),
+                ),
                 options: options.clone(),
                 plugin_status: self.display.status.clone(),
                 plugin_status_data: self.display.status_data.clone(),

@@ -1,0 +1,372 @@
+use zess_plugin::{CommandImplementation, CommandScope, PluginRegistrar, Registry};
+use zess_protocol::{
+    BufferSummary, ClientWorkspace, document::DocumentSnapshot, workspace_view::LayerContent,
+};
+
+use super::*;
+
+fn documents(buffers: &[u64]) -> (Workbench, SessionSnapshot) {
+    let state = SessionSnapshot {
+        workspace: ClientWorkspace {
+            current: Some(buffers[0]),
+            buffers: buffers.to_vec(),
+        },
+        buffers: buffers
+            .iter()
+            .map(|&id| BufferSummary {
+                id,
+                kind: BufferKind::Text {
+                    path: Some(format!("/project/{id}.rs")),
+                },
+                modified: false,
+                definition_supported: false,
+                diagnostics: None,
+            })
+            .collect(),
+        editor_options: zess_plugin::EditorOptions {
+            mouse: true,
+            scroll_lines: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, buffers[0])),
+        ..Default::default()
+    };
+    workbench.synchronize(&state);
+    for (index, &buffer_id) in buffers.iter().enumerate() {
+        if index > 0 {
+            workbench.document_opened(1, buffer_id, &state);
+        }
+        workbench
+            .apply_document(
+                DocumentEvent::Snapshot(DocumentSnapshot {
+                    buffer_id,
+                    version: 1,
+                    text: "abcdefghi".into(),
+                    path: Some(format!("/project/{buffer_id}.rs")),
+                    language: None,
+                    modified: false,
+                    readonly: false,
+                    history: zess_protocol::document::DocumentHistory::default(),
+                }),
+                &state,
+            )
+            .unwrap();
+    }
+    (workbench, state)
+}
+
+fn native(workbench: &mut Workbench, state: &SessionSnapshot, name: &str) {
+    workbench
+        .native(name, Value::Null, state, &mut Vec::new())
+        .unwrap();
+}
+
+fn ids(workbench: &Workbench, pane: u64) -> Vec<u64> {
+    workbench.stack.layers[&pane]
+        .iter()
+        .map(|layer| layer.id)
+        .collect()
+}
+
+fn buffers(workbench: &Workbench, pane: u64) -> Vec<u64> {
+    workbench.stack.layers[&pane]
+        .iter()
+        .filter_map(|layer| match &layer.content {
+            LayerContent::Document { buffer_id, .. } => Some(*buffer_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn moving_a_reverse_selection_preserves_layer_order_and_undo_restores_the_stack() {
+    let (mut workbench, state) = documents(&[7, 8, 9, 10]);
+    native(&mut workbench, &state, "stack.open-manager");
+    let original = ids(&workbench, 1);
+    let [a, b, c, d, manager] = original[..] else {
+        panic!("four visits and the manager")
+    };
+
+    native(&mut workbench, &state, "data.goto-last");
+    native(&mut workbench, &state, "data.select-mode");
+    native(&mut workbench, &state, "data.move-up");
+    workbench
+        .native(
+            "stack.move-to",
+            json!({"argument": "2"}),
+            &state,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(ids(&workbench, 1), [c, d, a, b, manager]);
+
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, 1), original);
+}
+
+#[test]
+fn pasting_a_selection_inserts_fresh_layers_once_and_undo_preserves_the_originals() {
+    let (mut workbench, state) = documents(&[7, 8, 9]);
+    native(&mut workbench, &state, "stack.open-manager");
+    let original = ids(&workbench, 1);
+    native(&mut workbench, &state, "data.move-down");
+    native(&mut workbench, &state, "data.extend-lines");
+    native(&mut workbench, &state, "yank");
+    native(&mut workbench, &state, "data.goto-last");
+    native(&mut workbench, &state, "paste-before");
+
+    assert_eq!(buffers(&workbench, 1), [7, 8, 9, 8, 9]);
+    let rows = workbench.stack_rows(1, &state).unwrap();
+    assert_eq!(rows[1].title, "9.rs");
+    assert_eq!(rows[3].title, "9.rs");
+    let pasted = ids(&workbench, 1);
+    assert_eq!(&pasted[3..], &original[1..]);
+    assert_ne!(pasted[1], pasted[2]);
+    assert!(!original.contains(&pasted[1]));
+    assert!(!original.contains(&pasted[2]));
+
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, 1), original);
+}
+
+#[test]
+fn jumping_to_a_visible_label_selects_the_corresponding_layer_after_scrolling() {
+    let (mut workbench, state) = documents(&[7, 8, 9, 10, 11]);
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "data.goto-word",
+        "Jump to item",
+        CommandScope::focused(&["data"]),
+        CommandImplementation::Native,
+    );
+    registry.binding("data", "normal", &["g", "w"], "data.goto-word");
+    workbench.set_catalog(registry.binding_catalog());
+    native(&mut workbench, &state, "stack.open-manager");
+    workbench.render(&state, 32, 5).unwrap();
+    workbench
+        .mouse(
+            &MouseEvent {
+                kind: MouseKind::ScrollDown,
+                column: 4,
+                row: 0,
+            },
+            &state,
+            32,
+            5,
+        )
+        .unwrap();
+
+    for key in ["g", "w"] {
+        workbench.key(key, &state, 32).unwrap();
+    }
+    let frame = workbench.render(&state, 32, 5).unwrap();
+    let labels = frame
+        .rows
+        .iter()
+        .flat_map(|row| &row.spans)
+        .filter(|span| span.style == zess_ui::JUMP_LABEL_STYLE)
+        .map(|span| span.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["aa", "ab", "ac"]);
+    for key in ["a", "b"] {
+        workbench.key(key, &state, 32).unwrap();
+    }
+    native(&mut workbench, &state, "delete-without-yank");
+    assert_eq!(buffers(&workbench, 1), [7, 8, 10, 11]);
+}
+
+#[test]
+fn range_bindings_exclude_the_current_row_and_an_empty_delete_keeps_the_register() {
+    let (mut workbench, state) = documents(&[7, 8, 9, 10]);
+    let mut registry = Registry::<()>::default();
+    for (key, name) in [("2", "data.count-2"), ("j", "data.move-down")] {
+        registry.register_action(
+            name,
+            name,
+            CommandScope::focused(&["data"]),
+            CommandImplementation::Native,
+        );
+        registry.binding("data", "normal", &[key], name);
+    }
+    registry.register_action(
+        "delete",
+        "Delete",
+        CommandScope::focused(&["stack-manager"]),
+        CommandImplementation::Native,
+    );
+    for (key, range) in [("a", "before-selection"), ("b", "after-selection")] {
+        registry.keymap.map_with_argument(
+            "stack-manager",
+            "normal",
+            vec!["d".into(), key.into()],
+            Some("delete".into()),
+            Some(range.into()),
+        );
+    }
+    workbench.set_catalog(registry.binding_catalog());
+    native(&mut workbench, &state, "stack.open-manager");
+
+    for key in ["2", "j", "d", "b"] {
+        workbench.key(key, &state, 80).unwrap();
+    }
+    assert_eq!(buffers(&workbench, 1), [9, 10]);
+
+    for key in ["d", "b"] {
+        workbench.key(key, &state, 80).unwrap();
+    }
+    native(&mut workbench, &state, "paste-after");
+    assert_eq!(buffers(&workbench, 1), [7, 8, 9, 10]);
+
+    native(&mut workbench, &state, "undo");
+    for key in ["d", "a"] {
+        workbench.key(key, &state, 80).unwrap();
+    }
+    assert_eq!(buffers(&workbench, 1), [9]);
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 9);
+}
+
+#[test]
+fn moving_the_last_layer_back_closes_its_pane_and_focus_follows_the_layer() {
+    let (mut workbench, state) = documents(&[7, 8]);
+    native(&mut workbench, &state, "stack.open-manager");
+    let original = ids(&workbench, 1);
+    native(&mut workbench, &state, "data.move-down");
+    native(&mut workbench, &state, "stack.split-right");
+    workbench.render(&state, 80, 24).unwrap();
+
+    let panes = workbench.panes.as_ref().unwrap().panes();
+    let right = panes[1].view_id;
+    assert_eq!(ids(&workbench, 1), [original[0], original[2]]);
+    assert_eq!(ids(&workbench, right), [original[1]]);
+
+    workbench.focus_pane(right);
+    native(&mut workbench, &state, "stack.move-left");
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+    assert_eq!(
+        workbench.active_document(&state),
+        Some(DocumentPane {
+            view_id: 1,
+            buffer_id: 8
+        })
+    );
+    assert_eq!(ids(&workbench, 1), [original[0], original[2], original[1]]);
+}
+
+#[test]
+fn a_blocked_delete_preserves_the_selection_and_the_previous_yank() {
+    let (mut workbench, state) = documents(&[7, 8]);
+    workbench
+        .documents
+        .edit(8, 1, |text| text.execute(1, TextCommand::Delete))
+        .unwrap();
+    native(&mut workbench, &state, "stack.open-manager");
+    let frame = workbench.render(&state, 32, 8).unwrap();
+    assert_eq!(frame.rows[1].spans[1].text.trim_end(), "8.rs *");
+
+    native(&mut workbench, &state, "data.goto-last");
+    native(&mut workbench, &state, "yank");
+    native(&mut workbench, &state, "data.move-up");
+    let original = workbench.workspace_view(&state);
+    assert!(
+        workbench
+            .native("delete", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    assert_eq!(workbench.workspace_view(&state).stacks, original.stacks);
+
+    native(&mut workbench, &state, "paste-before");
+    assert_eq!(buffers(&workbench, 1), [7, 8, 7]);
+}
+
+#[test]
+fn returning_from_a_second_visit_to_the_same_document_restores_the_first_cursor() {
+    let (mut workbench, state) = documents(&[7]);
+    let pane = workbench.active_document(&state).unwrap();
+    workbench
+        .documents
+        .edit(7, pane.view_id, |text| {
+            text.select_at(pane.view_id, 2, false);
+            Ok(TextEffect::default())
+        })
+        .unwrap();
+    workbench
+        .document_location_opened(pane, 7, Some(6), 1, &state)
+        .unwrap();
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 6)));
+    assert_eq!(buffers(&workbench, 1), [7, 7]);
+
+    native(&mut workbench, &state, "quit");
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 2)));
+    assert_eq!(buffers(&workbench, 1), [7]);
+}
+
+#[test]
+fn scrolling_the_manager_keeps_absolute_numbers_and_clicks_select_the_displayed_layer() {
+    let (mut workbench, state) = documents(&[7, 8, 9, 10, 11]);
+    native(&mut workbench, &state, "stack.open-manager");
+    let frame = workbench.render(&state, 32, 5).unwrap();
+    assert_eq!(frame.rows[0].spans[1].text.trim_end(), "Stack Manager");
+    assert_eq!(frame.cursor, Some((3, 0)));
+
+    let mut mouse = MouseEvent {
+        kind: MouseKind::ScrollDown,
+        column: 4,
+        row: 0,
+    };
+    workbench.mouse(&mouse, &state, 32, 5).unwrap();
+    let frame = workbench.render(&state, 32, 5).unwrap();
+    assert_eq!(frame.rows[0].spans[0].text, "3  ");
+    assert_eq!(frame.rows[0].spans[1].text.trim_end(), "10.rs");
+
+    mouse.kind = MouseKind::Press;
+    workbench.mouse(&mouse, &state, 32, 5).unwrap();
+    native(&mut workbench, &state, "delete-without-yank");
+    assert_eq!(buffers(&workbench, 1), [7, 8, 9, 11]);
+}
+
+#[test]
+fn restoring_a_manager_keeps_the_covered_documents_and_its_selection() {
+    let (mut workbench, state) = documents(&[7, 8, 9]);
+    native(&mut workbench, &state, "stack.open-manager");
+    native(&mut workbench, &state, "data.move-down");
+    native(&mut workbench, &state, "data.extend-lines");
+    let mut saved = workbench.workspace_view(&state);
+    saved.documents.retain(|view| view.buffer_id == 9);
+    assert_eq!(saved.stack_documents().collect::<Vec<_>>(), [7, 8, 9]);
+
+    let mut restored = Workbench::default();
+    restored.restore(&saved, &state).unwrap();
+    assert_eq!(ids(&restored, 1), ids(&workbench, 1));
+    assert!(restored.documents.is_waiting_for_document(7));
+    assert!(restored.documents.is_waiting_for_document(8));
+    native(&mut restored, &state, "delete-without-yank");
+    assert_eq!(buffers(&restored, 1), [7]);
+}
+
+#[test]
+fn a_separate_manager_keeps_its_target_when_the_last_layer_is_deleted_and_restored() {
+    let (mut workbench, state) = documents(&[7, 8]);
+    let mut catalog = BindingCatalog::default();
+    catalog
+        .status
+        .view_options
+        .insert("stack-manager".into(), json!({"placement":"left"}));
+    workbench.set_catalog(catalog);
+    native(&mut workbench, &state, "stack.open-manager");
+    let host = workbench.active_pane().unwrap().view_id;
+    assert_ne!(host, 1);
+    let original = ids(&workbench, 1);
+    assert_eq!(workbench.panes.as_ref().unwrap().panes()[0].view_id, host);
+    native(&mut workbench, &state, "data.select-all");
+    native(&mut workbench, &state, "delete");
+    assert_eq!(workbench.active_manager().unwrap().position.target, 1);
+    assert!(workbench.stack_rows(1, &state).is_none());
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+    native(&mut workbench, &state, "undo");
+    assert_eq!(ids(&workbench, 1), original);
+    assert_eq!(workbench.active_pane().unwrap().view_id, host);
+    assert_eq!(workbench.active_manager().unwrap().position.target, 1);
+}

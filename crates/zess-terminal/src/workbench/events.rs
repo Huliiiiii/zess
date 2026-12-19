@@ -6,6 +6,10 @@ mod tests;
 
 impl Workbench {
     fn event_source(&self, state: &SessionSnapshot) -> Option<EventSource> {
+        // A manager has no Session buffer. Its pane still carries the covered document's ID.
+        if self.active_manager().is_some() {
+            return None;
+        }
         if let Some(subscription_id) = self.pages.subscription() {
             return Some(EventSource::Page {
                 subscription_id,

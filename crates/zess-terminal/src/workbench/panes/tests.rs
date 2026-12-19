@@ -735,6 +735,13 @@ fn a_document_opened_from_an_unfocused_page_uses_its_own_pane() {
     workbench
         .native("quit", Value::Null, &state, &mut Vec::new())
         .unwrap();
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 2);
+    assert_eq!(workbench.pages.active_page_id(), Some(page_id));
+    assert!(workbench.pages.subscription().is_some());
+
+    workbench
+        .native("quit", Value::Null, &state, &mut Vec::new())
+        .unwrap();
     assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
     assert_eq!(workbench.pages.subscription(), Some(target));
     assert!(
@@ -841,6 +848,18 @@ fn closing_a_split_releases_its_selections_in_every_visited_buffer() {
     workbench
         .native("quit", Value::Null, &state, &mut effects)
         .unwrap();
+    assert_eq!(
+        workbench.active_document(&state),
+        Some(DocumentPane {
+            view_id: split,
+            buffer_id: 7
+        })
+    );
+    assert_eq!(workbench.documents.position(7, split), Some((0, 1)));
+
+    workbench
+        .native("quit", Value::Null, &state, &mut effects)
+        .unwrap();
     assert_eq!(workbench.active_document(&state).unwrap().view_id, 1);
     assert_eq!(workbench.documents.position(7, 1), Some((0, 1)));
     for buffer in [7, 8] {
@@ -902,11 +921,18 @@ fn quitting_the_last_pane_warns_about_unsent_edits_in_a_hidden_document() {
     workbench
         .command("quit".into(), Value::Null, &state, &mut effects)
         .unwrap();
+    assert!(effects.is_empty());
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+    assert_eq!(workbench.documents.modified(7), Some(true));
+
+    workbench
+        .command("quit".into(), Value::Null, &state, &mut effects)
+        .unwrap();
     assert!(matches!(
         effects.as_slice(),
         [Effect::Notice(message)] if message.contains("unsaved buffers")
     ));
-    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
 }
 
 #[test]

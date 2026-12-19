@@ -50,6 +50,7 @@ mod layer;
 use layer::Draft;
 mod panes;
 mod presentation;
+mod stack;
 use presentation::DocumentHits;
 
 #[cfg(test)]
@@ -134,6 +135,7 @@ pub(super) struct Workbench {
     other_pages: BTreeMap<u64, Pages>,
     page_drag: Option<u64>,
     panes: Option<DocumentPanes>,
+    stack: stack::StackState,
     hits: DocumentHits,
     pub(crate) statuslines: crate::statusline::Statuslines,
     width: u16,
@@ -249,7 +251,7 @@ impl Workbench {
     }
 
     fn active_document(&self, state: &SessionSnapshot) -> Option<DocumentPane> {
-        if state.prompt.is_some() || self.git_sidebar_focused() {
+        if state.prompt.is_some() || self.git_sidebar_focused() || self.active_manager().is_some() {
             return None;
         }
         if self.pages.scope().is_some() {
@@ -291,7 +293,10 @@ impl Workbench {
             text.view(BASELINE_VIEW).command_count()
         } else if let Some(pane) = self.active_document(state) {
             self.documents.command_count(pane.buffer_id, pane.view_id)
-        } else if self.git_sidebar_focused() || self.pages.scope().is_some() {
+        } else if self.git_sidebar_focused()
+            || self.pages.scope().is_some()
+            || self.active_manager().is_some()
+        {
             self.page_count
         } else {
             CommandCount::default()
@@ -308,6 +313,8 @@ impl Workbench {
                 .edit_existing_view(pane.buffer_id, pane.view_id, |text| {
                     text.cancel_pending_command(pane.view_id);
                 });
+        } else if self.active_manager().is_some() {
+            self.page_count.clear();
         } else if self.git_sidebar_focused() {
             self.page_count.clear();
             self.git.as_mut().unwrap().pages.take_register();
@@ -321,7 +328,9 @@ impl Workbench {
     }
 
     fn command_buffer_kind<'a>(&'a self, state: &'a SessionSnapshot) -> Option<&'a str> {
-        if self.git_sidebar_focused() {
+        if self.active_manager().is_some() {
+            Some("stack-manager")
+        } else if self.git_sidebar_focused() {
             Some("git-sidebar")
         } else if self.draft.is_some() || self.active_document(state).is_some() {
             None
@@ -364,6 +373,16 @@ impl Workbench {
             return (
                 vec![scope_id("global"), scope_id("text")],
                 mode_id(draft.mode()),
+            );
+        }
+        if let Some(manager) = self.active_manager() {
+            return (
+                vec![
+                    scope_id("global"),
+                    scope_id("data"),
+                    scope_id("stack-manager"),
+                ],
+                manager.mode(),
             );
         }
         if self.git_sidebar_focused() {
@@ -818,6 +837,9 @@ impl Workbench {
                 }
             }
         }
+        for buffer_id in saved.stack_documents().filter(|&id| is_document(state, id)) {
+            self.documents.open(buffer_id);
+        }
         for view in &saved.documents {
             if is_document(state, view.buffer_id) {
                 self.documents.open(view.buffer_id);
@@ -861,6 +883,8 @@ impl Workbench {
         if let Some(draft) = &saved.draft {
             self.restore_draft(draft)?;
         }
+        self.restore_stacks(&saved.stacks);
+        self.sync_git_stack();
         self.reconcile_text_prompt(state);
         Ok(())
     }
@@ -893,6 +917,7 @@ impl Workbench {
             .collect::<Vec<_>>();
         pages.sort_unstable_by_key(|pane| pane.view_id);
         WorkspaceView {
+            stacks: self.snapshot_stacks(),
             text_panes: self.persistent_git_panes(state),
             documents: self
                 .documents
@@ -909,10 +934,9 @@ impl Workbench {
 
     pub(super) fn focus_opened(&mut self, state: &SessionSnapshot) {
         if let Some(view) = host_view(state).filter(|v| is_document(state, v.buffer_id)) {
-            self.pages.return_to_document();
             self.page_document = None;
             if let Some(pane) = self.active_pane() {
-                self.remove_git_project_view(pane.view_id);
+                self.visit_document(pane.view_id, view.buffer_id);
             }
             let panes = self
                 .panes
@@ -948,6 +972,12 @@ impl Workbench {
         if !discard {
             return None;
         }
+        if self.stack.layers.values().flatten().any(|layer| {
+            matches!(layer.content,
+            zess_protocol::workspace_view::LayerContent::Document{buffer_id:id,..} if id==buffer_id)
+        }) {
+            return None;
+        }
         self.discarding_scratch.insert(buffer_id, replacement);
         Some(Effect::Command(CommandAction::DiscardScratch {
             buffer_id,
@@ -978,11 +1008,30 @@ impl Workbench {
             let replacement = panes.active().buffer_id;
             return self.discard_unused_scratch(buffer_id, replacement, state);
         };
-        self.remove_git_project_view(view_id);
+        let replace_scratch = self.stack.layers.get(&view_id).is_none_or(|layers| {
+            layers.len() == 1
+                && matches!(
+                    layers[0].content,
+                    zess_protocol::workspace_view::LayerContent::Document { .. }
+                )
+        }) && self
+            .pages_mut(view_id)
+            .is_some_and(|pages| pages.is_empty())
+            && previous.buffer_id != buffer_id
+            && state.buffers.iter().any(|buffer| {
+                buffer.id == previous.buffer_id
+                    && matches!(buffer.kind, BufferKind::Text { path: None })
+                    && !buffer.modified
+            })
+            && self.documents.modified(previous.buffer_id) != Some(true);
+        if replace_scratch {
+            self.stack.forget(view_id);
+        } else {
+            self.visit_document(view_id, buffer_id);
+        }
         self.panes.as_mut().unwrap().set_buffer(view_id, buffer_id);
         self.documents.open(buffer_id);
         if let Some(pages) = self.pages_mut(view_id) {
-            pages.return_to_document();
             pages.set_source_buffer(Some(buffer_id));
         }
         self.reconcile_text_prompt(state);
@@ -1054,11 +1103,7 @@ impl Workbench {
         if self.documents.synchronized_version(source_buffer_id) != Some(source_version) {
             return Ok(None);
         }
-        let effect = if buffer_id == source_buffer_id {
-            None
-        } else {
-            self.document_opened(source.view_id, buffer_id, state)
-        };
+        let effect = self.document_opened(source.view_id, buffer_id, state);
         let pane = DocumentPane {
             buffer_id,
             view_id: source.view_id,
@@ -1179,9 +1224,14 @@ impl Workbench {
             notice,
             error,
             close,
+            close_layer,
             staged,
             stage_failed,
+            saved,
         } = self.documents.receive(event);
+        if let Some((buffer_id, sequence)) = saved {
+            self.stack_document_saved(buffer_id, sequence);
+        }
         let mut effects = notice.map(Effect::Notice).into_iter().collect::<Vec<_>>();
         effects.extend(error.map(Effect::Error));
         if let Some(buffer_id) = loading_file
@@ -1253,7 +1303,11 @@ impl Workbench {
         {
             self.close_document(pane, false, state, &mut effects);
         }
+        if let Some((buffer_id, id)) = close_layer {
+            self.close_saved_layer(buffer_id, id, state, &mut effects)?;
+        }
         self.reconcile_text_prompt(state);
+        self.finish_stack_save(state, &mut effects)?;
         Ok(effects)
     }
 
@@ -1319,6 +1373,16 @@ impl Workbench {
         if self.close_pane(pane.view_id) {
             return;
         }
+        self.request_stack_exit(pane, force, state, effects);
+    }
+
+    fn request_stack_exit(
+        &self,
+        pane: DocumentPane,
+        force: bool,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) {
         if !force {
             if let Some(notice) = self.documents.closed_notice() {
                 effects.push(Effect::Notice(notice));
@@ -1668,9 +1732,9 @@ impl Workbench {
             HostRequest::FocusText { buffer_id, .. }
                 if self.discarding_scratch.contains_key(&buffer_id) => {}
             HostRequest::FocusText { buffer_id, line } if is_document(state, buffer_id) => {
-                self.pages.return_to_document();
                 if let Some(pane) = self.active_pane() {
-                    self.remove_git_project_view(pane.view_id);
+                    self.visit_document(pane.view_id, buffer_id);
+                    self.pages.set_source_buffer(Some(buffer_id));
                 }
                 if let Some(panes) = &mut self.panes {
                     panes.activate_buffer(buffer_id);
@@ -1813,6 +1877,8 @@ impl Workbench {
             effects.extend(git.pages.take_actions().into_iter().map(Effect::Command));
         }
         self.request_git_worktree_recovery();
+        self.sync_stack_pages()?;
+        self.finish_stack_save(state, effects)?;
         self.reconcile_filter_prompt();
         Ok(())
     }
@@ -1914,10 +1980,11 @@ impl Workbench {
         if document.fullscreen {
             self.show_document_layer(previous, document.buffer_id);
         } else {
-            panes.set_buffer(previous.view_id, document.buffer_id);
-            self.pages_mut(previous.view_id)
+            self.visit_document(previous.view_id, document.buffer_id);
+            self.panes
+                .as_mut()
                 .unwrap()
-                .return_to_document();
+                .set_buffer(previous.view_id, document.buffer_id);
         }
         self.documents.open(document.buffer_id);
         if self.documents.contains(document.buffer_id) {
@@ -2150,6 +2217,9 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        if self.stack_command(name, &argument, state, effects)? {
+            return Ok(());
+        }
         if name == "git" {
             if argument["argument"]
                 .as_str()
@@ -2323,7 +2393,13 @@ impl Workbench {
             "quit" | "quit!" if doc.is_some() => {
                 self.close_document(doc.unwrap(), name == "quit!", state, effects);
             }
-            "vsplit" | "hsplit" if doc.is_some() || page_focused => {
+            "vsplit" | "hsplit"
+                if doc.is_some()
+                    || page_focused
+                    || self.active_manager().is_some()
+                    || self.git_sidebar_focused()
+                    || self.active_git_project() =>
+            {
                 ensure!(
                     self.page_document.is_none() && self.draft.is_none(),
                     "close the layer before splitting"
@@ -2339,7 +2415,8 @@ impl Workbench {
                 self.split_pane(axis, state)?;
             }
             "focus-next" | "focus-left" | "focus-right" | "focus-up" | "focus-down"
-                if self.panes.is_some() && (doc.is_some() || page_focused) =>
+                if self.panes.is_some()
+                    && (doc.is_some() || page_focused || self.active_manager().is_some()) =>
             {
                 if self.page_document.is_none() && self.draft.is_none() && self.prompt.is_none() {
                     self.focus_pane_by_command(name);
@@ -2378,8 +2455,11 @@ impl Workbench {
                     buffers.contains(&buffer),
                     "buffer {buffer} is not available"
                 );
-                self.remove_git_project_view(active.view_id);
-                self.panes.as_mut().unwrap().activate_buffer(buffer);
+                self.visit_document(active.view_id, buffer);
+                self.panes
+                    .as_mut()
+                    .unwrap()
+                    .set_buffer(active.view_id, buffer);
                 self.documents.open(buffer);
                 self.pages.set_source_buffer(Some(buffer));
             }
@@ -2555,7 +2635,7 @@ impl Workbench {
         };
         if git_tree {
             if self.git_sidebar_focused() {
-                self.jump_git_project(state);
+                self.jump_git_project(state)?;
             }
             return Ok(());
         }
@@ -2628,6 +2708,17 @@ impl Workbench {
             return Ok(effects);
         }
         let editor_focused = self.editor.help_focused() || self.editor.prompt_active();
+        if !editor_focused
+            && self
+                .active_pane()
+                .and_then(|pane| self.stack_manager_mut(pane.view_id))
+                .is_some_and(|manager| manager.feed_key(key))
+        {
+            return Ok(effects);
+        }
+        if !editor_focused && self.stack_register_key(key) {
+            return Ok(effects);
+        }
         if !editor_focused && self.apply_pending_key(key, state, &mut effects)? {
             return Ok(effects);
         }
@@ -2729,7 +2820,7 @@ impl Workbench {
             .flatten();
         if pages.feed_key(key) {
             if sidebar_focused && previous.as_deref() != pages.primary_item() {
-                self.jump_git_project(state);
+                self.jump_git_project(state)?;
             }
             self.page_effects(state, effects)?;
             return Ok(true);
@@ -2780,7 +2871,7 @@ impl Workbench {
             );
         } else if state.prompt.is_some() && key.chars().count() == 1 {
             self.native("prompt.insert-text", json!({"text":key}), state, effects)?;
-        } else if self.pages.scope().is_some()
+        } else if (self.pages.scope().is_some() || self.active_manager().is_some())
             && let Ok(digit) = key.parse::<u8>()
             && digit < 10
         {
@@ -2872,7 +2963,7 @@ impl Workbench {
             let hit = if hit.is_some() {
                 hit
             } else {
-                self.page_mouse(event, state.editor_options.scroll_lines)?
+                self.page_mouse(event, state)?
             };
             if let Some(hit) = hit {
                 if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {

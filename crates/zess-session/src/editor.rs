@@ -280,7 +280,7 @@ impl KeySequence {
         scopes: &[KeyScopeId],
         mode: ModeId,
         key: &str,
-    ) -> (KeyResolution, Self) {
+    ) -> (KeyResolution<(String, Value)>, Self) {
         let previous = std::mem::take(self);
         let mut matching = match &previous {
             Self::Idle => KeyState::default(),
@@ -288,8 +288,10 @@ impl KeySequence {
         };
         let context = matching.clone();
         let resolution = runtime.with_keymap(|keymap| {
-            match keymap.advance_ids(&mut matching, scopes, mode, key) {
-                KeyResolution::Command(command) => KeyResolution::Command(command.to_owned()),
+            match keymap.advance_binding_ids(&mut matching, scopes, mode, key) {
+                KeyResolution::Command(binding) => {
+                    KeyResolution::Command((binding.command.to_owned(), binding.command_argument()))
+                }
                 KeyResolution::Prefix => KeyResolution::Prefix,
                 KeyResolution::Unbound => KeyResolution::Unbound,
             }
@@ -603,6 +605,7 @@ struct ClientState {
     fs_revision: u64,
     resources: resources::Subscriptions,
     client_workspace: zess_protocol::ClientWorkspace,
+    stack_documents: HashSet<BufferId>,
     client_actions: Vec<zess_protocol::ClientAction>,
     views: pages::Store,
     layout: Option<Layout>,
@@ -860,9 +863,20 @@ impl Session {
         }
     }
 
+    pub(crate) fn retain_stack_documents(
+        &mut self,
+        view: &zess_protocol::workspace_view::WorkspaceView,
+    ) {
+        self.client_state.stack_documents.clear();
+        self.client_state
+            .stack_documents
+            .extend(view.stack_documents());
+    }
+
     fn retained_by_other_client(&self, buffer: BufferId) -> bool {
         self.parked_clients.values().any(|client| {
             client.views.references_buffer(buffer)
+                || client.stack_documents.contains(&buffer)
                 || client.client_workspace.buffers.contains(&buffer)
                 || client.client_actions.iter().any(|action| {
                     matches!(
@@ -2174,9 +2188,9 @@ impl Session {
             }
         }
         match resolution {
-            KeyResolution::Command(command) => {
+            KeyResolution::Command((command, argument)) => {
                 self.client_state.key_sequence.clear();
-                self.execute_command(&command, &json!({}))
+                self.execute_command(&command, &argument)
             }
             KeyResolution::Prefix => Ok(()),
             KeyResolution::Unbound => self.unbound_input(key, !previous_state.keys().is_empty()),

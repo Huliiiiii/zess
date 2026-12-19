@@ -734,51 +734,53 @@ impl ClientEditor {
                 return Ok(ClientInput::CancelledKeySequence);
             }
         }
-        let command =
-            match bindings
-                .keymap
-                .advance_ids(&mut self.matching, &key_scopes, key_mode, key)
-            {
-                KeyResolution::Prefix => {
-                    self.prefix.push(key.to_owned());
-                    self.contextual_prefix = context.hint_group.is_some_and(|(_, scopes)| {
-                        bindings
-                            .keymap
-                            .effective_bindings_ids(&key_scopes, key_mode)
-                            .iter()
-                            .any(|binding| {
-                                binding.keys.starts_with(&self.prefix)
-                                    && scopes.contains(&binding.scope)
-                            })
-                    });
+        let binding = match bindings.keymap.advance_binding_ids(
+            &mut self.matching,
+            &key_scopes,
+            key_mode,
+            key,
+        ) {
+            KeyResolution::Prefix => {
+                self.prefix.push(key.to_owned());
+                self.contextual_prefix = context.hint_group.is_some_and(|(_, scopes)| {
+                    bindings
+                        .keymap
+                        .effective_bindings_ids(&key_scopes, key_mode)
+                        .iter()
+                        .any(|binding| {
+                            binding.keys.starts_with(&self.prefix)
+                                && scopes.contains(&binding.scope)
+                        })
+                });
+                return Ok(ClientInput::Consumed);
+            }
+            KeyResolution::Unbound => {
+                if !self.prefix.is_empty() {
+                    self.prefix.clear();
+                    return Ok(ClientInput::CancelledKeySequence);
+                }
+                if let Some(prompt) = &mut self.prompt {
+                    let text = if key == "space" { " " } else { key };
+                    if text.chars().count() == 1 && !text.contains(['\n', '\r']) {
+                        prompt.insert(text);
+                        if !matches!(prompt.kind, PromptKind::Command) {
+                            return Ok(self.prompt_event(PromptEvent::Changed));
+                        }
+                    } else {
+                        prompt.completion = None;
+                    }
                     return Ok(ClientInput::Consumed);
                 }
-                KeyResolution::Unbound => {
-                    if !self.prefix.is_empty() {
-                        self.prefix.clear();
-                        return Ok(ClientInput::CancelledKeySequence);
-                    }
-                    if let Some(prompt) = &mut self.prompt {
-                        let text = if key == "space" { " " } else { key };
-                        if text.chars().count() == 1 && !text.contains(['\n', '\r']) {
-                            prompt.insert(text);
-                            if !matches!(prompt.kind, PromptKind::Command) {
-                                return Ok(self.prompt_event(PromptEvent::Changed));
-                            }
-                        } else {
-                            prompt.completion = None;
-                        }
-                        return Ok(ClientInput::Consumed);
-                    }
-                    return Ok(if self.help_focused() {
-                        ClientInput::Consumed
-                    } else {
-                        ClientInput::Unbound
-                    });
-                }
-                KeyResolution::Command(command) => command,
-            };
+                return Ok(if self.help_focused() {
+                    ClientInput::Consumed
+                } else {
+                    ClientInput::Unbound
+                });
+            }
+            KeyResolution::Command(binding) => binding,
+        };
         self.prefix.clear();
+        let command = binding.command;
         let action = bindings
             .catalog
             .commands
@@ -797,7 +799,7 @@ impl ClientEditor {
             command,
         )?;
         let name = action.id.clone();
-        self.dispatch(name, json!({}), context, width, height)
+        self.dispatch(name, binding.command_argument(), context, width, height)
     }
 
     fn open_help(&mut self, context: &KeyContext<'_>) {

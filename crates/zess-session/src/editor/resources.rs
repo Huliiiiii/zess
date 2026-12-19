@@ -263,8 +263,9 @@ impl ResourcePublication {
 
 #[derive(Clone, Copy)]
 enum ResourceDispatch {
-    Ordered,
-    BackgroundProjection,
+    Ordered(u64),
+    BackgroundProjection(u64),
+    Inactive(PageId),
 }
 
 #[derive(Default)]
@@ -487,6 +488,37 @@ impl Session {
         }
     }
 
+    fn discard_page_model(&mut self, model: PageId) {
+        let resources = &self.client_state.resources;
+        let pages = resources
+            .active
+            .values()
+            .chain(resources.inactive.values())
+            .filter(|page| page.model_id == model)
+            .map(|page| page.page_id)
+            .collect::<Vec<_>>();
+        for page_id in pages {
+            self.discard_page(page_id);
+        }
+    }
+
+    pub(crate) fn refresh_modified_page_models(
+        &self,
+        workspace: &mut zess_protocol::workspace_view::WorkspaceView,
+    ) {
+        let resources = &self.client_state.resources;
+        let modified = resources
+            .active
+            .values()
+            .chain(resources.inactive.values())
+            .filter(|page| resources.modified_buffers.contains(&page.buffer))
+            .map(|page| page.model_id)
+            .collect();
+        for pane in &mut workspace.pages {
+            pane.pages.set_modified_models(&modified);
+        }
+    }
+
     pub(crate) fn detach_resources(
         &mut self,
         workspace: Option<&zess_protocol::workspace_view::WorkspaceView>,
@@ -518,6 +550,11 @@ impl Session {
                 .flat_map(|pane| pane.pages.positions())
                 .map(|page| page.page_id)
                 .collect();
+            // A covered clone may have never subscribed. Its source can still own the only model.
+            let stack_models: HashSet<_> = workspace
+                .stack_pages()
+                .map(zess_protocol::workspace_view::PagePosition::model_id)
+                .collect();
             let watermarks: BTreeMap<_, _> = workspace
                 .page_watermarks
                 .iter()
@@ -527,14 +564,16 @@ impl Session {
                 .client_state
                 .resources
                 .inactive
-                .keys()
-                .copied()
-                .filter(|id| {
+                .values()
+                .filter(|page| {
+                    let id = page.page_id;
                     watermarks
                         .get(&id.context_epoch)
                         .is_some_and(|&last| id.sequence <= last)
-                        && !retained.contains(id)
+                        && !retained.contains(&id)
+                        && !stack_models.contains(&page.model_id)
                 })
+                .map(|page| page.page_id)
                 .collect::<Vec<_>>();
             for page_id in retired {
                 self.discard_page(page_id);
@@ -776,26 +815,6 @@ impl Session {
             page.git_worktree = Some(snapshot.position());
         }
         let document_scoped = page.text_source.is_some();
-        if let Some(modified) = output.modified {
-            self.client_state.resources.workspace_changed |= if modified {
-                self.client_state
-                    .resources
-                    .modified_buffers
-                    .insert(page.buffer)
-            } else {
-                self.client_state
-                    .resources
-                    .modified_buffers
-                    .remove(&page.buffer)
-            };
-        } else {
-            output.modified = Some(
-                self.client_state
-                    .resources
-                    .modified_buffers
-                    .contains(&page.buffer),
-            );
-        }
         page.reconcile_output_selection(&input, &mut output);
         if let Some(watches) = output.watches.take() {
             Self::observe_queries(&mut self.services.borrow_mut(), &mut page.watches, watches)?;
@@ -868,7 +887,7 @@ impl Session {
     }
 
     fn dispatch_page(&mut self, id: u64, event: &str, argument: Value) -> Result<()> {
-        self.dispatch_page_event(id, event, argument, None, None, ResourceDispatch::Ordered)
+        self.dispatch_page_event(ResourceDispatch::Ordered(id), event, argument, None, None)
     }
 
     #[expect(
@@ -877,26 +896,27 @@ impl Session {
     )]
     fn dispatch_page_event(
         &mut self,
-        id: u64,
+        dispatch: ResourceDispatch,
         event: &str,
         argument: impl Into<PluginArgument>,
         command: Option<&PageCommandInput>,
         prompt_query: Option<Query>,
-        dispatch: ResourceDispatch,
     ) -> Result<()> {
         let runtime = self
             .scripts
             .as_ref()
             .context("plugin runtime unavailable")?;
-        let page = self
-            .client_state
-            .resources
-            .active
-            .get(&id)
-            .context("page subscription is closed")?;
+        let resources = &self.client_state.resources;
+        let page = match dispatch {
+            ResourceDispatch::Ordered(id) | ResourceDispatch::BackgroundProjection(id) => {
+                resources.active.get(&id)
+            }
+            ResourceDispatch::Inactive(page_id) => resources.inactive.get(&page_id),
+        }
+        .context("page subscription is closed")?;
         let kind = page.source.kind.clone();
         let kind = kind.as_str();
-        let background_projection = matches!(dispatch, ResourceDispatch::BackgroundProjection)
+        let background_projection = matches!(dispatch, ResourceDispatch::BackgroundProjection(_))
             && page.text_source.is_none()
             && runtime.rebuilds_page_projection(kind);
         let fields = runtime.context_fields(kind, event);
@@ -957,14 +977,6 @@ impl Session {
         };
         input.context = self.plugin_context(page.text_source, &fields);
         let mut output = self.scripts.as_mut().unwrap().dispatch(kind, &input)?;
-        if refresh_context_current {
-            self.client_state
-                .resources
-                .active
-                .get_mut(&id)
-                .unwrap()
-                .text_version = input.context.text.as_ref().map(|text| text.version);
-        }
         let changed_buffer = (output.changed && event != "render").then_some(input.buffer_id);
         let command_error = output.command_error.take();
         let replaceable = background_projection
@@ -992,10 +1004,46 @@ impl Session {
                         | HostRequest::ConfigurePreview { .. }
                 )
             });
+        if let Some(modified) = output.modified {
+            self.client_state.resources.workspace_changed |= if modified {
+                self.client_state
+                    .resources
+                    .modified_buffers
+                    .insert(input.buffer_id)
+            } else {
+                self.client_state
+                    .resources
+                    .modified_buffers
+                    .remove(&input.buffer_id)
+            };
+        } else {
+            output.modified = Some(
+                self.client_state
+                    .resources
+                    .modified_buffers
+                    .contains(&input.buffer_id),
+            );
+        }
         self.client_state
             .pending_operations
             .extend(std::mem::take(&mut output.pending_operations));
         let mut completed = std::mem::take(&mut output.completed_operations);
+        let (ResourceDispatch::Ordered(id) | ResourceDispatch::BackgroundProjection(id)) = dispatch
+        else {
+            self.complete_operations(completed);
+            if let Some(error) = command_error {
+                return Err(error.into());
+            }
+            return Ok(());
+        };
+        if refresh_context_current {
+            self.client_state
+                .resources
+                .active
+                .get_mut(&id)
+                .unwrap()
+                .text_version = input.context.text.as_ref().map(|text| text.version);
+        }
         let opened = completed.iter().position(|completion| {
             matches!(
                 completion.result,
@@ -1057,6 +1105,34 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn save_page(&mut self, model: PageId) -> Result<()> {
+        let resources = &self.client_state.resources;
+        let (dispatch, buffer) = if let Some((&id, page)) = resources
+            .active
+            .iter()
+            .find(|(_, page)| page.model_id == model)
+        {
+            (ResourceDispatch::Ordered(id), page.buffer)
+        } else {
+            let page = resources
+                .inactive
+                .values()
+                .find(|page| page.model_id == model)
+                .context("page model is closed")?;
+            (ResourceDispatch::Inactive(page.page_id), page.buffer)
+        };
+        self.dispatch_page_event(dispatch, "save", Value::Null, None, None)?;
+        anyhow::ensure!(
+            !self
+                .client_state
+                .resources
+                .modified_buffers
+                .contains(&buffer),
+            "page still has unsaved changes"
+        );
+        Ok(())
+    }
+
     pub(super) fn submit_page_prompt(
         &mut self,
         subscription_id: u64,
@@ -1067,12 +1143,11 @@ impl Session {
         cancelled: bool,
     ) -> Result<()> {
         self.dispatch_page_event(
-            subscription_id,
+            ResourceDispatch::Ordered(subscription_id),
             "layer_result",
             layer_result(purpose, text, cancelled, confirmation),
             Some(input),
             None,
-            ResourceDispatch::Ordered,
         )
     }
 
@@ -1206,12 +1281,11 @@ impl Session {
             page.input.generation = page.input.generation.max(input.generation);
         }
         let result = self.dispatch_page_event(
-            subscription_id,
+            ResourceDispatch::Ordered(subscription_id),
             event,
             argument,
             Some(input),
             None,
-            ResourceDispatch::Ordered,
         );
         let current = &mut self
             .client_state
@@ -1345,12 +1419,11 @@ impl Session {
             ResourceEvent::Refresh => ("refresh", Value::Null.into(), None),
         };
         if let Err(error) = self.dispatch_page_event(
-            subscription_id,
+            ResourceDispatch::Ordered(subscription_id),
             name,
             argument,
             None,
             prompt_query,
-            ResourceDispatch::Ordered,
         ) {
             self.client_state
                 .resources
@@ -1474,6 +1547,10 @@ impl Session {
             }
             ResourceRequest::Discard { page_id } => {
                 self.discard_page(page_id);
+                return;
+            }
+            ResourceRequest::DiscardModel { model } => {
+                self.discard_page_model(model);
                 return;
             }
             ResourceRequest::Release { subscription_id } => {
@@ -1619,12 +1696,11 @@ impl Session {
             .extend(file_badge_updates);
         for (id, name, argument) in events {
             if let Err(error) = self.dispatch_page_event(
-                id,
+                ResourceDispatch::BackgroundProjection(id),
                 name,
                 argument,
                 None,
                 None,
-                ResourceDispatch::BackgroundProjection,
             ) {
                 let generation = self.client_state.resources.active[&id].input.generation;
                 self.client_state
@@ -1650,12 +1726,11 @@ impl Session {
             .collect::<Vec<_>>();
         for (id, generation) in subscriptions {
             if let Err(error) = self.dispatch_page_event(
-                id,
+                ResourceDispatch::BackgroundProjection(id),
                 "refresh",
                 Value::Null,
                 None,
                 None,
-                ResourceDispatch::BackgroundProjection,
             ) {
                 self.client_state
                     .resources

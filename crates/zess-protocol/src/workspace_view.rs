@@ -1,4 +1,7 @@
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use zess_plugin::ItemSelection;
 
 use crate::{TextRange, resource::PageId};
 
@@ -6,6 +9,7 @@ pub mod layout;
 pub mod pages;
 
 pub use layout::{Axis, Direction, DocumentPane, DocumentPanes};
+pub use pages::PagePosition;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocumentViewState {
@@ -30,6 +34,55 @@ pub struct DocumentLayer {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManagerPosition {
+    pub target: u64,
+    pub selection: ItemSelection,
+    pub scroll: usize,
+    pub selecting: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectPosition {
+    pub active_path: String,
+    pub top_path: String,
+    pub top_row: usize,
+    pub split: bool,
+    #[serde(deserialize_with = "deserialize_id_map")]
+    pub documents: BTreeMap<u64, DocumentViewState>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SidebarPosition {
+    pub selection: ItemSelection,
+    pub scroll: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LayerContent {
+    Document {
+        buffer_id: u64,
+        position: Option<DocumentViewState>,
+    },
+    Page(Box<PagePosition>),
+    Manager(ManagerPosition),
+    ProjectDiff {
+        buffer_ids: Vec<u64>,
+        position: ProjectPosition,
+    },
+    GitSidebar {
+        target: Option<u64>,
+        position: SidebarPosition,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: u64,
+    pub content: LayerContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceDraft {
     pub purpose: String,
     pub text: String,
@@ -48,8 +101,48 @@ pub struct PanePages {
 pub struct WorkspaceView {
     pub documents: Vec<DocumentView>,
     pub text_panes: Option<DocumentPanes>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_id_map"
+    )]
+    pub stacks: BTreeMap<u64, Vec<Layer>>,
     pub pages: Vec<PanePages>,
     pub page_watermarks: Vec<PageId>,
     pub page_document: Option<DocumentLayer>,
     pub draft: Option<WorkspaceDraft>,
+}
+
+impl WorkspaceView {
+    pub fn stack_documents(&self) -> impl Iterator<Item = u64> + '_ {
+        self.stacks
+            .values()
+            .flatten()
+            .flat_map(|layer| match &layer.content {
+                LayerContent::Document { buffer_id, .. } => std::slice::from_ref(buffer_id),
+                LayerContent::ProjectDiff { buffer_ids, .. } => buffer_ids.as_slice(),
+                _ => &[],
+            })
+            .copied()
+    }
+
+    pub fn stack_pages(&self) -> impl Iterator<Item = &PagePosition> {
+        self.stacks
+            .values()
+            .flatten()
+            .filter_map(|layer| match &layer.content {
+                LayerContent::Page(page) => Some(page.as_ref()),
+                _ => None,
+            })
+    }
+}
+
+// Internally tagged messages buffer JSON object keys as strings before decoding the view.
+fn deserialize_id_map<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<u64, T>, D::Error> {
+    BTreeMap::<String, T>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(key, layers)| Ok((key.parse().map_err(serde::de::Error::custom)?, layers)))
+        .collect()
 }

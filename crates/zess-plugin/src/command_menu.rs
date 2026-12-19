@@ -519,7 +519,8 @@ pub fn binding_entries(
         }
         let identity = command.map_or(binding.command, |command| command.id.as_str());
         let key = &binding.keys[prefix.len()..];
-        if let Some(index) = groups.get(&(binding.scope, identity)).copied() {
+        let group = (binding.scope, identity, binding.argument);
+        if let Some(index) = groups.get(&group).copied() {
             let (keys, _) = &mut entries[index];
             keys.push_str(", ");
             if let Some((first, rest)) = key.split_first() {
@@ -530,13 +531,14 @@ pub fn binding_entries(
                 }
             }
         } else {
-            groups.insert((binding.scope, identity), entries.len());
-            entries.push((
-                key.join(" "),
-                command
-                    .map_or(binding.command, |command| command.description.as_str())
-                    .to_owned(),
-            ));
+            groups.insert(group, entries.len());
+            let description =
+                command.map_or(binding.command, |command| command.description.as_str());
+            let label = match binding.argument {
+                Some(argument) => format!("{description} ({argument})"),
+                None => description.to_owned(),
+            };
+            entries.push((key.join(" "), label));
         }
     }
     entries

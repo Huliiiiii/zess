@@ -10,7 +10,7 @@ impl Workbench {
         self.panes.as_ref().map(DocumentPanes::active)
     }
 
-    fn set_page_focus(&mut self, previous: u64) {
+    pub(super) fn set_page_focus(&mut self, previous: u64) {
         let active = self.active_pane().unwrap();
         if previous != active.view_id {
             let next = self
@@ -24,6 +24,7 @@ impl Workbench {
             self.pages.set_source_buffer(Some(active.buffer_id));
             self.page_count.clear();
             self.clipboard = None;
+            self.sync_git_stack();
         }
     }
 
@@ -75,6 +76,7 @@ impl Workbench {
     }
 
     pub(super) fn split_pane(&mut self, axis: Axis, state: &SessionSnapshot) -> Result<()> {
+        let initial_page = self.panes.is_none();
         let mut panes = if let Some(panes) = &self.panes {
             panes.clone()
         } else {
@@ -86,6 +88,11 @@ impl Workbench {
             let view = host_view(state).map_or(1, |view| view.view_id);
             DocumentPanes::new(view, buffer)
         };
+        let manager = self
+            .active_manager()
+            .map(|manager| stack::manager::Manager::restore(manager.position.clone()));
+        let git_layer = self.git_sidebar_pane(panes.active().view_id)
+            || self.active_git_project() && self.stack_top(panes.active().view_id).is_some();
         let next = if self.pages.scope().is_some() {
             self.pages.split()?
         } else {
@@ -100,12 +107,24 @@ impl Workbench {
         previous.set_focused(false);
         self.other_pages.insert(source.view_id, previous);
         self.panes = Some(panes);
+        if initial_page {
+            self.record_page_split(source.view_id);
+        }
+        if self.pages.scope().is_some() {
+            self.record_page_split(target.view_id);
+        }
+        if let Some(manager) = manager {
+            self.split_manager(target.view_id, manager);
+        } else if git_layer {
+            self.split_git_layer(source.view_id, target.view_id);
+        }
         self.pages.set_source_buffer(Some(target.buffer_id));
         self.page_count.clear();
         Ok(())
     }
 
     pub(super) fn remove_pane_view(&mut self, view_id: u64) {
+        self.stack.forget(view_id);
         self.remove_git_project_view(view_id);
         self.documents.remove_view(view_id);
         self.positions.retain(|(_, view), _| *view != view_id);
@@ -177,8 +196,9 @@ impl Workbench {
     pub(super) fn page_mouse(
         &mut self,
         event: &MouseEvent,
-        scroll_lines: usize,
+        state: &SessionSnapshot,
     ) -> Result<Option<PageMouseHit>> {
+        let scroll_lines = state.editor_options.scroll_lines;
         let dragging = matches!(event.kind, MouseKind::Drag | MouseKind::Release);
         if dragging && self.hits.drag.is_some() {
             return Ok(None);
@@ -230,20 +250,32 @@ impl Workbench {
             row: u16::try_from(y.saturating_sub(area.y).min(area.height.saturating_sub(1)))
                 .expect("the mouse row is within the pane height"),
         };
-        let pages = if self.active_pane() == Some(pane) {
-            Some(&mut self.pages)
-        } else {
-            self.other_pages.get_mut(&pane.view_id)
-        };
-        let Some(pages) = pages else {
-            return Ok(None);
-        };
-        let hit = if pages.mouse_live_diff(&local, scroll_lines, &mut self.documents)? {
+        let hit = if let Some(manager) = self.stack_manager(pane.view_id) {
+            if !state.editor_options.mouse || (dragging && self.page_drag.is_none()) {
+                return Ok(Some(PageMouseHit::Handled));
+            }
+            if let Some(rows) = self.stack_rows(manager.position.target, state) {
+                self.stack_manager_mut(pane.view_id)
+                    .expect("the pane still displays the manager")
+                    .mouse(&local, &rows, scroll_lines);
+            }
             PageMouseHit::Handled
-        } else if let Some(hit) = pages.mouse(&local, scroll_lines) {
-            hit
         } else {
-            return Ok(None);
+            let pages = if self.active_pane() == Some(pane) {
+                Some(&mut self.pages)
+            } else {
+                self.other_pages.get_mut(&pane.view_id)
+            };
+            let Some(pages) = pages else {
+                return Ok(None);
+            };
+            if pages.mouse_live_diff(&local, scroll_lines, &mut self.documents)? {
+                PageMouseHit::Handled
+            } else if let Some(hit) = pages.mouse(&local, scroll_lines) {
+                hit
+            } else {
+                return Ok(None);
+            }
         };
         if pressing {
             self.focus_pane(pane.view_id);

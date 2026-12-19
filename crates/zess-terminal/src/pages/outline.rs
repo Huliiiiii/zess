@@ -159,6 +159,26 @@ impl Page {
         self.has_local_outline() && self.multi_buffer().is_none()
     }
 
+    pub(super) fn restore_project_symbols(&mut self) {
+        let source = &mut self.position.source;
+        if source.kind.as_str() == OUTLINE
+            && let Some(targets) = source.argument.get("project_symbols")
+            && let Ok(targets) = serde_json::from_value(targets.clone())
+        {
+            source.argument = Value::Null;
+            self.set_project_symbols(ProjectDocuments::new(targets));
+        }
+    }
+
+    fn set_project_symbols(&mut self, documents: ProjectDocuments) {
+        self.display.title = "Outline · Project Diff".into();
+        self.options = json!({"double-click-command": "outline.open"});
+        self.rows = PageRows::ClientOutline(Box::new(ClientOutline::new(
+            OutlineSource::MultiBuffer(documents),
+            self.position.filter.as_ref(),
+        )));
+    }
+
     pub(super) fn prepare_outline(&mut self, backend: &OutlineBackend) {
         if self.multi_buffer().is_some() {
             return;
@@ -242,7 +262,7 @@ impl Pages {
             .is_some_and(|page| page.multi_buffer().is_some())
     }
 
-    pub(super) fn open_multi_buffer_outline(&mut self, title: &str, documents: ProjectDocuments) {
+    pub(super) fn open_multi_buffer_outline(&mut self, documents: ProjectDocuments) {
         self.resume();
         self.release(false);
         let mut page = Page::new(
@@ -252,14 +272,9 @@ impl Pages {
                 argument: Value::Null,
             },
             None,
-            self.identities().clone(),
+            self.transport.clone(),
         );
-        page.display.title = format!("Outline · {title}");
-        page.options = json!({"double-click-command": "outline.open"});
-        page.rows = PageRows::ClientOutline(Box::new(ClientOutline::new(
-            OutlineSource::MultiBuffer(documents),
-            None,
-        )));
+        page.set_project_symbols(documents);
         self.stack.push(page);
         self.subscribe();
     }

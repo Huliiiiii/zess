@@ -53,11 +53,17 @@ enum StagePrediction {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
+enum CloseAfterSave {
+    View(u64),
+    Layer(u64),
+}
+
 enum Action {
     Step(DocumentStep),
     Save {
         path: Option<String>,
-        close_view: Option<u64>,
+        close: Option<CloseAfterSave>,
         history_revision: usize,
     },
     Stage {
@@ -338,10 +344,10 @@ impl Replica {
             self.edit(|text| text.remove_view(view));
         }
         for pending in &mut self.pending {
-            if let Action::Save { close_view, .. } = &mut pending.action
-                && *close_view == Some(view)
+            if let Action::Save { close, .. } = &mut pending.action
+                && matches!(*close, Some(CloseAfterSave::View(id)) if id == view)
             {
-                *close_view = None;
+                *close = None;
             }
         }
     }
@@ -352,6 +358,8 @@ pub(super) struct DocumentUpdate {
     pub(super) notice: Option<String>,
     pub(super) error: Option<zess_error::ErrorReport>,
     pub(super) close: Option<DocumentPane>,
+    pub(super) close_layer: Option<(u64, u64)>,
+    pub(super) saved: Option<(u64, u64)>,
     pub(super) staged: Option<StagedDocument>,
     pub(super) stage_failed: Option<u64>,
 }
@@ -682,7 +690,7 @@ impl Documents {
                     return Ok(update);
                 };
                 let Some(&Action::Save {
-                    close_view,
+                    close,
                     history_revision,
                     ..
                 }) = doc.sent_action(sequence)
@@ -691,11 +699,19 @@ impl Documents {
                 };
                 doc.text.mark_history_saved(history_revision);
                 let conflicted = doc.complete(version, false)?;
-                if let Some(view_id) = close_view
+                if !conflicted {
+                    update.saved = Some((buffer_id, sequence));
+                }
+                if let Some(close) = close
                     && !conflicted
                     && !doc.modified()
                 {
-                    update.close = Some(DocumentPane { buffer_id, view_id });
+                    match close {
+                        CloseAfterSave::View(view_id) => {
+                            update.close = Some(DocumentPane { buffer_id, view_id });
+                        }
+                        CloseAfterSave::Layer(id) => update.close_layer = Some((buffer_id, id)),
+                    }
                 }
                 conflicted.then(|| conflict_notice(buffer_id))
             }
@@ -1020,7 +1036,26 @@ impl Documents {
         buffer: u64,
         path: Option<String>,
         close_view: Option<u64>,
+    ) -> Result<u64> {
+        self.queue_save(buffer, path, close_view.map(CloseAfterSave::View))
+    }
+
+    pub(super) fn save_and_close_layer(
+        &mut self,
+        buffer: u64,
+        path: Option<String>,
+        id: u64,
     ) -> Result<()> {
+        self.queue_save(buffer, path, Some(CloseAfterSave::Layer(id)))?;
+        Ok(())
+    }
+
+    fn queue_save(
+        &mut self,
+        buffer: u64,
+        path: Option<String>,
+        close: Option<CloseAfterSave>,
+    ) -> Result<u64> {
         let doc = self
             .copies
             .get_mut(&buffer)
@@ -1037,10 +1072,20 @@ impl Documents {
         doc.queue_recorded_steps();
         doc.queue(Action::Save {
             path,
-            close_view,
+            close,
             history_revision: doc.text.history_revision(),
         });
-        Ok(())
+        Ok(doc.last_sequence)
+    }
+
+    pub(super) fn save_pending(&self, buffer: u64, sequence: u64) -> bool {
+        self.copies.get(&buffer).is_some_and(|doc| {
+            matches!(doc.recovery, Recovery::Ready)
+                && doc
+                    .pending
+                    .iter()
+                    .any(|pending| pending.sequence == sequence)
+        })
     }
 
     pub(super) fn stage(

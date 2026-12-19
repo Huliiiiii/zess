@@ -402,6 +402,10 @@ impl Session {
                 .map(|()| CommandOutcome::PageDocumentClosed {
                     buffer_id: *buffer_id,
                 }),
+            CommandAction::DiscardDocument { buffer_id } => self.discard_document(*buffer_id),
+            CommandAction::SavePage { model } => {
+                self.save_page(*model).map(|()| CommandOutcome::Applied)
+            }
             CommandAction::ApplyPagePatch {
                 subscription_id,
                 request,

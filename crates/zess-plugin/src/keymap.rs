@@ -14,7 +14,17 @@ mod tests;
 pub struct ResolvedBinding<'a> {
     pub keys: &'a [String],
     pub command: &'a str,
+    pub argument: Option<&'a str>,
     pub scope: KeyScopeId,
+}
+
+impl ResolvedBinding<'_> {
+    pub fn command_argument(&self) -> serde_json::Value {
+        match self.argument {
+            Some(argument) => serde_json::json!({ "argument": argument }),
+            None => serde_json::json!({}),
+        }
+    }
 }
 
 pub enum KeyResolution<C = String> {
@@ -51,6 +61,21 @@ struct KeyMapping {
     mode: ModeId,
     keys: Vec<String>,
     command: Option<String>,
+    argument: Option<String>,
+}
+
+impl KeyMapping {
+    fn binding(&self) -> ResolvedBinding<'_> {
+        ResolvedBinding {
+            keys: &self.keys,
+            command: self
+                .command
+                .as_deref()
+                .expect("compiled bindings should have a command"),
+            argument: self.argument.as_deref(),
+            scope: self.scope,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,6 +84,8 @@ struct NamedMapping {
     mode: String,
     keys: Vec<String>,
     command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    argument: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -117,6 +144,7 @@ impl Keymap {
                     mode: self.identities.mode_name(mapping.mode).to_string(),
                     keys: mapping.keys.clone(),
                     command: mapping.command.clone(),
+                    argument: mapping.argument.clone(),
                 })
                 .collect(),
         }
@@ -140,6 +168,17 @@ impl Keymap {
     }
 
     pub fn map(&mut self, scope: &str, mode: &str, keys: Vec<String>, command: Option<String>) {
+        self.map_with_argument(scope, mode, keys, command, None);
+    }
+
+    pub fn map_with_argument(
+        &mut self,
+        scope: &str,
+        mode: &str,
+        keys: Vec<String>,
+        command: Option<String>,
+        argument: Option<String>,
+    ) {
         self.compiled.get_mut().clear();
         self.revision.set(self.revision.get() + 1);
         self.bindings.push(KeyMapping {
@@ -147,6 +186,7 @@ impl Keymap {
             mode: self.identities.intern_mode(mode),
             keys,
             command,
+            argument,
         });
     }
 
@@ -159,11 +199,12 @@ impl Keymap {
             keymap.register_scope(scope, label);
         }
         for mapping in &definition.mappings {
-            keymap.map(
+            keymap.map_with_argument(
                 &mapping.scope,
                 &mapping.mode,
                 mapping.keys.clone(),
                 mapping.command.clone(),
+                mapping.argument.clone(),
             );
         }
         keymap
@@ -192,12 +233,7 @@ impl Keymap {
         let compiled = self.compiled_context(scopes, mode);
         let mut bindings = Vec::new();
         compiled.for_each_binding(NodeId(0), &mut |index| {
-            let mapping = &self.bindings[index];
-            bindings.push(ResolvedBinding {
-                keys: &mapping.keys,
-                command: mapping.command.as_deref().unwrap(),
-                scope: mapping.scope,
-            });
+            bindings.push(self.bindings[index].binding());
         });
         bindings
     }
@@ -298,6 +334,20 @@ impl Keymap {
         mode: ModeId,
         key: &str,
     ) -> KeyResolution<&'a str> {
+        match self.advance_binding_ids(state, scopes, mode, key) {
+            KeyResolution::Command(binding) => KeyResolution::Command(binding.command),
+            KeyResolution::Prefix => KeyResolution::Prefix,
+            KeyResolution::Unbound => KeyResolution::Unbound,
+        }
+    }
+
+    pub fn advance_binding_ids<'a>(
+        &'a self,
+        state: &mut KeyState,
+        scopes: &[KeyScopeId],
+        mode: ModeId,
+        key: &str,
+    ) -> KeyResolution<ResolvedBinding<'a>> {
         self.synchronize_ids(state, scopes, mode);
         let context = state.context.as_ref().unwrap();
         let Some(next) = context.nodes[state.node.0].children.get(key).copied() else {
@@ -307,7 +357,7 @@ impl Keymap {
         let node = &context.nodes[next.0];
         if let Some(binding) = node.binding {
             state.reset();
-            KeyResolution::Command(self.bindings[binding].command.as_deref().unwrap())
+            KeyResolution::Command(self.bindings[binding].binding())
         } else {
             state.node = next;
             KeyResolution::Prefix

@@ -54,6 +54,7 @@ impl TextHit {
 
 pub(crate) const BASELINE_VIEW: u64 = 0;
 
+#[derive(Clone)]
 enum Source {
     Worktree(IndexIdentity),
     WorktreeDeletion(IndexIdentity),
@@ -901,6 +902,41 @@ impl Editor {
             awaiting_baseline: false,
             optimistic: None,
         }
+    }
+
+    pub(crate) fn comparison_view(&self, view_id: u64) -> Self {
+        let mut editor = Self::new_comparison(
+            DocumentPane {
+                view_id,
+                ..self.pane
+            },
+            self.primary.clone(),
+            self.target.clone(),
+            self.source.clone(),
+            &self.index.text(),
+        );
+        editor.layout = self.layout;
+        editor.baseline_focused = self.baseline_focused;
+        editor.changes.clone_from(&self.changes);
+        editor.section_diff.clone_from(&self.section_diff);
+        editor.compared_document = self.compared_document;
+        editor.comparison_lines.clone_from(&self.comparison_lines);
+        editor.pending_baseline.clone_from(&self.pending_baseline);
+        editor.awaiting_baseline = self.awaiting_baseline;
+        editor.optimistic.clone_from(&self.optimistic);
+        let state = self.index.view(BASELINE_VIEW).workspace_state();
+        editor
+            .index
+            .restore_view(
+                BASELINE_VIEW,
+                &state.ranges,
+                state.primary,
+                &state.mode,
+                state.scroll,
+                state.horizontal_scroll,
+            )
+            .expect("the baseline copy has the same text as its source");
+        editor
     }
 
     pub(crate) fn comparison(pane: DocumentPane, comparison: GitComparison) -> Self {

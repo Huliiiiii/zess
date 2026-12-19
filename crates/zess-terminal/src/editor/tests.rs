@@ -544,6 +544,31 @@ fn key_hints_identify_the_script_that_receives_a_completed_chord() {
 }
 
 #[test]
+fn a_key_binding_passes_its_argument_like_the_command_prompt() {
+    let mut registry = commands();
+    registry.keymap.map_with_argument(
+        "global",
+        "normal",
+        vec!["space".into(), "a".into()],
+        Some("al".into()),
+        Some("1".into()),
+    );
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
+    for keys in [&[" ", "a"][..], &[":", "a", "l", " ", "1", "Enter"]] {
+        let (last, prefix) = keys.split_last().unwrap();
+        for key in prefix {
+            assert!(matches!(send(&mut editor, key), ClientInput::Consumed));
+        }
+        let ClientInput::Command { name, argument } = send(&mut editor, last) else {
+            panic!("the binding and prompt should both submit the command")
+        };
+        assert_eq!(name, "custom.align");
+        assert_eq!(argument, json!({"argument": "1"}));
+    }
+}
+
+#[test]
 fn enter_submits_the_highlighted_command_for_a_prefix_or_fuzzy_match() {
     let mut editor = ClientEditor::default();
     editor.set_catalog(commands().binding_catalog(), editor.identities.clone());

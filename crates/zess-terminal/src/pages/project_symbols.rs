@@ -22,7 +22,7 @@ impl ProjectDocuments {
 
 impl Pages {
     pub(crate) fn open_project_symbols(&mut self, targets: Vec<(DiffSide, DiffTarget)>) {
-        self.open_multi_buffer_outline("Project Diff", MultiBufferOutline::new(targets));
+        self.open_multi_buffer_outline(MultiBufferOutline::new(targets));
     }
 
     pub(crate) fn selected_project_symbol(

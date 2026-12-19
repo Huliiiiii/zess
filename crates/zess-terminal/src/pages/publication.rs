@@ -166,8 +166,15 @@ impl Page {
             self.options = metadata.options;
         }
         if let Some(modified) = output.modified {
-            self.modified = modified;
+            let model = self.position.model_id();
+            let mut models = self.transport.modified_models.borrow_mut();
+            if modified {
+                models.insert(model);
+            } else {
+                models.remove(&model);
+            }
         }
+
         let waiting_for_rows = !rows_unchanged
             && output.display.as_ref().is_some_and(|display| {
                 display.loading && (display.rows.is_empty() || self.filter_pending())
@@ -459,7 +466,7 @@ impl Pages {
             };
             match request {
                 HostRequest::SetMode { mode } => {
-                    page.position.mode = page.identities.intern_mode(&mode);
+                    page.position.mode = page.transport.identities.intern_mode(&mode);
                 }
                 HostRequest::Schedule { .. } => {}
                 request => {

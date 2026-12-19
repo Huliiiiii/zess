@@ -31,7 +31,7 @@ pub(super) struct DocumentHits {
     pub(super) drag: Option<DocumentPane>,
 }
 
-fn span(text: impl Into<String>, style: &str) -> Span {
+pub(super) fn span(text: impl Into<String>, style: &str) -> Span {
     Span {
         text: text.into(),
         style: style.into(),
@@ -140,6 +140,99 @@ impl Workbench {
                     .unwrap_or(1),
                 encoding: "UTF-8".into(),
             })
+    }
+
+    fn render_stack_manager(
+        &mut self,
+        state: &SessionSnapshot,
+        frame: &mut Frame,
+        area: PreviewArea,
+        pane: DocumentPane,
+        focused: bool,
+    ) -> bool {
+        let Some(manager) = self.stack_manager(pane.view_id) else {
+            return false;
+        };
+        if area.width == 0 || area.height == 0 {
+            return true;
+        }
+
+        let options = self
+            .editor
+            .catalog()
+            .and_then(|catalog| catalog.status.view_options.get("stack-manager"))
+            .cloned()
+            .unwrap_or_default();
+        let status_name = options
+            .get("statusline")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let status = !status_name.is_empty() && area.height > 1;
+        let height = area.height - usize::from(status);
+        let mut rows;
+        let mut content = StatusContent::None;
+        let mut mode = "normal";
+        if let Some(items) = self.stack_rows(manager.position.target, state) {
+            let caret = focused && !self.editor.prompt_active() && !self.editor.help_focused();
+            let manager = self
+                .stack_manager_mut(pane.view_id)
+                .expect("the pane still displays the manager");
+            rows = manager.render(
+                &items,
+                frame,
+                PreviewArea { height, ..area },
+                focused,
+                caret,
+            );
+            let position = &manager.position;
+            if position.selecting {
+                mode = "select";
+            }
+            content = StatusContent::Items {
+                selection_count: position.selection.selected.len(),
+                primary: position.selection.primary.clone(),
+                item_count: items.len(),
+            };
+        } else {
+            rows = vec![FrameRow {
+                spans: vec![span("Target stack closed", "comment")],
+            }];
+        }
+        rows.resize_with(height, FrameRow::default);
+        if status {
+            let status_context = StatusContext {
+                kind: "stack-manager".into(),
+                title: "Stack Manager".into(),
+                view_id: pane.view_id,
+                buffer_id: pane.buffer_id,
+                width: area.width,
+                active: focused && !self.editor.help_focused(),
+                mode: Some(mode.into()),
+                options: options.clone(),
+                content,
+                ..Default::default()
+            };
+            let spans = self
+                .editor
+                .catalog()
+                .and_then(|catalog| catalog.status.format_local(status_name, &status_context))
+                .map_or_else(
+                    || {
+                        vec![span(
+                            fit(" Stack Manager", area.width),
+                            if status_context.active {
+                                "status"
+                            } else {
+                                "status.inactive"
+                            },
+                        )]
+                    },
+                    |line| line.render(area.width, 0, status_context.active),
+                );
+            rows.push(FrameRow { spans });
+        }
+        add_rows(frame, area, rows);
+        true
     }
 
     #[expect(
@@ -364,7 +457,9 @@ impl Workbench {
                 )?;
             }
         } else if sidebar_visible
+            || self.git_sidebar_focused()
             || rectangles.len() > 1
+            || self.active_manager().is_some()
             || self.active_document(state).is_some()
             || self.active_git_comparison()
             || self.pages.scope().is_some()
@@ -374,7 +469,7 @@ impl Workbench {
                 FrameRow::default,
             );
             if sidebar_visible {
-                self.render_git_sidebar(&mut frame);
+                self.render_host_git_sidebar(&mut frame);
             }
             if rectangles.is_empty() {
                 let focused = !self.git_sidebar_focused();
@@ -405,7 +500,14 @@ impl Workbench {
             }
             for (pane, area) in rectangles {
                 let active = active == Some(pane);
+                if self.git_sidebar_pane(pane.view_id) {
+                    self.render_git_sidebar(&mut frame, area, pane.view_id);
+                    continue;
+                }
                 let focused = active && !self.git_sidebar_focused();
+                if self.render_stack_manager(state, &mut frame, area, pane, focused) {
+                    continue;
+                }
                 let pages = if active {
                     Some(&mut self.pages)
                 } else {

@@ -326,38 +326,48 @@ fn an_initial_document_subscription_delivers_external_changes() {
 
 #[test]
 fn reattaching_includes_the_documents_of_a_saved_split() {
-    use zess_protocol::workspace_view::{Axis, DocumentPanes, WorkspaceView};
+    use zess_protocol::workspace_view::{Axis, DocumentPanes, Layer, LayerContent, WorkspaceView};
 
     let server = Server::start("keep");
     fs::write(server.root.join("first"), "first pane").unwrap();
     fs::write(server.root.join("second"), "second pane").unwrap();
+    fs::write(server.root.join("third"), "covered document").unwrap();
     let (mut stream, mut reader, state, _) = attach_with_documents(
         &server,
         "editor",
-        vec!["first".into(), "second".into()],
+        vec!["first".into(), "second".into(), "third".into()],
         true,
     );
     let focused = focused_document(&state);
-    let other = state
+    let mut others = state
         .buffers
         .iter()
-        .find(|summary| {
+        .filter(|summary| {
             summary.id != focused
                 && matches!(
                     summary.kind,
                     zess_protocol::BufferKind::Text { path: Some(_) }
                 )
         })
-        .unwrap()
-        .id;
+        .map(|summary| summary.id);
+    let other = others.next().unwrap();
+    let covered = others.next().unwrap();
     let mut panes = DocumentPanes::new(state.focused_view.unwrap(), focused);
     let (_, new) = panes.split(Axis::Horizontal);
     panes.set_buffer(new.view_id, other);
+    let stack = [covered, focused].map(|buffer_id| Layer {
+        id: buffer_id,
+        content: LayerContent::Document {
+            buffer_id,
+            position: None,
+        },
+    });
     framing::write(
         &mut stream,
         &ClientMessage::SaveWorkspaceView {
             view: WorkspaceView {
                 text_panes: Some(panes),
+                stacks: [(state.focused_view.unwrap(), stack.to_vec())].into(),
                 ..Default::default()
             },
         },
@@ -375,7 +385,7 @@ fn reattaching_includes_the_documents_of_a_saved_split() {
         .map(|document| document.text.as_str())
         .collect::<Vec<_>>();
     contents.sort_unstable();
-    assert_eq!(contents, ["first pane", "second pane"]);
+    assert_eq!(contents, ["covered document", "first pane", "second pane"]);
 }
 
 #[test]

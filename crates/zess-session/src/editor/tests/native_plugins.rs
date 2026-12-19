@@ -318,15 +318,197 @@ fn files_report_malformed_prompt_results_without_changing_the_plan() {
 }
 
 #[cfg(unix)]
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "The first save and retry share the pending operations so the test can compare reported failures with what was written to disk on each attempt."
-)]
-fn files_save_reports_partial_failure_and_retries_pending_page_operations() {
-    use zess_protocol::resource::{
-        PageCommandInput, PageId, PageInput, PageSource, ResourceRequest,
+fn subscribe_files_page(
+    session: &mut Session,
+    page_id: zess_protocol::resource::PageId,
+    clone_from: Option<zess_protocol::resource::PageSplit>,
+) -> zess_protocol::resource::PageCommandInput {
+    use zess_protocol::resource::{PageCommandInput, PageInput, PageSource, ResourceRequest};
+
+    let input = PageCommandInput {
+        generation: 1,
+        selection: zess_plugin::ItemSelection::default(),
+        item_source_revision: None,
+        register: None,
     };
+    session.handle_resource(ResourceRequest::Subscribe {
+        subscription_id: page_id.sequence,
+        page_id,
+        clone_from,
+        source: PageSource {
+            kind: "files".into(),
+            argument: Value::Null,
+        },
+        input: PageInput {
+            generation: input.generation,
+            selection: input.selection.clone(),
+            register: None,
+            mode: "normal".into(),
+            filter: None,
+            source_buffer: None,
+            width: 40,
+            active: true,
+            preview_width: 40,
+            preview_height: 22,
+        },
+    });
+    input
+}
+
+#[cfg(unix)]
+fn stage_files_page_save(session: &mut Session, input: &zess_protocol::resource::PageCommandInput) {
+    use zess_protocol::{CommandAction, CommandOutcome};
+
+    for (completion, path) in [("first", "dir/first"), ("second", "alias/dir/first")] {
+        assert_eq!(
+            session.begin_operation(
+                completion,
+                &CommandAction::PagePrompt {
+                    subscription_id: 1,
+                    input: input.clone(),
+                    purpose: "create".into(),
+                    confirmation: None,
+                    text: path.into(),
+                    cancelled: false,
+                },
+            ),
+            Some(CommandOutcome::Applied)
+        );
+    }
+    session.take_resource_updates();
+}
+
+#[cfg(unix)]
+#[test]
+fn inactive_files_view_can_retry_a_partial_save_after_the_original_view_closes() {
+    use zess_protocol::resource::{PageId, PageSplit, ResourceRequest};
+    use zess_protocol::{CommandAction, CommandOutcome};
+
+    let fixture = files_save_fixture();
+    let mut session = fixture.session(&[]);
+    let model = PageId {
+        context_epoch: 0,
+        sequence: 1,
+    };
+    let input = subscribe_files_page(&mut session, model, None);
+    stage_files_page_save(&mut session, &input);
+    let clone = PageId {
+        sequence: 2,
+        ..model
+    };
+    subscribe_files_page(
+        &mut session,
+        clone,
+        Some(PageSplit {
+            source: model,
+            model,
+        }),
+    );
+    session.handle_resource(ResourceRequest::Release {
+        subscription_id: clone.sequence,
+    });
+    session.handle_resource(ResourceRequest::Discard { page_id: model });
+    assert!(session.modified());
+
+    let save = CommandAction::SavePage { model };
+    assert!(matches!(
+        session.begin_operation("save", &save),
+        Some(CommandOutcome::Failed { .. })
+    ));
+    assert!(session.modified());
+    assert!(session.take_resource_updates().is_empty());
+
+    redirect_files_save_alias(&fixture);
+    assert_eq!(
+        session.begin_operation("retry", &save),
+        Some(CommandOutcome::Applied)
+    );
+    assert!(!session.modified());
+    assert_eq!(fs::read(fixture.0.join("alias/dir/first")).unwrap(), b"");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unsubscribed_files_clone_retains_its_clients_model_until_discarded() {
+    use zess_protocol::resource::{PageId, PageSource, PageSplit, ResourceRequest};
+    use zess_protocol::workspace_view::{
+        Layer, LayerContent, PagePosition, PanePages, WorkspaceView, pages::PageWorkspace,
+    };
+
+    let fixture = files_save_fixture();
+    let mut session = fixture.session(&[]);
+    session.select_client("first", None);
+    let model = PageId {
+        context_epoch: 0,
+        sequence: 1,
+    };
+    let input = subscribe_files_page(&mut session, model, None);
+    stage_files_page_save(&mut session, &input);
+    let clone = PageId {
+        sequence: 2,
+        ..model
+    };
+    let page = PagePosition {
+        page_id: clone,
+        clone_from: Some(PageSplit {
+            source: model,
+            model,
+        }),
+        source: PageSource {
+            kind: "files".into(),
+            argument: Value::Null,
+        },
+        source_buffer: None,
+        selection: input.selection,
+        scroll: 0,
+        horizontal_scroll: 0,
+        mode: "normal".into(),
+        filter: None,
+        files_expanded: None,
+        preview: None,
+    };
+    let mut view = WorkspaceView {
+        pages: vec![PanePages {
+            view_id: 1,
+            pages: PageWorkspace {
+                stack: vec![page.clone()],
+                suspended: true,
+                ..PageWorkspace::default()
+            },
+        }],
+        stacks: [(
+            1,
+            vec![Layer {
+                id: 1,
+                content: LayerContent::Page(Box::new(page)),
+            }],
+        )]
+        .into(),
+        page_watermarks: vec![clone],
+        ..WorkspaceView::default()
+    };
+    session.detach_resources(Some(&view), |_| false);
+    assert!(session.modified());
+    session.refresh_modified_page_models(&mut view);
+    assert_eq!(view.pages[0].pages.modified_models, [model].into());
+
+    session.select_client("second", None);
+    session.refresh_modified_page_models(&mut view);
+    assert!(view.pages[0].pages.modified_models.is_empty());
+    subscribe_files_page(&mut session, model, None);
+    session.handle_resource(ResourceRequest::DiscardModel { model });
+    assert!(session.modified());
+
+    session.select_client("first", None);
+    session.handle_resource(ResourceRequest::DiscardModel { model });
+    assert!(!session.modified());
+    assert!(!fixture.0.join("dir/first").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn files_save_reports_partial_failure_and_retries_pending_page_operations() {
+    use zess_protocol::resource::PageId;
     use zess_protocol::{CommandAction, CommandOutcome, CommandTarget};
 
     for name in ["write", "write-quit"] {
@@ -336,50 +518,8 @@ fn files_save_reports_partial_failure_and_retries_pending_page_operations() {
             context_epoch: 0,
             sequence: 1,
         };
-        let input = PageCommandInput {
-            generation: 1,
-            selection: zess_plugin::ItemSelection::default(),
-            item_source_revision: None,
-            register: None,
-        };
-        session.handle_resource(ResourceRequest::Subscribe {
-            subscription_id: 1,
-            page_id,
-            clone_from: None,
-            source: PageSource {
-                kind: "files".into(),
-                argument: Value::Null,
-            },
-            input: PageInput {
-                generation: input.generation,
-                selection: input.selection.clone(),
-                register: None,
-                mode: "normal".into(),
-                filter: None,
-                source_buffer: None,
-                width: 40,
-                active: true,
-                preview_width: 40,
-                preview_height: 22,
-            },
-        });
-        for (completion, path) in [("first", "dir/first"), ("second", "alias/dir/first")] {
-            assert_eq!(
-                session.begin_operation(
-                    completion,
-                    &CommandAction::PagePrompt {
-                        subscription_id: 1,
-                        input: input.clone(),
-                        purpose: "create".into(),
-                        confirmation: None,
-                        text: path.into(),
-                        cancelled: false,
-                    },
-                ),
-                Some(CommandOutcome::Applied)
-            );
-        }
-        session.take_resource_updates();
+        let input = subscribe_files_page(&mut session, page_id, None);
+        stage_files_page_save(&mut session, &input);
         let save = CommandAction::Invoke {
             target: CommandTarget::Page {
                 subscription_id: 1,

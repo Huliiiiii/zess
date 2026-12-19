@@ -1,6 +1,98 @@
 use super::*;
 
 #[test]
+fn the_binding_catalog_carries_stack_and_git_placement_overrides() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        r#"set-view-options! 'stack-manager : obj 'placement "down"
+set-view-options! 'git : obj 'sidebar-side "up" 'split-direction "left"
+"#,
+    );
+    let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    let catalog = session.binding_catalog();
+    assert_eq!(
+        catalog.status.view_options["stack-manager"]["placement"],
+        "down"
+    );
+    assert_eq!(catalog.status.view_options["git"]["sidebar-side"], "up");
+    assert_eq!(
+        catalog.status.view_options["git"]["split-direction"],
+        "left"
+    );
+}
+
+#[test]
+fn stack_manager_help_distinguishes_delete_ranges_and_respects_mode_overrides() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        r#"map-key "stack-manager" "normal" (list "d" "d") "delete-without-yank"
+map-modal "stack-manager" (list "m" "t") (list "stack.move-to" "1")
+"#,
+    );
+    let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    let mut catalog = session.binding_catalog();
+    let keymap = catalog.bind_keymap(&session.identities);
+    let scopes = ["global", "data", "stack-manager"];
+    let context = CommandContext {
+        scopes: &scopes.map(|name| session.identities.intern_scope(name)),
+        buffer_kind: Some("stack-manager"),
+        ..Default::default()
+    };
+    assert_eq!(
+        catalog.commands.resolve_command_line("sm").unwrap().id,
+        "stack.open-manager"
+    );
+    for command in [
+        "stack.move-to",
+        "stack.split-left",
+        "yank",
+        "undo",
+        "data.select-all",
+    ] {
+        assert!(
+            catalog
+                .commands
+                .resolve_command_line(command)
+                .unwrap()
+                .available_in(context)
+        );
+    }
+
+    let entries = zess_plugin::command_menu::binding_entries(
+        &catalog.commands,
+        keymap.effective_bindings(&scopes, "normal"),
+        context,
+        &["d".into()],
+    );
+    assert_eq!(
+        entries,
+        [
+            (
+                "a".into(),
+                "Yank and delete selections (before-selection)".into()
+            ),
+            (
+                "b".into(),
+                "Yank and delete selections (after-selection)".into()
+            ),
+            ("d".into(), "Delete selections without yanking".into()),
+        ]
+    );
+    assert!(matches!(
+        keymap.resolve(&scopes, "select", &["d".into()]),
+        KeyResolution::Command("delete")
+    ));
+    let binding = keymap
+        .effective_bindings(&scopes, "select")
+        .into_iter()
+        .find(|binding| binding.command == "stack.move-to")
+        .unwrap();
+    assert_eq!(binding.command_argument(), json!({"argument": "1"}));
+}
+
+#[test]
 fn file_yank_bindings_are_exported_in_both_modes() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
@@ -303,12 +395,20 @@ fn staging_keys_follow_the_focused_git_scope() {
     let apply = ["space".into(), "a".into()];
     for mode in ["normal", "select"] {
         let base = ["global", "data"];
+        assert!(matches!(
+            keymap.resolve(&base, mode, &["Enter".into()]),
+            KeyResolution::Unbound
+        ));
         for sidebar in [
             &["global", "data", "git-sidebar"][..],
             &["global", "data", "git-sidebar", "git-sidebar-unstaged"],
             &["global", "data", "git-sidebar", "git-sidebar-staged"],
         ] {
-            for key in ["s", "u", "d", "a", "t", "Tab", "Enter", "Esc"] {
+            assert!(matches!(
+                keymap.resolve(sidebar, mode, &["Enter".into()]),
+                KeyResolution::Command("git.sidebar.open")
+            ));
+            for key in ["s", "u", "d", "a", "t", "Tab", "Esc"] {
                 let keys = [key.into()];
                 match (
                     keymap.resolve(sidebar, mode, &keys),

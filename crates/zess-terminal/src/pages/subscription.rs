@@ -170,7 +170,11 @@ impl Page {
             generation: self.generation(),
             selection: self.verified_file_selection().clone(),
             register: self.register.selected(),
-            mode: self.identities.mode_name(self.position.mode).to_string(),
+            mode: self
+                .transport
+                .identities
+                .mode_name(self.position.mode)
+                .to_string(),
             filter: self.position.filter.clone(),
             source_buffer: self.position.source_buffer,
             width: if self.previews.snapshot().is_some() {
@@ -334,6 +338,42 @@ impl Pages {
                 .borrow_mut()
                 .push(ClientMessage::Resource { request });
         }
+    }
+
+    pub(crate) fn discard_stack_page(
+        &mut self,
+        position: &PagePosition,
+        last_model_view: bool,
+        subscribed_copy: bool,
+    ) {
+        let page_id = position.page_id;
+        self.discard_child_tabs(page_id);
+        self.transport.file_cache.borrow_mut().forget_page(page_id);
+        self.transport
+            .render_cache
+            .borrow_mut()
+            .forget_page(page_id);
+
+        // A hidden copy may not have subscribed yet. Keep its source model alive.
+        if !last_model_view {
+            if subscribed_copy {
+                self.transport
+                    .requests
+                    .borrow_mut()
+                    .push(ClientMessage::Resource {
+                        request: ResourceRequest::Discard { page_id },
+                    });
+            }
+            return;
+        }
+        let model = position.model_id();
+        self.mark_stack_page_saved(model);
+        self.transport
+            .requests
+            .borrow_mut()
+            .push(ClientMessage::Resource {
+                request: ResourceRequest::DiscardModel { model },
+            });
     }
 
     pub(crate) fn discard(self) {

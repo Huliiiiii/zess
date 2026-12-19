@@ -28,6 +28,10 @@ pub struct PagePosition<M = String> {
 }
 
 impl<M> PagePosition<M> {
+    pub fn model_id(&self) -> PageId {
+        self.clone_from.map_or(self.page_id, |origin| origin.model)
+    }
+
     pub fn map_mode<N>(self, map: impl FnOnce(M) -> N) -> PagePosition<N> {
         PagePosition {
             page_id: self.page_id,
@@ -59,10 +63,20 @@ pub struct PageWorkspace {
     pub cached: Vec<PagePosition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inactive_tabs: Vec<PageTabPosition>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub modified_models: BTreeSet<PageId>,
     pub suspended: bool,
 }
 
 impl PageWorkspace {
+    pub fn set_modified_models(&mut self, models: &std::collections::HashSet<PageId>) {
+        self.modified_models = self
+            .positions()
+            .map(PagePosition::model_id)
+            .filter(|id| models.contains(id))
+            .collect();
+    }
+
     pub fn positions(&self) -> impl Iterator<Item = &PagePosition> {
         self.stack
             .iter()

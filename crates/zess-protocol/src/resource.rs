@@ -250,6 +250,9 @@ pub enum ResourceRequest {
     Discard {
         page_id: PageId,
     },
+    DiscardModel {
+        model: PageId,
+    },
     Release {
         subscription_id: u64,
     },

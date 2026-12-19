@@ -14,6 +14,9 @@ pub(super) enum OperationCompletion {
     None,
     Theme,
     PageCommand,
+    SavePage {
+        model: zess_protocol::resource::PageId,
+    },
     GitPatch {
         subscription_id: u64,
         side: zess_git::DiffSide,
@@ -45,6 +48,7 @@ impl OperationCompletion {
     pub(super) fn for_action(action: &CommandAction) -> Self {
         match action {
             CommandAction::SetTheme { .. } => Self::Theme,
+            CommandAction::SavePage { model } => Self::SavePage { model: *model },
             CommandAction::ApplyPagePatch {
                 subscription_id,
                 request,
@@ -92,6 +96,7 @@ impl OperationCompletion {
             Self::Theme => {
                 workbench.editor.finish_theme_preview(interaction);
             }
+            Self::SavePage { model } => workbench.stack_page_saved(*model, false),
             Self::PagePrompt {
                 subscription_id,
                 purpose,
@@ -165,6 +170,7 @@ impl QueuedCommand {
             }
             | CommandAction::CloseBuffer { buffer_id, .. }
             | CommandAction::ClosePageDocument { buffer_id, .. }
+            | CommandAction::DiscardDocument { buffer_id }
             | CommandAction::DiscardScratch { buffer_id, .. }
             | CommandAction::ReloadDocument { buffer_id, .. }
             | CommandAction::GotoDefinition { buffer_id, .. } => CommandScope::Document(*buffer_id),
@@ -176,6 +182,7 @@ impl QueuedCommand {
                 ..
             }
             | CommandAction::AcknowledgeClientAction { .. }
+            | CommandAction::SavePage { .. }
             | CommandAction::ApplyPagePatch { .. }
             | CommandAction::StageWorktreeDeletion { .. }
             | CommandAction::RestoreWorktreeDeletion { .. }
@@ -457,6 +464,7 @@ impl ClientCommands {
                     OperationCompletion::OpenDocument { .. }
                         | OperationCompletion::DocumentLocationOpened { .. }
                         | OperationCompletion::DiscardScratch { .. }
+                        | OperationCompletion::SavePage { .. }
                         | OperationCompletion::PageCommand
                         | OperationCompletion::GitPatch { .. }
                         | OperationCompletion::Definition
@@ -539,6 +547,11 @@ impl ClientCommands {
                     _ => None,
                 };
                 workbench.documents.reload_result(buffer_id, version);
+            }
+            OperationCompletion::SavePage { model } => {
+                workbench.stack_page_saved(model, matches!(outcome, CommandOutcome::Applied));
+                workbench.finish_stack_save(state, effects)?;
+                ui.dirty = true;
             }
             OperationCompletion::PagePrompt {
                 subscription_id,
@@ -693,6 +706,7 @@ impl ClientCommands {
             OperationCompletion::Reload { buffer_id } => {
                 workbench.documents.reload_result(buffer_id, None);
             }
+            OperationCompletion::SavePage { model } => workbench.stack_page_saved(model, false),
             OperationCompletion::PagePrompt {
                 subscription_id,
                 purpose,

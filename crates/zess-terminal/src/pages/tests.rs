@@ -57,6 +57,194 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
 }
 
 #[test]
+fn rearranging_hidden_pages_preserves_the_visible_subscription() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    pages.open("outline", Value::Null);
+    pages.open("git", Value::Null);
+    let subscription = pages.subscription().unwrap();
+    pages.take_requests();
+
+    let mut positions = pages.stack_positions();
+    positions.swap(0, 1);
+    pages.set_stack_positions(positions.clone(), false);
+
+    assert_eq!(pages.stack_positions(), positions);
+    assert_eq!(pages.subscription(), Some(subscription));
+    assert!(pages.take_requests().is_empty());
+
+    pages.set_stack_positions(positions.clone(), true);
+    assert_eq!(pages.stack_positions(), positions);
+    assert!(matches!(
+        pages.take_requests().as_slice(),
+        [ClientMessage::Resource {
+            request: ResourceRequest::Release { subscription_id },
+        }] if *subscription_id == subscription
+    ));
+}
+
+#[test]
+fn a_restored_hidden_files_copy_reports_pending_changes_without_subscribing() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
+    update.output.modified = Some(true);
+    pages.apply(update);
+    let original = pages.stack_positions().pop().unwrap();
+    let copy = pages.clone_stack_position(&original);
+    pages.set_stack_positions(vec![copy.clone()], true);
+    let snapshot = serde_json::to_value(pages.snapshot()).unwrap();
+
+    let mut restored = Pages::default();
+    restored.restore(serde_json::from_value(snapshot).unwrap(), None);
+    assert!(restored.take_requests().is_empty());
+    assert!(restored.stack_page_info(&copy).2);
+
+    restored.resume();
+    let mut update = rows(restored.subscription().unwrap(), 0, &["note.txt"]);
+    update.output.modified = Some(false);
+    restored.apply(update);
+    restored.resize(80, 20);
+    let mut stale = rows(restored.subscription().unwrap(), 0, &["note.txt"]);
+    stale.output.modified = Some(true);
+    restored.apply(stale);
+    restored.set_stack_positions(vec![original.clone()], true);
+    assert!(!restored.stack_page_info(&original).2);
+    assert!(restored.snapshot().modified_models.is_empty());
+}
+
+#[test]
+fn reopening_a_covered_source_creates_a_second_view_of_the_same_model() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    let original = pages.active_page_id().unwrap();
+    pages.suspend();
+    pages.take_requests();
+
+    pages.open("files", Value::Null);
+    let second = pages.active_page_id().unwrap();
+    assert_ne!(second, original);
+    assert!(matches!(
+        pages.take_requests().as_slice(),
+        [ClientMessage::Resource {
+            request: ResourceRequest::Subscribe { page_id, clone_from: Some(origin), .. },
+        }] if *page_id == second && origin.model == original
+    ));
+
+    pages.open("files", Value::Null);
+    assert_eq!(
+        pages
+            .stack_positions()
+            .iter()
+            .map(|page| page.page_id)
+            .collect::<Vec<_>>(),
+        [original, second]
+    );
+    assert!(pages.take_requests().is_empty());
+}
+
+#[test]
+fn an_outline_above_a_covered_page_uses_the_current_document() {
+    for covered in ["outline", "files"] {
+        let mut pages = Pages::default();
+        pages.set_source_buffer(Some(1));
+        pages.open(covered, Value::Null);
+        pages.suspend();
+        pages.set_source_buffer(Some(2));
+        pages.take_requests();
+
+        pages.open("outline", Value::Null);
+        assert!(matches!(
+            pages.take_requests().as_slice(),
+            [ClientMessage::Resource {
+                request: ResourceRequest::Subscribe { clone_from: None, input, .. },
+            }] if input.source_buffer == Some(2)
+        ));
+        let positions = pages.stack_positions();
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0].source_buffer, Some(1));
+        assert_eq!(positions[1].source_buffer, Some(2));
+    }
+}
+
+#[test]
+fn saving_a_files_copy_clears_the_hidden_originals_modified_state() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
+    update.output.modified = Some(true);
+    pages.apply(update);
+    pages.suspend();
+
+    let original = pages.stack_positions().pop().unwrap();
+    let mut sibling = pages.sibling();
+    let copy = sibling.clone_stack_position(&original);
+    let pasted = sibling.clone_stack_position(&copy);
+    assert_ne!(pasted.page_id, copy.page_id);
+    assert_ne!(pasted.page_id, original.page_id);
+    sibling.set_stack_positions(vec![pasted.clone()], false);
+    let (_, model, modified) = sibling.stack_page_info(&pasted);
+    assert_eq!(model, Some(original.page_id));
+    assert!(modified);
+
+    sibling.mark_stack_page_saved(model.unwrap());
+    assert!(!pages.stack_page_info(&original).2);
+    assert!(!sibling.stack_page_info(&pasted).2);
+}
+
+#[test]
+fn an_unsubscribed_copy_keeps_the_files_model_until_its_last_view_is_removed() {
+    let mut pages = Pages::default();
+    pages.open("files", Value::Null);
+    let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
+    update.output.modified = Some(true);
+    pages.apply(update);
+    let original = pages.stack_positions().pop().unwrap();
+    let copy = pages.clone_stack_position(&original);
+    pages.set_stack_positions(vec![copy.clone()], true);
+    pages.take_requests();
+
+    pages.discard_stack_page(&original, false, false);
+    assert!(pages.take_requests().is_empty());
+    assert!(pages.stack_page_info(&copy).2);
+
+    pages.set_stack_positions(Vec::new(), false);
+    pages.discard_stack_page(&copy, true, false);
+    assert!(matches!(
+        pages.take_requests().as_slice(),
+        [ClientMessage::Resource {
+            request: ResourceRequest::DiscardModel { model },
+        }] if *model == original.page_id
+    ));
+    assert!(!pages.stack_page_info(&copy).2);
+}
+
+#[test]
+fn moving_a_project_outline_to_another_pane_resubscribes_to_the_same_targets() {
+    let targets = vec![(
+        DiffSide::Staged,
+        DiffTarget {
+            path: "new.rs".into(),
+            original_path: Some("old.rs".into()),
+        },
+    )];
+    let mut pages = Pages::default();
+    pages.open_project_symbols(targets.clone());
+    let positions = pages.stack_positions();
+    pages.set_stack_positions(Vec::new(), false);
+    pages.take_requests();
+
+    let mut sibling = pages.sibling();
+    sibling.set_stack_positions(positions, false);
+    assert!(matches!(
+        sibling.take_requests().as_slice(),
+        [ClientMessage::Resource {
+            request: ResourceRequest::ProjectSymbols { targets: requested, .. },
+        }] if *requested == targets
+    ));
+}
+
+#[test]
 fn consuming_a_selected_register_keeps_the_next_selection_pending() {
     let mut pages = Pages::default();
     pages.open("files", Value::Null);

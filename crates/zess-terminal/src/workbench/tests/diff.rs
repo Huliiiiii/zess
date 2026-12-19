@@ -867,6 +867,27 @@ fn sidebar_generation(workbench: &Workbench) -> u64 {
     input.generation
 }
 
+fn project_pane(workbench: &Workbench) -> DocumentPane {
+    workbench
+        .panes
+        .as_ref()
+        .unwrap()
+        .panes()
+        .into_iter()
+        .find(|&pane| workbench.git_comparison_pane(pane))
+        .unwrap()
+}
+
+fn document_column(workbench: &Workbench, frame: &Frame) -> usize {
+    workbench
+        .pane_rectangles(frame.width, frame.height)
+        .into_iter()
+        .find(|(pane, _)| !workbench.git_sidebar_pane(pane.view_id))
+        .unwrap()
+        .1
+        .x
+}
+
 fn open_git_sidebar(workbench: &mut Workbench, state: &SessionSnapshot) -> (u64, u64) {
     command(workbench, state, "git.sidebar");
     let subscription = workbench
@@ -1192,7 +1213,7 @@ fn project_diff_shows_loading_for_each_buffer_until_its_first_snapshot() {
     use std::time::{Duration, Instant};
 
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
-    let pane = workbench.active_pane().unwrap();
+    let pane = project_pane(&workbench);
     let [alpha] = comparison_reads(&workbench).try_into().unwrap();
     let render = |workbench: &mut Workbench, at| {
         let mut frame = Frame {
@@ -1353,7 +1374,7 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
     );
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert!(hit(&frame, "fresh alpha base").1 < hit(&frame, "fresh alpha staged").1);
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
+    assert_eq!(project_pane(&workbench).buffer_id, 9);
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:alpha.txt")
@@ -1481,7 +1502,7 @@ fn project_diff_reserves_a_read_for_navigation_and_retries_the_latest_selection(
     let [selected] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(selected.3.path, "e");
     show_project_file(&mut workbench, &state, &selected, 11, "old e\n", "new e\n");
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 11);
+    assert_eq!(project_pane(&workbench).buffer_id, 11);
 }
 
 #[test]
@@ -1517,7 +1538,7 @@ fn refreshing_one_project_file_discards_only_its_stale_comparison() {
     );
     let frame = project_frame_with_deletion(&mut workbench, &state, "old b");
     hit(&frame, "old a");
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
 }
 
 #[test]
@@ -1579,13 +1600,13 @@ fn selecting_project_diff_files_keeps_pending_prefetches() {
         "prefetched old\n",
         "prefetched current\n",
     );
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
+    assert_eq!(project_pane(&workbench).buffer_id, 9);
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:c.txt")
     );
     command(&mut workbench, &state, "data.move-up");
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
     assert!(comparison_reads(&workbench).is_empty());
 }
 
@@ -2183,7 +2204,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
     show_project_file(&mut workbench, &state, &beta, 8, "before B", "beta live");
     let frame = workbench.render(&state, 100, 12).unwrap();
     let (_, row) = hit(&frame, "beta live");
-    let gutter = u16::try_from(workbench.editor_area(frame.width, frame.height).x)
+    let gutter = u16::try_from(document_column(&workbench, &frame))
         .expect("the editor area begins within the terminal width");
     workbench
         .mouse(
@@ -2246,10 +2267,7 @@ fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {
 
 fn assert_fold_marker(workbench: &Workbench, frame: &Frame) -> u16 {
     let (column, row) = hit(frame, "+");
-    assert_eq!(
-        usize::from(column),
-        workbench.editor_area(frame.width, frame.height).x
-    );
+    assert_eq!(usize::from(column), document_column(workbench, frame));
     assert_eq!(span_at(frame, column, row).style, "linenr");
     let text: String = frame.rows[usize::from(row)]
         .spans
@@ -3063,8 +3081,12 @@ fn window_focus_moves_through_both_diff_sides_between_the_sidebar_and_a_split() 
     let split = workbench.active_pane().unwrap();
     assert_ne!(project.view_id, split.view_id);
     workbench.render(&state, 160, 16).unwrap();
-
+    assert!(workbench.active_git_project());
+    assert_eq!(workbench.documents.position(8, split.view_id), Some((1, 0)));
     command(&mut workbench, &state, "focus-left");
+    assert!(workbench.active_git_baseline().is_some());
+    command(&mut workbench, &state, "focus-left");
+    assert_eq!(workbench.active_pane(), Some(project));
     assert!(workbench.active_git_project());
     assert!(workbench.active_git_baseline().is_none());
     command(&mut workbench, &state, "focus-left");
@@ -3144,7 +3166,8 @@ fn the_git_sidebar_toggle_remains_available_alongside_project_layout_keys() {
     for key in ["space", "g", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }
-    assert_eq!(workbench.editor_area(100, 12).x, 0);
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+    assert!(workbench.active_git_project());
 }
 
 fn assert_inline_diff(frame: &Frame, prefix: &str, word: &str, role: &str) {
@@ -3350,6 +3373,360 @@ fn project_diff_highlights_words_after_a_tab_and_a_wide_character() {
 }
 
 #[test]
+fn a_pasted_project_diff_keeps_its_own_file_while_the_sidebar_navigates_the_original() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    let original = workbench.active_pane().unwrap();
+    for action in [
+        "stack.open-manager",
+        "data.move-down",
+        "yank",
+        "data.goto-first",
+        "paste-before",
+        "stack.split-right",
+    ] {
+        command(&mut workbench, &state, action);
+    }
+    let copy = workbench.active_pane().unwrap();
+    assert_ne!(copy.view_id, original.view_id);
+    assert!(workbench.active_git_project());
+    command(&mut workbench, &state, "git.sidebar-focus");
+    command(&mut workbench, &state, "data.move-down");
+    assert!(workbench.git_sidebar_focused());
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    hit(&frame, "alpha live");
+    hit(&frame, "beta live");
+    workbench.focus_pane(original.view_id);
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+    workbench.focus_pane(copy.view_id);
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+    assert!(comparison_reads(&workbench).is_empty());
+}
+
+#[test]
+fn a_split_sidebar_opens_its_own_diff_without_moving_the_original_selection() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    let sidebar = workbench.active_pane().unwrap().view_id;
+    let original = project_pane(&workbench);
+    command(&mut workbench, &state, "hsplit");
+    let copy = workbench.active_pane().unwrap().view_id;
+    assert_ne!(copy, sidebar);
+    assert!(workbench.git_sidebar_focused());
+    command(&mut workbench, &state, "data.move-down");
+    assert!(workbench.git_sidebar_focused());
+    command(&mut workbench, &state, "git-sidebar.open");
+    let opened = workbench.active_document(&state).unwrap();
+    assert_ne!(opened.view_id, original.view_id);
+    assert_eq!(opened.buffer_id, 8);
+    workbench.focus_pane(sidebar);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:alpha.txt")
+    );
+    command(&mut workbench, &state, "git-sidebar.open");
+    assert_eq!(workbench.active_document(&state), Some(original));
+    assert!(comparison_reads(&workbench).is_empty());
+}
+
+#[test]
+fn a_document_visit_does_not_replace_the_diff_cursor_in_the_same_file() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "data.move-down");
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "move-down");
+    let pane = workbench.active_document(&state).unwrap();
+    assert_eq!(workbench.documents.position(8, pane.view_id), Some((1, 0)));
+    workbench.document_opened(pane.view_id, 8, &state);
+    assert!(!workbench.active_git_project());
+    command(&mut workbench, &state, "goto-file-start");
+    assert_eq!(workbench.documents.position(8, pane.view_id), Some((0, 0)));
+    command(&mut workbench, &state, "quit");
+    assert!(workbench.active_git_project());
+    assert_eq!(workbench.documents.position(8, pane.view_id), Some((1, 0)));
+}
+
+fn restore_two_file_project(workbench: &Workbench, state: &mut SessionSnapshot) -> Workbench {
+    state.buffers.push(zess_protocol::BufferSummary {
+        id: 7,
+        kind: BufferKind::Text { path: None },
+        modified: false,
+        definition_supported: false,
+        diagnostics: None,
+    });
+    let saved = workbench.workspace_view(state);
+    let mut restored = Workbench::default();
+    restored.restore(&saved, state).unwrap();
+    let subscription = restored.git.as_ref().unwrap().pages.subscription().unwrap();
+    let generation = sidebar_generation(&restored);
+    publish_sidebar(
+        &mut restored,
+        state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["alpha.txt", "beta.txt"],
+    );
+    restored
+}
+
+#[test]
+fn restoring_a_project_preserves_the_visible_file_in_each_diff() {
+    let (mut workbench, mut state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    let original = workbench.active_pane().unwrap();
+    command(&mut workbench, &state, "vsplit");
+    let copy = workbench.active_pane().unwrap();
+    command(&mut workbench, &state, "git.sidebar-focus");
+    command(&mut workbench, &state, "data.move-down");
+    command(&mut workbench, &state, "git-sidebar.open");
+    assert_eq!(workbench.active_pane().unwrap().view_id, original.view_id);
+
+    let mut restored = restore_two_file_project(&workbench, &mut state);
+    let [beta, alpha] = comparison_reads(&restored).try_into().unwrap();
+    assert_eq!((&*beta.3.path, &*alpha.3.path), ("beta.txt", "alpha.txt"));
+    publish_project_file(&mut restored, &state, &beta, 8, "base", "beta");
+    publish_project_file(&mut restored, &state, &alpha, 7, "old", "alpha");
+    restored.render(&state, 160, 16).unwrap();
+    assert_eq!(restored.active_document(&state).unwrap().buffer_id, 8);
+    restored.focus_pane(copy.view_id);
+    assert_eq!(restored.active_document(&state).unwrap().buffer_id, 7);
+}
+
+#[test]
+fn saving_a_restored_diff_includes_dirty_files_outside_the_prefetch_window() {
+    let (mut workbench, mut state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    state.buffers[0].modified = true;
+    let mut restored = restore_two_file_project(&workbench, &mut state);
+    let [alpha] = comparison_reads(&restored).try_into().unwrap();
+    publish_project_file(&mut restored, &state, &alpha, 7, "old", "alpha");
+    restored
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 8,
+                version: 2,
+                modified: true,
+                readonly: false,
+                language: None,
+                path: None,
+                text: "unsaved beta".into(),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    assert!(comparison_reads(&restored).is_empty());
+    assert!(
+        restored
+            .native("quit", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    command(&mut restored, &state, "write-quit");
+    let [
+        DocumentRequest::Save {
+            buffer_id: 8,
+            sequence,
+            ..
+        },
+    ] = restored.documents.requests()[..]
+    else {
+        panic!("expected only the offscreen worktree document to be saved")
+    };
+    assert!(restored.active_git_project());
+    restored
+        .apply_document(
+            DocumentEvent::Saved {
+                buffer_id: 8,
+                sequence,
+                version: 2,
+            },
+            &state,
+        )
+        .unwrap();
+    assert!(!restored.active_git_project());
+}
+
+#[test]
+fn restoring_git_reconnects_the_sidebar_to_the_selected_file() {
+    let (mut workbench, mut state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "data.move-down");
+    let restored = restore_two_file_project(&workbench, &mut state);
+    assert!(restored.git_sidebar_focused());
+    let [read] = comparison_reads(&restored).try_into().unwrap();
+    assert_eq!(read.3.path, "beta.txt");
+    assert_eq!(
+        restored.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:beta.txt")
+    );
+}
+
+#[test]
+fn configured_directions_place_the_sidebar_and_reopen_the_diff_on_different_axes() {
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let mut catalog = BindingCatalog::default();
+    catalog.status.view_options.insert(
+        "git".into(),
+        json!({"sidebar-side":"down", "split-direction":"left"}),
+    );
+    workbench.set_catalog(catalog);
+    let state = SessionSnapshot::default();
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["main.rs"],
+    );
+    let sidebar = workbench.active_pane().unwrap().view_id;
+    let area = |workbench: &Workbench| {
+        workbench
+            .pane_rectangles(100, 24)
+            .into_iter()
+            .find(|(pane, _)| pane.view_id == sidebar)
+            .unwrap()
+            .1
+    };
+    assert!(area(&workbench).y > 0);
+    workbench.render(&state, 100, 24).unwrap();
+    command(&mut workbench, &state, "stack.move-up");
+    command(&mut workbench, &state, "git-sidebar.open");
+    assert!(workbench.active_git_project());
+    let (_, right) = workbench
+        .pane_rectangles(100, 24)
+        .into_iter()
+        .find(|(pane, _)| workbench.git_sidebar_pane(pane.view_id))
+        .unwrap();
+    assert!(right.x > 0);
+}
+
+#[test]
+fn enter_focuses_the_selected_file_and_quit_keeps_the_sidebar() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "data.move-down",
+        "Next item",
+        zess_plugin::CommandScope::focused(&["data"]),
+        CommandImplementation::Native,
+    );
+    registry.binding("data", "normal", &["j"], "data.move-down");
+    registry.command(
+        "git.sidebar.open",
+        "Open file",
+        zess_plugin::CommandScope::focused(&["git-sidebar"]),
+        HostRequest::Action {
+            name: "git-sidebar.open".into(),
+            argument: Value::Null,
+        },
+    );
+    registry.binding("git-sidebar", "normal", &["Enter"], "git.sidebar.open");
+    workbench.set_catalog(registry.binding_catalog());
+    let sidebar = workbench.active_pane().unwrap().view_id;
+    workbench.key("j", &state, 100).unwrap();
+    assert!(workbench.git_sidebar_focused());
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+    workbench.key("Enter", &state, 100).unwrap();
+    assert!(workbench.active_git_project());
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+    modal_diff_bindings(&mut workbench);
+    for key in [":", "q", "Enter"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert!(!workbench.git_project_visible());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert!(workbench.git_sidebar_pane(sidebar));
+}
+
+#[test]
+fn the_sidebar_reveals_the_original_diff_after_moving_into_its_stack() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    let diff = workbench
+        .stack_top(project_pane(&workbench).view_id)
+        .unwrap();
+    command(&mut workbench, &state, "stack.move-right");
+    assert!(workbench.git_sidebar_focused());
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+
+    command(&mut workbench, &state, "data.move-down");
+    assert!(!workbench.git_project_visible());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:beta.txt")
+    );
+    command(&mut workbench, &state, "git-sidebar.open");
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 2);
+    assert!(workbench.active_git_project());
+    let pane = workbench.active_pane().unwrap();
+    assert_eq!(workbench.stack_top(pane.view_id), Some(diff));
+    assert_eq!(pane.buffer_id, 8);
+    assert!(comparison_reads(&workbench).is_empty());
+}
+
+#[test]
+fn a_background_diff_load_keeps_its_original_pane_and_the_current_focus() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    workbench.split_pane(Axis::Vertical, &state).unwrap();
+    let source = workbench.active_pane().unwrap();
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    workbench.focus_pane(1);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["note.txt"],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &read, 8, "base", "live");
+    assert_eq!(
+        workbench.active_pane(),
+        Some(DocumentPane {
+            view_id: 1,
+            buffer_id: 7
+        })
+    );
+    assert_eq!(
+        project_pane(&workbench),
+        DocumentPane {
+            view_id: source.view_id,
+            buffer_id: 8
+        }
+    );
+}
+
+#[test]
+fn closing_the_sidebar_keeps_the_project_diff_subscription_until_the_diff_closes() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    command(&mut workbench, &state, "quit");
+    assert!(workbench.active_git_project());
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+    show_project_file(&mut workbench, &state, &alpha, 7, "old", "live");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(beta.0, alpha.0);
+    assert_eq!(beta.3.path, "beta.txt");
+    show_project_file(&mut workbench, &state, &beta, 8, "other", "second");
+    assert_eq!(workbench.git_save_targets(), vec![7, 8]);
+    command(&mut workbench, &state, "git-diff.stage-hunk");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 7, .. }]
+    ));
+    command(&mut workbench, &state, "quit");
+    assert!(!workbench.git_sidebar_subscription(alpha.0));
+}
+
+#[test]
 fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let (mut workbench, state) = open_two_file_project_diff();
     let frame = workbench.render(&state, 100, 12).unwrap();
@@ -3384,7 +3761,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert!(hit(&unified, "alpha base").1 < hit(&unified, "alpha live").1);
     command(&mut workbench, &state, "data.move-down");
     assert!(workbench.git_sidebar_focused());
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert_eq!(hit(&frame, "beta live").1, 2);
     mouse(
@@ -3395,7 +3772,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
         "alpha.txt",
     );
     assert!(workbench.git_sidebar_focused());
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
     command(&mut workbench, &state, "focus-right");
 
     let frame = workbench.render(&state, 100, 12).unwrap();
@@ -3443,7 +3820,7 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
 fn opening_the_outline_from_a_project_file_includes_symbols_from_other_files() {
     let (mut workbench, state) = open_two_file_project_diff();
     command(&mut workbench, &state, "data.move-down");
-    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
     command(&mut workbench, &state, "git-sidebar.focus-editor");
     for key in ["space", "o"] {
         assert!(workbench.key(key, &state, 100).unwrap().is_empty());
@@ -3672,10 +4049,10 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
             .buffer_id,
         7
     );
-    workbench.split_pane(Axis::Vertical, &state).unwrap();
-    let split = workbench.active_pane().unwrap();
+    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    let (_, split) = workbench.panes.as_mut().unwrap().split(Axis::Vertical);
     assert_eq!(split.buffer_id, 8);
-    workbench.focus_pane(1);
+    workbench.panes.as_mut().unwrap().focus(1);
 
     workbench.refresh_git_comparison();
     let [refreshed] = comparison_reads(&workbench).try_into().unwrap();
@@ -3700,7 +4077,7 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
     assert!(workbench.documents.text(8).is_none());
     assert!(workbench.documents.text(9).is_some());
 
-    assert!(workbench.close_git_comparison(workbench.active_pane().unwrap()));
+    command(&mut workbench, &state, "quit");
     assert!(matches!(
         workbench.retire_unused_git_documents(&state).as_slice(),
         [Effect::Command(CommandAction::ClosePageDocument {
@@ -4295,12 +4672,21 @@ fn project_diff_uses_escape_for_editor_modes_and_quit_for_the_comparison() {
     assert!(!workbench.editor.prompt_active());
     assert_eq!(workbench.active_git_baseline().unwrap().0.text(), "base\n");
 
-    for key in [":", "q", "Enter"] {
-        workbench.key(key, &state, 100).unwrap();
-    }
+    workbench.key(":", &state, 100).unwrap();
+    workbench.key("q", &state, 100).unwrap();
+    assert!(workbench.key("Enter", &state, 100).is_err());
+    assert!(workbench.active_git_comparison());
+    assert_eq!(workbench.documents.text(8).unwrap().text(), "!live\n");
+
+    let actions = command(&mut workbench, &state, "quit!");
+    assert!(matches!(
+        actions.as_slice(),
+        [Effect::Command(CommandAction::DiscardDocument {
+            buffer_id: 8
+        })]
+    ));
     assert!(!workbench.active_git_comparison());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
-    assert_eq!(workbench.documents.text(8).unwrap().text(), "!live\n");
 
     command(&mut workbench, &state, "git.diff");
     assert!(workbench.active_git_comparison());
@@ -5223,7 +5609,7 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
     let render_mark = |workbench: &mut Workbench| {
         let frame = workbench.render(&state, 100, 12).unwrap();
         let (_, row) = hit(&frame, "after");
-        let column = u16::try_from(workbench.editor_area(frame.width, frame.height).x)
+        let column = u16::try_from(document_column(workbench, &frame))
             .expect("the editor area begins within the terminal width");
         assert_eq!(span_at(&frame, column, row).style, "diff.added.gutter");
         assert!(comparison_reads(workbench).is_empty());
@@ -5240,7 +5626,7 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
     command(&mut workbench, &state, "vsplit");
     command(&mut workbench, &state, "buffer-next");
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
-    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 2);
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 3);
     render_mark(&mut workbench);
 
     let baseline = GitComparison::Unstaged {
@@ -5350,7 +5736,8 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
 
     workbench.split_pane(Axis::Vertical, &state).unwrap();
-    assert_eq!(workbench.active_pane().unwrap().view_id, 2);
+    let split = workbench.active_pane().unwrap();
+    assert_ne!(split.view_id, 1);
     workbench.reconnect();
     let [replayed] = comparison_reads(&workbench).try_into().unwrap();
     assert_ne!(replayed.0, selection.0);
@@ -5370,6 +5757,8 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
     );
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
     publish_comparison(&mut workbench, &state, &replayed, 11, selected_comparison());
+    assert_eq!(workbench.active_pane(), Some(split));
+    workbench.focus_pane(1);
     assert_eq!(
         workbench.active_pane().unwrap(),
         DocumentPane {

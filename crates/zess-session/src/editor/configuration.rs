@@ -84,6 +84,23 @@ impl Session {
         }
         runtime.validate_bindings()?;
         runtime.validate_view_options()?;
+        for (kind, option) in [
+            ("stack-manager", "placement"),
+            ("git", "sidebar-side"),
+            ("git", "split-direction"),
+        ] {
+            let options = runtime.view_options(kind);
+            let Some(value) = options.get(option) else {
+                continue;
+            };
+            if option == "placement" && value == "current" {
+                continue;
+            }
+            anyhow::ensure!(
+                matches!(value.as_str(), Some("left" | "right" | "up" | "down")),
+                "invalid {kind} {option}: {value}"
+            );
+        }
         runtime.validate_statusline_layouts()?;
         for name in runtime.theme_overrides().keys() {
             anyhow::ensure!(Theme::named(name).is_some(), "unknown theme {name:?}");
@@ -108,6 +125,7 @@ impl Session {
             runtime.validate_bindings_for(&["global", "preview", "diff"], mode)?;
             runtime.validate_bindings_for(&["global", "preview", "preview-rows"], mode)?;
             runtime.validate_bindings_for(&["global", "data", "help"], mode)?;
+            runtime.validate_bindings_for(&["global", "data", "stack-manager"], mode)?;
             runtime.validate_bindings_for(&["global", "minibuffer"], mode)?;
             for kind in runtime.buffer_kinds() {
                 runtime.validate_bindings_for(&["global", "data", &kind], mode)?;

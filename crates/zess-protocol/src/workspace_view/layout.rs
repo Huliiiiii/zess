@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use zess_plugin::PreviewArea as Rect;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy)]
 pub enum Direction {
     Left,
@@ -94,17 +97,23 @@ impl<T: Copy + PartialEq> Layout<T> {
     }
 
     pub fn split(&mut self, target: T, new: T, axis: Axis) -> bool {
+        self.split_leaf(target, new, axis, false)
+    }
+
+    fn split_leaf(&mut self, target: T, new: T, axis: Axis, before: bool) -> bool {
         match self {
             Self::Leaf(id) if *id == target => {
+                let (first, second) = if before { (new, target) } else { (target, new) };
                 *self = Self::Split {
                     axis,
-                    first: Box::new(Self::Leaf(target)),
-                    second: Box::new(Self::Leaf(new)),
+                    first: Box::new(Self::Leaf(first)),
+                    second: Box::new(Self::Leaf(second)),
                 };
                 true
             }
             Self::Split { first, second, .. } => {
-                first.split(target, new, axis) || second.split(target, new, axis)
+                first.split_leaf(target, new, axis, before)
+                    || second.split_leaf(target, new, axis, before)
             }
             Self::Leaf(_) => false,
         }
@@ -208,6 +217,10 @@ impl DocumentPanes {
         panes
     }
 
+    pub fn preserve_next_view(&mut self, current: &Self) {
+        self.next_view = self.next_view.max(current.next_view);
+    }
+
     pub fn active(&self) -> DocumentPane {
         self.panes()
             .into_iter()
@@ -236,13 +249,35 @@ impl DocumentPanes {
     }
 
     pub fn split(&mut self, axis: Axis) -> (DocumentPane, DocumentPane) {
-        let source = self.active();
+        self.split_pane(self.active(), axis, false)
+    }
+
+    pub fn split_at(&mut self, view_id: u64, direction: Direction) -> (DocumentPane, DocumentPane) {
+        let source = self
+            .panes()
+            .into_iter()
+            .find(|pane| pane.view_id == view_id)
+            .expect("the pane to split should belong to this layout");
+        let axis = match direction {
+            Direction::Left | Direction::Right => Axis::Vertical,
+            Direction::Up | Direction::Down => Axis::Horizontal,
+        };
+        let before = matches!(direction, Direction::Left | Direction::Up);
+        self.split_pane(source, axis, before)
+    }
+
+    fn split_pane(
+        &mut self,
+        source: DocumentPane,
+        axis: Axis,
+        before: bool,
+    ) -> (DocumentPane, DocumentPane) {
         let target = DocumentPane {
             view_id: self.next_view,
             buffer_id: source.buffer_id,
         };
         self.next_view += 1;
-        self.layout.split(source, target, axis);
+        self.layout.split_leaf(source, target, axis, before);
         self.focused_view = target.view_id;
         (source, target)
     }
@@ -290,9 +325,19 @@ impl DocumentPanes {
         rectangles
     }
 
+    pub fn neighbor(&self, view_id: u64, direction: Direction, area: Rect) -> Option<u64> {
+        let rectangles = self.rectangles(area);
+        let (source, _) = rectangles
+            .iter()
+            .find(|(pane, _)| pane.view_id == view_id)?;
+        direction
+            .adjacent(*source, &rectangles)
+            .map(|pane| pane.view_id)
+    }
+
     pub fn focus_direction(&mut self, direction: Direction, area: Rect) {
-        if let Some(pane) = direction.adjacent(self.active(), &self.rectangles(area)) {
-            self.focused_view = pane.view_id;
+        if let Some(view_id) = self.neighbor(self.active().view_id, direction, area) {
+            self.focused_view = view_id;
         }
     }
 }

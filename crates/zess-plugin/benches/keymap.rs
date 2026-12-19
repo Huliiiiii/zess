@@ -505,6 +505,7 @@ fn candidate_bindings<'a, I: Index>(
         bindings.push(ResolvedBinding {
             keys: &mapping.keys,
             command: mapping.command.as_deref().unwrap(),
+            argument: None,
             scope: scopes[binding],
         });
     });

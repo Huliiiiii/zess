@@ -337,6 +337,7 @@ fn git_sidebar_stage_delta_repaints_the_files_badge_without_requesting_directori
     publish_workspace_tree(&mut terminal, 0, None);
     terminal.native("data.move-down");
     terminal.updates(files);
+    let original = terminal.active_page().page_id;
     terminal.native("git.sidebar");
     let git = terminal.workbench.git.as_ref().unwrap();
     let sidebar = git.pages.subscription().unwrap();
@@ -371,9 +372,13 @@ fn git_sidebar_stage_delta_repaints_the_files_badge_without_requesting_directori
         &mut terminal,
         GitWorktreeUpdate::Snapshot(untracked.clone()),
     );
-    let pane = terminal.workbench.active_pane().unwrap();
-    assert!(terminal.workbench.close_git_comparison(pane));
-    terminal.native("git.sidebar");
+    assert!(terminal.workbench.git_sidebar_focused());
+    assert!(terminal.workbench.git_project_visible());
+    terminal.native("git-sidebar.open");
+    assert!(terminal.workbench.active_git_project());
+    terminal.native("quit");
+    assert_eq!(terminal.active_page().page_id, original);
+    let files = terminal.workbench.pages.subscription().unwrap();
     assert_eq!(
         terminal
             .workbench

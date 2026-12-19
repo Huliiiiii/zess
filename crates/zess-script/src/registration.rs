@@ -535,12 +535,33 @@ fn register_keymap(engine: &mut Engine, id: usize) {
               keys: SteelVal,
               command: SteelVal|
               -> steel::rvals::Result<()> {
-            registry_for(id)?.borrow_mut().plugins.keymap.map(
-                &name_string(scope)?,
-                &name_string(mode)?,
-                key_sequence(keys)?,
-                Some(name_string(command)?),
-            );
+            let (command, argument) = match command {
+                value @ SteelVal::ListV(_) => {
+                    let values = Vec::<SteelVal>::from_steelval(&value)?;
+                    let [name, argument] = values.as_slice() else {
+                        return Err(SteelErr::new(
+                            ErrorKind::TypeMismatch,
+                            "expected a command name and one argument".into(),
+                        ));
+                    };
+                    (
+                        name_string(name.clone())?,
+                        Some(name_string(argument.clone())?),
+                    )
+                }
+                name => (name_string(name)?, None),
+            };
+            registry_for(id)?
+                .borrow_mut()
+                .plugins
+                .keymap
+                .map_with_argument(
+                    &name_string(scope)?,
+                    &name_string(mode)?,
+                    key_sequence(keys)?,
+                    Some(command),
+                    argument,
+                );
 
             Ok(())
         },

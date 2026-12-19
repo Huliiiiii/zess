@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ops::Range,
     rc::Rc,
     time::Instant,
@@ -144,7 +144,7 @@ impl RegisterSelection {
 
 struct Page {
     position: PagePosition<ModeId>,
-    identities: IdentityRegistry,
+    transport: Rc<PageTransport>,
     display: Display,
     item_filter_domain: ItemFilterDomain,
     cache_policy: PageCachePolicy,
@@ -164,7 +164,6 @@ struct Page {
     pending_filter_anchors: Option<ItemAnchors>,
     preview_focus: PreviewFocus,
     document_scoped: bool,
-    modified: bool,
     jump: Option<zess_ui::ItemJump>,
     register: RegisterSelection,
     dragging: bool,
@@ -175,7 +174,7 @@ impl Page {
         page_id: PageId,
         source: PageSource,
         source_buffer: Option<u64>,
-        identities: IdentityRegistry,
+        transport: Rc<PageTransport>,
     ) -> Self {
         let display = Display {
             title: match source.kind.as_str() {
@@ -199,7 +198,7 @@ impl Page {
                 files_expanded: None,
                 preview: None,
             },
-            identities,
+            transport,
             display,
             item_filter_domain: ItemFilterDomain::default(),
             cache_policy: PageCachePolicy::default(),
@@ -219,7 +218,6 @@ impl Page {
             pending_filter_anchors: None,
             preview_focus: PreviewFocus::Automatic,
             document_scoped: true,
-            modified: false,
             jump: None,
             register: RegisterSelection::default(),
             dragging: false,
@@ -381,22 +379,33 @@ impl Page {
             .len();
     }
 
+    fn modified(&self) -> bool {
+        self.transport
+            .modified_models
+            .borrow()
+            .contains(&self.position.model_id())
+    }
+
     fn snapshot(&self) -> PagePosition {
         let mut position = self.position.clone();
+        if let Some(documents) = self.multi_buffer() {
+            position.source.argument = json!({"project_symbols": documents.buffer.documents()});
+        }
         position.files_expanded = self.files_expansion();
         position.preview = self.previews.snapshot().or(position.preview);
         self.save_filter_position(&mut position);
-        position.map_mode(|mode| self.identities.mode_name(mode).to_string())
+        position.map_mode(|mode| self.transport.identities.mode_name(mode).to_string())
     }
 
-    fn restore(position: PagePosition, workspace: &str, identities: &IdentityRegistry) -> Self {
+    fn restore(position: PagePosition, workspace: &str, transport: &Rc<PageTransport>) -> Self {
         let mut page = Self::new(
             position.page_id,
             position.source.clone(),
             position.source_buffer,
-            identities.clone(),
+            transport.clone(),
         );
-        page.position = position.map_mode(|name| identities.intern_mode(&name));
+        page.position = position.map_mode(|name| transport.identities.intern_mode(&name));
+        page.restore_project_symbols();
         page.previews.set_root(workspace);
         page
     }
@@ -407,6 +416,7 @@ struct PageTransport {
     identities: IdentityRegistry,
     outline_backend: RefCell<OutlineBackend>,
     context_epoch: Cell<u64>,
+    modified_models: RefCell<HashSet<PageId>>,
     page_watermarks: RefCell<BTreeMap<u64, u64>>,
     subscription: Cell<u64>,
     diff_view: Cell<u64>,
@@ -748,7 +758,7 @@ impl Pages {
                 argument: Value::Null,
             },
             None,
-            pages.identities().clone(),
+            pages.transport.clone(),
         );
         page.rows = PageRows::LocalItems;
         page.display.title = title.into();
@@ -759,6 +769,27 @@ impl Pages {
 
     pub(crate) fn primary_item(&self) -> Option<&str> {
         self.stack.last()?.position.selection.primary.as_deref()
+    }
+
+    pub(crate) fn git_sidebar_position(
+        &self,
+    ) -> Option<zess_protocol::workspace_view::SidebarPosition> {
+        let position = &self.stack.last()?.position;
+        position.selection.primary.as_ref()?;
+        Some(zess_protocol::workspace_view::SidebarPosition {
+            selection: position.selection.clone(),
+            scroll: position.scroll,
+        })
+    }
+
+    pub(crate) fn restore_git_sidebar_position(
+        &mut self,
+        position: &zess_protocol::workspace_view::SidebarPosition,
+    ) {
+        if let Some(page) = self.stack.last_mut() {
+            page.position.selection.clone_from(&position.selection);
+            page.position.scroll = position.scroll;
+        }
     }
 
     pub(crate) fn git_sidebar_directory_selected(&self) -> bool {
@@ -1251,21 +1282,88 @@ impl Pages {
         }
     }
 
+    pub(crate) fn stack_positions(&self) -> Vec<PagePosition> {
+        self.stack.iter().map(Page::snapshot).collect()
+    }
+
+    pub(crate) fn set_stack_positions(&mut self, positions: Vec<PagePosition>, suspended: bool) {
+        let previous = self.active_page_id().filter(|_| !self.suspended);
+        let next = positions
+            .last()
+            .filter(|_| !suspended)
+            .map(|position| position.page_id);
+        let switched = previous != next;
+        if switched && previous.is_some() {
+            self.release(false);
+        }
+
+        let mut pages = self
+            .stack
+            .drain(..)
+            .map(|page| (page.position.page_id, page))
+            .collect::<BTreeMap<_, _>>();
+        for position in positions {
+            let page = pages
+                .remove(&position.page_id)
+                .or_else(|| {
+                    self.cached
+                        .iter()
+                        .position(|p| p.position.page_id == position.page_id)
+                        .map(|index| self.cached.remove(index))
+                })
+                .unwrap_or_else(|| Page::restore(position, &self.workspace, &self.transport));
+            self.stack.push(page);
+        }
+        self.suspended = suspended;
+
+        if switched && next.is_some() {
+            self.subscribe();
+        }
+    }
+
+    pub(crate) fn clone_stack_position<M: Clone>(
+        &self,
+        position: &PagePosition<M>,
+    ) -> PagePosition<M> {
+        PagePosition {
+            page_id: self.transport.allocate_page(),
+            clone_from: Some(PageSplit {
+                source: position.page_id,
+                model: position.model_id(),
+            }),
+            ..position.clone()
+        }
+    }
+
+    pub(crate) fn stack_page_info(
+        &self,
+        position: &PagePosition,
+    ) -> (String, Option<PageId>, bool) {
+        let kind = position.source.kind.as_str();
+        let title = self
+            .stack
+            .iter()
+            .find(|page| page.position.page_id == position.page_id)
+            .map(|page| page.display.title.as_str())
+            .filter(|title| !title.is_empty())
+            .unwrap_or(kind);
+        let model = position.model_id();
+        let modified = self.transport.modified_models.borrow().contains(&model);
+        let editable = kind == "files" || modified;
+        (title.to_owned(), editable.then_some(model), modified)
+    }
+
+    pub(crate) fn mark_stack_page_saved(&self, model: PageId) {
+        self.transport.modified_models.borrow_mut().remove(&model);
+    }
+
     pub(crate) fn split(&self) -> anyhow::Result<Self> {
         let source = self.stack.last().expect("split requires a visible page");
         let mut pages = self.sibling();
         pages.last_search.clone_from(&self.last_search);
-        let mut position = source.position.clone();
+        let mut position = self.clone_stack_position(&source.position);
         position.files_expanded = source.files_expansion();
-        let page_id = self.transport.allocate_page();
-        position.page_id = page_id;
-        position.clone_from = Some(PageSplit {
-            source: source.position.page_id,
-            model: source
-                .position
-                .clone_from
-                .map_or(source.position.page_id, |origin| origin.model),
-        });
+        let page_id = position.page_id;
         pages.stack.push(Page {
             position,
             display: source.display.clone(),
@@ -1278,12 +1376,11 @@ impl Pages {
             previews: source.previews.split()?,
             preview_primary: source.preview_primary.clone(),
             document_scoped: source.document_scoped,
-            modified: source.modified,
             ..Page::new(
                 page_id,
                 source.position.source.clone(),
                 source.position.source_buffer,
-                self.identities().clone(),
+                self.transport.clone(),
             )
         });
         pages.subscribe();
@@ -1321,23 +1418,34 @@ impl Pages {
     }
 
     pub(crate) fn open(&mut self, kind: &str, argument: Value) {
-        self.resume();
         let source = PageSource {
             kind: kind.into(),
             argument,
         };
-        if self
-            .stack
-            .last()
-            .is_some_and(|page| page.position.source == source)
+        if let Some(page) = self.stack.last()
+            && page.position.source == source
         {
-            return;
+            if !self.suspended {
+                return;
+            }
+            if !page.document_scoped || page.position.source_buffer == self.source_buffer {
+                let position = self.clone_stack_position(&page.snapshot());
+                self.stack
+                    .push(Page::restore(position, &self.workspace, &self.transport));
+                self.resume();
+                return;
+            }
         }
-        self.release(false);
-        let source_buffer = self
-            .stack
-            .last()
-            .map_or(self.source_buffer, |page| page.position.source_buffer);
+
+        let source_buffer = if self.suspended {
+            self.suspended = false;
+            self.source_buffer
+        } else {
+            self.release(false);
+            self.stack
+                .last()
+                .map_or(self.source_buffer, |page| page.position.source_buffer)
+        };
         let parent = self.active_page_id();
         let tab = self.inactive_tabs.iter().find_map(|(address, stack)| {
             let page = stack.first().unwrap();
@@ -1361,7 +1469,7 @@ impl Pages {
                 self.transport.allocate_page(),
                 source,
                 source_buffer,
-                self.identities().clone(),
+                self.transport.clone(),
             )
         };
         page.position.source_buffer = source_buffer;
@@ -1400,11 +1508,20 @@ impl Pages {
         }
     }
 
+    pub(crate) fn cache_stack_top(&mut self) {
+        self.suspend();
+        if let Some(page) = self.stack.pop()
+            && page.multi_buffer().is_none()
+        {
+            self.cached.push(page);
+        }
+    }
+
     pub(crate) fn close(&mut self, force: bool) -> bool {
         let Some(page) = self.stack.last() else {
             return false;
         };
-        if page.modified && !force {
+        if page.modified() && !force {
             self.effects.push(HostRequest::Message {
                 text: "Buffer has unsaved changes".into(),
             });
@@ -2170,13 +2287,8 @@ impl Pages {
     }
 
     pub(crate) fn snapshot(&self) -> PageWorkspace {
-        PageWorkspace {
-            stack: self
-                .stack
-                .iter()
-                .filter(|page| page.multi_buffer().is_none())
-                .map(Page::snapshot)
-                .collect(),
+        let mut workspace = PageWorkspace {
+            stack: self.stack_positions(),
             cached: self.cached.iter().map(Page::snapshot).collect(),
             inactive_tabs: self
                 .inactive_tabs
@@ -2189,7 +2301,10 @@ impl Pages {
                 })
                 .collect(),
             suspended: self.suspended,
-        }
+            modified_models: BTreeSet::new(),
+        };
+        workspace.set_modified_models(&self.transport.modified_models.borrow());
+        workspace
     }
 
     pub(crate) fn restore(
@@ -2201,7 +2316,9 @@ impl Pages {
         self.suspended = workspace.suspended;
         {
             let mut watermarks = self.transport.page_watermarks.borrow_mut();
+            let mut modified = self.transport.modified_models.borrow_mut();
             for page in workspace.positions() {
+                modified.remove(&page.model_id());
                 let PageId {
                     context_epoch,
                     sequence,
@@ -2209,16 +2326,17 @@ impl Pages {
                 let last = watermarks.entry(context_epoch).or_default();
                 *last = (*last).max(sequence);
             }
+            modified.extend(workspace.modified_models);
         }
         self.stack = workspace
             .stack
             .into_iter()
-            .map(|position| Page::restore(position, &self.workspace, &self.transport.identities))
+            .map(|position| Page::restore(position, &self.workspace, &self.transport))
             .collect();
         self.cached = workspace
             .cached
             .into_iter()
-            .map(|position| Page::restore(position, &self.workspace, &self.transport.identities))
+            .map(|position| Page::restore(position, &self.workspace, &self.transport))
             .collect();
         self.inactive_tabs = workspace
             .inactive_tabs
@@ -2229,9 +2347,7 @@ impl Pages {
                     (tab.parent, tab.group, tab.tab),
                     tab.stack
                         .into_iter()
-                        .map(|position| {
-                            Page::restore(position, &self.workspace, &self.transport.identities)
-                        })
+                        .map(|position| Page::restore(position, &self.workspace, &self.transport))
                         .collect(),
                 )
             })

@@ -45,6 +45,37 @@ impl Session {
         })
     }
 
+    pub(super) fn discard_document(
+        &mut self,
+        buffer: BufferId,
+    ) -> Result<zess_protocol::CommandOutcome> {
+        use zess_protocol::CommandOutcome;
+
+        ensure!(
+            self.document_visible_to_client(buffer),
+            "document is private to another client"
+        );
+        self.client_state.stack_documents.remove(&buffer);
+        if self
+            .client_state
+            .resources
+            .fullscreen_documents
+            .contains(&buffer)
+        {
+            self.finish_file_layer(buffer, true)?;
+            return Ok(CommandOutcome::PageDocumentClosed { buffer_id: buffer });
+        }
+        if self.projected_client_workspace().buffers.contains(&buffer) {
+            self.request_workspace_close(buffer, true)?;
+        } else if !self.retained_by_other_client(buffer) {
+            self.editable_document(buffer)?;
+            self.remove_file_watch(buffer);
+            self.buffers.remove(&buffer);
+            self.client_state.resources.workspace_changed = true;
+        }
+        Ok(CommandOutcome::Applied)
+    }
+
     pub(crate) fn edit_document(
         &mut self,
         buffer: BufferId,

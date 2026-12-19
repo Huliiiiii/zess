@@ -3,6 +3,7 @@ use super::*;
 mod diff;
 mod pointer;
 mod rendering;
+mod stack;
 
 #[test]
 fn submitting_a_git_subcommand_forwards_its_arguments_instead_of_opening_changes() {

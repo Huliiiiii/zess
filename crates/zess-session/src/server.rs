@@ -173,9 +173,11 @@ impl Connection {
 
     fn owns_page_document(&self, id: u64, workspace_view: Option<&WorkspaceView>) -> bool {
         self.subscribed_documents.contains_key(&id)
-            || workspace_view
-                .and_then(|view| view.page_document)
-                .is_some_and(|layer| layer.buffer_id == id)
+            || workspace_view.is_some_and(|view| {
+                view.page_document
+                    .is_some_and(|layer| layer.buffer_id == id)
+                    || view.stack_documents().any(|buffer| buffer == id)
+            })
     }
 
     fn close_after_flush(&mut self) {
@@ -939,6 +941,9 @@ impl SessionServer {
                     another_attached,
                 );
                 self.session.select_client(client_id, None);
+                if let Some(view) = &terminal.workspace_view {
+                    self.session.retain_stack_documents(view);
+                }
                 if let Some(attached) = attachment {
                     attached.detach_resources(
                         &mut self.session,
@@ -971,6 +976,9 @@ impl SessionServer {
                 } else {
                     Vec::new()
                 };
+                if let Some(view) = &mut terminal.workspace_view {
+                    self.session.refresh_modified_page_models(view);
+                }
                 connection.send(&ServerMessage::Attached {
                     server_instance: server_instance.clone(),
                     context_epoch: terminal.context_epoch,
@@ -1034,6 +1042,7 @@ impl SessionServer {
                 connection.send(&ServerMessage::FormattedStatusline { id, result })?;
             }
             ClientMessage::SaveWorkspaceView { view } => {
+                self.session.retain_stack_documents(&view);
                 terminal.workspace_view = Some(view);
                 connection.send(&ServerMessage::WorkspaceViewSaved)?;
             }

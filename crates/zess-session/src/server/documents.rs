@@ -302,6 +302,9 @@ impl DocumentOperations {
                 buffers.extend(restored);
             }
         }
+        if let Some(view) = workspace_view {
+            buffers.extend(view.stack_documents());
+        }
         buffers.sort_unstable();
         buffers.dedup();
         buffers
