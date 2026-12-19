@@ -14,6 +14,7 @@ pub enum Direction {
 }
 
 impl Direction {
+    #[must_use]
     pub const fn opposite(self) -> Self {
         match self {
             Self::Left => Self::Right,

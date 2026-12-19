@@ -225,6 +225,9 @@ impl Workbench {
         {
             return Ok(false);
         }
+        if matches!(name, "quit" | "quit!") && self.active_document_comparison() {
+            return Ok(false);
+        }
         if closing {
             self.capture_stacks();
             return self.write_or_close_layer(

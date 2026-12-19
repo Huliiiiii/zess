@@ -346,7 +346,7 @@ fn git_recovery_does_not_make_a_document_scoped_outline_reusable_for_another_buf
     });
     assert!(recovered.git_worktree_changes.inventory.is_some());
 
-    pages.return_to_document();
+    assert!(pages.close(false));
     pages.set_source_buffer(Some(8));
     pages.open(zess_plugin::OUTLINE, Value::Null);
     assert_ne!(pages.active_page_id(), Some(outline));

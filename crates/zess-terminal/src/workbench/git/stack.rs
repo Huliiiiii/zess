@@ -11,19 +11,16 @@ impl Workbench {
                 buffer_ids,
                 position,
             } => {
-                if let Some(project) = &git.project
-                    && project.loaded()
+                if let Some(project) = git.projects.get(&Some(layer.id))
+                    && project.has_files()
                 {
+                    buffer_ids
+                        .retain(|&id| self.documents.text(id).is_none_or(|text| !text.readonly()));
                     buffer_ids.extend(self.git_save_targets());
                     buffer_ids.sort_unstable();
                     buffer_ids.dedup();
-                    let current = if git.diff_layer == Some(layer.id) {
-                        Some(project)
-                    } else {
-                        git.other_diffs.get(&layer.id)
-                    };
-                    if visible && let Some(diff) = current.filter(|diff| diff.loaded()) {
-                        *position = diff.position(&self.documents, buffer_ids);
+                    if visible == project.visible {
+                        *position = project.position(&self.documents, buffer_ids);
                     }
                 }
             }
@@ -50,16 +47,9 @@ impl Workbench {
         let Some(git) = self.visible_git() else {
             return false;
         };
-        if git.diff_layer.is_none() {
-            return git
-                .project
-                .as_ref()
-                .is_some_and(|project| project.view_id == view);
-        }
-        self.stack_top(view).is_some_and(|id| {
-            git.project.is_some()
-                && (git.diff_layer == Some(id) || git.other_diffs.contains_key(&id))
-        })
+        git.projects
+            .get(&self.stack_top(view).filter(|_| git.diff_layer.is_some()))
+            .is_some_and(|project| project.visible && project.view_id == view)
     }
 
     pub(super) fn git_diff_visible(&self) -> bool {
@@ -71,17 +61,54 @@ impl Workbench {
         })
     }
 
-    pub(super) fn open_stack_git(&mut self, pane: DocumentPane, state: &SessionSnapshot) {
+    pub(in crate::workbench) fn split_git_layer(&mut self, source: u64, target: u64) {
+        let mut layer = self.stack.layers[&source]
+            .last()
+            .expect("a Git layer is visible in the source pane")
+            .clone();
+        self.capture_git_layer(&mut layer, true);
+        if let LayerContent::GitSidebar { target, .. } = &mut layer.content {
+            *target = None;
+        }
+        self.stack.push(target, layer.content);
+        self.sync_git_stack();
+    }
+
+    fn push_stack_diff(&mut self, view: u64) -> u64 {
+        self.push_layer(
+            view,
+            LayerContent::ProjectDiff {
+                buffer_ids: Vec::new(),
+                position: zess_protocol::workspace_view::ProjectPosition::default(),
+            },
+        )
+    }
+
+    pub(super) fn open_stack_git(
+        &mut self,
+        pane: DocumentPane,
+        state: &SessionSnapshot,
+    ) -> Result<()> {
+        self.capture_stacks();
         let side = self.editor.git_options().sidebar_side;
         let target = self
             .git
             .as_ref()
             .and_then(|git| git.diff_layer)
             .unwrap_or_else(|| self.push_stack_diff(pane.view_id));
-        let sidebar = self.push_stack_sidebar(side);
-        self.bind_git_target(sidebar, target);
+        self.reveal_stack_layer(target, None)?;
+        let sidebar = self.split_stack(pane.view_id, side);
+        self.stack.push(
+            sidebar,
+            LayerContent::GitSidebar {
+                target: Some(target),
+                position: zess_protocol::workspace_view::SidebarPosition::default(),
+            },
+        );
         self.sync_git_stack();
         self.update_git_project(state);
+        self.sync_git_project_sidebar();
+        Ok(())
     }
 
     fn bind_git_target(&mut self, sidebar: u64, id: u64) {
@@ -116,18 +143,23 @@ impl Workbench {
                 LayerContent::GitSidebar { target, .. } if layer.id == sidebar => target,
                 _ => None,
             })
-            .filter(|&id| self.stack_layer_view(id).is_some());
+            .filter(|&id| {
+                self.stack.layers.values().flatten().any(|layer| {
+                    layer.id == id && matches!(layer.content, LayerContent::ProjectDiff { .. })
+                })
+            });
         let same_stack = target.is_some_and(|id| self.stack_layer_view(id) == Some(view));
         if same_stack && !focus {
             return Ok(false);
         }
-        let split = self.editor.git_options().split_direction;
+        let options = self.editor.git_options();
         if let Some(target) = target {
-            self.reveal_stack_layer(target, same_stack.then_some(split))?;
+            self.reveal_stack_layer(target, same_stack.then_some(options.split_direction))?;
         } else {
-            let id = self.push_stack_diff(view);
+            let destination = self.split_stack(view, options.sidebar_side.opposite());
+            let id = self.push_stack_diff(destination);
             self.bind_git_target(sidebar, id);
-            self.reveal_stack_layer(id, Some(split))?;
+            self.sync_git_stack();
             if !focus {
                 self.focus_pane(view);
             }
@@ -137,6 +169,7 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn sync_git_stack(&mut self) {
+        self.sync_document_comparison();
         let active = self
             .active_pane()
             .and_then(|pane| self.stack_top(pane.view_id));
@@ -169,7 +202,17 @@ impl Workbench {
                 .as_ref()
                 .is_some_and(|git| git.sidebar_layer.is_some() || git.diff_layer.is_some())
             {
-                self.git.take().unwrap().pages.discard();
+                let git = self.git.as_mut().unwrap();
+                if git.comparison_layer.is_some() {
+                    git.sidebar_layer = None;
+                    git.diff_layer = None;
+                    git.projects.clear();
+                    git.changes.borrow_mut().clear_comparisons();
+                    git.visible = false;
+                    git.project_requested = false;
+                } else {
+                    self.git.take().unwrap().pages.discard();
+                }
             }
             return;
         }
@@ -177,7 +220,7 @@ impl Workbench {
         let focused = sidebar_id.is_some() && sidebar_id == active;
         let git = self
             .git
-            .get_or_insert_with(|| Sidebar::new(self.pages.sibling(), focused));
+            .get_or_insert_with(|| GitWorkspace::new(self.pages.sibling(), focused));
         if git.sidebar_layer != sidebar_id {
             for layer in self.stack.layers.values_mut().flatten() {
                 if let LayerContent::GitSidebar { position, .. } = &mut layer.content
@@ -202,77 +245,71 @@ impl Workbench {
                 git.pages.restore_git_sidebar_position(position);
             }
         }
-        git.visible = sidebar.is_some();
+        git.visible = sidebar.is_some_and(|((_, visible, _), _, _)| visible);
         if git.focused != focused {
             git.set_focused(focused);
             self.page_count.clear();
             self.clipboard = None;
         }
         let target = sidebar.and_then(|(_, _, id)| id);
+        self.sync_git_projects(active, target, projects);
+    }
+
+    fn sync_git_projects(
+        &mut self,
+        active: Option<u64>,
+        target: Option<u64>,
+        projects: BTreeMap<u64, u64>,
+    ) {
+        let git = self
+            .git
+            .as_mut()
+            .expect("the Git workspace is open while its layers are mounted");
         let next = active
             .filter(|id| projects.contains_key(id))
             .or_else(|| target.filter(|id| projects.contains_key(id)))
             .or_else(|| git.diff_layer.filter(|id| projects.contains_key(id)))
             .or_else(|| projects.keys().next().copied());
+        git.projects
+            .retain(|id, _| id.is_some_and(|id| projects.contains_key(&id)));
         let Some(id) = next else {
+            git.changes.borrow_mut().clear_comparisons();
             git.diff_layer = None;
             git.project_requested = false;
-            git.project = None;
-            git.other_diffs.clear();
-            git.query = ComparisonQuery::Idle;
+            if git.comparison_layer.is_none() {
+                git.comparison = None;
+                git.previous = None;
+                git.query = ComparisonQuery::Idle;
+            }
             return;
         };
         if git.diff_layer.is_none() {
             git.project_requested = true;
-            git.comparison = None;
-            git.query = ComparisonQuery::Idle;
         }
-        let view = projects[&id];
+        git.diff_layer = Some(id);
         if !git.project_requested {
             if let Some(editor) = &mut git.comparison {
-                editor.pane.view_id = view;
+                editor.pane.view_id = projects[&id];
             }
             return;
         }
-        git.sync_project_views(id, &projects, &self.stack.layers, &mut self.documents);
-        self.activate_git_project();
-    }
-}
-
-impl Sidebar {
-    pub(super) fn project_for_render(
-        &mut self,
-        id: Option<u64>,
-        documents: &mut Documents,
-    ) -> &mut ProjectDiff {
-        let project = self
-            .project
-            .as_mut()
-            .expect("the pane displays a live project diff");
-        if let Some(id) = id
-            && let Some(copy) = self.other_diffs.get_mut(&id)
-        {
-            copy.sync_comparisons(project, documents);
-            return copy;
+        // Vacate pane keys before another diff starts using the same documents there.
+        for (&layer, &view) in &projects {
+            if let Some(project) = git.projects.get_mut(&Some(layer))
+                && project.visible
+                && (project.view_id != view
+                    || self.stack.layers[&view]
+                        .last()
+                        .is_none_or(|top| top.id != layer))
+            {
+                let hidden = self.panes.as_mut().unwrap().allocate_view();
+                self.stack.hidden.insert(layer, hidden);
+                project.move_to_view(hidden, &mut self.documents);
+                project.visible = false;
+            }
         }
-        project
-    }
-
-    fn sync_project_views(
-        &mut self,
-        id: u64,
-        projects: &BTreeMap<u64, u64>,
-        layers: &BTreeMap<u64, Vec<Layer>>,
-        documents: &mut Documents,
-    ) {
-        let project = self
-            .project
-            .get_or_insert_with(|| ProjectDiff::new(None, projects[&id]));
-        let previous = self.diff_layer.replace(id);
-        self.other_diffs
-            .retain(|layer, _| projects.contains_key(layer));
-        for (&layer, &view) in projects {
-            let stack = &layers[&view];
+        for (layer, view) in projects {
+            let stack = &self.stack.layers[&view];
             let visible = stack.last().is_some_and(|top| top.id == layer);
             let Some(Layer {
                 content: LayerContent::ProjectDiff { position, .. },
@@ -281,31 +318,25 @@ impl Sidebar {
             else {
                 continue;
             };
-            if previous.unwrap_or(id) == layer {
-                project.move_to_view(view, documents);
-                project.set_visible(visible, position, documents);
-                continue;
-            }
-            let copy = self
-                .other_diffs
-                .entry(layer)
-                .or_insert_with(|| ProjectDiff::new(None, view));
-            let restore = !copy.has_files() && project.has_files();
-            copy.move_to_view(view, documents);
-            copy.sync_comparisons(project, documents);
-            copy.set_visible(visible, position, documents);
-            if restore {
-                copy.restore_position(position, documents);
-            }
+            let view = if visible {
+                self.stack.hidden.remove(&layer);
+                view
+            } else {
+                *self
+                    .stack
+                    .hidden
+                    .entry(layer)
+                    .or_insert_with(|| self.panes.as_mut().unwrap().allocate_view())
+            };
+            let project = git.projects.entry(Some(layer)).or_insert_with(|| {
+                let mut project =
+                    ProjectDiff::new(None, view, &git.changes, git.pages.primary_item());
+                project.restore_position(position, &mut self.documents);
+                project
+            });
+            project.move_to_view(view, &mut self.documents);
+            project.visible = visible;
         }
-        if let Some(mut next) = self.other_diffs.remove(&id) {
-            next.swap_reads(project);
-            std::mem::swap(project, &mut next);
-            if let Some(previous) = previous
-                && projects.contains_key(&previous)
-            {
-                self.other_diffs.insert(previous, next);
-            }
-        }
+        self.activate_git_project();
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use zess_plugin::ProjectDiffFoldCommand;
+use zess_protocol::workspace_view::SectionPosition;
 use zess_ui::SELECTION_STYLE;
 
 #[derive(Clone, Copy)]
@@ -1063,6 +1064,67 @@ impl Editor {
             0
         };
         current + offset - hidden
+    }
+
+    pub(crate) fn section_position(&self, documents: &Documents) -> SectionPosition {
+        let folds = &self.section_folds;
+        SectionPosition {
+            baseline: self.index.view(BASELINE_VIEW).workspace_state(),
+            baseline_focused: self.baseline_focused,
+            current: if matches!(self.source, Source::Staged { .. }) {
+                documents.view_state(self.pane.buffer_id, self.pane.view_id)
+            } else {
+                None
+            },
+            fold_overrides: folds
+                .folds
+                .iter()
+                .filter(|fold| fold.open != folds.default_open)
+                .map(|fold| fold.original.clone())
+                .collect(),
+            cursor_on_closed_fold: folds.cursor_on_closed_fold,
+        }
+    }
+
+    pub(crate) fn restore_section_position(
+        &mut self,
+        mut position: SectionPosition,
+        documents: &mut Documents,
+    ) {
+        let state = &mut position.baseline;
+        let length = self.index.rope().len_chars();
+        for range in &mut state.ranges {
+            range.anchor = range.anchor.min(length);
+            range.head = range.head.min(length);
+        }
+        self.index
+            .restore_view(
+                BASELINE_VIEW,
+                &state.ranges,
+                state.primary,
+                &state.mode,
+                state.scroll,
+                state.horizontal_scroll,
+            )
+            .expect("the saved baseline ranges fit the current comparison");
+        self.baseline_focused = self.is_worktree_deleted() || position.baseline_focused;
+        if let Some(current) = position.current
+            && matches!(self.source, Source::Staged { .. })
+        {
+            documents
+                .restore_deferred_view(self.pane.buffer_id, self.pane.view_id, current)
+                .expect("the staged document has loaded");
+        }
+        let folds = &mut self.section_folds;
+        folds.cursor_on_closed_fold = position.cursor_on_closed_fold;
+        for fold in &mut folds.folds {
+            let overridden = position
+                .fold_overrides
+                .iter()
+                .any(|range| range.start < fold.original.end && fold.original.start < range.end);
+            fold.open = folds.default_open != overridden;
+        }
+        folds.reproject(0);
     }
 
     fn section_source_cursor(&self, documents: &Documents) -> usize {

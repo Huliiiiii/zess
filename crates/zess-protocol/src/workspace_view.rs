@@ -41,6 +41,39 @@ pub struct ManagerPosition {
     pub selecting: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectPoint {
+    pub path: String,
+    pub baseline: bool,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSelection {
+    pub anchor: ProjectPoint,
+    pub head: ProjectPoint,
+    pub split: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SectionPosition {
+    pub baseline: DocumentViewState,
+    pub baseline_focused: bool,
+    pub current: Option<DocumentViewState>,
+    pub fold_overrides: Vec<std::ops::Range<usize>>,
+    pub cursor_on_closed_fold: Option<(bool, usize)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectEditorPosition {
+    pub explicit_comparison: Option<(String, zess_git::DiffSide)>,
+    pub selection: Option<ProjectSelection>,
+    pub cursor: Option<(bool, usize)>,
+    pub top_line: Option<(bool, usize)>,
+    pub folds_open: bool,
+    pub sections: BTreeMap<String, SectionPosition>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProjectPosition {
     pub active_path: String,
@@ -49,12 +82,16 @@ pub struct ProjectPosition {
     pub split: bool,
     #[serde(deserialize_with = "deserialize_id_map")]
     pub documents: BTreeMap<u64, DocumentViewState>,
+    #[serde(default)]
+    pub editor: Box<ProjectEditorPosition>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SidebarPosition {
     pub selection: ItemSelection,
     pub scroll: usize,
+    #[serde(default)]
+    pub selecting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

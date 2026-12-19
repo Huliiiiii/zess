@@ -1,7 +1,7 @@
 use super::*;
 use history::Edit;
 use manager::Manager;
-use zess_protocol::workspace_view::{Layer, LayerContent, ProjectPosition, SidebarPosition};
+use zess_protocol::workspace_view::{Layer, LayerContent};
 mod commands;
 mod history;
 pub(super) mod manager;
@@ -275,25 +275,19 @@ impl Workbench {
             .and_then(|p| p.panes().into_iter().find(|p| p.view_id == view))
         {
             self.capture_stack(pane);
-            let id = self.stack.push(
+            let id = self.push_layer(
                 view,
                 LayerContent::Document {
                     buffer_id,
                     position: None,
                 },
             );
-            self.unmount_documents();
             self.stack.mounted.insert(view, (id, buffer_id));
-            if let Some(pages) = self.pages_mut(view)
-                && !pages.is_empty()
-            {
-                pages.suspend();
-            }
             self.sync_git_stack();
         }
     }
 
-    fn split_stack(&mut self, view: u64, side: Direction) -> u64 {
+    pub(super) fn split_stack(&mut self, view: u64, side: Direction) -> u64 {
         let panes = self.panes.as_mut().unwrap();
         let previous = panes.active().view_id;
         let (_, target) = panes.split_at(view, side);
@@ -469,67 +463,18 @@ impl Workbench {
             .push(view, LayerContent::Manager(manager.position.clone()));
         self.stack.managers.insert(id, manager);
     }
-    pub(super) fn split_git_layer(&mut self, source: u64, target: u64) {
-        let mut layer = self.stack.layers[&source]
-            .last()
-            .expect("a Git layer is visible in the source pane")
-            .clone();
-        self.capture_git_layer(&mut layer, true);
-        if let LayerContent::GitSidebar { target, .. } = &mut layer.content {
-            *target = None;
-        }
-        self.stack.push(target, layer.content);
-        self.sync_git_stack();
-    }
 
-    pub(super) fn push_stack_diff(&mut self, view: u64) -> u64 {
-        self.capture_stacks();
-
-        if let Some(pages) = self.pages_mut(view) {
+    pub(super) fn push_layer(&mut self, view: u64, content: LayerContent) -> u64 {
+        if let Some(pages) = self.pages_mut(view)
+            && !pages.is_empty()
+        {
             pages.suspend();
         }
-        let id = self.stack.push(
-            view,
-            LayerContent::ProjectDiff {
-                buffer_ids: Vec::new(),
-                position: ProjectPosition::default(),
-            },
-        );
+        let id = self.stack.push(view, content);
         self.unmount_documents();
         id
     }
 
-    pub(super) fn push_stack_sidebar(&mut self, side: Direction) -> u64 {
-        let view = self.active_pane().unwrap().view_id;
-        let target = self
-            .stack
-            .layers
-            .get(&view)
-            .and_then(|l| l.last())
-            .filter(|l| matches!(l.content, LayerContent::ProjectDiff { .. }))
-            .map(|l| l.id);
-        let new = self.split_stack(view, side);
-        self.stack.push(
-            new,
-            LayerContent::GitSidebar {
-                target,
-                position: SidebarPosition::default(),
-            },
-        )
-    }
-    pub(super) fn close_stack_sidebar(&mut self, id: u64) {
-        if let Some(view) = self.stack_layer_view(id) {
-            self.capture_stacks();
-            self.stack.remove(&[id]);
-            if self.stack.layers[&view].is_empty() {
-                self.close_pane(view);
-            } else {
-                self.project_stacks()
-                    .expect("revealing the layer beneath the sidebar restores a valid view");
-            }
-            self.sync_git_stack();
-        }
-    }
     pub(super) fn reveal_stack_layer(&mut self, id: u64, split: Option<Direction>) -> Result<()> {
         let source = self
             .stack_layer_view(id)
@@ -538,9 +483,13 @@ impl Workbench {
             return Ok(());
         }
         self.capture_stacks();
-        let target = split.map_or(source, |side| self.split_stack(source, side));
+        if let Some(side) = split {
+            let focus = self.active_pane().unwrap().view_id;
+            let target = self.split_stack(source, side);
+            return self.move_layers(source, &[id], target, 0, focus);
+        }
         let layers = self.stack.remove(&[id]);
-        self.stack.layers.get_mut(&target).unwrap().extend(layers);
+        self.stack.layers.get_mut(&source).unwrap().extend(layers);
         self.project_stacks()
     }
 }

@@ -129,7 +129,7 @@ pub(super) struct Workbench {
     pub(super) editor: ClientEditor,
     pub(super) documents: Documents,
     pub(super) pages: Pages,
-    git: Option<git::Sidebar>,
+    git: Option<git::GitWorkspace>,
     comparison_documents: BTreeSet<u64>,
     git_gutter: Option<git_gutter::Gutter>,
     other_pages: BTreeMap<u64, Pages>,

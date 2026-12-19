@@ -323,6 +323,22 @@ impl Page {
             .is_some_and(|subscription| subscription.filter_pending)
     }
 
+    fn scroll_items(&self, scroll: usize, height: usize, kind: MouseKind, lines: usize) -> usize {
+        let lines = isize::try_from(lines).unwrap_or(isize::MAX);
+        let delta = if kind == MouseKind::ScrollUp {
+            -lines
+        } else {
+            lines
+        };
+        scroll
+            .saturating_add_signed(delta)
+            .min(zess_ui::scroll_limit_with_margin(
+                self.display.rows.len(),
+                height,
+                5,
+            ))
+    }
+
     fn item_rows(&self, height: u16) -> Range<usize> {
         let status = self.options.get("statusline").and_then(Value::as_str) != Some("");
         let end = usize::from(height.saturating_sub(1)).saturating_sub(usize::from(status));
@@ -798,6 +814,7 @@ impl Pages {
         position.selection.primary.as_ref()?;
         Some(zess_protocol::workspace_view::SidebarPosition {
             selection: position.selection.clone(),
+            selecting: position.mode == ModeId::SELECT,
             scroll: position.scroll,
         })
     }
@@ -808,7 +825,25 @@ impl Pages {
     ) {
         if let Some(page) = self.stack.last_mut() {
             page.position.selection.clone_from(&position.selection);
+            page.position.mode = if position.selecting {
+                ModeId::SELECT
+            } else {
+                ModeId::NORMAL
+            };
             page.position.scroll = position.scroll;
+        }
+    }
+
+    pub(crate) fn scroll_git_sidebar(
+        &self,
+        position: &mut zess_protocol::workspace_view::SidebarPosition,
+        height: u16,
+        kind: MouseKind,
+        lines: usize,
+    ) {
+        if let Some(page) = self.stack.last().filter(|page| page.ready()) {
+            let rows = page.item_rows(height);
+            position.scroll = page.scroll_items(position.scroll, rows.len(), kind, lines);
         }
     }
 
@@ -1489,20 +1524,6 @@ impl Pages {
         }
     }
 
-    pub(crate) fn return_to_document(&mut self) {
-        self.release(false);
-        for page in &self.stack {
-            self.transport.release_covered(page.position.page_id);
-        }
-        self.navigated = !self.stack.is_empty();
-        self.cached.extend(
-            self.stack
-                .drain(..)
-                .filter(|page| page.multi_buffer().is_none()),
-        );
-        self.suspended = false;
-    }
-
     pub(crate) fn open(&mut self, kind: &str, argument: Value) {
         let source = PageSource {
             kind: kind.into(),
@@ -2163,15 +2184,8 @@ impl Pages {
         match event.kind {
             MouseKind::ScrollDown | MouseKind::ScrollUp => {
                 page.dragging = false;
-                let lines = isize::try_from(scroll_lines).unwrap_or(isize::MAX);
-                let delta = if event.kind == MouseKind::ScrollUp {
-                    -lines
-                } else {
-                    lines
-                };
-                page.position.scroll = page.position.scroll.saturating_add_signed(delta).min(
-                    zess_ui::scroll_limit_with_margin(page.display.rows.len(), height, 5),
-                );
+                page.position.scroll =
+                    page.scroll_items(page.position.scroll, height, event.kind, scroll_lines);
             }
             MouseKind::Press | MouseKind::DoubleClick | MouseKind::Drag => {
                 let extend = event.kind == MouseKind::Drag;
