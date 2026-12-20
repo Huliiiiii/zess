@@ -1006,6 +1006,13 @@ fn show_project_file(
 }
 
 fn open_project_diff_for(files: &[&str]) -> (Workbench, SessionSnapshot) {
+    let (workbench, state, _) = open_unstaged_project(files);
+    (workbench, state)
+}
+
+fn open_unstaged_project(
+    files: &[&str],
+) -> (Workbench, SessionSnapshot, zess_git::GitWorktreeSnapshot) {
     let state = SessionSnapshot {
         editor_options: zess_plugin::EditorOptions {
             mouse: true,
@@ -1019,15 +1026,16 @@ fn open_project_diff_for(files: &[&str]) -> (Workbench, SessionSnapshot) {
     };
     text_bindings(&mut workbench);
     let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
-    publish_sidebar(
+    let before = git_worktree_snapshot(&state, files, &[], files);
+    publish_project_sidebar(
         &mut workbench,
         &state,
         subscription,
         generation,
-        DiffSide::Unstaged,
-        files,
+        before.clone(),
+        &[],
     );
-    (workbench, state)
+    (workbench, state, before)
 }
 
 fn show_folded_project_diff() -> (Workbench, SessionSnapshot) {

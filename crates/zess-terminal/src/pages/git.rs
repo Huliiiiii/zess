@@ -11,6 +11,9 @@ use zess_plugin::{FileBadges, GitFilePage, PathFilter};
 
 use super::{filter::filter_query, *};
 
+mod staging;
+use staging::PendingStage;
+
 #[derive(Default)]
 pub(super) struct GitWorktree {
     server: Option<zess_protocol::ServerInstanceId>,
@@ -21,6 +24,7 @@ pub(super) struct GitWorktree {
     required: Option<WorktreeVersion>,
     recovery: Option<u64>,
     comparison_versions: HashMap<String, GitStatusRevision>,
+    pending: HashMap<String, PendingStage>,
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +129,7 @@ impl GitWorktree {
         };
         if changed_worktree {
             self.comparison_versions.clear();
+            self.pending.clear();
         }
         let items_changed = self
             .snapshot
@@ -189,6 +194,7 @@ impl GitWorktree {
     }
 
     fn publish(&mut self, snapshot: GitWorktreeSnapshot, items_changed: bool) {
+        self.settle_stages(snapshot.scan);
         if items_changed {
             self.file_badges = FileBadges::from_worktree(&snapshot.entries);
             self.items_revision += 1;
@@ -284,6 +290,7 @@ impl GitWorktree {
             self.snapshot = None;
             self.required = None;
             self.comparison_versions.clear();
+            self.pending.clear();
             self.server = Some(server.clone());
         }
         self.recovery = None;
@@ -299,6 +306,7 @@ impl GitWorktree {
             self.required = None;
             self.recovery = None;
             self.comparison_versions.clear();
+            self.pending.clear();
         }
     }
 
@@ -376,9 +384,10 @@ impl Page {
         let PageCachePolicy::GitFiles(page) = self.cache_policy else {
             return;
         };
+        let entries = worktree.projected_entries(&snapshot.entries);
         let files = match page {
-            GitFilePage::Sidebar => TreeFiles::Sidebar(&snapshot.entries),
-            GitFilePage::Changes => TreeFiles::Changes(&snapshot.entries),
+            GitFilePage::Sidebar => TreeFiles::Sidebar(&entries),
+            GitFilePage::Changes => TreeFiles::Changes(&entries),
         };
         if !self.prepare_git_files() {
             return;
@@ -614,9 +623,11 @@ impl Pages {
         } else {
             &selection.selected
         };
-        ids.iter()
-            .filter_map(|id| id.strip_prefix("file:"))
-            .any(|path| {
+        let mut paths = ids.iter().filter_map(|id| id.strip_prefix("file:"));
+        !paths
+            .clone()
+            .any(|path| worktree.pending.contains_key(path))
+            && paths.any(|path| {
                 snapshot
                     .entries
                     .iter()

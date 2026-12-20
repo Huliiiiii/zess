@@ -59,6 +59,34 @@ impl Previews {
         ))
     }
 
+    pub(in crate::pages) fn covers_patch_changes(
+        &self,
+        patch: &zess_protocol::resource::PagePatch,
+    ) -> Option<bool> {
+        use zess_git::patch::LineKind;
+        let Content::Diff(preview) = &self.current().ok()?.content else {
+            return None;
+        };
+        let mut changes = preview
+            .diff
+            .index
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                if matches!(row.kind, Some(LineKind::Addition | LineKind::Deletion))
+                    && preview.diff.file_at(i)?.target == patch.target
+                {
+                    row.patch_row
+                } else {
+                    None
+                }
+            })
+            .peekable();
+        changes.peek()?;
+        Some(changes.all(|line| patch.rows.iter().any(|range| range.contains(&line))))
+    }
+
     pub(in crate::pages) fn patch_scope(&self) -> Option<&'static str> {
         if !self.has_interactive_focus() {
             return None;

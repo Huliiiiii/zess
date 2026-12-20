@@ -756,6 +756,9 @@ impl Workbench {
         }
         for id in self.documents.retain(&documents) {
             self.stack.invalidate_document(id);
+            if self.pages.finish_document_stage(id, None) {
+                self.refresh_git_file_views();
+            }
         }
         self.retain_git_gutter(state, &documents);
         self.positions
@@ -1185,8 +1188,59 @@ impl Workbench {
         self.reconnect_git_gutter();
     }
 
+    pub(super) fn begin_git_command(
+        &mut self,
+        id: zess_protocol::RequestId,
+        action: &CommandAction,
+    ) -> Result<bool> {
+        let changed = self.pages.begin_git_command(
+            id,
+            action,
+            self.editor.catalog(),
+            self.git_patch_covers_file(action),
+        )?;
+        if matches!(
+            action,
+            CommandAction::ApplyPagePatch { .. } | CommandAction::StageWorktreeDeletion { .. }
+        ) {
+            self.submit_git_project_patch(id);
+        }
+        if changed {
+            self.refresh_git_file_views();
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn finish_git_command(
+        &mut self,
+        id: zess_protocol::RequestId,
+        outcome: Option<&zess_protocol::CommandOutcome>,
+    ) -> bool {
+        use zess_protocol::CommandOutcome;
+
+        let (applied, scan) = match outcome {
+            Some(CommandOutcome::GitUpdated { scan }) => (true, Some(*scan)),
+            Some(CommandOutcome::Applied) => (true, None),
+            _ => (false, None),
+        };
+        let changed = self.pages.finish_git_command(id, scan);
+        if scan.is_some() {
+            self.request_git_worktree_recovery();
+        }
+        let moved = self.finish_git_project_patch(git::PatchSource::Command(id), applied);
+        if changed {
+            self.refresh_git_file_views();
+        }
+        changed || moved
+    }
+
     pub(super) fn poll_syntax(&mut self) -> bool {
-        let mut changed = self.poll_optimistic_indexes()
+        let stages = self.poll_optimistic_indexes();
+        if stages {
+            self.pages.project_document_stages(&self.documents);
+            self.refresh_git_file_views();
+        }
+        let mut changed = stages
             | self.documents.poll_syntax()
             | self.pages.poll_syntax()
             | self.pages.poll_outline(&mut self.documents)
@@ -1233,16 +1287,9 @@ impl Workbench {
             }));
         }
         if let Some(staged) = staged {
-            if let Some(view_id) = staged.advance_view {
-                self.advance_document_stage(
-                    DocumentPane {
-                        buffer_id: staged.buffer_id,
-                        view_id,
-                    },
-                    state,
-                );
-            }
+            self.advance_document_stage(staged.buffer_id, staged.advance_view, state);
             let path = git_gutter::file_path(state, staged.buffer_id);
+            let scan = staged.git_worktree.as_ref().ok().map(|update| update.scan);
             let publication = match staged.git_worktree {
                 Ok(update) => self.pages.receive_git_stage(update, path.as_deref()),
                 Err(error) => {
@@ -1253,6 +1300,9 @@ impl Workbench {
                     }
                 }
             };
+            if self.pages.finish_document_stage(staged.buffer_id, scan) {
+                self.refresh_git_file_views();
+            }
             self.request_git_worktree_recovery();
             match publication {
                 StageWorktreePublication::Current {
@@ -1276,6 +1326,10 @@ impl Workbench {
             self.refresh_open_git_project(state);
         }
         if let Some(buffer) = stage_failed {
+            if self.pages.finish_document_stage(buffer, None) {
+                self.refresh_git_file_views();
+            }
+            self.finish_git_project_patch(git::PatchSource::Document(buffer), false);
             self.revalidate_git_document_comparison(buffer, state);
         }
         self.prune_saved_git_worktree_comparisons(state);
@@ -1426,6 +1480,8 @@ impl Workbench {
         let target = target.into();
         if !effect.changed {
             self.promote_git_project_selection(target);
+        } else if self.active_git_project() {
+            self.cancel_git_project_hunk_jump();
         }
         if let Some(message) = effect.message {
             effects.push(Effect::Notice(message));

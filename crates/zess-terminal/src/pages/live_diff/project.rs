@@ -340,11 +340,6 @@ impl SectionFolds {
         }
         self.reproject(0);
     }
-
-    pub(super) fn clear(&mut self) {
-        self.folds.clear();
-        self.cursor_on_closed_fold = None;
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -352,6 +347,7 @@ pub(crate) struct SectionViewport {
     pub(crate) body: PreviewArea,
     pub(crate) first_display_row: usize,
     pub(crate) layout: Layout,
+    pub(crate) file_side: Option<DiffSide>,
 }
 
 impl SectionViewport {
@@ -610,15 +606,11 @@ impl CombinedSection {
             return Ok(None);
         }
         let lines = self.editor.selected_lines(documents)?;
-        let last = documents
-            .line_count(self.editor.pane.buffer_id)
-            .context("wait for the Git comparison to finish")?
-            .saturating_sub(1);
         let mut unstaged = false;
         let mut patch = None;
         for (change, hunk) in self.editor.changes.iter().zip(&self.hunks) {
-            let rows = change.lines.modified_rows(last);
-            if !intersects_selection(&rows, &lines) {
+            let rows = change.lines.modified.clone();
+            if rows.is_empty() || !intersects_selection(&rows, &lines) {
                 continue;
             }
             match *hunk {
@@ -669,7 +661,7 @@ impl CombinedSection {
         if !self.editor.section_layout_ready(documents) {
             return None;
         }
-        if let Some(hunk) = project_hunk_at(
+        project_hunk_at(
             &self.editor.changes,
             &self.hunks,
             section_source_row(
@@ -679,25 +671,7 @@ impl CombinedSection {
                 self.editor.focus.is_baseline(),
             ),
             layout,
-        ) {
-            return Some(hunk);
-        }
-        if self.editor.focus.is_baseline() {
-            return None;
-        }
-        let line = self.editor.section_source_cursor(documents);
-        let last = documents
-            .line_count(self.editor.pane.buffer_id)?
-            .saturating_sub(1);
-        self.editor
-            .changes
-            .iter()
-            .zip(&self.hunks)
-            .find_map(|(change, hunk)| {
-                (change.lines.modified.is_empty()
-                    && change.lines.modified_rows(last).contains(&line))
-                .then_some(*hunk)
-            })
+        )
     }
 
     pub(crate) fn render(
@@ -773,7 +747,7 @@ impl CombinedSection {
     }
 
     pub(crate) fn update(
-        previous: Option<Self>,
+        take_previous: impl FnOnce() -> Option<Self>,
         staged: Option<&Editor>,
         unstaged: &Editor,
         documents: &Documents,
@@ -807,7 +781,9 @@ impl CombinedSection {
             )
         };
         let (changes, hunks) = combine_project_changes(changes, &unstaged.changes);
-        let mut editor = if let Some(previous) = previous {
+        // The worktree may see a newer Index before the staged comparison arrives.
+        // Keep the displayed editor and its cursor until both sources agree.
+        let mut editor = if let Some(previous) = take_previous() {
             let mut editor = previous.editor;
             if matches!(source, Source::WorktreeDeletion(_)) {
                 editor.focus = DiffFocus::Baseline;
@@ -1086,6 +1062,32 @@ impl Editor {
                 .map(|fold| fold.original.clone())
                 .collect(),
             cursor_on_closed_fold: folds.cursor_on_closed_fold,
+        }
+    }
+
+    pub(crate) fn restore_section_from(&mut self, previous: &Self, documents: &mut Documents) {
+        self.restore_section_position(previous.section_position(documents), documents);
+        if let Ok((source, line)) = previous.cursor_source_line(documents)
+            && let Some(text) = previous.section_source(documents, source)
+            && self.cursor_source_line(documents).ok() != Some((source, line))
+        {
+            let view = if source == SectionSource::Baseline {
+                BASELINE_VIEW
+            } else {
+                previous.pane.view_id
+            };
+            let column = text.vertical_column(view);
+            let source = if self.is_worktree_deleted() {
+                SectionSource::Baseline
+            } else {
+                source
+            };
+            let lines = self
+                .section_source(documents, source)
+                .expect("the replacement section has loaded")
+                .line_count();
+            let line = line.min(lines.saturating_sub(1));
+            self.goto_vertical_point(documents, source, line, column);
         }
     }
 
@@ -2163,6 +2165,13 @@ impl Editor {
         });
 
         let staged_marker = self.staged_marker();
+        let file_marker = match viewport.file_side {
+            Some(DiffSide::Staged) if documents.modified(pane.buffer_id) == Some(false) => {
+                Some(HunkMarker::Staged)
+            }
+            Some(DiffSide::Unstaged) => Some(HunkMarker::Unstaged),
+            _ => None,
+        };
         let mut old = old.rows.into_iter().zip(old.hit_positions);
         let mut current = current.rows.into_iter().zip(current.hit_positions);
         for (offset, row) in rows.into_iter().enumerate() {
@@ -2203,7 +2212,9 @@ impl Editor {
             let (current_line, mut current_hit) = row.current.and_then(|_| current.next()).unzip();
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
-            let marker = if let Some(hunks) = project_hunks {
+            let marker = if file_marker.is_some() && (row.changed || row.indentation.is_some()) {
+                file_marker
+            } else if let Some(hunks) = project_hunks {
                 let raw = row
                     .original
                     .map(|line| (line, true))

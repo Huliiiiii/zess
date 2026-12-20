@@ -158,6 +158,30 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
     let unstaged_row = hit(&frame, "new unstaged line").1;
     let overlap_row = hit(&frame, "reverted line").1;
     assert!(staged_row < unstaged_row && unstaged_row < overlap_row);
+    for (line, body, word) in [
+        (
+            "old staged line",
+            "diff.deleted.staged",
+            "diff.deleted.word.staged",
+        ),
+        (
+            "new staged line",
+            "diff.added.staged",
+            "diff.added.word.staged",
+        ),
+        ("new unstaged line", "diff.added", "diff.added.word"),
+    ] {
+        let (x, y) = hit(&frame, line);
+        assert_eq!(span_at(&frame, x + 1, y).style, word);
+        assert_eq!(span_at(&frame, x + 5, y).style, body);
+        assert_eq!(span_at(&frame, x - 1, y).base_style.as_deref(), Some(body));
+    }
+    assert!(
+        frame.rows[usize::from(overlap_row)]
+            .spans
+            .iter()
+            .any(|span| span.style == "diff.marker.overlap")
+    );
     assert_eq!(
         frame
             .rows
@@ -216,6 +240,16 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
                     && request.rows == [PatchRow(3)..=PatchRow(4)]
         ));
     }
+    let id = zess_protocol::RequestId(11);
+    workbench.submit_git_project_patch(id);
+    workbench.finish_git_command(
+        zess_protocol::RequestId(10),
+        Some(&zess_protocol::CommandOutcome::Applied),
+    );
+    assert!(workbench.active_git_baseline().is_some());
+    workbench.finish_git_command(id, Some(&zess_protocol::CommandOutcome::Applied));
+    assert!(workbench.active_git_baseline().is_none());
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
     mouse(
         &mut workbench,
         &state,

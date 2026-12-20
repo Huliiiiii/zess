@@ -1,6 +1,254 @@
 use super::*;
 
 #[test]
+fn predicting_a_deletion_preserves_the_focused_side_and_open_fold_after_the_receipt() {
+    for (right, succeeds) in [(true, false), (true, true), (false, true)] {
+        let files = ["note.txt"];
+        let (mut workbench, state, before) = open_unstaged_project(&files);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let context = numbered_lines("context", 1..=12);
+        let baseline = format!("{context}removed text\nlast line");
+        let current = format!("{context}last line");
+        publish_project_file(&mut workbench, &state, &read, 7, &baseline, &current);
+        command(&mut workbench, &state, "git.diff.layout.split");
+        let folded = project_frame_with_deletion(&mut workbench, &state, "removed text");
+        mouse(&mut workbench, &state, &folded, MouseKind::Press, "+");
+        let frame = workbench.render(&state, 100, 20).unwrap();
+        let (x, row) = hit(&frame, "removed text");
+        let column = if right { frame.width - 1 } else { x + 3 };
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            workbench
+                .mouse(
+                    &MouseEvent { kind, column, row },
+                    &state,
+                    frame.width,
+                    frame.height,
+                )
+                .unwrap();
+        }
+        let baseline_cursor = |workbench: &Workbench| {
+            let (text, _) = workbench.active_git_baseline().unwrap();
+            text.view(BASELINE_VIEW).cursor()
+        };
+        let cursor = baseline_cursor(&workbench);
+        assert_eq!(cursor.0, 12);
+        let check_frame = |workbench: &mut Workbench| {
+            workbench.poll_syntax();
+            let frame = workbench.render(&state, 100, 20).unwrap();
+            assert_eq!(hit(&frame, "removed text").1, row);
+            hit(&frame, "context 04");
+            assert_eq!(baseline_cursor(workbench), cursor);
+            span_at(&frame, x, row).style == "diff.deleted.staged"
+        };
+        command(&mut workbench, &state, "git.diff.stage-hunk");
+        let [
+            DocumentRequest::Stage {
+                buffer_id,
+                sequence,
+                version,
+                ..
+            },
+        ] = workbench.documents.requests()[..]
+        else {
+            panic!("the focused deletion should produce one stage request");
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !check_frame(&mut workbench) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        if succeeds {
+            let written = index_snapshot("note.txt", "written", &current);
+            workbench
+                .apply_document(
+                    DocumentEvent::Staged {
+                        buffer_id,
+                        sequence,
+                        version,
+                        index: written.index,
+                        text: written.text,
+                        git_worktree: Ok(git_stage_update(
+                            git_worktree_snapshot(&state, &files, &files, &[]),
+                            Some(&before),
+                        )),
+                    },
+                    &state,
+                )
+                .unwrap();
+            let [staged] = comparison_reads(&workbench).try_into().unwrap();
+            publish_project_file(&mut workbench, &state, &staged, 9, &baseline, &current);
+            while project_pane(&workbench).buffer_id != 9 {
+                assert!(check_frame(&mut workbench));
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        } else {
+            workbench
+                .apply_document(
+                    DocumentEvent::Failed {
+                        buffer_id,
+                        sequence,
+                        error: zess_error::ErrorReport::message("index changed"),
+                    },
+                    &state,
+                )
+                .unwrap();
+        }
+        assert_eq!(check_frame(&mut workbench), succeeds);
+        workbench.key("j", &state, 100).unwrap();
+        assert_eq!(workbench.active_git_baseline().is_none(), right);
+    }
+}
+
+#[test]
+fn changing_sides_keeps_the_open_fold_and_cursor_until_the_new_document_is_ready() {
+    let (mut workbench, state) = open_project_diff_for(&["review.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let context = numbered_lines("context", 1..=18);
+    let baseline = format!("old opening\n{context}old closing");
+    let current = format!("new opening\n{context}new closing");
+    publish_project_file(&mut workbench, &state, &read, 7, &baseline, &current);
+    project_frame_with_deletion(&mut workbench, &state, "old opening");
+    command(&mut workbench, &state, "focus-right");
+    for key in ["z", "j", "z", "o"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let frame = workbench.render(&state, 100, 30).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "new closing",
+    );
+    let before = workbench.render(&state, 100, 30).unwrap();
+    let row = hit(&before, "new closing").1;
+    let context_row = hit(&before, "context 14").1;
+    assert!(workbench.git_cursor_hunk(&state).is_some());
+    let check_frame = |workbench: &mut Workbench| {
+        workbench.poll_git_comparison();
+        let frame = workbench.render(&state, 100, 30).unwrap();
+        assert_eq!(hit(&frame, "new closing").1, row);
+        assert_eq!(hit(&frame, "context 14").1, context_row);
+        assert_eq!(frame.cursor.unwrap().1, row);
+    };
+    for (side, buffer) in [(DiffSide::Staged, 8), (DiffSide::Unstaged, 7)] {
+        let generation = sidebar_generation(&workbench);
+        publish_sidebar(
+            &mut workbench,
+            &state,
+            read.0,
+            generation,
+            side,
+            &["review.txt"],
+        );
+        let [next] = comparison_reads(&workbench).try_into().unwrap();
+        assert_eq!(next.2, side);
+        check_frame(&mut workbench);
+        if side == DiffSide::Staged {
+            publish_comparison(
+                &mut workbench,
+                &state,
+                &next,
+                buffer,
+                GitComparison::Staged {
+                    target: next.3.clone(),
+                    baseline: baseline.clone(),
+                    patch_revision: None,
+                    hunks: Vec::new(),
+                },
+            );
+            workbench.documents.requests();
+            check_frame(&mut workbench);
+            assert!(workbench.git_cursor_hunk(&state).is_none());
+            publish_project_snapshot(&mut workbench, &state, buffer, side, &current);
+        } else {
+            assert!(workbench.retire_unused_git_documents(&state).is_empty());
+            publish_comparison(
+                &mut workbench,
+                &state,
+                &next,
+                buffer,
+                GitComparison::Unstaged {
+                    target: next.3.clone(),
+                    baseline: index_snapshot("review.txt", &"a".repeat(40), &baseline),
+                },
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            check_frame(&mut workbench);
+            if project_pane(&workbench).buffer_id == buffer {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(workbench.documents.position(buffer, 1).unwrap().0, 19);
+    }
+    assert!(matches!(
+        workbench.retire_unused_git_documents(&state).as_slice(),
+        [Effect::Command(CommandAction::ClosePageDocument {
+            buffer_id: 8,
+            force: false
+        })]
+    ));
+}
+
+#[test]
+fn refreshing_the_index_keeps_the_previous_snapshot_until_the_replacement_loads() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["note.txt"],
+    );
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &first, 8, "base\n", "first index\n");
+    workbench.invalidate_git_sidebar_comparison(None);
+    workbench.refresh_open_git_project(&state);
+    let [next] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &next,
+        9,
+        GitComparison::Staged {
+            target: next.3.clone(),
+            baseline: "base\n".into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+    );
+    workbench.documents.requests();
+    assert!(workbench.retire_unused_git_documents(&state).is_empty());
+    workbench.poll_git_comparison();
+    let waiting = workbench.render(&state, 100, 12).unwrap();
+    let row = hit(&waiting, "first index").1;
+    publish_project_snapshot(&mut workbench, &state, 9, DiffSide::Staged, "next index\n");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_git_comparison();
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        if project_pane(&workbench).buffer_id == 9 {
+            assert_eq!(hit(&frame, "next index").1, row);
+            break;
+        }
+        assert_eq!(hit(&frame, "first index").1, row);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
 fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_finishes() {
     use crate::workbench::git::CursorHunk;
 
@@ -140,4 +388,159 @@ fn the_gutter_keeps_its_marks_until_the_read_after_an_invalidation_finishes() {
         [DocumentRequest::Stage { buffer_id, request, .. }]
             if (*buffer_id, &request.index) == (pane.buffer_id, &fresh_baseline.index)
     ));
+}
+
+#[test]
+fn staging_the_remaining_replacement_externally_preserves_the_post_stage_cursor() {
+    let files = ["alpha.txt"];
+    let (mut workbench, state, before) = open_unstaged_project(&files);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let context = numbered_lines("common", 1..=10);
+    let baseline = format!("header\nremoved one\nremoved two\n{context}old one\nold two\n");
+    let index = format!("header\n{context}old one\nold two\n");
+    let current = format!("header\n{context}new one\nnew two\n");
+    publish_project_file(&mut workbench, &state, &read, 7, &baseline, &current);
+    command(&mut workbench, &state, "git.diff.layout.split");
+    project_frame_with_deletion(&mut workbench, &state, "removed one");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    workbench.key("j", &state, 100).unwrap();
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            sequence,
+            version,
+            ..
+        },
+    ] = workbench.documents.requests()[..]
+    else {
+        panic!("the selected deletion should produce one stage request");
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_syntax();
+        let frame = workbench.render(&state, 100, 20).unwrap();
+        let (x, y) = hit(&frame, "removed one");
+        if span_at(&frame, x + 1, y).style == "diff.deleted.staged" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let written = index_snapshot("alpha.txt", "written", &index);
+    workbench
+        .apply_document(
+            DocumentEvent::Staged {
+                buffer_id,
+                sequence,
+                version,
+                index: written.index,
+                text: written.text,
+                git_worktree: Ok(git_stage_update(
+                    git_worktree_snapshot(&state, &files, &files, &files),
+                    Some(&before),
+                )),
+            },
+            &state,
+        )
+        .unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(staged.2, DiffSide::Staged);
+    publish_project_file(&mut workbench, &state, &staged, 9, &baseline, &index);
+    loop {
+        workbench.poll_syntax();
+        let frame = workbench.render(&state, 100, 20).unwrap();
+        if workbench.documents.position(7, 1) == Some((11, 0))
+            && workbench.active_git_baseline().is_none()
+        {
+            assert_eq!(frame.cursor.unwrap().1, hit(&frame, "new one").1);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let lines = workbench.publish_git_worktree(
+        &state.workspace_root,
+        7,
+        "alpha.txt",
+        &index_snapshot("alpha.txt", "external", &current),
+    );
+    lines.set_changes(workbench.documents.text(7).unwrap(), Vec::new());
+    workbench.poll_git_comparison();
+    let generation = sidebar_generation(&workbench);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        read.0,
+        generation,
+        git_worktree_snapshot(&state, &files, &files, &[]),
+        &files,
+    );
+    let [next] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &next, 10, &baseline, &current);
+    while project_pane(&workbench).buffer_id != 10 {
+        workbench.poll_syntax();
+        workbench.render(&state, 100, 20).unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(workbench.active_git_baseline().is_none());
+    assert_eq!(workbench.documents.position(10, 1), Some((11, 0)));
+}
+
+#[test]
+fn staging_the_first_line_externally_preserves_the_cursor_and_vertical_column() {
+    let files = ["alpha.txt"];
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let baseline = "before\ncontext\nold ending\n";
+    let index = "before\ncontext\nnew ending\n";
+    let current = "new\ncontext\nnew ending\n";
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(&state, &files, &files, &files),
+        &[],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &read, 7, index, current);
+    workbench.render(&state, 100, 20).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &staged, 9, baseline, index);
+    command(&mut workbench, &state, "git.diff.layout.split");
+    project_frame_with_deletion(&mut workbench, &state, "old ending");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    for key in ["j", "l", "l", "l", "l", "l", "k"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(workbench.documents.position(7, 1), Some((0, 3)));
+
+    let generation = sidebar_generation(&workbench);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(&state, &files, &files, &[]),
+        &files,
+    );
+    let [next] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &next, 10, baseline, current);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while project_pane(&workbench).buffer_id != 10 {
+        workbench.poll_syntax();
+        workbench.render(&state, 100, 20).unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(workbench.documents.position(10, 1), Some((0, 3)));
+    workbench.key("j", &state, 100).unwrap();
+    assert_eq!(workbench.documents.position(10, 1), Some((1, 5)));
 }

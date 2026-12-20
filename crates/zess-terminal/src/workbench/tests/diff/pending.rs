@@ -1,4 +1,402 @@
+use std::time::{Duration, Instant};
+
+use zess_protocol::{CommandOutcome, RequestId};
+
 use super::*;
+
+fn register_file_commands(workbench: &mut Workbench) {
+    let mut registry = Registry::<()>::default();
+    registry.buffer_command("git.sidebar.stage", "Stage", "git-sidebar", "stage");
+    registry.buffer_command("git.sidebar.unstage", "Unstage", "git-sidebar", "unstage");
+    workbench.set_catalog(registry.binding_catalog());
+}
+
+fn wait_for_prediction(workbench: &mut Workbench, buffer: u64) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while workbench.documents.optimistic_index(buffer).is_none() {
+        assert!(Instant::now() < deadline, "expected an index prediction");
+        workbench.poll_syntax();
+        std::thread::yield_now();
+    }
+}
+
+fn file_command(workbench: &Workbench, name: &str) -> CommandAction {
+    CommandAction::Invoke {
+        target: workbench
+            .git
+            .as_ref()
+            .unwrap()
+            .pages
+            .command_target(None)
+            .unwrap(),
+        name: name.into(),
+        argument: Value::Null,
+    }
+}
+
+fn sidebar_row(frame: &Frame) -> String {
+    let (_, row) = hit(frame, "alpha.txt");
+    frame.rows[usize::from(row)]
+        .spans
+        .iter()
+        .map(|span| span.text.as_str())
+        .collect()
+}
+
+fn check_sidebar(frame: &Frame, status: &str) {
+    let row = sidebar_row(frame);
+    assert!(row.contains(&format!("{status} alpha.txt")), "{row:?}");
+}
+
+#[test]
+fn an_edit_conflict_releases_the_queued_document_stage() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 7, "old\n", "new\n");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let pane = workbench.active_pane().unwrap();
+    workbench
+        .documents
+        .paste(7, pane.view_id, "local ")
+        .unwrap();
+    let [DocumentRequest::Edit { sequence, .. }] = workbench.documents.requests()[..] else {
+        panic!("the local edit should precede staging");
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while workbench.git_cursor_hunk(&state).is_none() {
+        assert!(Instant::now() < deadline);
+        workbench.poll_git_comparison();
+        std::thread::yield_now();
+    }
+    command(&mut workbench, &state, "diff.apply-selection");
+    wait_for_prediction(&mut workbench, 7);
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), "MM");
+
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 7,
+                version: 3,
+                text: "remote\n".into(),
+                modified: true,
+                language: None,
+                path: None,
+                readonly: false,
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    workbench
+        .apply_document(
+            DocumentEvent::Applied {
+                buffer_id: 7,
+                sequence,
+                version: 2,
+                modified: true,
+            },
+            &state,
+        )
+        .unwrap();
+    workbench.documents.resolve(7, false).unwrap();
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), " M");
+    assert!(
+        workbench
+            .git
+            .as_ref()
+            .unwrap()
+            .pages
+            .git_sidebar_selection_has_changes(DiffSide::Unstaged)
+    );
+}
+
+#[test]
+fn whole_file_staging_keeps_its_markers_until_the_inventory_catches_up() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 7, "old\n", "new\n");
+    register_file_commands(&mut workbench);
+    let stage_file = file_command(&workbench, "git.sidebar.stage");
+    let check_staged = |workbench: &mut Workbench| {
+        let frame = workbench.render(&state, 100, 18).unwrap();
+        check_sidebar(&frame, "M ");
+        let (_, row) = hit(&frame, "new");
+        assert!(
+            frame.rows[usize::from(row)]
+                .spans
+                .iter()
+                .any(|span| span.style == "added.marker.staged")
+        );
+    };
+    workbench
+        .begin_git_command(RequestId(1), &stage_file)
+        .unwrap();
+    check_staged(&mut workbench);
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let position = workbench.documents.position(7, 1).unwrap();
+    let error = workbench
+        .native(
+            "git.diff.unstage-hunk",
+            Value::Null,
+            &state,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "wait for Git to finish updating this file"
+    );
+    assert_eq!(workbench.documents.position(7, 1).unwrap(), position);
+    command(&mut workbench, &state, "git.sidebar.focus");
+    assert!(
+        workbench
+            .begin_git_command(RequestId(2), &stage_file)
+            .is_err()
+    );
+    assert!(
+        !workbench
+            .git
+            .as_ref()
+            .unwrap()
+            .pages
+            .git_sidebar_selection_has_changes(DiffSide::Staged)
+    );
+    let files = &["alpha.txt"];
+    let earlier = git_worktree_snapshot(&state, files, &[], files);
+    let staged = git_worktree_snapshot(&state, files, files, &[]);
+    let receipt = CommandOutcome::GitUpdated { scan: staged.scan };
+    workbench.finish_git_command(RequestId(1), Some(&receipt));
+    check_staged(&mut workbench);
+
+    let generation = sidebar_generation(&workbench);
+    publish_project_sidebar(&mut workbench, &state, read.0, generation, earlier, &[]);
+    check_staged(&mut workbench);
+    assert!(
+        workbench
+            .begin_git_command(RequestId(2), &stage_file)
+            .is_err()
+    );
+    publish_project_sidebar(&mut workbench, &state, read.0, generation, staged, &[]);
+    check_staged(&mut workbench);
+    let unstage = file_command(&workbench, "git.sidebar.unstage");
+    workbench.begin_git_command(RequestId(3), &unstage).unwrap();
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), " M");
+    workbench.finish_git_command(RequestId(1), Some(&receipt));
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), " M");
+    workbench.finish_git_command(
+        RequestId(3),
+        Some(&CommandOutcome::Failed {
+            error: zess_error::ErrorReport::message("index changed"),
+        }),
+    );
+    check_staged(&mut workbench);
+}
+
+#[test]
+fn a_comparison_update_before_the_write_cannot_confirm_it() {
+    let (mut workbench, state) = browser();
+    let (subscription_id, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = &["alpha.txt"];
+    let publish = |workbench: &mut Workbench, snapshot| {
+        publish_project_sidebar(
+            workbench,
+            &state,
+            subscription_id,
+            generation,
+            snapshot,
+            &[],
+        );
+    };
+    publish(
+        &mut workbench,
+        git_worktree_snapshot(&state, files, &[], files),
+    );
+    register_file_commands(&mut workbench);
+    let action = file_command(&workbench, "git.sidebar.stage");
+    workbench.begin_git_command(RequestId(1), &action).unwrap();
+
+    let missing = git_worktree_snapshot(&state, files, &[], files);
+    let earlier = git_worktree_snapshot(&state, files, &[], files);
+    let staged = git_worktree_snapshot(&state, files, files, &[]);
+    let mut delta = earlier.delta_from(&missing).unwrap();
+    delta.changed_comparisons.push("alpha.txt".into());
+    workbench
+        .apply_resource(
+            ResourceUpdate {
+                subscription_id,
+                generation,
+                kind: ResourceUpdateKind::Page,
+                document_scoped: false,
+                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                metadata: None,
+                patch_revision: None,
+                document: None,
+                output: PluginOutput {
+                    git_worktree: Some(zess_git::GitWorktreeUpdate::Delta(delta)),
+                    ..Default::default()
+                },
+            },
+            &state,
+        )
+        .unwrap();
+    workbench.finish_git_command(
+        RequestId(1),
+        Some(&CommandOutcome::GitUpdated { scan: staged.scan }),
+    );
+    publish(&mut workbench, earlier);
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), "M ");
+    assert!(workbench.begin_git_command(RequestId(2), &action).is_err());
+    publish(&mut workbench, staged);
+    assert!(
+        workbench
+            .git
+            .as_ref()
+            .unwrap()
+            .pages
+            .git_sidebar_selection_has_changes(DiffSide::Staged)
+    );
+}
+
+#[test]
+fn whole_file_writes_keep_both_markers_when_the_worktree_may_match_head() {
+    let files = &["alpha.txt"];
+    for name in ["git.sidebar.stage", "git.sidebar.unstage"] {
+        let (mut workbench, state) = browser();
+        let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+        let mixed = git_worktree_snapshot(&state, files, files, files);
+        publish_project_sidebar(&mut workbench, &state, subscription, generation, mixed, &[]);
+        register_file_commands(&mut workbench);
+        let action = file_command(&workbench, name);
+        workbench.begin_git_command(RequestId(1), &action).unwrap();
+        check_sidebar(&workbench.render(&state, 100, 18).unwrap(), "MM");
+        assert!(workbench.begin_git_command(RequestId(2), &action).is_err());
+
+        let clean = git_worktree_snapshot(&state, &[], &[], &[]);
+        let receipt = CommandOutcome::GitUpdated { scan: clean.scan };
+        publish_project_sidebar(&mut workbench, &state, subscription, generation, clean, &[]);
+        workbench.finish_git_command(RequestId(1), Some(&receipt));
+        assert!(!workbench.pages.git_path_pending("alpha.txt"));
+    }
+}
+
+#[test]
+fn unstaging_a_rename_or_copy_keeps_the_original_status_until_git_resolves_the_paths() {
+    use zess_git::{TrackedChange, WorktreeEntryStatus};
+
+    let files = &["alpha.txt"];
+    for index in [TrackedChange::Renamed, TrackedChange::Copied] {
+        let (mut workbench, state) = browser();
+        let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+        let mut staged = git_worktree_snapshot(&state, files, files, &[]);
+        staged.entries[0].original_path = Some("old".into());
+        staged.entries[0].status = WorktreeEntryStatus::Tracked {
+            index,
+            worktree: TrackedChange::Unmodified,
+        };
+        publish_project_sidebar(
+            &mut workbench,
+            &state,
+            subscription,
+            generation,
+            staged,
+            &[],
+        );
+        register_file_commands(&mut workbench);
+        let action = file_command(&workbench, "git.sidebar.unstage");
+        let before = sidebar_row(&workbench.render(&state, 140, 18).unwrap());
+        workbench.begin_git_command(RequestId(1), &action).unwrap();
+        assert_eq!(
+            sidebar_row(&workbench.render(&state, 140, 18).unwrap()),
+            before
+        );
+        assert!(workbench.pages.pending_git_file_side("alpha.txt").is_none());
+        assert!(workbench.begin_git_command(RequestId(2), &action).is_err());
+    }
+}
+
+#[test]
+fn staging_a_recreated_path_keeps_its_deletion_and_untracked_status() {
+    use zess_git::{TrackedChange, WorktreeEntryStatus};
+
+    let (mut workbench, state) = browser();
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let mut snapshot = git_worktree_snapshot(&state, &["alpha.txt", "alpha.txt"], &[], &[]);
+    snapshot.entries[0].status = WorktreeEntryStatus::Tracked {
+        index: TrackedChange::Deleted,
+        worktree: TrackedChange::Unmodified,
+    };
+    snapshot.entries[1].status = WorktreeEntryStatus::Untracked;
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        snapshot,
+        &[],
+    );
+    register_file_commands(&mut workbench);
+    let action = file_command(&workbench, "git.sidebar.stage");
+    let before = workbench.render(&state, 100, 18).unwrap();
+    let rows = before.rows.iter().map(|row| {
+        row.spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>()
+    });
+    assert_eq!(rows.filter(|row| row.contains("D? alpha.txt")).count(), 1);
+    workbench.begin_git_command(RequestId(1), &action).unwrap();
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), "D?");
+    assert!(workbench.pages.pending_git_file_side("alpha.txt").is_none());
+    assert!(workbench.begin_git_command(RequestId(2), &action).is_err());
+}
+
+#[test]
+fn staging_one_of_two_hunks_shows_both_sides_until_rejected() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "first\ncontext\nsecond\n",
+        "new first\ncontext\nnew second\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "first");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let [
+        DocumentRequest::Stage {
+            buffer_id,
+            sequence,
+            ..
+        },
+    ] = workbench.documents.requests()[..]
+    else {
+        panic!("the active hunk should queue one document stage");
+    };
+    wait_for_prediction(&mut workbench, buffer_id);
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), "MM");
+    workbench
+        .apply_document(
+            DocumentEvent::Failed {
+                buffer_id,
+                sequence,
+                error: zess_error::ErrorReport::message("index changed"),
+            },
+            &state,
+        )
+        .unwrap();
+    check_sidebar(&workbench.render(&state, 100, 18).unwrap(), " M");
+    assert!(
+        workbench
+            .git
+            .as_ref()
+            .unwrap()
+            .pages
+            .git_sidebar_selection_has_changes(DiffSide::Unstaged)
+    );
+}
 
 #[test]
 fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
@@ -47,6 +445,9 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
             assert_eq!(positions(&frame), original);
             assert!(has_marker(&frame, "new second", "added.marker"));
             if has_marker(&frame, "new first", "added.marker.staged") {
+                let (x, y) = hit(&frame, "new first");
+                assert_eq!(span_at(&frame, x + 1, y).style, "diff.added.word.staged");
+                assert_eq!(span_at(&frame, x + 5, y).style, "diff.added.staged");
                 break;
             }
             assert!(has_marker(&frame, "new first", "added.marker"));
@@ -101,7 +502,7 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
 
 #[test]
 fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
-    for succeeds in [false, true] {
+    for (succeeds, moved, expected_row) in [(false, false, 0), (true, false, 2), (true, true, 0)] {
         let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
         let [read] = comparison_reads(&workbench).try_into().unwrap();
         publish_project_file(
@@ -112,7 +513,7 @@ fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
             "first\ncontext\nsecond\n",
             "new first\ncontext\nnew second\n",
         );
-        project_frame_with_deletion(&mut workbench, &state, "first");
+        let frame = project_frame_with_deletion(&mut workbench, &state, "first");
         command(&mut workbench, &state, "git.sidebar.focus-editor");
         command(&mut workbench, &state, "git.diff.stage-hunk");
         let [
@@ -127,6 +528,11 @@ fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
             panic!("expected a stage request")
         };
         assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
+
+        if moved {
+            mouse(&mut workbench, &state, &frame, MouseKind::Press, "first");
+            assert!(workbench.active_git_baseline().is_some());
+        }
 
         let receipt = if succeeds {
             let written = index_snapshot("alpha.txt", "written", "new first\ncontext\nsecond\n");
@@ -149,9 +555,6 @@ fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
             }
         };
         workbench.apply_document(receipt, &state).unwrap();
-        assert_eq!(
-            workbench.documents.position(7, 1).unwrap().0,
-            if succeeds { 2 } else { 0 }
-        );
+        assert_eq!(workbench.documents.position(7, 1).unwrap().0, expected_row);
     }
 }

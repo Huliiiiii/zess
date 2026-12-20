@@ -471,6 +471,27 @@ fn saving_a_restored_diff_includes_dirty_files_outside_the_prefetch_window() {
 }
 
 #[test]
+fn pasting_into_the_current_file_cancels_a_jump_to_a_loading_hunk() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &first, 7, "old a\n", "new a\n");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    let [next] = comparison_reads(&workbench).try_into().unwrap();
+    workbench.paste("editing", &state).unwrap();
+    show_project_file(&mut workbench, &state, &next, 8, "old b\n", "new b\n");
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+    assert!(
+        workbench
+            .documents
+            .text(7)
+            .unwrap()
+            .text()
+            .contains("editing")
+    );
+}
+
+#[test]
 fn removing_the_top_project_diff_file_keeps_the_active_file_cursor() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
     let [alpha] = comparison_reads(&workbench).try_into().unwrap();
@@ -1333,6 +1354,46 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:z.rs")
     );
+}
+
+#[test]
+fn project_hunk_navigation_visits_deletions_and_insertions_on_their_source_lines() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "header\nremoved\nmiddle\ntail\n",
+        "header\nmiddle\nadded\ntail\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "removed");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+
+    for motion in [HunkMotion::Next, HunkMotion::Previous] {
+        command(&mut workbench, &state, motion.id());
+        let (baseline, _) = workbench.active_git_baseline().unwrap();
+        assert_eq!(
+            baseline
+                .view(crate::pages::live_diff::BASELINE_VIEW)
+                .cursor()
+                .0,
+            1
+        );
+        command(&mut workbench, &state, HunkMotion::Next.id());
+        assert!(workbench.active_git_baseline().is_none());
+        assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+    }
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    assert!(workbench.active_git_baseline().is_none());
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+
+    command(&mut workbench, &state, "move-up");
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 1);
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    assert!(workbench.documents.requests().is_empty());
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
 }
 
 #[test]

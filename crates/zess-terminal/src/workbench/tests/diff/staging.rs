@@ -220,7 +220,7 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
         &state,
         &refreshed,
         9,
-        "base\n",
+        "updated base\n",
         "new index\n",
     );
     assert!(workbench.retire_unused_git_documents(&state).is_empty());
@@ -356,7 +356,7 @@ fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
 }
 
 #[test]
-fn staging_the_last_hunk_of_a_file_skips_staged_files_while_loading_the_next_change() {
+fn staging_the_last_hunk_of_a_file_advances_to_the_next_staged_file() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
         panes: Some(DocumentPanes::new(1, 7)),
@@ -389,6 +389,16 @@ fn staging_the_last_hunk_of_a_file_skips_staged_files_while_loading_the_next_cha
         panic!("expected a stage request")
     };
     let written = index_snapshot("a.txt", "written", "new a\n");
+    let after = git_worktree_snapshot(&state, &files, &["a.txt", "b.txt"], &["c.txt"]);
+    let generation = sidebar_generation(&workbench);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        after.clone(),
+        &["a.txt"],
+    );
     workbench
         .apply_document(
             DocumentEvent::Staged {
@@ -397,10 +407,7 @@ fn staging_the_last_hunk_of_a_file_skips_staged_files_while_loading_the_next_cha
                 version,
                 index: written.index,
                 text: written.text,
-                git_worktree: Ok(git_stage_update(
-                    git_worktree_snapshot(&state, &files, &["a.txt", "b.txt"], &["c.txt"]),
-                    Some(&before),
-                )),
+                git_worktree: Ok(git_stage_update(after, Some(&before))),
             },
             &state,
         )
@@ -409,20 +416,18 @@ fn staging_the_last_hunk_of_a_file_skips_staged_files_while_loading_the_next_cha
     let frame = workbench.render(&state, 100, 12).unwrap();
     assert!(hit(&frame, "old a").1 < hit(&frame, "new a").1);
     let reads = comparison_reads(&workbench);
-    let last = reads.iter().find(|read| read.3.path == "c.txt").unwrap();
-    assert_eq!(
-        (last.2, last.3.path.as_str()),
-        (DiffSide::Unstaged, "c.txt")
-    );
+    let next = reads.iter().find(|read| read.3.path == "b.txt").unwrap();
+    assert_eq!(next.2, DiffSide::Staged);
     publish_project_file(
         &mut workbench,
         &state,
-        last,
+        next,
         9,
-        "heading\nold c\n",
-        "heading\nnew c\n",
+        "heading\nold b\n",
+        "heading\nnew b\n",
     );
-    project_frame_with_deletion(&mut workbench, &state, "old c");
+    let moved = project_frame_with_deletion_at_height(&mut workbench, &state, "old b", 12);
+    assert_eq!(hit(&moved, "new a").1, hit(&frame, "new a").1);
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
     assert_eq!(workbench.documents.position(9, 1).unwrap().0, 1);
 }
@@ -493,8 +498,17 @@ fn staging_the_active_file_preserves_its_caret_and_the_other_comparisons() {
         "alpha new\nsecond alpha line\n",
     );
 
-    let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "alpha old", 20);
-    assert!(hit(&frame, "second alpha line").1 < hit(&frame, "beta new").1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_git_comparison();
+        let frame = workbench.render(&state, 100, 20).unwrap();
+        assert!(hit(&frame, "second alpha line").1 < hit(&frame, "beta new").1);
+        if project_pane(&workbench).buffer_id == 9 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
     assert_eq!(workbench.documents.position(9, 1).unwrap().0, 1);
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
@@ -1078,6 +1092,8 @@ fn unstaging_a_preview_selection_moves_to_the_previous_hunk_after_success() {
     assert_eq!(workbench.pages.mode(), Some(zess_plugin::ModeId::NORMAL));
     let frame = workbench.render(&state, 100, 18).unwrap();
     assert_eq!(selected(&frame), ["one"]);
+    let (x, y) = hit(&frame, "one");
+    assert_eq!(span_at(&frame, x + 1, y).style, "diff.added.staged");
 }
 
 #[test]

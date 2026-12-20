@@ -711,6 +711,11 @@ impl Pages {
     pub(crate) fn preview_patch_scope(&self) -> Option<&'static str> {
         let page = self.stack.last()?;
         page.subscription.as_ref()?.patch_revision?;
+        if let Some(path) = self.primary_item().and_then(|id| id.strip_prefix("file:"))
+            && self.git_path_pending(path)
+        {
+            return None;
+        }
         page.previews.patch_scope()
     }
 
@@ -732,6 +737,16 @@ impl Pages {
         let Some(pane) = self.live_document() else {
             return Ok(false);
         };
+        if matches!(
+            name,
+            "diff.apply-selection" | "git.diff.stage-hunk" | "git.diff.restore-hunk"
+        ) && let Some(path) = self.primary_item().and_then(|id| id.strip_prefix("file:"))
+        {
+            anyhow::ensure!(
+                !self.git_path_pending(path),
+                "wait for Git to finish updating this file"
+            );
+        }
         let page = self.stack.last_mut().unwrap();
         let editor = page.live_diff.as_mut().unwrap();
         match name {

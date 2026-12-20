@@ -35,6 +35,7 @@ pub(crate) struct OptimisticIndex {
     pub(crate) head: Option<Arc<String>>,
     pub(crate) text: Arc<String>,
     pub(crate) staged: Vec<LineChange>,
+    pub(crate) has_unstaged: bool,
     pub(crate) lines: ComparisonLines,
 }
 
@@ -67,6 +68,7 @@ enum Action {
         history_revision: usize,
     },
     Stage {
+        path: String,
         request: DocumentStage,
         version: u64,
         prediction: StagePrediction,
@@ -575,13 +577,28 @@ impl Documents {
         let Some(event) = self.stream.receive(event) else {
             return DocumentUpdate::default();
         };
-        match self.apply_event(event) {
+        let buffer = match &event {
+            DocumentEvent::Snapshot(snapshot) => snapshot.buffer_id,
+            DocumentEvent::Applied { buffer_id, .. }
+            | DocumentEvent::Saved { buffer_id, .. }
+            | DocumentEvent::Staged { buffer_id, .. }
+            | DocumentEvent::Conflict { buffer_id, .. }
+            | DocumentEvent::Failed { buffer_id, .. } => *buffer_id,
+            DocumentEvent::Chunk { .. } => unreachable!("DocumentStream assembles chunked events"),
+        };
+        let staging = self.is_staging(buffer);
+        let mut update = match self.apply_event(event) {
             Ok(update) => update,
             Err(error) => DocumentUpdate {
                 error: Some(zess_error::ErrorReport::capture(&error)),
                 ..DocumentUpdate::default()
             },
+        };
+        // An earlier edit's receipt can surface a conflicting snapshot and cancel a queued stage.
+        if staging && update.staged.is_none() && !self.is_staging(buffer) {
+            update.stage_failed = Some(buffer);
         }
+        update
     }
 
     fn receive_snapshot(&mut self, snapshot: DocumentSnapshot) -> Result<Option<String>> {
@@ -640,9 +657,6 @@ impl Documents {
                     .insert(buffer_id, SubscriptionRead::Queued);
             }
             Action::Stage { .. } | Action::Save { .. } => {
-                if matches!(action, Action::Stage { .. }) {
-                    update.stage_failed = Some(buffer_id);
-                }
                 doc.pending.pop_front();
                 if let Some(snapshot) = doc.observed.take()
                     && doc.observe(snapshot)?
@@ -783,9 +797,6 @@ impl Documents {
                 };
                 if doc.sent_action(sequence).is_none() {
                     return Ok(update);
-                }
-                if doc.is_staging() {
-                    update.stage_failed = Some(buffer_id);
                 }
                 doc.reset_dispatch();
                 doc.observed = None;
@@ -1132,6 +1143,7 @@ impl Documents {
     pub(super) fn stage(
         &mut self,
         pane: DocumentPane,
+        path: &str,
         request: DocumentStage,
         baseline: String,
     ) -> Result<()> {
@@ -1152,6 +1164,7 @@ impl Documents {
         );
         doc.queue_recorded_steps();
         doc.queue(Action::Stage {
+            path: path.into(),
             request,
             version: doc.text.version(),
             prediction: StagePrediction::Queued {
@@ -1165,7 +1178,32 @@ impl Documents {
     }
 
     pub(crate) fn is_staging(&self, buffer: u64) -> bool {
-        self.copies.get(&buffer).is_some_and(Replica::is_staging)
+        self.copies
+            .get(&buffer)
+            .is_some_and(|doc| matches!(doc.recovery, Recovery::Ready) && doc.is_staging())
+    }
+
+    pub(crate) fn pending_stages(
+        &self,
+    ) -> impl Iterator<Item = (u64, &str, Option<&OptimisticIndex>)> {
+        self.copies.iter().filter_map(|(&buffer, doc)| {
+            if !matches!(doc.recovery, Recovery::Ready) {
+                return None;
+            }
+            doc.pending.iter().find_map(|pending| {
+                let Action::Stage {
+                    path, prediction, ..
+                } = &pending.action
+                else {
+                    return None;
+                };
+                let index = match prediction {
+                    StagePrediction::Ready(index) => Some(index.as_ref()),
+                    _ => None,
+                };
+                Some((buffer, path.as_str(), index))
+            })
+        })
     }
 
     pub(crate) fn optimistic_index(&self, buffer: u64) -> Option<&Rc<OptimisticIndex>> {
@@ -1221,6 +1259,7 @@ impl Documents {
             };
             match prediction {
                 StagePrediction::Queued { baseline, contents } => {
+                    changed = true;
                     let baseline = std::mem::take(baseline);
                     let contents = std::mem::take(contents);
                     let selection = request.lines.clone();
@@ -1244,6 +1283,7 @@ impl Documents {
                 StagePrediction::Running(receiver) => match receiver.try_recv() {
                     Ok(result) => {
                         let lines = ComparisonLines::default();
+                        let has_unstaged = !result.unstaged.is_empty();
                         if *version == doc.text.version() {
                             lines.set_changes(&doc.text, result.unstaged);
                         }
@@ -1254,6 +1294,7 @@ impl Documents {
                             head: result.head.map(Arc::new),
                             text: Arc::new(result.text),
                             staged: result.staged,
+                            has_unstaged,
                             lines,
                         }));
                         changed = true;

@@ -2,7 +2,6 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
-    task::Poll,
     time::Instant,
 };
 
@@ -99,14 +98,20 @@ struct PendingSymbolJump {
     revision: u64,
 }
 
+enum HunkJumpKind {
+    Motion { sidebar: bool },
+    AwaitingPatch(PatchSource),
+    AppliedPatch,
+}
+
 struct HunkJump {
+    kind: HunkJumpKind,
     motion: HunkMotion,
-    patch: Option<DiffSide>,
     file: usize,
     baseline: bool,
-    from_cursor: bool,
+    cursor: Option<(SectionSource, usize)>,
     remaining: usize,
-    destination: Option<(usize, usize)>,
+    destination: Option<(usize, zess_git::LineChange)>,
 }
 
 #[derive(Clone, Copy)]
@@ -334,6 +339,7 @@ pub(super) struct ProjectDiff {
     files: Rc<[ProjectFile]>,
     explicit_comparison: Option<(String, DiffSide)>,
     editors: HashMap<ComparisonKey, DiffEditor>,
+    retained: HashMap<String, DiffEditor>,
     combined: HashMap<String, CombinedSection>,
     saved_sections: BTreeMap<String, workspace_view::SectionPosition>,
     saved_documents: BTreeMap<u64, workspace_view::DocumentViewState>,
@@ -355,6 +361,15 @@ pub(super) struct ProjectDiff {
 }
 
 impl ProjectDiff {
+    pub(super) fn covers_staged_hunks(
+        &self,
+        patch: &zess_protocol::resource::PagePatch,
+    ) -> Option<bool> {
+        self.editors
+            .get(&(DiffSide::Staged, patch.target.clone()))?
+            .covers_staged_hunks(patch)
+    }
+
     pub(super) fn new(
         previous: Option<DocumentPane>,
         view_id: u64,
@@ -370,6 +385,7 @@ impl ProjectDiff {
             files: Rc::clone(&data.files),
             explicit_comparison: None,
             editors: HashMap::new(),
+            retained: HashMap::new(),
             combined: HashMap::new(),
             saved_sections: BTreeMap::new(),
             saved_documents: BTreeMap::new(),
@@ -399,7 +415,6 @@ impl ProjectDiff {
     fn update_editor(&mut self, key: &ComparisonKey, section: &CachedSection) {
         let Ok(document) = &section.content else {
             self.editors.remove(key);
-            self.combined.remove(&key.1.path);
             return;
         };
         let pane = DocumentPane {
@@ -575,11 +590,16 @@ impl ProjectDiff {
         if self.view_id == view {
             return;
         }
-        for editor in self.editors.values_mut().chain(
-            self.combined
-                .values_mut()
-                .map(|section| &mut section.editor),
-        ) {
+        for editor in self
+            .editors
+            .values_mut()
+            .chain(self.retained.values_mut())
+            .chain(
+                self.combined
+                    .values_mut()
+                    .map(|section| &mut section.editor),
+            )
+        {
             documents.move_view(editor.pane.buffer_id, self.view_id, view);
             editor.pane.view_id = view;
         }
@@ -643,7 +663,16 @@ impl ProjectDiff {
             .is_some_and(|path| !self.combined.contains_key(path))
     }
 
+    fn retained(&self, file: usize) -> bool {
+        self.files
+            .get(file)
+            .is_some_and(|file| self.retained.contains_key(&file.path))
+    }
+
     fn editor(&self, file: usize) -> Option<&DiffEditor> {
+        if let Some(editor) = self.retained.get(&self.files.get(file)?.path) {
+            return Some(editor);
+        }
         if let Some(combined) = self
             .combined_path(file)
             .and_then(|path| self.combined.get(path))
@@ -654,6 +683,9 @@ impl ProjectDiff {
     }
 
     fn editor_mut(&mut self, file: usize) -> Option<&mut DiffEditor> {
+        if self.retained(file) {
+            return self.retained.get_mut(&self.files[file].path);
+        }
         if let Some(path) = self.combined_path(file).map(str::to_owned)
             && let Some(combined) = self.combined.get_mut(&path)
         {
@@ -739,7 +771,11 @@ impl ProjectDiff {
                 DiffSide::Unstaged
             });
         }
-        self.active_editor()?.selection_side(documents)
+        let editor = self.active_editor()?;
+        if !editor.is_worktree_deleted() {
+            editor.project_selected_lines(documents).ok()?;
+        }
+        editor.selection_side(documents)
     }
 
     pub(super) fn cursor_hunk(&self, documents: &Documents) -> Option<CursorHunk> {
@@ -762,9 +798,16 @@ impl ProjectDiff {
                 ProjectHunk::Overlap => Some(CursorHunk::Overlap),
             };
         }
-        self.active_editor()?
-            .cursor_hunk_side(documents)
-            .map(CursorHunk::Exact)
+        let editor = self.active_editor()?;
+        let (source, line) = editor.cursor_source_line(documents).ok()?;
+        // Unlike a gutter, Project Diff gives a deletion its own baseline rows.
+        if !editor
+            .project_hunks()
+            .any(|change| source.comparison_ranges(change).0.contains(&line))
+        {
+            return None;
+        }
+        editor.cursor_hunk_side(documents).map(CursorHunk::Exact)
     }
 
     const fn hunk_source(baseline: bool) -> SectionSource {
@@ -1442,6 +1485,15 @@ impl ProjectDiff {
         Ok((content, register.unwrap_or('"')))
     }
 
+    pub(super) fn retain_comparison_documents(&self, in_use: &mut BTreeSet<u64>) {
+        in_use.extend(self.retained.values().map(|editor| editor.pane.buffer_id));
+        in_use.extend(
+            self.combined
+                .values()
+                .map(|section| section.editor.pane.buffer_id),
+        );
+    }
+
     pub(super) fn discard_comparison_documents(&mut self, owns: &BTreeSet<u64>) {
         if self.text_selection.as_ref().is_some_and(|selection| {
             selection
@@ -1456,6 +1508,8 @@ impl ProjectDiff {
         }
         self.combined
             .retain(|_, combined| !owns.contains(&combined.editor.pane.buffer_id));
+        self.retained
+            .retain(|_, editor| !owns.contains(&editor.pane.buffer_id));
         self.editors
             .retain(|_, editor| !owns.contains(&editor.pane.buffer_id));
     }
@@ -1468,11 +1522,18 @@ impl ProjectDiff {
         self.editor_mut(self.active)
     }
 
+    pub(super) fn awaiting_replacement(&self) -> bool {
+        self.retained(self.active)
+            || self.files.get(self.active).is_some_and(|file| {
+                file.unstaged.is_none() && self.combined.contains_key(&file.path)
+            })
+    }
+
     pub(super) fn active_fresh(&self) -> bool {
         let Some(file) = self.files.get(self.active) else {
             return false;
         };
-        if self.needed(self.active).is_some() {
+        if self.retained(self.active) || self.needed(self.active).is_some() {
             return false;
         }
         let unstaged = file.editor(DiffSide::Unstaged, &self.editors);
@@ -1529,6 +1590,62 @@ impl ProjectDiff {
         self.drag = None;
     }
 
+    fn retain_sections(&mut self, files: &[ProjectFile], documents: &Documents) {
+        let by_path: HashMap<_, _> = files
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        self.retained
+            .retain(|path, _| by_path.contains_key(path.as_str()));
+        self.combined
+            .retain(|path, _| by_path.contains_key(path.as_str()));
+        let mut reload = Vec::new();
+        for (index, previous) in self.files.iter().enumerate() {
+            let Some(next) = by_path.get(previous.path.as_str()) else {
+                continue;
+            };
+            if *next == previous
+                || self.retained(index)
+                || self.combined.contains_key(&previous.path)
+            {
+                continue;
+            }
+            let Some(key) = self.key(index) else {
+                continue;
+            };
+            let included = next.target(key.0) == Some(&key.1);
+            let combining = next.staged.is_some()
+                && next.unstaged.is_some()
+                && (previous.staged.is_none() || previous.unstaged.is_none());
+            if (!included || combining)
+                && self
+                    .editors
+                    .get(&key)
+                    .is_some_and(|editor| editor.section_geometry_available(documents))
+                && let Some(editor) = self.editors.remove(&key)
+            {
+                self.retained.insert(previous.path.clone(), editor);
+                if included {
+                    reload.push(key);
+                }
+            }
+        }
+        if !reload.is_empty() {
+            let changes = Rc::clone(&self.changes);
+            let data = changes.borrow();
+            for key in reload {
+                if let Some(section) = data.sections.get(&key) {
+                    self.update_editor(&key, section);
+                }
+            }
+        }
+        self.editors.retain(|(side, target), _| {
+            by_path
+                .get(target.path.as_str())
+                .is_some_and(|file| file.target(*side) == Some(target))
+        });
+    }
+
     fn update_files(
         &mut self,
         files: Rc<[ProjectFile]>,
@@ -1545,19 +1662,22 @@ impl ProjectDiff {
         }
 
         // Applying the patch can reorder the sidebar while the destination is loading.
-        self.hunk_jump = self.hunk_jump.take().and_then(|mut jump| {
-            jump.patch?;
-            let path = &self.files[jump.file].path;
-            jump.file = files.iter().position(|file| file.path == *path)?;
+        let hunk_jump = self.hunk_jump.take().and_then(|mut jump| {
+            let relocate = |index: usize| {
+                let path = &self.files[index].path;
+                files.iter().position(|file| file.path == *path)
+            };
+            jump.file = relocate(jump.file)?;
+            if let Some((file, _)) = &mut jump.destination {
+                *file = relocate(*file)?;
+            }
             Some(jump)
         });
         self.invalidate_selection();
         let previous_active = self.files.get(self.active).map(|file| file.path.clone());
         let previous_top = self.files.get(self.top.file).map(|file| file.path.clone());
-        let previous_key = self.key(self.active);
-        let previous_line = self
-            .active_editor()
-            .and_then(|editor| editor.source_line(documents).ok());
+        let offset = self.cursor_offset(documents);
+        self.retain_sections(&files, documents);
         self.files = files;
         let active = primary
             .and_then(|id| self.find(id))
@@ -1585,21 +1705,15 @@ impl ProjectDiff {
                 self.top_line = None;
                 self.cursor = None;
             }
-            if self.key(active) != previous_key {
-                self.enter_row = previous_line.map(SectionEntry::SourceLine);
+            if let Some(offset) = offset {
+                self.restore_cursor_offset(offset, documents);
             }
         } else {
             let selection = self.text_selection.take();
             self.jump(active);
             self.text_selection = selection;
         }
-        let files = &self.files;
-        self.combined
-            .retain(|path, _| files.iter().any(|file| &file.path == path));
-        let included = |(side, target): &ComparisonKey| {
-            files.iter().any(|file| file.target(*side) == Some(target))
-        };
-        self.editors.retain(|key, _| included(key));
+        self.hunk_jump = hunk_jump;
     }
 
     pub(super) fn has_clean_retained_worktree(&self, documents: &Documents) -> bool {
@@ -1615,7 +1729,6 @@ impl ProjectDiff {
                 .get(self.active)
                 .is_some_and(|file| paths.contains(&file.path))
         }) {
-            self.hunk_jump = self.hunk_jump.take().filter(|jump| jump.patch.is_some());
             self.invalidate_selection();
         }
     }
@@ -1779,7 +1892,7 @@ impl ProjectDiff {
         if matches!(command, OpenAll | CloseAll) {
             let open = matches!(command, OpenAll);
             self.folds_open = open;
-            for editor in self.editors.values_mut() {
+            for editor in self.editors.values_mut().chain(self.retained.values_mut()) {
                 editor.set_section_folds_open(open);
             }
             for combined in self.combined.values_mut() {
@@ -1801,6 +1914,34 @@ impl ProjectDiff {
             self.top_line = None;
         }
         self.cursor = None;
+    }
+
+    fn cursor_offset(&self, documents: &Documents) -> Option<isize> {
+        let height = self.area?.height.saturating_sub(1);
+        if self.enter_row.is_some() || self.cursor? != self.source_cursor(documents)? {
+            return None;
+        }
+        let cursor = self.cursor_position(documents)?;
+        if cursor < self.top {
+            return None;
+        }
+        let mut row = cursor.row;
+        for file in self.top.file..cursor.file {
+            row += self.rows(file, documents);
+            if row >= height + self.top.row {
+                return None;
+            }
+        }
+        let offset = row - self.top.row;
+        (offset < height).then(|| isize::try_from(offset).expect("a terminal row fits an isize"))
+    }
+
+    fn restore_cursor_offset(&mut self, offset: isize, documents: &Documents) {
+        if let Some(cursor) = self.cursor_position(documents) {
+            self.top = self.shifted(cursor, -offset, documents);
+            self.top_line = None;
+            self.cursor = self.source_cursor(documents);
+        }
     }
 
     fn cursor_position(&self, documents: &Documents) -> Option<SectionPosition> {
@@ -1990,6 +2131,9 @@ impl ProjectDiff {
 
     fn enter(&mut self, documents: &mut Documents) -> bool {
         let layout = self.effective_layout();
+        if self.retained(self.active) {
+            return false;
+        }
         if let Some(SectionEntry::SourceLine(line)) = self.enter_row {
             // A retained section still displays the previous document while the
             // remaining side loads. Apply the source line to its replacement.
@@ -2064,105 +2208,103 @@ impl ProjectDiff {
         if self.files.is_empty() {
             return;
         }
-        let mut baseline = false;
         let count = sidebar_count.unwrap_or_else(|| {
-            self.active_editor_mut().map_or(1, |editor| {
-                baseline = editor.active_baseline().is_some();
-                editor.take_hunk_count(documents)
-            })
+            self.active_editor_mut()
+                .map_or(1, |editor| editor.take_hunk_count(documents))
         });
         let file = match motion {
             HunkMotion::First => 0,
             HunkMotion::Last => self.files.len() - 1,
             _ => self.active,
         };
+        let baseline = sidebar_count.is_none()
+            && self
+                .active_editor()
+                .is_some_and(|editor| !editor.follows_current());
+        let cursor = if motion.is_edge() {
+            None
+        } else {
+            self.source_cursor(documents).map(|cursor| cursor.line)
+        };
         self.hunk_jump = Some(HunkJump {
+            kind: HunkJumpKind::Motion {
+                sidebar: sidebar_count.is_some(),
+            },
             motion,
-            patch: None,
             file,
             baseline,
-            from_cursor: !motion.is_edge(),
+            cursor,
             remaining: if motion.is_edge() { 1 } else { count },
             destination: None,
         });
     }
 
-    fn poll_patch_hunk(
-        &self,
-        jump: &HunkJump,
-        side: DiffSide,
-        documents: &Documents,
-    ) -> Poll<Option<usize>> {
-        let file = &self.files[jump.file];
-        if file.target(side).is_none()
-            || self.explicit_side(file).is_some_and(|shown| shown != side)
-        {
-            return Poll::Ready(None);
-        }
-        if self.needed(jump.file).is_some() {
-            return Poll::Pending;
-        }
-        let Some(editor) = self.editor(jump.file) else {
-            return Poll::Ready(None);
+    fn prepare_patch_jump(&mut self, documents: &Documents) {
+        let Some(editor) = self.active_editor() else {
+            return;
         };
-        let staged = file
-            .staged
-            .as_ref()
-            .and_then(|target| self.editors.get(&(DiffSide::Staged, target.clone())));
-        let path = self.combined_path(jump.file);
-        if !editor.section_layout_ready(documents)
-            || path.is_some()
-                && staged.is_some_and(|editor| !editor.section_layout_ready(documents))
-        {
-            return Poll::Pending;
-        }
-        let combined = path.and_then(|path| self.combined.get(path));
-        if side == DiffSide::Staged
-            && (!staged.is_some_and(DiffEditor::has_staged_hunks)
-                || path.is_some() && combined.is_none())
-        {
-            return Poll::Ready(None);
-        }
-        let hunks = combined.map(|section| section.hunks.as_slice());
-        Poll::Ready(editor.patch_hunk_line(documents, side, jump.from_cursor, hunks))
+        let mut jump = HunkJump {
+            kind: HunkJumpKind::AwaitingPatch(if documents.is_staging(editor.pane.buffer_id) {
+                PatchSource::Document(editor.pane.buffer_id)
+            } else {
+                PatchSource::Submitting
+            }),
+            motion: HunkMotion::Next,
+            file: self.active,
+            baseline: false,
+            cursor: editor.patch_selection_end(documents),
+            remaining: 1,
+            destination: None,
+        };
+        // Capture the next visible change before an optimistic index update can reshape the diff.
+        self.find_hunk(&mut jump, documents);
+        self.hunk_jump = (jump.remaining > 0 || jump.destination.is_some()).then_some(jump);
     }
 
-    fn advance_hunk_jump(&mut self, documents: &mut Documents) -> bool {
-        let Some(mut jump) = self.hunk_jump.take() else {
-            return false;
-        };
+    fn hunk_pending(&self, file: usize, documents: &Documents) -> bool {
+        self.needed(file).is_some()
+            || self.retained(file)
+            || self
+                .editor(file)
+                .is_some_and(|editor| !editor.section_layout_ready(documents))
+            || self.combined_path(file).is_some()
+                && self.files[file]
+                    .editor(DiffSide::Staged, &self.editors)
+                    .is_some_and(|editor| !editor.section_layout_ready(documents))
+    }
+
+    fn find_hunk(&self, jump: &mut HunkJump, documents: &Documents) {
         while jump.remaining > 0 {
-            if let Some(side) = jump.patch {
-                let Poll::Ready(line) = self.poll_patch_hunk(&jump, side, documents) else {
-                    self.hunk_jump = Some(jump);
-                    return false;
-                };
-                if let Some(line) = line {
-                    jump.destination = Some((jump.file, line));
-                    break;
-                }
-            } else if self.needed(jump.file).is_some() {
-                self.hunk_jump = Some(jump);
-                return false;
-            } else if let Some(editor) = self.editor(jump.file) {
-                let Some(mut lines) =
-                    editor.hunk_lines(documents, jump.motion, jump.baseline, jump.from_cursor)
-                else {
-                    self.hunk_jump = Some(jump);
-                    return false;
-                };
-                while jump.remaining > 0 {
-                    let line = if jump.motion.forward() {
-                        lines.next()
-                    } else {
-                        lines.next_back()
+            if self.hunk_pending(jump.file, documents) {
+                return;
+            }
+            if let Some(editor) = self.editor(jump.file) {
+                let mut hunks = editor.project_hunks().filter(|change| {
+                    let Some((source, line)) = jump.cursor else {
+                        return true;
                     };
-                    let Some(line) = line else {
+                    let (rows, _) = source.comparison_ranges(change);
+                    if jump.motion.forward() {
+                        rows.start > line
+                    } else {
+                        rows.end <= line
+                    }
+                });
+                while jump.remaining > 0 {
+                    let hunk = if jump.motion.forward() {
+                        hunks.next()
+                    } else {
+                        hunks.next_back()
+                    };
+                    let Some(hunk) = hunk else {
                         break;
                     };
-                    jump.destination = Some((jump.file, line));
+                    jump.destination = Some((jump.file, hunk.clone()));
                     jump.remaining -= 1;
                 }
+            }
+            if jump.remaining == 0 {
+                break;
             }
             let next = if jump.motion.forward() {
                 (jump.file + 1 < self.files.len()).then_some(jump.file + 1)
@@ -2170,29 +2312,64 @@ impl ProjectDiff {
                 jump.file.checked_sub(1)
             };
             let Some(file) = next else {
+                jump.remaining = 0;
                 break;
             };
             jump.file = file;
-            jump.from_cursor = false;
+            jump.cursor = None;
         }
-        let Some((file, line)) = jump.destination else {
+        if let Some((file, _)) = &jump.destination {
+            jump.file = *file;
+        }
+    }
+
+    fn advance_hunk_jump(&mut self, documents: &mut Documents, sidebar: bool) -> bool {
+        let Some(mut jump) = self.hunk_jump.take() else {
             return false;
         };
-        let Some(editor) = self
-            .editor_mut(file)
-            .filter(|editor| editor.section_layout_ready(documents))
-        else {
+        if sidebar != matches!(jump.kind, HunkJumpKind::Motion { sidebar: true }) {
+            return false;
+        }
+        if matches!(jump.kind, HunkJumpKind::AwaitingPatch(_)) {
+            self.hunk_jump = Some(jump);
+            return false;
+        }
+        self.find_hunk(&mut jump, documents);
+        if jump.remaining > 0 || self.hunk_pending(jump.file, documents) {
+            self.hunk_jump = Some(jump);
+            return false;
+        }
+        let Some((file, hunk)) = jump.destination else {
             return false;
         };
-        if jump.patch.is_some() {
-            editor.goto_patch_hunk(documents, line);
+        let split = self.effective_layout() == Layout::Split;
+        let Some(editor) = self.editor_mut(file) else {
+            return false;
+        };
+        let baseline = hunk.modified.is_empty() || jump.baseline && !hunk.original.is_empty();
+        let source = Self::hunk_source(baseline);
+        let (target, _) = source.comparison_ranges(&hunk);
+        if !editor
+            .project_hunks()
+            .any(|change| source.comparison_ranges(change).0 == target)
+        {
+            return false;
+        }
+        let line = target.start;
+        if matches!(jump.kind, HunkJumpKind::AppliedPatch) {
+            editor.goto_patch_hunk(documents, baseline, line);
         } else {
             editor
-                .goto_hunk_line(documents, jump.baseline, line)
+                .goto_hunk_line(documents, baseline, line)
                 .expect("the hunk came from a loaded document");
         }
+        if split && baseline && !jump.baseline {
+            editor.follow_split_deletion();
+        }
         if file != self.active {
-            self.jump(file);
+            self.active = file;
+            self.text_selection = None;
+            self.drag = None;
         }
         self.enter_row = None;
         self.cursor = None;
@@ -2309,13 +2486,91 @@ impl ProjectDiff {
         }
     }
 
+    fn publish_sections(&mut self, documents: &mut Documents) -> bool {
+        if self.retained.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (file, entry) in self.files.iter().enumerate() {
+            if !self.retained.contains_key(&entry.path) || self.needed(file).is_some() {
+                continue;
+            }
+            let key = self.key(file).expect("each project file has a comparison");
+            let combined = self.explicit_side(entry).is_none();
+            if combined
+                && entry
+                    .editor(DiffSide::Staged, &self.editors)
+                    .is_some_and(|editor| !editor.section_layout_ready(documents))
+            {
+                continue;
+            }
+            let editor = self
+                .combined
+                .get_mut(&entry.path)
+                .filter(|_| combined)
+                .map(|section| &mut section.editor)
+                .or_else(|| self.editors.get_mut(&key));
+            if editor
+                .as_ref()
+                .is_some_and(|editor| !editor.section_layout_ready(documents))
+            {
+                continue;
+            }
+            let previous = self
+                .retained
+                .remove(&entry.path)
+                .expect("the retained section is being replaced");
+            if let Some(editor) = editor {
+                editor.restore_section_from(&previous, documents);
+            }
+            changed = true;
+        }
+        changed
+    }
+
     pub(super) fn poll(&mut self, documents: &mut Documents, awaiting_worktree: bool) -> bool {
+        let offset = self.cursor_offset(documents);
+        let changed =
+            self.poll_sections(documents, awaiting_worktree) | self.publish_sections(documents);
+        if changed && let Some(offset) = offset {
+            self.restore_cursor_offset(offset, documents);
+        }
+        self.restore_sections(documents);
+        changed
+            | self.update_selection_sources(documents)
+            | self.enter_selection_head(documents)
+            | self.enter(documents)
+    }
+
+    fn poll_sections(&mut self, documents: &mut Documents, awaiting_worktree: bool) -> bool {
         let mut changed = false;
         let mut has_predictions = false;
-        for editor in self.editors.values_mut() {
+        let mut positions = HashMap::new();
+        for ((side, target), editor) in &mut self.editors {
+            // Applying a prediction replaces the Index and can remove the focused deletion.
+            // Preserve its original position before polling the worktree editor.
+            if *side == DiffSide::Unstaged
+                && editor.optimistic_index().is_none()
+                && documents.optimistic_index(editor.pane.buffer_id).is_some()
+                && !self.combined.contains_key(&target.path)
+            {
+                positions.insert(target.path.clone(), editor.section_position(documents));
+            }
             changed |= editor.poll_section(documents);
             has_predictions |= editor.optimistic_index().is_some();
         }
+        changed
+            | self.poll_combined_sections(documents, awaiting_worktree, has_predictions, positions)
+    }
+
+    fn poll_combined_sections(
+        &mut self,
+        documents: &mut Documents,
+        awaiting_worktree: bool,
+        has_predictions: bool,
+        mut positions: HashMap<String, workspace_view::SectionPosition>,
+    ) -> bool {
+        let mut changed = false;
         for file in self.files.iter() {
             if !has_predictions
                 && (file.staged.is_none() || file.unstaged.is_none())
@@ -2364,8 +2619,12 @@ impl ProjectDiff {
                 if published
                     .or(worktree)
                     .is_none_or(|editor| editor.section_layout_ready(documents))
+                    && let Some(previous) = self.combined.remove(&file.path)
                 {
-                    changed |= self.combined.remove(&file.path).is_some();
+                    if self.explicit_side(file).is_none() {
+                        self.retained.insert(file.path.clone(), previous.editor);
+                    }
+                    changed = true;
                 }
                 continue;
             }
@@ -2383,22 +2642,26 @@ impl ProjectDiff {
                 changed |= combined.editor.poll_section_syntax();
                 continue;
             }
-            let previous = self.combined.remove(&file.path);
-            let was_combined = previous.is_some();
-            if let Some(combined) =
-                CombinedSection::update(previous, published, worktree, documents, self.folds_open)
-            {
+            let was_combined = self.combined.contains_key(&file.path);
+            if let Some(mut combined) = CombinedSection::update(
+                || self.combined.remove(&file.path),
+                published,
+                worktree,
+                documents,
+                self.folds_open,
+            ) {
+                if let Some(position) = positions.remove(&file.path) {
+                    combined
+                        .editor
+                        .restore_section_position(position, documents);
+                } else if !was_combined && !self.retained.contains_key(&file.path) {
+                    combined.editor.restore_section_from(worktree, documents);
+                }
                 changed = true;
                 self.combined.insert(file.path.clone(), combined);
-            } else {
-                changed |= was_combined;
             }
         }
-        self.restore_sections(documents);
         changed
-            | self.update_selection_sources(documents)
-            | self.enter_selection_head(documents)
-            | self.enter(documents)
     }
 
     fn reveal_cursor_in_viewport(&mut self, documents: &Documents, layout: Layout, height: usize) {
@@ -2447,15 +2710,15 @@ impl ProjectDiff {
         area: PreviewArea,
         documents: &mut Documents,
         focused: bool,
-        loading: &str,
-        statuslines: &mut Statuslines,
+        pages: &Pages,
+        (loading, statuslines): (&str, &mut Statuslines),
     ) {
         self.area = Some(area);
         if self.files.is_empty() {
             return;
         }
         self.update_selection_sources(documents);
-        for editor in self.editors.values_mut() {
+        for editor in self.editors.values_mut().chain(self.retained.values_mut()) {
             editor.clear_section_hit();
         }
         for combined in self.combined.values_mut() {
@@ -2503,6 +2766,18 @@ impl ProjectDiff {
                 body,
                 first_display_row: row - 1,
                 layout,
+                file_side: pages
+                    .pending_git_file_side(&self.files[file].path)
+                    .or_else(|| {
+                        if !self.retained(file) {
+                            return None;
+                        }
+                        match (&self.files[file].staged, &self.files[file].unstaged) {
+                            (Some(_), None) => Some(DiffSide::Staged),
+                            (None, Some(_)) => Some(DiffSide::Unstaged),
+                            _ => None,
+                        }
+                    }),
             };
             let Some(key) = self.key(file) else {
                 return;
@@ -2510,7 +2785,8 @@ impl ProjectDiff {
             let revision = self.revision(&key.1.path);
             let selected = self.section_selection(file, documents);
             let section_focused = self.active == file && focused;
-            if let Some(path) = self.combined_path(file).map(str::to_owned)
+            if !self.retained(file)
+                && let Some(path) = self.combined_path(file).map(str::to_owned)
                 && let Some(combined) = self.combined.get_mut(&path)
                 && documents.contains(combined.editor.pane.buffer_id)
             {
@@ -2526,7 +2802,11 @@ impl ProjectDiff {
                 continue;
             }
             let changes = self.changes.borrow();
-            match (self.editors.get_mut(&key), changes.sections.get(&key)) {
+            let editor = self
+                .retained
+                .get_mut(&key.1.path)
+                .or_else(|| self.editors.get_mut(&key));
+            match (editor, changes.sections.get(&key)) {
                 (Some(editor), _) if documents.contains(editor.pane.buffer_id) => {
                     editor.render_section(
                         frame,
@@ -2945,7 +3225,8 @@ impl Workbench {
     }
 
     pub(super) fn poll_git_project_hunk_jump(&mut self) -> bool {
-        if !self.active_git_project() && !self.git_sidebar_focused() {
+        let sidebar = self.git_sidebar_focused();
+        if !sidebar && !self.active_git_project() {
             self.cancel_git_project_hunk_jump();
             return false;
         }
@@ -2953,7 +3234,7 @@ impl Workbench {
             .git
             .as_mut()
             .and_then(GitWorkspace::project_mut)
-            .is_some_and(|project| project.advance_hunk_jump(&mut self.documents));
+            .is_some_and(|project| project.advance_hunk_jump(&mut self.documents, sidebar));
         if moved {
             self.focus_git_project_editor();
             self.sync_git_project_sidebar();
@@ -2964,27 +3245,50 @@ impl Workbench {
         moved
     }
 
-    pub(super) fn begin_git_project_patch_jump(&mut self, side: DiffSide) {
-        if let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut)
-            && !project.files.is_empty()
+    pub(super) fn prepare_git_project_patch_jump(&mut self, name: &str) {
+        if matches!(
+            name,
+            "git.diff.stage-hunk" | "git.diff.unstage-hunk" | "diff.apply-selection"
+        ) && self.active_git_project()
+            && let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut)
         {
-            project.hunk_jump = Some(HunkJump {
-                motion: match side {
-                    DiffSide::Unstaged => HunkMotion::Next,
-                    DiffSide::Staged => HunkMotion::Previous,
-                },
-                patch: Some(side),
-                file: project.active,
-                baseline: false,
-                from_cursor: true,
-                remaining: 1,
-                destination: None,
-            });
-            self.poll_git_project_hunk_jump();
+            project.prepare_patch_jump(&self.documents);
         }
     }
 
-    pub(super) fn begin_git_project_hunk_jump(&mut self, motion: HunkMotion) {
+    pub(in crate::workbench) fn submit_git_project_patch(&mut self, id: zess_protocol::RequestId) {
+        if self.active_git_project()
+            && let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut)
+            && let Some(jump) = &mut project.hunk_jump
+            && matches!(
+                jump.kind,
+                HunkJumpKind::AwaitingPatch(PatchSource::Submitting)
+            )
+        {
+            jump.kind = HunkJumpKind::AwaitingPatch(PatchSource::Command(id));
+        }
+    }
+
+    pub(in crate::workbench) fn finish_git_project_patch(
+        &mut self,
+        source: PatchSource,
+        applied: bool,
+    ) -> bool {
+        if let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut)
+            && let Some(jump) = &mut project.hunk_jump
+            && matches!(jump.kind, HunkJumpKind::AwaitingPatch(owner) if owner == source)
+        {
+            if !applied {
+                project.hunk_jump = None;
+                return false;
+            }
+            jump.kind = HunkJumpKind::AppliedPatch;
+            return self.poll_git_project_hunk_jump();
+        }
+        false
+    }
+
+    pub(in crate::workbench) fn begin_git_project_hunk_jump(&mut self, motion: HunkMotion) {
         let sidebar_count = self
             .git_sidebar_focused()
             .then(|| std::mem::take(&mut self.page_count).value().unwrap_or(1));
@@ -3340,6 +3644,11 @@ impl Workbench {
             project.active_fresh(),
             "wait for the Git comparison to finish"
         );
+        anyhow::ensure!(
+            !git.pages
+                .git_path_pending(&project.files[project.active].path),
+            "wait for Git to finish updating this file"
+        );
         if let Some(worktree) =
             project.files[project.active].editor(DiffSide::Unstaged, &project.editors)
         {
@@ -3349,7 +3658,29 @@ impl Workbench {
             );
         }
         if name == "diff.apply-selection" {
-            if let Some(request) = project.combined_selection(&self.documents)? {
+            let editor = project
+                .active_editor()
+                .context("wait for the Git comparison to finish")?;
+            let combined = project
+                .combined_path(project.active)
+                .is_some_and(|path| project.combined.contains_key(path));
+            let patch = if combined {
+                project.combined_selection(&self.documents)?
+            } else if editor.is_worktree_deleted() {
+                return Ok(false);
+            } else {
+                anyhow::ensure!(
+                    editor.active_baseline().is_none(),
+                    "select lines on the new side of the Git comparison"
+                );
+                if matches!(editor.target(), Some((DiffSide::Staged, _))) {
+                    let lines = editor.project_selected_lines(&self.documents)?;
+                    Some(editor.staged_patch_for_lines(&self.documents, &lines)?)
+                } else {
+                    None
+                }
+            };
+            if let Some(request) = patch {
                 let subscription_id = git
                     .pages
                     .subscription()
@@ -3360,17 +3691,15 @@ impl Workbench {
                 }));
                 return Ok(true);
             }
-            if project
-                .combined_path(project.active)
-                .is_some_and(|path| project.combined.contains_key(path))
-                && let Some(editor) =
-                    project.files[project.active].editor(DiffSide::Unstaged, &project.editors)
-                && !editor.is_worktree_deleted()
-            {
-                editor.stage_selected_worktree_lines(&mut self.documents)?;
-                return Ok(true);
+            if editor.is_worktree_deleted() {
+                return Ok(false);
             }
-            return Ok(false);
+            let editor = project.files[project.active]
+                .editor(DiffSide::Unstaged, &project.editors)
+                .context("wait for the unstaged comparison to finish")?;
+            let lines = editor.project_selected_lines(&self.documents)?;
+            editor.stage_selected_worktree_lines(&mut self.documents, lines)?;
+            return Ok(true);
         }
         project.combined_hunk_command(name, &mut self.documents, git.pages.subscription(), effects)
     }
@@ -3425,6 +3754,7 @@ impl Workbench {
                     ProjectRead::Hunk => project
                         .hunk_jump
                         .as_ref()
+                        .filter(|jump| !matches!(jump.kind, HunkJumpKind::AwaitingPatch(_)))
                         .and_then(|jump| project.next_read(jump.file)),
                     ProjectRead::Selection => project.selection_read(),
                     ProjectRead::Viewport => project.viewport_read(&self.documents),
@@ -3576,15 +3906,20 @@ impl Workbench {
         };
         for project in git.projects.values_mut() {
             if let Ok(document) = &section.content
-                && document.comparison.is_temporary()
-                && let Some(editor) = project.editors.get(&key)
-                && editor.pane.buffer_id != document.buffer_id
-                && let Some(position) = self
-                    .documents
-                    .view_state(editor.pane.buffer_id, project.view_id)
+                && let Some(file) = project.file(&key.1.path)
+                && project.key(file).as_ref() == Some(&key)
+                && !project.combined.contains_key(&key.1.path)
+                && !project.retained(file)
+                && project.editors.get(&key).is_some_and(|editor| {
+                    editor.pane.buffer_id != document.buffer_id
+                        && editor.section_geometry_available(&self.documents)
+                })
             {
-                self.positions
-                    .insert((document.buffer_id, project.view_id), position);
+                let editor = project
+                    .editors
+                    .remove(&key)
+                    .expect("the displayed comparison has an editor");
+                project.retained.insert(key.1.path.clone(), editor);
             }
             project.update_editor(&key, &section);
         }
@@ -3679,8 +4014,8 @@ impl Workbench {
             area,
             &mut self.documents,
             focused,
-            loading,
-            &mut self.statuslines,
+            &git.pages,
+            (loading, &mut self.statuslines),
         );
         if area.height > 0
             && let Some(target) = project.files.get(project.active)

@@ -68,6 +68,13 @@ pub(super) enum CursorHunk {
     Overlap,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatchSource {
+    Submitting,
+    Document(u64),
+    Command(zess_protocol::RequestId),
+}
+
 pub(super) struct GitWorkspace {
     pub(super) pages: Pages,
     visible: bool,
@@ -172,6 +179,28 @@ impl GitWorkspace {
 }
 
 impl Workbench {
+    pub(super) fn git_patch_covers_file(&self, action: &CommandAction) -> Option<bool> {
+        let CommandAction::ApplyPagePatch {
+            subscription_id,
+            request,
+        } = action
+        else {
+            return None;
+        };
+        if self.git_sidebar_subscription(*subscription_id) {
+            let git = self.git.as_ref()?;
+            if let Some(project) = git.project() {
+                return project.covers_staged_hunks(request);
+            }
+            return git.comparison.as_ref()?.covers_staged_hunks(request);
+        }
+        self.other_pages
+            .values()
+            .chain([&self.pages])
+            .find(|pages| pages.subscription() == Some(*subscription_id))?
+            .preview_patch_covers_file(request)
+    }
+
     pub(super) fn request_git_worktree_recovery(&self) {
         let subscription = self
             .git
@@ -372,6 +401,9 @@ impl Workbench {
         else {
             return GitProjectDocument::OutsideProject;
         };
+        if project.awaiting_replacement() {
+            return GitProjectDocument::Pending;
+        }
         project
             .active_editor()
             .map(|editor| editor.pane)
@@ -417,6 +449,9 @@ impl Workbench {
             git.changes
                 .borrow()
                 .retain_comparison_documents(&mut in_use);
+            for project in git.projects.values() {
+                project.retain_comparison_documents(&mut in_use);
+            }
         }
         if let Some(panes) = &self.panes {
             for pane in panes.panes() {
@@ -991,24 +1026,18 @@ impl Workbench {
         let Some(git) = &mut self.git else {
             return false;
         };
-        let previous = git
-            .project()
-            .and_then(ProjectDiff::active_editor)
-            .map(|editor| editor.pane);
+        let mut pane_changed = false;
         let mut project_changed = false;
         for project in git.projects.values_mut().filter(|project| project.visible) {
+            let previous = project.active_editor().map(|editor| editor.pane);
             project_changed |= project.poll(&mut self.documents, git.pages.awaiting_git_worktree());
+            pane_changed |= previous != project.active_editor().map(|editor| editor.pane);
         }
         let comparison_changed = git
             .comparison
             .as_mut()
             .is_some_and(|editor| editor.poll_comparison(&self.documents));
-        if previous
-            != git
-                .project()
-                .and_then(ProjectDiff::active_editor)
-                .map(|editor| editor.pane)
-        {
+        if pane_changed {
             self.activate_git_project();
         }
         let hunk_changed = self.poll_git_project_hunk_jump();
@@ -1325,14 +1354,15 @@ impl Workbench {
                 .project()?
                 .selection_side(&self.documents);
         }
-        if self.active_git_comparison() {
-            return self
-                .git
-                .as_ref()?
-                .active_editor(self.active_pane()?)?
-                .selection_side(&self.documents);
-        }
-        if let Some(editor) = self.pages.live_editor() {
+        let editor = if self.active_git_comparison() {
+            self.git.as_ref()?.active_editor(self.active_pane()?)
+        } else {
+            self.pages.live_editor()
+        };
+        if let Some(editor) = editor {
+            if self.pages.git_path_pending(editor.worktree_path()) {
+                return None;
+            }
             return editor.selection_side(&self.documents);
         }
         let pane = self.active_document(state)?;
@@ -1349,13 +1379,15 @@ impl Workbench {
             let project = self.git.as_ref()?.project()?;
             return project.cursor_hunk(&self.documents);
         }
-        if self.active_git_comparison() {
-            let comparison = self.git.as_ref()?.active_editor(self.active_pane()?)?;
-            return comparison
-                .cursor_hunk_side(&self.documents)
-                .map(CursorHunk::Exact);
-        }
-        if let Some(editor) = self.pages.live_editor() {
+        let editor = if self.active_git_comparison() {
+            self.git.as_ref()?.active_editor(self.active_pane()?)
+        } else {
+            self.pages.live_editor()
+        };
+        if let Some(editor) = editor {
+            if self.pages.git_path_pending(editor.worktree_path()) {
+                return None;
+            }
             return editor
                 .cursor_hunk_side(&self.documents)
                 .map(CursorHunk::Exact);
@@ -1375,9 +1407,9 @@ impl Workbench {
     }
 
     fn advance_git_comparison(&mut self, side: DiffSide) {
-        if self.active_git_project() {
-            self.begin_git_project_patch_jump(side);
-        } else if let Some(editor) = self.git.as_mut().and_then(|git| git.comparison.as_mut()) {
+        if !self.active_git_project()
+            && let Some(editor) = self.git.as_mut().and_then(|git| git.comparison.as_mut())
+        {
             editor.advance_patch(&mut self.documents, side);
         }
     }
@@ -1391,7 +1423,21 @@ impl Workbench {
         }
     }
 
-    pub(super) fn advance_document_stage(&mut self, pane: DocumentPane, state: &SessionSnapshot) {
+    pub(super) fn advance_document_stage(
+        &mut self,
+        buffer_id: u64,
+        view_id: Option<u64>,
+        state: &SessionSnapshot,
+    ) {
+        let Some(view_id) = view_id else {
+            self.finish_git_project_patch(PatchSource::Document(buffer_id), false);
+            return;
+        };
+        let pane = DocumentPane { buffer_id, view_id };
+        if self.active_git_project() {
+            self.finish_git_project_patch(PatchSource::Document(pane.buffer_id), true);
+            return;
+        }
         if self.active_document(state) != Some(pane) {
             return;
         }
@@ -1420,7 +1466,17 @@ impl Workbench {
             self.begin_git_project_hunk_jump(motion);
             return Ok(true);
         }
-        self.cancel_git_project_hunk_jump();
+        if TextCommand::parse(name).is_some()
+            || matches!(
+                zess_plugin::ProjectDiffFoldCommand::parse(name),
+                Some(
+                    zess_plugin::ProjectDiffFoldCommand::Next
+                        | zess_plugin::ProjectDiffFoldCommand::Previous
+                )
+            )
+        {
+            self.cancel_git_project_hunk_jump();
+        }
         if self.git_view_command(name, state, effects)? {
             return Ok(true);
         }
@@ -1502,7 +1558,13 @@ impl Workbench {
                 self.select_git_project_file(state);
                 self.focus_git_project_editor();
             }
-            _ => return Ok(self.git_focus_command(name)),
+            _ => {
+                let focused = self.git_focus_command(name);
+                if focused {
+                    self.cancel_git_project_hunk_jump();
+                }
+                return Ok(focused);
+            }
         }
         Ok(true)
     }
@@ -1764,6 +1826,7 @@ impl Workbench {
                 | "git.diff.restore-hunk"
         ) && self.git_project_hunk_command(name, effects)?
         {
+            self.prepare_git_project_patch_jump(name);
             return Ok(true);
         }
         let registers = self.documents.registers();
@@ -1789,6 +1852,19 @@ impl Workbench {
         let Some(comparison) = git.active_editor_mut(pane) else {
             return Ok(false);
         };
+        if matches!(
+            name,
+            "diff.apply-selection"
+                | "git.diff.stage-hunk"
+                | "git.diff.unstage-hunk"
+                | "git.diff.restore-hunk"
+        ) && let Some((_, target)) = comparison.target()
+        {
+            ensure!(
+                !self.pages.git_path_pending(&target.path),
+                "wait for Git to finish updating this file"
+            );
+        }
         match name {
             "diff.apply-selection" | "git.diff.stage-hunk" if comparison.is_worktree_deleted() => {
                 let (path, index) = if name == "git.diff.stage-hunk" {
@@ -1850,6 +1926,7 @@ impl Workbench {
                 self.text_effect(target, effect, effects);
             }
         }
+        self.prepare_git_project_patch_jump(name);
         Ok(true)
     }
 }

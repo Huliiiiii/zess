@@ -155,19 +155,18 @@ fn patch_hunk_line<'a>(
     changes: impl DoubleEndedIterator<Item = &'a AlignedChange>,
     side: DiffSide,
     source: SectionSource,
-    selection: Option<(&TextBuffer, u64)>,
+    selection: (&TextBuffer, u64),
     last: usize,
 ) -> Option<usize> {
-    let edge = selection.and_then(|(text, view)| {
-        let rows = text
-            .selections(view)
-            .into_iter()
-            .flat_map(|cursor| [cursor.row, cursor.anchor_row]);
-        match side {
-            DiffSide::Unstaged => rows.max(),
-            DiffSide::Staged => rows.min(),
-        }
-    });
+    let (text, view) = selection;
+    let rows = text
+        .selections(view)
+        .into_iter()
+        .flat_map(|cursor| [cursor.row, cursor.anchor_row]);
+    let edge = match side {
+        DiffSide::Unstaged => rows.max(),
+        DiffSide::Staged => rows.min(),
+    };
     let mut lines = changes.filter_map(|change| {
         if let Some(edge) = edge {
             let rows = match source {
@@ -241,6 +240,7 @@ fn selected_worktree_lines(
 
 fn stage_worktree_lines(
     pane: DocumentPane,
+    path: &str,
     index: &IndexIdentity,
     baseline: String,
     documents: &mut Documents,
@@ -248,6 +248,7 @@ fn stage_worktree_lines(
 ) -> Result<()> {
     documents.stage(
         pane,
+        path,
         DocumentStage {
             index: index.clone(),
             lines,
@@ -258,16 +259,18 @@ fn stage_worktree_lines(
 
 pub(crate) fn stage_worktree_selection(
     pane: DocumentPane,
+    path: &str,
     index: &IndexIdentity,
     baseline: String,
     documents: &mut Documents,
 ) -> Result<()> {
     let lines = selected_worktree_lines(pane, documents)?;
-    stage_worktree_lines(pane, index, baseline, documents, lines)
+    stage_worktree_lines(pane, path, index, baseline, documents, lines)
 }
 
 fn stage_worktree_change(
     pane: DocumentPane,
+    path: &str,
     index: &IndexIdentity,
     baseline: String,
     documents: &mut Documents,
@@ -279,6 +282,7 @@ fn stage_worktree_change(
     let lines = change.modified_rows(document.line_count().saturating_sub(1));
     stage_worktree_lines(
         pane,
+        path,
         index,
         baseline,
         documents,
@@ -483,6 +487,7 @@ impl ComparisonLines {
     pub(crate) fn stage_hunk(
         &self,
         pane: DocumentPane,
+        path: &str,
         baseline: &IndexSnapshot,
         documents: &mut Documents,
     ) -> Result<()> {
@@ -491,6 +496,7 @@ impl ComparisonLines {
             .map_err(anyhow::Error::msg)?;
         stage_worktree_change(
             pane,
+            path,
             &baseline.index,
             baseline.text.clone(),
             documents,
@@ -526,7 +532,7 @@ impl ComparisonLines {
             changes.iter(),
             DiffSide::Unstaged,
             SectionSource::Current,
-            Some((text, pane.view_id)),
+            (text, pane.view_id),
             text.line_count().saturating_sub(1),
         ) {
             select_patch_hunk(pane, line, documents);
@@ -1199,7 +1205,6 @@ impl Editor {
         if let Some((baseline, lines)) = self.pending_baseline.take() {
             self.index.replace_readonly(&baseline).unwrap();
             self.comparison_lines = lines;
-            self.section_folds.clear();
         }
         self.compared_document = Some(compared);
         self.changes = changes;
@@ -1241,15 +1246,67 @@ impl Editor {
         selected_worktree_lines(self.pane, documents)
     }
 
-    pub(crate) fn stage(&self, documents: &mut Documents) -> Result<()> {
+    pub(crate) fn project_selected_lines(
+        &self,
+        documents: &Documents,
+    ) -> Result<Vec<RangeInclusive<usize>>> {
         ensure!(
-            !self.focus.is_baseline(),
-            "select lines on the new side of the Git comparison"
+            self.section_layout_ready(documents),
+            "wait for the Git comparison to finish"
         );
-        self.stage_selected_worktree_lines(documents)
+        let lines = selected_worktree_lines(self.pane, documents)?;
+        ensure!(
+            self.project_hunks()
+                .any(|change| !change.modified.is_empty()
+                    && intersects_selection(&change.modified, &lines)),
+            "select a Git change"
+        );
+        // The line-based stage protocol uses the next current line as a deletion
+        // anchor. Project Diff selects deleted text on the baseline instead.
+        let last = documents
+            .line_count(self.pane.buffer_id)
+            .context("wait for the Git comparison to finish")?
+            .saturating_sub(1);
+        let mut selected = Vec::new();
+        for range in lines {
+            let mut start = *range.start();
+            for change in self
+                .project_hunks()
+                .filter(|change| change.modified.is_empty())
+            {
+                let anchor = change.modified_rows(last).start;
+                if !range.contains(&anchor) {
+                    continue;
+                }
+                if start < anchor {
+                    selected.push(start..=anchor - 1);
+                }
+                start = anchor + 1;
+            }
+            if start <= *range.end() {
+                selected.push(start..=*range.end());
+            }
+        }
+        Ok(selected)
     }
 
-    pub(crate) fn stage_selected_worktree_lines(&self, documents: &mut Documents) -> Result<()> {
+    pub(crate) fn stage(&self, documents: &mut Documents) -> Result<()> {
+        let lines = self.selected_lines(documents)?;
+        self.stage_selected_worktree_lines(documents, lines)
+    }
+
+    pub(crate) fn worktree_path(&self) -> &str {
+        self.target.as_ref().map_or_else(
+            || self.primary.strip_prefix("file:").unwrap_or(&self.primary),
+            |target| &target.path,
+        )
+    }
+
+    pub(crate) fn stage_selected_worktree_lines(
+        &self,
+        documents: &mut Documents,
+        lines: Vec<RangeInclusive<usize>>,
+    ) -> Result<()> {
         let Source::Worktree(index) = &self.source else {
             anyhow::bail!("use the unstage-hunk command in a staged comparison");
         };
@@ -1257,7 +1314,14 @@ impl Editor {
             self.worktree_action_ready(),
             "wait for the Git comparison to finish"
         );
-        stage_worktree_selection(self.pane, index, self.index.text(), documents)
+        stage_worktree_lines(
+            self.pane,
+            self.worktree_path(),
+            index,
+            self.index.text(),
+            documents,
+            lines,
+        )
     }
 
     pub(crate) fn cursor_source_line(
@@ -1291,7 +1355,14 @@ impl Editor {
             .comparison_lines
             .worktree_hunk_at(self.pane, source, line, documents)
             .map_err(anyhow::Error::msg)?;
-        stage_worktree_change(self.pane, index, self.index.text(), documents, &change)
+        stage_worktree_change(
+            self.pane,
+            self.worktree_path(),
+            index,
+            self.index.text(),
+            documents,
+            &change,
+        )
     }
 
     pub(crate) fn stage_hunk(&self, documents: &mut Documents) -> Result<()> {
@@ -1372,7 +1443,30 @@ impl Editor {
         Ok((&self.target.as_ref().unwrap().path, index))
     }
 
+    pub(crate) fn covers_staged_hunks(&self, patch: &PagePatch) -> Option<bool> {
+        let Source::Staged {
+            patch_revision,
+            hunks,
+        } = &self.source
+        else {
+            return None;
+        };
+        if *patch_revision != Some(patch.revision) || self.target.as_ref() != Some(&patch.target) {
+            return None;
+        }
+        Some(hunks.iter().all(|hunk| patch.rows.contains(&hunk.rows)))
+    }
+
     pub(crate) fn staged_patch(&self, documents: &Documents) -> Result<PagePatch> {
+        let lines = self.selected_lines(documents)?;
+        self.staged_patch_for_lines(documents, &lines)
+    }
+
+    pub(crate) fn staged_patch_for_lines(
+        &self,
+        documents: &Documents,
+        lines: &[RangeInclusive<usize>],
+    ) -> Result<PagePatch> {
         let Source::Staged {
             patch_revision,
             hunks,
@@ -1381,7 +1475,6 @@ impl Editor {
             anyhow::bail!("open a staged comparison to unstage a hunk");
         };
         let revision = patch_revision.context("No staged text hunks to unstage")?;
-        let lines = self.selected_lines(documents)?;
         let explicit = self.has_selection(documents);
         let last = documents
             .line_count(self.pane.buffer_id)
@@ -1390,12 +1483,12 @@ impl Editor {
         let mut rows = Vec::new();
         for hunk in hunks {
             let hunk_lines = hunk.change.modified_rows(last);
-            if !intersects_selection(&hunk_lines, &lines) {
+            if !intersects_selection(&hunk_lines, lines) {
                 continue;
             }
             if explicit {
                 ensure!(
-                    selection_covers(&lines, hunk_lines),
+                    selection_covers(lines, hunk_lines),
                     "select the entire staged hunk or clear the selection"
                 );
             }
@@ -1540,56 +1633,62 @@ impl Editor {
         ))
     }
 
-    pub(crate) const fn has_staged_hunks(&self) -> bool {
-        matches!(&self.source, Source::Staged { patch_revision: Some(_), hunks } if !hunks.is_empty())
+    pub(crate) fn project_hunks(&self) -> impl DoubleEndedIterator<Item = &LineChange> {
+        self.changes.iter().map(|change| &change.lines)
     }
 
-    pub(crate) fn patch_hunk_line(
+    pub(crate) fn patch_selection_end(
         &self,
         documents: &Documents,
-        side: DiffSide,
-        from_cursor: bool,
-        hunks: Option<&[ProjectHunk]>,
-    ) -> Option<usize> {
+    ) -> Option<(SectionSource, usize)> {
+        let (source, text, view) = if self.focus.is_baseline() {
+            (SectionSource::Baseline, &self.index, BASELINE_VIEW)
+        } else {
+            (
+                SectionSource::Current,
+                documents.text(self.pane.buffer_id)?,
+                self.pane.view_id,
+            )
+        };
+        let line = text
+            .selections(view)
+            .into_iter()
+            .map(|cursor| cursor.row.max(cursor.anchor_row))
+            .max()?;
+        Some((source, line))
+    }
+
+    fn patch_hunk_line(&self, documents: &Documents, side: DiffSide) -> Option<usize> {
         let document = documents.text(self.pane.buffer_id)?;
         let (source, selection) = if self.focus.is_baseline() {
             (SectionSource::Baseline, (&self.index, BASELINE_VIEW))
         } else {
             (SectionSource::Current, (document, self.pane.view_id))
         };
-        let changes = self
-            .changes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, change)| {
-                let eligible = hunks.is_none_or(|hunks| {
-                    matches!(
-                        (side, hunks[index]),
-                        (DiffSide::Staged, ProjectHunk::Staged { .. })
-                            | (DiffSide::Unstaged, ProjectHunk::Unstaged { .. })
-                    )
-                });
-                eligible.then_some(change)
-            });
         patch_hunk_line(
-            changes,
+            self.changes.iter(),
             side,
             source,
-            from_cursor.then_some(selection),
+            selection,
             document.line_count().saturating_sub(1),
         )
     }
 
     pub(crate) fn advance_patch(&mut self, documents: &mut Documents, side: DiffSide) {
         if self.section_layout_ready(documents)
-            && let Some(line) = self.patch_hunk_line(documents, side, true, None)
+            && let Some(line) = self.patch_hunk_line(documents, side)
         {
-            self.goto_patch_hunk(documents, line);
+            self.goto_patch_hunk(documents, self.is_worktree_deleted(), line);
         }
     }
 
-    pub(crate) fn goto_patch_hunk(&mut self, documents: &mut Documents, line: usize) {
-        if self.is_worktree_deleted() {
+    pub(crate) fn goto_patch_hunk(
+        &mut self,
+        documents: &mut Documents,
+        baseline: bool,
+        line: usize,
+    ) {
+        if baseline {
             self.focus = DiffFocus::Baseline;
             select_hunk_line(&mut self.index, BASELINE_VIEW, line);
         } else {

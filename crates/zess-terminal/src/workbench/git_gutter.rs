@@ -363,6 +363,8 @@ impl Workbench {
 
     pub(super) fn git_gutter_is_ready(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {
         self.git_gutter_comparison(pane, state).is_some()
+            && file_path(state, pane.buffer_id)
+                .is_some_and(|path| !self.pages.git_path_pending(&path))
     }
 
     pub(super) fn git_gutter_reserved(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {
@@ -391,8 +393,10 @@ impl Workbench {
     }
 
     pub(super) fn git_gutter_has_hunk(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {
-        self.git_gutter_lines(pane, state)
-            .is_some_and(|lines| lines.has_worktree_hunk(pane, &self.documents))
+        self.git_gutter_is_ready(pane, state)
+            && self
+                .git_gutter_lines(pane, state)
+                .is_some_and(|lines| lines.has_worktree_hunk(pane, &self.documents))
     }
 
     pub(super) fn git_gutter_command(
@@ -414,19 +418,32 @@ impl Workbench {
         let Some(comparison) = gutter.comparison(pane.buffer_id, &path) else {
             return Ok(false);
         };
+        if matches!(
+            name,
+            "diff.apply-selection" | "git.diff.stage-hunk" | "git.diff.restore-hunk"
+        ) {
+            ensure!(
+                !self.pages.git_path_pending(&path),
+                "wait for Git to finish updating this file"
+            );
+        }
         match name {
             "diff.apply-selection" => {
                 stage_worktree_selection(
                     pane,
+                    &path,
                     &comparison.baseline.index,
                     comparison.baseline.text.clone(),
                     &mut self.documents,
                 )?;
             }
             "git.diff.stage-hunk" => {
-                comparison
-                    .lines
-                    .stage_hunk(pane, &comparison.baseline, &mut self.documents)?;
+                comparison.lines.stage_hunk(
+                    pane,
+                    &path,
+                    &comparison.baseline,
+                    &mut self.documents,
+                )?;
             }
             "git.diff.restore-hunk" => {
                 ensure!(

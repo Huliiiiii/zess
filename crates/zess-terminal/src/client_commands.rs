@@ -518,12 +518,20 @@ impl ClientCommands {
                 }
                 _ => ExitNotice::None,
             };
+            match workbench.begin_git_command(request_id, &action) {
+                Ok(changed) => ui.dirty |= changed,
+                Err(error) => {
+                    ui.show_error(zess_error::ErrorReport::capture(&error));
+                    continue;
+                }
+            }
             let message = ClientMessage::Command {
                 request_id,
                 server_instance: server.clone(),
                 action,
             };
             if framing::encode(&message)?.len() > MAX_INPUT_BYTES {
+                ui.dirty |= workbench.finish_git_command(request_id, None);
                 let reason = "Command exceeds the input byte limit";
                 completion.not_submitted(workbench, command.interaction, reason);
                 ui.show_notice(reason);
@@ -883,6 +891,7 @@ impl ClientCommands {
                     return Ok(effects);
                 }
                 if let Some(operation) = self.take_operation(request_id) {
+                    ui.dirty |= workbench.finish_git_command(request_id, Some(&outcome));
                     if !matches!(operation.exit_notice, ExitNotice::None)
                         && matches!(outcome, CommandOutcome::Applied)
                     {
@@ -915,6 +924,7 @@ impl ClientCommands {
             }
             OperationResult::Unknown => {
                 if let Some(operation) = self.take_unknown_operation(request_id) {
+                    ui.dirty |= workbench.finish_git_command(request_id, None);
                     Self::apply_unknown(operation, workbench, ui);
                 }
             }
