@@ -194,21 +194,3 @@ register-command "run-git" 'workspace "Run Git"
         git(&remote, &["rev-parse", "HEAD"])
     );
 }
-
-#[test]
-fn unsupported_options_and_destructive_refspecs_are_rejected_before_starting_git() {
-    let fixture = Fixture::new();
-    let mut session = fixture.session(&[]);
-    for command in [
-        "git fetch --all origin",
-        "git fetch --prune",
-        "git pull --rebase",
-        "git push --force origin main",
-        "git push origin +main",
-        "git push origin :main",
-        "git push origin main:other",
-        "git push origin --delete",
-    ] {
-        assert!(session.command(command).is_err(), "{command}");
-    }
-}

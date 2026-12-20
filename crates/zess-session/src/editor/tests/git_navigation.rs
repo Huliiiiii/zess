@@ -65,41 +65,6 @@ fn trailing_text(row: &DisplayRow) -> String {
         .join(" ")
 }
 
-fn git(fixture: &Fixture, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Zess Tests",
-            "-c",
-            "user.email=zess@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .current_dir(&fixture.0)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().into()
-}
-
-fn repository() -> (Fixture, PathBuf) {
-    let fixture = Fixture::new();
-    let path = fixture.0.join("note.txt");
-    fs::write(&path, "historical\n").unwrap();
-    git(&fixture, &["init", "--quiet"]);
-    git(&fixture, &["add", "note.txt"]);
-    git(&fixture, &["commit", "--quiet", "-m", "initial"]);
-    fs::write(&path, "working\n").unwrap();
-    (fixture, path)
-}
-
 fn nested_changes() -> Fixture {
     let fixture = Fixture::new();
     git(&fixture, &["init", "--quiet"]);

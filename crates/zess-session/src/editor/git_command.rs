@@ -1,6 +1,7 @@
 use std::io::Write;
 
 use anyhow::{Context, Result, ensure};
+use zess_git::mutation::{CommitCommand, GitCommand};
 use zess_ipc::{Stream, TemporaryListener};
 use zess_plugin::BufferId;
 use zess_protocol::{ClientAction, ClientActionKind, CommandOutcome, SessionStatus};
@@ -8,6 +9,7 @@ use zess_protocol::{ClientAction, ClientActionKind, CommandOutcome, SessionStatu
 use super::{ClientState, Session};
 
 enum CommitEditor {
+    NoEdit,
     Waiting(TemporaryListener),
     Editing { buffer: BufferId, stream: Stream },
     Cancelled,
@@ -37,26 +39,33 @@ impl Session {
             self.client_state.git_command.is_none(),
             "a Git command is already running"
         );
-        let (task, editor) = if argument == "commit" {
-            ensure!(
-                !self.parked_clients.values().any(|client| client
-                    .git_command
-                    .as_ref()
-                    .is_some_and(|pending| pending.editor.is_some())),
-                "another client is already committing in this workspace"
-            );
-            let listener = TemporaryListener::bind()?;
-            let task = self
-                .services
-                .borrow()
-                .start_git_commit(listener.endpoint().as_path())?;
-            (task, Some(CommitEditor::Waiting(listener)))
-        } else {
-            (
-                self.services.borrow().start_git_remote(argument.parse()?)?,
-                None,
-            )
+        let (command, editor) = match argument.parse::<GitCommand>()? {
+            GitCommand::Remote(remote) => (GitCommand::Remote(remote), None),
+            GitCommand::Commit(commit) => {
+                ensure!(
+                    !self.parked_clients.values().any(|client| client
+                        .git_command
+                        .as_ref()
+                        .is_some_and(|pending| pending.editor.is_some())),
+                    "another client is already committing in this workspace"
+                );
+                let (commit, editor) = match commit {
+                    CommitCommand::AmendNoEdit => {
+                        (CommitCommand::AmendNoEdit, CommitEditor::NoEdit)
+                    }
+                    CommitCommand::Edit { amend, .. } => {
+                        let listener = TemporaryListener::bind()?;
+                        let commit = CommitCommand::Edit {
+                            amend,
+                            editor: listener.endpoint().as_path().to_owned(),
+                        };
+                        (commit, CommitEditor::Waiting(listener))
+                    }
+                };
+                (GitCommand::Commit(commit), Some(editor))
+            }
         };
+        let task = self.services.borrow().start_git_command(command)?;
         let operation_id = self.client_state.current_operation.clone();
         if let Some(id) = &operation_id {
             self.client_state.pending_operations.insert(id.clone());

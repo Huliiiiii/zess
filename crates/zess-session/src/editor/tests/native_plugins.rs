@@ -118,30 +118,6 @@ register-event "selection-changed"
     }
 }
 
-fn git(fixture: &Fixture, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Zess Tests",
-            "-c",
-            "user.email=zess@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .current_dir(&fixture.0)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().into()
-}
-
 fn page(session: &mut Session) {
     session.input("C-w");
     session.input("]");

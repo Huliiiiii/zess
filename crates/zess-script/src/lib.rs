@@ -569,6 +569,18 @@ impl ScriptRuntime {
             .set_command_argument_completions(id, values);
     }
 
+    pub fn set_command_argument_completions_after(
+        &mut self,
+        id: &str,
+        after: &[&str],
+        values: Vec<String>,
+    ) {
+        self.registry
+            .borrow_mut()
+            .plugins
+            .set_command_argument_completions_after(id, after, values);
+    }
+
     pub fn register_command_alias(&mut self, alias: &str, name: &str) {
         self.registry
             .borrow_mut()

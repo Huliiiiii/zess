@@ -698,6 +698,38 @@ fn keyboard_and_mouse_argument_completions_preserve_the_command_alias() {
 }
 
 #[test]
+fn keyboard_and_mouse_complete_git_options_without_replacing_previous_arguments() {
+    let mut registry = commands();
+    registry.register_command(
+        "git",
+        "Run Git",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    for (after, values) in zess_git::mutation::GitCommand::completions() {
+        registry.set_command_argument_completions_after("git", after, values);
+    }
+    let mut editor = ClientEditor::default();
+    editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
+
+    assert!(matches!(send(&mut editor, ":"), ClientInput::Consumed));
+    assert!(editor.paste("git  commit --a"));
+    assert!(matches!(send(&mut editor, "Tab"), ClientInput::Consumed));
+    assert_eq!(frame(&editor).prompt, ":git  commit --amend");
+    assert!(editor.paste("  --n"));
+    assert!(editor.mouse(
+        &MouseEvent {
+            kind: MouseKind::Press,
+            column: 0,
+            row: 8,
+        },
+        60,
+        10,
+    ));
+    assert_eq!(frame(&editor).prompt, ":git  commit --amend  --no-edit");
+}
+
+#[test]
 fn replacing_the_native_prompt_command_runs_the_registered_script() {
     let mut registry = commands();
     registry.register_action(

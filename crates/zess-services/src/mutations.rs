@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use zess_git::{
     GitWorktreeSnapshot,
     ignore::IgnoreRequest,
-    mutation::{FileMutation, FileMutationRequest, RemoteCommand},
+    mutation::{FileMutation, FileMutationRequest, GitCommand},
 };
 
 use crate::jobs::{Cancellation, MutationCommand};
@@ -14,11 +14,6 @@ pub struct GitWrite<T> {
     pub value: T,
     pub git_worktree: Result<GitWorktreeSnapshot>,
     pub index_paths: Vec<String>,
-}
-
-enum GitCommand {
-    Remote(RemoteCommand),
-    Commit { endpoint: PathBuf },
 }
 
 pub struct GitCommandTask {
@@ -77,17 +72,7 @@ impl FileMutationTask {
 }
 
 impl crate::NativeServices {
-    pub fn start_git_remote(&self, command: RemoteCommand) -> Result<GitCommandTask> {
-        self.start_git_command(GitCommand::Remote(command))
-    }
-
-    pub fn start_git_commit(&self, endpoint: &Path) -> Result<GitCommandTask> {
-        self.start_git_command(GitCommand::Commit {
-            endpoint: endpoint.to_owned(),
-        })
-    }
-
-    fn start_git_command(&self, command: GitCommand) -> Result<GitCommandTask> {
+    pub fn start_git_command(&self, command: GitCommand<PathBuf>) -> Result<GitCommandTask> {
         let workspace = self.workspace.clone();
         let (sender, result) = std::sync::mpsc::channel();
         let commit_message_path = Arc::new(OnceLock::new());
@@ -100,9 +85,8 @@ impl crate::NativeServices {
                     GitCommand::Remote(command) => {
                         repository.run_remote_command(&command, &execution)
                     }
-                    GitCommand::Commit { endpoint } => repository.commit(
-                        &std::env::current_exe().context("locate Git editor executable")?,
-                        &endpoint,
+                    GitCommand::Commit(commit) => repository.commit(
+                        &commit,
                         |path| {
                             message_path
                                 .set(path)

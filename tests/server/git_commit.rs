@@ -79,7 +79,7 @@ enum Exit {
     Disconnect,
 }
 
-fn edit_commit_message(exit: Exit) -> Server {
+fn edit_commit_message(argument: &str, exit: Exit) -> Server {
     let server = server_in_linked_worktree();
     let (mut client, attached) = attach(&server, "commit");
     let snapshot = receive_type(&mut client, "snapshot");
@@ -92,7 +92,7 @@ fn edit_commit_message(exit: Exit) -> Server {
             json!({
                 "kind":"request",
                 "target":{"kind":"view", "view_id":view["view_id"], "buffer_id":view["buffer_id"]},
-                "request":{"type":"action", "name":"git", "argument":{"argument":"commit"}}
+                "request":{"type":"action", "name":"git", "argument":{"argument":argument}}
             }),
         ),
     );
@@ -178,7 +178,7 @@ fn edit_commit_message(exit: Exit) -> Server {
 
 #[test]
 fn closing_the_message_creates_a_commit_with_the_saved_text() {
-    let server = edit_commit_message(Exit::Close);
+    let server = edit_commit_message("commit", Exit::Close);
     assert_eq!(
         git(&server.workspace, &["log", "-1", "--format=%B"]),
         "Add a note"
@@ -186,8 +186,21 @@ fn closing_the_message_creates_a_commit_with_the_saved_text() {
 }
 
 #[test]
+fn amending_opens_the_previous_message_and_replaces_the_tip_with_the_saved_text() {
+    let server = edit_commit_message("commit --amend", Exit::Close);
+    assert_eq!(
+        git(&server.workspace, &["log", "--format=%B"]),
+        "Add a note\ninitial"
+    );
+    assert_eq!(
+        git(&server.workspace, &["show", "HEAD:note.txt"]),
+        "content"
+    );
+}
+
+#[test]
 fn forcing_the_message_closed_cancels_the_commit_even_after_saving() {
-    let server = edit_commit_message(Exit::ForceClose);
+    let server = edit_commit_message("commit", Exit::ForceClose);
     assert_eq!(
         git(&server.workspace, &["rev-parse", "HEAD"]),
         git(&server.root, &["rev-parse", "HEAD"])
@@ -196,7 +209,7 @@ fn forcing_the_message_closed_cancels_the_commit_even_after_saving() {
 
 #[test]
 fn disconnecting_after_saving_the_message_cancels_the_commit() {
-    let server = edit_commit_message(Exit::Disconnect);
+    let server = edit_commit_message("commit", Exit::Disconnect);
     assert_eq!(
         git(&server.workspace, &["rev-parse", "HEAD"]),
         git(&server.root, &["rev-parse", "HEAD"])

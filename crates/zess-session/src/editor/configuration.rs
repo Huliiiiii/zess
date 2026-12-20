@@ -2,6 +2,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use zess_git::mutation::GitCommand;
 use zess_script::ScriptRuntime;
 use zess_services::{NativeServices, ScriptJobs};
 
@@ -52,15 +53,9 @@ impl Session {
         for (id, description) in commands::command_line_infos() {
             runtime.register_native_command(id, description, commands::native_scope(id));
         }
-        runtime.set_command_argument_completions(
-            "git",
-            vec![
-                "commit".into(),
-                "fetch".into(),
-                "pull".into(),
-                "push".into(),
-            ],
-        );
+        for (after, values) in GitCommand::completions() {
+            runtime.set_command_argument_completions_after("git", after, values);
+        }
         runtime.set_command_argument_completions(
             "theme",
             Theme::ALL

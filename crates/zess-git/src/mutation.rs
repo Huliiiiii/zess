@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -44,35 +44,118 @@ pub struct FileMutationRequest {
     pub entries: Vec<GitEntry>,
 }
 
+const COMMIT: &str = "commit";
+const AMEND: &str = "--amend";
+const NO_EDIT: &str = "--no-edit";
+const FETCH: &str = "fetch";
+const ALL: &str = "--all";
+const PULL: &str = "pull";
+const FF_ONLY: &str = "--ff-only";
+const PUSH: &str = "push";
+const SET_UPSTREAM: &str = "--set-upstream";
+const UPSTREAM_SHORT: &str = "-u";
+
+pub enum GitCommand<E = ()> {
+    Commit(CommitCommand<E>),
+    Remote(RemoteCommand),
+}
+
+pub enum CommitCommand<E> {
+    Edit { amend: bool, editor: E },
+    AmendNoEdit,
+}
+
 pub struct RemoteCommand {
     operation: &'static str,
     option: Option<&'static str>,
     target: Vec<String>,
 }
 
-impl std::str::FromStr for RemoteCommand {
+enum CommandKind {
+    Commit,
+    Amend,
+    AmendNoEdit,
+    Fetch,
+    FetchAll,
+    Pull,
+    Push,
+    PushUpstream,
+}
+
+const COMMANDS: &[(&[&str], CommandKind)] = &[
+    (&[COMMIT], CommandKind::Commit),
+    (&[COMMIT, AMEND], CommandKind::Amend),
+    (&[COMMIT, AMEND, NO_EDIT], CommandKind::AmendNoEdit),
+    (&[COMMIT, NO_EDIT, AMEND], CommandKind::AmendNoEdit),
+    (&[FETCH], CommandKind::Fetch),
+    (&[FETCH, ALL], CommandKind::FetchAll),
+    (&[PULL], CommandKind::Pull),
+    (&[PULL, FF_ONLY], CommandKind::Pull),
+    (&[PUSH], CommandKind::Push),
+    (&[PUSH, UPSTREAM_SHORT], CommandKind::PushUpstream),
+    (&[PUSH, SET_UPSTREAM], CommandKind::PushUpstream),
+];
+
+impl GitCommand {
+    pub fn completions() -> BTreeMap<&'static [&'static str], Vec<String>> {
+        let mut completions: BTreeMap<_, Vec<String>> = BTreeMap::new();
+        for &(words, _) in COMMANDS {
+            for (index, &word) in words.iter().enumerate() {
+                let values = completions.entry(&words[..index]).or_default();
+                if !values.iter().any(|value| value == word) {
+                    values.push(word.to_owned());
+                }
+            }
+        }
+        completions
+    }
+}
+
+impl std::str::FromStr for GitCommand {
     type Err = anyhow::Error;
 
     fn from_str(input: &str) -> Result<Self> {
         let words = input.split_whitespace().collect::<Vec<_>>();
-        let (operation, option, target) = match words.as_slice() {
-            ["fetch", "--all"] => ("fetch", Some("--all"), &[][..]),
-            ["fetch", target @ ..] if target.len() <= 1 => ("fetch", None, target),
-            ["pull", target @ ..] => (
-                "pull",
-                Some("--ff-only"),
-                target.strip_prefix(&["--ff-only"]).unwrap_or(target),
-            ),
-            ["push", "-u" | "--set-upstream", target @ ..] => {
-                ("push", Some("--set-upstream"), target)
+        let target_start = words
+            .iter()
+            .enumerate()
+            .position(|(index, word)| index > 0 && !word.starts_with('-'))
+            .unwrap_or(words.len());
+        let (options, target) = words.split_at(target_start);
+        let Some((_, kind)) = COMMANDS.iter().find(|(words, _)| *words == options) else {
+            bail!(
+                "expected git commit [--amend [--no-edit]], fetch [--all|remote], pull [--ff-only] [remote branch], or push [-u|--set-upstream] [remote branch]"
+            );
+        };
+        let (operation, option) = match kind {
+            CommandKind::Commit | CommandKind::Amend => {
+                ensure!(target.is_empty(), "git commit does not accept paths");
+                return Ok(Self::Commit(CommitCommand::Edit {
+                    amend: matches!(kind, CommandKind::Amend),
+                    editor: (),
+                }));
             }
-            ["push", target @ ..] => ("push", None, target),
-            _ => bail!(
-                "expected git fetch [--all|remote], pull [--ff-only] [remote branch], or push [-u|--set-upstream] [remote branch]"
-            ),
+            CommandKind::AmendNoEdit => {
+                ensure!(target.is_empty(), "git commit does not accept paths");
+                return Ok(Self::Commit(CommitCommand::AmendNoEdit));
+            }
+            CommandKind::Fetch => {
+                ensure!(target.len() <= 1, "git fetch accepts at most one remote");
+                (FETCH, None)
+            }
+            CommandKind::FetchAll => {
+                ensure!(
+                    target.is_empty(),
+                    "git fetch --all does not accept a remote"
+                );
+                (FETCH, Some(ALL))
+            }
+            CommandKind::Pull => (PULL, Some(FF_ONLY)),
+            CommandKind::Push => (PUSH, None),
+            CommandKind::PushUpstream => (PUSH, Some(SET_UPSTREAM)),
         };
         ensure!(
-            matches!(target, [] | [_, _]) || operation == "fetch",
+            matches!(target, [] | [_, _]) || operation == FETCH,
             "git {operation} expects a remote and branch together"
         );
         ensure!(
@@ -85,11 +168,11 @@ impl std::str::FromStr for RemoteCommand {
                 "git {operation} expects a branch name"
             );
         }
-        Ok(Self {
+        Ok(Self::Remote(RemoteCommand {
             operation,
             option,
             target: target.iter().map(|word| (*word).to_owned()).collect(),
-        })
+        }))
     }
 }
 
@@ -121,32 +204,41 @@ impl Repository {
 
     pub fn commit(
         &self,
-        editor: &Path,
-        endpoint: &Path,
+        commit: &CommitCommand<PathBuf>,
         publish_message_path: impl FnOnce(PathBuf),
         execution: &impl Execution,
     ) -> Result<String> {
-        let path = self.git_checked(
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "COMMIT_EDITMSG",
-            ],
-            execution,
-        )?;
-        let path = PathBuf::from(
-            std::str::from_utf8(&path)?
-                .strip_suffix('\n')
-                .context("invalid Git commit message path")?,
-        );
-        let mut command = self.file_mutation_command(&["commit"]);
-        command
-            .env("GIT_EDITOR", r#""$ZESS_GIT_EDITOR" --git-editor"#)
-            .env("ZESS_GIT_EDITOR", editor)
-            .env("ZESS_GIT_EDITOR_ENDPOINT", endpoint)
-            .env("ZESS_GIT_MESSAGE_PATH", &path);
-        publish_message_path(path);
+        let (args, endpoint): (&[&str], _) = match commit {
+            CommitCommand::Edit { amend, editor } => {
+                let args: &[&str] = if *amend { &[COMMIT, AMEND] } else { &[COMMIT] };
+                (args, Some(editor))
+            }
+            CommitCommand::AmendNoEdit => (&[COMMIT, AMEND, NO_EDIT], None),
+        };
+        let mut command = self.file_mutation_command(args);
+        if let Some(endpoint) = endpoint {
+            let editor = std::env::current_exe().context("locate Git editor executable")?;
+            let path = self.git_checked(
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "COMMIT_EDITMSG",
+                ],
+                execution,
+            )?;
+            let path = PathBuf::from(
+                std::str::from_utf8(&path)?
+                    .strip_suffix('\n')
+                    .context("invalid Git commit message path")?,
+            );
+            command
+                .env("GIT_EDITOR", r#""$ZESS_GIT_EDITOR" --git-editor"#)
+                .env("ZESS_GIT_EDITOR", editor)
+                .env("ZESS_GIT_EDITOR_ENDPOINT", endpoint)
+                .env("ZESS_GIT_MESSAGE_PATH", &path);
+            publish_message_path(path);
+        }
 
         let output = execution.output(&command).context("run git commit")?;
         let stdout = String::from_utf8_lossy(&output.stdout);

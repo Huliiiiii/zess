@@ -180,10 +180,21 @@ fn completion_candidates(
         return Vec::new();
     };
     let entry = command.command_line.as_ref().unwrap();
-    let argument = arguments.trim_start();
+    let arguments = arguments.trim_start();
+    let (argument, values) = if !command.subcommand_completions.is_empty()
+        && let Some((previous, argument)) = arguments.rsplit_once(char::is_whitespace)
+    {
+        let previous = previous.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some(values) = command.subcommand_completions.get(&previous) else {
+            return Vec::new();
+        };
+        (argument, values)
+    } else {
+        (arguments, &command.argument_completions)
+    };
     let replace_from = prefix.len() - argument.len();
     let argument = argument.trim_end();
-    if command.argument_completions.is_empty() || argument.contains(char::is_whitespace) {
+    if values.is_empty() || argument.contains(char::is_whitespace) {
         return Vec::new();
     }
 
@@ -196,8 +207,7 @@ fn completion_candidates(
     );
     let mut matcher = MATCHER.lock().unwrap();
     let mut buffer = Vec::new();
-    let mut candidates = command
-        .argument_completions
+    let mut candidates = values
         .iter()
         .filter_map(|name| {
             let mut match_indices = Vec::new();

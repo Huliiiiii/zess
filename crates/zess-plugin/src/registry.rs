@@ -278,8 +278,17 @@ impl<H> Registry<H> {
     }
 
     pub fn set_command_argument_completions(&mut self, id: &str, values: Vec<String>) {
+        self.set_command_argument_completions_after(id, &[], values);
+    }
+
+    pub fn set_command_argument_completions_after(
+        &mut self,
+        id: &str,
+        after: &[&str],
+        values: Vec<String>,
+    ) {
         self.catalog_revision += 1;
-        self.catalog.set_argument_completions(id, values);
+        self.catalog.set_argument_completions(id, after, values);
     }
 
     pub fn register_command_alias(&mut self, alias: &str, name: &str) {

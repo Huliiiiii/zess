@@ -76,6 +76,8 @@ pub struct CommandInfo {
     pub(super) native: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) argument_completions: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) subcommand_completions: BTreeMap<String, Vec<String>>,
 }
 
 impl CommandInfo {
@@ -225,16 +227,29 @@ impl CommandCatalog {
             focused_scopes: Vec::new(),
             native,
             argument_completions: Vec::new(),
+            subcommand_completions: BTreeMap::new(),
         };
         command.bind_scopes(identities);
         self.commands.insert(id.to_owned(), command);
     }
 
-    pub(super) fn set_argument_completions(&mut self, id: &str, values: Vec<String>) {
-        self.commands
+    pub(super) fn set_argument_completions(
+        &mut self,
+        id: &str,
+        after: &[&str],
+        values: Vec<String>,
+    ) {
+        let command = self
+            .commands
             .get_mut(id)
-            .expect("the command must be registered before setting its argument completions")
-            .argument_completions = values;
+            .expect("the command must be registered before setting its argument completions");
+        if after.is_empty() {
+            command.argument_completions = values;
+        } else {
+            command
+                .subcommand_completions
+                .insert(after.join(" "), values);
+        }
     }
 
     pub(super) fn register_command_line(&mut self, id: &str, name: &str) {
