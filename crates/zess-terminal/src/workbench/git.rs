@@ -1,5 +1,6 @@
 use zess_git::{DiffSide, DiffTarget, IndexSnapshot};
 use zess_protocol::resource::{GitComparison, GitComparisonOutcome, GitComparisonUnavailable};
+use zess_protocol::workspace_view::layout::SplitRatio;
 use zess_ui::Frame;
 
 use super::{presentation::add_subframe, *};
@@ -14,6 +15,14 @@ mod stack;
 
 use crate::pages::SymbolSelection;
 use project::{GitChanges, ProjectDiff, ProjectRead};
+
+const fn sidebar_ratio(side: Direction) -> SplitRatio {
+    match side {
+        Direction::Left => SplitRatio::new(1, 3),
+        Direction::Right => SplitRatio::new(3, 1),
+        Direction::Up | Direction::Down => SplitRatio::EQUAL,
+    }
+}
 
 fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
     match reason {
@@ -104,10 +113,8 @@ impl GitWorkspace {
         if !self.visible || self.sidebar_layer.is_some() || width < 3 {
             return None;
         }
-        let preferred_width = self.pages.label_width().clamp(36, 48);
-        let available_width = (usize::from(width) - 1) / 2;
         Some(PreviewArea {
-            width: preferred_width.min(available_width),
+            width: sidebar_ratio(Direction::Left).first_size(usize::from(width) - 1),
             ..document_area(width, height)
         })
     }

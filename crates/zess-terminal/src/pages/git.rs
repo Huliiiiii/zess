@@ -312,7 +312,6 @@ impl PageTransport {
 pub(super) struct GitFiles {
     tree: GitTree,
     filter: PathFilter,
-    pub(super) label_width: usize,
 }
 
 impl Page {
@@ -388,7 +387,6 @@ impl Page {
             &projection.filter,
             counts,
         );
-        let unfiltered = projection.filter.is_empty();
         self.set_git_file_rows(anchors, height);
         let status = &mut self.display.status["git"];
         for field in ["additions", "deletions", "unknown_files"] {
@@ -401,9 +399,6 @@ impl Page {
         let state = &worktree.status["state"];
         if *state != "ready" || status["state"] != "refreshing" {
             status["state"] = state.clone();
-        }
-        if unfiltered && let PageRows::Git(projection) = &mut self.rows {
-            projection.label_width = self.columns.label_width();
         }
         if let Some(subscription) = self.subscription.as_mut() {
             subscription.item_source_revision = Some(ItemSourceRevision(snapshot.scan.get()));

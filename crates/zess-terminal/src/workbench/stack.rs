@@ -1,7 +1,7 @@
 use super::*;
 use history::Edit;
 use manager::Manager;
-use zess_protocol::workspace_view::{Layer, LayerContent};
+use zess_protocol::workspace_view::{Layer, LayerContent, layout::SplitRatio};
 mod commands;
 mod history;
 pub(super) mod manager;
@@ -442,10 +442,10 @@ impl Workbench {
         }
     }
 
-    pub(super) fn split_stack(&mut self, view: u64, side: Direction) -> u64 {
+    pub(super) fn split_stack(&mut self, view: u64, side: Direction, ratio: SplitRatio) -> u64 {
         let panes = self.panes.as_mut().unwrap();
         let previous = panes.active().view_id;
-        let (_, target) = panes.split_at(view, side);
+        let (_, target) = panes.split_at_with_ratio(view, side, ratio);
         self.set_page_focus(previous);
         self.stack.layers.insert(target.view_id, vec![]);
         target.view_id
@@ -630,7 +630,11 @@ impl Workbench {
         id
     }
 
-    pub(super) fn reveal_stack_layer(&mut self, id: u64, split: Option<Direction>) -> Result<()> {
+    pub(super) fn reveal_stack_layer(
+        &mut self,
+        id: u64,
+        split: Option<(Direction, SplitRatio)>,
+    ) -> Result<()> {
         let source = self
             .stack_layer_view(id)
             .context("the target layer was closed")?;
@@ -638,9 +642,9 @@ impl Workbench {
             return Ok(());
         }
         self.capture_stacks();
-        if let Some(side) = split {
+        if let Some((side, ratio)) = split {
             let focus = self.active_pane().unwrap().view_id;
-            let target = self.split_stack(source, side);
+            let target = self.split_stack(source, side, ratio);
             return self.move_layers(source, &[id], target, 0, focus);
         }
         let layers = self.stack.remove(&[id]);

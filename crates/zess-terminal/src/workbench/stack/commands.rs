@@ -5,7 +5,7 @@ impl Workbench {
     fn open_manager(&mut self, view: u64) -> Result<()> {
         let host = match self.editor.manager_placement() {
             zess_plugin::Placement::Current => view,
-            zess_plugin::Placement::Split(side) => self.split_stack(view, side),
+            zess_plugin::Placement::Split(side) => self.split_stack(view, side, SplitRatio::EQUAL),
         };
         let mut manager = Manager::new(view);
         let mut layer = self
@@ -32,7 +32,7 @@ impl Workbench {
     ) -> Result<()> {
         let previous_focus = self.active_pane().unwrap().view_id;
         let target = if split {
-            self.split_stack(source, side)
+            self.split_stack(source, side, SplitRatio::EQUAL)
         } else {
             let area = self.editor_area(self.width, self.editor.source_height(self.height));
             self.panes

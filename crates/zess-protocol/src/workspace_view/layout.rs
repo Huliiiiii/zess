@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU8;
 
 use serde::{Deserialize, Serialize};
 pub use zess_plugin::Direction;
@@ -14,12 +15,51 @@ pub enum Axis {
     Vertical,
 }
 
+/// Relative sizes of the first (left or top) and second panes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SplitRatio(NonZeroU8, NonZeroU8);
+
+impl SplitRatio {
+    pub const EQUAL: Self = Self(NonZeroU8::MIN, NonZeroU8::MIN);
+
+    pub const fn new(first: u8, second: u8) -> Self {
+        Self(
+            NonZeroU8::new(first).expect("the first pane should have a positive weight"),
+            NonZeroU8::new(second).expect("the second pane should have a positive weight"),
+        )
+    }
+
+    const fn is_equal(self) -> bool {
+        self.0.get() == self.1.get()
+    }
+
+    pub fn first_size(self, available: usize) -> usize {
+        let first = usize::from(self.0.get());
+        let second = usize::from(self.1.get());
+        let smaller =
+            (available * first.min(second) / (first + second)).max(usize::from(available >= 2));
+        if first <= second {
+            smaller
+        } else {
+            available - smaller
+        }
+    }
+}
+
+impl Default for SplitRatio {
+    fn default() -> Self {
+        Self::EQUAL
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Layout<T> {
     Leaf(T),
     Split {
         axis: Axis,
+        #[serde(default)]
+        ratio: SplitRatio,
         first: Box<Self>,
         second: Box<Self>,
     },
@@ -44,24 +84,31 @@ impl<T: Copy + PartialEq> Layout<T> {
     }
 
     pub fn split(&mut self, target: T, new: T, axis: Axis) -> bool {
-        self.split_leaf(target, new, axis, false)
+        self.split_leaf(target, new, axis, false, SplitRatio::EQUAL)
     }
 
-    fn split_leaf(&mut self, target: T, new: T, axis: Axis, before: bool) -> bool {
+    fn split_leaf(
+        &mut self,
+        target: T,
+        new: T,
+        axis: Axis,
+        before: bool,
+        ratio: SplitRatio,
+    ) -> bool {
         match self {
             Self::Leaf(id) if *id == target => {
-                self.split_node(new, axis, before);
+                self.split_node(new, axis, before, ratio);
                 true
             }
             Self::Split { first, second, .. } => {
-                first.split_leaf(target, new, axis, before)
-                    || second.split_leaf(target, new, axis, before)
+                first.split_leaf(target, new, axis, before, ratio)
+                    || second.split_leaf(target, new, axis, before, ratio)
             }
             Self::Leaf(_) => false,
         }
     }
 
-    fn split_node(&mut self, new: T, axis: Axis, before: bool) {
+    fn split_node(&mut self, new: T, axis: Axis, before: bool, ratio: SplitRatio) {
         let current = std::mem::replace(self, Self::Leaf(new));
         let new = Self::Leaf(new);
         let (first, second) = if before {
@@ -71,14 +118,16 @@ impl<T: Copy + PartialEq> Layout<T> {
         };
         *self = Self::Split {
             axis,
+            ratio,
             first: Box::new(first),
             second: Box::new(second),
         };
     }
 
-    fn sibling(&self, target: T) -> Option<(Axis, bool, &Self)> {
+    fn sibling(&self, target: T) -> Option<(Axis, SplitRatio, bool, &Self)> {
         let Self::Split {
             axis,
+            ratio,
             first,
             second,
         } = self
@@ -86,10 +135,10 @@ impl<T: Copy + PartialEq> Layout<T> {
             return None;
         };
         if matches!(**first, Self::Leaf(id) if id == target) {
-            return Some((*axis, true, second));
+            return Some((*axis, *ratio, true, second));
         }
         if matches!(**second, Self::Leaf(id) if id == target) {
-            return Some((*axis, false, first));
+            return Some((*axis, *ratio, false, first));
         }
         first.sibling(target).or_else(|| second.sibling(target))
     }
@@ -106,11 +155,13 @@ impl<T: Copy + PartialEq> Layout<T> {
             Self::Leaf(id) => (id != target).then_some(Self::Leaf(id)),
             Self::Split {
                 axis,
+                ratio,
                 first,
                 second,
             } => match (first.remove(target), second.remove(target)) {
                 (Some(first), Some(second)) => Some(Self::Split {
                     axis,
+                    ratio,
                     first: Box::new(first),
                     second: Box::new(second),
                 }),
@@ -124,9 +175,10 @@ impl<T: Copy + PartialEq> Layout<T> {
         match self {
             Self::Split {
                 axis: child_axis,
+                ratio,
                 first,
                 second,
-            } if *child_axis == axis => {
+            } if *child_axis == axis && ratio.is_equal() => {
                 first.children_on_axis(axis, out);
                 second.children_on_axis(axis, out);
             }
@@ -137,9 +189,18 @@ impl<T: Copy + PartialEq> Layout<T> {
     pub fn page_rectangles(&self, rect: Rect, out: &mut Vec<(T, Rect)>) {
         match self {
             Self::Leaf(id) => out.push((*id, rect)),
-            Self::Split { axis, .. } => {
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
                 let mut children = Vec::new();
-                self.children_on_axis(*axis, &mut children);
+                if ratio.is_equal() {
+                    self.children_on_axis(*axis, &mut children);
+                } else {
+                    children.extend([first.as_ref(), second.as_ref()]);
+                }
                 let count = children.len();
                 let gap = usize::from(*axis == Axis::Vertical);
                 let extent = match axis {
@@ -149,7 +210,11 @@ impl<T: Copy + PartialEq> Layout<T> {
                 let mut available = extent.saturating_sub(gap * (count - 1));
                 let mut offset = 0;
                 for (index, child) in children.into_iter().enumerate() {
-                    let size = available / (count - index);
+                    let size = if index == 0 && !ratio.is_equal() {
+                        ratio.first_size(available)
+                    } else {
+                        available / (count - index)
+                    };
                     let area = match axis {
                         Axis::Vertical => Rect {
                             x: rect.x + offset.min(extent),
@@ -183,6 +248,7 @@ pub struct PanePosition {
     pub view_id: u64,
     buffer_id: u64,
     axis: Axis,
+    ratio: SplitRatio,
     before: bool,
     siblings: Vec<u64>,
     next_view: u64,
@@ -265,17 +331,26 @@ impl DocumentPanes {
     }
 
     pub fn split(&mut self, axis: Axis) -> (DocumentPane, DocumentPane) {
-        self.split_pane(self.active(), axis, false)
+        self.split_pane(self.active(), axis, false, SplitRatio::EQUAL)
     }
 
     pub fn split_at(&mut self, view_id: u64, direction: Direction) -> (DocumentPane, DocumentPane) {
+        self.split_at_with_ratio(view_id, direction, SplitRatio::EQUAL)
+    }
+
+    pub fn split_at_with_ratio(
+        &mut self,
+        view_id: u64,
+        direction: Direction,
+        ratio: SplitRatio,
+    ) -> (DocumentPane, DocumentPane) {
         let source = self.pane(view_id);
         let axis = match direction {
             Direction::Left | Direction::Right => Axis::Vertical,
             Direction::Up | Direction::Down => Axis::Horizontal,
         };
         let before = matches!(direction, Direction::Left | Direction::Up);
-        self.split_pane(source, axis, before)
+        self.split_pane(source, axis, before, ratio)
     }
 
     fn split_pane(
@@ -283,13 +358,14 @@ impl DocumentPanes {
         source: DocumentPane,
         axis: Axis,
         before: bool,
+        ratio: SplitRatio,
     ) -> (DocumentPane, DocumentPane) {
         let target = DocumentPane {
             view_id: self.allocate_view(),
             buffer_id: source.buffer_id,
         };
         self.layout
-            .split_leaf(source.view_id, target.view_id, axis, before);
+            .split_leaf(source.view_id, target.view_id, axis, before, ratio);
         self.buffers.insert(target.view_id, target.buffer_id);
         self.focused_view = target.view_id;
         (source, target)
@@ -314,7 +390,7 @@ impl DocumentPanes {
 
     /// Capture the position immediately before closing a non-final pane.
     pub fn pane_position(&self, view_id: u64) -> PanePosition {
-        let (axis, before, sibling) = self
+        let (axis, ratio, before, sibling) = self
             .layout
             .sibling(view_id)
             .expect("a pane being closed should have a sibling");
@@ -324,6 +400,7 @@ impl DocumentPanes {
             view_id,
             buffer_id: self.buffers[&view_id],
             axis,
+            ratio,
             before,
             siblings,
             next_view: self.next_view,
@@ -336,6 +413,7 @@ impl DocumentPanes {
             view_id,
             buffer_id,
             axis,
+            ratio,
             before,
             siblings,
             next_view,
@@ -350,7 +428,7 @@ impl DocumentPanes {
             };
             node = if first.any(&sibling) { first } else { second };
         }
-        node.split_node(view_id, axis, before);
+        node.split_node(view_id, axis, before, ratio);
         self.buffers.insert(view_id, buffer_id);
         view_id
     }

@@ -97,7 +97,7 @@ impl Workbench {
             .and_then(|git| git.diff_layer)
             .unwrap_or_else(|| self.push_stack_diff(pane.view_id));
         self.reveal_stack_layer(target, None)?;
-        let sidebar = self.split_stack(pane.view_id, side);
+        let sidebar = self.split_stack(pane.view_id, side, sidebar_ratio(side));
         self.stack.push(
             sidebar,
             LayerContent::GitSidebar {
@@ -154,9 +154,17 @@ impl Workbench {
         }
         let options = self.editor.git_options();
         if let Some(target) = target {
-            self.reveal_stack_layer(target, same_stack.then_some(options.split_direction))?;
+            let side = options.split_direction;
+            self.reveal_stack_layer(
+                target,
+                same_stack.then_some((side, sidebar_ratio(side.opposite()))),
+            )?;
         } else {
-            let destination = self.split_stack(view, options.sidebar_side.opposite());
+            let destination = self.split_stack(
+                view,
+                options.sidebar_side.opposite(),
+                sidebar_ratio(options.sidebar_side),
+            );
             let id = self.push_stack_diff(destination);
             self.bind_git_target(sidebar, id);
             self.sync_git_stack();

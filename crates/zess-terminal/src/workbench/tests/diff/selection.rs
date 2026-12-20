@@ -324,6 +324,8 @@ fn restoring_git_reconnects_the_sidebar_to_the_selected_file() {
     command(&mut workbench, &state, "data.move-down");
     let restored = restore_two_file_project(&workbench, &mut state);
     assert!(restored.git_sidebar_focused());
+    let panes = restored.pane_rectangles(161, 24);
+    assert_eq!((panes[0].1.width, panes[1].1.width), (40, 120));
     let [read] = comparison_reads(&restored).try_into().unwrap();
     assert_eq!(read.3.path, "beta.txt");
     assert_eq!(

@@ -916,13 +916,6 @@ impl Pages {
         }
     }
 
-    pub(crate) fn label_width(&self) -> usize {
-        self.stack.last().map_or(0, |page| match &page.rows {
-            PageRows::Git(files) => files.label_width,
-            _ => page.columns.label_width(),
-        })
-    }
-
     pub(crate) fn publish_local_items(
         &mut self,
         rows: Vec<zess_ui::DisplayRow>,

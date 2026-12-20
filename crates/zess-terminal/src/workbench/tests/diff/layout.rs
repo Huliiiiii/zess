@@ -91,7 +91,7 @@ fn opening_a_buffer_can_transfer_focus_from_the_sidebar() {
 }
 
 #[test]
-fn git_sidebar_fits_wide_file_labels_while_leaving_room_for_the_editor() {
+fn wide_file_labels_do_not_expand_the_git_sidebar_beyond_a_quarter_of_the_available_width() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench::default();
     command(&mut workbench, &state, "git.sidebar");
@@ -127,7 +127,7 @@ fn git_sidebar_fits_wide_file_labels_while_leaving_room_for_the_editor() {
                     display: Some(Display {
                         rows: vec![DisplayRow {
                             id: format!("file:{path}"),
-                            text: path.clone(),
+                            text: path,
                             prefix: vec![zess_ui::Span {
                                 base_style: None,
                                 text: "M ".into(),
@@ -146,23 +146,17 @@ fn git_sidebar_fits_wide_file_labels_while_leaving_room_for_the_editor() {
         )
         .unwrap();
 
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    let file_row = frame.rows[0]
-        .spans
-        .iter()
-        .map(|span| span.text.as_str())
-        .collect::<String>();
-    assert!(file_row.starts_with(&format!("  M {path}│")));
-
-    let frame = workbench.render(&state, 50, 18).unwrap();
-    let file_row = frame.rows[0]
-        .spans
-        .iter()
-        .map(|span| span.text.as_str())
-        .collect::<String>();
-    let (sidebar, _) = file_row.split_once('│').unwrap();
-    assert!(sidebar.starts_with("  M src/文"));
-    assert!(sidebar.width() < usize::from(frame.width) / 2);
+    for (width, expected) in [(100, 24), (50, 12)] {
+        let frame = workbench.render(&state, width, 18).unwrap();
+        let file_row = frame.rows[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        let (sidebar, _) = file_row.split_once('│').unwrap();
+        assert!(sidebar.starts_with("  M src/文"));
+        assert_eq!(sidebar.width(), expected);
+    }
 }
 
 #[test]
@@ -656,7 +650,7 @@ fn configured_directions_place_the_sidebar_and_reopen_the_diff_on_different_axes
         .into_iter()
         .find(|(pane, _)| workbench.git_sidebar_pane(pane.view_id))
         .unwrap();
-    assert!(right.x > 0);
+    assert_eq!((right.x, right.width), (76, 24));
 }
 
 #[test]
