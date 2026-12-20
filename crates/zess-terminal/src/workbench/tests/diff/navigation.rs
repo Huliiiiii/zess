@@ -1,0 +1,1418 @@
+use super::*;
+
+#[test]
+fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["alpha.txt", "beta.txt"],
+    );
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "alpha base\n",
+        "alpha staged\n",
+    );
+    let [prefetch] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(prefetch.3.path, "beta.txt");
+
+    workbench.reconnect_git_sidebar();
+    let [reconnected] = comparison_reads(&workbench).try_into().unwrap();
+    assert_ne!(reconnected.0, subscription);
+    assert_eq!(reconnected.2, DiffSide::Staged);
+    assert_eq!(reconnected.3, alpha.3);
+
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &prefetch,
+        8,
+        GitComparison::Staged {
+            target: prefetch.3.clone(),
+            baseline: "beta base\n".into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    hit(&frame, "alpha.txt");
+    assert!(
+        !frame
+            .rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| { span.text.contains("alpha base") || span.text.contains("alpha staged") })
+    );
+    assert!(workbench.documents.text(7).is_none());
+    assert!(workbench.documents.requests().is_empty());
+
+    show_project_file(
+        &mut workbench,
+        &state,
+        &reconnected,
+        9,
+        "fresh alpha base\n",
+        "fresh alpha staged\n",
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&frame, "fresh alpha base").1 < hit(&frame, "fresh alpha staged").1);
+    assert_eq!(project_pane(&workbench).buffer_id, 9);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:alpha.txt")
+    );
+}
+
+#[test]
+fn project_diff_prefetches_past_cached_files_in_scroll_order() {
+    let (mut workbench, mut state) =
+        open_project_diff_for(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+    state.editor_options.scroll_lines = 4;
+    workbench.set_terminal_focused(false);
+    comparison_reads(&workbench);
+    command(&mut workbench, &state, "data.move-down");
+    let [above] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(above.3.path, "b.txt");
+    command(&mut workbench, &state, "data.move-down");
+    let [middle] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(middle.3.path, "c.txt");
+
+    let additions = numbered_lines("added line", 0..13);
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &middle,
+        7,
+        "middle old\n",
+        &format!("middle current\n{additions}"),
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "middle old");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "middle current",
+    );
+    command(&mut workbench, &state, "focus-right");
+    let before = workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+
+    workbench.set_terminal_focused(true);
+    workbench.render(&state, 100, 12).unwrap();
+    let [below] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(below.3.path, "d.txt");
+    workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &below,
+        8,
+        "below old\n",
+        "below current\n",
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let reads = loop {
+        workbench.poll_git_comparison();
+        workbench.render(&state, 100, 12).unwrap();
+        let reads = comparison_reads(&workbench);
+        if !reads.is_empty() {
+            break reads;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Expected another comparison request after loading d.txt"
+        );
+        std::thread::yield_now();
+    };
+    let [next] = reads.try_into().unwrap();
+    assert_eq!(next.3.path, "e.txt");
+    publish_comparison_outcome(
+        &mut workbench,
+        &state,
+        &next,
+        GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary),
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &above,
+        9,
+        "above old\n",
+        "above current\n",
+    );
+    let after = workbench.render(&state, 100, 12).unwrap();
+
+    assert!(comparison_reads(&workbench).is_empty());
+    assert_eq!(hit(&after, "added line 05"), hit(&before, "added line 05"));
+    assert_eq!(after.cursor, before.cursor);
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert!(!workbench.git_sidebar_focused());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:c.txt")
+    );
+}
+
+#[test]
+fn refreshing_one_project_file_discards_only_its_stale_comparison() {
+    let (mut workbench, state) = open_project_diff_for(&["a", "b"]);
+    workbench.render(&state, 100, 12).unwrap();
+    let [a, b] = comparison_reads(&workbench).try_into().unwrap();
+    workbench.invalidate_git_sidebar_comparison(Some(&["a".into()]));
+    workbench.render(&state, 100, 12).unwrap();
+    let [replacement] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(replacement.3.path, "a");
+    assert_ne!(a.4, replacement.4);
+
+    publish_project_file(&mut workbench, &state, &b, 8, "old b\n", "new b\n");
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &a,
+        9,
+        GitComparison::Unstaged {
+            target: a.3.clone(),
+            baseline: index_snapshot("a", "stale", "stale a\n"),
+        },
+    );
+    assert!(workbench.documents.requests().is_empty());
+    show_project_file(
+        &mut workbench,
+        &state,
+        &replacement,
+        7,
+        "old a\n",
+        "new a\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old b");
+    hit(&frame, "old a");
+    assert_eq!(project_pane(&workbench).buffer_id, 7);
+}
+
+#[test]
+fn selecting_project_diff_files_keeps_pending_prefetches() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["a.txt", "b.txt", "c.txt"],
+    );
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    let additions = "added line\n".repeat(14);
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &first,
+        7,
+        "first old\n",
+        &format!("first current\n{additions}"),
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+    project_frame_with_deletion(&mut workbench, &state, "first old");
+    let [prefetch] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(prefetch.3.path, "b.txt");
+
+    command(&mut workbench, &state, "data.move-down");
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:b.txt")
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+    command(&mut workbench, &state, "data.move-down");
+    let [selected] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(selected.3.path, "c.txt");
+    assert_ne!(selected.4, prefetch.4);
+
+    show_project_file(
+        &mut workbench,
+        &state,
+        &selected,
+        9,
+        "selected old\n",
+        "selected current\n",
+    );
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &prefetch,
+        8,
+        "prefetched old\n",
+        "prefetched current\n",
+    );
+    assert_eq!(project_pane(&workbench).buffer_id, 9);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:c.txt")
+    );
+    command(&mut workbench, &state, "data.move-up");
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+    assert!(comparison_reads(&workbench).is_empty());
+}
+
+#[test]
+fn scrolling_down_keeps_loaded_rows_visible_until_the_next_diff_arrives() {
+    let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt", "gamma.txt"]);
+    state.editor_options.scroll_lines = 40;
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "original",
+        numbered_lines("alpha", 0..30).trim_end(),
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "original");
+    assert!(comparison_reads(&workbench).is_empty());
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "alpha 00",
+    );
+    let blocked = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&blocked, "alpha 29").1, 7);
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(beta.3.path, "beta.txt");
+    mouse(
+        &mut workbench,
+        &state,
+        &blocked,
+        MouseKind::ScrollDown,
+        "alpha 29",
+    );
+    let waiting = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&waiting, "alpha 29").1, 7);
+    assert!(comparison_reads(&workbench).is_empty());
+
+    publish_project_file(&mut workbench, &state, &beta, 8, "beta old", "beta new");
+    let ready = project_frame_with_deletion(&mut workbench, &state, "beta old");
+    assert_eq!(hit(&ready, "alpha 29").1, 7);
+    assert_eq!(hit(&ready, "beta old").1, 9);
+    state.editor_options.scroll_lines = 1;
+    mouse(
+        &mut workbench,
+        &state,
+        &ready,
+        MouseKind::ScrollDown,
+        "alpha 29",
+    );
+    let resumed = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&resumed, "beta new").1, 9);
+}
+
+#[test]
+fn scrolling_up_prefetches_the_previous_diff_and_stops_at_the_loaded_header() {
+    let (mut workbench, mut state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    workbench.set_terminal_focused(false);
+    comparison_reads(&workbench);
+    command(&mut workbench, &state, "data.move-down");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        7,
+        "beta old",
+        &numbered_lines("beta", 0..30),
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "beta old");
+    state.editor_options.scroll_lines = 8;
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "beta 00",
+    );
+    let down = workbench.render(&state, 100, 12).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+    workbench.invalidate_git_sidebar_comparison(Some(&["alpha.txt".into()]));
+    workbench.set_terminal_focused(true);
+    state.editor_options.scroll_lines = 1;
+    mouse(
+        &mut workbench,
+        &state,
+        &down,
+        MouseKind::ScrollUp,
+        "beta 08",
+    );
+    let up = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&up, "beta 08").1, hit(&down, "beta 08").1 + 1);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(alpha.3.path, "alpha.txt");
+
+    state.editor_options.scroll_lines = 20;
+    mouse(&mut workbench, &state, &up, MouseKind::ScrollUp, "beta 08");
+    let blocked = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&blocked, "beta old").1, 1);
+    publish_comparison_outcome(
+        &mut workbench,
+        &state,
+        &alpha,
+        GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary),
+    );
+    let ready = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&ready, "beta old").1, 1);
+    mouse(
+        &mut workbench,
+        &state,
+        &ready,
+        MouseKind::ScrollUp,
+        "beta old",
+    );
+    let resumed = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&resumed, "beta old").1, 3);
+}
+
+#[test]
+fn scrolling_down_uses_the_visible_diff_while_a_refresh_is_pending() {
+    let (mut workbench, mut state) = show_folded_project_diff();
+    state.editor_options.scroll_lines = 1;
+    workbench.invalidate_git_sidebar_comparison(None);
+    workbench.refresh_open_git_project(&state);
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(refresh.3.path, "review.txt");
+
+    let before = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &before,
+        MouseKind::ScrollDown,
+        "old opening",
+    );
+    let after = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(
+        hit(&after, "old opening").1 + 1,
+        hit(&before, "old opening").1
+    );
+}
+
+#[test]
+fn saving_a_restored_diff_includes_dirty_files_outside_the_prefetch_window() {
+    let (mut workbench, mut state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    state.buffers[0].modified = true;
+    let mut restored = restore_two_file_project(&workbench, &mut state);
+    let [alpha] = comparison_reads(&restored).try_into().unwrap();
+    publish_project_file(&mut restored, &state, &alpha, 7, "old", "alpha");
+    restored
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 8,
+                version: 2,
+                modified: true,
+                readonly: false,
+                language: None,
+                path: None,
+                text: "unsaved beta".into(),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    assert!(comparison_reads(&restored).is_empty());
+    assert!(
+        restored
+            .native("quit", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    command(&mut restored, &state, "write-quit");
+    let [
+        DocumentRequest::Save {
+            buffer_id: 8,
+            sequence,
+            ..
+        },
+    ] = restored.documents.requests()[..]
+    else {
+        panic!("expected only the offscreen worktree document to be saved")
+    };
+    assert!(restored.active_git_project());
+    restored
+        .apply_document(
+            DocumentEvent::Saved {
+                buffer_id: 8,
+                sequence,
+                version: 2,
+            },
+            &state,
+        )
+        .unwrap();
+    assert!(!restored.active_git_project());
+}
+
+#[test]
+fn removing_the_top_project_diff_file_keeps_the_active_file_cursor() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "alpha old\n",
+        "alpha live\n",
+    );
+    workbench.render(&state, 100, 12).unwrap();
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        8,
+        "heading\nbeta old\nending\n",
+        "heading\nbeta live\nending\n",
+    );
+    let before = project_frame_with_deletion(&mut workbench, &state, "beta old");
+    command(&mut workbench, &state, "focus-right");
+    mouse(
+        &mut workbench,
+        &state,
+        &before,
+        MouseKind::Press,
+        "beta live",
+    );
+    let pane = workbench.active_pane().unwrap();
+    assert_eq!(pane.buffer_id, 8);
+    let position = workbench
+        .documents
+        .position(pane.buffer_id, pane.view_id)
+        .unwrap();
+    assert_eq!(position.0, 1);
+
+    let subscription = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .subscription()
+        .unwrap();
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["beta.txt"],
+    );
+    workbench.poll_git_comparison();
+    let after = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(workbench.active_pane(), Some(pane));
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some(position)
+    );
+    assert_eq!(hit(&after, "beta live").1, after.cursor.unwrap().1);
+}
+
+#[test]
+fn refreshing_an_unrelated_file_does_not_accept_an_invalidated_comparison() {
+    let (mut workbench, state) = standalone_staged_comparison("initial contents\n");
+    workbench.invalidate_git_sidebar_comparison(None);
+    let [refresh] = comparison_reads(&workbench).try_into().unwrap();
+    workbench.invalidate_git_sidebar_comparison(Some(&["note.txt".into()]));
+    workbench.invalidate_git_sidebar_comparison(Some(&["other.txt".into()]));
+
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &refresh,
+        9,
+        GitComparison::Staged {
+            target: refresh.3.clone(),
+            baseline: "before\n".into(),
+            patch_revision: None,
+            hunks: Vec::new(),
+        },
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    let [replacement] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(replacement.3, refresh.3);
+}
+
+#[test]
+fn unified_project_diff_half_page_scroll_lands_on_the_visible_source() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let baseline = format!("start\n{}end", numbered_lines("removed", 1..=10));
+    publish_project_file(&mut workbench, &state, &read, 7, &baseline, "start\nend");
+    project_frame_with_deletion(&mut workbench, &state, "removed 01");
+    command(&mut workbench, &state, "focus-right");
+    let pane = workbench.active_pane().unwrap();
+    workbench.key("l", &state, 100).unwrap();
+
+    command(&mut workbench, &state, "page-half-down");
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    let height = workbench.editor_area(100, 12).height;
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), ((height - 1) / 2, 1));
+
+    command(&mut workbench, &state, "page-half-up");
+    assert!(workbench.active_git_baseline().is_none());
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 1)));
+}
+
+#[test]
+fn project_diff_shows_an_unavailable_file_and_keeps_other_files_accessible() {
+    let state = SessionSnapshot {
+        styles: diff_styles(),
+        editor_options: zess_plugin::EditorOptions {
+            mouse: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["alpha.txt", "binary.dat"],
+    );
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "alpha base\n",
+        "alpha edited\n",
+    );
+    let [binary] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(binary.3.path, "binary.dat");
+
+    let error = "Binary file";
+    let effects = publish_comparison_outcome(
+        &mut workbench,
+        &state,
+        &binary,
+        GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary),
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Notice(_)))
+    );
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:alpha.txt")
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    let (column, row) = hit(&frame, error);
+    assert_eq!(span_at(&frame, column, row).style, "error");
+    assert!(
+        span_at(&frame, column, row - 1)
+            .text
+            .starts_with("binary.dat")
+    );
+
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, error);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:binary.dat")
+    );
+    workbench.key("k", &state, 100).unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:alpha.txt")
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "alpha edited",
+    );
+    command(&mut workbench, &state, "diff.apply-selection");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 7, request, .. }] if request.lines == std::slice::from_ref(&(0..=0))
+    ));
+}
+
+#[test]
+fn project_diff_shows_loading_for_each_buffer_until_its_first_snapshot() {
+    use std::time::{Duration, Instant};
+
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let pane = project_pane(&workbench);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    let render = |workbench: &mut Workbench, at| {
+        let mut frame = Frame {
+            width: 80,
+            height: 6,
+            rows: vec![zess_ui::FrameRow::default(); 6],
+            ..Default::default()
+        };
+        let area = PreviewArea {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 6,
+        };
+        workbench.statuslines.begin_frame(at);
+        assert!(workbench.render_git_comparison(pane, &mut frame, area, true, &state));
+        workbench.statuslines.finish_frame();
+        frame
+    };
+    let indicators = |frame: &Frame| {
+        frame
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.spans
+                    .iter()
+                    .any(|span| span.style == "status" && span.text.trim() == "…")
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+    };
+    let start_read = |workbench: &mut Workbench, request: &ComparisonRead, buffer_id| {
+        let target = &request.3;
+        publish_comparison(
+            workbench,
+            &state,
+            request,
+            buffer_id,
+            GitComparison::Unstaged {
+                target: target.clone(),
+                baseline: index_snapshot(&target.path, &"a".repeat(40), "base\n"),
+            },
+        );
+        assert_eq!(
+            workbench.documents.requests(),
+            [DocumentRequest::Read { buffer_id }]
+        );
+    };
+
+    let later = Instant::now() + Duration::from_secs(1);
+    let frame = render(&mut workbench, later);
+    assert_eq!(hit(&frame, "alpha.txt").1, 0);
+    assert!(indicators(&frame).is_empty());
+
+    let before = Instant::now();
+    start_read(&mut workbench, &alpha, 7);
+    let after = Instant::now();
+    assert!(indicators(&render(&mut workbench, before)).is_empty());
+    let deadline = before
+        + workbench
+            .statuslines
+            .loading_poll_timeout(before, Duration::from_secs(1));
+    assert!(
+        (before + Duration::from_millis(200)..=after + Duration::from_millis(200))
+            .contains(&deadline)
+    );
+    assert!(workbench.statuslines.loading_due(deadline));
+    assert_eq!(indicators(&render(&mut workbench, deadline)), [1]);
+
+    command(&mut workbench, &state, "data.move-down");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(beta.3.path, "beta.txt");
+    let frame = render(&mut workbench, later);
+    assert_eq!(hit(&frame, "beta.txt").1, 0);
+    assert!(indicators(&frame).is_empty());
+    start_read(&mut workbench, &beta, 8);
+    command(&mut workbench, &state, "data.move-up");
+    let later = Instant::now() + Duration::from_secs(1);
+    assert_eq!(indicators(&render(&mut workbench, later)), [1, 3]);
+
+    publish_project_snapshot(&mut workbench, &state, 8, beta.2, "beta live\n");
+    let frame = render(&mut workbench, later);
+    hit(&frame, "beta live");
+    assert_eq!(indicators(&frame), [1]);
+
+    publish_project_snapshot(&mut workbench, &state, 7, alpha.2, "alpha live\n");
+    let frame = render(&mut workbench, later);
+    hit(&frame, "alpha live");
+    assert!(indicators(&frame).is_empty());
+}
+
+#[test]
+fn project_diff_opens_the_worktree_at_the_focused_baseline_line() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "old opening",
+    );
+    let source = workbench.active_pane().unwrap();
+    command(&mut workbench, &state, "count-1");
+    command(&mut workbench, &state, "count-7");
+    command(&mut workbench, &state, "goto-file-start");
+    let (baseline, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(
+        baseline
+            .view(crate::pages::live_diff::BASELINE_VIEW)
+            .cursor()
+            .0,
+        16
+    );
+
+    assert!(workbench.key("g", &state, 100).unwrap().is_empty());
+    let effects = workbench.key("space", &state, 100).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenComparisonSource { source: actual, path, line: 17 }]
+            if *actual == source && path == "review.txt"
+    ));
+    assert!(workbench.active_git_project());
+}
+
+#[test]
+fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests() {
+    let mut registry = Registry::<()>::default();
+    registry.mode("git-sidebar", "filter");
+    registry.register_action(
+        "data.filter",
+        "Filter items",
+        zess_plugin::CommandScope::focused(&["filter-list"]),
+        CommandImplementation::Native,
+    );
+    registry.binding("filter-list", "normal", &["/"], "data.filter");
+    registry.register_action(
+        "prompt.cancel",
+        "Cancel prompt",
+        zess_plugin::CommandScope::focused(&["global"]),
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "prompt", &["Esc"], "prompt.cancel");
+    registry.register_action(
+        "prompt.submit",
+        "Submit prompt",
+        zess_plugin::CommandScope::focused(&["global"]),
+        CommandImplementation::Native,
+    );
+    registry.binding("global", "prompt", &["Enter"], "prompt.submit");
+    let (mut workbench, state) = browser();
+    let wire = serde_json::to_value(registry.binding_catalog()).unwrap();
+    workbench.set_catalog(serde_json::from_value(wire).unwrap());
+    let (sidebar, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = [
+        "aaa/alpha.txt",
+        "client/src/beta.txt",
+        "other/client/src/beta.txt",
+    ];
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        sidebar,
+        generation,
+        DiffSide::Unstaged,
+        &files,
+    );
+    let [initial] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(initial.3.path, "aaa/alpha.txt");
+
+    workbench.render(&state, 100, 18).unwrap();
+    workbench.pages.take_requests();
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste("./client/src", &state).unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:client/src/beta.txt")
+    );
+    assert!(workbench.pages.take_requests().is_empty());
+    workbench.key("Esc", &state, 100).unwrap();
+    assert!(!workbench.editor.prompt_active());
+    let saved = workbench.git.as_ref().unwrap().pages.snapshot();
+    assert_eq!(saved.stack.last().unwrap().mode, "normal");
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:aaa/alpha.txt")
+    );
+    assert!(workbench.pages.take_requests().is_empty());
+
+    workbench.key("/", &state, 100).unwrap();
+    workbench.paste("./client/src", &state).unwrap();
+    workbench.key("Enter", &state, 100).unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:client/src/beta.txt")
+    );
+    assert!(workbench.pages.take_requests().is_empty());
+}
+
+#[test]
+fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
+    let (mut workbench, state) = project_diff_with_collapsed_sidebar_directory();
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    workbench.activate_git_project();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("directory:z")
+    );
+    workbench.pages.take_requests();
+
+    command(&mut workbench, &state, "focus-right");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "alpha live",
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:z/beta.txt"),
+    );
+    assert!(workbench.pages.take_requests().into_iter().any(|message| matches!(
+        message,
+        ClientMessage::Resource {
+            request: ResourceRequest::Update { input, event: ResourceEvent::Select { .. }, .. },
+        } if input.selection.primary.as_deref() == Some("file:z/beta.txt")
+    )));
+}
+
+#[test]
+fn inserting_a_line_above_the_project_diff_viewport_keeps_its_source_anchor() {
+    let (mut workbench, mut state) = show_folded_project_diff();
+    state.editor_options.scroll_lines = 6;
+    let pane = workbench.active_pane().unwrap();
+    let before = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &before,
+        MouseKind::ScrollDown,
+        "old opening",
+    );
+    let scrolled = workbench.render(&state, 100, 12).unwrap();
+    let anchor = hit(&scrolled, "context 03").1;
+    assert_eq!(anchor, 0);
+    assert!(scrolled.cursor.is_none());
+
+    workbench
+        .documents
+        .edit(pane.buffer_id, pane.view_id, |text| {
+            text.replace_line_range(pane.view_id, 1..2, "new line\ninserted line\n".into())
+        })
+        .unwrap();
+    let waiting = workbench.render(&state, 100, 12).unwrap();
+    assert!(waiting.cursor.is_none());
+    assert_eq!(
+        workbench
+            .documents
+            .position(pane.buffer_id, pane.view_id)
+            .unwrap()
+            .0,
+        0
+    );
+
+    let updated = project_frame_with_deletion(&mut workbench, &state, "old closing");
+    assert_eq!(hit(&updated, "context 03").1, anchor);
+    assert!(updated.cursor.is_none());
+    assert_fold_marker(&workbench, &updated);
+}
+
+#[test]
+fn unified_project_diff_moves_through_removed_lines_and_preserves_the_target_column() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "first\nearlier\nsecond\nthird\nshared line\nx\nremoved line\nlast",
+        "first\nsecond\nthird\nshared line\nadded line\nlast",
+    );
+    let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "removed line", 18);
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "shared line",
+    );
+    let pane = workbench.active_pane().unwrap();
+    for _ in 0..3 {
+        workbench.key("l", &state, 100).unwrap();
+    }
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((3, 3)));
+    for (key, baseline, position) in [
+        ("j", true, (5, 1)),
+        ("Down", true, (6, 3)),
+        ("j", false, (4, 3)),
+        ("k", true, (6, 3)),
+        ("Up", true, (5, 1)),
+        ("k", false, (3, 3)),
+    ] {
+        workbench.key(key, &state, 100).unwrap();
+        let old = workbench.active_git_baseline();
+        assert_eq!(old.is_some(), baseline, "{key} to {position:?}");
+        let cursor = if let Some((text, _)) = old {
+            text.view(BASELINE_VIEW).cursor()
+        } else {
+            workbench.documents.position(7, pane.view_id).unwrap()
+        };
+        assert_eq!(cursor, position);
+    }
+    command(&mut workbench, &state, "count-2");
+    workbench.key("j", &state, 100).unwrap();
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), (6, 3));
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Stage { buffer_id: 7, request, .. }]
+            if request.lines == std::slice::from_ref(&(4..=4))
+    ));
+}
+
+#[test]
+fn unified_project_diff_moves_across_the_line_break_between_removed_and_added_text() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let pane = workbench.active_pane().unwrap();
+    workbench.key("h", &state, 100).unwrap();
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), (0, "old opening".len()));
+    workbench.key("l", &state, 100).unwrap();
+    assert!(workbench.active_git_baseline().is_none());
+    assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 0)));
+}
+
+#[test]
+fn unified_project_diff_visits_deletions_on_both_sides_of_a_file_boundary() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        GitComparison::UnstagedDeletion {
+            target: alpha.3.clone(),
+            baseline: index_snapshot("alpha.txt", &"a".repeat(40), "removed first\nremoved end"),
+        },
+    );
+    workbench.documents.requests();
+    publish_project_snapshot(&mut workbench, &state, 7, alpha.2, "");
+    project_frame_with_deletion(&mut workbench, &state, "removed end");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        8,
+        "removed start\nnext",
+        "next",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "removed start");
+    command(&mut workbench, &state, "focus-right");
+
+    for (key, buffer, row) in [("j", 7, 1), ("j", 8, 0), ("k", 7, 1)] {
+        workbench.key(key, &state, 100).unwrap();
+        let (text, pane) = workbench.active_git_baseline().unwrap();
+        assert_eq!(
+            (pane.buffer_id, text.view(BASELINE_VIEW).cursor().0),
+            (buffer, row)
+        );
+    }
+}
+
+#[test]
+fn project_diff_reserves_a_read_for_navigation_and_retries_the_latest_selection() {
+    let (mut workbench, state) = open_project_diff_for(&["a", "b", "c", "d", "e"]);
+    workbench.render(&state, 100, 20).unwrap();
+    let [first, second, third] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(
+        [
+            first.3.path.as_str(),
+            second.3.path.as_str(),
+            third.3.path.as_str()
+        ],
+        ["a", "b", "c"]
+    );
+    for _ in 0..3 {
+        command(&mut workbench, &state, "data.move-down");
+    }
+    let [fourth] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(fourth.3.path, "d");
+    command(&mut workbench, &state, "data.move-down");
+    workbench.render(&state, 100, 20).unwrap();
+    assert!(comparison_reads(&workbench).is_empty());
+
+    publish_project_file(&mut workbench, &state, &third, 9, "old c\n", "new c\n");
+    let [selected] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(selected.3.path, "e");
+    show_project_file(&mut workbench, &state, &selected, 11, "old e\n", "new e\n");
+    assert_eq!(project_pane(&workbench).buffer_id, 11);
+}
+
+#[test]
+fn scrolling_a_diff_reveals_the_selected_file_in_a_short_inactive_sidebar() {
+    let (mut workbench, state) = project_diff_with_collapsed_sidebar_directory();
+    let sidebar = workbench.active_pane().unwrap().view_id;
+    command(&mut workbench, &state, "hsplit");
+    let focused = workbench.active_pane();
+    let frame = workbench.render(&state, 100, 10).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::ScrollDown,
+        "alpha live",
+    );
+    assert_eq!(workbench.active_pane(), focused);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("directory:z")
+    );
+
+    workbench.focus_pane(sidebar);
+    let frame = workbench.render(&state, 100, 10).unwrap();
+    let (_, area) = workbench
+        .pane_rectangles(100, 10)
+        .into_iter()
+        .find(|(pane, _)| pane.view_id == sidebar)
+        .unwrap();
+    assert!(frame.rows.iter().enumerate().any(|(row, line)| {
+        let text: String = line.spans.iter().map(|span| span.text.as_str()).collect();
+        text.find("beta.txt")
+            .is_some_and(|offset| area.contains(text[..offset].width(), row))
+    }));
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:z/beta.txt")
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The same staged symbol is selected before and after a stale result so the test can follow focus, refreshed identity, and the eventual source line."
+)]
+fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 6)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(&state, &["a.rs", "z.rs"], &["z.rs"], &["a.rs"]),
+        &[],
+    );
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(
+        &mut workbench,
+        &state,
+        &first,
+        7,
+        "old a\n",
+        &format!("fn duplicate() {{}}\n{}", "// context\n".repeat(50)),
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+    assert!(workbench.git_sidebar_focused());
+
+    for key in ["space", "s"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
+    let (symbols_id, targets) = workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::ProjectSymbols {
+                        subscription_id,
+                        targets,
+                    },
+            } => Some((subscription_id, targets)),
+            _ => None,
+        })
+        .expect("expected a symbol scan covering both Project Diff files");
+    assert_eq!(
+        targets
+            .iter()
+            .map(|(side, target)| (*side, target.path.as_str()))
+            .collect::<Vec<_>>(),
+        [(DiffSide::Unstaged, "a.rs"), (DiffSide::Staged, "z.rs")]
+    );
+    let symbols = targets
+        .into_iter()
+        .enumerate()
+        .map(|(index, (side, target))| ProjectSymbol {
+            side,
+            target,
+            source: zess_plugin::SymbolSourceFingerprint(
+                [u8::try_from(index).expect("the fixture document count fits the fingerprint byte");
+                    16],
+            ),
+            symbol: zess_plugin::OutlineSymbol {
+                id: "function:duplicate".into(),
+                name: "duplicate".into(),
+                kind: "function_item".into(),
+                line: index * 11,
+                column: 0,
+                depth: 0,
+            },
+        })
+        .collect::<Vec<_>>();
+    publish_git_update(
+        &mut workbench,
+        &state,
+        symbols_id,
+        0,
+        ResourceUpdateKind::ProjectSymbols(symbols.clone()),
+        Vec::new(),
+        None,
+    );
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    hit(&frame, "a.rs:1  function_item duplicate");
+    hit(&frame, "z.rs:12  function_item duplicate");
+    workbench.pages.filter(Some(&PageFilter {
+        kind: FilterKind::Plain,
+        text: "z.rs".into(),
+    }));
+    assert!(workbench.key("Enter", &state, 100).unwrap().is_empty());
+    let [second] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(second.2, DiffSide::Staged);
+    assert_eq!(second.3.path, "z.rs");
+    let rejected = publish_git_update(
+        &mut workbench,
+        &state,
+        second.0,
+        second.1,
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Unavailable(
+            GitComparisonUnavailable::Failed {
+                error: zess_error::ErrorReport::message("The source has changed"),
+            },
+        )),
+        Vec::new(),
+        None,
+    );
+    assert!(matches!(rejected.as_slice(), [Effect::Notice(_)]));
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:a.rs")
+    );
+    let refreshed = workbench.pages.subscription().unwrap();
+    assert_ne!(refreshed, symbols_id);
+    assert!(
+        workbench
+            .pages
+            .take_requests()
+            .iter()
+            .any(|message| matches!(
+                message, ClientMessage::Resource {
+                    request: ResourceRequest::ProjectSymbols { subscription_id, .. }
+                } if *subscription_id == refreshed
+            ))
+    );
+    let mut symbols = symbols;
+    symbols[1].symbol.line = 12;
+    symbols[1].source = zess_plugin::SymbolSourceFingerprint([2; 16]);
+    publish_git_update(
+        &mut workbench,
+        &state,
+        refreshed,
+        0,
+        ResourceUpdateKind::ProjectSymbols(symbols),
+        Vec::new(),
+        None,
+    );
+    assert!(workbench.key("Enter", &state, 100).unwrap().is_empty());
+    let [second] = comparison_reads(&workbench).try_into().unwrap();
+    let context = format!(
+        "{}fn duplicate() {{}}\n{}",
+        "// leading context\n".repeat(11),
+        "// trailing context\n".repeat(8)
+    );
+    publish_git_update(
+        &mut workbench,
+        &state,
+        second.0,
+        second.1,
+        ResourceUpdateKind::GitComparison(GitComparisonOutcome::Symbol {
+            document: GitComparisonDocument {
+                buffer_id: 8,
+                comparison: GitComparison::Staged {
+                    target: second.3,
+                    baseline: format!("old z\n{context}old tail"),
+                    patch_revision: None,
+                    hunks: Vec::new(),
+                },
+            },
+            version: 1,
+        }),
+        Vec::new(),
+        None,
+    );
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 8,
+                version: 1,
+                modified: false,
+                readonly: true,
+                language: Some("rust".into()),
+                path: None,
+                text: format!("new z\n{context}new tail"),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_git_comparison();
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        if frame.rows.iter().any(|row| {
+            row.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+                .contains("fn duplicate() {}")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hidden symbol was not revealed"
+        );
+        std::thread::yield_now();
+    }
+    assert!(workbench.active_git_project());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
+    assert_eq!(workbench.documents.position(8, 1).unwrap().0, 12);
+    assert!(workbench.documents.text(8).unwrap().readonly());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:z.rs")
+    );
+}
+
+#[test]
+fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_comparison() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Staged,
+        &["a.rs", "binary.dat", "z.rs"],
+    );
+    let [first] = comparison_reads(&workbench).try_into().unwrap();
+    let mut context = String::new();
+    for line in 1..=26 {
+        writeln!(context, "context {line}").unwrap();
+    }
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &first,
+        7,
+        &format!("old first\n{context}old second\n"),
+        &format!("new first\n{context}new second\n"),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old first");
+    let mut reads = comparison_reads(&workbench);
+    command(&mut workbench, &state, "focus-right");
+
+    for key in ["2", "]", "g"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 0);
+    reads.extend(comparison_reads(&workbench));
+    let binary = reads
+        .iter()
+        .find(|read| read.3.path == "binary.dat")
+        .unwrap();
+    assert_eq!(binary.2, DiffSide::Staged);
+    publish_comparison_outcome(
+        &mut workbench,
+        &state,
+        binary,
+        GitComparisonOutcome::Unavailable(GitComparisonUnavailable::Binary),
+    );
+    workbench.poll_git_comparison();
+    reads.extend(comparison_reads(&workbench));
+    let [_, last] = reads.try_into().unwrap();
+    assert_eq!(last.3.path, "z.rs");
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
+
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &last,
+        8,
+        "header\nold target\n",
+        "header\nnew target\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old target");
+    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
+    assert_eq!(workbench.documents.position(8, 1).unwrap().0, 1);
+    assert!(workbench.documents.text(8).unwrap().readonly());
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:z.rs")
+    );
+    for (prefix, key, buffer, line) in [("[", "g", 7, 27), ("[", "G", 7, 0), ("]", "G", 8, 1)] {
+        for key in [prefix, key] {
+            assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+        }
+        assert_eq!(workbench.active_document(&state).unwrap().buffer_id, buffer);
+        assert_eq!(workbench.documents.position(buffer, 1).unwrap().0, line);
+    }
+}

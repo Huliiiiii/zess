@@ -1,0 +1,425 @@
+use super::*;
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The publications build on the preceding worktree revisions so the test can distinguish applicable deltas from a gap that requires a snapshot."
+)]
+fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
+    use zess_git::{GitLineCountPhase, GitWorktreeUpdate, LineStats};
+
+    let (mut workbench, state) = browser();
+    let (sidebar, sidebar_generation) = open_git_sidebar(&mut workbench, &state);
+    let mut untracked = git_worktree_snapshot(
+        &state,
+        &["new.txt", "other.txt"],
+        &[],
+        &["new.txt", "other.txt"],
+    );
+    untracked.entries[0].status = zess_git::WorktreeEntryStatus::Untracked;
+    untracked.line_counts = GitLineCountPhase::Pending;
+    let publish = |workbench: &mut Workbench, subscription_id, generation, snapshot| {
+        let metadata = git_file_metadata(workbench, subscription_id);
+        workbench
+            .apply_resource(
+                ResourceUpdate {
+                    subscription_id,
+                    generation,
+                    kind: ResourceUpdateKind::Page,
+                    document_scoped: false,
+                    cache: zess_protocol::resource::ResourceCacheUpdate::default(),
+                    metadata: Some(metadata),
+                    patch_revision: None,
+                    document: None,
+                    output: PluginOutput {
+                        display: Some(Display::default()),
+                        git_worktree: Some(snapshot),
+                        ..Default::default()
+                    },
+                },
+                &state,
+            )
+            .unwrap();
+    };
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Snapshot(untracked.clone()),
+    );
+
+    let mut added = git_worktree_snapshot(
+        &state,
+        &["new.txt", "other.txt"],
+        &["new.txt"],
+        &["other.txt"],
+    );
+    added.entries[0].status = zess_git::WorktreeEntryStatus::Tracked {
+        index: zess_git::TrackedChange::Added,
+        worktree: zess_git::TrackedChange::Unmodified,
+    };
+    added.line_counts = GitLineCountPhase::Pending;
+    let changes = workbench.pages.subscription().unwrap();
+    let stage_delta = added.delta_from(&untracked).unwrap();
+    assert_eq!(stage_delta.upserted.len(), 1);
+    publish(
+        &mut workbench,
+        changes,
+        0,
+        GitWorktreeUpdate::Delta(stage_delta.clone()),
+    );
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Delta(stage_delta),
+    );
+
+    let mut old_counts = untracked.clone();
+    old_counts.line_counts = GitLineCountPhase::Complete;
+    old_counts.entries[0].line_stats = Some(LineStats {
+        additions: 99,
+        deletions: 0,
+    });
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Delta(old_counts.delta_from(&untracked).unwrap()),
+    );
+    let git = workbench.git.as_ref().unwrap();
+    assert!(
+        git.pages
+            .git_sidebar_selection_has_changes(DiffSide::Staged)
+    );
+    assert!(
+        !git.pages
+            .git_sidebar_selection_has_changes(DiffSide::Unstaged)
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    let (_, row) = hit(&frame, "new.txt");
+    assert!(
+        frame.rows[usize::from(row)]
+            .spans
+            .iter()
+            .any(|span| span.text == "A")
+    );
+    assert!(
+        !frame.rows[usize::from(row)]
+            .spans
+            .iter()
+            .any(|span| span.text == "+99")
+    );
+    hit(&frame, "other.txt");
+    let recoveries = |workbench: &Workbench| {
+        workbench
+            .pages
+            .take_requests()
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::Resource {
+                    request: ResourceRequest::GitWorktree { subscription_id },
+                } => Some(subscription_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(recoveries(&workbench).is_empty());
+
+    let mut counted = added.clone();
+    counted.line_counts = GitLineCountPhase::Complete;
+    counted.entries[0].line_stats = Some(LineStats {
+        additions: 7,
+        deletions: 0,
+    });
+    publish(
+        &mut workbench,
+        changes,
+        0,
+        GitWorktreeUpdate::Delta(counted.delta_from(&added).unwrap()),
+    );
+
+    comparison_reads(&workbench);
+    let mut same_status = counted.clone();
+    same_status.scan = zess_git::GitStatusRevision::next();
+    let mut rewritten = same_status.delta_from(&counted).unwrap();
+    assert!(rewritten.upserted.is_empty());
+    rewritten.changed_comparisons.push("new.txt".into());
+    publish(
+        &mut workbench,
+        changes,
+        0,
+        GitWorktreeUpdate::Delta(rewritten.clone()),
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(read.3.path, "new.txt");
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Delta(rewritten),
+    );
+    assert!(comparison_reads(&workbench).is_empty());
+
+    let predecessor = git_worktree_snapshot(&state, &["other.txt"], &[], &["other.txt"]);
+    let latest = git_worktree_snapshot(&state, &["other.txt"], &["other.txt"], &[]);
+    let gap = latest.delta_from(&predecessor).unwrap();
+    for _ in 0..2 {
+        publish(
+            &mut workbench,
+            sidebar,
+            sidebar_generation,
+            GitWorktreeUpdate::Delta(gap.clone()),
+        );
+    }
+    assert_eq!(recoveries(&workbench), [sidebar]);
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:new.txt")
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    hit(&frame, "new.txt");
+    publish(
+        &mut workbench,
+        sidebar,
+        sidebar_generation,
+        GitWorktreeUpdate::Snapshot(latest),
+    );
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:other.txt")
+    );
+    assert!(recoveries(&workbench).is_empty());
+}
+
+#[test]
+fn project_diff_matches_return_values_across_a_blank_line() {
+    let (mut workbench, state) = open_project_diff_for(&["example.rs"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "let snapshot = load();\n\n(snapshot, Some(id),\n Some(history))\n",
+        "(Some(id), Some(history))\n\nlet snapshot = load_all();\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "let snapshot = load();");
+    let (x, y) = hit(&frame, "(Some(id), Some(history))");
+    assert_eq!(span_at(&frame, x + 1, y).style, "diff.added");
+    let (x, y) = hit(&frame, "snapshot, Some(id)");
+    assert_eq!(span_at(&frame, x, y).style, "diff.deleted.word");
+}
+
+#[test]
+fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
+    let (mut workbench, state) = open_project_diff_for(&["example.rs"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "\tread(id);\n",
+        "  read(id);\n",
+    );
+    command(&mut workbench, &state, "git.diff.layout.toggle");
+    let split = project_frame_with_deletion(&mut workbench, &state, "read(id)");
+    let (old, _) = hit(&split, "read(id)");
+    command(&mut workbench, &state, "git.diff.layout.toggle");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    let (current, row) = hit(&frame, "read(id)");
+    assert_eq!(hit(&frame, "←").1, row);
+    assert_eq!(current + 2, old);
+    command(&mut workbench, &state, "focus-left");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&frame, "read(id)"), (old, row));
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "read(id)");
+    mouse(&mut workbench, &state, &frame, MouseKind::Drag, "d(id)");
+    mouse(&mut workbench, &state, &frame, MouseKind::Release, "d(id)");
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "read"
+    )));
+}
+
+#[test]
+fn project_diff_highlights_only_inserted_words_on_a_replaced_line() {
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "column: Ident,\n",
+        "column: &'a Ident,\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "column: Ident,");
+    assert_solid_diff_line(&frame, "column: Ident,", frame.width, "diff.deleted");
+    let (x, y) = hit(&frame, "&'a");
+    let word = span_at(&frame, x, y);
+    assert_eq!(word.text, "&'a");
+    assert_eq!(word.style, "diff.added.word");
+    for column in [x - 1, x + 3, x + 4, frame.width - 1] {
+        assert_eq!(span_at(&frame, column, y).style, "diff.added");
+    }
+}
+
+#[test]
+fn project_diff_keeps_deleted_function_lines_uniform_after_a_rewritten_header() {
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "impl<'a> ScalarField<'a> {\n    fn get(&'a self) -> &'a Ident {\n        &self.column\n    }\n\n",
+        "impl ScalarField<'_> {\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "impl<'a>");
+    let (x, y) = hit(&frame, "impl<'a>");
+    assert_eq!(span_at(&frame, x + 4, y).style, "diff.deleted.word");
+    let (x, y) = hit(&frame, "'_>");
+    assert_eq!(span_at(&frame, x + 1, y).style, "diff.added.word");
+    let (x, y) = hit(&frame, "    fn get");
+    for row in y..y + 4 {
+        for column in x..frame.width {
+            assert_eq!(span_at(&frame, column, row).style, "diff.deleted");
+        }
+    }
+}
+
+#[test]
+fn project_diff_highlights_words_after_a_tab_and_a_wide_character() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "\t界 old end\n",
+        "\t界 new end\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "界 old end");
+    for (word, role) in [("old", "diff.deleted.word"), ("new", "diff.added.word")] {
+        let (x, y) = hit(&frame, word);
+        let span = span_at(&frame, x, y);
+        assert_eq!(span.text, word);
+        assert_eq!(span.style, role);
+        assert_ne!(span_at(&frame, x - 1, y).style, role);
+        assert_ne!(span_at(&frame, x + 3, y).style, role);
+    }
+}
+
+#[test]
+fn raw_diff_starts_at_the_hunk_when_patch_headers_do_not_fit() {
+    for (lines, height, first_visible) in [
+        (2, 18, "diff --git a/note.txt b/note.txt"),
+        (40, 8, "@@ -0,0 +1,40 @@"),
+    ] {
+        let (mut workbench, state) = browser();
+        let mut raw = format!(
+            "diff --git a/note.txt b/note.txt\nindex 1111111..2222222 100644\n--- a/note.txt\n+++ b/note.txt\n@@ -0,0 +1,{lines} @@\n"
+        );
+        raw.extend((0..lines).map(|line| format!("+line {line}\n")));
+        publish(
+            &mut workbench,
+            &state,
+            PreviewContent::Diff { text: raw },
+            true,
+        );
+        let frame = workbench.render(&state, 100, height).unwrap();
+        let (_, header) = hit(&frame, "Unstaged");
+        assert_eq!(hit(&frame, first_visible).1, header + 1);
+        assert!(selected(&frame).iter().any(|row| row == "+line 0"));
+    }
+}
+
+#[test]
+fn a_binary_diff_has_no_text_selection_or_source_jump() {
+    let (mut workbench, state) = browser();
+    publish(
+        &mut workbench,
+        &state,
+        PreviewContent::Diff {
+            text: "diff --git a/f b/f\nBinary files a/f and b/f differ\n".into(),
+        },
+        true,
+    );
+    for name in [
+        "diff.range-selection",
+        "diff.move-next",
+        "diff.move-previous",
+        "diff.goto-first",
+        "diff.goto-last",
+    ] {
+        command(&mut workbench, &state, name);
+    }
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    hit(&frame, "Binary files a/f and b/f differ");
+    assert!(frame.cursor.is_none());
+    assert!(selected(&frame).is_empty());
+    workbench.pages.take_requests();
+    let effects = command(&mut workbench, &state, "diff.edit-source");
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Error(error)] if error.message == "this diff has no selected source line"
+    ));
+    assert!(workbench.pages.take_requests().is_empty());
+}
+
+#[test]
+fn switching_a_delta_row_to_source_text_preserves_patch_identity() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let rendered = concat!(
+        "\x1b]1717;1;a;2;;note.txt\x07first formatted addition\n",
+        "\x1b]1717;1;a;3;;note.txt\x07second formatted addition\n",
+        "\x1b]1717;1;a;4;;note.txt\x07third formatted addition\n",
+    );
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", REPLACEMENT, Some(rendered))]),
+        true,
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    command(&mut workbench, &state, "diff.toggle-selection");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "second formatted addition",
+    );
+    for key in ["space", "t"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(
+        frame.cursor.map(|(_, row)| row),
+        Some(hit(&frame, "second").1)
+    );
+    for key in ["m", "i", "w", "y"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let mut document = workbench.documents.draft("");
+    document.execute(1, TextCommand::PasteBefore).unwrap();
+    assert_eq!(document.text(), "second");
+    assert_eq!(
+        patch(&mut workbench, &state).rows,
+        [PatchRow(8)..=PatchRow(8)]
+    );
+
+    for key in ["space", "t"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(selected(&frame), ["second formatted addition"]);
+}
