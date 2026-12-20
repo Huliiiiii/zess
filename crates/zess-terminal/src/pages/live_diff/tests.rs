@@ -645,7 +645,7 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
     let baseline = "before\nprevious\nvisible\nfollowing\n";
     let current = "before\nprevious\nvisible\nadded\nfollowing\n";
     let (mut editor, mut documents) = staged_comparison(baseline, current);
-    editor.baseline_focused = true;
+    editor.focus = DiffFocus::Baseline;
     let area = PreviewArea {
         x: 0,
         y: 0,
@@ -728,7 +728,7 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
             ["ld ", "new-new ", "    界"],
         ),
     ] {
-        editor.baseline_focused = baseline_focused;
+        editor.focus = DiffFocus::from_baseline(baseline_focused);
         frame.rows.fill(FrameRow::default());
         editor.render_section(
             &mut frame,
@@ -855,7 +855,7 @@ fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
         std::slice::from_ref(&rows)
     );
 
-    editor.baseline_focused = true;
+    editor.focus = DiffFocus::Baseline;
     editor.index.goto_line(BASELINE_VIEW, 1);
     assert_eq!(editor.staged_hunk_patch(&documents).unwrap().rows, [rows]);
 }
@@ -905,7 +905,7 @@ fn a_staged_deletion_of_repeated_text_is_rendered_at_its_patch_position() {
         );
         assert!(editor.poll_comparison(&documents));
         editor.layout = Layout::Unified;
-        editor.baseline_focused = true;
+        editor.focus = DiffFocus::Baseline;
         editor.index.goto_line(BASELINE_VIEW, deleted);
         let area = PreviewArea {
             x: 0,

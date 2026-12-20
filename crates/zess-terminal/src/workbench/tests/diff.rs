@@ -30,6 +30,7 @@ mod pending;
 mod preview;
 mod refresh;
 mod selection;
+mod split_deletion;
 mod staging;
 
 fn numbered_lines(label: &str, lines: impl IntoIterator<Item = usize>) -> String {

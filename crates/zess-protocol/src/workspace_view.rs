@@ -41,17 +41,59 @@ pub struct ProjectPoint {
     pub offset: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionSource {
+    Baseline,
+    Current,
+}
+
+impl SectionSource {
+    pub const fn comparison_ranges(
+        self,
+        change: &zess_git::LineChange,
+    ) -> (&std::ops::Range<usize>, &std::ops::Range<usize>) {
+        match self {
+            Self::Baseline => (&change.original, &change.modified),
+            Self::Current => (&change.modified, &change.original),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFocus {
+    Current,
+    Baseline,
+    // The right column visits a deleted line in the read-only baseline.
+    SplitDeletion,
+}
+
+impl DiffFocus {
+    pub const fn from_baseline(baseline: bool) -> Self {
+        if baseline {
+            Self::Baseline
+        } else {
+            Self::Current
+        }
+    }
+
+    pub const fn is_baseline(self) -> bool {
+        matches!(self, Self::Baseline | Self::SplitDeletion)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSelection {
     pub anchor: ProjectPoint,
     pub head: ProjectPoint,
-    pub split: bool,
+    pub split_side: Option<SectionSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SectionPosition {
     pub baseline: DocumentViewState,
-    pub baseline_focused: bool,
+    pub focus: DiffFocus,
     pub current: Option<DocumentViewState>,
     pub fold_overrides: Vec<std::ops::Range<usize>>,
     pub cursor_on_closed_fold: Option<(bool, usize)>,

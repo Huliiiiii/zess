@@ -126,7 +126,7 @@ struct SourceRevision {
 #[derive(Clone, Copy)]
 struct SelectionAnchor {
     point: SelectionPoint,
-    layout: Layout,
+    split_side: Option<SectionSource>,
     revision: SourceRevision,
 }
 
@@ -139,7 +139,7 @@ enum SelectionMotion {
 
 struct ProjectSelection {
     anchor: SelectionPoint,
-    layout: Layout,
+    split_side: Option<SectionSource>,
     head: SelectionPoint,
     pending_head: Option<(usize, TextCommand)>,
     sources: HashMap<usize, SourceRevision>,
@@ -151,12 +151,20 @@ impl ProjectSelection {
     fn new(anchor: SelectionAnchor, head: SelectionPoint) -> Self {
         Self {
             anchor: anchor.point,
-            layout: anchor.layout,
+            split_side: anchor.split_side,
             head,
             pending_head: None,
             sources: HashMap::from([(anchor.point.file, anchor.revision)]),
             register: None,
             stale: false,
+        }
+    }
+
+    const fn layout(&self) -> Layout {
+        if self.split_side.is_some() {
+            Layout::Split
+        } else {
+            Layout::Unified
         }
     }
 
@@ -431,7 +439,7 @@ impl ProjectDiff {
             .map(|selection| workspace_view::ProjectSelection {
                 anchor: point(selection.anchor),
                 head: point(selection.head),
-                split: selection.layout == Layout::Split,
+                split_side: selection.split_side,
             });
         let mut sections = self.saved_sections.clone();
         for (index, file) in self.files.iter().enumerate() {
@@ -521,11 +529,7 @@ impl ProjectDiff {
             Some(ProjectSelection {
                 anchor: point(&selection.anchor)?,
                 head: point(&selection.head)?,
-                layout: if selection.split {
-                    Layout::Split
-                } else {
-                    Layout::Unified
-                },
+                split_side: selection.split_side,
                 sources: HashMap::new(),
                 pending_head: None,
                 register: None,
@@ -552,7 +556,7 @@ impl ProjectDiff {
             let Some(file) = self.file(&path) else {
                 continue;
             };
-            if self.combined_path(file).is_some() && !self.combined.contains_key(&path) {
+            if self.awaiting_combined_section(file) {
                 self.saved_sections.insert(path, position);
                 continue;
             }
@@ -632,6 +636,11 @@ impl ProjectDiff {
             && ((file.staged.is_some() && file.unstaged.is_some())
                 || self.combined.contains_key(&file.path)))
         .then_some(&file.path)
+    }
+
+    fn awaiting_combined_section(&self, file: usize) -> bool {
+        self.combined_path(file)
+            .is_some_and(|path| !self.combined.contains_key(path))
     }
 
     fn editor(&self, file: usize) -> Option<&DiffEditor> {
@@ -871,6 +880,7 @@ impl ProjectDiff {
         if !was_stale {
             for point in [&mut selection.anchor, &mut selection.head] {
                 if !selection.sources.contains_key(&point.file)
+                    && !self.awaiting_combined_section(point.file)
                     && let Some(text) = self
                         .editor(point.file)
                         .and_then(|editor| editor.section_source(documents, point.source))
@@ -883,6 +893,9 @@ impl ProjectDiff {
                 .sources
                 .retain(|file, _| (start.file..=end.file).contains(file));
             for file in start.file..=end.file {
+                if self.awaiting_combined_section(file) {
+                    continue;
+                }
                 let revision = self.source_revision(file, documents);
                 if let Some(previous) = selection.sources.get(&file) {
                     if Some(*previous) != revision {
@@ -956,13 +969,26 @@ impl ProjectDiff {
         selection.head = head;
         selection.pending_head = None;
         let source = head.source;
+        let follows_current = selection.split_side == Some(SectionSource::Current);
         self.active = head.file;
         self.enter_row = None;
-        self.editor_mut(head.file)
-            .expect("the selection head refers to a loaded comparison")
-            .goto_section_point(documents, source, head.offset);
-        if let Some((_, offset)) = self.active_source(documents) {
-            self.text_selection.as_mut().unwrap().head.offset = offset;
+        let editor = self
+            .editor_mut(head.file)
+            .expect("the selection head refers to a loaded comparison");
+        editor.goto_section_point(documents, source, head.offset);
+        if follows_current {
+            editor.follow_split_deletion();
+        }
+        self.sync_selection_head(documents);
+    }
+
+    fn sync_selection_head(&mut self, documents: &Documents) {
+        if let Some((source, offset)) = self.active_source(documents) {
+            self.text_selection.as_mut().unwrap().head = SelectionPoint {
+                file: self.active,
+                source,
+                offset,
+            };
         }
         self.update_selection_sources(documents);
     }
@@ -985,21 +1011,21 @@ impl ProjectDiff {
             return false;
         };
         let down = matches!(command, TextCommand::MoveDown | TextCommand::MoveRight);
-        let (source, line) = if selection.layout == Layout::Unified {
-            let row = if down {
-                0
-            } else {
-                editor
-                    .section_len(documents, Layout::Unified)
-                    .saturating_sub(1)
-            };
-            editor.unified_line(documents, row)
-        } else {
+        let (source, line) = if selection.split_side == Some(SectionSource::Baseline) {
             let source = selection.anchor.source;
             let Some(text) = editor.section_source(documents, source) else {
                 return false;
             };
             (source, if down { 0 } else { text.line_count() - 1 })
+        } else {
+            let row = if down {
+                0
+            } else {
+                editor
+                    .section_len(documents, selection.layout())
+                    .saturating_sub(1)
+            };
+            editor.section_line(documents, selection.layout(), row)
         };
         let Some(text) = editor.section_source(documents, source) else {
             return false;
@@ -1073,6 +1099,10 @@ impl ProjectDiff {
             self.selection_source(file, selection.anchor.source, documents)?;
             anyhow::bail!("wait for the selected Git comparison to finish");
         }
+        ensure!(
+            !self.awaiting_combined_section(selection.head.file),
+            "wait for the selected Git comparison to finish"
+        );
         Ok(())
     }
 
@@ -1101,11 +1131,11 @@ impl ProjectDiff {
         if !crosses_line {
             return SelectionMotion::Source;
         }
-        if layout == Layout::Unified {
+        if layout == Layout::Unified || editor.follows_current() {
             if !editor.section_geometry_available(documents) {
                 return SelectionMotion::Source;
             }
-            if let Some((source, row)) = editor.unified_motion(documents, down, count) {
+            if let Some((source, row)) = editor.section_motion(documents, layout, down, count) {
                 let target = editor
                     .section_source(documents, source)
                     .expect("a displayed row belongs to a loaded source");
@@ -1116,6 +1146,7 @@ impl ProjectDiff {
                         && source == head.source
                         && !editor.selection_crosses_sources(
                             documents,
+                            layout,
                             source,
                             head.offset,
                             offset,
@@ -1179,7 +1210,7 @@ impl ProjectDiff {
         let layout = self
             .text_selection
             .as_ref()
-            .map_or_else(|| self.effective_layout(), |selection| selection.layout);
+            .map_or_else(|| self.effective_layout(), ProjectSelection::layout);
         let head = SelectionPoint {
             file: self.active,
             source,
@@ -1201,7 +1232,7 @@ impl ProjectDiff {
                     offset: text.selection_anchor(view_id),
                     ..head
                 },
-                layout,
+                split_side: editor.split_side(layout),
                 revision: self
                     .source_revision(self.active, documents)
                     .expect("the selected source is loaded"),
@@ -1224,15 +1255,9 @@ impl ProjectDiff {
             } else {
                 editor.cross_line_break(documents, source, line, down);
             }
-            let (source, offset) = self
-                .active_source(documents)
-                .expect("the target source has a cursor");
-            self.text_selection.as_mut().unwrap().head = SelectionPoint {
-                file: self.active,
-                source,
-                offset,
-            };
-            self.update_selection_sources(documents);
+            if layout == Layout::Split {
+                editor.follow_split_deletion();
+            }
         } else if matches!(target, SelectionMotion::Source) {
             let moved = vertical
                 && self
@@ -1242,10 +1267,12 @@ impl ProjectDiff {
             if !moved {
                 self.execute_at_head(documents, command)?;
             }
-            if let Some((_, offset)) = self.active_source(documents) {
-                self.text_selection.as_mut().unwrap().head.offset = offset;
-            }
-            self.update_selection_sources(documents);
+        }
+        if matches!(
+            target,
+            SelectionMotion::Unified(..) | SelectionMotion::Source
+        ) {
+            self.sync_selection_head(documents);
         }
         self.restore_source_selection(documents, zess_text::TextMode::Select);
         Ok(true)
@@ -1257,10 +1284,11 @@ impl ProjectDiff {
         };
         let anchor = selection.anchor;
         let head = selection.head;
+        let layout = selection.layout();
         if selection.stale
             || selection.pending_head.is_some()
             || anchor.file != head.file
-            || selection.layout != Layout::Unified
+            || selection.split_side == Some(SectionSource::Baseline)
             || anchor.source != head.source
         {
             return;
@@ -1268,7 +1296,13 @@ impl ProjectDiff {
         let editor = self
             .active_editor_mut()
             .expect("the selection head belongs to a loaded comparison");
-        if editor.selection_crosses_sources(documents, anchor.source, anchor.offset, head.offset) {
+        if editor.selection_crosses_sources(
+            documents,
+            layout,
+            anchor.source,
+            anchor.offset,
+            head.offset,
+        ) {
             return;
         }
         editor.set_section_selection(documents, anchor.source, anchor.offset, head.offset, mode);
@@ -1291,12 +1325,17 @@ impl ProjectDiff {
     fn section_selection(&self, file: usize, documents: &Documents) -> Option<SectionSelection> {
         let selection = self.text_selection.as_ref()?;
         let (mut start, mut end) = selection.bounds();
-        if selection.stale || !(start.file..=end.file).contains(&file) {
+        if selection.stale
+            || !(start.file..=end.file).contains(&file)
+            || self.awaiting_combined_section(file)
+        {
             return None;
         }
-        let editor = self.editor(file)?;
+        let editor = self
+            .editor(file)
+            .filter(|editor| editor.section_layout_ready(documents))?;
         let baseline = editor.section_source(documents, SectionSource::Baseline)?;
-        if selection.layout == Layout::Split {
+        if selection.split_side == Some(SectionSource::Baseline) {
             let source = start.source;
             let text = editor.section_source(documents, source)?;
             let start = if file == start.file { start.offset } else { 0 };
@@ -1312,7 +1351,13 @@ impl ProjectDiff {
         }
         let current = documents.text(editor.pane.buffer_id)?;
         let boundary = |point: SelectionPoint, inclusive| {
-            editor.unified_boundary(documents, point.source, point.offset, inclusive)
+            editor.unified_boundary(
+                documents,
+                selection.layout(),
+                point.source,
+                point.offset,
+                inclusive,
+            )
         };
         if start.file == end.file && boundary(start, false) > boundary(end, false) {
             std::mem::swap(&mut start, &mut end);
@@ -1380,7 +1425,9 @@ impl ProjectDiff {
                 SectionSelection::Unified { original, current } => {
                     let mut current = current.unwrap_or_default();
                     if let Some(original) = original {
-                        for (insertion, deletion) in editor.unified_deletions(documents, original) {
+                        for (insertion, deletion) in
+                            editor.unified_deletions(documents, selection.layout(), original)
+                        {
                             if !current.is_empty() {
                                 append(SectionSource::Current, current.start..insertion)?;
                                 current.start = insertion;
@@ -1815,7 +1862,8 @@ impl ProjectDiff {
         if !crosses_line {
             return false;
         }
-        let Some((target, row)) = editor.unified_motion(documents, right, 1) else {
+        let Some((target, row)) = editor.section_motion(documents, Layout::Unified, right, 1)
+        else {
             return false;
         };
         editor.take_hunk_count(documents);
@@ -1824,18 +1872,19 @@ impl ProjectDiff {
     }
 
     fn take_vertical_motion(&mut self, documents: &mut Documents) -> Option<(usize, u32)> {
-        let unified = matches!(self.effective_layout(), Layout::Unified);
+        let layout = self.effective_layout();
         let Some(editor) = self.active_editor_mut() else {
             return Some((1, 0));
         };
+        let projected = layout == Layout::Unified || editor.follows_current();
         let take = |text: &mut zess_text::TextBuffer, view_id| {
             let view = text.view(view_id);
-            let multiple_cursors = unified && view.selection_count() != 1;
+            let multiple_cursors = projected && view.selection_count() != 1;
             if view.mode() != "normal" || multiple_cursors {
                 return None;
             }
             let count = view.command_count().value().unwrap_or(1);
-            let column = if unified {
+            let column = if projected {
                 text.vertical_column(view_id)
             } else {
                 0
@@ -1861,7 +1910,10 @@ impl ProjectDiff {
             if !editor.section_geometry_available(documents) {
                 return false;
             }
-            if matches!(layout, Layout::Split) && !editor.at_section_edge(documents, down) {
+            if layout == Layout::Split
+                && !editor.follows_current()
+                && !editor.at_section_edge(documents, down)
+            {
                 return false;
             }
         } else if !self.active_unavailable() {
@@ -1870,12 +1922,18 @@ impl ProjectDiff {
         let Some((count, column)) = self.take_vertical_motion(documents) else {
             return false;
         };
-        let unified = matches!(layout, Layout::Unified);
-        if unified
+        let projected = layout == Layout::Unified
+            || self
+                .active_editor()
+                .is_some_and(DiffEditor::follows_current);
+        if projected
             && let Some(editor) = self.active_editor_mut()
-            && let Some((source, line)) = editor.unified_motion(documents, down, count)
+            && let Some((source, line)) = editor.section_motion(documents, layout, down, count)
         {
             editor.goto_vertical_point(documents, source, line, column);
+            if layout == Layout::Split {
+                editor.follow_split_deletion();
+            }
             return true;
         }
         let (next, row) = if down && self.active + 1 < self.files.len() {
@@ -1883,10 +1941,10 @@ impl ProjectDiff {
         } else if !down && self.active > 0 {
             (self.active - 1, usize::MAX)
         } else {
-            return unified;
+            return projected;
         };
         self.active = next;
-        self.enter_row = Some(if unified {
+        self.enter_row = Some(if projected {
             SectionEntry::Vertical { row, column }
         } else {
             SectionEntry::Row(row)
@@ -1904,7 +1962,7 @@ impl ProjectDiff {
         };
         let baseline = self
             .active_editor()
-            .is_some_and(|editor| editor.active_baseline().is_some());
+            .is_some_and(|editor| !editor.follows_current());
         let direction = if down {
             ScrollDirection::Down
         } else {
@@ -1962,11 +2020,12 @@ impl ProjectDiff {
         if let Some(editor) = self.active_editor_mut()
             && editor.section_layout_ready(documents)
         {
-            if let Some(column) = column
-                && matches!(layout, Layout::Unified)
-            {
-                let (source, line) = editor.unified_line(documents, row);
+            if let Some(column) = column {
+                let (source, line) = editor.section_line(documents, layout, row);
                 editor.goto_vertical_point(documents, source, line, column);
+                if layout == Layout::Split {
+                    editor.follow_split_deletion();
+                }
             } else {
                 editor.goto_section_row(documents, layout, row, baseline);
             }
@@ -2550,20 +2609,22 @@ impl ProjectDiff {
                 area.and_then(|area| self.section_at_screen_row(area, event.row, documents))
             {
                 let file = position.file;
-                let hit = self.editor(file).and_then(|editor| {
-                    editor.section_hit(
-                        event,
-                        (anchor.layout == Layout::Split).then_some(anchor.point.source),
-                    )
-                });
+                let hit = self
+                    .editor(file)
+                    .and_then(|editor| editor.section_hit(event, anchor.split_side));
                 let local = file == anchor.point.file
                     && !self.has_text_selection()
-                    && (anchor.layout == Layout::Split
+                    && (anchor.split_side == Some(SectionSource::Baseline)
                         || hit.is_some_and(|(source, offset)| {
                             let editor = self.editor(file).unwrap();
                             anchor.point.source == source
                                 && !editor.selection_crosses_sources(
                                     documents,
+                                    if anchor.split_side.is_some() {
+                                        Layout::Split
+                                    } else {
+                                        Layout::Unified
+                                    },
                                     source,
                                     offset,
                                     anchor.point.offset,
@@ -2571,7 +2632,7 @@ impl ProjectDiff {
                         }));
                 if local {
                     if let Some(editor) = self.editor_mut(file) {
-                        editor.mouse(event, scroll_lines, documents)?;
+                        editor.section_mouse(event, scroll_lines, documents)?;
                     }
                 } else if self.needed(file).is_none()
                     && let Some((source, offset)) = hit
@@ -2645,7 +2706,7 @@ impl ProjectDiff {
                         .active_editor()
                         .is_some_and(|editor| editor.section_hit(event, None).is_some());
                     if let Some(editor) = self.active_editor_mut()
-                        && editor.mouse(event, scroll_lines, documents)?
+                        && editor.section_mouse(event, scroll_lines, documents)?
                     {
                         if starts_drag {
                             self.drag =
@@ -2656,7 +2717,7 @@ impl ProjectDiff {
                                             source,
                                             offset,
                                         },
-                                        layout,
+                                        split_side: self.active_editor()?.split_side(layout),
                                         revision: self.source_revision(position.file, documents)?,
                                     })
                                 });
@@ -2679,12 +2740,17 @@ impl Workbench {
         let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut) else {
             return;
         };
-        if project.has_text_selection() || project.effective_layout() != Layout::Unified {
+        if project.has_text_selection() {
             return;
         }
         let Some(editor) = project.active_editor() else {
             return;
         };
+        let layout = project.effective_layout();
+        let split_side = editor.split_side(layout);
+        if split_side == Some(SectionSource::Baseline) {
+            return;
+        }
         let (source, view_id) = match target {
             TextTarget::Document(pane) if pane == editor.pane => {
                 (SectionSource::Current, pane.view_id)
@@ -2704,7 +2770,7 @@ impl Workbench {
         let anchor = text.selection_anchor(view_id);
         let cursor = view.selection().primary().cursor(text.rope().slice(..));
         if anchor == cursor
-            || !editor.selection_crosses_sources(&self.documents, source, anchor, cursor)
+            || !editor.selection_crosses_sources(&self.documents, layout, source, anchor, cursor)
         {
             return;
         }
@@ -2715,7 +2781,7 @@ impl Workbench {
                 source,
                 offset: anchor,
             },
-            layout: Layout::Unified,
+            split_side,
             revision: project
                 .source_revision(file, &self.documents)
                 .expect("the selected source is loaded"),

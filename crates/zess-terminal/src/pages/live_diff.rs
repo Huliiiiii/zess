@@ -10,9 +10,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffTarget, IndexIdentity, IndexSnapshot, LineChange, compare_lines};
 use zess_plugin::{HunkMotion, PreviewArea};
+pub(crate) use zess_protocol::workspace_view::SectionSource;
 use zess_protocol::{
     resource::{DocumentStage, GitComparison, PagePatch, StagedHunk},
-    workspace_view::DocumentPane,
+    workspace_view::{DiffFocus, DocumentPane},
 };
 use zess_text::{RenderResult, TextBuffer, TextEffect};
 use zess_ui::{CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, fit};
@@ -69,21 +70,6 @@ pub(crate) enum Layout {
     #[default]
     Split,
     Unified,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SectionSource {
-    Baseline,
-    Current,
-}
-
-impl SectionSource {
-    const fn comparison_ranges(self, change: &LineChange) -> (&Range<usize>, &Range<usize>) {
-        match self {
-            Self::Baseline => (&change.original, &change.modified),
-            Self::Current => (&change.modified, &change.original),
-        }
-    }
 }
 
 struct AlignedChange {
@@ -724,7 +710,7 @@ pub(crate) struct Editor {
     source: Source,
     layout: Layout,
     index: TextBuffer,
-    baseline_focused: bool,
+    focus: DiffFocus,
     baseline_hit: TextHit,
     worktree: TextHit,
     unified: Option<UnifiedViewport>,
@@ -891,7 +877,7 @@ impl Editor {
             source,
             layout: Layout::default(),
             index,
-            baseline_focused,
+            focus: DiffFocus::from_baseline(baseline_focused),
             baseline_hit: TextHit::default(),
             worktree: TextHit::default(),
             unified: None,
@@ -978,7 +964,9 @@ impl Editor {
         let mut editor = Self::comparison(pane, comparison);
         if self.target() == editor.target() {
             editor.layout = self.layout;
-            editor.baseline_focused = editor.is_worktree_deleted() || self.baseline_focused;
+            if !editor.is_worktree_deleted() {
+                editor.focus = self.focus;
+            }
             editor.unified = self.unified.take();
             editor.split_scroll = self.split_scroll;
             let baseline = editor.index.text();
@@ -989,7 +977,7 @@ impl Editor {
     }
 
     pub(crate) fn active_baseline(&self) -> Option<&TextBuffer> {
-        self.baseline_focused.then_some(&self.index)
+        self.focus.is_baseline().then_some(&self.index)
     }
 
     pub(crate) const fn is_worktree_deleted(&self) -> bool {
@@ -1007,7 +995,7 @@ impl Editor {
         let document = documents
             .text(self.pane.buffer_id)
             .context("wait for the Git comparison to finish")?;
-        if self.baseline_focused {
+        if self.focus.is_baseline() {
             ensure!(
                 self.compared_document == Some(ComparedDocument::new(document)),
                 "wait for the Git comparison to finish"
@@ -1025,17 +1013,21 @@ impl Editor {
     }
 
     pub(crate) fn active_baseline_mut(&mut self) -> Option<&mut TextBuffer> {
-        self.baseline_focused.then_some(&mut self.index)
+        self.focus.is_baseline().then_some(&mut self.index)
     }
 
     pub(crate) fn focus_side(&mut self, side: SectionSource, documents: &mut Documents) -> bool {
-        if self.is_worktree_deleted() || self.baseline_focused == (side == SectionSource::Baseline)
+        if matches!(self.focus, DiffFocus::SplitDeletion) {
+            self.focus = DiffFocus::Baseline;
+        }
+        if self.is_worktree_deleted()
+            || self.focus.is_baseline() == (side == SectionSource::Baseline)
         {
             return false;
         }
-        if self.baseline_focused {
+        if self.focus.is_baseline() {
             self.index.cancel_pending_command(BASELINE_VIEW);
-            self.baseline_focused = false;
+            self.focus = DiffFocus::Current;
             if self.unified.is_none()
                 && let Some(area) = self.worktree.area.filter(|area| area.height > 1)
             {
@@ -1068,7 +1060,7 @@ impl Editor {
                 return false;
             };
             self.index.goto_line(BASELINE_VIEW, line);
-            self.baseline_focused = true;
+            self.focus = DiffFocus::Baseline;
         } else {
             if self
                 .baseline_hit
@@ -1083,7 +1075,7 @@ impl Editor {
                 self.index.goto_line(BASELINE_VIEW, first);
             }
             self.index.set_view_top_line(BASELINE_VIEW, first);
-            self.baseline_focused = true;
+            self.focus = DiffFocus::Baseline;
         }
         true
     }
@@ -1215,7 +1207,7 @@ impl Editor {
     }
 
     pub(crate) fn has_selection(&self, documents: &Documents) -> bool {
-        if self.baseline_focused {
+        if self.focus.is_baseline() {
             return has_explicit_selection(&self.index, BASELINE_VIEW);
         }
         documents
@@ -1228,7 +1220,7 @@ impl Editor {
             return None;
         }
         match self.source {
-            Source::Worktree(_) => (!self.baseline_focused
+            Source::Worktree(_) => (!self.focus.is_baseline()
                 && self
                     .comparison_lines
                     .has_selected_changes(self.pane, documents))
@@ -1243,7 +1235,7 @@ impl Editor {
 
     fn selected_lines(&self, documents: &Documents) -> Result<Vec<RangeInclusive<usize>>> {
         ensure!(
-            !self.baseline_focused,
+            !self.focus.is_baseline(),
             "select lines on the new side of the Git comparison"
         );
         selected_worktree_lines(self.pane, documents)
@@ -1251,7 +1243,7 @@ impl Editor {
 
     pub(crate) fn stage(&self, documents: &mut Documents) -> Result<()> {
         ensure!(
-            !self.baseline_focused,
+            !self.focus.is_baseline(),
             "select lines on the new side of the Git comparison"
         );
         self.stage_selected_worktree_lines(documents)
@@ -1272,7 +1264,7 @@ impl Editor {
         &self,
         documents: &Documents,
     ) -> Result<(SectionSource, usize)> {
-        if self.baseline_focused {
+        if self.focus.is_baseline() {
             let line = self.index.view(BASELINE_VIEW).cursor().0;
             return Ok((SectionSource::Baseline, line));
         }
@@ -1336,7 +1328,7 @@ impl Editor {
     pub(crate) fn restore_hunk(&mut self, documents: &mut Documents) -> Result<()> {
         let (source, line) = self.cursor_source_line(documents)?;
         self.restore_hunk_at(source, line, documents)?;
-        self.baseline_focused = false;
+        self.focus = DiffFocus::Current;
         Ok(())
     }
 
@@ -1502,7 +1494,7 @@ impl Editor {
     }
 
     pub(crate) fn take_hunk_count(&mut self, documents: &mut Documents) -> usize {
-        if self.baseline_focused {
+        if self.focus.is_baseline() {
             take_hunk_count(&mut self.index, BASELINE_VIEW)
         } else {
             let pane = self.pane;
@@ -1560,7 +1552,7 @@ impl Editor {
         hunks: Option<&[ProjectHunk]>,
     ) -> Option<usize> {
         let document = documents.text(self.pane.buffer_id)?;
-        let (source, selection) = if self.baseline_focused {
+        let (source, selection) = if self.focus.is_baseline() {
             (SectionSource::Baseline, (&self.index, BASELINE_VIEW))
         } else {
             (SectionSource::Current, (document, self.pane.view_id))
@@ -1598,10 +1590,10 @@ impl Editor {
 
     pub(crate) fn goto_patch_hunk(&mut self, documents: &mut Documents, line: usize) {
         if self.is_worktree_deleted() {
-            self.baseline_focused = true;
+            self.focus = DiffFocus::Baseline;
             select_hunk_line(&mut self.index, BASELINE_VIEW, line);
         } else {
-            self.baseline_focused = false;
+            self.focus = DiffFocus::Current;
             select_patch_hunk(self.pane, line, documents);
         }
     }
@@ -1613,7 +1605,7 @@ impl Editor {
         line: usize,
     ) -> Result<()> {
         let baseline = baseline || self.is_worktree_deleted();
-        self.baseline_focused = baseline;
+        self.focus = DiffFocus::from_baseline(baseline);
         if baseline {
             select_hunk_line(&mut self.index, BASELINE_VIEW, line);
         } else {
@@ -1632,7 +1624,7 @@ impl Editor {
         documents: &mut Documents,
     ) -> Result<()> {
         let count = self.take_hunk_count(documents);
-        let baseline = self.baseline_focused;
+        let baseline = self.focus.is_baseline();
         let line = {
             let lines = self
                 .hunk_lines(documents, motion, baseline, !motion.is_edge())
@@ -1685,7 +1677,7 @@ impl Editor {
         let gutter = gutter_width(baseline_lines.max(current_lines), area.width);
         let width = area.width - gutter;
         let baseline_view = self.index.view(BASELINE_VIEW);
-        let baseline = self.baseline_focused;
+        let baseline = self.focus.is_baseline();
         let cursor_line = if baseline {
             baseline_view.cursor().0
         } else {
@@ -1831,10 +1823,10 @@ impl Editor {
             (PreviewArea { width: 0, ..body }, body)
         };
         if index_area.width == 0 || index_area.height <= 1 {
-            self.baseline_focused = false;
+            self.focus = DiffFocus::Current;
         }
-        let baseline_focused = focused && self.baseline_focused;
-        let worktree_focused = focused && !self.baseline_focused;
+        let baseline_focused = focused && self.focus.is_baseline();
+        let worktree_focused = focused && !self.focus.is_baseline();
         let staged_marker = self.staged_marker();
         let DocumentPane { buffer_id, view_id } = self.pane;
         let cursor_shape =
@@ -1849,7 +1841,7 @@ impl Editor {
         let height = worktree_area.height - 1;
         let index_gutter = gutter_width(self.index.line_count(), index_area.width);
         let index_width = index_area.width - index_gutter;
-        let baseline = self.baseline_focused.then(|| {
+        let baseline = self.focus.is_baseline().then(|| {
             self.index
                 .render(BASELINE_VIEW, index_width, height, baseline_focused)
         });
@@ -2007,7 +1999,7 @@ impl Editor {
         if body.height < area.height
             && let Some(target) = &self.target
         {
-            let (mode, (row, column)) = if self.baseline_focused {
+            let (mode, (row, column)) = if self.focus.is_baseline() {
                 let view = self.index.view(BASELINE_VIEW);
                 (view.mode(), view.cursor())
             } else {
@@ -2080,7 +2072,7 @@ impl Editor {
         });
         let worktree = self.worktree.contains(event);
         let to_baseline = if scrolling {
-            self.baseline_focused && (baseline || worktree)
+            self.focus.is_baseline() && (baseline || worktree)
         } else {
             baseline
         };

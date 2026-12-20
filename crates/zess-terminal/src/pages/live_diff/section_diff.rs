@@ -9,6 +9,7 @@ use super::{AlignedChange, words};
 #[derive(Default)]
 pub(super) struct SectionDiff {
     pub changes: Vec<AlignedChange>,
+    pub split_deletions: Vec<AlignedChange>,
     pub removed: Vec<Range<usize>>,
     pub added: Vec<Range<usize>>,
 }
@@ -98,6 +99,15 @@ impl SectionDiff {
                 output.extend(ranges.into_iter().map(|r| start + r.start..start + r.end));
             }
         }
+        // The right column visits current lines and pure deletions. Replacement
+        // padding has no text, even when indentation alignment splits the hunk.
+        result.split_deletions = AlignedChange::project(
+            changes
+                .iter()
+                .filter(|change| change.lines.modified.is_empty())
+                .map(|change| change.lines.clone())
+                .collect(),
+        );
         result.changes = AlignedChange::project(edits);
         result
     }
