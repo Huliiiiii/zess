@@ -100,7 +100,12 @@ impl Session {
         let pending = self.client_state.git_patch.take().unwrap();
         if let Some(operation_id) = pending.operation_id {
             let outcome = match &result {
-                Ok(_) => zess_protocol::CommandOutcome::Applied,
+                Ok(write) => match &write.git_worktree {
+                    Ok(snapshot) => zess_protocol::CommandOutcome::GitUpdated {
+                        scan: snapshot.scan,
+                    },
+                    Err(_) => zess_protocol::CommandOutcome::Applied,
+                },
                 Err(error) => zess_protocol::CommandOutcome::Failed {
                     error: zess_error::ErrorReport::capture(error),
                 },

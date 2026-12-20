@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -709,6 +709,10 @@ pub enum OperationResult {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandOutcome {
     Applied,
+    /// The operation started this status scan after its Git write.
+    GitUpdated {
+        scan: zess_git::GitStatusRevision,
+    },
     ClientRequest {
         request: zess_plugin::HostRequest,
     },

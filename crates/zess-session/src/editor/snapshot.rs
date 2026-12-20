@@ -32,6 +32,9 @@ impl Session {
             let outcome = match completion.result {
                 zess_plugin::OperationResult::Completed
                 | zess_plugin::OperationResult::DocumentOpened => CommandOutcome::Applied,
+                zess_plugin::OperationResult::GitUpdated { scan } => {
+                    CommandOutcome::GitUpdated { scan }
+                }
                 zess_plugin::OperationResult::Yanked { values, register } => {
                     CommandOutcome::Yanked { values, register }
                 }

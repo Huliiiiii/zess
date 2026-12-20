@@ -25,13 +25,10 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
         None
     );
     settle(&mut session);
-    assert_eq!(
-        session.take_operation_completions(),
-        vec![(
-            "unstage-file".into(),
-            zess_protocol::CommandOutcome::Applied
-        )]
-    );
+    assert!(matches!(
+        session.take_operation_completions().as_slice(),
+        [(id, zess_protocol::CommandOutcome::GitUpdated { .. })] if id == "unstage-file"
+    ));
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
     assert_eq!(session.client_state.focus, source);

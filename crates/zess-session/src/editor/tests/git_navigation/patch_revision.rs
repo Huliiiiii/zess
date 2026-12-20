@@ -143,7 +143,10 @@ fn staging_rows_requires_the_published_diff_revision() {
     wait_until(&mut session, |session| {
         session
             .take_operation_completions()
-            .contains(&("apply".into(), CommandOutcome::Applied))
+            .iter()
+            .any(|(id, outcome)| {
+                id == "apply" && matches!(outcome, CommandOutcome::GitUpdated { .. })
+            })
     });
     let updated = session
         .take_resource_updates()

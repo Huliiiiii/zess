@@ -215,6 +215,9 @@ pub struct OperationCompletion {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum OperationResult {
     Completed,
+    GitUpdated {
+        scan: zess_git::GitStatusRevision,
+    },
     /// The operation opened the document returned by this plugin output.
     DocumentOpened,
     Yanked {

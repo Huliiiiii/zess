@@ -153,7 +153,10 @@ fn staging_the_selected_file_finishes_after_its_page_detaches() {
         completion.set(outcome);
         found
     });
-    assert_eq!(completion.into_inner(), Some(CommandOutcome::Applied));
+    assert!(matches!(
+        completion.into_inner(),
+        Some(CommandOutcome::GitUpdated { .. })
+    ));
     assert_eq!(
         git(&fixture, &["diff", "--cached", "--name-only"]),
         "note.txt"
@@ -254,7 +257,10 @@ fn staging_requires_the_invoked_selection_to_match_the_current_git_status() {
     wait_until(&mut session, |session| {
         session
             .take_operation_completions()
-            .contains(&("stage-surviving".into(), CommandOutcome::Applied))
+            .iter()
+            .any(|(id, outcome)| {
+                id == "stage-surviving" && matches!(outcome, CommandOutcome::GitUpdated { .. })
+            })
     });
     assert_eq!(
         git(&fixture, &["diff", "--cached", "--name-only"]),
@@ -329,10 +335,10 @@ fn a_selected_hunk_can_be_staged_from_the_diff_and_unstaged_from_the_index_pane(
         None
     );
     finish_patch(&mut session);
-    assert_eq!(
-        session.take_operation_completions(),
-        vec![("stage-hunk".into(), zess_protocol::CommandOutcome::Applied)]
-    );
+    assert!(matches!(
+        session.take_operation_completions().as_slice(),
+        [(id, CommandOutcome::GitUpdated { .. })] if id == "stage-hunk"
+    ));
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
     assert_eq!(fs::read_to_string(&path).unwrap(), "working\n");
     assert_ne!(session.client_state.focus, source);

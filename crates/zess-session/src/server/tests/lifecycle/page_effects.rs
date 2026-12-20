@@ -600,31 +600,28 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
             },
         );
     };
-    let assert_applied = |result| {
-        assert!(
-            matches!(
-                result,
-                OperationResult::Completed {
-                    outcome: CommandOutcome::Applied,
-                    ..
-                }
-            ),
-            "{result:?}",
-        );
+    let write_scan = |result| {
+        let OperationResult::Completed {
+            outcome: CommandOutcome::GitUpdated { scan },
+            ..
+        } = result
+        else {
+            panic!("the Git write should return its status scan: {result:?}");
+        };
+        scan
     };
     let paths = ["staged.txt", "added.txt", "also.txt"];
     input.selection.selected = paths.map(|path| format!("file:{path}")).into();
     invoke(&mut client, 1, "git.sidebar.stage", input.clone());
 
-    let mut applied = false;
+    let mut applied = None;
     let mut staged_revision = None;
-    while !applied || staged_revision.is_none() {
+    while applied.is_none() || staged_revision.is_none() {
         match receive(&mut client.reader) {
             ServerMessage::CommandResult {
                 request_id, result, ..
             } if request_id == RequestId(1) && !matches!(result, OperationResult::Pending) => {
-                assert_applied(result);
-                applied = true;
+                applied = Some(write_scan(result));
             }
             ServerMessage::Resource { update } => {
                 if update.subscription_id == 1
@@ -645,6 +642,7 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
             _ => {}
         }
     }
+    assert!(staged_revision.unwrap().0 >= applied.unwrap().get());
     assert_eq!(
         git(&server, &["diff", "--cached", "--name-only"]),
         "added.txt\nalso.txt\nstaged.txt"
@@ -674,7 +672,7 @@ fn the_sidebar_stages_selected_disk_changes_and_requires_a_current_selection_to_
 
     input.item_source_revision = staged_revision;
     invoke(&mut client, 3, "git.sidebar.unstage", input);
-    assert_applied(client.result(3));
+    assert!(write_scan(client.result(3)) > applied.unwrap());
     assert_eq!(git(&server, &["diff", "--cached", "--name-only"]), "");
     assert_eq!(fs::read_to_string(&path).unwrap(), "disk version\n");
     assert_eq!(
@@ -778,7 +776,7 @@ fn project_diff_stages_a_tracked_worktree_deletion_without_recreating_the_file()
         matches!(
             result,
             OperationResult::Completed {
-                outcome: CommandOutcome::Applied,
+                outcome: CommandOutcome::GitUpdated { .. },
                 ..
             }
         ),
@@ -870,7 +868,7 @@ fn a_binary_worktree_comparison_reports_binary_and_the_file_can_still_be_staged(
             matches!(
                 result,
                 OperationResult::Completed {
-                    outcome: CommandOutcome::Applied,
+                    outcome: CommandOutcome::GitUpdated { .. },
                     ..
                 }
             ),
@@ -1176,7 +1174,7 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
                 assert!(matches!(
                     result,
                     OperationResult::Completed {
-                        outcome: CommandOutcome::Applied,
+                        outcome: CommandOutcome::GitUpdated { .. },
                         ..
                     },
                 ));

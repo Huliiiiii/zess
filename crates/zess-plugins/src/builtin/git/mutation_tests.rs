@@ -1052,7 +1052,7 @@ fn staging_a_directory_waiting_for_status_stages_only_the_files_in_the_original_
         .collect::<Vec<_>>();
     assert!(matches!(
         completions.as_slice(),
-        [OperationCompletion { operation_id, result: OperationResult::Completed }]
+        [OperationCompletion { operation_id, result: OperationResult::GitUpdated { .. } }]
             if operation_id == "stage-directory"
     ));
 }
@@ -1223,7 +1223,7 @@ fn a_waiting_view_preserves_another_views_write_and_its_failure() {
         completions
             .iter()
             .any(|completion| completion.operation_id == "waiting-stage"
-                && matches!(completion.result, OperationResult::Completed))
+                && matches!(completion.result, OperationResult::GitUpdated { .. }))
     );
     assert!(
         completions
@@ -1432,7 +1432,10 @@ fn a_background_index_write_refreshes_status_without_invalidating_the_filesystem
         assert_eq!(completions.len(), usize::from(operation_id.is_some()));
         if let Some(operation_id) = operation_id {
             assert_eq!(completions[0].operation_id, operation_id);
-            assert!(matches!(completions[0].result, OperationResult::Completed));
+            let OperationResult::GitUpdated { scan } = completions[0].result else {
+                panic!("the index write should return its Git status scan");
+            };
+            assert_eq!(scan, git.services.borrow().git_worktree().unwrap().scan);
         }
         assert_eq!(git.services.borrow().fs_revision(), revision);
         assert!(git.poll_operations().is_empty());
@@ -1463,7 +1466,7 @@ fn removing_the_buffer_does_not_reprocess_a_write_that_already_completed() {
     let outputs = git.poll_operations();
     assert!(matches!(
         outputs[0].completed_operations.as_slice(),
-        [OperationCompletion { operation_id, result: OperationResult::Completed }]
+        [OperationCompletion { operation_id, result: OperationResult::GitUpdated { .. } }]
             if operation_id == "stage-operation"
     ));
     git.remove_buffer(1);
@@ -1610,7 +1613,7 @@ fn pending_writes_and_yanks_keep_their_own_results() {
     assert_eq!(write.completed_operations.len(), 1);
     assert!(matches!(
         write.completed_operations[0].result,
-        OperationResult::Completed
+        OperationResult::GitUpdated { .. }
     ));
     let yank = outputs
         .iter()

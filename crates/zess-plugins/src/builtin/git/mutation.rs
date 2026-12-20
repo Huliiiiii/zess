@@ -102,7 +102,6 @@ impl RunningMutation {
         let mut checkpoint = None;
         match result {
             Ok(write) => {
-                complete_operation(operation_id, OperationResult::Completed, &mut output);
                 match &write.git_worktree {
                     Ok(snapshot) => {
                         let mut snapshot = snapshot.clone();
@@ -124,6 +123,17 @@ impl RunningMutation {
                         error: zess_error::ErrorReport::capture(error),
                     }),
                 }
+                let outcome = match (&self.operation, checkpoint) {
+                    (
+                        MutationOperation::Files {
+                            operation: FileMutation::Stage | FileMutation::Unstage,
+                            ..
+                        },
+                        Some(scan),
+                    ) => OperationResult::GitUpdated { scan },
+                    _ => OperationResult::Completed,
+                };
+                complete_operation(operation_id, outcome, &mut output);
                 if let MutationOperation::Ignore(destination) = &self.operation {
                     let text = match destination {
                         IgnoreDestination::Repository => "Ignore rules added to .gitignore",

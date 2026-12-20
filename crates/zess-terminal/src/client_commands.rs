@@ -629,7 +629,10 @@ impl ClientCommands {
                 side,
             } => {
                 if operation.interaction == self.interaction
-                    && matches!(outcome, CommandOutcome::Applied)
+                    && matches!(
+                        outcome,
+                        CommandOutcome::Applied | CommandOutcome::GitUpdated { .. }
+                    )
                 {
                     workbench.advance_git_patch(subscription_id, side);
                     ui.dirty = true;
