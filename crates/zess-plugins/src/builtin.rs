@@ -612,6 +612,9 @@ impl BuiltinPlugins {
 
     fn register_git_diff(registry: &mut dyn PluginRegistrar) {
         for mode in ["normal", "select"] {
+            for (key, command) in [("a", "git.diff.stage-hunk"), ("u", "git.diff.unstage-hunk")] {
+                registry.binding("git-project-diff", mode, &["space", "g", key], command);
+            }
             for scope in ["git-diff", "git-diff-editor"] {
                 registry.binding(scope, mode, &["}"], HunkMotion::Next.id());
                 registry.binding(scope, mode, &["{"], HunkMotion::Previous.id());
@@ -623,6 +626,7 @@ impl BuiltinPlugins {
                 "git.diff.stage-hunk",
                 "Stage Git hunk",
                 &[
+                    "git-project-diff",
                     "git-hunk-unstaged",
                     "git-hunk-deleted-file",
                     "git-preview-unstaged",
@@ -631,7 +635,7 @@ impl BuiltinPlugins {
             (
                 "git.diff.unstage-hunk",
                 "Unstage Git hunk",
-                &["git-hunk-staged", "git-preview-staged"],
+                &["git-project-diff", "git-hunk-staged", "git-preview-staged"],
             ),
             (
                 "git.diff.restore-hunk",

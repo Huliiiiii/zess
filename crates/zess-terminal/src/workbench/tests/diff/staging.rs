@@ -48,6 +48,30 @@ fn the_command_prompt_can_stage_selected_files_without_a_key_binding() {
 }
 
 #[test]
+fn unstaging_an_unstaged_hunk_only_visits_the_next_change() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "first\ncontext\nsecond\n",
+        "new first\ncontext\nnew second\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "first");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Command(_)))
+    );
+    assert!(workbench.documents.requests().is_empty());
+}
+
+#[test]
 fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
     use zess_protocol::{TextRange, workspace_view::DocumentViewState};
 
@@ -430,6 +454,174 @@ fn staging_the_last_hunk_of_a_file_advances_to_the_next_staged_file() {
     assert_eq!(hit(&moved, "new a").1, hit(&frame, "new a").1);
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
     assert_eq!(workbench.documents.position(9, 1).unwrap().0, 1);
+}
+
+#[test]
+fn selecting_current_lines_after_a_deletion_only_stages_the_selected_addition() {
+    use std::{
+        fs,
+        process::{Command, Output},
+    };
+    use zess_platform::{CancellationToken, ProcessRunner, ProcessSpec, SystemProcessRunner};
+
+    struct Execute;
+    impl zess_git::Execution for Execute {
+        fn environment(&self, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+            SystemProcessRunner.environment(name)
+        }
+
+        fn check(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn output(&self, command: &ProcessSpec) -> anyhow::Result<Output> {
+            self.output_with_input(command, &[])
+        }
+
+        fn output_with_input(&self, command: &ProcessSpec, input: &[u8]) -> anyhow::Result<Output> {
+            SystemProcessRunner
+                .output(command, Some(input), &CancellationToken::new())
+                .map_err(zess_platform::ProcessError::into_cause)
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(workspace.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    git(&["init", "--quiet"]);
+    git(&["config", "core.autocrlf", "false"]);
+    let path = workspace.path().join("note.txt");
+    fs::write(&path, "header\nremoved\nmiddle\ntail\n").unwrap();
+    git(&["add", "note.txt"]);
+    let current = "header\nmiddle\nadded\ntail\n";
+    fs::write(&path, current).unwrap();
+
+    let repository = zess_git::Repository::open(workspace.path()).unwrap();
+    let zess_git::ComparisonContent::Text(baseline) =
+        repository.index_snapshot(&path, &Execute).unwrap()
+    else {
+        panic!("the indexed text file should have a text snapshot");
+    };
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline,
+        },
+    );
+    workbench.documents.requests();
+    publish_project_snapshot(&mut workbench, &state, 7, read.2, current);
+    project_frame_with_deletion(&mut workbench, &state, "removed");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, HunkMotion::Last.id());
+    for key in ["v", "k"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let [
+        DocumentRequest::Stage {
+            buffer_id: 7,
+            request,
+            ..
+        },
+    ]: [DocumentRequest; 1] = workbench.documents.requests().try_into().unwrap()
+    else {
+        panic!("the selection should produce a single stage request");
+    };
+    assert_eq!(request.lines, std::slice::from_ref(&(2..=2)));
+    repository
+        .stage_document_lines(&path, current, request.index, &request.lines, &Execute)
+        .unwrap();
+    assert_eq!(
+        git(&["show", ":note.txt"]),
+        b"header\nremoved\nmiddle\nadded\ntail\n"
+    );
+}
+
+#[test]
+fn a_staged_deletion_in_a_combined_diff_does_not_claim_the_next_context_line() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = ["note.txt"];
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(&state, &files, &files, &files),
+        &[],
+    );
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    let index = "header\nmiddle\ntail\n";
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &unstaged,
+        7,
+        index,
+        "header\nmiddle\nadded\ntail\n",
+    );
+    workbench.render(&state, 100, 20).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &staged,
+        9,
+        GitComparison::Staged {
+            target: staged.3.clone(),
+            baseline: "header\nremoved\nmiddle\ntail\n".into(),
+            patch_revision: Some(7),
+            hunks: vec![StagedHunk {
+                change: zess_git::LineChange {
+                    original: 1..2,
+                    modified: 1..1,
+                },
+                rows: PatchRow(4)..=PatchRow(4),
+            }],
+        },
+    );
+    publish_project_snapshot(&mut workbench, &state, 9, DiffSide::Staged, index);
+    project_frame_with_deletion(&mut workbench, &state, "removed");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, HunkMotion::Last.id());
+    command(&mut workbench, &state, "move-up");
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 1);
+    let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Command(_)))
+    );
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+    for key in ["v", "k"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    assert_eq!(
+        workbench.git_selection_side(&state),
+        Some(DiffSide::Unstaged)
+    );
 }
 
 #[test]

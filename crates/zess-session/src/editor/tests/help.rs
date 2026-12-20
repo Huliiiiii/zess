@@ -262,17 +262,8 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
             ("git.diff.layout.toggle", layout),
             ("git.diff.layout.split", layout),
             ("git.diff.layout.unified", layout),
-            (
-                "git.diff.stage-hunk",
-                matches!(
-                    operation,
-                    Some("git-hunk-unstaged" | "git-hunk-deleted-file")
-                ),
-            ),
-            (
-                "git.diff.unstage-hunk",
-                operation == Some("git-hunk-staged"),
-            ),
+            ("git.diff.stage-hunk", diff),
+            ("git.diff.unstage-hunk", diff),
             (
                 "git.diff.restore-hunk",
                 operation == Some("git-hunk-unstaged"),
@@ -427,6 +418,15 @@ fn staging_keys_follow_the_focused_git_scope() {
             KeyResolution::Unbound
         ));
         for (scope, keys) in [
+            (
+                "git-project-diff",
+                [
+                    Some("git.diff.stage-hunk"),
+                    Some("git.diff.unstage-hunk"),
+                    None,
+                    None,
+                ],
+            ),
             (
                 "git-sidebar-unstaged",
                 [

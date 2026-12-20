@@ -1466,6 +1466,46 @@ impl Workbench {
             self.begin_git_project_hunk_jump(motion);
             return Ok(true);
         }
+        let requested = match name {
+            "git.diff.stage-hunk" => Some(DiffSide::Unstaged),
+            "git.diff.unstage-hunk" => Some(DiffSide::Staged),
+            _ => None,
+        };
+        let mut name = name;
+        if let Some(side) = requested
+            && self.active_git_project()
+        {
+            let git = self.git.as_ref().unwrap();
+            let project = git.project().unwrap();
+            let editor = project
+                .active_editor()
+                .filter(|editor| {
+                    project.active_fresh() && editor.section_layout_ready(&self.documents)
+                })
+                .context("wait for the Git comparison to finish")?;
+            ensure!(
+                !git.pages.git_path_pending(editor.worktree_path()),
+                "wait for Git to finish updating this file"
+            );
+            if self.git_has_selection(state) {
+                ensure!(
+                    self.git_selection_side(state) == Some(side),
+                    "select changes from the requested Git comparison"
+                );
+                name = "diff.apply-selection";
+            } else {
+                match project.cursor_hunk(&self.documents) {
+                    Some(CursorHunk::Exact(current)) if current == side => {}
+                    Some(CursorHunk::Overlap) => anyhow::bail!(
+                        "open the staged or working comparison to apply overlapping changes"
+                    ),
+                    _ => {
+                        self.begin_git_project_hunk_jump(zess_plugin::HunkMotion::Next);
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         if TextCommand::parse(name).is_some()
             || matches!(
                 zess_plugin::ProjectDiffFoldCommand::parse(name),
