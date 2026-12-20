@@ -89,6 +89,49 @@ fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
 }
 
 #[test]
+fn staged_diff_backgrounds_are_subtler_and_keep_word_highlights_in_every_theme() {
+    for theme in Theme::ALL {
+        let styles = theme.palette();
+        let background = styles
+            .get("ui.background")
+            .and_then(|style| style.background)
+            .unwrap_or(StyleColor::Rgb {
+                red: 0,
+                green: 0,
+                blue: 0,
+            });
+        let StyleColor::Rgb { red, green, blue } = background else {
+            panic!("the built-in theme should have an RGB background");
+        };
+        let distance = |role: &str| {
+            let Some(StyleColor::Rgb {
+                red: r,
+                green: g,
+                blue: b,
+            }) = styles[role].background
+            else {
+                panic!("{role} should have an RGB background");
+            };
+            u16::from(red.abs_diff(r)) + u16::from(green.abs_diff(g)) + u16::from(blue.abs_diff(b))
+        };
+        for role in ["diff.added", "diff.deleted"] {
+            let staged = distance(&format!("{role}.staged"));
+            let word = distance(&format!("{role}.word.staged"));
+            assert!(
+                staged > 0 && staged < distance(role),
+                "{} {role}",
+                theme.name()
+            );
+            assert!(
+                word > staged && word < distance(&format!("{role}.word")),
+                "{} {role}",
+                theme.name()
+            );
+        }
+    }
+}
+
+#[test]
 fn configured_diff_colors_follow_the_active_theme_and_configuration_reload() {
     let fixture = Fixture::new();
     let config = fixture.0.join("config.w");

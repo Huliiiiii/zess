@@ -554,7 +554,8 @@ impl ProjectHunk {
     const fn marker(self) -> HunkMarker {
         match self {
             Self::Staged { .. } => HunkMarker::Staged,
-            Self::Unstaged { .. } | Self::Overlap => HunkMarker::Unstaged,
+            Self::Unstaged { .. } => HunkMarker::Unstaged,
+            Self::Overlap => HunkMarker::Overlap,
         }
     }
 }
@@ -2080,7 +2081,12 @@ impl Editor {
                         ChangedLine::Deleted => &diff.removed,
                         ChangedLine::Added => &diff.added,
                     };
-                    change.paint_ranges(&mut output.spans, width - gutter, hit, ranges);
+                    change.with_marker(marker).paint_ranges(
+                        &mut output.spans,
+                        width - gutter,
+                        hit,
+                        ranges,
+                    );
                     prepend_gutter(output, line, gutter, Some(change), marker);
                 } else {
                     render_line(

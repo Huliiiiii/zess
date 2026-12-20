@@ -194,7 +194,8 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
 
 #[test]
 fn project_diff_matches_return_values_across_a_blank_line() {
-    let (mut workbench, state) = open_project_diff_for(&["example.rs"]);
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(
         &mut workbench,
@@ -206,9 +207,9 @@ fn project_diff_matches_return_values_across_a_blank_line() {
     );
     let frame = project_frame_with_deletion(&mut workbench, &state, "let snapshot = load();");
     let (x, y) = hit(&frame, "(Some(id), Some(history))");
-    assert_eq!(span_at(&frame, x + 1, y).style, "diff.added");
+    assert_diff_background(&frame, x + 1, y, "diff.added");
     let (x, y) = hit(&frame, "snapshot, Some(id)");
-    assert_eq!(span_at(&frame, x, y).style, "diff.deleted.word");
+    assert_diff_background(&frame, x, y, "diff.deleted.word");
 }
 
 #[test]
@@ -260,11 +261,11 @@ fn project_diff_highlights_only_inserted_words_on_a_replaced_line() {
     let frame = project_frame_with_deletion(&mut workbench, &state, "column: Ident,");
     assert_solid_diff_line(&frame, "column: Ident,", frame.width, "diff.deleted");
     let (x, y) = hit(&frame, "&'a");
-    let word = span_at(&frame, x, y);
-    assert_eq!(word.text, "&'a");
-    assert_eq!(word.style, "diff.added.word");
+    for column in x..x + 3 {
+        assert_diff_background(&frame, column, y, "diff.added.word");
+    }
     for column in [x - 1, x + 3, x + 4, frame.width - 1] {
-        assert_eq!(span_at(&frame, column, y).style, "diff.added");
+        assert_diff_background(&frame, column, y, "diff.added");
     }
 }
 
@@ -283,13 +284,13 @@ fn project_diff_keeps_deleted_function_lines_uniform_after_a_rewritten_header() 
     );
     let frame = project_frame_with_deletion(&mut workbench, &state, "impl<'a>");
     let (x, y) = hit(&frame, "impl<'a>");
-    assert_eq!(span_at(&frame, x + 4, y).style, "diff.deleted.word");
+    assert_diff_background(&frame, x + 4, y, "diff.deleted.word");
     let (x, y) = hit(&frame, "'_>");
-    assert_eq!(span_at(&frame, x + 1, y).style, "diff.added.word");
+    assert_diff_background(&frame, x + 1, y, "diff.added.word");
     let (x, y) = hit(&frame, "    fn get");
     for row in y..y + 4 {
         for column in x..frame.width {
-            assert_eq!(span_at(&frame, column, row).style, "diff.deleted");
+            assert_diff_background(&frame, column, row, "diff.deleted");
         }
     }
 }

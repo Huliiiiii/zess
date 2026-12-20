@@ -273,6 +273,17 @@ fn assert_diff_gutter<'a>(frame: &'a Frame, column: u16, row: u16, role: &str) -
     span_at(frame, gap_column - 1, row)
 }
 
+fn assert_diff_background(frame: &Frame, x: u16, y: u16, role: &str) {
+    let row = crate::TerminalRow::new(Some(&frame.rows[usize::from(y)]), &frame.styles);
+    let expected = crate::style::resolve_in(role, &frame.styles).background;
+    assert!(expected.is_some());
+    assert_eq!(
+        row.style(span_at(frame, x, y)).background,
+        expected,
+        "{role} at ({x}, {y})"
+    );
+}
+
 fn assert_solid_diff_line(frame: &Frame, text: &str, right: u16, role: &str) {
     let (column, row) = hit(frame, text);
     let terminal_row = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
@@ -341,7 +352,8 @@ fn selected(frame: &Frame) -> Vec<String> {
                                 "linenr" | "diff.added.gutter" | "diff.deleted.gutter"
                             ) && !matches!(
                                 (span.style.as_str(), span.base_style.as_deref()),
-                                ("added", Some("diff.added")) | ("deleted", Some("diff.deleted"))
+                                ("added", Some("diff.added" | "diff.added.staged"))
+                                    | ("deleted", Some("diff.deleted" | "diff.deleted.staged"))
                             )
                         })
                         .map(|span| span.text.as_str())

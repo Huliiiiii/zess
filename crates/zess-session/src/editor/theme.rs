@@ -11,6 +11,22 @@ const fn rgb(hex: u32) -> StyleColor {
     StyleColor::Rgb { red, green, blue }
 }
 
+fn midpoint(background: StyleColor, accent: StyleColor) -> StyleColor {
+    let channels = |color| {
+        let StyleColor::Rgb { red, green, blue } = color else {
+            unreachable!("built-in diff colors are RGB");
+        };
+        [red, green, blue]
+    };
+    let [r, g, b] = channels(background);
+    let [red, green, blue] = channels(accent);
+    StyleColor::Rgb {
+        red: red.midpoint(r),
+        green: green.midpoint(g),
+        blue: blue.midpoint(b),
+    }
+}
+
 struct DiffPalette {
     added_line: StyleColor,
     added_word: StyleColor,
@@ -23,15 +39,29 @@ impl DiffPalette {
     fn apply(
         &self,
         styles: &mut HashMap<String, TextStyle>,
+        background: StyleColor,
         added_gutter: StyleColor,
         deleted_gutter: StyleColor,
     ) {
         for (role, background) in [
             ("diff.added", self.added_line),
             ("diff.added.word", self.added_word),
+            ("diff.added.staged", midpoint(background, self.added_line)),
+            (
+                "diff.added.word.staged",
+                midpoint(background, self.added_word),
+            ),
             ("diff.added.gutter", added_gutter),
             ("diff.deleted", self.deleted_line),
             ("diff.deleted.word", self.deleted_word),
+            (
+                "diff.deleted.staged",
+                midpoint(background, self.deleted_line),
+            ),
+            (
+                "diff.deleted.word.staged",
+                midpoint(background, self.deleted_word),
+            ),
             ("diff.deleted.gutter", deleted_gutter),
             ("diff.deleted.selected", self.selected_deleted_line),
         ] {
@@ -64,30 +94,25 @@ struct Palette {
 
 fn apply_hunk_markers(
     styles: &mut HashMap<String, TextStyle>,
+    background: StyleColor,
     added: StyleColor,
     deleted: StyleColor,
+    overlap: StyleColor,
 ) {
-    for (role, staged_role, color) in [
-        ("added.marker", "added.marker.staged", added),
-        ("deleted.marker", "deleted.marker.staged", deleted),
+    for (role, foreground) in [
+        ("added.marker", added),
+        ("added.marker.staged", midpoint(background, added)),
+        ("deleted.marker", deleted),
+        ("deleted.marker.staged", midpoint(background, deleted)),
+        ("diff.marker.overlap", overlap),
     ] {
-        let StyleColor::Rgb { red, green, blue } = color else {
-            unreachable!("built-in hunk marker colors are RGB");
-        };
-        let staged = StyleColor::Rgb {
-            red: red / 2,
-            green: green / 2,
-            blue: blue / 2,
-        };
-        for (role, foreground) in [(role, color), (staged_role, staged)] {
-            styles.insert(
-                role.into(),
-                TextStyle {
-                    foreground: Some(foreground),
-                    ..TextStyle::default()
-                },
-            );
-        }
+        styles.insert(
+            role.into(),
+            TextStyle {
+                foreground: Some(foreground),
+                ..TextStyle::default()
+            },
+        );
     }
 }
 
@@ -157,8 +182,9 @@ impl Palette {
                 },
             );
         }
-        self.diff.apply(styles, self.green, self.red);
-        apply_hunk_markers(styles, self.green, self.red);
+        self.diff
+            .apply(styles, self.background, self.green, self.red);
+        apply_hunk_markers(styles, self.background, self.green, self.red, self.yellow);
     }
 }
 
@@ -325,8 +351,22 @@ impl Theme {
         let mut styles = HashMap::new();
         match self {
             Self::Default => {
-                DEFAULT_DIFF.apply(&mut styles, StyleColor::Indexed(10), StyleColor::Indexed(9));
-                apply_hunk_markers(&mut styles, rgb(0x4ae170), rgb(0xff535e));
+                // The default theme leaves the terminal background unset. Use the
+                // same black reference as its dimmed hunk markers.
+                let background = rgb(0x000000);
+                DEFAULT_DIFF.apply(
+                    &mut styles,
+                    background,
+                    StyleColor::Indexed(10),
+                    StyleColor::Indexed(9),
+                );
+                apply_hunk_markers(
+                    &mut styles,
+                    background,
+                    rgb(0x4ae170),
+                    rgb(0xff535e),
+                    StyleColor::Indexed(11),
+                );
             }
             Self::CatppuccinLatte => CATPPUCCIN_LATTE.apply(&mut styles),
             Self::CatppuccinFrappe => CATPPUCCIN_FRAPPE.apply(&mut styles),

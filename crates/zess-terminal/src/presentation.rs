@@ -43,10 +43,10 @@ pub(crate) enum ChangedLine {
 }
 
 impl ChangedLine {
-    const fn body_style(self) -> &'static str {
-        match self {
-            Self::Added => "diff.added",
-            Self::Deleted => "diff.deleted",
+    pub(crate) fn with_marker(self, marker: Option<HunkMarker>) -> ChangedLineStyle {
+        ChangedLineStyle {
+            change: self,
+            marker: marker.unwrap_or(HunkMarker::Unstaged),
         }
     }
 
@@ -61,11 +61,28 @@ impl ChangedLine {
             base_style: None,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ChangedLineStyle {
+    change: ChangedLine,
+    marker: HunkMarker,
+}
+
+impl ChangedLineStyle {
+    const fn body_style(self) -> &'static str {
+        match (self.change, self.marker) {
+            (ChangedLine::Added, HunkMarker::Staged) => "diff.added.staged",
+            (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.staged",
+            (ChangedLine::Added, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.added",
+            (ChangedLine::Deleted, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.deleted",
+        }
+    }
 
     fn paint_span(self, text: &mut Span, style: &str) {
         match text.style.as_str() {
             "" => text.style = style.into(),
-            SELECTION_STYLE if matches!(self, Self::Deleted) => {
+            SELECTION_STYLE if matches!(self.change, ChangedLine::Deleted) => {
                 text.style = "diff.deleted.selected".into();
             }
             SELECTION_STYLE | "cursor" => {}
@@ -106,9 +123,13 @@ impl ChangedLine {
             return self.paint(spans, width);
         }
 
-        let word_style = match self {
-            Self::Added => "diff.added.word",
-            Self::Deleted => "diff.deleted.word",
+        let word_style = match (self.change, self.marker) {
+            (ChangedLine::Added, HunkMarker::Staged) => "diff.added.word.staged",
+            (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.word.staged",
+            (ChangedLine::Added, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.added.word",
+            (ChangedLine::Deleted, HunkMarker::Unstaged | HunkMarker::Overlap) => {
+                "diff.deleted.word"
+            }
         };
         let mut ranges = ranges[index..].iter().peekable();
         let mut column = 0;
@@ -146,8 +167,8 @@ impl ChangedLine {
 
 pub(crate) const CHANGE_GUTTER_WIDTH: usize = 2;
 
-pub(crate) fn diff_line_number(text: String, change: Option<ChangedLine>) -> Span {
-    let style = match change {
+pub(crate) fn diff_line_number(text: String, change: Option<ChangedLineStyle>) -> Span {
+    let style = match change.map(|style| style.change) {
         Some(ChangedLine::Added) => "added",
         Some(ChangedLine::Deleted) => "deleted",
         None => "linenr",
@@ -159,15 +180,11 @@ pub(crate) fn diff_line_number(text: String, change: Option<ChangedLine>) -> Spa
     }
 }
 
-pub(crate) fn change_gutter(change: Option<ChangedLine>) -> [Span; CHANGE_GUTTER_WIDTH] {
-    let gap = diff_line_number(" ".into(), change);
-    [change.map_or_else(|| gap.clone(), ChangedLine::gutter), gap]
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum HunkMarker {
     Staged,
     Unstaged,
+    Overlap,
 }
 
 impl HunkMarker {
@@ -177,12 +194,17 @@ impl HunkMarker {
             (Self::Staged, Some(ChangedLine::Deleted)) => "deleted.marker.staged",
             (Self::Unstaged, Some(ChangedLine::Added)) => "added.marker",
             (Self::Unstaged, Some(ChangedLine::Deleted)) => "deleted.marker",
+            (Self::Overlap, _) => "diff.marker.overlap",
             (_, None) => "linenr",
         };
         Span {
-            text: "▊".into(),
+            text: match self {
+                Self::Staged | Self::Unstaged => "▊",
+                Self::Overlap => "┃",
+            }
+            .into(),
             style: style.into(),
-            base_style: change.map(|change| change.body_style().into()),
+            base_style: change.map(|change| change.with_marker(Some(self)).body_style().into()),
         }
     }
 }
@@ -229,7 +251,7 @@ impl DiffRowLayout {
         mut spans: Vec<Span>,
         fill_style: &str,
         number: Option<usize>,
-        change: Option<ChangedLine>,
+        change: Option<ChangedLineStyle>,
         horizontal_scroll: usize,
         selected: bool,
     ) -> FrameRow {
@@ -240,6 +262,9 @@ impl DiffRowLayout {
             &RowStyle::named(fill_style),
             &RowColumns::default().layout(0, self.body_width),
         );
+        if let Some(change) = change {
+            change.paint(&mut spans, self.body_width);
+        }
         if self.number_width > 0 {
             let text = number.map_or_else(
                 || " ".repeat(self.number_width),
@@ -248,7 +273,9 @@ impl DiffRowLayout {
             spans.insert(0, diff_line_number(text, change));
         }
         if self.change_gutter {
-            spans.splice(..0, change_gutter(change));
+            let gap = diff_line_number(" ".into(), change);
+            let marker = change.map_or_else(|| gap.clone(), |line| line.change.gutter());
+            spans.splice(..0, [marker, gap]);
         }
         if self.edge_gutters {
             let marker = |symbol: &str| Span {

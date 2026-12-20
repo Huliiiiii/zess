@@ -927,7 +927,7 @@ fn a_staged_deletion_of_repeated_text_is_rendered_at_its_patch_position() {
             frame.rows[row as usize]
                 .spans
                 .iter()
-                .any(|span| span.style == "diff.deleted")
+                .any(|span| span.style == "diff.deleted.staged")
         );
         assert_eq!(editor.staged_hunk_patch(&documents).unwrap().rows, [rows]);
     }

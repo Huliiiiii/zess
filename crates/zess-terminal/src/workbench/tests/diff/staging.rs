@@ -93,7 +93,8 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
 
 #[test]
 fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
-    let (mut workbench, state) = open_project_diff_for(&["example.rs"]);
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(
         &mut workbench,
@@ -105,13 +106,20 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     );
     let frame = project_frame_with_deletion(&mut workbench, &state, "let (removed, id)");
     let (x, y) = hit(&frame, "removed");
-    assert_eq!(span_at(&frame, x, y).style, "diff.deleted.word");
+    assert_diff_background(&frame, x, y, "diff.deleted.word");
     let (x, y) = hit(&frame, "if ready");
-    assert_eq!(span_at(&frame, x, y).style, "diff.deleted");
+    assert_diff_background(&frame, x, y, "diff.deleted");
     let (x, y) = hit(&frame, "read(id)");
     assert_eq!(y, hit(&frame, "let (id)").1 + 1);
     assert_eq!(hit(&frame, "←").1, y);
-    assert!(!span_at(&frame, x, y).style.starts_with("diff."));
+    let span = span_at(&frame, x, y);
+    assert!(
+        !span
+            .base_style
+            .as_ref()
+            .unwrap_or(&span.style)
+            .starts_with("diff.")
+    );
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "read(id)");
     let pane = workbench.active_pane().unwrap();
     assert_eq!(workbench.documents.position(7, pane.view_id), Some((1, 4)));

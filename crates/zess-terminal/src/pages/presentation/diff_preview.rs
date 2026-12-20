@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use serde_json::Value;
-use zess_git::patch::LineKind;
+use zess_git::{DiffSide, DiffSource, patch::LineKind};
 use zess_plugin::{DiffEdge, DiffSelectionCommand, PreviewArea, PreviewContent, StatusContent};
 use zess_protocol::editor_events::{DiffSelection, EditorSelection};
 use zess_text::diff::{Diff, Presentation, Selection};
@@ -10,7 +10,7 @@ use zess_text::{PreviewViewport, RenderResult, TextBuffer, TextPromptKind};
 use zess_ui::{FrameRow, HalfPageScroll, SELECTION_MATCH_STYLE, ScrollDirection, TextStyle};
 
 use super::{PREVIEW_VIEW, span};
-use crate::presentation::{ChangedLine, DiffRowLayout};
+use crate::presentation::{ChangedLine, ChangedLineStyle, DiffRowLayout, HunkMarker};
 
 struct Search {
     forward: bool,
@@ -538,6 +538,21 @@ impl DiffPreview {
         selected
     }
 
+    fn line_style(diff: &Diff, kind: Option<LineKind>) -> Option<ChangedLineStyle> {
+        let change = match kind {
+            Some(LineKind::Addition) => ChangedLine::Added,
+            Some(LineKind::Deletion) => ChangedLine::Deleted,
+            _ => return None,
+        };
+        let staged = matches!(
+            diff.source,
+            Some(DiffSource::Changes {
+                side: DiffSide::Staged
+            })
+        );
+        Some(change.with_marker(staged.then_some(HunkMarker::Staged)))
+    }
+
     pub(super) fn render_text(
         &mut self,
         area: PreviewArea,
@@ -564,20 +579,11 @@ impl DiffPreview {
                 continue;
             };
             let metadata = &self.diff.index.rows[raw];
-            let change = match metadata.kind {
-                Some(LineKind::Addition) => Some(ChangedLine::Added),
-                Some(LineKind::Deletion) => Some(ChangedLine::Deleted),
-                _ => None,
-            };
-            let mut spans = std::mem::take(&mut row.spans);
-            if let Some(change) = change {
-                change.paint(&mut spans, body.width);
-            }
             *row = layout.render(
-                spans,
+                std::mem::take(&mut row.spans),
                 "",
                 metadata.new_line.or(metadata.old_line),
-                change,
+                Self::line_style(&self.diff, metadata.kind),
                 0,
                 focused && patch_selected && self.selection.contains(&self.diff.index, raw),
             );
@@ -674,11 +680,18 @@ impl DiffPreview {
                 } else {
                     base
                 };
+                let change = if search_match != Some(i)
+                    && matches!(self.diff.source, Some(DiffSource::Changes { .. }))
+                {
+                    Self::line_style(&self.diff, metadata.kind)
+                } else {
+                    None
+                };
                 layout.render(
                     vec![span(self.diff.display_line(i), style)],
                     style,
                     metadata.new_line.or(metadata.old_line),
-                    None,
+                    change,
                     viewport.horizontal_scroll,
                     focused && self.selection.contains(index, i),
                 )

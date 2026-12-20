@@ -764,13 +764,14 @@ fn prepend_gutter(
         return;
     }
     let digits = gutter - CHANGE_GUTTER_WIDTH - 1;
-    let gap = diff_line_number(" ".into(), change);
+    let style = change.map(|line| line.with_marker(hunk));
+    let gap = diff_line_number(" ".into(), style);
     let marker = match (hunk, change) {
         (Some(hunk), _) => hunk.gutter(change),
         (None, Some(_)) => HunkMarker::Unstaged.gutter(change),
         (None, None) => gap.clone(),
     };
-    let number = diff_line_number(format!("{:>digits$} ", line + 1), change);
+    let number = diff_line_number(format!("{:>digits$} ", line + 1), style);
     row.spans.splice(..0, [marker, gap, number]);
 }
 
@@ -783,7 +784,9 @@ fn render_line(
     hunk: Option<HunkMarker>,
 ) {
     if let Some(change) = change {
-        change.paint(&mut row.spans, width - gutter);
+        change
+            .with_marker(hunk)
+            .paint(&mut row.spans, width - gutter);
     }
     prepend_gutter(row, line, gutter, change, hunk);
 }

@@ -25,7 +25,7 @@ fn word_jump_labels_use_their_own_colors_on_changed_lines() {
             base_style: None,
         },
     ];
-    ChangedLine::Deleted.paint(&mut spans, 5);
+    ChangedLine::Deleted.with_marker(None).paint(&mut spans, 5);
     let row = FrameRow { spans };
     let terminal = TerminalRow::new(Some(&row), &styles);
 
