@@ -135,7 +135,14 @@ fn the_terminal_displays_the_initial_document_without_reading_it_again() {
             .iter()
             .any(|message| matches!(message, ClientMessage::Document(_)))
     );
-    assert!(String::from_utf8_lossy(&terminal.output).contains(text));
+    let output = zess_ui::AnsiText::parse(&String::from_utf8_lossy(&terminal.output));
+    assert!(output.rows.iter().any(|row| {
+        row.spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>()
+            .contains(text)
+    }));
 }
 
 #[test]
