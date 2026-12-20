@@ -20,8 +20,9 @@ use zess_protocol::{
 };
 use zess_session::SessionLifetime;
 
-#[path = "server/replacement.rs"]
 mod replacement;
+#[cfg(test)]
+mod tests;
 
 pub(crate) const STARTUP_NOTIFY_ARG: &str = "--startup-notify";
 
