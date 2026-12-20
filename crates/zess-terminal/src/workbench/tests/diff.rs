@@ -379,17 +379,17 @@ const REPLACEMENT: &str = concat!(
 );
 
 fn project_diff_bindings(registry: &mut Registry<()>) {
-    for (command, action) in [
-        ("git.diff.layout.split", "git.diff.layout.split"),
-        ("git.diff.layout.unified", "git.diff.layout.unified"),
-        ("git.diff.layout.toggle", "git-diff.toggle-layout"),
+    for command in [
+        "git.diff.layout.split",
+        "git.diff.layout.unified",
+        "git.diff.layout.toggle",
     ] {
         registry.command(
             command,
             command,
             zess_plugin::CommandScope::focused(&["git-diff-layout"]),
             HostRequest::Action {
-                name: action.into(),
+                name: command.into(),
                 argument: Value::Null,
             },
         );
@@ -425,22 +425,19 @@ fn project_diff_bindings(registry: &mut Registry<()>) {
             fold.description(),
             zess_plugin::CommandScope::focused(&["git-project-diff"]),
             HostRequest::Action {
-                name: fold.action_id(),
+                name: command.clone(),
                 argument: Value::Null,
             },
         );
         registry.binding("git-project-diff", "normal", &fold.keys(), &command);
     }
-    for (command, action) in [
-        ("git.project-diff.symbols", "git-project-symbols"),
-        ("git.project-diff.symbols.open", "git-project-symbols.open"),
-    ] {
+    for command in ["git.project-diff.symbols", "git.project-diff.symbols.open"] {
         registry.command(
             command,
             command,
             zess_plugin::CommandScope::Workspace,
             HostRequest::Action {
-                name: action.into(),
+                name: command.into(),
                 argument: Value::Null,
             },
         );
@@ -454,7 +451,7 @@ fn text_bindings(workbench: &mut Workbench) {
         "Stage Git hunk",
         zess_plugin::CommandScope::focused(&["git-preview-unstaged"]),
         HostRequest::Action {
-            name: "git-diff.stage-hunk".into(),
+            name: "git.diff.stage-hunk".into(),
             argument: Value::Null,
         },
     );
@@ -506,11 +503,7 @@ fn text_bindings(workbench: &mut Workbench) {
             ("text", &["space", "y"][..], "yank-to-clipboard"),
             ("text", &["ctrl-y", "s"][..], "copy-symbol-name"),
             ("text", &["ctrl-y", "p"][..], "copy-relative-path"),
-            (
-                "text",
-                &["ctrl-y", "l"][..],
-                "copy-relative-path-with-location",
-            ),
+            ("text", &["ctrl-y", "l"][..], "copy-location"),
             ("diff-formatted", &["space", "t"][..], "diff.toggle-text"),
             (
                 "git-diff-editor",
@@ -1064,7 +1057,7 @@ fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
         "git",
         "toggle-view",
     );
-    registry.command_alias("git.toggle-view", "git.files.toggle-layout");
+    registry.command_alias("toggle-layout-alias", "git.files.toggle-layout");
     registry.buffer_command(
         "git.sidebar.toggle-layout",
         "",
@@ -1097,7 +1090,7 @@ fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
     );
 
     workbench.key(":", &state, 100).unwrap();
-    workbench.paste("git.toggle-view", &state).unwrap();
+    workbench.paste("toggle-layout-alias", &state).unwrap();
     let effects = workbench.key("Enter", &state, 100).unwrap();
     assert!(matches!(
         effects.as_slice(),
@@ -2239,7 +2232,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
     assert_eq!(workbench.key_context(&state).mode, ModeId::SELECT);
 
-    command(&mut workbench, &state, "git-diff.toggle-layout");
+    command(&mut workbench, &state, "git.diff.layout.toggle");
     workbench.render(&state, 100, 12).unwrap();
     let effects = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(effects.iter().any(|effect| matches!(effect,
@@ -3075,7 +3068,7 @@ fn writing_and_quitting_a_file_layer_returns_to_the_focused_git_sidebar_after_th
 fn window_focus_moves_through_both_diff_sides_between_the_sidebar_and_a_split() {
     let (mut workbench, state) = open_two_file_project_diff();
     command(&mut workbench, &state, "data.move-down");
-    command(&mut workbench, &state, "git-diff.toggle-layout");
+    command(&mut workbench, &state, "git.diff.layout.toggle");
     command(&mut workbench, &state, "focus-right");
     command(&mut workbench, &state, "move-down");
     let project = workbench.active_pane().unwrap();
@@ -3109,7 +3102,7 @@ fn window_focus_moves_through_both_diff_sides_between_the_sidebar_and_a_split() 
     command(&mut workbench, &state, "focus-right");
     assert_eq!(workbench.active_pane(), Some(split));
 
-    command(&mut workbench, &state, "git.sidebar-focus");
+    command(&mut workbench, &state, "git.sidebar.focus");
     command(&mut workbench, &state, "focus-right");
     assert_eq!(workbench.active_document(&state), Some(project));
     assert_eq!(
@@ -3217,7 +3210,7 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "read(id)");
     let pane = workbench.active_pane().unwrap();
     assert_eq!(workbench.documents.position(7, pane.view_id), Some((1, 4)));
-    command(&mut workbench, &state, "git-diff.toggle-layout");
+    command(&mut workbench, &state, "git.diff.layout.toggle");
     let split = workbench.render(&state, 120, 12).unwrap();
     let (_, row) = hit(&split, "read(id)");
     let text: String = split.rows[usize::from(row)]
@@ -3234,7 +3227,7 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
         [Effect::OpenComparisonSource { line: 1, .. }]
     ));
     command(&mut workbench, &state, "focus-right");
-    command(&mut workbench, &state, "git-diff.stage-hunk");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     let requests = workbench.documents.requests();
     let [
         DocumentRequest::Stage {
@@ -3281,11 +3274,11 @@ fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
         "\tread(id);\n",
         "  read(id);\n",
     );
-    command(&mut workbench, &state, "git-diff.toggle-layout");
+    command(&mut workbench, &state, "git.diff.layout.toggle");
     let split = project_frame_with_deletion(&mut workbench, &state, "read(id)");
     let (old, _) = hit(&split, "read(id)");
-    command(&mut workbench, &state, "git-diff.toggle-layout");
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.diff.layout.toggle");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     let frame = workbench.render(&state, 100, 12).unwrap();
     let (current, row) = hit(&frame, "read(id)");
     assert_eq!(hit(&frame, "←").1, row);
@@ -3420,7 +3413,7 @@ fn reopening_a_covered_sidebar_keeps_its_target() {
 fn a_pending_comparison_survives_closing_the_diff_that_requested_it() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     let original = workbench.active_pane().unwrap();
     command(&mut workbench, &state, "vsplit");
     let copy = workbench.active_pane().unwrap();
@@ -3496,7 +3489,7 @@ fn a_split_diff_keeps_the_cross_file_selection_when_the_original_clears_it() {
 #[test]
 fn a_pasted_project_diff_keeps_its_own_file_while_the_sidebar_navigates_the_original() {
     let (mut workbench, state) = open_two_file_project_diff();
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     let original = workbench.active_pane().unwrap();
     for action in [
         "stack.open-manager",
@@ -3511,7 +3504,7 @@ fn a_pasted_project_diff_keeps_its_own_file_while_the_sidebar_navigates_the_orig
     let copy = workbench.active_pane().unwrap();
     assert_ne!(copy.view_id, original.view_id);
     assert!(workbench.active_git_project());
-    command(&mut workbench, &state, "git.sidebar-focus");
+    command(&mut workbench, &state, "git.sidebar.focus");
     command(&mut workbench, &state, "data.move-down");
     assert!(workbench.git_sidebar_focused());
     let frame = workbench.render(&state, 160, 16).unwrap();
@@ -3616,7 +3609,7 @@ fn returning_from_a_project_diff_reveals_the_document_and_detaches_the_sidebar()
     let (mut workbench, state) = open_two_file_project_diff();
     let sidebar = workbench.active_pane().unwrap().view_id;
     command(&mut workbench, &state, "data.move-down");
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     let pane = workbench.active_pane().unwrap();
     let layer = workbench.stack_top(pane.view_id).unwrap();
     command(&mut workbench, &state, "preview.return");
@@ -3629,7 +3622,7 @@ fn returning_from_a_project_diff_reveals_the_document_and_detaches_the_sidebar()
         })
     );
     workbench.focus_pane(sidebar);
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(read.3.path, "beta.txt");
     assert_ne!(workbench.active_pane().unwrap().view_id, pane.view_id);
@@ -3646,7 +3639,7 @@ fn a_split_sidebar_opens_its_own_diff_without_moving_the_original_selection() {
     assert!(workbench.git_sidebar_focused());
     command(&mut workbench, &state, "data.move-down");
     assert!(workbench.git_sidebar_focused());
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     let opened = workbench.active_document(&state).unwrap();
     assert_ne!(opened.view_id, original.view_id);
     assert_eq!(opened.buffer_id, 8);
@@ -3655,7 +3648,7 @@ fn a_split_sidebar_opens_its_own_diff_without_moving_the_original_selection() {
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:alpha.txt")
     );
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     assert_eq!(workbench.active_document(&state), Some(original));
     assert!(comparison_reads(&workbench).is_empty());
 }
@@ -3667,7 +3660,7 @@ fn scrolling_an_inactive_diff_updates_its_sidebar_without_moving_focus() {
     let original = project_pane(&workbench);
     command(&mut workbench, &state, "hsplit");
     command(&mut workbench, &state, "data.move-down");
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     let focused = workbench.active_pane().unwrap();
 
     let frame = workbench.render(&state, 160, 16).unwrap();
@@ -3685,7 +3678,7 @@ fn scrolling_an_inactive_diff_updates_its_sidebar_without_moving_focus() {
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:beta.txt")
     );
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     assert_eq!(
         workbench.active_document(&state),
         Some(DocumentPane {
@@ -3699,7 +3692,7 @@ fn scrolling_an_inactive_diff_updates_its_sidebar_without_moving_focus() {
 fn a_document_visit_does_not_replace_the_diff_cursor_in_the_same_file() {
     let (mut workbench, state) = open_two_file_project_diff();
     command(&mut workbench, &state, "data.move-down");
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     command(&mut workbench, &state, "move-down");
     let pane = workbench.active_document(&state).unwrap();
     assert_eq!(workbench.documents.position(8, pane.view_id), Some((1, 0)));
@@ -3742,13 +3735,13 @@ fn restore_two_file_project(workbench: &Workbench, state: &mut SessionSnapshot) 
 #[test]
 fn restoring_a_project_preserves_the_visible_file_in_each_diff() {
     let (mut workbench, mut state) = open_two_file_project_diff();
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     let original = workbench.active_pane().unwrap();
     command(&mut workbench, &state, "vsplit");
     let copy = workbench.active_pane().unwrap();
-    command(&mut workbench, &state, "git.sidebar-focus");
+    command(&mut workbench, &state, "git.sidebar.focus");
     command(&mut workbench, &state, "data.move-down");
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     assert_eq!(workbench.active_pane().unwrap().view_id, original.view_id);
 
     let mut restored = restore_two_file_project(&workbench, &mut state);
@@ -3784,7 +3777,7 @@ fn a_diff_keeps_its_unsaved_worktree_while_waiting_for_the_first_snapshot() {
         },
     );
     assert!(workbench.stack_documents().contains(&8));
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     assert!(
         workbench
             .native("write-quit", Value::Null, &state, &mut Vec::new())
@@ -3796,7 +3789,7 @@ fn a_diff_keeps_its_unsaved_worktree_while_waiting_for_the_first_snapshot() {
 #[test]
 fn saving_a_restored_diff_includes_dirty_files_outside_the_prefetch_window() {
     let (mut workbench, mut state) = open_two_file_project_diff();
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     state.buffers[0].modified = true;
     let mut restored = restore_two_file_project(&workbench, &mut state);
     let [alpha] = comparison_reads(&restored).try_into().unwrap();
@@ -3895,7 +3888,7 @@ fn configured_directions_place_the_sidebar_and_reopen_the_diff_on_different_axes
     assert!(area(&workbench).y > 0);
     workbench.render(&state, 100, 24).unwrap();
     command(&mut workbench, &state, "stack.move-up");
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     assert!(workbench.active_git_project());
     let (_, right) = workbench
         .pane_rectangles(100, 24)
@@ -3915,7 +3908,7 @@ fn a_missing_diff_is_rebuilt_opposite_the_sidebar() {
     );
     workbench.set_catalog(catalog);
     let sidebar = workbench.active_pane().unwrap().view_id;
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     command(&mut workbench, &state, "quit");
     workbench.focus_pane(sidebar);
     command(&mut workbench, &state, "data.move-down");
@@ -3947,7 +3940,7 @@ fn enter_focuses_the_selected_file_and_quit_keeps_the_sidebar() {
         "Open file",
         zess_plugin::CommandScope::focused(&["git-sidebar"]),
         HostRequest::Action {
-            name: "git-sidebar.open".into(),
+            name: "git.sidebar.open".into(),
             argument: Value::Null,
         },
     );
@@ -3985,7 +3978,7 @@ fn the_sidebar_reveals_the_original_diff_after_moving_into_its_stack() {
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:beta.txt")
     );
-    command(&mut workbench, &state, "git-sidebar.open");
+    command(&mut workbench, &state, "git.sidebar.open");
     assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 2);
     assert!(workbench.active_git_project());
     let pane = workbench.active_pane().unwrap();
@@ -4044,7 +4037,7 @@ fn closing_the_sidebar_keeps_the_project_diff_subscription_until_the_diff_closes
     assert_eq!(beta.3.path, "beta.txt");
     show_project_file(&mut workbench, &state, &beta, 8, "other", "second");
     assert_eq!(workbench.git_save_targets(), vec![7, 8]);
-    command(&mut workbench, &state, "git-diff.stage-hunk");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 7, .. }]
@@ -4146,9 +4139,9 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
 #[test]
 fn closing_a_project_outline_in_its_own_stack_closes_the_pane() {
     let (mut workbench, state) = open_two_file_project_diff();
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     let panes = workbench.panes.as_ref().unwrap().panes();
-    command(&mut workbench, &state, "git-project-symbols");
+    command(&mut workbench, &state, "git.project-diff.symbols");
     command(&mut workbench, &state, "stack.split-right");
     assert!(workbench.pages.has_multi_buffer_outline());
     assert_eq!(
@@ -4156,7 +4149,7 @@ fn closing_a_project_outline_in_its_own_stack_closes_the_pane() {
         panes.len() + 1
     );
 
-    command(&mut workbench, &state, "git-project-symbols.close");
+    command(&mut workbench, &state, "git.project-diff.symbols.close");
     assert_eq!(workbench.panes.as_ref().unwrap().panes(), panes);
 }
 
@@ -4165,7 +4158,7 @@ fn opening_the_outline_from_a_project_file_includes_symbols_from_other_files() {
     let (mut workbench, state) = open_two_file_project_diff();
     command(&mut workbench, &state, "data.move-down");
     assert_eq!(project_pane(&workbench).buffer_id, 8);
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     for key in ["space", "o"] {
         assert!(workbench.key(key, &state, 100).unwrap().is_empty());
     }
@@ -4278,7 +4271,7 @@ fn project_diff_navigates_syntax_objects_on_the_focused_source_side() {
             &state,
         )
         .unwrap();
-    command(&mut workbench, &state, "git-diff.toggle-layout");
+    command(&mut workbench, &state, "git.diff.layout.toggle");
     workbench.render(&state, 100, 12).unwrap();
 
     for (direction, baseline, expected) in [
@@ -4393,7 +4386,7 @@ fn a_split_keeps_the_replaced_staged_snapshot_until_the_split_closes() {
             .buffer_id,
         7
     );
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
     let (_, split) = workbench.panes.as_mut().unwrap().split(Axis::Vertical);
     assert_eq!(split.buffer_id, 8);
     workbench.panes.as_mut().unwrap().focus(1);
@@ -4685,8 +4678,8 @@ fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
             "new first\ncontext\nnew second\n",
         );
         project_frame_with_deletion(&mut workbench, &state, "first");
-        command(&mut workbench, &state, "git-sidebar.focus-editor");
-        command(&mut workbench, &state, "git-diff.stage-hunk");
+        command(&mut workbench, &state, "git.sidebar.focus-editor");
+        command(&mut workbench, &state, "git.diff.stage-hunk");
         let [
             DocumentRequest::Stage {
                 buffer_id,
@@ -4761,7 +4754,7 @@ fn staging_the_only_hunk_keeps_the_cursor_on_its_line_in_the_staged_document() {
         "new ending",
     );
     assert_eq!(workbench.documents.position(7, 1).unwrap().0, 30);
-    command(&mut workbench, &state, "git-diff.stage-hunk");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     let [
         DocumentRequest::Stage {
             buffer_id,
@@ -4833,8 +4826,8 @@ fn staging_the_last_hunk_of_a_file_skips_staged_files_while_loading_the_next_cha
     );
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     show_project_file(&mut workbench, &state, &read, 7, "old a\n", "new a\n");
-    command(&mut workbench, &state, "git-sidebar.focus-editor");
-    command(&mut workbench, &state, "git-diff.stage-hunk");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     let [
         DocumentRequest::Stage {
             buffer_id,
@@ -5420,7 +5413,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         }
         assert_eq!(workbench.active_git_baseline().is_some(), baseline);
         assert!(matches!(
-            command(&mut workbench, &state, "git-diff.unstage-hunk").as_slice(),
+            command(&mut workbench, &state, "git.diff.unstage-hunk").as_slice(),
             [Effect::Command(CommandAction::ApplyPagePatch { subscription_id, request })]
                 if *subscription_id == subscription && request.revision == 7
                     && request.target == staged.3
@@ -5435,7 +5428,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         "new unstaged line",
     );
     workbench.documents.requests();
-    command(&mut workbench, &state, "git-diff.stage-hunk");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 7, request, .. }]
@@ -5449,11 +5442,11 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         MouseKind::Press,
         "reverted line",
     );
-    assert!(command(&mut workbench, &state, "git-diff.show-staged").is_empty());
+    assert!(command(&mut workbench, &state, "git.diff.show-staged").is_empty());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
     let staged_frame = workbench.render(&state, 100, 20).unwrap();
     hit(&staged_frame, "index only line");
-    command(&mut workbench, &state, "git-diff.show-staged");
+    command(&mut workbench, &state, "git.diff.show-staged");
     let frame = workbench.render(&state, 100, 20).unwrap();
     mouse(
         &mut workbench,
@@ -5462,7 +5455,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         MouseKind::Press,
         "reverted line",
     );
-    assert!(command(&mut workbench, &state, "git-diff.show-unstaged").is_empty());
+    assert!(command(&mut workbench, &state, "git.diff.show-unstaged").is_empty());
     assert!(workbench.documents.requests().is_empty());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
     let unstaged_frame = workbench.render(&state, 100, 20).unwrap();
@@ -5754,7 +5747,7 @@ fn staging_a_deletion_from_the_gutter_moves_to_the_next_deletion() {
         },
     );
     wait_for_file_gutter_mark(&mut workbench, &state, pane);
-    command(&mut workbench, &state, "git-diff.stage-hunk");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     let [
         DocumentRequest::Stage {
             buffer_id,
@@ -6149,7 +6142,7 @@ fn reconnecting_the_sidebar_replays_the_new_selection_and_ignores_the_previous_r
     };
     publish_comparison(&mut workbench, &state, &initial, 8, first_comparison());
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 8);
-    command(&mut workbench, &state, "git.sidebar-focus");
+    command(&mut workbench, &state, "git.sidebar.focus");
     action(
         &mut workbench,
         initial.1,
@@ -6272,7 +6265,7 @@ fn unstaging_moves_to_the_previous_hunk_and_stops_at_the_first_hunk() {
     project_frame_with_deletion(&mut workbench, &state, "old a");
     command(&mut workbench, &state, HunkMotion::Last.id());
     for line in [2, 0] {
-        let effects = command(&mut workbench, &state, "git-diff.unstage-hunk");
+        let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
         let [
             Effect::Command(CommandAction::ApplyPagePatch {
                 subscription_id,
@@ -6668,7 +6661,7 @@ fn unified_project_diff_moves_through_removed_lines_and_preserves_the_target_col
     workbench.key("j", &state, 100).unwrap();
     let (text, _) = workbench.active_git_baseline().unwrap();
     assert_eq!(text.view(BASELINE_VIEW).cursor(), (6, 3));
-    command(&mut workbench, &state, "git-diff.stage-hunk");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 7, request, .. }]
@@ -7977,8 +7970,8 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
         };
         assert!(has_marker(&frame, "new first", "added.marker"));
         assert!(has_marker(&frame, "new second", "added.marker"));
-        command(&mut workbench, &state, "git-sidebar.focus-editor");
-        command(&mut workbench, &state, "git-diff.stage-hunk");
+        command(&mut workbench, &state, "git.sidebar.focus-editor");
+        command(&mut workbench, &state, "git.diff.stage-hunk");
         let [
             DocumentRequest::Stage {
                 buffer_id,
@@ -8007,7 +8000,7 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
         let mut effects = Vec::new();
         assert!(
             workbench
-                .native("git-diff.unstage-hunk", Value::Null, &state, &mut effects)
+                .native("git.diff.unstage-hunk", Value::Null, &state, &mut effects)
                 .is_err()
         );
         assert!(effects.is_empty());

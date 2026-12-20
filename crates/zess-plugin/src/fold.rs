@@ -36,10 +36,6 @@ impl ProjectDiffFoldCommand {
         format!("git.project-diff.{}", self.name())
     }
 
-    pub fn action_id(self) -> String {
-        format!("git-project-diff.{}", self.name())
-    }
-
     pub const fn description(self) -> &'static str {
         match self {
             Self::Toggle => "Toggle fold at cursor",
@@ -65,7 +61,7 @@ impl ProjectDiffFoldCommand {
     }
 
     pub fn parse(id: &str) -> Option<Self> {
-        let name = id.strip_prefix("git-project-diff.")?;
+        let name = id.strip_prefix("git.project-diff.")?;
         Self::ALL.into_iter().find(|command| command.name() == name)
     }
 }

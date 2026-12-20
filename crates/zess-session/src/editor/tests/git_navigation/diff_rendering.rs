@@ -405,7 +405,7 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
         assert!(!rendered.contains(header));
     }
     session
-        .execute_command("diff.hunk-next", &json!({}))
+        .execute_command("git.goto_next_hunk", &json!({}))
         .unwrap();
     let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
@@ -418,7 +418,7 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
         Some(2)
     );
     session
-        .execute_command("diff.hunk-previous", &json!({}))
+        .execute_command("git.goto_prev_hunk", &json!({}))
         .unwrap();
     let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&view.location.buffer] else {
@@ -1252,7 +1252,7 @@ fn file_headers_keep_multifile_changes_and_source_navigation_mapped() {
     assert!(diff.raw_row(diff::Presentation::Rendered, 3).is_none());
     session.input("Enter");
     session
-        .execute_command("diff.hunk-next", &json!({}))
+        .execute_command("git.goto_next_hunk", &json!({}))
         .unwrap();
     let view = &session.client_state.views[&preview];
     let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {

@@ -26,15 +26,8 @@ fn yank(session: &mut Session, key: &str) -> Vec<String> {
     clipboard
 }
 
-fn yank_operation(session: &mut Session, event: &str) -> Vec<String> {
-    let buffer = session.client_state.views[&session.client_state.focus]
-        .location
-        .buffer;
-    let Buffer::Data { kind, .. } = &session.buffers[&buffer] else {
-        panic!("expected a Git file list");
-    };
-    let command = format!("{kind}.{event}");
-    session.execute_command(&command, &json!({})).unwrap();
+fn yank_operation(session: &mut Session, command: &str) -> Vec<String> {
+    session.execute_command(command, &json!({})).unwrap();
     settle(session);
     let mut clipboard = Vec::new();
     session.flush_clipboard_writes(|text| {
@@ -210,17 +203,17 @@ fn directories_and_deleted_files_keep_their_paths_without_fabricating_contents()
     session.command("git").unwrap();
     settle(&mut session);
     select(&mut session, "directory:dir");
-    assert_eq!(yank_operation(&mut session, "yank-path"), ["dir"]);
+    assert_eq!(yank_operation(&mut session, "git.yank-path"), ["dir"]);
     for command in ["git.yank-content", "git.yank-diff"] {
         assert!(session.execute_command(command, &json!({})).is_err());
     }
     select(&mut session, "file:dir/nested/deleted.txt");
     assert_eq!(
-        yank_operation(&mut session, "yank-path"),
+        yank_operation(&mut session, "git.yank-path"),
         ["dir/nested/deleted.txt"]
     );
     assert_eq!(
-        yank_operation(&mut session, "yank-content"),
+        yank_operation(&mut session, "git.yank-content"),
         [] as [std::string::String; 0]
     );
     assert!(
@@ -242,16 +235,19 @@ fn historical_yanks_do_not_read_a_worktree_replacement_for_a_deleted_file() {
     settle(&mut session);
     session.input("Enter");
     settle(&mut session);
-    assert_eq!(yank_operation(&mut session, "yank-path"), ["note.txt"]);
     assert_eq!(
-        yank_operation(&mut session, "yank-content"),
+        yank_operation(&mut session, "git.commit-files.yank-path"),
+        ["note.txt"]
+    );
+    assert_eq!(
+        yank_operation(&mut session, "git.commit-files.yank-content"),
         [] as [std::string::String; 0]
     );
     assert_eq!(
         session.client_state.status.to_string(),
         "This file does not exist in this commit"
     );
-    let diff = yank_operation(&mut session, "yank-diff");
+    let diff = yank_operation(&mut session, "git.commit-files.yank-diff");
     assert!(diff[0].contains("-historical\n"));
     assert!(!diff[0].contains("replacement"));
 }
@@ -269,13 +265,19 @@ fn historical_renames_keep_their_destination_path_and_commit_contents() {
     settle(&mut session);
     session.input("Enter");
     settle(&mut session);
-    assert_eq!(yank_operation(&mut session, "yank-path"), ["renamed.txt"]);
-    assert_eq!(yank_operation(&mut session, "yank-name"), ["renamed.txt"]);
     assert_eq!(
-        yank_operation(&mut session, "yank-content"),
+        yank_operation(&mut session, "git.commit-files.yank-path"),
+        ["renamed.txt"]
+    );
+    assert_eq!(
+        yank_operation(&mut session, "git.commit-files.yank-name"),
+        ["renamed.txt"]
+    );
+    assert_eq!(
+        yank_operation(&mut session, "git.commit-files.yank-content"),
         ["historical\n"]
     );
-    let diff = yank_operation(&mut session, "yank-diff");
+    let diff = yank_operation(&mut session, "git.commit-files.yank-diff");
     assert!(diff[0].contains("rename from note.txt\n"));
     assert!(diff[0].contains("rename to renamed.txt\n"));
     assert!(!diff[0].contains("replacement"));

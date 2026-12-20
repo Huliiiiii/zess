@@ -155,58 +155,38 @@ map-key "text" "normal" "F6" "focus-left-alias"
 }
 
 #[test]
-fn an_old_git_command_name_resolves_to_the_namespaced_command() {
+fn renamed_commands_only_resolve_under_their_current_names() {
     let fixture = Fixture::new();
-    let config = fixture.write(
-        "config.w",
-        r#"map-key "git" "normal" "F5" "git.toggle-view"
-map-key "git" "normal" "F6" "git.files.toggle-layout"
-"#,
-    );
-    let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.status);
-
-    let mut catalog = session.binding_catalog();
-    assert_eq!(
-        catalog
-            .commands
-            .resolve_command_line("git.toggle-view")
-            .map(|command| command.id.as_str()),
-        Some("git.files.toggle-layout"),
-    );
-    let keymap = catalog.bind_keymap(&session.identities);
-    let scopes = ["global", "data", "git"];
-    let context = CommandContext {
-        scopes: &scopes.map(|name| keymap.identities().intern_scope(name)),
-        buffer_kind: Some("git"),
-        ..Default::default()
-    };
-    let entries = zess_plugin::command_menu::binding_entries(
-        &catalog.commands,
-        keymap.effective_bindings(&scopes, "normal"),
-        context,
-        &[],
-    );
-    let rows = entries
-        .iter()
-        .filter(|(_, description)| description == "Toggle tree / flat view")
-        .collect::<Vec<_>>();
-    assert_eq!(rows.len(), 1);
-    let mut keys = rows[0].0.split(", ").collect::<Vec<_>>();
-    keys.sort_unstable();
-    assert_eq!(keys, ["F5", "F6"]);
-
-    let candidates = zess_plugin::command_menu::command_candidates(
-        &catalog.commands,
-        context,
-        "git.toggle-view",
-    );
-    assert_eq!(candidates[0].name, "git.files.toggle-layout");
-    assert!(
-        candidates
-            .iter()
-            .all(|candidate| candidate.name != "git.toggle-view")
-    );
+    let session = fixture.session(&[]);
+    let catalog = session.binding_catalog();
+    for (old, current) in [
+        ("git.toggle-view", "git.files.toggle-layout"),
+        ("git-commit-files.back", "git.commit-files.back"),
+        ("git-history.preview", "git.history.preview"),
+        ("git-sidebar.open", "git.sidebar.open"),
+        (
+            "git-project-diff.toggle-fold",
+            "git.project-diff.toggle-fold",
+        ),
+        ("git-diff.stage-hunk", "git.diff.stage-hunk"),
+        ("diff.hunk-previous", "git.goto_prev_hunk"),
+        ("session-manager", "session.manager.open"),
+        ("workspace-search", "workspace.search.open"),
+        ("copy-relative-path-with-location", "copy-location"),
+    ] {
+        assert!(catalog.commands.resolve(old).is_none(), "{old}");
+        assert!(
+            catalog.commands.resolve_command_line(old).is_none(),
+            "{old}"
+        );
+        assert_eq!(
+            catalog
+                .commands
+                .resolve_command_line(current)
+                .map(|command| command.id.as_str()),
+            Some(current),
+        );
+    }
 }
 
 #[test]

@@ -423,12 +423,12 @@ impl Workbench {
                     &mut self.documents,
                 )?;
             }
-            "git-diff.stage-hunk" => {
+            "git.diff.stage-hunk" => {
                 comparison
                     .lines
                     .stage_hunk(pane, &comparison.baseline, &mut self.documents)?;
             }
-            "git-diff.restore-hunk" => {
+            "git.diff.restore-hunk" => {
                 ensure!(
                     gutter.cache[&pane.buffer_id].revision == gutter.revision,
                     "wait for the Git comparison to finish"

@@ -789,7 +789,7 @@ impl ProjectDiff {
                     "this hunk contains overlapping edits; open the exact Git comparison"
                 );
             }
-            ProjectHunk::Staged { baseline, line } if name == "git-diff.unstage-hunk" => {
+            ProjectHunk::Staged { baseline, line } if name == "git.diff.unstage-hunk" => {
                 let target = file
                     .staged
                     .clone()
@@ -806,7 +806,7 @@ impl ProjectDiff {
                     request,
                 }));
             }
-            ProjectHunk::Unstaged { baseline, line } if name != "git-diff.unstage-hunk" => {
+            ProjectHunk::Unstaged { baseline, line } if name != "git.diff.unstage-hunk" => {
                 let target = file
                     .unstaged
                     .clone()
@@ -819,7 +819,7 @@ impl ProjectDiff {
                 if editor.is_worktree_deleted() {
                     let (path, index) = editor.deleted_file_hunk()?;
                     let subscription_id = subscription_id.context("Git sidebar is disconnected")?;
-                    let action = if name == "git-diff.stage-hunk" {
+                    let action = if name == "git.diff.stage-hunk" {
                         CommandAction::StageWorktreeDeletion {
                             subscription_id,
                             path: path.into(),
@@ -833,7 +833,7 @@ impl ProjectDiff {
                         }
                     };
                     effects.push(Effect::Command(action));
-                } else if name == "git-diff.stage-hunk" {
+                } else if name == "git.diff.stage-hunk" {
                     editor.stage_hunk_at(source, line, documents)?;
                 } else {
                     editor.restore_hunk_at(source, line, documents)?;
@@ -2852,9 +2852,9 @@ impl Workbench {
             None if matches!(
                 name,
                 "diff.apply-selection"
-                    | "git-diff.stage-hunk"
-                    | "git-diff.unstage-hunk"
-                    | "git-diff.restore-hunk"
+                    | "git.diff.stage-hunk"
+                    | "git.diff.unstage-hunk"
+                    | "git.diff.restore-hunk"
                     | "write"
                     | "write-quit"
                     | "reload"

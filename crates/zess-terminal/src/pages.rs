@@ -736,8 +736,8 @@ impl Pages {
         let editor = page.live_diff.as_mut().unwrap();
         match name {
             "diff.apply-selection" => editor.stage(documents)?,
-            "git-diff.stage-hunk" => editor.stage_hunk(documents)?,
-            "git-diff.restore-hunk" => editor.restore_hunk(documents)?,
+            "git.diff.stage-hunk" => editor.stage_hunk(documents)?,
+            "git.diff.restore-hunk" => editor.restore_hunk(documents)?,
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
                 editor.move_hunk(motion, documents)?;
             }
@@ -1975,6 +1975,16 @@ impl Pages {
         })
     }
 
+    pub(crate) fn buffer_event(&mut self, kind: &str, event: &str, count: usize) -> bool {
+        if self.scope() != Some(kind) {
+            return false;
+        }
+        match (kind, event) {
+            ("git-commit-files", "back") => self.command("quit", count),
+            _ => self.command(&format!("{kind}.{event}"), count),
+        }
+    }
+
     pub(crate) fn command(&mut self, name: &str, count: usize) -> bool {
         let count = count.max(1);
         if self.outline_command(name) || self.workspace_search_command(name) {
@@ -1999,7 +2009,7 @@ impl Pages {
                 page.begin_jump(self.height);
                 true
             }
-            "q" | "quit" | "git-commit-files.back" => self.close(false),
+            "q" | "quit" => self.close(false),
             "q!" | "quit!" => self.close(true),
             "data.escape" | "preview.return" => {
                 if page.previews.leave() {
@@ -2049,12 +2059,12 @@ impl Pages {
             return true;
         }
         match name {
-            "diff.apply-selection" | "git-diff.stage-hunk" | "git-diff.unstage-hunk"
+            "diff.apply-selection" | "git.diff.stage-hunk" | "git.diff.unstage-hunk"
                 if !matches!(page.rows, PageRows::LocalItems) =>
             {
                 let hunk_side = match name {
-                    "git-diff.stage-hunk" => Some(DiffSide::Unstaged),
-                    "git-diff.unstage-hunk" => Some(DiffSide::Staged),
+                    "git.diff.stage-hunk" => Some(DiffSide::Unstaged),
+                    "git.diff.unstage-hunk" => Some(DiffSide::Staged),
                     _ => None,
                 };
                 let subscription = page.subscription.as_ref().unwrap();
@@ -2188,8 +2198,8 @@ impl Pages {
                     },
             } => self.switch_page(group, current, page, kind, argument, source.as_ref()),
             HostRequest::Action { name, .. } => return self.command(name, count),
-            HostRequest::BufferEvent { kind, event, .. } if self.scope() == Some(kind.as_str()) => {
-                return self.command(&format!("{kind}.{event}"), count);
+            HostRequest::BufferEvent { kind, event, .. } => {
+                return self.buffer_event(kind, event, count);
             }
             _ => return false,
         }

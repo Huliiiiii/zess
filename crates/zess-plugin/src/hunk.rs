@@ -8,10 +8,6 @@ pub enum HunkMotion {
 
 impl HunkMotion {
     pub const ALL: [Self; 4] = [Self::Previous, Self::Next, Self::First, Self::Last];
-    pub const ALIASES: &[(&str, &str)] = &[
-        ("diff.hunk-previous", Self::Previous.id()),
-        ("diff.hunk-next", Self::Next.id()),
-    ];
 
     pub const fn id(self) -> &'static str {
         match self {
@@ -41,10 +37,6 @@ impl HunkMotion {
     }
 
     pub fn parse(id: &str) -> Option<Self> {
-        let id = Self::ALIASES
-            .iter()
-            .find_map(|&(alias, command)| (alias == id).then_some(command))
-            .unwrap_or(id);
         Self::ALL.into_iter().find(|motion| motion.id() == id)
     }
 

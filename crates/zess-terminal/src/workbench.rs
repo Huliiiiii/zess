@@ -2293,11 +2293,11 @@ impl Workbench {
         if let Some(command) = SourceCopyCommand::from_command(name) {
             return self.copy_source(command, state, effects);
         }
-        if matches!(name, "session.manager.open" | "session-manager") {
+        if name == "session.manager.open" {
             effects.push(Effect::OpenSessionManager);
             return Ok(());
         }
-        if matches!(name, "workspace.search.open" | "workspace-search") {
+        if name == "workspace.search.open" {
             self.close_filter_prompt();
             self.prompt = Some(PromptTarget::WorkspaceSearch);
             self.editor.open_prompt(
@@ -2308,7 +2308,7 @@ impl Workbench {
             );
             return Ok(());
         }
-        if matches!(name, "workspace.search.close" | "workspace-search.close") {
+        if name == "workspace.search.close" {
             ensure!(
                 self.pages.kind() == Some("workspace-search"),
                 "workspace search is not active"
@@ -2598,10 +2598,8 @@ impl Workbench {
             );
             return Ok(true);
         }
-        if (matches!(
-            name,
-            "q" | "q!" | "quit" | "quit!" | "git-commit-files.back"
-        ) || name == "data.escape" && self.pages.escape_closes_page())
+        if (matches!(name, "q" | "q!" | "quit" | "quit!")
+            || name == "data.escape" && self.pages.escape_closes_page())
             && let Some(view) = self.active_pane()
             && self.close_page_layer(view.view_id, name.ends_with('!'), state, effects)?
         {
@@ -2724,11 +2722,7 @@ impl Workbench {
             BindingCommand::BufferEvent {
                 ref kind,
                 ref event,
-            } if self.pages.scope() == Some(kind.as_str())
-                && self.pages.command(&format!("{kind}.{event}"), 1) =>
-            {
-                Ok(())
-            }
+            } if self.pages.buffer_event(kind, event, 1) => Ok(()),
             BindingCommand::BufferEvent { .. }
             | BindingCommand::OpenOutline
             | BindingCommand::Script => {

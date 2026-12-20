@@ -375,13 +375,6 @@ pub(super) const ALIASES: &[(&str, &str)] = &[
     ("bprev", "buffer-previous"),
     ("rl", "reload"),
     ("lang", "set-language"),
-    ("session-manager", "session.manager.open"),
-    ("session-manager.attach", "session.manager.attach"),
-    ("session-manager.create", "session.manager.create"),
-    ("session-manager.stop", "session.manager.stop"),
-    ("session-manager.restart", "session.manager.restart"),
-    ("workspace-search", "workspace.search.open"),
-    ("workspace-search.close", "workspace.search.close"),
 ];
 
 impl Session {

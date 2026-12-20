@@ -574,7 +574,6 @@ pub(super) fn register_buffer_command(
     let namespace = super::command_namespace(kind);
     let command = format!("{namespace}.{event}");
     registry.buffer_command(&command, description, kind, event);
-    super::register_scoped_command_alias(registry, kind, event, &command);
     command
 }
 

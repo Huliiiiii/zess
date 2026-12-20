@@ -538,10 +538,10 @@ impl SessionManagerLayer {
                 self.prompt = Some(Prompt::Filter);
                 return Ok(SessionMenuAction::Continue);
             }
-            OPEN | "session-manager.attach" => SessionMenuCommand::Attach,
-            CREATE | "session-manager.create" => SessionMenuCommand::Create,
-            "session.manager.stop" | "session-manager.stop" => SessionMenuCommand::Stop,
-            "session.manager.restart" | "session-manager.restart" => SessionMenuCommand::Restart,
+            OPEN => SessionMenuCommand::Attach,
+            CREATE => SessionMenuCommand::Create,
+            "session.manager.stop" => SessionMenuCommand::Stop,
+            "session.manager.restart" => SessionMenuCommand::Restart,
             "data.refresh" => SessionMenuCommand::Refresh,
             _ => {
                 if name.starts_with("data.") {

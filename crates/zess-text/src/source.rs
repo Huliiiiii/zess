@@ -34,7 +34,7 @@ impl SourceCopyCommand {
         match self {
             Self::SymbolName => "copy-symbol-name",
             Self::RelativePath => "copy-relative-path",
-            Self::RelativePathWithLocation => "copy-relative-path-with-location",
+            Self::RelativePathWithLocation => "copy-location",
         }
     }
 

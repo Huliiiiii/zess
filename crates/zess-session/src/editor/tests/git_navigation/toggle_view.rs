@@ -23,7 +23,7 @@ fn toggle_uses_the_configured_flat_view_as_its_starting_point() {
             .all(|row| row.style != "directory")
     );
 
-    session.command("git.toggle-view").unwrap();
+    session.command("git.files.toggle-layout").unwrap();
     assert_eq!(
         session.client_state.views[&source].location.options["git-view"],
         "tree"
@@ -69,7 +69,7 @@ fn changes_view_switches_between_tree_and_flat_without_losing_selection_or_filte
             .any(|row| row.style == "directory")
     );
 
-    session.command("git.toggle-view").unwrap();
+    session.command("git.files.toggle-layout").unwrap();
     assert_eq!(session.client_state.focus, source);
     assert_eq!(selected_row(&session, source).id, selected);
     assert_eq!(
@@ -85,7 +85,7 @@ fn changes_view_switches_between_tree_and_flat_without_losing_selection_or_filte
     assert_eq!(rows[0].id, selected);
     assert_eq!(rows[0].depth, 0);
 
-    session.command("git.toggle-view").unwrap();
+    session.command("git.files.toggle-layout").unwrap();
     assert_eq!(selected_row(&session, source).id, selected);
     assert_eq!(
         session.client_state.views[&source].location.options["git-view"],
@@ -129,7 +129,7 @@ fn commit_files_view_switches_between_tree_and_flat() {
             .any(|row| row.style == "directory")
     );
 
-    session.command("git-commit-files.toggle-view").unwrap();
+    session.command("git.commit-files.toggle-layout").unwrap();
     assert_eq!(session.client_state.focus, source);
     assert_eq!(selected_row(&session, source).id, selected);
     assert_eq!(
@@ -165,7 +165,7 @@ fn commit_files_view_switches_between_tree_and_flat() {
         json!({"git-view":"flat"})
     );
 
-    session.command("git-commit-files.toggle-view").unwrap();
+    session.command("git.commit-files.toggle-layout").unwrap();
     assert_eq!(selected_row(&session, source).id, selected);
     assert_eq!(
         session.client_state.views[&source].location.options["git-view"],

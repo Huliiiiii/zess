@@ -1262,9 +1262,9 @@ impl Workbench {
                 self.read_git_project(ProjectRead::Active);
             }
             "diff.apply-selection"
-            | "git-diff.stage-hunk"
-            | "git-diff.unstage-hunk"
-            | "git-diff.restore-hunk"
+            | "git.diff.stage-hunk"
+            | "git.diff.unstage-hunk"
+            | "git.diff.restore-hunk"
                 if !project.active_fresh() =>
             {
                 anyhow::bail!("wait for the Git comparison to finish");
@@ -1278,9 +1278,9 @@ impl Workbench {
                         | "write-quit"
                         | "reload"
                         | "diff.apply-selection"
-                        | "git-diff.stage-hunk"
-                        | "git-diff.unstage-hunk"
-                        | "git-diff.restore-hunk"
+                        | "git.diff.stage-hunk"
+                        | "git.diff.unstage-hunk"
+                        | "git.diff.restore-hunk"
                 )) =>
             {
                 anyhow::bail!("wait for the Git comparison to finish");
@@ -1448,31 +1448,31 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
         match name {
-            "git-project-symbols" => {
+            "git.project-diff.symbols" => {
                 self.open_git_project_symbols(state)?;
             }
-            "git-project-symbols.open" => {
+            "git.project-diff.symbols.open" => {
                 self.open_git_project_symbol()?;
             }
-            "git-project-symbols.close" if self.pages.has_multi_buffer_outline() => {
+            "git.project-diff.symbols.close" if self.pages.has_multi_buffer_outline() => {
                 if let Some(pane) = self.active_pane() {
                     self.close_page_layer(pane.view_id, false, state, effects)?;
                 }
             }
             "git.sidebar" => self.toggle_git_sidebar(state, effects)?,
             "git.diff" => self.open_git_diff(state)?,
-            "git-diff.show-staged" | "git-diff.show-unstaged" => {
-                let side = if name == "git-diff.show-staged" {
+            "git.diff.show-staged" | "git.diff.show-unstaged" => {
+                let side = if name == "git.diff.show-staged" {
                     DiffSide::Staged
                 } else {
                     DiffSide::Unstaged
                 };
                 self.toggle_git_project_comparison(side, state)?;
             }
-            "git-diff.toggle-layout" => self.change_git_diff_layout(None)?,
+            "git.diff.layout.toggle" => self.change_git_diff_layout(None)?,
             "git.diff.layout.split" => self.change_git_diff_layout(Some(Layout::Split))?,
             "git.diff.layout.unified" => self.change_git_diff_layout(Some(Layout::Unified))?,
-            "git-sidebar.open" => {
+            "git.sidebar.open" => {
                 if let Some(git) = &mut self.git {
                     if git.pages.git_sidebar_directory_selected() {
                         self.command(
@@ -1490,7 +1490,7 @@ impl Workbench {
                     }
                 }
             }
-            "git-sidebar.focus-editor" if self.git_sidebar_focused() => {
+            "git.sidebar.focus-editor" if self.git_sidebar_focused() => {
                 self.reveal_git_target(true, state)?;
                 self.select_git_project_file(state);
                 self.focus_git_project_editor();
@@ -1537,9 +1537,9 @@ impl Workbench {
             {
                 self.focus_git_project_editor();
             }
-            "git.sidebar-focus" | "focus-left"
+            "git.sidebar.focus" | "focus-left"
                 if self.visible_git().is_some_and(|git| {
-                    git.visible && (name == "git.sidebar-focus" || git.sidebar_layer.is_none())
+                    git.visible && (name == "git.sidebar.focus" || git.sidebar_layer.is_none())
                 }) =>
             {
                 let at_left_edge = self.active_pane().is_none_or(|pane| {
@@ -1549,7 +1549,7 @@ impl Workbench {
                         .iter()
                         .any(|(current, area)| *current == pane && area.x == left)
                 });
-                if name == "git.sidebar-focus" || at_left_edge {
+                if name == "git.sidebar.focus" || at_left_edge {
                     self.focus_git_sidebar(true);
                 } else {
                     return false;
@@ -1752,9 +1752,9 @@ impl Workbench {
         if matches!(
             name,
             "diff.apply-selection"
-                | "git-diff.stage-hunk"
-                | "git-diff.unstage-hunk"
-                | "git-diff.restore-hunk"
+                | "git.diff.stage-hunk"
+                | "git.diff.unstage-hunk"
+                | "git.diff.restore-hunk"
         ) && self.git_project_hunk_command(name, effects)?
         {
             return Ok(true);
@@ -1783,8 +1783,8 @@ impl Workbench {
             return Ok(false);
         };
         match name {
-            "diff.apply-selection" | "git-diff.stage-hunk" if comparison.is_worktree_deleted() => {
-                let (path, index) = if name == "git-diff.stage-hunk" {
+            "diff.apply-selection" | "git.diff.stage-hunk" if comparison.is_worktree_deleted() => {
+                let (path, index) = if name == "git.diff.stage-hunk" {
                     comparison.deleted_file_hunk()?
                 } else {
                     comparison.stage_worktree_deletion()?
@@ -1801,8 +1801,8 @@ impl Workbench {
             {
                 comparison.stage(&mut self.documents)?;
             }
-            "git-diff.stage-hunk" => comparison.stage_hunk(&mut self.documents)?,
-            "git-diff.restore-hunk" if comparison.is_worktree_deleted() => {
+            "git.diff.stage-hunk" => comparison.stage_hunk(&mut self.documents)?,
+            "git.diff.restore-hunk" if comparison.is_worktree_deleted() => {
                 let (path, index) = comparison.deleted_file_hunk()?;
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
                 effects.push(Effect::Command(CommandAction::RestoreWorktreeDeletion {
@@ -1811,9 +1811,9 @@ impl Workbench {
                     index: index.clone(),
                 }));
             }
-            "git-diff.restore-hunk" => comparison.restore_hunk(&mut self.documents)?,
-            "diff.apply-selection" | "git-diff.unstage-hunk" => {
-                let request = if name == "git-diff.unstage-hunk" {
+            "git.diff.restore-hunk" => comparison.restore_hunk(&mut self.documents)?,
+            "diff.apply-selection" | "git.diff.unstage-hunk" => {
+                let request = if name == "git.diff.unstage-hunk" {
                     comparison.staged_hunk_patch(&self.documents)?
                 } else {
                     comparison.staged_patch(&self.documents)?

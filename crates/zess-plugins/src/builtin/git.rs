@@ -77,7 +77,7 @@ impl Page {
         }
     }
 
-    pub(super) const fn tab_action(self) -> &'static str {
+    const fn tab_action(self) -> &'static str {
         match self.tab() {
             Self::Changes => "page-changes",
             _ => "page-history",

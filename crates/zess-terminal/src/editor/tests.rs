@@ -108,11 +108,11 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
         "Switch Git comparison layout",
         CommandScope::focused(&["git-diff-editor"]),
         HostRequest::Action {
-            name: "git-diff.toggle-layout".into(),
+            name: "git.diff.layout.toggle".into(),
             argument: serde_json::Value::Null,
         },
     );
-    registry.command_alias("git.diff-layout", "git.diff.layout.toggle");
+    registry.command_alias("toggle-layout-alias", "git.diff.layout.toggle");
     let mut editor = ClientEditor::default();
     editor.set_catalog(registry.binding_catalog(), editor.identities.clone());
 
@@ -123,7 +123,7 @@ fn theme_prefix_completes_in_text_and_a_diff_alias_is_rejected() {
     send(&mut editor, "Esc");
 
     send(&mut editor, ":");
-    editor.paste("git.diff-layout");
+    editor.paste("toggle-layout-alias");
     assert!(
         editor
             .handle_key(
@@ -218,13 +218,12 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
     use zess_plugin::PluginRegistrar;
 
     let mut registry = commands();
-    for kind in ["files", "git", "git-commit-files"] {
-        registry.buffer_command(
-            &format!("{kind}.yank-absolute-path"),
-            "Yank absolute paths",
-            kind,
-            "yank-absolute-path",
-        );
+    for (kind, command) in [
+        ("files", "files.yank-absolute-path"),
+        ("git", "git.yank-absolute-path"),
+        ("git-commit-files", "git.commit-files.yank-absolute-path"),
+    ] {
+        registry.buffer_command(command, "Yank absolute paths", kind, "yank-absolute-path");
     }
     let mut editor = ClientEditor::default();
     editor.set_catalog(registry.binding_catalog(), editor.identities.clone());

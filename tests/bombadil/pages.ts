@@ -292,7 +292,7 @@ const exploration = explore([
   },
   {
     name: "changes-from-commit-files",
-    action: text(":git-commit-files.page-changes\r"),
+    action: text(":git.commit-files.page-changes\r"),
     reached: changes,
   },
   {
@@ -302,12 +302,12 @@ const exploration = explore([
   },
   {
     name: "active-history-command-keeps-commit-files",
-    action: text(":git-commit-files.page-history\r"),
+    action: text(":git.commit-files.page-history\r"),
     reached: commitFiles,
   },
   {
     name: "commit-preview-focused",
-    action: text(":git-commit-files.preview\r"),
+    action: text(":git.commit-files.preview\r"),
     reached: (state) =>
       currentPreviewLineVisible(state, fixtureLine("BASELINE_ALPHA", 1)) &&
       diffFocused(state),
