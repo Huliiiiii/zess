@@ -77,29 +77,6 @@ fn reopening_git_preserves_the_current_page_and_preview_focus() {
     assert_eq!(session.client_state.views[&split].location.buffer, buffer);
 }
 
-#[test]
-fn reopening_a_plugin_with_arguments_applies_the_new_request() {
-    let fixture = Fixture::new();
-    fs::write(fixture.0.join("a"), "first").unwrap();
-    fs::write(fixture.0.join("z"), "last").unwrap();
-    let mut session = fixture.session(&[]);
-    session.command("files").unwrap();
-    settle(&mut session);
-    assert_eq!(selected_row(&session, session.client_state.focus).id, "a");
-    session
-        .request(
-            session.client_state.focus,
-            HostRequest::OpenBuffer {
-                focus: false,
-                kind: "files".into(),
-                argument: json!({"path":"z"}),
-            },
-        )
-        .unwrap();
-    settle(&mut session);
-    assert_eq!(selected_row(&session, session.client_state.focus).id, "z");
-}
-
 fn write_preview_commands(fixture: &Fixture, focus: bool) -> PathBuf {
     let focus = if focus { "#t" } else { "#f" };
     fixture.write(

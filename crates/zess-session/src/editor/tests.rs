@@ -10,6 +10,7 @@ mod count_input;
 mod file_reload;
 mod file_yank;
 mod files_find;
+mod files_navigation;
 mod files_projection;
 mod filters;
 mod git_navigation;

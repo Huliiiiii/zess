@@ -81,47 +81,6 @@ fn temporary_file_previews_reject_buffer_switches_and_window_splits() {
 }
 
 #[test]
-fn pending_file_operations_block_a_temporary_file_browser_from_closing() {
-    let fixture = Fixture::new();
-    fs::write(fixture.0.join("note.txt"), "working\n").unwrap();
-    let mut session = fixture.session(&[]);
-    session.command("files").unwrap();
-    settle(&mut session);
-    session.input("e");
-    let layer = session.client_state.focus;
-    let temporary = session.client_state.views[&layer].location.buffer;
-    session.command("files").unwrap();
-    settle(&mut session);
-    for key in ["a", "n", "e", "w", ".", "t", "x", "t", "Enter"] {
-        session.input(key);
-    }
-    assert!(!fixture.0.join("new.txt").exists());
-    assert!(session.command("q").is_err());
-    assert_eq!(session.client_state.focus, layer);
-    assert_ne!(
-        session.client_state.views[&layer].location.buffer,
-        temporary
-    );
-    assert!(
-        session.client_state.views[&layer]
-            .location
-            .display
-            .rows
-            .iter()
-            .any(|row| row.id == "new.txt" && row.text == "  + new.txt [new, unsaved]")
-    );
-    session.command("w").unwrap();
-    wait_until(&mut session, |_| fixture.0.join("new.txt").exists());
-    settle(&mut session);
-    session.command("q").unwrap();
-    assert_eq!(
-        session.client_state.views[&layer].location.buffer,
-        temporary
-    );
-    assert!(!session.exiting());
-}
-
-#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "The scenario follows one unsaved buffer through a browser round trip and verifies its text, selection, save, and eventual release."
