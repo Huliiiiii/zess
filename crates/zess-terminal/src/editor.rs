@@ -439,7 +439,24 @@ pub(super) struct KeyContext<'a> {
     pub scopes: &'a [KeyScopeId],
     pub mode: ModeId,
     pub command_buffer_kind: Option<&'a str>,
+    pub page_scope: Option<KeyScopeId>,
     pub hint_group: Option<(&'static str, &'a [KeyScopeId])>,
+}
+
+impl KeyContext<'_> {
+    // A refresh can change the hunk under a pending prefix. Continue matching the
+    // original sequence, but only offer and execute bindings still in effect.
+    fn previous_scopes<'a>(
+        &self,
+        matching: &'a KeyState,
+        scopes: &[KeyScopeId],
+        mode: ModeId,
+    ) -> Option<&'a [KeyScopeId]> {
+        let page = self.page_scope?;
+        let previous = matching.scopes_for_mode(mode)?;
+        (previous != scopes && previous.contains(&page) && scopes.contains(&page))
+            .then_some(previous)
+    }
 }
 
 #[derive(Default)]
@@ -762,9 +779,14 @@ impl ClientEditor {
             context.mode,
         );
         let key = if key == " " { "space" } else { key };
+        let previous = (!self.prefix.is_empty()).then(|| self.matching.clone());
+        let original = previous
+            .as_ref()
+            .and_then(|state| context.previous_scopes(state, &key_scopes, key_mode));
+        let matching_scopes = original.unwrap_or(&key_scopes);
         if bindings
             .keymap
-            .synchronize_ids(&mut self.matching, &key_scopes, key_mode)
+            .synchronize_ids(&mut self.matching, matching_scopes, key_mode)
         {
             let cancelled = !self.prefix.is_empty() && self.contextual_prefix;
             self.prefix.clear();
@@ -774,22 +796,25 @@ impl ClientEditor {
         }
         let binding = match bindings.keymap.advance_binding_ids(
             &mut self.matching,
-            &key_scopes,
+            matching_scopes,
             key_mode,
             key,
         ) {
             KeyResolution::Prefix => {
                 self.prefix.push(key.to_owned());
-                self.contextual_prefix = context.hint_group.is_some_and(|(_, scopes)| {
-                    bindings
-                        .keymap
-                        .effective_bindings_ids(&key_scopes, key_mode)
-                        .iter()
-                        .any(|binding| {
-                            binding.keys.starts_with(&self.prefix)
-                                && scopes.contains(&binding.scope)
-                        })
-                });
+                self.contextual_prefix = context
+                    .page_scope
+                    .is_some_and(|page| key_scopes.contains(&page))
+                    || context.hint_group.is_some_and(|(_, group)| {
+                        bindings
+                            .keymap
+                            .effective_bindings_ids(&key_scopes, key_mode)
+                            .iter()
+                            .any(|binding| {
+                                binding.keys.starts_with(&self.prefix)
+                                    && group.contains(&binding.scope)
+                            })
+                    });
                 return Ok(ClientInput::Consumed);
             }
             KeyResolution::Unbound => {
@@ -797,27 +822,19 @@ impl ClientEditor {
                     self.prefix.clear();
                     return Ok(ClientInput::CancelledKeySequence);
                 }
-                if let Some(prompt) = &mut self.prompt {
-                    let text = if key == "space" { " " } else { key };
-                    if text.chars().count() == 1 && !text.contains(['\n', '\r']) {
-                        prompt.insert(text);
-                        if !matches!(prompt.kind, PromptKind::Command) {
-                            return Ok(self.prompt_event(PromptEvent::Changed));
-                        }
-                    } else {
-                        prompt.completion = None;
-                    }
-                    return Ok(ClientInput::Consumed);
-                }
-                return Ok(if self.help_focused() {
-                    ClientInput::Consumed
-                } else {
-                    ClientInput::Unbound
-                });
+                return Ok(self.unbound_key(key));
             }
             KeyResolution::Command(binding) => binding,
         };
         self.prefix.clear();
+        if original.is_some()
+            && !bindings
+                .keymap
+                .effective_bindings_ids(&key_scopes, key_mode)
+                .contains(&binding)
+        {
+            return Ok(ClientInput::CancelledKeySequence);
+        }
         let command = binding.command;
         let action = bindings
             .catalog
@@ -841,6 +858,26 @@ impl ClientEditor {
             argument: binding.argument,
         };
         self.dispatch(invocation.into_owned(), context, width, height)
+    }
+
+    fn unbound_key(&mut self, key: &str) -> ClientInput {
+        if let Some(prompt) = &mut self.prompt {
+            let text = if key == "space" { " " } else { key };
+            if text.chars().count() == 1 && !text.contains(['\n', '\r']) {
+                prompt.insert(text);
+                if !matches!(prompt.kind, PromptKind::Command) {
+                    return self.prompt_event(PromptEvent::Changed);
+                }
+            } else {
+                prompt.completion = None;
+            }
+            return ClientInput::Consumed;
+        }
+        if self.help_focused() {
+            ClientInput::Consumed
+        } else {
+            ClientInput::Unbound
+        }
     }
 
     fn open_help(&mut self, context: &KeyContext<'_>) {
@@ -1021,10 +1058,19 @@ impl ClientEditor {
                 context.scopes,
                 context.mode,
             );
-            if keymap.synchronize_ids(&mut self.matching.clone(), &scopes, mode) {
+            let original = context.previous_scopes(&self.matching, &scopes, mode);
+            if original.is_none()
+                && keymap.synchronize_ids(&mut self.matching.clone(), &scopes, mode)
+            {
                 return;
             }
-            let bindings = keymap.effective_bindings_ids(&scopes, mode);
+            let mut bindings = keymap.effective_bindings_ids(&scopes, mode);
+            if let Some(original) = original {
+                let previous = keymap.effective_bindings_ids(original, mode);
+                bindings.retain(|binding| {
+                    binding.keys.starts_with(&self.prefix) && previous.contains(binding)
+                });
+            }
             let title = context
                 .hint_group
                 .filter(|(_, group)| {

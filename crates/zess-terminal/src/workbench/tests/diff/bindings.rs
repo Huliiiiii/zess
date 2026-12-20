@@ -89,3 +89,56 @@ fn changing_focus_during_a_git_prefix_consumes_the_next_key() {
     workbench.key("a", &state, 100).unwrap();
     assert!(workbench.editor.prompt_active());
 }
+
+#[test]
+fn a_project_binding_survives_a_hunk_change_during_the_prefix() {
+    let (mut workbench, state) = show_folded_project_diff();
+    let mut registry = Registry::<()>::default();
+    for (name, label) in [
+        ("command-prompt", "Page action"),
+        ("git.diff.stage-hunk", "Hunk action"),
+    ] {
+        registry.register_action(
+            name,
+            label,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
+    }
+    let keys = ["space", "g", "a"];
+    registry.binding("git-project-diff", "normal", &keys, "command-prompt");
+    registry.binding("git-hunk-unstaged", "normal", &keys, "git.diff.stage-hunk");
+    registry.binding(
+        "git-hunk-unstaged",
+        "normal",
+        &["space", "g", "r"],
+        "git.diff.stage-hunk",
+    );
+    workbench.set_catalog(registry.binding_catalog());
+
+    let hints = |workbench: &mut Workbench| {
+        workbench
+            .render(&state, 100, 12)
+            .unwrap()
+            .rows
+            .into_iter()
+            .flat_map(|row| row.spans)
+            .map(|span| span.text)
+            .collect::<String>()
+    };
+    for key in ["space", "g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let before = hints(&mut workbench);
+    assert!(before.contains("Page action"));
+    assert!(before.contains("Hunk action"));
+    for _ in 0..2 {
+        command(&mut workbench, &state, "move-down");
+    }
+    assert!(workbench.git_cursor_hunk(&state).is_none());
+    let after = hints(&mut workbench);
+    assert!(after.contains("Page action"));
+    assert!(!after.contains("Hunk action"));
+    workbench.key("a", &state, 100).unwrap();
+    assert!(workbench.editor.prompt_active());
+}

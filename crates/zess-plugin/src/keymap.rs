@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 #[cfg(test)]
 mod tests;
 
+#[derive(PartialEq, Eq)]
 pub struct ResolvedBinding<'a> {
     pub keys: &'a [String],
     pub command: &'a str,
@@ -46,6 +47,13 @@ pub struct KeyState {
 impl KeyState {
     pub const fn reset(&mut self) {
         self.node = NodeId(0);
+    }
+
+    pub fn scopes_for_mode(&self, mode: ModeId) -> Option<&[KeyScopeId]> {
+        self.context
+            .as_ref()
+            .filter(|context| context.mode == mode)
+            .map(|context| context.scopes.as_slice())
     }
 
     pub fn shares_context(&self, other: &Self) -> bool {

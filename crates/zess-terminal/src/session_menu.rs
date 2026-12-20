@@ -384,6 +384,7 @@ impl SessionManagerLayer {
             scopes: &self.scopes,
             mode: self.list.pages.mode().unwrap_or(ModeId::NORMAL),
             command_buffer_kind: None,
+            page_scope: None,
             hint_group: None,
         };
         let (command, label) = match self
@@ -472,6 +473,7 @@ impl SessionManagerLayer {
                 scopes: &self.scopes,
                 mode: self.list.pages.mode().unwrap_or(ModeId::NORMAL),
                 command_buffer_kind: None,
+                page_scope: None,
                 hint_group: None,
             },
         );
@@ -609,6 +611,7 @@ impl SessionManagerLayer {
                         scopes: &self.scopes,
                         mode,
                         command_buffer_kind: None,
+                        page_scope: None,
                         hint_group: None,
                     },
                     width,

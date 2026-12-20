@@ -214,21 +214,19 @@ pub(super) fn page_count_digit(name: &str) -> Option<u8> {
 struct WorkbenchKeys {
     scopes: Vec<KeyScopeId>,
     mode: ModeId,
-    git_operations_start: usize,
+    git_operations: std::ops::Range<usize>,
+    project_scope: Option<KeyScopeId>,
 }
 
 impl WorkbenchKeys {
     fn context<'a>(&'a self, command_buffer_kind: Option<&'a str>) -> KeyContext<'a> {
-        let operations = &self.scopes[self.git_operations_start..];
+        let operations = &self.scopes[self.git_operations.clone()];
         KeyContext {
             scopes: &self.scopes,
             mode: self.mode,
             command_buffer_kind,
-            hint_group: if operations.is_empty() {
-                None
-            } else {
-                Some(("Git operations", operations))
-            },
+            page_scope: self.project_scope,
+            hint_group: (!operations.is_empty()).then_some(("Git operations", operations)),
         }
     }
 }
@@ -524,14 +522,22 @@ impl Workbench {
         if can_change_layout {
             scopes.push(scope_id("git-diff-layout"));
         }
+        // Page bindings take precedence over defaults for a particular hunk or selection.
+        let project_scope = scopes
+            .iter()
+            .position(|id| *id == scope_id("git-project-diff"))
+            .map(|index| scopes.remove(index));
         let git_operations_start = scopes.len();
         if matches!(mode, ModeId::NORMAL | ModeId::SELECT) {
             self.git_operation_key_scopes(state, &mut scopes);
         }
+        let git_operations = git_operations_start..scopes.len();
+        scopes.extend(project_scope);
         WorkbenchKeys {
             scopes,
             mode,
-            git_operations_start,
+            git_operations,
+            project_scope,
         }
     }
 
