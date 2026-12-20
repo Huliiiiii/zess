@@ -28,16 +28,11 @@ impl FileMatches {
         }
 
         let mut candidate = String::new();
-        match file {
-            TreeFile::Changed(entry) => {
-                let (index, worktree) = entry.status.porcelain_codes();
-                candidate.push_str(index);
-                candidate.push_str(worktree);
-            }
-            TreeFile::Committed(file) => {
-                write!(candidate, "{}", file.status)
-                    .expect("Git status should format into a String");
-            }
+        if let Some((index, worktree)) = file.status_codes() {
+            candidate.push_str(index);
+            candidate.push_str(worktree);
+        } else if let TreeFile::Committed(file) = file {
+            write!(candidate, "{}", file.status).expect("Git status should format into a String");
         }
         candidate.push(' ');
         let status_end = candidate.len();

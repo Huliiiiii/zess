@@ -368,20 +368,25 @@ impl GitWorktreeSnapshot {
         if self.scope() != base.scope() || self.scan < base.scan {
             return None;
         }
-        let mut previous = base
-            .entries
-            .iter()
-            .map(|entry| (entry.path.as_str(), entry))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let upserted = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                previous
-                    .remove(entry.path.as_str())
-                    .is_none_or(|old| old != *entry)
-            })
-            .cloned()
+        // A staged deletion and a recreated untracked file can share a path.
+        // A path-keyed delta cannot represent either end of that transition.
+        let mut previous = std::collections::BTreeMap::new();
+        for entry in &base.entries {
+            if previous.insert(entry.path.as_str(), Some(entry)).is_some() {
+                return None;
+            }
+        }
+        let mut upserted = Vec::new();
+        for entry in &self.entries {
+            match previous.insert(entry.path.as_str(), None) {
+                Some(None) => return None,
+                Some(Some(old)) if old == entry => {}
+                _ => upserted.push(entry.clone()),
+            }
+        }
+        let removed = previous
+            .into_iter()
+            .filter_map(|(path, old)| old.map(|_| path.to_owned()))
             .collect();
         Some(GitWorktreeDelta {
             worktree: self.worktree.clone(),
@@ -391,7 +396,7 @@ impl GitWorktreeSnapshot {
             scan: self.scan,
             line_counts: self.line_counts,
             upserted,
-            removed: previous.into_keys().map(str::to_owned).collect(),
+            removed,
             changed_comparisons: Vec::new(),
             path_warning: self.path_warning.clone(),
         })

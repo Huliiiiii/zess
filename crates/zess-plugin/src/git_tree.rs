@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use zess_filter::Query;
 
 use crate::PathFilter;
-use zess_git::{CommitFile, DiffSide, DiffTarget, GitEntry, GitPath, LineStats};
+use zess_git::{
+    CommitFile, DiffSide, DiffTarget, GitEntry, GitPath, LineStats, WorktreeEntryStatus,
+};
 use zess_ui::DisplayRow;
 
 use crate::compare_file_paths;
@@ -55,27 +57,45 @@ pub enum LineCountState {
 
 pub enum TreeFile<'a> {
     Changed(&'a GitEntry),
+    Recreated {
+        staged: &'a GitEntry,
+        untracked: &'a GitEntry,
+    },
     Committed(&'a CommitFile),
 }
 
 impl TreeFile<'_> {
+    const fn status_codes(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Changed(entry) => Some(entry.status.porcelain_codes()),
+            Self::Recreated { staged, untracked } => Some((
+                staged.status.porcelain_codes().0,
+                untracked.status.porcelain_codes().1,
+            )),
+            Self::Committed(_) => None,
+        }
+    }
+
     pub fn line_stats(&self) -> Option<LineStats> {
         match self {
             Self::Changed(entry) => entry.line_stats,
+            Self::Recreated { staged, untracked } => staged.line_stats.or(untracked.line_stats),
             Self::Committed(file) => file.line_stats(),
         }
     }
 
     pub fn path(&self) -> &str {
         match self {
-            Self::Changed(entry) => &entry.path,
+            Self::Changed(entry) | Self::Recreated { staged: entry, .. } => &entry.path,
             Self::Committed(file) => &file.path,
         }
     }
 
     pub fn original_path(&self) -> Option<&str> {
         match self {
-            Self::Changed(entry) => entry.original_path.as_deref(),
+            Self::Changed(entry) | Self::Recreated { staged: entry, .. } => {
+                entry.original_path.as_deref()
+            }
             Self::Committed(file) => file.original_path.as_deref(),
         }
     }
@@ -195,6 +215,12 @@ enum TreeKind {
     Commit,
 }
 
+#[derive(Clone, Copy)]
+struct FileIndex {
+    primary: usize,
+    untracked: Option<usize>,
+}
+
 impl<'a> TreeFiles<'a> {
     const fn kind(&self) -> TreeKind {
         match self {
@@ -204,25 +230,54 @@ impl<'a> TreeFiles<'a> {
         }
     }
 
-    const fn file(&self, index: usize) -> TreeFile<'a> {
+    const fn file(&self, index: FileIndex) -> TreeFile<'a> {
         match self {
-            Self::Changes(entries) | Self::Sidebar(entries) => TreeFile::Changed(&entries[index]),
-            Self::Commit(files) => TreeFile::Committed(&files[index]),
+            Self::Changes(entries) | Self::Sidebar(entries) => match index.untracked {
+                Some(other) => TreeFile::Recreated {
+                    staged: &entries[index.primary],
+                    untracked: &entries[other],
+                },
+                None => TreeFile::Changed(&entries[index.primary]),
+            },
+            Self::Commit(files) => TreeFile::Committed(&files[index.primary]),
         }
     }
 
-    fn sorted_indices(&self) -> Vec<usize> {
+    fn sorted_indices(&self) -> Vec<FileIndex> {
         let len = match self {
             Self::Changes(entries) | Self::Sidebar(entries) => entries.len(),
             Self::Commit(files) => files.len(),
         };
-        let mut order = (0..len).collect::<Vec<_>>();
+        let mut order = (0..len)
+            .map(|primary| FileIndex {
+                primary,
+                untracked: None,
+            })
+            .collect::<Vec<_>>();
         order.sort_by(|&left, &right| {
             compare_git_paths(
                 GitPath::new(self.file(left).path()),
                 GitPath::new(self.file(right).path()),
             )
         });
+        if let Self::Changes(entries) | Self::Sidebar(entries) = self {
+            // Git reports a staged deletion and an untracked replacement separately.
+            // Both records belong to one selectable path.
+            order.dedup_by(|next, first| {
+                if entries[first.primary].path != entries[next.primary].path {
+                    return false;
+                }
+                if entries[first.primary].status == WorktreeEntryStatus::Untracked {
+                    std::mem::swap(first, next);
+                }
+                if entries[next.primary].status == WorktreeEntryStatus::Untracked
+                    && entries[first.primary].has_changes(DiffSide::Staged)
+                {
+                    first.untracked = Some(next.primary);
+                }
+                true
+            });
+        }
         order
     }
 }
@@ -240,7 +295,13 @@ impl SidebarItems {
         let targets = |side: Option<DiffSide>| {
             order
                 .iter()
-                .map(|&index| &entries[index])
+                .map(|index| {
+                    let source = match side {
+                        Some(DiffSide::Unstaged) => index.untracked.unwrap_or(index.primary),
+                        _ => index.primary,
+                    };
+                    &entries[source]
+                })
                 .filter(|entry| side.is_none_or(|side| entry.has_changes(side)))
                 .map(|entry| DiffTarget {
                     path: entry.path.clone(),
@@ -259,14 +320,14 @@ impl SidebarItems {
 struct TreeSource {
     revision: u64,
     kind: TreeKind,
-    order: Vec<usize>,
+    order: Vec<FileIndex>,
 }
 
 #[derive(Default)]
 pub struct GitTree {
     source: Option<TreeSource>,
     query: Query,
-    matches: Vec<(usize, FileMatches)>,
+    matches: Vec<(FileIndex, FileMatches)>,
     mode: ViewMode,
     counts: LineCountState,
     tree: Tree,
@@ -492,7 +553,7 @@ impl Tree {
                     entry.has_changes(DiffSide::Staged),
                     entry.has_changes(DiffSide::Unstaged),
                 ),
-                TreeFile::Committed(_) => (true, true),
+                TreeFile::Recreated { .. } | TreeFile::Committed(_) => (true, true),
             };
             tree.append(parent.as_ref(), NodeId::File(path.to_owned()));
             tree.files.insert(

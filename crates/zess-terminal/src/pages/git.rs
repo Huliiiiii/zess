@@ -65,6 +65,14 @@ pub(crate) enum StageWorktreePublication {
     Revalidate(GitWorktreeChanges),
 }
 
+fn has_duplicate_paths(snapshot: &GitWorktreeSnapshot) -> bool {
+    let mut paths = HashSet::with_capacity(snapshot.entries.len());
+    snapshot
+        .entries
+        .iter()
+        .any(|entry| !paths.insert(&entry.path))
+}
+
 impl GitWorktree {
     pub(super) fn receive(
         &mut self,
@@ -105,7 +113,12 @@ impl GitWorktree {
             && self
                 .required
                 .is_some_and(|required| version.covers(required));
-        let change = if changed_worktree || filled_gap {
+        // Duplicate paths force a full snapshot, which carries no comparison invalidations.
+        let replaced_delta = self.snapshot.as_ref().is_some_and(|current| {
+            current.scan < snapshot.scan
+                && (has_duplicate_paths(current) || has_duplicate_paths(&snapshot))
+        });
+        let change = if changed_worktree || filled_gap || replaced_delta {
             GitWorktreeChange::Resynchronized
         } else {
             GitWorktreeChange::Updated

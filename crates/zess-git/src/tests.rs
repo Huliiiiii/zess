@@ -132,6 +132,24 @@ fn decorations_preserve_staging_and_rename_identity_without_line_counts() {
 }
 
 #[test]
+fn a_recreated_file_and_its_staged_deletion_require_a_full_snapshot() {
+    let repo = Repository::new();
+    repo.commit("original\n");
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let clean = repository.worktree_snapshot(&Execute).unwrap();
+    repo.git(&["rm", "--cached", "file"]);
+    let recreated = repository.worktree_snapshot(&Execute).unwrap();
+    assert_eq!(recreated.entries.len(), 2);
+    assert!(recreated.delta_from(&clean).is_none());
+
+    fs::write(repo.0.join("file"), "changed\n").unwrap();
+    repo.git(&["add", "file"]);
+    let staged = repository.worktree_snapshot(&Execute).unwrap();
+    assert!(staged.delta_from(&recreated).is_none());
+    assert_eq!(staged.delta_from(&clean).unwrap().upserted, staged.entries);
+}
+
+#[test]
 fn status_and_decorations_preserve_workspace_relative_git_paths() {
     let repo = Repository::new();
     fs::create_dir_all(repo.0.join("sub/deep")).unwrap();

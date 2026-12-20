@@ -36,7 +36,7 @@ impl TreeFile<'_> {
                     style: String::new(),
                 }]
             }
-            Self::Changed(entry) => {
+            Self::Changed(entry) | Self::Recreated { staged: entry, .. } => {
                 let conflict = matches!(entry.status, WorktreeEntryStatus::Unmerged(_));
                 let (index, worktree) = match (sidebar, entry.status) {
                     (true, WorktreeEntryStatus::Untracked) => (" ", "?"),
@@ -54,7 +54,9 @@ impl TreeFile<'_> {
                             worktree: Modified,
                         },
                     ) => (" ", " "),
-                    (_, status) => status.porcelain_codes(),
+                    _ => self
+                        .status_codes()
+                        .expect("a worktree file has Git status codes"),
                 };
                 [(index, "git.added"), (worktree, "git.deleted")]
                     .into_iter()
@@ -87,6 +89,7 @@ impl TreeFile<'_> {
                 FileStatus::Modified => "modified",
                 FileStatus::Deleted => "git.deleted",
             },
+            Self::Recreated { .. } => "modified",
             Self::Committed(file) => match file.status {
                 CommitFileStatus::Added => "git.added",
                 CommitFileStatus::Deleted => "git.deleted",

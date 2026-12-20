@@ -57,6 +57,61 @@ fn sidebar_targets_classify_staged_and_unstaged_entries_including_both_sides() {
 }
 
 #[test]
+fn a_recreated_path_is_one_file_with_both_comparison_targets() {
+    let path = "src/recreated";
+    let mut entries = [
+        WorktreeEntryStatus::Tracked {
+            index: TrackedChange::Deleted,
+            worktree: TrackedChange::Unmodified,
+        },
+        WorktreeEntryStatus::Untracked,
+    ]
+    .map(|status| GitEntry {
+        path: path.into(),
+        original_path: None,
+        status,
+        line_stats: None,
+    });
+    let target = DiffTarget {
+        path: path.into(),
+        original_path: None,
+    };
+    let filter = PathFilter::compile(
+        &Query {
+            kind: QueryKind::Plain,
+            text: "D? src/recreated".into(),
+        },
+        Case::Sensitive,
+    )
+    .unwrap();
+    for mode in [ViewMode::Flat, ViewMode::Tree] {
+        let items = SidebarItems::from_entries(&entries);
+        for targets in [items.targets, items.staged, items.unstaged] {
+            assert_eq!(targets.as_slice(), std::slice::from_ref(&target));
+        }
+        let mut tree = GitTree::default();
+        tree.update(
+            TreeFiles::Changes(&entries),
+            mode,
+            1,
+            &filter,
+            LineCountState::Ready,
+        );
+        let rows = tree.rows();
+        let mut files = rows.iter().filter(|row| row.id == "file:src/recreated");
+        let file = files.next().unwrap();
+        assert!(files.next().is_none());
+        assert_eq!(file.prefix[0].text, "D");
+        assert_eq!(file.prefix[1].text, "?");
+        for side in [DiffSide::Staged, DiffSide::Unstaged] {
+            let targets = tree.file_targets(&file.id, Some(side));
+            assert_eq!(targets.as_slice(), std::slice::from_ref(&target));
+        }
+        entries.reverse();
+    }
+}
+
+#[test]
 fn filtering_scoped_git_renames_matches_the_old_name_only_inside_the_destination_scope() {
     let entries = [
         ("src/new.rs", "old/original.rs"),

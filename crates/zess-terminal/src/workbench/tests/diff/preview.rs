@@ -423,3 +423,30 @@ fn switching_a_delta_row_to_source_text_preserves_patch_identity() {
     let frame = workbench.render(&state, 100, 18).unwrap();
     assert_eq!(selected(&frame), ["second formatted addition"]);
 }
+
+#[test]
+fn a_snapshot_with_a_recreated_path_refreshes_other_open_comparisons() {
+    use zess_git::{TrackedChange, WorktreeEntryStatus};
+
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 7, "old\n", "new\n");
+    let mut snapshot = git_worktree_snapshot(
+        &state,
+        &["alpha.txt", "z.txt", "z.txt"],
+        &[],
+        &["alpha.txt"],
+    );
+    snapshot.entries[1].status = WorktreeEntryStatus::Tracked {
+        index: TrackedChange::Deleted,
+        worktree: TrackedChange::Unmodified,
+    };
+    snapshot.entries[2].status = WorktreeEntryStatus::Untracked;
+    let generation = sidebar_generation(&workbench);
+    publish_project_sidebar(&mut workbench, &state, read.0, generation, snapshot, &[]);
+    assert!(
+        comparison_reads(&workbench)
+            .iter()
+            .any(|read| read.3.path == "alpha.txt")
+    );
+}
