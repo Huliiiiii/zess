@@ -1,13 +1,19 @@
 use zess_git::{FileStatus, StagingStatus};
 use zess_plugin::{
     CommandImplementation, FileBadges, FileTree, FileTreeDirectory, FileTreeKey, FileTreeListing,
-    ItemFilterDomain, PageCachePolicy, WorkspaceFileEntry, WorkspaceFileTree,
+    ItemFilterDomain, PageCachePolicy, PluginOutput, PluginRegistrar, Registry, WorkspaceFileEntry,
+    WorkspaceFileTree,
 };
-use zess_protocol::resource::{
-    CachedDirectory, PageCacheEntry, PageCacheKey, ResourceCacheInvalidation, ResourceCacheUpdate,
+use zess_protocol::{
+    CommandAction, CommandTarget,
+    resource::{
+        CachedDirectory, PageCacheEntry, PageCacheKey, PageMetadata, ResourceCacheInvalidation,
+        ResourceCacheUpdate, ResourceEvent, ResourceUpdate,
+    },
 };
-use zess_ui::tree_disclosure;
+use zess_ui::{Display, DisplayRow, tree_disclosure};
 
+use super::fixtures::*;
 use super::*;
 
 fn install_files_commands(terminal: &mut Terminal) {
@@ -381,7 +387,7 @@ fn git_sidebar_stage_delta_repaints_the_files_badge_without_requesting_directori
     );
     assert!(terminal.workbench.git_sidebar_focused());
     assert!(terminal.workbench.git_project_visible());
-    terminal.native("git-sidebar.open");
+    terminal.native("git.sidebar.open");
     assert!(terminal.workbench.active_git_project());
     terminal.native("quit");
     assert_eq!(terminal.active_page().page_id, original);

@@ -1,6 +1,8 @@
 use super::*;
 
 mod diff;
+mod files_cache;
+mod fixtures;
 mod pointer;
 mod rendering;
 mod stack;
