@@ -526,6 +526,7 @@ fn terminal_keeps_later_edits_and_focus_when_the_server_resumes() {
             .unwrap()
             .success()
     );
+    assert_eq!(server.status()["pid"], server.child.id());
     let terminal = Terminal::attach(&server);
     terminal.wait_screen(|screen| {
         screen.contains(" NOR ") && screen.lines().any(|line| line.trim() == "1 saved")
@@ -534,14 +535,19 @@ fn terminal_keeps_later_edits_and_focus_when_the_server_resumes() {
     let paused = PausedServer::new(&server);
     terminal.keys(&["Space", "g", "g"]);
     terminal.wait_screen(|screen| {
-        screen.lines().any(|line| {
-            line.split_once('│').is_some_and(|(sidebar, editor)| {
-                sidebar.trim_start().starts_with("Git") && editor.contains("saved.txt")
-            })
-        })
+        screen
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("Git"))
+            && !screen.contains("saved.txt")
     });
+    // Toggling the sidebar leaves the project diff above the original document.
     terminal.keys(&["Space", "g", "g"]);
-    terminal.wait_screen(|screen| screen.contains(" NOR ") && screen.contains("saved.txt"));
+    terminal.keys(&[":", "q", "Enter"]);
+    terminal.wait_screen(|screen| {
+        screen.contains(" NOR ")
+            && screen.contains("saved.txt")
+            && screen.lines().any(|line| line.trim() == "1 saved")
+    });
 
     terminal.keys(&["i", "A"]);
     terminal.wait_screen(|screen| screen.contains("Asaved") && screen.contains(" INS "));
