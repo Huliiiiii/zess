@@ -60,6 +60,18 @@ pub(crate) fn item_rows(
     selected: &[String],
     jump: Option<&zess_ui::ItemJump>,
 ) -> Vec<FrameRow> {
+    item_rows_with_labels(rows, columns, viewport, selected, |row, style| {
+        zess_ui::item_label(row, style, jump)
+    })
+}
+
+fn item_rows_with_labels(
+    rows: &[DisplayRow],
+    columns: &RowColumns,
+    viewport: &PreviewViewport,
+    selected: &[String],
+    label: impl Fn(&DisplayRow, &RowStyle<'_>) -> Vec<Span>,
+) -> Vec<FrameRow> {
     rows.iter()
         .enumerate()
         .skip(viewport.scroll)
@@ -70,7 +82,7 @@ pub(crate) fn item_rows(
             } else {
                 RowStyle::named(&row.style)
             };
-            let mut spans = zess_ui::item_label(row, &style, jump);
+            let mut spans = label(row, &style);
             skip_columns(&mut spans, viewport.horizontal_scroll);
             FrameRow {
                 spans: align_row(
@@ -1458,12 +1470,22 @@ impl Page {
         } else {
             &selection.selected
         };
-        rows.extend(item_rows(
+        let jump = self.jump.as_ref();
+        rows.extend(item_rows_with_labels(
             &display.rows,
             &self.columns,
             &viewport,
             selected,
-            self.jump.as_ref(),
+            |row, style| {
+                if let super::PageRows::Git(files) = &self.rows
+                    && frame.styles.contains_key("ui.sidebar.directory")
+                    && let Some(range) = files.tree.sidebar_directory(row)
+                {
+                    style.item_label_with_style(row, jump, range, "ui.sidebar.directory")
+                } else {
+                    zess_ui::item_label(row, style, jump)
+                }
+            },
         ));
         rows.resize_with(main.height - usize::from(status), FrameRow::default);
         if status {

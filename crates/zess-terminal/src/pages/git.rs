@@ -331,7 +331,7 @@ impl PageTransport {
 
 #[derive(Default)]
 pub(super) struct GitFiles {
-    tree: GitTree,
+    pub(super) tree: GitTree,
     filter: PathFilter,
 }
 

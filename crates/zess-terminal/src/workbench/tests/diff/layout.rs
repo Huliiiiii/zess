@@ -160,6 +160,81 @@ fn wide_file_labels_do_not_expand_the_git_sidebar_beyond_a_quarter_of_the_availa
 }
 
 #[test]
+fn git_sidebar_keeps_directory_and_file_colors_across_selection_and_filter_matches() {
+    let mut state = SessionSnapshot::default();
+    let panel = Some(StyleColor::Indexed(17));
+    let selected = Some(StyleColor::Indexed(18));
+    let directory = Some(StyleColor::Indexed(19));
+    let modified = Some(StyleColor::Indexed(20));
+    let matched = Some(StyleColor::Indexed(21));
+    for (role, foreground, background) in [
+        ("ui.sidebar", None, panel),
+        ("selection", None, Some(StyleColor::Indexed(22))),
+        ("ui.row.selected", None, selected),
+        ("ui.sidebar.directory", directory, None),
+        ("modified", modified, None),
+        ("ui.match", matched, None),
+    ] {
+        state.styles.insert(
+            role.into(),
+            TextStyle {
+                foreground,
+                background,
+                ..TextStyle::default()
+            },
+        );
+    }
+
+    let mut workbench = Workbench::default();
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &[
+            "目录/src/alpha.rs",
+            "目录/src/atom.rs",
+            "src/x\ty.rs",
+            "src/xy.rs",
+        ],
+    );
+    let frame = workbench.render(&state, 120, 12).unwrap();
+    assert_ne!(hit(&frame, "src/x\ty.rs").1, hit(&frame, "src/xy.rs").1);
+
+    workbench
+        .git
+        .as_mut()
+        .unwrap()
+        .pages
+        .filter(Some(&PageFilter {
+            kind: FilterKind::Plain,
+            text: "c/a".into(),
+        }));
+
+    let frame = workbench.render(&state, 120, 12).unwrap();
+    let style_at = |x, y| {
+        let row = crate::TerminalRow::new(Some(&frame.rows[usize::from(y)]), &frame.styles);
+        row.style(span_at(&frame, x, y))
+    };
+    for (path, background) in [("目录/src/alpha.rs", selected), ("目录/src/atom.rs", panel)] {
+        let (x, y) = hit(&frame, path);
+        let start = x + u16::try_from("目录/sr".width()).unwrap();
+        assert_eq!(style_at(x, y).foreground, directory);
+        for column in start..start + 3 {
+            assert_eq!(style_at(column, y).foreground, matched);
+            assert_eq!(style_at(column, y).background, background);
+        }
+        assert_eq!(style_at(start + 3, y).foreground, modified);
+        for column in [x - 2, x, start + 3, x + 20] {
+            assert_eq!(style_at(column, y).background, background);
+        }
+    }
+    assert_eq!(style_at(0, 3).background, panel);
+}
+
+#[test]
 fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
     let mut registry = Registry::<()>::default();
     registry.scoped_buffer_command(

@@ -31,11 +31,11 @@ fn styled_matches(
     style: &str,
     matches: &[Range<usize>],
     width: usize,
+    highlight: Option<&(Range<usize>, &str)>,
 ) -> (Vec<Span>, usize) {
     let mut spans: Vec<Span> = Vec::new();
     let mut matches = matches.iter().peekable();
     let mut remaining = width;
-    let match_base_style = if style.is_empty() { None } else { Some(style) };
     for (start, grapheme) in text.grapheme_indices(true) {
         if grapheme.chars().any(char::is_control) {
             continue;
@@ -51,8 +51,15 @@ fn styled_matches(
         let overlaps_match = matches
             .peek()
             .is_some_and(|matched| matched.start < start + grapheme.len());
+        let style = match highlight {
+            Some((range, role)) if range.contains(&start) => *role,
+            _ => style,
+        };
         let (span_style, base_style) = if overlaps_match {
-            (MATCH_STYLE, match_base_style)
+            (
+                MATCH_STYLE,
+                if style.is_empty() { None } else { Some(style) },
+            )
         } else {
             (style, None)
         };
@@ -73,11 +80,6 @@ fn styled_matches(
     (spans, remaining)
 }
 
-/// Styles matches given as ordered byte ranges into the original text.
-fn match_spans(text: &str, style: &str, matches: &[Range<usize>]) -> Vec<Span> {
-    styled_matches(text, style, matches, usize::MAX).0
-}
-
 /// Styles matches and fits the result to the requested display width.
 pub fn fit_matches(text: &str, style: &str, width: usize, matches: &[Range<usize>]) -> Vec<Span> {
     if matches.is_empty() {
@@ -88,7 +90,7 @@ pub fn fit_matches(text: &str, style: &str, width: usize, matches: &[Range<usize
         }];
     }
 
-    let (mut spans, remaining) = styled_matches(text, style, matches, width);
+    let (mut spans, remaining) = styled_matches(text, style, matches, width, None);
     if remaining > 0 {
         spans.push(Span {
             base_style: None,
@@ -200,6 +202,21 @@ impl<'a> RowStyle<'a> {
         Self::Selected(Cow::Owned(SelectionStyle::scoped_role(role)))
     }
 
+    /// Apply a semantic role to a byte range before matching and replacing jump columns.
+    pub fn item_label_with_style(
+        &self,
+        row: &crate::DisplayRow,
+        jump: Option<&crate::ItemJump>,
+        range: Range<usize>,
+        role: &str,
+    ) -> Vec<Span> {
+        let style = match self {
+            Self::Selected(_) => RowStyle::selected(role),
+            Self::Plain(_) => RowStyle::Plain(role),
+        };
+        render_label(row, self, jump, Some((range, style.name())))
+    }
+
     fn name(&self) -> &str {
         match self {
             Self::Plain(role) => role,
@@ -304,6 +321,15 @@ pub fn item_label(
     style: &RowStyle<'_>,
     jump: Option<&crate::ItemJump>,
 ) -> Vec<Span> {
+    render_label(row, style, jump, None)
+}
+
+fn render_label(
+    row: &crate::DisplayRow,
+    style: &RowStyle<'_>,
+    jump: Option<&crate::ItemJump>,
+    highlight: Option<(Range<usize>, &str)>,
+) -> Vec<Span> {
     let label = jump.and_then(|jump| jump.label(&row.id));
     let mut spans = Vec::new();
     let mut indent = "  ".repeat(row.depth.min(30));
@@ -317,52 +343,65 @@ pub fn item_label(
         }
         spans.extend(row.prefix.iter().map(|span| style.apply(span)));
     }
-    if !row.matches.is_empty() {
-        if !indent.is_empty() || label.is_some() {
-            spans.push(Span {
-                base_style: None,
-                text: indent,
-                style: style.name().into(),
-            });
-        }
-        let mut text = match_spans(&row.text, style.name(), &row.matches);
-        if let Some(label) = label {
-            spans.push(Span {
-                base_style: None,
-                text: label,
-                style: JUMP_LABEL_STYLE.into(),
-            });
-            skip_columns(&mut text, 2);
-        }
-        spans.extend(text);
-    } else if let Some(label) = label {
-        spans.push(Span {
-            base_style: None,
-            text: indent,
-            style: style.name().into(),
-        });
-        spans.push(Span {
-            base_style: None,
-            text: label,
-            style: JUMP_LABEL_STYLE.into(),
-        });
-        let (bytes, padding) = skipped_prefix(&row.text, 2);
-        let rest = &row.text[bytes..];
-        let mut text = String::with_capacity(padding + rest.len());
-        text.extend(std::iter::repeat_n(' ', padding));
-        text.push_str(rest);
-        spans.push(Span {
-            base_style: None,
-            text,
-            style: style.name().into(),
-        });
-    } else {
+    if highlight.is_none() && row.matches.is_empty() && label.is_none() {
         indent.push_str(&row.text);
         spans.push(Span {
             base_style: None,
             text: indent,
             style: style.name().into(),
         });
+        return spans;
     }
+
+    if !indent.is_empty() || label.is_some() {
+        spans.push(Span {
+            base_style: None,
+            text: indent,
+            style: style.name().into(),
+        });
+    }
+    let skip = if let Some(label) = label {
+        spans.push(Span {
+            base_style: None,
+            text: label,
+            style: JUMP_LABEL_STYLE.into(),
+        });
+        2
+    } else {
+        0
+    };
+    let start = spans.len();
+    if !row.matches.is_empty() {
+        let (text, _) = styled_matches(
+            &row.text,
+            style.name(),
+            &row.matches,
+            usize::MAX,
+            highlight.as_ref(),
+        );
+        spans.extend(text);
+    } else if let Some((range, role)) = highlight {
+        let Range { start, end } = range;
+        for (text, role) in [
+            (&row.text[..start], style.name()),
+            (&row.text[start..end], role),
+            (&row.text[end..], style.name()),
+        ] {
+            if !text.is_empty() {
+                spans.push(Span {
+                    base_style: None,
+                    text: text.into(),
+                    style: role.into(),
+                });
+            }
+        }
+    } else {
+        spans.push(Span {
+            base_style: None,
+            text: row.text.clone(),
+            style: style.name().into(),
+        });
+    }
+    skip_columns(&mut spans[start..], skip);
     spans
 }

@@ -24,6 +24,38 @@ const fn sidebar_ratio(side: Direction) -> SplitRatio {
     }
 }
 
+fn apply_sidebar_background(frame: &mut Frame, area: PreviewArea) {
+    let Some(background) = frame
+        .styles
+        .get("ui.sidebar")
+        .and_then(|style| style.background)
+    else {
+        return;
+    };
+    frame.rows.resize_with(area.height, Default::default);
+    for row in &mut frame.rows {
+        if row.spans.is_empty() {
+            row.spans
+                .push(presentation::span(" ".repeat(area.width), "ui.sidebar"));
+            continue;
+        }
+        for span in &mut row.spans {
+            let Some(base) = &mut span.base_style else {
+                span.base_style = Some("ui.sidebar".into());
+                continue;
+            };
+
+            // Matches already use the base for their path or status role.
+            let mut style = crate::style::resolve_in(base, &frame.styles);
+            if style.background.is_none() {
+                style.background = Some(background);
+                *base = format!("ui.sidebar.base.{base}");
+                frame.styles.insert(base.clone(), style);
+            }
+        }
+    }
+}
+
 fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
     match reason {
         GitComparisonUnavailable::Binary => "Binary file",
@@ -378,6 +410,7 @@ impl Workbench {
             &mut self.statuslines,
             focused,
         );
+        apply_sidebar_background(&mut part, area);
         if let Some(position) = previous {
             git.pages.restore_git_sidebar_position(&position);
         }

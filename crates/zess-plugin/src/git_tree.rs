@@ -420,6 +420,24 @@ impl GitTree {
         })
     }
 
+    /// Byte range of the directory in a sidebar label, excluding any rename source.
+    pub fn sidebar_directory(&self, row: &DisplayRow) -> Option<std::ops::Range<usize>> {
+        if self.source.as_ref()?.kind != TreeKind::Sidebar {
+            return None;
+        }
+        match ItemPath::parse(&row.id)? {
+            ItemPath::Directory(_) => Some(0..row.text.len()),
+            ItemPath::File(path) if self.mode == ViewMode::Flat => {
+                let file = self.tree.files.get(path)?;
+                let label = &self.file_rows[file.match_index].text;
+                let (parent, name) = GitPath::new(path).parent_and_name();
+                parent?;
+                Some(label.len() - path.len()..label.len() - name.len())
+            }
+            ItemPath::File(_) => None,
+        }
+    }
+
     pub fn item_path(&self, id: &str) -> Option<ItemPath<'_>> {
         match ItemPath::parse(id)? {
             ItemPath::File(path) => self
