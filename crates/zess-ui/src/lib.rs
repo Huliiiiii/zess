@@ -4,7 +4,7 @@ use serde_json::Value;
 mod style;
 pub use style::{
     JUMP_LABEL_STYLE, MATCH_STYLE, SELECTION_MATCH_STYLE, SELECTION_STYLE, SelectionStyle,
-    StyleAttribute, StyleColor, TextStyle, ThemeStyleContext, ThemeStyleLayer,
+    StyleAttribute, StyleColor, TerminalBlends, TextStyle, ThemeStyleContext, ThemeStyleLayer,
 };
 
 mod ansi;

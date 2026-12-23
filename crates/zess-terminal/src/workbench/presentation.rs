@@ -418,14 +418,20 @@ impl Workbench {
         let source_height = self.editor.source_height(height);
         self.resize_pages(width, source_height);
         self.hits.regions.clear();
-        let styles = self.editor.theme_preview().map_or_else(
-            || state.styles.clone(),
-            |theme| {
-                state
-                    .theme_style_context
-                    .styles(theme.palette.clone(), Some(&theme.overrides))
-            },
-        );
+        let (mut styles, blends) = if let Some(theme) = self.editor.theme_preview() {
+            let styles = state
+                .theme_style_context
+                .styles(theme.palette.clone(), Some(&theme.overrides));
+            (styles, &theme.terminal_blends)
+        } else {
+            (
+                state.styles.clone(),
+                &state.theme_style_context.terminal_blends,
+            )
+        };
+        if let Some(background) = self.terminal_background {
+            blends.apply(&mut styles, background);
+        }
         let mut frame = Frame {
             width,
             height: source_height,

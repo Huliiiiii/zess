@@ -116,6 +116,9 @@ impl ClientScreen {
         editing: bool,
     ) -> Result<()> {
         let (width, height) = self.size;
+        ui.dirty |= session
+            .workbench
+            .set_terminal_background(terminal.background_color());
         if let (Some(manager), Some(remote)) = (&mut self.menu, &session.remote) {
             manager.render(
                 terminal,
@@ -133,6 +136,9 @@ impl ClientScreen {
                     width,
                     height,
                 )?;
+                if crate::style::uses_terminal_background(&self.frame.styles) {
+                    terminal.request_background_color()?;
+                }
             }
             terminal.set_mouse_capture(
                 self.frame.mouse_enabled && editing && !session.detach.requested(),

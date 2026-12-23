@@ -107,9 +107,41 @@ impl TextStyle {
     }
 }
 
+/// Source colors for channels that depend on the client's terminal background.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TerminalBlends {
+    pub backgrounds: BTreeMap<String, [u8; 3]>,
+    pub foregrounds: BTreeMap<String, [u8; 3]>,
+}
+
+impl TerminalBlends {
+    pub const fn is_empty(&self) -> bool {
+        self.backgrounds.is_empty() && self.foregrounds.is_empty()
+    }
+
+    pub fn apply(&self, styles: &mut HashMap<String, TextStyle>, background: [u8; 3]) {
+        let [r, g, b] = background;
+        let midpoint = |[red, green, blue]: [u8; 3]| StyleColor::Rgb {
+            red: red.midpoint(r),
+            green: green.midpoint(g),
+            blue: blue.midpoint(b),
+        };
+
+        for (role, color) in &self.backgrounds {
+            styles.entry(role.clone()).or_default().background = Some(midpoint(*color));
+        }
+
+        for (role, color) in &self.foregrounds {
+            styles.entry(role.clone()).or_default().foreground = Some(midpoint(*color));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThemeStyleLayer {
     pub palette: HashMap<String, TextStyle>,
+    #[serde(default, skip_serializing_if = "TerminalBlends::is_empty")]
+    pub terminal_blends: TerminalBlends,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, TextStyle>,
 }
@@ -117,13 +149,15 @@ pub struct ThemeStyleLayer {
 /// Style sources shared by the active theme and its local previews.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThemeStyleContext {
+    #[serde(default, skip_serializing_if = "TerminalBlends::is_empty")]
+    pub terminal_blends: TerminalBlends,
     pub git: HashMap<String, TextStyle>,
     pub external_diff: HashMap<String, TextStyle>,
 }
 
 impl ThemeStyleContext {
     pub fn is_empty(&self) -> bool {
-        self.git.is_empty() && self.external_diff.is_empty()
+        self.terminal_blends.is_empty() && self.git.is_empty() && self.external_diff.is_empty()
     }
 
     pub fn styles(

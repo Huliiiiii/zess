@@ -1,7 +1,63 @@
+use std::collections::BTreeMap;
+
 use zess_plugin::CommandScope;
-use zess_ui::{StyleColor, TextStyle, ThemeStyleLayer};
+use zess_ui::{StyleColor, TerminalBlends, TextStyle, ThemeStyleLayer};
 
 use super::*;
+
+#[test]
+fn staged_colors_follow_the_preview_and_return_to_the_latest_session_styles() {
+    let role = "diff.added.staged";
+    let color = |red, green, blue| TextStyle {
+        background: Some(StyleColor::Rgb { red, green, blue }),
+        ..Default::default()
+    };
+    let mut state = view_state(
+        BufferKind::Data {
+            name: "review".into(),
+        },
+        ViewContent::Items { rows: Vec::new() },
+        &["global", "data", "review"],
+    );
+    state.styles.insert(role.into(), color(15, 28, 20));
+    state
+        .theme_style_context
+        .terminal_blends
+        .backgrounds
+        .insert(role.into(), [30, 57, 40]);
+    let mut catalog = zess_plugin::BindingCatalog::default();
+    catalog.themes.insert(
+        "default".into(),
+        ThemeStyleLayer {
+            palette: [(role.into(), color(10, 20, 30))].into(),
+            overrides: BTreeMap::new(),
+            terminal_blends: TerminalBlends {
+                backgrounds: [(role.into(), [20, 40, 60])].into(),
+                ..Default::default()
+            },
+        },
+    );
+
+    let mut workbench = crate::workbench::Workbench::default();
+    workbench.set_catalog(catalog);
+    let staged = |workbench: &mut crate::workbench::Workbench, state: &SessionSnapshot| {
+        workbench.render(state, 80, 24).unwrap().styles[role].clone()
+    };
+    assert_eq!(staged(&mut workbench, &state), color(15, 28, 20));
+    workbench.set_terminal_background(Some([30, 31, 42]));
+    assert_eq!(staged(&mut workbench, &state), color(30, 44, 41));
+    workbench.editor.hold_theme_preview(1, "default");
+    assert_eq!(staged(&mut workbench, &state), color(25, 35, 51));
+
+    state.styles.insert(role.into(), color(51, 102, 153));
+    state
+        .theme_style_context
+        .terminal_blends
+        .backgrounds
+        .clear();
+    workbench.editor.finish_theme_preview(1);
+    assert_eq!(staged(&mut workbench, &state), color(51, 102, 153));
+}
 
 #[test]
 #[expect(
@@ -42,6 +98,7 @@ fn a_theme_preview_uses_the_latest_session_colors_after_cancellation_or_rejectio
         ThemeStyleLayer {
             palette: [("ui.background".into(), background(21, 22, 23))].into(),
             overrides: [("ui.background".into(), background(31, 32, 33))].into(),
+            terminal_blends: TerminalBlends::default(),
         },
     );
     let mut initial = view_state(

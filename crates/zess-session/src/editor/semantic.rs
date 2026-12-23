@@ -723,14 +723,13 @@ impl Session {
             });
         }
         let prompt = self.active_prompt().map(Prompt::snapshot);
-        let theme_style_context = self.theme_style_context();
         let overrides = self.scripts.as_ref().map(ScriptRuntime::theme_overrides);
-        let styles = theme_style_context.styles(
-            self.theme.palette(),
-            overrides
-                .as_ref()
-                .and_then(|overrides| overrides.get(self.theme.name())),
-        );
+        let overrides = overrides
+            .as_ref()
+            .and_then(|overrides| overrides.get(self.theme.name()));
+        let (palette, terminal_blends) = self.theme.palette(overrides);
+        let theme_style_context = self.theme_style_context(terminal_blends);
+        let styles = theme_style_context.styles(palette, overrides);
         SessionSnapshot {
             editor_hooks: zess_protocol::editor_events::EditorHooks {
                 input: self

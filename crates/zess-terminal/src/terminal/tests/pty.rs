@@ -33,6 +33,10 @@ fn read_terminal_output(mut master: File) -> Vec<u8> {
             } else if !sent_keys && bytes.ends_with(b"\x1b[>1u") {
                 master.write_all(b"\x1b[27u:\x1b[58;3u").unwrap();
                 sent_keys = true;
+            } else if bytes.ends_with(b"\x1b]11;?\x1b\\") {
+                master
+                    .write_all(b"\x1b]1\x1b]11;rgb:1/8A/ffff\x1b\\k")
+                    .unwrap();
             }
         }
     }
@@ -77,10 +81,14 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
         "terminal::tests::pty::terminal_lifetimes_preserve_the_callers_input_and_protocol_state";
     if std::env::var_os("ZESS_TERMINAL_PTY_TEST").is_some() {
         let mut terminal = CrosstermTerminal::enter().unwrap();
+        terminal.request_background_color().unwrap();
+        terminal.request_background_color().unwrap();
         for (code, modifiers) in [
             (KeyCode::Esc, KeyModifiers::NONE),
             (KeyCode::Char(':'), KeyModifiers::NONE),
             (KeyCode::Char(':'), KeyModifiers::ALT),
+            (KeyCode::Char(']'), KeyModifiers::ALT),
+            (KeyCode::Char('1'), KeyModifiers::NONE),
         ] {
             let event = terminal.poll_event(Duration::from_secs(2)).unwrap();
             let Some(Event::Key(key)) = event else {
@@ -88,10 +96,18 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
             };
             assert_eq!((key.code, key.modifiers), (code, modifiers));
         }
+        assert_eq!(terminal.poll_event(Duration::from_secs(2)).unwrap(), None);
+        assert_eq!(terminal.background_color(), Some([17, 138, 255]));
+        assert_eq!(
+            terminal.poll_event(Duration::from_secs(2)).unwrap(),
+            Some(Event::Key(KeyCode::Char('k').into()))
+        );
         terminal.set_mouse_capture(true).unwrap();
         terminal.suspend().unwrap();
         assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
         terminal.resume().unwrap();
+        terminal.request_background_color().unwrap();
+        assert_eq!(terminal.background_color(), Some([17, 138, 255]));
         assert!(terminal.mouse_capture());
         drop(terminal);
         assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
@@ -133,6 +149,7 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
     command
         .args(["--exact", NAME, "--nocapture"])
         .env("ZESS_TERMINAL_PTY_TEST", "1")
+        .env_remove("NO_COLOR")
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(Stdio::piped());
@@ -188,6 +205,7 @@ fn terminal_lifetimes_preserve_the_callers_input_and_protocol_state() {
     assert_eq!(output.matches("\x1b[?1004h").count(), 3);
     assert_eq!(output.matches("\x1b[?1004l").count(), 3);
     assert_eq!(output.matches("\x1b[?u").count(), 2);
+    assert_eq!(output.matches("\x1b]11;?\x1b\\").count(), 1);
     assert_eq!(output.matches("\x1b[>1u").count(), 2);
     assert_eq!(output.matches("\x1b[<1u").count(), 2);
     for screen in output.split("\x1b[?1049h").skip(1).take(2) {

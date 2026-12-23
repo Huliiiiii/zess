@@ -140,6 +140,7 @@ pub(super) struct Workbench {
     pub(crate) statuslines: crate::statusline::Statuslines,
     width: u16,
     height: u16,
+    terminal_background: Option<[u8; 3]>,
     terminal_unfocused: bool,
     // A view can arrive before its document is fully transferred.
     positions: BTreeMap<(u64, u64), DocumentViewState>,
@@ -246,6 +247,10 @@ impl Workbench {
     pub(super) const fn set_terminal_focused(&mut self, focused: bool) -> bool {
         let unfocused = !focused;
         std::mem::replace(&mut self.terminal_unfocused, unfocused) != unfocused
+    }
+
+    pub(super) fn set_terminal_background(&mut self, color: Option<[u8; 3]>) -> bool {
+        std::mem::replace(&mut self.terminal_background, color) != color
     }
 
     fn active_document(&self, state: &SessionSnapshot) -> Option<DocumentPane> {

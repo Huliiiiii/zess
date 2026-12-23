@@ -23,6 +23,8 @@ use crossterm::{
 use futures_core::Stream;
 use zess_ipc::WakeSignal;
 
+#[cfg(unix)]
+mod background;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +35,12 @@ pub trait TerminalIo {
     fn writer(&mut self) -> &mut Self::Writer;
     fn size(&self) -> Result<(u16, u16)>;
     fn poll_event(&mut self, timeout: Duration) -> Result<Option<Event>>;
+    fn request_background_color(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn background_color(&self) -> Option<[u8; 3]> {
+        None
+    }
     fn wake_signal(&self) -> Arc<WakeSignal> {
         Arc::default()
     }
@@ -170,6 +178,8 @@ pub struct CrosstermTerminal {
     mouse_capture: bool,
     suspended_mouse_capture: Option<bool>,
     events: Option<EventStream>,
+    #[cfg(unix)]
+    background: background::BackgroundColorQuery,
     wake: Arc<WakeSignal>,
 }
 
@@ -183,6 +193,8 @@ impl CrosstermTerminal {
             mouse_capture: false,
             suspended_mouse_capture: None,
             events: None,
+            #[cfg(unix)]
+            background: background::BackgroundColorQuery::default(),
             wake: Arc::default(),
         };
         terminal.activate()?;
@@ -219,19 +231,39 @@ impl TerminalIo for CrosstermTerminal {
         terminal::size().context("read terminal size")
     }
 
+    #[cfg(unix)]
+    fn request_background_color(&mut self) -> Result<()> {
+        self.background
+            .request(&mut self.writer)
+            .context("query terminal background color")
+    }
+
+    #[cfg(unix)]
+    fn background_color(&self) -> Option<[u8; 3]> {
+        self.background.color()
+    }
+
     fn poll_event(&mut self, timeout: Duration) -> Result<Option<Event>> {
         let events = self.events.get_or_insert_with(EventStream::new);
         let wake = Waker::from(self.wake.clone());
         let mut context = TaskContext::from_waker(&wake);
-        match Pin::new(&mut *events).poll_next(&mut context) {
-            Poll::Ready(event) => return event.transpose().context("read terminal input"),
-            Poll::Pending => {
-                self.wake.wait(timeout);
+        let mut wait = Some(timeout);
+        loop {
+            let mut next = || Pin::new(&mut *events).poll_next(&mut context);
+            #[cfg(unix)]
+            let event = self.background.poll_event(&mut next);
+            #[cfg(not(unix))]
+            let event = next();
+            if let Poll::Ready(event) = event {
+                return event.transpose().context("read terminal input");
             }
-        }
-        match Pin::new(events).poll_next(&mut context) {
-            Poll::Ready(event) => event.transpose().context("read terminal input"),
-            Poll::Pending => Ok(None),
+
+            let Some(timeout) = wait.take() else {
+                return Ok(None);
+            };
+            #[cfg(unix)]
+            let timeout = self.background.poll_timeout(timeout);
+            self.wake.wait(timeout);
         }
     }
 

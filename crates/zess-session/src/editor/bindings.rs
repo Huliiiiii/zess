@@ -23,9 +23,12 @@ impl Session {
             .into_iter()
             .map(|theme| {
                 let name = theme.name();
+                let overrides = overrides.get(name);
+                let (palette, terminal_blends) = theme.palette(overrides);
                 let layer = ThemeStyleLayer {
-                    palette: theme.palette(),
-                    overrides: overrides.get(name).cloned().unwrap_or_default(),
+                    palette,
+                    terminal_blends,
+                    overrides: overrides.cloned().unwrap_or_default(),
                 };
                 (name.to_owned(), layer)
             })

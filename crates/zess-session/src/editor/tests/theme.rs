@@ -4,6 +4,10 @@ use zess_ui::StyleColor;
 
 use super::*;
 
+const fn rgb(red: u8, green: u8, blue: u8) -> StyleColor {
+    StyleColor::Rgb { red, green, blue }
+}
+
 #[test]
 fn the_published_command_catalog_completes_available_theme_names() {
     let fixture = Fixture::new();
@@ -91,7 +95,7 @@ fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
 #[test]
 fn staged_diff_backgrounds_are_subtler_and_keep_word_highlights_in_every_theme() {
     for theme in Theme::ALL {
-        let styles = theme.palette();
+        let (styles, _) = theme.palette(None);
         let background = styles
             .get("ui.background")
             .and_then(|style| style.background)
@@ -128,6 +132,135 @@ fn staged_diff_backgrounds_are_subtler_and_keep_word_highlights_in_every_theme()
                 theme.name()
             );
         }
+    }
+}
+
+#[test]
+fn the_default_theme_uses_the_terminal_background_for_staged_colors() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[]);
+    let snapshot = session.snapshot();
+    let context = &snapshot.theme_style_context;
+
+    assert_eq!(
+        snapshot.styles["diff.added.staged"].background,
+        Some(rgb(15, 28, 20))
+    );
+    assert_eq!(
+        snapshot.styles["deleted.marker.staged"].foreground,
+        Some(rgb(127, 41, 47))
+    );
+
+    for (background, line, marker) in [
+        ([32, 64, 96], Some(rgb(31, 60, 68)), Some(rgb(143, 73, 95))),
+        ([255; 3], Some(rgb(142, 156, 147)), Some(rgb(255, 169, 174))),
+    ] {
+        let mut styles = snapshot.styles.clone();
+        context.terminal_blends.apply(&mut styles, background);
+        assert_eq!(styles["diff.added.staged"].background, line);
+        assert_eq!(styles["deleted.marker.staged"].foreground, marker);
+    }
+}
+
+#[test]
+fn configured_colors_determine_each_staged_channel_unless_explicitly_overridden() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        r##"configure-theme default
+  diff.added bg "#304050"
+  diff.added.staged fg 231
+  diff.added.word bg "#405060"
+  diff.deleted bg "#506070"
+  diff.deleted.word.staged bg 81
+  added.marker fg "#90a0b0"
+  added.marker.staged bg 9
+  deleted.marker.staged fg "#ffffff"
+"##,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    let snapshot = session.snapshot();
+    let bindings = session.binding_catalog();
+    let theme = &bindings.themes["default"];
+    let mut preview = snapshot
+        .theme_style_context
+        .styles(theme.palette.clone(), Some(&theme.overrides));
+    let mut active = snapshot.styles;
+    let background = [0x10, 0x20, 0x30];
+    theme.terminal_blends.apply(&mut preview, background);
+    snapshot
+        .theme_style_context
+        .terminal_blends
+        .apply(&mut active, background);
+    assert_eq!(preview, active);
+
+    assert_eq!(
+        preview["diff.added.staged"].foreground,
+        Some(StyleColor::Indexed(231))
+    );
+    for (role, color) in [
+        ("diff.added.staged", rgb(32, 48, 64)),
+        ("diff.added.word.staged", rgb(40, 56, 72)),
+        ("diff.deleted.staged", rgb(48, 64, 80)),
+        ("diff.deleted.word.staged", StyleColor::Indexed(81)),
+        ("added.marker.staged", StyleColor::Indexed(9)),
+    ] {
+        assert_eq!(preview[role].background, Some(color), "{role}");
+    }
+    assert_eq!(
+        preview["added.marker.staged"].foreground,
+        Some(rgb(80, 96, 112))
+    );
+    assert_eq!(
+        preview["deleted.marker.staged"].foreground,
+        Some(rgb(255, 255, 255))
+    );
+}
+
+#[test]
+fn configured_backgrounds_make_staged_colors_independent_of_the_terminal_after_reload() {
+    let fixture = Fixture::new();
+    let config = fixture.write("config.w", "");
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
+    fs::write(
+        &config,
+        "configure-theme default
+  ui.background bg 81
+configure-theme catppuccin-latte
+  ui.background bg 81
+  diff.added bg 29
+configure-theme catppuccin-mocha
+  ui.background bg \"#102030\"
+  diff.added bg \"#304050\"
+",
+    )
+    .unwrap();
+    session.command("config-reload").unwrap();
+    let bindings = session.binding_catalog();
+    for (name, background, expected) in [
+        ("default", StyleColor::Indexed(81), rgb(15, 28, 20)),
+        (
+            "catppuccin-latte",
+            StyleColor::Indexed(81),
+            rgb(224, 234, 228),
+        ),
+        ("catppuccin-mocha", rgb(16, 32, 48), rgb(32, 48, 64)),
+    ] {
+        session.command(&format!("theme {name}")).unwrap();
+        let snapshot = session.snapshot();
+        let theme = &bindings.themes[name];
+        assert!(theme.terminal_blends.is_empty());
+        assert!(snapshot.theme_style_context.terminal_blends.is_empty());
+        let preview = snapshot
+            .theme_style_context
+            .styles(theme.palette.clone(), Some(&theme.overrides));
+        assert_eq!(preview, snapshot.styles);
+        assert_eq!(preview["ui.background"].background, Some(background));
+        assert_eq!(
+            preview["diff.added.staged"].background,
+            Some(expected),
+            "{name}"
+        );
     }
 }
 

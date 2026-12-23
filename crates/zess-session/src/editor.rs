@@ -3984,7 +3984,10 @@ impl Session {
         self.execute_command_line(command, None)
     }
 
-    fn theme_style_context(&self) -> zess_ui::ThemeStyleContext {
+    fn theme_style_context(
+        &self,
+        terminal_blends: zess_ui::TerminalBlends,
+    ) -> zess_ui::ThemeStyleContext {
         let mut external_diff = HashMap::new();
         for buffer in self.buffers.values() {
             if let Buffer::PreviewDiff { diff, .. } = buffer
@@ -3994,6 +3997,7 @@ impl Session {
             }
         }
         zess_ui::ThemeStyleContext {
+            terminal_blends,
             git: self.services.borrow().git_styles(),
             external_diff,
         }

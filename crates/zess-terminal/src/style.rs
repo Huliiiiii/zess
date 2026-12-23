@@ -13,6 +13,15 @@ use zess_ui::{
 #[cfg(test)]
 mod tests;
 
+pub(super) fn uses_terminal_background(styles: &HashMap<String, TextStyle>) -> bool {
+    matches!(
+        styles
+            .get("ui.background")
+            .and_then(|style| style.background),
+        None | Some(StyleColor::Default)
+    )
+}
+
 fn scoped_style<'a>(
     mut role: &str,
     styles: &'a HashMap<String, TextStyle>,

@@ -1,30 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use zess_ui::{
     JUMP_LABEL_STYLE, MATCH_STYLE, SELECTION_MATCH_STYLE, SELECTION_STYLE,
     StyleAttribute::{Bold, Italic},
-    StyleColor, TextStyle,
+    StyleColor, TerminalBlends, TextStyle,
 };
 
 const fn rgb(hex: u32) -> StyleColor {
     let [_, red, green, blue] = hex.to_be_bytes();
     StyleColor::Rgb { red, green, blue }
-}
-
-fn midpoint(background: StyleColor, accent: StyleColor) -> StyleColor {
-    let channels = |color| {
-        let StyleColor::Rgb { red, green, blue } = color else {
-            unreachable!("built-in diff colors are RGB");
-        };
-        [red, green, blue]
-    };
-    let [r, g, b] = channels(background);
-    let [red, green, blue] = channels(accent);
-    StyleColor::Rgb {
-        red: red.midpoint(r),
-        green: green.midpoint(g),
-        blue: blue.midpoint(b),
-    }
 }
 
 struct DiffPalette {
@@ -39,29 +23,15 @@ impl DiffPalette {
     fn apply(
         &self,
         styles: &mut HashMap<String, TextStyle>,
-        background: StyleColor,
         added_gutter: StyleColor,
         deleted_gutter: StyleColor,
     ) {
         for (role, background) in [
             ("diff.added", self.added_line),
             ("diff.added.word", self.added_word),
-            ("diff.added.staged", midpoint(background, self.added_line)),
-            (
-                "diff.added.word.staged",
-                midpoint(background, self.added_word),
-            ),
             ("diff.added.gutter", added_gutter),
             ("diff.deleted", self.deleted_line),
             ("diff.deleted.word", self.deleted_word),
-            (
-                "diff.deleted.staged",
-                midpoint(background, self.deleted_line),
-            ),
-            (
-                "diff.deleted.word.staged",
-                midpoint(background, self.deleted_word),
-            ),
             ("diff.deleted.gutter", deleted_gutter),
             ("diff.deleted.selected", self.selected_deleted_line),
         ] {
@@ -94,16 +64,13 @@ struct Palette {
 
 fn apply_hunk_markers(
     styles: &mut HashMap<String, TextStyle>,
-    background: StyleColor,
     added: StyleColor,
     deleted: StyleColor,
     overlap: StyleColor,
 ) {
     for (role, foreground) in [
         ("added.marker", added),
-        ("added.marker.staged", midpoint(background, added)),
         ("deleted.marker", deleted),
-        ("deleted.marker.staged", midpoint(background, deleted)),
         ("diff.marker.overlap", overlap),
     ] {
         styles.insert(
@@ -182,9 +149,8 @@ impl Palette {
                 },
             );
         }
-        self.diff
-            .apply(styles, self.background, self.green, self.red);
-        apply_hunk_markers(styles, self.background, self.green, self.red, self.yellow);
+        self.diff.apply(styles, self.green, self.red);
+        apply_hunk_markers(styles, self.green, self.red, self.yellow);
     }
 }
 
@@ -347,22 +313,16 @@ impl Theme {
         Self::ALL.into_iter().find(|theme| theme.name() == name)
     }
 
-    pub(super) fn palette(&self) -> HashMap<String, TextStyle> {
+    pub(super) fn palette(
+        &self,
+        overrides: Option<&BTreeMap<String, TextStyle>>,
+    ) -> (HashMap<String, TextStyle>, TerminalBlends) {
         let mut styles = HashMap::new();
         match self {
             Self::Default => {
-                // The default theme leaves the terminal background unset. Use the
-                // same black reference as its dimmed hunk markers.
-                let background = rgb(0x000000);
-                DEFAULT_DIFF.apply(
-                    &mut styles,
-                    background,
-                    StyleColor::Indexed(10),
-                    StyleColor::Indexed(9),
-                );
+                DEFAULT_DIFF.apply(&mut styles, StyleColor::Indexed(10), StyleColor::Indexed(9));
                 apply_hunk_markers(
                     &mut styles,
-                    background,
                     rgb(0x4ae170),
                     rgb(0xff535e),
                     StyleColor::Indexed(11),
@@ -374,6 +334,73 @@ impl Theme {
             Self::CatppuccinMocha => CATPPUCCIN_MOCHA.apply(&mut styles),
             Self::ZedOneDark => ZED_ONE_DARK.apply(&mut styles),
         }
-        styles
+
+        let terminal_blends = apply_staged_diff_colors(&mut styles, overrides);
+        (styles, terminal_blends)
     }
+}
+
+fn apply_staged_diff_colors(
+    styles: &mut HashMap<String, TextStyle>,
+    overrides: Option<&BTreeMap<String, TextStyle>>,
+) -> TerminalBlends {
+    let configured = |role: &str| overrides.and_then(|overrides| overrides.get(role));
+    let channels = |color| match color {
+        StyleColor::Rgb { red, green, blue } => Some([red, green, blue]),
+        StyleColor::Default | StyleColor::Indexed(_) => None,
+    };
+
+    // Indexed colors have no known RGB value. Use the built-in palette for mixing.
+    let palette_background = styles
+        .get("ui.background")
+        .and_then(|style| style.background);
+    let background = configured("ui.background")
+        .and_then(|style| style.background)
+        .or(palette_background);
+    let background = match background {
+        None | Some(StyleColor::Default) => None,
+        Some(StyleColor::Indexed(_)) => {
+            Some(palette_background.and_then(channels).unwrap_or([0; 3]))
+        }
+        Some(StyleColor::Rgb { red, green, blue }) => Some([red, green, blue]),
+    };
+
+    let mut blends = TerminalBlends::default();
+    for role in [
+        "diff.added",
+        "diff.added.word",
+        "diff.deleted",
+        "diff.deleted.word",
+    ] {
+        let color = configured(role)
+            .and_then(|style| style.background)
+            .and_then(channels)
+            .or_else(|| styles[role].background.and_then(channels))
+            .expect("built-in diff backgrounds should be RGB");
+        blends.backgrounds.insert(format!("{role}.staged"), color);
+    }
+
+    for role in ["added.marker", "deleted.marker"] {
+        let color = configured(role)
+            .and_then(|style| style.foreground)
+            .and_then(channels)
+            .or_else(|| styles[role].foreground.and_then(channels))
+            .expect("built-in diff marker foregrounds should be RGB");
+        blends.foregrounds.insert(format!("{role}.staged"), color);
+    }
+
+    if let Some(background) = background {
+        blends.apply(styles, background);
+        return TerminalBlends::default();
+    }
+
+    // Keep a complete palette for terminals that never report their background.
+    blends.apply(styles, [0; 3]);
+    blends
+        .backgrounds
+        .retain(|role, _| configured(role).is_none_or(|style| style.background.is_none()));
+    blends
+        .foregrounds
+        .retain(|role, _| configured(role).is_none_or(|style| style.foreground.is_none()));
+    blends
 }
