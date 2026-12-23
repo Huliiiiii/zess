@@ -739,9 +739,15 @@ fn span(text: impl Into<String>, style: &str) -> Span {
     }
 }
 
-fn header(title: &str, width: usize) -> FrameRow {
+pub(crate) fn header(title: &str, width: usize) -> FrameRow {
     FrameRow {
-        spans: vec![span(fit(title, width), "status")],
+        spans: vec![span(fit(title, width), "status.diff")],
+    }
+}
+
+fn status_row(text: &str, width: usize) -> FrameRow {
+    FrameRow {
+        spans: vec![span(fit(text, width), "status")],
     }
 }
 
@@ -1758,7 +1764,7 @@ impl Editor {
         let Some(document) = documents.text(pane.buffer_id) else {
             let mut rows = vec![heading];
             if !loading.is_empty() {
-                rows.push(header(loading, area.width));
+                rows.push(status_row(loading, area.width));
             }
             put_rows(frame, area, rows);
             return;
@@ -2009,7 +2015,7 @@ impl Editor {
                 }
             }
         } else if height > 0 && !loading.is_empty() {
-            rows.push(header(loading, worktree_area.width));
+            rows.push(status_row(loading, worktree_area.width));
         }
         if index_area.width > 0 {
             self.baseline_hit.area = Some(index_area);
@@ -2113,7 +2119,7 @@ impl Editor {
                 height: 1,
                 ..area
             };
-            put_rows(frame, status_area, vec![header(&status, area.width)]);
+            put_rows(frame, status_area, vec![status_row(&status, area.width)]);
         }
     }
 

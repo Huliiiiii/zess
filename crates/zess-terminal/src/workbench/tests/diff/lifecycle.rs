@@ -187,7 +187,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
             .rows
             .iter()
             .flat_map(|row| &row.spans)
-            .filter(|span| { span.style == "status" && span.text.trim() == "note.txt" })
+            .filter(|span| { span.style == "status.diff" && span.text.trim() == "note.txt" })
             .count(),
         1
     );

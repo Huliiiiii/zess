@@ -47,10 +47,14 @@ pub fn resolve_in(role: &str, styles: &HashMap<String, TextStyle>) -> TextStyle 
         .cloned()
         .unwrap_or_else(|| resolve(role));
     style.background = styles
-        .get(SELECTION_STYLE)
-        .cloned()
-        .unwrap_or_else(|| resolve(SELECTION_STYLE))
-        .background;
+        .get("ui.row.selected")
+        .and_then(|style| style.background)
+        .or_else(|| {
+            styles.get(SELECTION_STYLE).map_or_else(
+                || resolve(SELECTION_STYLE).background,
+                |style| style.background,
+            )
+        });
     style
 }
 

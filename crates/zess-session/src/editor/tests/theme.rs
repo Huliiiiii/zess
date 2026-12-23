@@ -126,10 +126,98 @@ fn staged_diff_backgrounds_are_subtler_and_keep_word_highlights_in_every_theme()
                 "{} {role}",
                 theme.name()
             );
-            assert!(
-                word > staged && word < distance(&format!("{role}.word")),
-                "{} {role}",
-                theme.name()
+            assert!(word > staged, "{} {role}", theme.name());
+            let unstaged_word = distance(&format!("{role}.word"));
+            if matches!(theme, Theme::ZedOneDark) {
+                assert_eq!(word, unstaged_word);
+            } else {
+                assert!(word < unstaged_word, "{} {role}", theme.name());
+            }
+        }
+    }
+}
+
+#[test]
+fn one_dark_tints_diff_lines_and_markers_with_its_git_colors() {
+    let fixture = Fixture::new();
+    let mut session = fixture.session(&[]);
+    session.command("theme zed-one-dark").unwrap();
+    let styles = session.snapshot().styles;
+
+    for (line, marker, background, foreground) in [
+        (
+            "diff.added",
+            "added.marker",
+            rgb(40, 59, 55),
+            rgb(39, 166, 87),
+        ),
+        (
+            "diff.deleted",
+            "deleted.marker",
+            rgb(62, 52, 59),
+            rgb(224, 108, 118),
+        ),
+        (
+            "diff.added.staged",
+            "added.marker.staged",
+            rgb(40, 51, 53),
+            rgb(40, 81, 62),
+        ),
+        (
+            "diff.deleted.staged",
+            "deleted.marker.staged",
+            rgb(51, 48, 55),
+            rgb(95, 63, 71),
+        ),
+    ] {
+        assert_eq!(styles[line].background, Some(background), "{line}");
+        assert_eq!(styles[marker].foreground, Some(foreground), "{marker}");
+    }
+    assert_eq!(styles["diff.added.word"].background, Some(rgb(42, 84, 58)));
+    assert_eq!(
+        styles["diff.deleted.word"].background,
+        Some(rgb(104, 15, 32))
+    );
+}
+
+#[test]
+fn selected_git_rows_use_the_configured_background_and_keep_file_colors() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        "configure-theme zed-one-dark
+  selection bg 79
+  ui.row.selected bg 81
+  git.added fg 82
+  selection.git.deleted fg 83
+configure-theme catppuccin-mocha
+  selection bg 84
+  ui.row.selected fg 85
+",
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    for (theme, background) in [("zed-one-dark", 81), ("catppuccin-mocha", 84)] {
+        session.command(&format!("theme {theme}")).unwrap();
+        let styles = session.snapshot().styles;
+        for role in [
+            "ui.row.selected",
+            "selection.git.added",
+            "selection.git.deleted",
+        ] {
+            assert_eq!(
+                styles[role].background,
+                Some(StyleColor::Indexed(background)),
+                "{theme} {role}"
+            );
+        }
+        assert_eq!(
+            styles["selection.git.added"].foreground,
+            styles["git.added"].foreground
+        );
+        if theme == "zed-one-dark" {
+            assert_eq!(
+                styles["selection.git.deleted"].foreground,
+                Some(StyleColor::Indexed(83))
             );
         }
     }
@@ -232,6 +320,9 @@ configure-theme catppuccin-latte
 configure-theme catppuccin-mocha
   ui.background bg \"#102030\"
   diff.added bg \"#304050\"
+configure-theme zed-one-dark
+  ui.background bg \"#102030\"
+  diff.added bg \"#304050\"
 ",
     )
     .unwrap();
@@ -245,6 +336,7 @@ configure-theme catppuccin-mocha
             rgb(224, 234, 228),
         ),
         ("catppuccin-mocha", rgb(16, 32, 48), rgb(32, 48, 64)),
+        ("zed-one-dark", rgb(16, 32, 48), rgb(32, 48, 64)),
     ] {
         session.command(&format!("theme {name}")).unwrap();
         let snapshot = session.snapshot();

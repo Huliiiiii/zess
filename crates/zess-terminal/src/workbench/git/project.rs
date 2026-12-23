@@ -18,6 +18,7 @@ use super::*;
 use crate::{
     pages::live_diff::{
         CombinedSection, Layout, ProjectHunk, SectionSelection, SectionSource, SectionViewport,
+        header,
     },
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
@@ -2742,13 +2743,7 @@ impl ProjectDiff {
                         height: 1,
                         ..area
                     },
-                    vec![FrameRow {
-                        spans: vec![Span {
-                            text: fit(&self.files[file].path, area.width),
-                            style: "status".into(),
-                            base_style: None,
-                        }],
-                    }],
+                    vec![header(&self.files[file].path, area.width)],
                 );
                 y += 1;
                 row = 1;
