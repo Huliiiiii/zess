@@ -97,9 +97,10 @@ fn highlighted_ranges(
         if word < previous_end {
             continue;
         }
-        let start = text[previous_end..word]
+        let line_start = text[previous_end..word]
             .rfind('\n')
             .map_or(previous_end, |i| previous_end + i + 1);
+        let start = word - text[line_start..word].trim_start_matches([' ', '\t']).len();
         let end = text[word..].find('\n').map_or(text.len(), |i| word + i);
         previous_end = end;
         let first = changes.partition_point(|change| change.end <= start);
@@ -181,6 +182,16 @@ mod tests {
         let (removed, added) = changed_ranges(before, after);
         let removed: Vec<_> = removed.into_iter().map(|range| &before[range]).collect();
         assert_eq!(removed, ["x,", ","]);
+        assert!(added.is_empty());
+    }
+
+    #[test]
+    fn rewrapping_a_call_does_not_highlight_indentation() {
+        let before = "let result =\n    call(one, two);\n";
+        let after = "let result = call(\n    one,\n    two);\n";
+
+        let (removed, added) = changed_ranges(before, after);
+        assert!(removed.is_empty());
         assert!(added.is_empty());
     }
 
