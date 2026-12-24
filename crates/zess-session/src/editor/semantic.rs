@@ -723,11 +723,12 @@ impl Session {
             });
         }
         let prompt = self.active_prompt().map(Prompt::snapshot);
+        let theme = self.theme();
         let overrides = self.scripts.as_ref().map(ScriptRuntime::theme_overrides);
         let overrides = overrides
             .as_ref()
-            .and_then(|overrides| overrides.get(self.theme.name()));
-        let (palette, terminal_blends) = self.theme.palette(overrides);
+            .and_then(|overrides| overrides.get(theme.name()));
+        let (palette, terminal_blends) = theme.palette(overrides);
         let theme_style_context = self.theme_style_context(terminal_blends);
         let styles = theme_style_context.styles(palette, overrides);
         SessionSnapshot {

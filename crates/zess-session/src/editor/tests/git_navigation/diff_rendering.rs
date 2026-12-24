@@ -263,7 +263,7 @@ fn changing_the_diff_pager_preserves_the_preview_view_and_buffer() {
     let config = fixture.0.join(".git/pager-config.w");
     fs::write(
         &config,
-        "set-view-options! 'git : obj 'diff-pager : obj 'program \"sh\" 'args : list \"-c\" \"printf 'first\\n'; cat\"\n",
+        "configure\n  git\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"-c\" \"printf 'first\\n'; cat\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
@@ -282,7 +282,7 @@ fn changing_the_diff_pager_preserves_the_preview_view_and_buffer() {
     );
     fs::write(
         &config,
-        "set-view-options! 'git : obj 'diff-pager : obj 'program \"sh\" 'args : list \"-c\" \"printf 'second\\n'; cat\"\n",
+        "configure\n  git\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"-c\" \"printf 'second\\n'; cat\"\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();
@@ -316,7 +316,7 @@ fn historical_diffs_use_the_configured_pager_and_file_headers() {
     let config = fixture.0.join(".git/pager-config.w");
     fs::write(
         &config,
-        "set-view-options! 'git-commit-files : obj 'diff-file-header #t 'diff-pager : obj 'program \"sh\" 'args : list \"-c\" \"printf 'historical\\n'; cat\"\n",
+        "configure\n  git-commit-files\n    diff-file-header #t\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"-c\" \"printf 'historical\\n'; cat\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -374,7 +374,7 @@ fn a_compact_diff_without_context_keeps_navigation_and_partial_staging() {
     fs::write(
         &config,
         format!(
-            "set-view-options! 'git : obj 'diff-pager : obj 'program \"sh\" 'args : list \"{}\"\n",
+            "configure\n  git\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"{}\"\n",
             script.display()
         ),
     )
@@ -467,7 +467,7 @@ fn staging_a_mapped_change_updates_only_its_source_file() {
     fs::write(
         &config,
         format!(
-            "set-view-options! 'git : obj 'diff-pager : obj 'program \"sh\" 'args : list \"{}\"\n",
+            "configure\n  git\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"{}\"\n",
             script.display()
         ),
     )
@@ -707,7 +707,7 @@ fn separate_display_segments_stage_only_their_original_change_block() {
     fs::write(
         &config,
         format!(
-            "set-view-options! 'git : obj 'diff-pager : obj 'program \"sh\" 'args : list \"{}\"\n",
+            "configure\n  git\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"{}\"\n",
             script.display()
         ),
     )
@@ -773,7 +773,7 @@ fn an_unresolved_reference_inside_a_range_rejects_the_entire_index_update() {
     fs::write(
         &config,
         format!(
-            "set-view-options! 'git : obj 'diff-pager : obj 'program \"sh\" 'args : list \"{}\"\n",
+            "configure\n  git\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"{}\"\n",
             script.display()
         ),
     )
@@ -855,7 +855,7 @@ fn unresolved_rendered_references_cannot_stage_the_previous_selection() {
     fs::write(
         &config,
         format!(
-            "set-view-options! 'git : obj 'diff-pager : obj 'program \"sh\" 'args : list \"{}\"\n",
+            "configure\n  git\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"{}\"\n",
             script.display()
         ),
     )
@@ -1201,11 +1201,7 @@ fn file_headers_keep_multifile_changes_and_source_navigation_mapped() {
     );
     git(&fixture, &["config", "pager.diff", "false"]);
     let config = fixture.0.join(".git/pager-config.w");
-    fs::write(
-        &config,
-        "set-view-options! 'git : obj 'diff-file-header #t\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  git\n    diff-file-header #t\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
@@ -1309,7 +1305,7 @@ fn changing_pager_arguments_and_file_headers_preserves_the_mapped_selection() {
     fs::write(
         &config,
         format!(
-            "set-view-options! 'git : obj 'diff-pager : obj 'program \"sh\" 'args : list \"{}\" \"initial\"\n",
+            "configure\n  git\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"{}\" \"initial\"\n",
             script.display()
         ),
     )
@@ -1333,7 +1329,7 @@ fn changing_pager_arguments_and_file_headers_preserves_the_mapped_selection() {
     fs::write(
         &config,
         format!(
-            "set-view-options! 'git : obj 'diff-file-header #t 'diff-pager : obj 'program \"sh\" 'args : list \"{}\" \"changed\"\n",
+            "configure\n  git\n    diff-file-header #t\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"{}\" \"changed\"\n",
             script.display()
         ),
     )
@@ -1403,7 +1399,7 @@ fn a_mapped_change_block_can_be_unstaged_without_the_next_block() {
     fs::write(
         &config,
         format!(
-            "set-view-options! 'git : obj 'diff-file-header #t 'diff-pager : obj 'program \"sh\" 'args : list \"{}\"\n",
+            "configure\n  git\n    diff-file-header #t\n    diff-pager\n      options\n        program \"sh\"\n        args : array \"{}\"\n",
             script.display()
         ),
     )

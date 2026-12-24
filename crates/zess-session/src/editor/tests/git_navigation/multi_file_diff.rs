@@ -331,11 +331,7 @@ fn directory_navigation_keeps_the_old_group_until_the_latest_directory_is_ready(
     fs::create_dir(fixture.0.join("other")).unwrap();
     fs::write(fixture.0.join("other/other.txt"), "other directory\n").unwrap();
     let config = fixture.0.join(".git/debounce.w");
-    fs::write(
-        &config,
-        "set-editor-options! : obj 'preview-debounce-ms 0\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  editor\n    preview-debounce-ms 0\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     let source = read_directory(&mut session);
     input_command(&mut session, "q");
@@ -348,7 +344,7 @@ fn directory_navigation_keeps_the_old_group_until_the_latest_directory_is_ready(
     let previous = diff.raw.clone();
     fs::write(
         &config,
-        "set-editor-options! : obj 'preview-debounce-ms 60000\n",
+        "configure\n  editor\n    preview-debounce-ms 60000\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();
@@ -549,11 +545,7 @@ fn a_pending_directory_group_keeps_its_old_contents_readonly_until_publication()
     fs::create_dir(fixture.0.join("other")).unwrap();
     fs::write(fixture.0.join("other/other.txt"), "other directory\n").unwrap();
     let config = fixture.0.join(".git/debounce.w");
-    fs::write(
-        &config,
-        "set-editor-options! : obj 'preview-debounce-ms 0\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  editor\n    preview-debounce-ms 0\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     let source = read_directory(&mut session);
     let preview = session.client_state.focus;
@@ -562,7 +554,7 @@ fn a_pending_directory_group_keeps_its_old_contents_readonly_until_publication()
     assert_eq!(session.client_state.focus, source);
     fs::write(
         &config,
-        "set-editor-options! : obj 'preview-debounce-ms 60000\n",
+        "configure\n  editor\n    preview-debounce-ms 60000\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();

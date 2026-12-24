@@ -47,18 +47,10 @@ fn reading_a_refreshed_diff_focuses_the_preview_when_it_is_published() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "The navigation sequence records both preview members before moving and checks their identities, contents, and eventual replacement together."
-)]
 fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
     let fixture = nested_changes();
     let config = fixture.0.join(".git/preview-config.w");
-    fs::write(
-        &config,
-        "set-editor-options! : obj 'preview-debounce-ms 0\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  editor\n    preview-debounce-ms 0\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
@@ -71,7 +63,7 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
         .request(
             source,
             HostRequest::ConfigureView {
-                options: json!({"git-view":"flat"}),
+                options: json!({"file-layout":"flat"}),
             },
         )
         .unwrap();
@@ -110,7 +102,7 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
         .collect::<Vec<_>>();
     fs::write(
         &config,
-        "set-editor-options! : obj 'preview-debounce-ms 60000\n",
+        "configure\n  editor\n    preview-debounce-ms 60000\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();

@@ -186,6 +186,15 @@ impl Subscription {
         runtime.view_options_with_overrides(self.source.kind.as_str(), Some(&self.options))
     }
 
+    fn configure_view(&mut self, runtime: &ScriptRuntime, fields: Value) -> Result<Value> {
+        Session::configure_view(
+            runtime,
+            Some(self.source.kind.as_str()),
+            &mut self.options,
+            fields,
+        )
+    }
+
     fn reconcile_output_selection(&mut self, input: &PluginInput, output: &mut PluginOutput) {
         let waiting_for_rows = output.workspace_files.is_none()
             && output
@@ -836,16 +845,8 @@ impl Session {
                     page.wake_at =
                         Some(Instant::now() + Duration::from_millis(after_ms.clamp(10, 60_000)));
                 }
-                HostRequest::ConfigureView { ref options } => {
-                    runtime
-                        .validate_view_options_value(Some(page.source.kind.as_str()), options)?;
-                    let change = options.as_object().unwrap();
-                    input
-                        .options
-                        .as_object_mut()
-                        .unwrap()
-                        .extend(change.clone());
-                    page.options.extend(change.clone());
+                HostRequest::ConfigureView { options } => {
+                    input.options = page.configure_view(runtime, options)?;
                 }
                 _ => requests.push(request),
             }
@@ -1201,32 +1202,29 @@ impl Session {
             request => {
                 let generation = page.input.generation;
                 let document_scoped = page.text_source.is_some();
-                let (requests, document, metadata) = if let HostRequest::ConfigureView { options } =
-                    request
-                {
-                    let runtime = self
-                        .scripts
-                        .as_ref()
-                        .context("plugin runtime unavailable")?;
-                    runtime
-                        .validate_view_options_value(Some(page.source.kind.as_str()), &options)?;
-                    let page = self
-                        .client_state
-                        .resources
-                        .active
-                        .get_mut(&subscription_id)
-                        .unwrap();
-                    page.options.extend(options.as_object().unwrap().clone());
-                    let metadata = page.metadata(runtime, page.effective_options(runtime));
-                    (Vec::new(), None, Some(metadata))
-                } else {
-                    match self.page_document_request(request)? {
-                        documents::PageEffect::Request(request) => (vec![request], None, None),
-                        documents::PageEffect::Document(document) => {
-                            (Vec::new(), Some(document), None)
+                let (requests, document, metadata) =
+                    if let HostRequest::ConfigureView { options } = request {
+                        let runtime = self
+                            .scripts
+                            .as_ref()
+                            .context("plugin runtime unavailable")?;
+                        let page = self
+                            .client_state
+                            .resources
+                            .active
+                            .get_mut(&subscription_id)
+                            .unwrap();
+                        let effective = page.configure_view(runtime, options)?;
+                        let metadata = page.metadata(runtime, effective);
+                        (Vec::new(), None, Some(metadata))
+                    } else {
+                        match self.page_document_request(request)? {
+                            documents::PageEffect::Request(request) => (vec![request], None, None),
+                            documents::PageEffect::Document(document) => {
+                                (Vec::new(), Some(document), None)
+                            }
                         }
-                    }
-                };
+                    };
                 let page = self
                     .client_state
                     .resources

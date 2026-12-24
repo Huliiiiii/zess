@@ -310,7 +310,7 @@ fn configuration_reload_refuses_to_discard_live_or_retained_script_drafts() {
     }));
     fs::write(
         &config,
-        format!("{DRAFT_PLUGIN}\nset-editor-options! : obj 'mouse #f\n"),
+        format!("{DRAFT_PLUGIN}\nconfigure\n  editor\n    mouse #f\n"),
     )
     .unwrap();
     assert!(matches!(
@@ -344,7 +344,7 @@ fn removing_a_buffer_plugin_requires_closing_its_live_and_retained_pages() {
     }
     session.handle_resource(ResourceRequest::Release { subscription_id: 2 });
     let buffer_id = session.snapshot().workspace.current.unwrap();
-    fs::write(&config, "set-editor-options! : obj 'mouse #f\n").unwrap();
+    fs::write(&config, "configure\n  editor\n    mouse #f\n").unwrap();
     for sequence in [1, 2] {
         let outcome = if sequence == 1 {
             invoke(&mut session, 1, &input, "config-reload")
@@ -394,7 +394,7 @@ fn reload_reports_page_initialization_failure_after_installing_the_configuration
 
     fs::write(
         &config,
-        "set-editor-options! : obj 'mouse #f\nregister-buffer \"draft\"\n  lambda : input\n    error \"draft initialization failed\"\n",
+        "configure\n  editor\n    mouse #f\nregister-buffer \"draft\"\n  lambda : input\n    error \"draft initialization failed\"\n",
     )
     .unwrap();
     let Some(CommandOutcome::Failed { error }) = invoke(&mut session, 1, &input, "config-reload")
@@ -682,7 +682,7 @@ fn native_file_drafts_survive_reload_and_prevent_changing_their_backend() {
     fs::write(
         &config,
         format!(
-            "{}\nset-editor-options! : obj 'mouse #f\n",
+            "{}\nconfigure\n  editor\n    mouse #f\n",
             DRAFT_PLUGIN.replace("\"draft\"", "\"files\"")
         ),
     )
@@ -691,7 +691,7 @@ fn native_file_drafts_survive_reload_and_prevent_changing_their_backend() {
     assert!(format!("{error:#}").contains("save or undo pending files buffer changes"));
     assert!(session.snapshot().editor_options.mouse);
 
-    fs::write(&config, "set-editor-options! : obj 'mouse #f\n").unwrap();
+    fs::write(&config, "configure\n  editor\n    mouse #f\n").unwrap();
     session.command("config-reload").unwrap();
     assert!(!session.snapshot().editor_options.mouse);
     let updates = subscribe(&mut session, 2, 1, "files", input.clone());
@@ -750,7 +750,7 @@ fn outlining_keeps_the_filter_and_selection_across_configuration_reload() {
         input: input.clone(),
     });
     session.take_resource_updates();
-    fs::write(&config, "set-editor-options! : obj 'mouse #f\n").unwrap();
+    fs::write(&config, "configure\n  editor\n    mouse #f\n").unwrap();
     assert!(matches!(
         invoke(&mut session, 1, &input, "config-reload"),
         Some(CommandOutcome::Message { message }) if message == "user plugins reloaded"

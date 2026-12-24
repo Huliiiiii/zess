@@ -230,11 +230,13 @@ impl<C: Clipboard> ClientSession<C> {
                 active.stream.attached();
                 ui.notice = active.stream.take_attach_notice().map(SessionStatus::from);
                 if ui.notice.is_none()
-                    && screen.focus.is_remote()
                     && let Some(error) =
                         zess_text::HelixSyntaxProvider::shared().configuration_error()
                 {
-                    ui.show_error(ErrorReport::capture(error));
+                    let report = ErrorReport::capture(error);
+                    if !state.status.errors.contains(&report) {
+                        ui.show_error(report);
+                    }
                 }
                 self.commands.query_outstanding(
                     active,

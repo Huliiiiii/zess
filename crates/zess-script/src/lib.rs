@@ -28,6 +28,7 @@ pub use zess_plugin::{
     BufferKindId, IdentityRegistry, KeyResolution, KeyScopeId, KeyState, ModeId, ModeRegistration,
 };
 use zess_ui::TextStyle;
+use zess_wisp::modules::{STANDARD_MODULES, module_paths};
 
 mod bridge;
 mod compiler;
@@ -36,28 +37,6 @@ mod sources;
 
 #[cfg(test)]
 mod tests;
-
-const STANDARD_MODULES: [(&str, &str); 7] = [
-    (
-        "zess/buffer",
-        include_str!("../../../plugins/zess/buffer.w"),
-    ),
-    ("zess/keys", include_str!("../../../plugins/zess/keys.w")),
-    ("zess/state", include_str!("../../../plugins/zess/state.w")),
-    ("zess/ui", include_str!("../../../plugins/zess/ui.w")),
-    (
-        "zess/config",
-        include_str!("../../../plugins/zess/config.w"),
-    ),
-    (
-        "zess/status-layout",
-        include_str!("../../../plugins/zess/status-layout.w"),
-    ),
-    (
-        "zess/status",
-        include_str!("../../../plugins/zess/status.w"),
-    ),
-];
 
 #[derive(Clone)]
 struct Handler {
@@ -113,6 +92,8 @@ struct ScriptState {
 
 struct ScriptRegistry {
     plugins: Registry<Handler>,
+    configuration_open: bool,
+    configured_theme: Option<String>,
     theme_overrides: BTreeMap<String, BTreeMap<String, TextStyle>>,
     builtin_statuslines: BTreeSet<String>,
     builtin_statusline_components: BTreeSet<String>,
@@ -162,6 +143,8 @@ impl ScriptRuntime {
         bridge::register(&mut engine);
         let registry = Rc::new(RefCell::new(ScriptRegistry {
             plugins: Registry::with_identities(identities),
+            configuration_open: true,
+            configured_theme: None,
             theme_overrides: BTreeMap::new(),
             builtin_statuslines: BTreeSet::new(),
             builtin_statusline_components: BTreeSet::new(),
@@ -195,6 +178,7 @@ impl ScriptRuntime {
         let result = compiler::compile_and_run(
             &mut runtime.engine,
             r#"(require "zess/buffer")
+                   (require "zess/config")
                    (require (prefix-in standard: "zess/status"))
                    (%register-builtin-statusline "default" standard:default-statusline)"#
                 .to_owned(),
@@ -216,7 +200,6 @@ impl ScriptRuntime {
                 include_str!("../../../plugins/defaults.w"),
                 r##"(require "zess/keys")
                    (require "zess/status")
-                   (require "zess/config")
                    (require "#%private/zess/defaults")"##,
             ),
             (
@@ -265,42 +248,13 @@ impl ScriptRuntime {
     /// Modules can be imported as `(require "helpers/path")`.
     /// Symlinks are not followed while preloading.
     pub fn preload_modules(&mut self, directory: &Path) -> Result<()> {
-        self.preload_directory(directory, directory)
-    }
-
-    fn preload_directory(&mut self, root: &Path, directory: &Path) -> Result<()> {
-        let mut entries = self
-            .filesystem
-            .read_dir(directory)
-            .with_context(|| format!("read module directory {}", directory.display()))?;
-
-        entries.sort_by_key(zess_platform::DirectoryEntry::file_name);
-
-        for entry in entries {
-            let file_type = entry.file_type()?;
-            let path = entry.path();
-
-            if file_type.is_dir() {
-                self.preload_directory(root, &path)?;
-            } else if file_type.is_file()
-                && path.extension().is_some_and(|extension| {
-                    extension == "wisp" || extension == "w" || extension == "scm"
-                })
-            {
-                let name = path
-                    .strip_prefix(root)?
-                    .with_extension("")
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let source = self
-                    .filesystem
-                    .read_to_string(&path)
-                    .with_context(|| format!("read module {}", path.display()))?;
-
-                self.register_module_source(&name, &source, &path)?;
-            }
+        for (name, path) in module_paths(self.filesystem.as_ref(), directory)? {
+            let source = self
+                .filesystem
+                .read_to_string(&path)
+                .with_context(|| format!("read module {}", path.display()))?;
+            self.register_module_source(&name, &source, &path)?;
         }
-
         Ok(())
     }
 
@@ -699,6 +653,10 @@ impl ScriptRuntime {
         self.registry.borrow().plugins.editor_options
     }
 
+    pub fn configured_theme(&self) -> Option<String> {
+        self.registry.borrow().configured_theme.clone()
+    }
+
     pub fn theme_overrides(&self) -> Ref<'_, BTreeMap<String, BTreeMap<String, TextStyle>>> {
         Ref::map(self.registry.borrow(), |registry| &registry.theme_overrides)
     }
@@ -720,6 +678,16 @@ impl ScriptRuntime {
             .borrow()
             .plugins
             .view_options_with_overrides(kind, overrides)
+    }
+
+    /// Validate declarations before publishing them and close the configuration
+    /// phase so an event handler cannot change settings after validation.
+    pub fn finish_configuration(&mut self) -> Result<()> {
+        self.validate_bindings()?;
+        self.validate_view_options()?;
+        self.validate_statusline_layouts()?;
+        self.registry.borrow_mut().configuration_open = false;
+        Ok(())
     }
 
     pub fn validate_view_options(&self) -> Result<()> {
@@ -822,7 +790,7 @@ impl ScriptRuntime {
         use_commands(self.registry.borrow().plugins.catalog())
     }
 
-    pub fn binding_catalog(&self) -> zess_plugin::BindingCatalog {
+    pub fn configuration(&self) -> zess_plugin::Configuration {
         let registry = self.registry.borrow();
         let mut catalog = registry.plugins.binding_catalog();
         catalog.status = zess_plugin::StatusConfig {
@@ -846,7 +814,13 @@ impl ScriptRuntime {
             builtin_components: registry.builtin_statusline_components.clone(),
             view_options: registry.plugins.all_view_options(),
         };
-        catalog
+        zess_plugin::Configuration {
+            editor: registry.plugins.editor_options,
+            on_client_exit: registry.plugins.on_client_exit,
+            theme: registry.configured_theme.clone(),
+            theme_overrides: registry.theme_overrides.clone(),
+            bindings: catalog,
+        }
     }
 
     pub fn binding_revision(&self) -> u64 {

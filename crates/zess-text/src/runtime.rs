@@ -255,7 +255,7 @@ fn native_fetch(
         || default_directory_with_platform(platform, filesystem),
         |path| absolute(path, platform),
     )?;
-    let grammars = load_user_config(platform, filesystem, |config| {
+    let grammars = load_user_config(platform, filesystem, None, |config| {
         grammar_configs(config, &directory, names)
     })?;
     let directory = initialize_with_platform(Some(&directory), platform, filesystem)?;
@@ -293,7 +293,7 @@ fn native_build(
         || default_directory_with_platform(platform, filesystem),
         |path| absolute(path, platform),
     )?;
-    let grammars = load_user_config(platform, filesystem, |config| {
+    let grammars = load_user_config(platform, filesystem, None, |config| {
         grammar_configs(config, &directory, names)
     })?;
     let directory = initialize_with_platform(Some(&directory), platform, filesystem)?;

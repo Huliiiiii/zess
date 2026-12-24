@@ -11,7 +11,7 @@ use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
 use zess_protocol::ConnectionError;
 use zess_remote::{SshTarget, StopTarget};
 use zess_session::Session;
-use zess_text::runtime::NativeGrammarToolchain;
+use zess_text::{HelixSyntaxProvider, runtime::NativeGrammarToolchain};
 
 use crate::cli::{Command, EditorArgs, GrammarAction, Mode, SSH_USAGE, SshCommand};
 use crate::server::{DaemonStartup, STARTUP_NOTIFY_ARG, SessionTarget};
@@ -583,7 +583,7 @@ fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         (None, Some(path)) => path,
         (None, None) => manager.endpoint_for_workspace(&workspace)?,
     };
-    let config = config.or_else(|| default_config(&filesystem, &host));
+    let config = local_config(config, &mode)?;
     if mode == Mode::Server {
         return serve_editor(
             workspace,
@@ -640,11 +640,22 @@ fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
     )
 }
 
+fn local_config(config: Option<PathBuf>, mode: &Mode) -> Result<Option<PathBuf>> {
+    let Some(path) = config else {
+        return Ok(default_config(&NativeFileSystem, &NativePlatform));
+    };
+    let path = NativePlatform.absolute_path(&path)?;
+    if matches!(mode, Mode::Edit | Mode::Attach | Mode::Manager) {
+        HelixSyntaxProvider::initialize_shared(&path)?;
+    }
+    Ok(Some(path))
+}
+
 fn default_config(filesystem: &dyn FileSystem, host: &dyn Platform) -> Option<PathBuf> {
-    let directory = host.user_dirs().ok()?.zess_config_dir();
-    ["init.w", "init.wisp"]
+    host.user_dirs()
+        .ok()?
+        .zess_init_files()
         .into_iter()
-        .map(|name| directory.join(name))
         .find(|path| {
             filesystem
                 .metadata(path)
@@ -715,7 +726,7 @@ fn run_args(initial: Vec<String>, startup: &mut Option<File>) -> Result<()> {
                 Some(path) => path,
                 None => NativePlatform.current_dir()?,
             };
-            let config = config.or_else(|| default_config(&NativeFileSystem, &NativePlatform));
+            let config = local_config(config, &Mode::Manager)?;
             session_manager::run(server::SessionManager::native(), &workspace, config)
         }
         Command::Editor(args) => run_editor(args, startup),

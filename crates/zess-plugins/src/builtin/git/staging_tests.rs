@@ -186,7 +186,7 @@ fn the_sidebar_preserves_file_identity_across_layouts_and_reveals_selected_files
     let tree = git.update(&input).unwrap();
     assert!(tree.git_worktree.is_none());
     assert!(tree.requests.iter().any(|request| matches!(request,
-        HostRequest::ConfigureView { options } if options["git-view"] == "tree"
+        HostRequest::ConfigureView { options } if options["file-layout"] == "tree"
     )));
     assert_eq!(tree.selection.unwrap().primary, input.selection.primary);
     let tree = tree.display.unwrap();
@@ -205,7 +205,7 @@ fn the_sidebar_preserves_file_identity_across_layouts_and_reveals_selected_files
         ]
     );
 
-    input.options = json!({"git-view": "tree"});
+    input.options = json!({"file-layout": "tree"});
     input.event = "left".into();
     input.selection = git.update(&input).unwrap().selection.unwrap();
     assert_eq!(input.selection.primary.as_deref(), Some("directory:src"));
@@ -230,12 +230,12 @@ fn the_sidebar_preserves_file_identity_across_layouts_and_reveals_selected_files
     input.event = "toggle-layout".into();
     let toggled = git.update(&input).unwrap();
     assert!(toggled.requests.iter().any(|request| matches!(request,
-        HostRequest::ConfigureView { options } if options["git-view"] == "flat"
+        HostRequest::ConfigureView { options } if options["file-layout"] == "flat"
     )));
     assert_eq!(toggled.selection.unwrap().primary, input.selection.primary);
     assert_eq!(toggled.display.unwrap().rows, flat.rows);
 
-    input.options = json!({"git-view": "flat"});
+    input.options = json!({"file-layout": "flat"});
     input.event = "render".into();
     assert_eq!(git.update(&input).unwrap().display.unwrap().rows, flat.rows);
 }

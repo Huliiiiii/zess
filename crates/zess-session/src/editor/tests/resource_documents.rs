@@ -77,6 +77,45 @@ fn split_pages_recover_their_own_views_of_the_same_buffer() {
 }
 
 #[test]
+fn a_page_publishes_the_same_nested_view_settings_after_reattach() {
+    let root = Fixture::new();
+    let config = root.write(
+        "init.w",
+        "configure\n  files\n    details : options (width 30)\n",
+    );
+    let mut session = Session::new(root.0.clone(), &[], Some(config)).unwrap();
+    let page = PageId {
+        context_epoch: 5,
+        sequence: 1,
+    };
+    subscribe_files(&mut session, 1, page, None);
+    for details in [json!(false), json!({"title": "after"})] {
+        session
+            .page_request(
+                1,
+                &zess_protocol::resource::PageCommandInput::default(),
+                HostRequest::ConfigureView {
+                    options: json!({"details": details}),
+                },
+            )
+            .unwrap();
+    }
+    let published = session
+        .take_resource_updates()
+        .into_iter()
+        .filter_map(|update| update.metadata)
+        .next_back()
+        .unwrap();
+    session.detach_resources(None, |_| false);
+    let restored = subscribe_files(&mut session, 2, page, None);
+    assert_eq!(
+        published.options["details"],
+        json!({"width": 30, "title": "after"})
+    );
+    assert_eq!(restored.options["details"], published.options["details"]);
+}
+
+#[test]
 fn replayed_splits_share_a_buffer_and_clone_the_requested_parent_view() {
     let root = Fixture::new();
     let mut session = root.session(&[]);

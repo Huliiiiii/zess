@@ -20,14 +20,66 @@ zess session restart --session SESSION_ID
 
 `restart` 和 `stop` 分别作用于仍在运行的会话；不要先 stop 再用同一 ID restart。restart 后会产生新的 Session ID，请重新 list 再选择会话。`session list` 显示会话 ID、进程、连接与修改状态及 workspace；`list`、`new` 和 `stop` 支持 `--json`。`new [NAME]` 创建独立会话；名称已存在或未命名的 workspace 会话已存在时会报错。同一 workspace 有多个会话时，启动编辑器会提示选择。stop 在有未保存内容时拒绝停止；`--force` 丢弃这些修改。restart 创建新的空会话，已保存文件保留，原会话的未保存内容、布局和撤销历史不会保留。远程会话也支持 `session restart --ssh HOST --session SESSION_ID`。Linux 上等待服务端进程退出依赖 Linux 5.3 或更新版本的 `pidfd_open` 支持。
 
-## 退出与会话保留
+## 配置文件
 
-将以下内容写入 Wisp 配置文件。默认依次查找配置目录下的 `zess/init.w`、`zess/init.wisp`；也可用 `--config FILE` 指定文件。Windows 通常使用 `%APPDATA%\zess\init.w`，Linux 使用 `$XDG_CONFIG_HOME/zess/init.w`（未设置时为 `~/.config/zess/init.w`）。远程连接时配置文件位于远端。
+普通配置写在 `init.w`。Linux 默认使用 `$XDG_CONFIG_HOME/zess`（未设置时为 `~/.config/zess`），Windows 通常使用 `%APPDATA%\zess`。Zess 在配置目录中依次查找 `init.w`、`init.wisp`，也可用 `--config FILE` 指定启动文件。本地启动时，这个文件为当前客户端和新建的本地会话提供语言配置。连接已有会话不会改写该会话的语言设置，客户端仍按本地启动文件加载语言配置。新客户端需要使用同一份自定义配置时，也要传入 `--config FILE`。SSH 的 `--config` 指向远端文件，仅在创建远端会话时使用，客户端仍读取本地启动文件。
 
-客户端关闭最后一个未修改的无名草稿时退出，服务端默认在没有其他活动客户端和未保存内容时停止。通过 `set-session-options!` 设置客户端正常退出后的会话策略：
+在 `configure` 块内按类别和目标声明设置。字段名直接写名称，字段值是表达式。同一个文件可以有多个 `configure` 块，声明按顺序逐字段合并。嵌套对象递归合并，未声明的字段保留原值。标量和数组由后续声明整体覆盖。`options` 构造嵌套对象。
 
 ```wisp
-set-session-options! : obj 'on-client-exit 'stop-if-unused
+configure
+  editor
+    theme "zed-one-dark"
+    scroll-lines 5
+  git-sidebar
+    file-layout "tree"
+  keys global (normal select)
+    ("space" "g" "g") "git.sidebar"
+  statusline files
+    left '(mode " " title)
+```
+
+`git` 和 `git-commit-files` 默认使用树形文件布局。上面的设置单独调整 `git-sidebar`。多个视图共用一组设置时，可将它们写在一起，例如 `(git git-commit-files)`。动态目标可用 `,kinds` 引用表达式的值。
+
+键位按作用域、模式和按键序列合并，值为 `#f` 时解除该绑定。其余布尔字段中的 `#f` 表示关闭。状态栏按 `left`、`center`、`right` 分别设置，空列表 `'()` 清空指定区域。
+
+`aliases` 以别名为键、命令名为值。`mode-labels` 和 `status-formats` 分别设置模式名称和状态文本模板。`theme zed-one-dark diff.added` 可单独指定该角色的 `fg` 或 `bg`。
+
+启动文件可以计算普通设置的字段值，也可以在顶层用 `require` 加载模块。模块名不带文件后缀，例如 `require "languages"` 加载配置目录中的 `languages.w`。只有显式 `require` 才会应用模块中的配置，文件可以任意命名。独立模块使用配置语法前，先写 `require "zess/config"`，然后使用同样的 `configure` 块。每次加载时，依赖模块先于导入方初始化，每个模块只初始化一次。扩展可以用 `register-command`、`register-buffer`、`register-event` 注册命令、Buffer 和事件回调。
+
+`configure` 只在加载配置时生效。执行 `:config-reload` 会从内置默认值重新加载启动文件和模块，未再声明的普通设置恢复配置默认值。如果你在当前会话中用 `:theme NAME` 手动选择了主题，重载后仍会显示你选择的主题。配置校验失败时，当前设置保持不变。扩展在运行时可用 `configure-view` 更新当前视图，已安装的全局配置不会随之改变。
+
+### 语言配置
+
+语言、语言服务器和语法配置可以直接写在 `init.w` 中，也可以放在显式加载的模块中。以下示例可放在 `languages.w`，并从 `init.w` 用 `require "languages"` 加载。
+
+```wisp
+require "zess/config"
+
+configure
+  language rust
+    indent
+      options
+        tab-width 2
+        unit "  "
+  language-server rust-analyzer
+    config
+      options
+        check : options (command "clippy")
+```
+
+`language`、`language-server`、`grammar` 和 `use-grammars` 必须写在顶层 `configure` 块内，并使用静态数据，不能依赖执行脚本。可使用 `array` 声明数组，用 `options` 声明嵌套对象。`grammar rust` 的 `source` 接受包含本地 `path` 或远程 `git`、`rev` 和可选 `subpath` 的对象。`use-grammars` 接受一个 `only` 或 `except` 名称数组。
+
+语言设置在加载语言资源时读取。修改后请重新启动使用这些资源的 Zess 进程。`:config-reload` 重载普通设置和扩展，语言设置在重启后生效。语言配置无效时，编辑器报告错误并使用内置语言设置。原有的用户 `languages.toml` 已停止读取。
+
+## 退出与会话保留
+
+客户端关闭最后一个未修改的无名草稿时退出。以下设置控制正常退出后是否保留会话。
+
+```wisp
+configure
+  session
+    on-client-exit "stop-if-unused"
 ```
 
 `on-client-exit` 接受 `keep` 或 `stop-if-unused`，默认 `stop-if-unused`。正常退出的客户端连接释放后，服务端确认没有其他活动客户端且会话没有未保存内容时停止。设置为 `keep` 时，正常退出也保留会话。意外断连和 Ctrl-z 始终保留会话。
@@ -42,7 +94,17 @@ set-session-options! : obj 'on-client-exit 'stop-if-unused
 
 Zess 优先使用 `ZESS_RUNTIME` 指定的目录。未设置时，Zess 使用可执行文件旁的 `runtime` 目录。如果该目录也不存在，Zess 先查找用户缓存中的资源，再查找 Cargo 构建生成的资源。语法资源按需加载，缺失时文件仍可作为纯文本编辑。
 
-使用 `zess --grammar fetch GRAMMAR` 获取其他语法，再用 `zess --grammar build GRAMMAR` 生成动态库并安装查询文件。语法工具使用 `ZESS_RUNTIME`、可执行文件旁的 `runtime` 或用户缓存目录作为安装位置。
+使用 `zess --grammar fetch GRAMMAR` 获取其他语法，再用 `zess --grammar build GRAMMAR` 生成动态库并安装查询文件。语法工具独立于编辑器和插件运行，只从默认启动文件及其 `require` 的模块静态读取 `grammar` 来源和 `use-grammars` 选择，不执行插件或普通设置，也不接受 `--config`。因此语言和语法配置不能依赖运行时计算的值。
+
+在启动文件顶层的 `configure` 块中，可以选择要处理的语法。
+
+```wisp
+configure
+  use-grammars
+    only : array "rust" "wisp"
+```
+
+也可以用 `except` 排除语法。命令显式指定语法名时，指定的语法覆盖 `only` 或 `except` 的选择。语法工具使用 `ZESS_RUNTIME`、可执行文件旁的 `runtime` 或用户缓存目录作为安装位置。SSH 会话的语言配置由远端会话读取，本地客户端的语法资源使用本地主机的配置和资源。
 
 ## 剪贴板
 
@@ -53,10 +115,21 @@ Linux 终端普通复制通过 OSC 52 交给终端，需终端支持并允许该
 ## Git diff pager
 
 ```wisp
-set-view-options! 'git : obj 'diff-pager : obj 'program "delta" 'args : list "--paging=never"
+configure
+  (git git-commit-files)
+    diff-pager
+      options
+        program "delta"
+        args : array "--paging=never"
+  git
+    diff-pager
+      options
+        args : array "--paging=never" "--file-style=omit"
 ```
 
-`diff-pager` 是包含非空 `program` 字符串和可选 `args` 字符串数组的对象；省略 `args` 时使用空数组。对历史提交文件视图可同样配置 `git-commit-files`。程序直接以参数数组启动；旧的 shell 命令字符串不再接受。未设置时 Zess 不启动 pager，也不读取 `GIT_PAGER`、`pager.diff`、`core.pager` 或 `PAGER` 来选择 pager。
+两个视图都会使用 `delta`。第二次声明只替换 `git` 的参数数组，`git-commit-files` 仍使用第一组参数。
+
+`diff-pager` 是包含非空 `program` 字符串和可选 `args` 字符串数组的对象。`args` 默认为空数组。后续声明省略 `args` 会保留已有参数，写 `args : array` 可以清空参数。对历史提交文件视图可同样配置 `git-commit-files`。程序直接以参数数组启动；旧的 shell 命令字符串不再接受。未设置时 Zess 不启动 pager，也不读取 `GIT_PAGER`、`pager.diff`、`core.pager` 或 `PAGER` 来选择 pager。
 
 示例要求 `delta` 已安装在会话所在主机，且位于启动 daemon 时的 PATH。Zess 在会话所在主机的仓库目录启动该程序，将 diff 写入其标准输入，并解析标准输出中的 UTF-8 和 ANSI 样式后展示。示例中的 `--paging=never` 让 delta 直接输出，而不等待交互式翻页。源码跳转和 hunk 导航依赖可靠的行映射；渲染程序提供的映射不足时，不能假定展示行对应源码。程序启动失败、返回非零状态或输出非 UTF-8 时，渲染报告错误。
 

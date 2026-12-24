@@ -809,10 +809,7 @@ fn ssh_opens_relative_files_in_the_selected_session() -> Result<()> {
     let workspace = fixture.directory.path().join("项目 workspace");
     std::fs::create_dir(&workspace)?;
     let config = workspace.join("init.w");
-    std::fs::write(
-        &config,
-        "set-session-options! : obj 'on-client-exit 'keep\n",
-    )?;
+    std::fs::write(&config, "configure\n  session\n    on-client-exit 'keep\n")?;
     let existing = fixture.json(&[
         "new",
         "team/review",
@@ -873,10 +870,7 @@ fn ssh_creates_and_attaches_to_a_named_session() -> Result<()> {
     let text = "NAMED_SESSION_CONTENT";
     std::fs::write(workspace.join(path), text)?;
     let config = workspace.join("init.w");
-    std::fs::write(
-        &config,
-        "set-session-options! : obj 'on-client-exit 'keep\n",
-    )?;
+    std::fs::write(&config, "configure\n  session\n    on-client-exit 'keep\n")?;
     fixture.sessions.push(name.to_owned());
 
     let mut command = Command::new(&fixture.binary);
@@ -977,10 +971,7 @@ fn git_clients_can_edit_over_ssh_with_a_different_installed_build() -> Result<()
     let file = workspace.join("notes.txt");
     std::fs::write(&file, "base\n")?;
     let config = workspace.join("init.w");
-    std::fs::write(
-        &config,
-        "set-session-options! : obj 'on-client-exit 'keep\n",
-    )?;
+    std::fs::write(&config, "configure\n  session\n    on-client-exit 'keep\n")?;
     let info = fixture.json(&[
         "new",
         "--remote-workspace",
@@ -1074,10 +1065,7 @@ fn remote_sessions_keep_edits_and_undo_across_terminal_detachment() -> Result<()
     let file = workspace.join("笔记 空格.txt");
     let config = workspace.join("init.w");
     std::fs::write(&file, "base\n")?;
-    std::fs::write(
-        &config,
-        "set-session-options! : obj 'on-client-exit 'keep\n",
-    )?;
+    std::fs::write(&config, "configure\n  session\n    on-client-exit 'keep\n")?;
     let info = fixture.json(&[
         "new",
         "remote-undo",

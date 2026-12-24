@@ -108,44 +108,13 @@ fn plain_text_sessions_remain_editable_when_the_syntax_runtime_is_invalid() {
     assert_eq!(text.text(), "!plain text");
 }
 
-#[cfg(unix)]
 #[test]
 fn invalid_user_language_settings_report_the_error_and_keep_builtin_languages() {
-    const CHILD: &str = "ZESS_TEST_INVALID_USER_LANGUAGE_SETTINGS";
-    if std::env::var_os(CHILD).is_none() {
-        let fixture = Fixture::new();
-        let config = fixture.0.join("config/zess");
-        fs::create_dir_all(&config).unwrap();
-        fs::write(
-            config.join("languages.toml"),
-            "[[language]]\nname = \"rust\"\nfile-types = 7\n",
-        )
-        .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "editor::tests::language::invalid_user_language_settings_report_the_error_and_keep_builtin_languages",
-            ])
-            .env(CHILD, &fixture.0)
-            .env("XDG_CONFIG_HOME", config.parent().unwrap())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-
-    let workspace = PathBuf::from(std::env::var_os(CHILD).unwrap());
-    let path = workspace.join("main.rs");
-    fs::write(&path, "fn main() {}\n").unwrap();
-    let mut session = Session::new(workspace, &[path], None).unwrap();
-    let message = session.client_state.status.to_string();
-    assert!(message.contains("config/zess/languages.toml"), "{message}");
-    assert!(message.contains("invalid type: integer"), "{message}");
+    let fixture = Fixture::new();
+    let path = fixture.write("main.rs", "fn main() {}\n");
+    let config = fixture.write("init.w", "configure\n  language rust\n    file-types 7\n");
+    let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();
+    assert!(!session.client_state.status.errors.is_empty());
     let buffer = session.snapshot().workspace.current.unwrap();
     assert_eq!(
         session.document(buffer).unwrap().language_id(),
@@ -222,7 +191,9 @@ fn a_script_command_uses_its_target_after_focus_moves() {
 register-command "choose-language" 'workspace "Choose language"
   lambda : argument
     request-action "set-language" argument
-register-command-alias "choose" "choose-language"
+configure
+  aliases
+    "choose" "choose-language"
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();

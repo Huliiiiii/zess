@@ -308,15 +308,11 @@ fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
     let scripts = Fixture::new();
     let (fixture, _) = repository();
     for (read, custom) in [("Enter", false), ("o", true)] {
-        let mut session = fixture.session(&[]);
-        if custom {
-            session
-                .scripts
-                .as_mut()
-                .unwrap()
-                .load(&scripts.write("custom-key.w", "map-modal \"git\" \"o\" \"git.open\"\nmap-key \"git-diff\" \"normal\" \"q\" \"preview.return\""))
-                .unwrap();
-        }
+        let config = custom.then(|| scripts.write(
+            "custom-key.w",
+            "configure\n  keys git (normal select)\n    \"o\" \"git.open\"\n  keys git-diff normal\n    \"q\" \"preview.return\"",
+        ));
+        let mut session = Session::new(fixture.0.clone(), &[], config).unwrap();
         session.command("git").unwrap();
         settle(&mut session);
         let source = session.client_state.focus;
@@ -372,16 +368,11 @@ fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
 fn enter_can_be_rebound_to_an_edit_layer_that_stays_open_after_write() {
     let scripts = Fixture::new();
     let (fixture, path) = repository();
-    let mut session = fixture.session(&[]);
-    session
-        .scripts
-        .as_mut()
-        .unwrap()
-        .load(&scripts.write(
-            "custom-key.w",
-            "map-modal \"git\" \"Enter\" \"git.edit-layer\"",
-        ))
-        .unwrap();
+    let config = scripts.write(
+        "custom-key.w",
+        "configure\n  keys git (normal select)\n    \"Enter\" \"git.edit-layer\"",
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("git").unwrap();
     settle(&mut session);
     let source = session.client_state.focus;
@@ -1102,14 +1093,17 @@ require "zess/status"
 define : custom-statusline context
   statusline "CUSTOM STATUS" "" ""
 register-statusline "custom" custom-statusline
-set-view-options! "git" : obj 'header-style "keyword"
 register-command "customize-git" 'workspace
   lambda : argument
     configure-view : obj 'key-scope "user/git" 'statusline "custom"
 register-command "custom-key" 'workspace
   lambda : argument
     request-message "USER KEY"
-map-modal "user/git" "z" "custom-key"
+configure
+  git
+    header-style "keyword"
+  keys user/git (normal select)
+    "z" "custom-key"
 "#,
     )
     .unwrap();

@@ -29,8 +29,9 @@ fn a_status_component_can_fail_and_be_replaced_without_losing_buffer_edits() {
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        r#"statusline-layout text
-  right dynamic-part
+        r#"configure
+  statusline text
+    right '(dynamic-part)
 register-statusline-component 'dynamic-part
   lambda : context
     if (get context 'modified #f)
@@ -58,7 +59,7 @@ register-statusline-component 'dynamic-part
     );
     fs::write(
         &config,
-        "statusline-layout text\n  right missing-component\n",
+        "configure\n  statusline text\n    right '(missing-component)\n",
     )
     .unwrap();
     let error = session.command("config-reload").unwrap_err();
@@ -68,7 +69,7 @@ register-statusline-component 'dynamic-part
     );
     fs::write(
         &config,
-        "statusline-layout text\n  right \"reloaded status\"\n",
+        "configure\n  statusline text\n    right '(\"reloaded status\")\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();
@@ -89,7 +90,7 @@ fn global_status_formats_follow_the_current_config_after_reload() {
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        "set-status-formats! : obj 'text \"A:{position}\"\n",
+        "configure\n  status-formats\n    text \"A:{position}\"\n",
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.resize(80, 10);
@@ -98,7 +99,7 @@ fn global_status_formats_follow_the_current_config_after_reload() {
     assert_eq!(line.right[0].text, "A:1:1");
     fs::write(
         &config,
-        "set-status-formats! : obj 'text \"B:{selections}\"\n",
+        "configure\n  status-formats\n    text \"B:{selections}\"\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();
@@ -106,7 +107,7 @@ fn global_status_formats_follow_the_current_config_after_reload() {
     assert_eq!(line.right[0].text, "B:1");
     fs::write(
         &config,
-        "set-status-formats! : obj 'text \"changed\"\nset-status-formats! : obj 'pending \"{unknown}\"\n",
+        "configure\n  status-formats\n    text \"changed\"\n    pending \"{unknown}\"\n",
     )
     .unwrap();
     let error = session.command("config-reload").unwrap_err();
@@ -157,7 +158,7 @@ fn file_status_formats_reload_without_changing_legacy_status_text() {
     assert_eq!(line.right[0].text, "1 pending · 1 selected / 2 items");
     assert!(line.left.iter().all(|span| !span.text.contains("[+]")));
 
-    fs::write(&config, "set-view-options! 'files : obj 'status-formats : obj 'pending \"P:{count}\" 'items \"{selected}/{items}\"\n").unwrap();
+    fs::write(&config, "configure\n  files\n    status-formats (obj 'pending \"P:{count}\" 'items \"{selected}/{items}\")\n").unwrap();
     session.command("config-reload").unwrap();
     settle(&mut session);
     let line = view_snapshot(&mut session, id).statusline.unwrap();
@@ -173,7 +174,10 @@ register-statusline "legacy"
     statusline ""
       hash-ref context 'plugin_status
       status-format context 'pending : hash 'count : hash-ref (hash-ref (hash-ref context 'plugin_status_data) 'files) 'pending_count
-set-view-options! 'files : obj 'statusline "legacy" 'status-formats : obj 'pending "queued={count}"
+configure
+  files
+    statusline "legacy"
+    status-formats (obj 'pending "queued={count}")
 "#).unwrap();
     session.command("config-reload").unwrap();
     settle(&mut session);

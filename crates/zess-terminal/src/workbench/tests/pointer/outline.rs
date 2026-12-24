@@ -141,7 +141,7 @@ fn replacing_the_outline_statusline_with_a_script_subscribes_the_open_page() {
     let mut terminal = Terminal::document("fn item() {}\n");
     let mut registry = Registry::<()>::default();
     registry.register_builtin_outline(());
-    registry.set_view_options(OUTLINE, json!({ "statusline": "" }));
+    registry.update_view_options(OUTLINE, [("statusline".into(), json!(""))]);
     let mut catalog = registry.binding_catalog();
     catalog.status.view_options = registry.all_view_options();
     terminal.workbench.set_catalog(catalog.clone());

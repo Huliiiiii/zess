@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use zess_git::mutation::GitCommand;
 use zess_script::ScriptRuntime;
 use zess_services::{NativeServices, ScriptJobs};
@@ -22,6 +22,26 @@ impl RuntimeHost {
 }
 
 impl Session {
+    pub(super) fn configure_view(
+        runtime: &ScriptRuntime,
+        kind: Option<&str>,
+        overrides: &mut Map<String, Value>,
+        fields: Value,
+    ) -> Result<Value> {
+        let Value::Object(fields) = fields else {
+            bail!("view options must be an object");
+        };
+        let mut candidate = overrides.clone();
+        zess_plugin::merge_options(&mut candidate, fields);
+        let effective = kind.map_or_else(
+            || Value::Object(candidate.clone()),
+            |kind| runtime.view_options_with_overrides(kind, Some(&candidate)),
+        );
+        runtime.validate_view_options_value(kind, &effective)?;
+        *overrides = candidate;
+        Ok(effective)
+    }
+
     pub(super) fn plugin_buffers(&self) -> impl Iterator<Item = (&str, bool)> {
         self.buffers
             .values()
@@ -74,9 +94,7 @@ impl Session {
             }
             runtime.load(config)?;
         }
-        runtime.validate_bindings()?;
-        runtime.validate_view_options()?;
-        runtime.validate_statusline_layouts()?;
+        runtime.finish_configuration()?;
         for name in runtime.theme_overrides().keys() {
             anyhow::ensure!(Theme::named(name).is_some(), "unknown theme {name:?}");
         }
@@ -159,10 +177,21 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn theme(&self) -> &Theme {
+        self.theme_override
+            .as_ref()
+            .unwrap_or(&self.configured_theme)
+    }
+
     pub(super) fn reload(&mut self) -> Result<()> {
         let runtime = self.build_runtime(true).context("reload failed")?;
+        let configured_theme = runtime
+            .configured_theme()
+            .map(|name| Theme::named(&name).with_context(|| format!("unknown theme {name:?}")))
+            .transpose()?;
         self.close_help_overlay().context("reload failed")?;
         self.scripts = Some(runtime);
+        self.configured_theme = configured_theme.unwrap_or_default();
         self.generation += 1;
         self.client_state.client_config_generation = self.generation;
         self.reset_client_config();

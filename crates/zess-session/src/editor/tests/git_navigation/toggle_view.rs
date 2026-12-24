@@ -4,11 +4,7 @@ use super::*;
 fn toggle_uses_the_configured_flat_view_as_its_starting_point() {
     let fixture = nested_changes();
     let config = fixture.0.join("config.w");
-    fs::write(
-        &config,
-        "set-view-options! \"git\" : obj 'git-view \"flat\"\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  git\n    file-layout \"flat\"\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("git").unwrap();
@@ -25,7 +21,7 @@ fn toggle_uses_the_configured_flat_view_as_its_starting_point() {
 
     session.command("git.files.toggle-layout").unwrap();
     assert_eq!(
-        session.client_state.views[&source].location.options["git-view"],
+        session.client_state.views[&source].location.options["file-layout"],
         "tree"
     );
     assert!(
@@ -73,7 +69,7 @@ fn changes_view_switches_between_tree_and_flat_without_losing_selection_or_filte
     assert_eq!(session.client_state.focus, source);
     assert_eq!(selected_row(&session, source).id, selected);
     assert_eq!(
-        session.client_state.views[&source].location.options["git-view"],
+        session.client_state.views[&source].location.options["file-layout"],
         "flat"
     );
     assert_eq!(
@@ -88,7 +84,7 @@ fn changes_view_switches_between_tree_and_flat_without_losing_selection_or_filte
     session.command("git.files.toggle-layout").unwrap();
     assert_eq!(selected_row(&session, source).id, selected);
     assert_eq!(
-        session.client_state.views[&source].location.options["git-view"],
+        session.client_state.views[&source].location.options["file-layout"],
         "tree"
     );
     assert!(
@@ -107,7 +103,7 @@ fn commit_files_view_switches_between_tree_and_flat() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "set-view-options! \"git-commit-files\" : obj 'stats-alignment \"all\"\n",
+        "configure\n  git-commit-files\n    stats-alignment \"all\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
@@ -133,12 +129,12 @@ fn commit_files_view_switches_between_tree_and_flat() {
     assert_eq!(session.client_state.focus, source);
     assert_eq!(selected_row(&session, source).id, selected);
     assert_eq!(
-        session.client_state.views[&source].location.options["git-view"],
+        session.client_state.views[&source].location.options["file-layout"],
         "flat"
     );
     assert_eq!(
         session.client_state.views[&source].location.options,
-        json!({"git-view":"flat"})
+        json!({"file-layout":"flat"})
     );
     assert!(
         session.client_state.views[&source]
@@ -151,7 +147,7 @@ fn commit_files_view_switches_between_tree_and_flat() {
 
     fs::write(
         &config,
-        "set-view-options! \"git-commit-files\" : obj 'stats-alignment \"none\"\n",
+        "configure\n  git-commit-files\n    stats-alignment \"none\"\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();
@@ -162,13 +158,13 @@ fn commit_files_view_switches_between_tree_and_flat() {
     );
     assert_eq!(
         session.client_state.views[&source].location.options,
-        json!({"git-view":"flat"})
+        json!({"file-layout":"flat"})
     );
 
     session.command("git.commit-files.toggle-layout").unwrap();
     assert_eq!(selected_row(&session, source).id, selected);
     assert_eq!(
-        session.client_state.views[&source].location.options["git-view"],
+        session.client_state.views[&source].location.options["file-layout"],
         "tree"
     );
     assert!(

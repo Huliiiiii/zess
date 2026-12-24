@@ -200,6 +200,10 @@ fn query_kind_shortcuts_toggle_matching_and_allow_keymap_overrides() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("one.rs"), "one").unwrap();
     fs::write(fixture.0.join("two.txt"), "two").unwrap();
+    let config = scripts.write(
+        "query-shortcut.w",
+        "require \"zess/config\"\nconfigure\n  keys global prompt\n    \"A-g\" \"prompt.clear\"\n",
+    );
     for entry in ["/", "f"] {
         let mut session = fixture.session(&[]);
         session.command("files").unwrap();
@@ -256,26 +260,21 @@ fn query_kind_shortcuts_toggle_matching_and_allow_keymap_overrides() {
             session.client_state.prompt.as_ref().unwrap().query(),
             Some((zess_filter::QueryKind::Plain, "*.rs"))
         ));
-        session
-            .scripts
-            .as_mut()
-            .unwrap()
-            .load(&scripts.write(
-                "query-shortcut.w",
-                "map-key \"global\" \"prompt\" \"A-g\" \"prompt.clear\"",
-            ))
-            .unwrap();
-        session.input("A-g");
-        assert_eq!(session.client_state.prompt.as_ref().unwrap().text, "");
-        assert!(
-            session
-                .client_state
-                .prompt
-                .as_ref()
-                .unwrap()
-                .error
-                .is_none()
+
+        let mut overridden = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
+        overridden.command("files").unwrap();
+        settle(&mut overridden);
+        overridden.input(entry);
+        type_text(&mut overridden, "*.rs");
+        settle(&mut overridden);
+        assert_eq!(
+            overridden.client_state.prompt.as_ref().unwrap().text,
+            "*.rs"
         );
+        overridden.input("A-g");
+        let prompt = overridden.client_state.prompt.as_ref().unwrap();
+        assert_eq!(prompt.text, "");
+        assert!(prompt.error.is_none());
     }
 }
 
@@ -327,8 +326,11 @@ fn create_and_rename_input_preserves_the_source_selection() {
     for name in ["a.txt", "b.txt", "c.txt"] {
         fs::write(fixture.0.join(name), name).unwrap();
     }
-    let mut session = fixture.session(&[]);
-    session.scripts.as_mut().unwrap().load(&scripts.write("file-input-key.w", "map-key \"files\" \"insert\" \"x\" \"data.move-down\"\nmap-key \"files\" \"prompt\" \"y\" \"data.move-down\"")).unwrap();
+    let config = scripts.write(
+        "file-input-key.w",
+        "configure\n  keys files insert\n    \"x\" \"data.move-down\"\n  keys files prompt\n    \"y\" \"data.move-down\"\n",
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("files").unwrap();
     settle(&mut session);
     session.input("j");
@@ -372,23 +374,20 @@ fn minibuffer_input_preserves_the_text_and_its_mode() {
     let fixture = Fixture::new();
     let path = fixture.0.join("source.txt");
     fs::write(&path, "source\n").unwrap();
-    let mut session = fixture.session(&[path]);
-    session
-        .scripts
-        .as_mut()
-        .unwrap()
-        .load(&scripts.write(
-            "text-prompt.w",
-            r#"
-require "zess/ui"
+    let config = scripts.write(
+        "text-prompt.w",
+        r#"require "zess/ui"
 register-command "ask" 'workspace "Ask for input"
   lambda : argument
     request-mini-buffer "answer" ""
-map-key "text" "insert" "x" "insert-newline"
-map-key "text" "prompt" "y" "insert-newline"
+configure
+  keys text insert
+    "x" "insert-newline"
+  keys text prompt
+    "y" "insert-newline"
 "#,
-        ))
-        .unwrap();
+    );
+    let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();
     session.input("i");
     session.command("ask").unwrap();
     for key in ["x", "y", "Down", "Up", "Left", "Backspace", "z"] {
@@ -725,8 +724,11 @@ fn find_uses_configured_bindings_and_appears_in_help() {
     let scripts = Fixture::new();
     let fixture = Fixture::new();
     nested_files(&fixture);
-    let mut session = fixture.session(&[]);
-    session.scripts.as_mut().unwrap().load(&scripts.write("custom-key.w", "map-modal \"files\" \"F\" \"files.find\"\nmap-key \"files.find\" \"prompt\" \"C-j\" \"data.move-down\"")).unwrap();
+    let config = scripts.write(
+        "custom-key.w",
+        "configure\n  keys files (normal select)\n    \"F\" \"files.find\"\n  keys files.find prompt\n    \"C-j\" \"data.move-down\"\n",
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("files").unwrap();
     settle(&mut session);
     session.input("?");

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn declaration_blocks_evaluate_values_and_preserve_each_update_rule() {
+fn configuration_merges_only_declared_fields_for_each_target() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     runtime.load_builtin_plugins().unwrap();
@@ -10,18 +10,32 @@ fn declaration_blocks_evaluate_values_and_preserve_each_update_rule() {
             "config.w",
             r#"define mouse "not an option name"
 define kinds : list "git" "git-commit-files"
-configure-editor
-  mouse #f
-  scroll-lines : + 2 3
-configure-editor
-  preview-debounce-ms 0
-configure-views kinds
-  stats-alignment : string-append "con" "secutive"
-  diff-file-header #t
-configure-views 'git
-  gutter #f
-configure-views "git-sidebar"
-  git-view "tree"
+let
+  : editor #f
+  configure
+    editor
+      mouse editor
+configure
+  editor
+    theme "zed-one-dark"
+    scroll-lines : + 2 3
+    preview-debounce-ms 0
+  ,kinds
+    stats-alignment : string-append "con" "secutive"
+    diff-file-header #t
+    diff-pager
+      options
+        program "delta"
+    diff-pager
+      options
+        args : array "--paging=never" "--file-style=omit"
+  git
+    gutter #f
+    diff-pager
+      options
+        args : array "--paging=always"
+  git-sidebar
+    file-layout "tree"
 "#,
         ))
         .unwrap();
@@ -29,32 +43,74 @@ configure-views "git-sidebar"
     assert!(!editor.mouse);
     assert_eq!(editor.scroll_lines, 5);
     assert_eq!(editor.preview_debounce, Duration::ZERO);
+    assert_eq!(runtime.configured_theme().as_deref(), Some("zed-one-dark"));
     assert_eq!(
         runtime.view_options("git"),
-        serde_json::json!({"gutter": false})
+        serde_json::json!({
+            "sidebar-side": "left", "split-direction": "right",
+            "stats-alignment": "consecutive", "diff-file-header": true, "gutter": false,
+            "diff-pager": {"program": "delta", "args": ["--paging=always"]}
+        })
     );
     assert_eq!(
         runtime.view_options("git-commit-files"),
-        serde_json::json!({"stats-alignment": "consecutive", "diff-file-header": true})
+        serde_json::json!({
+            "stats-alignment": "consecutive", "diff-file-header": true,
+            "diff-pager": {"program": "delta", "args": ["--paging=never", "--file-style=omit"]}
+        })
     );
     assert_eq!(
         runtime.view_options("git-sidebar"),
-        serde_json::json!({"git-view": "tree"})
+        serde_json::json!({"file-layout": "tree"})
     );
 }
 
 #[test]
-fn paired_labels_and_formats_accept_mappings_and_keep_the_last_key() {
+fn view_fields_are_applied_in_order_including_nested_objects() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     runtime
         .load(&directory.write(
             "config.w",
-            r#"require "zess/status"
-set-mode-labels! : obj 'insert "INSERT"
-set-status-formats! : obj 'items "{selected}/{items}"
-set-mode-labels! 'normal "FIRST" "normal" "NORMAL"
-set-status-formats! 'pending "FIRST:{count}" "pending" "待处理 {count}"
+            r#"configure
+  review
+    details : options (obsolete #t)
+  review
+    details #f
+    details : obj "title" "before" "width" 30
+    details : options (title "after")
+    data : options (inner (options (width 30)))
+    data : options (inner #f) (inner (options (title "after")))
+"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        runtime.view_options("review"),
+        serde_json::json!({
+            "details": {"title":"after", "width":30},
+            "data": {"inner":{"width":30, "title":"after"}}
+        })
+    );
+}
+
+#[test]
+fn labels_and_formats_keep_the_last_value_for_each_name() {
+    let directory = SourceDirectory::new();
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    runtime
+        .load(&directory.write(
+            "config.w",
+            r#"configure
+  mode-labels
+    insert "INSERT"
+  status-formats
+    items "{selected}/{items}"
+  mode-labels
+    normal "FIRST"
+    normal "NORMAL"
+  status-formats
+    pending "FIRST:{count}"
+    pending "待处理 {count}"
 "#,
         ))
         .unwrap();
@@ -76,20 +132,20 @@ set-status-formats! 'pending "FIRST:{count}" "pending" "待处理 {count}"
 }
 
 #[test]
-fn invalid_paired_updates_leave_labels_and_formats_unchanged() {
+fn invalid_updates_leave_mode_labels_and_status_formats_unchanged() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     runtime
         .load(&directory.write(
             "config.w",
-            "require \"zess/status\"\nset-mode-labels! 'normal \"NORMAL\"\nset-status-formats! 'pending \"P:{count}\"\n",
+            "configure\n  mode-labels\n    normal \"NORMAL\"\n  status-formats\n    pending \"P:{count}\"\n",
         ))
         .unwrap();
     for update in [
-        "set-mode-labels! 'normal \"changed\" 'insert 42",
-        "set-mode-labels! 'normal \"changed\" 'insert",
-        "set-status-formats! 'pending \"changed\" 'items \"{unknown}\"",
-        "set-status-formats! 'pending \"changed\" 'items",
+        "configure\n  mode-labels\n    normal \"changed\"\n    insert 42",
+        "configure\n  mode-labels\n    normal \"changed\"\n    insert",
+        "configure\n  status-formats\n    pending \"changed\"\n    items \"{unknown}\"",
+        "configure\n  status-formats\n    pending \"changed\"\n    items",
     ] {
         assert!(
             runtime.load(&directory.write("invalid.w", update)).is_err(),
@@ -109,5 +165,20 @@ fn invalid_paired_updates_leave_labels_and_formats_unchanged() {
             .unwrap();
         assert_eq!(line.left[0].text, " NORMAL ");
         assert_eq!(line.right[0].text, "P:2 · 0 selected / 0 items");
+    }
+}
+
+#[test]
+fn selectors_without_settings_are_rejected() {
+    let directory = SourceDirectory::new();
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    for section in [
+        "keys global\n    \"x\" \"help\"",
+        "keys (global text)",
+        "theme zed-one-dark diff.added",
+        "statusline files",
+    ] {
+        let path = directory.write("incomplete.w", &format!("configure\n  {section}\n"));
+        assert!(runtime.load(&path).is_err(), "{section}");
     }
 }

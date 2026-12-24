@@ -93,7 +93,7 @@ fn configured_yank_register_applies_after_reload_and_explicit_registers_take_pri
     let configure = |register| {
         fs::write(
             &config,
-            format!("set-view-options! \"files\" : obj 'default-yank-register {register}\n"),
+            format!("configure\n  files\n    default-yank-register {register}\n"),
         )
         .unwrap();
     };
@@ -427,8 +427,10 @@ register-command "deferred" 'workspace "Open a deferred yank buffer"
   lambda : argument
     request-open-buffer "deferred-yank" : obj
 register-buffer-command "deferred.yank" "Yank later" "deferred-yank" "yank"
-map-modal "deferred-yank" "\"" "data.select-register"
-map-modal "deferred-yank" "y" "deferred.yank"
+configure
+  keys deferred-yank (normal select)
+    "\"" "data.select-register"
+    "y" "deferred.yank"
 "#,
     )
     .unwrap();

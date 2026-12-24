@@ -75,6 +75,7 @@ helix-core = { git = "https://github.com/helix-editor/helix", rev = "ba40e547426
 helix-lsp-types = { git = "https://github.com/helix-editor/helix", rev = "ba40e547426b0f9896c8bdc699a4ab11f2b37dbc" }
 helix-stdx = { git = "https://github.com/helix-editor/helix", rev = "ba40e547426b0f9896c8bdc699a4ab11f2b37dbc" }
 steel-core = { path = "vendor/steel-core", default-features = false, features = ["std", "modules", "sandbox"] }
+steel-parser = "0.8.3"
 zess-build = { path = "crates/zess-build" }
 zess-error = { path = "crates/zess-error" }
 zess-filter = { path = "crates/zess-filter" }

@@ -24,6 +24,11 @@ impl UserDirs {
     pub fn zess_config_dir(&self) -> PathBuf {
         self.config.join("zess")
     }
+
+    pub fn zess_init_files(&self) -> [PathBuf; 2] {
+        let directory = self.zess_config_dir();
+        ["init.w", "init.wisp"].map(|name| directory.join(name))
+    }
 }
 
 pub trait Platform: Send + Sync {

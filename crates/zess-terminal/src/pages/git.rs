@@ -348,7 +348,7 @@ impl Page {
     }
 
     fn git_files_mode(&self, page: GitFilePage) -> ViewMode {
-        match self.options["git-view"].as_str() {
+        match self.options["file-layout"].as_str() {
             Some("tree") => ViewMode::Tree,
             Some("flat") => ViewMode::Flat,
             _ if page == GitFilePage::Sidebar => ViewMode::Flat,

@@ -1099,7 +1099,7 @@ impl BufferPlugin for Git {
         if toggle_tree {
             tree_mode = tree_mode.toggled();
             output.requests.push(HostRequest::ConfigureView {
-                options: json!({"git-view": tree_mode.as_str()}),
+                options: json!({"file-layout": tree_mode.as_str()}),
             });
         }
         let (request, received_files) = model.load_request(self.page, event, input)?;

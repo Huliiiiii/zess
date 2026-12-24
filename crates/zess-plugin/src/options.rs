@@ -1,10 +1,21 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The data produced by configuration, independent of the script engine and its callbacks.
+#[derive(Serialize, Deserialize)]
+pub struct Configuration {
+    pub editor: EditorOptions,
+    pub on_client_exit: OnClientExit,
+    pub theme: Option<String>,
+    pub theme_overrides: BTreeMap<String, BTreeMap<String, zess_ui::TextStyle>>,
+    pub bindings: crate::BindingCatalog,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum OnClientExit {
     Keep,
     #[default]

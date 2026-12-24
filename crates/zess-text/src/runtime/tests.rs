@@ -93,19 +93,27 @@ fn grammar_fetch_and_build_use_the_user_selection_and_source() {
 
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config/zess");
-    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(config.join("tools")).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/tree-sitter-wisp");
-    let settings = format!(
-        r#"
-use-grammars = {{ only = ["wisp"] }}
+    let init = r#"
+error "the grammar configuration must not be evaluated"
+require "tools/grammar"
 
-[[grammar]]
-name = "wisp"
-source = {{ path = {} }}
+configure
+  use-grammars
+    only : array "wisp"
+"#;
+    let grammar = format!(
+        r#"
+require "zess/config"
+
+configure
+  grammar wisp
+    source : options (path {source:?})
 "#,
-        toml::Value::String(source.to_str().unwrap().into())
     );
-    std::fs::write(config.join("languages.toml"), settings).unwrap();
+    std::fs::write(config.join("init.w"), init).unwrap();
+    std::fs::write(config.join("tools/grammar.w"), grammar).unwrap();
     let output = std::process::Command::new(env::current_exe().unwrap())
         .args([
             "--exact",

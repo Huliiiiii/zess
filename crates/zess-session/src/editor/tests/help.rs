@@ -5,8 +5,12 @@ fn the_binding_catalog_carries_stack_and_git_placement_overrides() {
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        r#"set-view-options! 'stack-manager : obj 'placement "down"
-set-view-options! 'git : obj 'sidebar-side "up" 'split-direction "left"
+        r#"configure
+  stack-manager
+    placement "down"
+  git
+    sidebar-side "up"
+    split-direction "left"
 "#,
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -27,8 +31,11 @@ fn stack_manager_help_distinguishes_delete_ranges_and_respects_mode_overrides() 
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        r#"map-key "stack-manager" "normal" (list "d" "d") "delete-without-yank"
-map-modal "stack-manager" (list "m" "t") (list "stack.move-to" "1")
+        r#"configure
+  keys stack-manager normal
+    ("d" "d") "delete-without-yank"
+  keys stack-manager (normal select)
+    ("m" "t") (list "stack.move-to" "1")
 "#,
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -134,9 +141,12 @@ fn keys_for_a_command_and_its_alias_share_one_help_row() {
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        r#"register-command-alias "focus-left-alias" "focus-left"
-map-key "text" "normal" "F5" "focus-left"
-map-key "text" "normal" "F6" "focus-left-alias"
+        r#"configure
+  aliases
+    "focus-left-alias" "focus-left"
+  keys text normal
+    "F5" "focus-left"
+    "F6" "focus-left-alias"
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -288,10 +298,13 @@ fn git_keeps_a_global_leader_binding_unless_unmapped() {
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        r#"map-key "global" "normal" (list "space" "/") "help"
-map-key "global" "select" (list "space" "/") "help"
-map-key "git" "normal" (list "space" "x") "git.refresh"
-unmap-key "git" "select" (list "space" "/")
+        r#"configure
+  keys global (normal select)
+    ("space" "/") "help"
+  keys git normal
+    ("space" "x") "git.refresh"
+  keys git select
+    ("space" "/") #f
 "#,
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -754,8 +767,10 @@ fn pinned_groups_follow_reloaded_labels_and_effective_bindings() {
     fs::write(
         &config,
         r#"register-key-scope "files" "Project files"
-unmap-key "files" "normal" "r"
-map-key "files" "normal" "z" "files.rename"
+configure
+  keys files normal
+    "r" #f
+    "z" "files.rename"
 "#,
     )
     .unwrap();
@@ -779,8 +794,10 @@ map-key "files" "normal" "z" "files.rename"
     fs::write(
         &config,
         r#"register-key-scope "files" "Workspace files"
-unmap-key "files" "normal" "r"
-map-key "files" "normal" "b" "files.rename"
+configure
+  keys files normal
+    "r" #f
+    "b" "files.rename"
 "#,
     )
     .unwrap();
@@ -813,7 +830,9 @@ fn unregistered_scope_uses_its_id_as_the_group_label() {
 register-command "custom-scope" 'workspace
   lambda : argument
     configure-view : obj 'key-scope "project/custom"
-map-modal "project/custom" "z" "files.rename"
+configure
+  keys project/custom (normal select)
+    "z" "files.rename"
 "#,
     )
     .unwrap();
@@ -927,7 +946,7 @@ fn exact_command_takes_priority_over_an_alias_prefix() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "register-command-alias \"helpful\" \"set-language\"\n",
+        "configure\n  aliases\n    \"helpful\" \"set-language\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -961,9 +980,12 @@ fn script_commands_receive_the_bound_argument_through_an_alias() {
     let config = fixture.write(
         "config.w",
         r#"register-command "echo-arguments" 'workspace "Echo arguments" (lambda (argument) argument)
-register-command-alias "echo" "echo-arguments"
-map-key "text" "normal" "F5" (list "echo" "two words")
-map-key "text" "normal" "F6" "echo"
+configure
+  aliases
+    "echo" "echo-arguments"
+  keys text normal
+    "F5" (list "echo" "two words")
+    "F6" "echo"
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -992,8 +1014,10 @@ fn matching_aliases_complete_the_canonical_command() {
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        r#"register-command-alias "语言" "set-language"
-register-command-alias "dialect" "set-language"
+        r#"configure
+  aliases
+    "语言" "set-language"
+    "dialect" "set-language"
 "#,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();

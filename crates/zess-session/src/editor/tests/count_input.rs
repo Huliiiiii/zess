@@ -38,7 +38,11 @@ fn text_counts_accept_helixs_limit() {
 fn a_digit_binding_starts_a_command_unless_a_count_is_in_progress() {
     let fixture = Fixture::new();
     let config = fixture.0.join("config.w");
-    fs::write(&config, "map-modal \"text\" \"2\" \"goto-line-end\"\n").unwrap();
+    fs::write(
+        &config,
+        "configure\n  keys text (normal select)\n    \"2\" \"goto-line-end\"\n",
+    )
+    .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     let mut input = Input::new(&mut session);
     input.keys(&["i", "a", "b", "c", "Esc", "g", "h", "2"]);
@@ -88,7 +92,7 @@ fn a_digit_in_a_pending_key_sequence_remains_a_binding() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "map-modal \"text\" (list \"space\" \"2\") \"goto-line-end\"\n",
+        "configure\n  keys text (normal select)\n    (\"space\" \"2\") \"goto-line-end\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();

@@ -83,9 +83,13 @@ fn global_status_formats_merge_and_view_overrides_take_precedence() {
     runtime
         .load(&directory.write(
             "formats.w",
-            r#"require "zess/status"
-set-status-formats! : obj 'pending "P:{count}" 'items "{selected}/{items}"
-set-status-formats! : obj "pending" "Q:{count}"
+            r#"configure
+  status-formats
+    pending "P:{count}"
+    items "{selected}/{items}"
+configure
+  status-formats
+    pending "Q:{count}"
 "#,
         ))
         .unwrap();
@@ -117,21 +121,21 @@ fn invalid_global_status_formats_leave_previous_values_unchanged() {
     runtime
         .load(&directory.write(
             "formats.w",
-            "require \"zess/status\"\nset-status-formats! : obj 'pending \"P:{count}\" 'items \"I:{items}\"\n",
+            "configure\n  status-formats\n    pending \"P:{count}\"\n    items \"I:{items}\"\n",
         ))
         .unwrap();
-    for formats in [
-        "(obj 'items \"changed\" 'pending \"{unknown}\")",
-        "(obj 'items \"changed\" 'pending 42)",
-        "(obj 'items \"changed\" 'unknown \"bad\")",
-        "(hash 42 \"bad\")",
-        "#f",
+    for fields in [
+        "items \"changed\"\n    pending \"{unknown}\"",
+        "items \"changed\"\n    pending 42",
+        "items \"changed\"\n    unknown \"bad\"",
+        "42 \"bad\"",
+        "pending",
     ] {
         assert!(
             runtime
                 .load(&directory.write(
                     "invalid-formats.w",
-                    &format!("set-status-formats! {formats}\n"),
+                    &format!("configure\n  status-formats\n    {fields}\n"),
                 ))
                 .is_err()
         );
@@ -156,7 +160,9 @@ fn custom_statuslines_share_the_configured_formats_and_defaults() {
         .load(&directory.write(
             "formats.w",
             r#"require "zess/status"
-set-status-formats! : obj 'pending "P:{count}"
+configure
+  status-formats
+    pending "P:{count}"
 register-statusline "custom"
   lambda : context
     statusline (status-format context 'git-failed) ""
@@ -302,7 +308,8 @@ fn git_status_formats_keep_the_counts_and_their_semantic_styles() {
         for line in [
             runtime.format_statusline("default", &context).unwrap(),
             runtime
-                .binding_catalog()
+                .configuration()
+                .bindings
                 .status
                 .format_local("default", &context)
                 .unwrap(),
@@ -900,19 +907,19 @@ register-buffer "counter"
 }
 
 #[test]
-fn view_options_replace_the_previous_configuration() {
+fn view_configuration_updates_only_declared_fields() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     runtime
         .load(&directory.write(
             "options.w",
-            "set-view-options! 'example : obj 'statusline \"old\" 'gutter #f\n\
-             set-view-options! \"example\" : obj 'statusline \"new\"\n",
+            "configure\n  example\n    statusline \"old\"\n    gutter #f\n\
+             configure\n  example\n    statusline \"new\"\n",
         ))
         .unwrap();
     assert_eq!(
         runtime.view_options("example"),
-        serde_json::json!({ "statusline": "new" })
+        serde_json::json!({ "statusline": "new", "gutter": false })
     );
 }
 
@@ -923,11 +930,10 @@ fn view_options_apply_to_every_kind_only_when_all_names_are_valid() {
     runtime
         .load(&directory.write(
             "options.w",
-            "set-view-options! '(first \"second\") : obj 'statusline \"shared\"\n\
-             set-view-options! (array 'third \"fourth\") : obj 'statusline \"shared\"\n",
+            "configure\n  (help \"second\")\n    statusline \"shared\"\n",
         ))
         .unwrap();
-    for kind in ["first", "second", "third", "fourth"] {
+    for kind in ["help", "second"] {
         assert_eq!(
             runtime.view_options(kind),
             serde_json::json!({ "statusline": "shared" })
@@ -937,12 +943,12 @@ fn view_options_apply_to_every_kind_only_when_all_names_are_valid() {
         runtime
             .load(&directory.write(
                 "invalid.w",
-                "set-view-options! '(first 42) : obj 'statusline \"changed\"\n"
+                "configure\n  (help 42)\n    statusline \"changed\"\n"
             ))
             .is_err()
     );
     assert_eq!(
-        runtime.view_options("first"),
+        runtime.view_options("help"),
         serde_json::json!({ "statusline": "shared" })
     );
 }
@@ -958,7 +964,7 @@ fn session_options_control_retention_after_client_exit() {
     runtime
         .load(&directory.write(
             "session.w",
-            "set-session-options! : obj 'on-client-exit 'keep\n",
+            "configure\n  session\n    on-client-exit 'keep\n",
         ))
         .unwrap();
     assert_eq!(runtime.on_client_exit(), zess_plugin::OnClientExit::Keep);
@@ -966,7 +972,7 @@ fn session_options_control_retention_after_client_exit() {
         runtime
             .load(&directory.write(
                 "invalid.w",
-                "set-session-options! : obj 'on-client-exit 'stop\n"
+                "configure\n  session\n    on-client-exit 'stop\n"
             ))
             .is_err()
     );
@@ -988,7 +994,7 @@ fn editor_options_validate_types_before_replacing_settings() {
     runtime
         .load(&directory.write(
             "options.w",
-            "set-editor-options! : obj 'mouse #f 'scroll-lines 5 'preview-debounce-ms 0\n",
+            "configure\n  editor\n    mouse #f\n    scroll-lines 5\n    preview-debounce-ms 0\n",
         ))
         .unwrap();
     assert_eq!(
@@ -1002,7 +1008,7 @@ fn editor_options_validate_types_before_replacing_settings() {
     runtime
         .load(&directory.write(
             "options.w",
-            "set-editor-options! : obj 'preview-debounce-ms 275\n",
+            "configure\n  editor\n    preview-debounce-ms 275\n",
         ))
         .unwrap();
     assert_eq!(
@@ -1011,27 +1017,27 @@ fn editor_options_validate_types_before_replacing_settings() {
     );
     for (source, error) in [
         (
-            "set-editor-options! : obj 'mouse 1\n",
+            "configure\n  editor\n    mouse 1\n",
             "mouse must be a boolean",
         ),
         (
-            "set-editor-options! : obj 'scroll-lines 0\n",
+            "configure\n  editor\n    scroll-lines 0\n",
             "scroll-lines must be a positive integer no greater than isize::MAX",
         ),
         (
-            "set-editor-options! : obj 'scroll-lines -1\n",
+            "configure\n  editor\n    scroll-lines -1\n",
             "scroll-lines must be a positive integer no greater than isize::MAX",
         ),
         (
-            "set-editor-options! : obj 'scroll-lines 1.5\n",
+            "configure\n  editor\n    scroll-lines 1.5\n",
             "scroll-lines must be a positive integer no greater than isize::MAX",
         ),
         (
-            "set-editor-options! : obj 'preview-debounce-ms -1\n",
+            "configure\n  editor\n    preview-debounce-ms -1\n",
             "preview-debounce-ms must be a non-negative integer",
         ),
         (
-            "set-editor-options! : obj 'preview-debounce-ms 1.5\n",
+            "configure\n  editor\n    preview-debounce-ms 1.5\n",
             "preview-debounce-ms must be a non-negative integer",
         ),
     ] {
@@ -1214,7 +1220,7 @@ register-command "invalid-surface" 'workspace "Assign a view key scope to a surf
 
 #[test]
 fn transmitted_bindings_resolve_configured_keys_and_command_aliases() {
-    use zess_plugin::{BindingCatalog, BindingCommand};
+    use zess_plugin::{BindingCommand, Configuration, OnClientExit};
 
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
@@ -1230,24 +1236,44 @@ fn transmitted_bindings_resolve_configured_keys_and_command_aliases() {
     runtime
         .load(&directory.write(
             "keys.w",
-            r#"
+            r##"
 require "zess/keys"
 register-key-scope "review" "Review changes"
-register-command-alias "say" "announce"
+configure
+  session
+    on-client-exit "keep"
+  editor
+    theme "zed-one-dark"
+    scroll-lines 5
+  theme zed-one-dark diff.added
+    bg "#123456"
+  aliases
+    first "announce"
+    "say" "first"
+    first "another-command"
 register-action "inspect" 'workspace "Inspect the change"
   lambda : argument
     . argument
-map-key "global" "normal" "z" "say"
-map-key "global" "normal" "x" "say"
-unmap-key "review" "normal" "x"
-map-key "review" "normal" (list "z" "i") "inspect"
-map-key "review" "accept" "z" "say"
-"#,
+configure
+  keys global (normal select)
+    "z" "say"
+    "x" "say"
+  keys review normal
+    "x" #f
+    ("z" "i") "inspect"
+  keys review accept
+    "z" "say"
+"##,
         ))
         .unwrap();
     runtime.validate_bindings().unwrap();
-    let bytes = serde_json::to_vec(&runtime.binding_catalog()).unwrap();
-    let mut catalog: BindingCatalog = serde_json::from_slice(&bytes).unwrap();
+    let bytes = serde_json::to_vec(&runtime.configuration()).unwrap();
+    let config: Configuration = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(config.theme.as_deref(), Some("zed-one-dark"));
+    assert_eq!(config.editor.scroll_lines, 5);
+    assert_eq!(config.on_client_exit, OnClientExit::Keep);
+    assert!(config.theme_overrides["zed-one-dark"].contains_key("diff.added"));
+    let mut catalog = config.bindings;
     let keys = catalog.bind_keymap(&runtime.identities());
     assert_eq!(keys.scope_label("review"), "Review changes");
     assert!(matches!(
@@ -1296,8 +1322,8 @@ fn transmitted_bindings_advertise_filtering_for_the_registered_buffer_kind() {
             "modes.w",
             r#"
 require "zess/keys"
-define-mode "custom-list" "filter"
-define-mode "other-list" "select"
+register-mode "custom-list" "filter"
+register-mode "other-list" "select"
 "#,
         ))
         .unwrap();
@@ -1305,7 +1331,7 @@ define-mode "other-list" "select"
     assert!(runtime.binding_revision() > revision);
     assert!(runtime.supports_item_filter("custom-list"));
     assert!(!runtime.supports_item_filter("other-list"));
-    let mut payload = serde_json::to_value(runtime.binding_catalog()).unwrap();
+    let mut payload = serde_json::to_value(runtime.configuration().bindings).unwrap();
     assert_eq!(
         payload["filterable_kinds"],
         serde_json::json!(["custom-list"])
@@ -1328,8 +1354,9 @@ fn interpreter_replacement_preserves_key_context_identities() {
         .load(&directory.write(
             "previous.scm",
             r#"
+(require "zess/keys")
 (register-mode "browser" "select")
-(map-key "browser" "select" "j" "old")
+(configure (keys browser select ("j" "old")))
 "#,
         ))
         .unwrap();
@@ -1344,9 +1371,10 @@ fn interpreter_replacement_preserves_key_context_identities() {
         .load(&directory.write(
             "reloaded.scm",
             r#"
+(require "zess/keys")
 (register-mode "other" "normal")
 (register-mode "browser" "select")
-(map-key "browser" "select" "j" "new")
+(configure (keys browser select ("j" "new")))
 "#,
         ))
         .unwrap();
@@ -1394,7 +1422,9 @@ fn internal_actions_execute_without_a_command_line_entry() {
 register-action "internal.move" 'workspace "Move selection"
   lambda : argument
     string-append "" "moved"
-register-command-alias "step" "internal.move"
+configure
+  aliases
+    "step" "internal.move"
 register-command "public-move" 'workspace "Move through the command line"
   lambda : argument
     string-append "" "moved publicly"
@@ -1562,7 +1592,9 @@ fn native_call_errors_report_the_original_wisp_call_site() {
             r#"; 说明
 register-event "native-failure"
   lambda : value
-    set-editor-options! : obj 'mouse "界"
+    configure
+      editor
+        mouse "界"
 "#,
         ))
         .unwrap();
@@ -1578,15 +1610,20 @@ fn builtin_plugins_preserve_configuration_bindings_and_initialize_once() {
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     runtime.load_builtin_plugins().unwrap();
     assert!(matches!(
-        runtime.binding_catalog().implementation(OUTLINE),
+        runtime.configuration().bindings.implementation(OUTLINE),
         Some(BindingCommand::OpenOutline)
     ));
     runtime
         .load(&directory.write(
             "builtin-configuration.w",
             r#"
-define-mode "custom" "probe" ("x" "outline")
-set-view-options! "help" : obj 'gutter #t
+require "zess/keys"
+register-mode "custom" "probe"
+configure
+  keys custom probe
+    "x" "outline"
+  help
+    gutter #t
 register-command "outline.extra" 'workspace "An unrelated command"
   lambda : argument
     . "unrelated"
@@ -1595,8 +1632,7 @@ register-event "builtin-bindings"
     and
       procedure? preview-statusline
       procedure? diff-statusline
-      procedure? map-modal
-      procedure? set-mode-labels!
+      procedure? register-key-scope
       procedure? request-open-buffer
       procedure? outline-handler
       null? : outline-tail "missing" '()
@@ -1620,7 +1656,7 @@ register-event "builtin-bindings"
     );
     runtime.load_builtin_plugins().unwrap();
     assert!(matches!(
-        runtime.binding_catalog().implementation(OUTLINE),
+        runtime.configuration().bindings.implementation(OUTLINE),
         Some(BindingCommand::OpenOutline)
     ));
     assert_eq!(runtime.view_options("help")["gutter"], true);
@@ -1635,12 +1671,12 @@ register-event "builtin-bindings"
         ))
         .unwrap();
     assert!(matches!(
-        runtime.binding_catalog().implementation(OUTLINE),
+        runtime.configuration().bindings.implementation(OUTLINE),
         Some(BindingCommand::Script)
     ));
     runtime.load_builtin_plugins().unwrap();
     assert!(matches!(
-        runtime.binding_catalog().implementation(OUTLINE),
+        runtime.configuration().bindings.implementation(OUTLINE),
         Some(BindingCommand::Script)
     ));
 }
@@ -1661,7 +1697,7 @@ register-command "outline" (list "text") "Custom outline command"
         ))
         .unwrap();
     assert!(matches!(
-        runtime.binding_catalog().implementation(OUTLINE),
+        runtime.configuration().bindings.implementation(OUTLINE),
         Some(BindingCommand::Script)
     ));
     assert!(matches!(

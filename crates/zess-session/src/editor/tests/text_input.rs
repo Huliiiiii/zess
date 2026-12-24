@@ -160,7 +160,7 @@ fn script_commands_can_forward_counted_text_actions() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "register-command \"custom-right\" 'workspace \"Move right\"\n  lambda : argument\n    obj 'type \"action\" 'name \"move-right\"\nmap-modal \"text\" \"z\" \"custom-right\"\n",
+        "register-command \"custom-right\" 'workspace \"Move right\"\n  lambda : argument\n    obj 'type \"action\" 'name \"move-right\"\nconfigure\n  keys text (normal select)\n    \"z\" \"custom-right\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();
@@ -271,20 +271,16 @@ fn counts_and_key_prefixes_remain_separate_until_cancelled() {
 
 #[test]
 fn publishing_updated_bindings_clears_the_previous_prefix() {
-    let scripts = Fixture::new();
     let fixture = Fixture::new();
-    let mut session = fixture.session(&[]);
+    let config = fixture.write("config.w", "");
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.input("g");
     assert_eq!(session.client_state.key_sequence.keys(), ["g"]);
-    session
-        .scripts
-        .as_mut()
-        .unwrap()
-        .load(&scripts.write(
-            "updated-keys.w",
-            "map-modal \"text\" \"z\" \"move-right\"\n",
-        ))
-        .unwrap();
-    session.snapshot();
+    fs::write(
+        &config,
+        "configure\n  keys text (normal select)\n    \"z\" \"move-right\"\n",
+    )
+    .unwrap();
+    session.command("config-reload").unwrap();
     assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
 }

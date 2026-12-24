@@ -237,27 +237,40 @@ while True:
 "#
             ),
         );
-        let settings = format!(
-            r#"
-            [[language]]
-            name = "rust"
-            file-types = ["zess-test-rust"]
-            language-id = "custom-rust"
-
-            [language-server.rust-analyzer]
-            command = "python3"
-            args = [{}, "argument with spaces"]
-            "#,
-            serde_json::to_string(script.to_str().unwrap()).unwrap()
-        );
-        fs::write(config.join("languages.toml"), settings).unwrap();
+        fs::write(
+            config.join("language-settings.w"),
+            format!(
+                r#"require "zess/config"
+configure
+  language rust
+    file-types : array "zess-test-rust"
+    language-id "module-rust"
+  language-server rust-analyzer
+    command "python3"
+    args : array {} "argument with spaces"
+"#,
+                serde_json::to_string(script.to_str().unwrap()).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            config.join("init.w"),
+            r#"require "language-settings"
+configure
+  editor
+    scroll-lines 5
+  language rust
+    language-id "custom-rust"
+"#,
+        )
+        .unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "editor::tests::lsp_definition::user_language_settings_select_the_file_language_and_launch_its_server",
             ])
             .env(CHILD, &fixture.0)
-            .env("XDG_CONFIG_HOME", config.parent().unwrap())
+            .env("XDG_CONFIG_HOME", fixture.0.join("config"))
             .output()
             .unwrap();
         assert!(
@@ -270,9 +283,10 @@ while True:
     }
 
     let workspace = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    let config = workspace.join("config/zess/init.w");
     let source = workspace.join("main.zess-test-rust");
     fs::write(&source, "fn main() {}\n").unwrap();
-    let mut session = Session::new(workspace.clone(), &[source], None).unwrap();
+    let mut session = Session::new(workspace.clone(), &[source], Some(config)).unwrap();
     let buffer = session.snapshot().workspace.current.unwrap();
     assert_eq!(
         session.document(buffer).unwrap().language_id(),
@@ -281,6 +295,7 @@ while True:
     let local =
         zess_text::TextBuffer::new_with_path("fn main() {}\n", Path::new("main.zess-test-rust"));
     assert_eq!(local.language_id(), Some("rust"));
+    assert_eq!(session.snapshot().editor_options.scroll_lines, 5);
     wait_until(&mut session, |_| workspace.join("server-opened").is_file());
 }
 

@@ -186,7 +186,7 @@ fn filtering_the_sidebar_preserves_the_complete_comparison_inventory() {
     );
     let mut input = input();
     input.event = "filter_changed".into();
-    input.options = json!({"git-view": "tree"});
+    input.options = json!({"file-layout": "tree"});
     input.query = Some(Query::default());
     let Some(GitWorktreeUpdate::Snapshot(full)) = git.update(&input).unwrap().git_worktree else {
         panic!("the first status publication should contain the complete inventory");

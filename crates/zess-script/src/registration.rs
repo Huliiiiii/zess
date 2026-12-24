@@ -206,7 +206,7 @@ fn register_statusline(engine: &mut Engine, id: usize) {
         engine.register_fn(function, move |values: Json| -> steel::rvals::Result<()> {
             let values = serde_json::from_value(values.0)
                 .map_err(|error| SteelErr::new(ErrorKind::TypeMismatch, error.to_string()))?;
-            let registry = registry_for(id)?;
+            let registry = configuration_registry(id)?;
             let mut registry = registry.borrow_mut();
             if mode_labels {
                 registry.status_mode_labels = values;
@@ -225,7 +225,7 @@ fn register_statusline(engine: &mut Engine, id: usize) {
               right: Option<StatuslineRegion>|
               -> steel::rvals::Result<()> {
             let kind = name_string(kind)?;
-            let registry = registry_for(id)?;
+            let registry = configuration_registry(id)?;
             let mut registry = registry.borrow_mut();
             let layout = registry.statusline_layouts.entry(kind).or_default();
             if let Some(left) = left {
@@ -261,59 +261,66 @@ fn register_statusline(engine: &mut Engine, id: usize) {
 
 fn register_editor_options(engine: &mut Engine, id: usize) {
     engine.register_fn(
-            "set-editor-options!",
-            move |options: SteelVal| -> steel::rvals::Result<()> {
-                let SteelVal::HashMapV(options) = options else {
-                    return Err(SteelErr::new(ErrorKind::TypeMismatch, "editor options must be an object".into()));
-                };
-                let registry = registry_for(id)?;
-                let mut registry = registry.borrow_mut();
-                let mut configured = registry.plugins.editor_options;
-                for (name, value) in options.iter() {
-                    let name = name_string(name.clone())?;
-                    match name.as_str() {
-                        "mouse" => configured.mouse = bool::from_steelval(value).map_err(|_| SteelErr::new(ErrorKind::TypeMismatch, "mouse must be a boolean".into()))?,
-                        "scroll-lines" => configured.scroll_lines = unsigned_integer(value).and_then(|value| usize::try_from(value).ok()).filter(|value| *value > 0 && isize::try_from(*value).is_ok()).ok_or_else(|| SteelErr::new(ErrorKind::TypeMismatch, "scroll-lines must be a positive integer no greater than isize::MAX".into()))?,
-                        "preview-debounce-ms" => {
-                            let milliseconds = unsigned_integer(value).ok_or_else(|| {
-                                SteelErr::new(
-                                    ErrorKind::TypeMismatch,
-                                    "preview-debounce-ms must be a non-negative integer".into(),
-                                )
-                            })?;
-                            let duration = Duration::from_millis(milliseconds);
-                            if Instant::now().checked_add(duration).is_none() {
-                                return Err(SteelErr::new(
-                                    ErrorKind::TypeMismatch,
-                                    "preview-debounce-ms exceeds the supported time range".into(),
-                                ));
-                            }
-                            configured.preview_debounce = duration;
-                        }
-                        _ => return Err(SteelErr::new(ErrorKind::TypeMismatch, format!("unknown editor option {name}"))),
+        "%configure-editor",
+        move |fields: Vec<(String, SteelVal)>| -> steel::rvals::Result<()> {
+            let registry = configuration_registry(id)?;
+            let mut registry = registry.borrow_mut();
+            let mut configured = registry.plugins.editor_options;
+            let mut theme = None;
+            for (name, value) in fields {
+                match name.as_str() {
+                    "theme" => theme = Some(name_string(value)?),
+                    "mouse" => {
+                        configured.mouse = bool::from_steelval(&value).map_err(|_| {
+                            SteelErr::new(ErrorKind::TypeMismatch, "mouse must be a boolean".into())
+                        })?;
                     }
+                    "scroll-lines" => {
+                        configured.scroll_lines = unsigned_integer(&value)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .filter(|value| *value > 0 && isize::try_from(*value).is_ok())
+                            .ok_or_else(|| SteelErr::new(
+                                ErrorKind::TypeMismatch,
+                                "scroll-lines must be a positive integer no greater than isize::MAX".into(),
+                            ))?;
+                    }
+                    "preview-debounce-ms" => {
+                        let milliseconds = unsigned_integer(&value).ok_or_else(|| {
+                            SteelErr::new(
+                                ErrorKind::TypeMismatch,
+                                "preview-debounce-ms must be a non-negative integer".into(),
+                            )
+                        })?;
+                        let duration = Duration::from_millis(milliseconds);
+                        if Instant::now().checked_add(duration).is_none() {
+                            return Err(SteelErr::new(
+                                ErrorKind::TypeMismatch,
+                                "preview-debounce-ms exceeds the supported time range".into(),
+                            ));
+                        }
+                        configured.preview_debounce = duration;
+                    }
+                    _ => return Err(SteelErr::new(
+                        ErrorKind::TypeMismatch,
+                        format!("unknown editor option {name}"),
+                    )),
                 }
-                registry.plugins.editor_options = configured;
-                Ok(())
-            },
-        );
+            }
+            registry.plugins.editor_options = configured;
+            if let Some(theme) = theme {
+                registry.configured_theme = Some(theme);
+            }
+            Ok(())
+        },
+    );
 }
 
 fn register_theme_colors(engine: &mut Engine, id: usize) {
     engine.register_fn(
-        "%set-theme-colors!",
-        move |theme: SteelVal, colors: Vec<Vec<SteelVal>>| -> steel::rvals::Result<()> {
-            let theme = name_string(theme)?;
-            let mut styles = BTreeMap::<String, TextStyle>::new();
-            for fields in colors {
-                let [scope, channel, color] = fields.as_slice() else {
-                    return Err(SteelErr::new(
-                        ErrorKind::TypeMismatch,
-                        "theme colors require a scope, a channel and a color".into(),
-                    ));
-                };
-                let scope = name_string(scope.clone())?;
-                let channel = name_string(channel.clone())?;
+        "%configure-theme",
+        move |theme: String, scope: String, fields: Vec<(String, SteelVal)>| -> steel::rvals::Result<()> {
+            let mut style = TextStyle::default();
+            for (channel, color) in &fields {
                 let color = if let SteelVal::StringV(hex) = color {
                     hex.strip_prefix('#')
                         .filter(|hex| hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -333,7 +340,6 @@ fn register_theme_colors(engine: &mut Engine, id: usize) {
                         format!("{scope} {channel} requires a #RRGGBB color or a terminal index (0 to 255)"),
                     )
                 })?;
-                let style = styles.entry(scope).or_default();
                 match channel.as_str() {
                     "fg" => style.foreground = Some(color),
                     "bg" => style.background = Some(color),
@@ -346,13 +352,11 @@ fn register_theme_colors(engine: &mut Engine, id: usize) {
                 }
             }
 
-            let registry = registry_for(id)?;
+            let registry = configuration_registry(id)?;
             let mut registry = registry.borrow_mut();
             let configured = registry.theme_overrides.entry(theme).or_default();
-            for (scope, style) in styles {
-                let previous = configured.entry(scope).or_default();
-                *previous = std::mem::take(previous).patch(&style);
-            }
+            let previous = configured.entry(scope).or_default();
+            *previous = std::mem::take(previous).patch(&style);
             Ok(())
         },
     );
@@ -360,22 +364,15 @@ fn register_theme_colors(engine: &mut Engine, id: usize) {
 
 fn register_session_options(engine: &mut Engine, id: usize) {
     engine.register_fn(
-        "set-session-options!",
-        move |options: SteelVal| -> steel::rvals::Result<()> {
-            let SteelVal::HashMapV(options) = options else {
-                return Err(SteelErr::new(
-                    ErrorKind::TypeMismatch,
-                    "session options must be an object".into(),
-                ));
-            };
-            let registry = registry_for(id)?;
+        "%configure-session",
+        move |fields: Vec<(String, SteelVal)>| -> steel::rvals::Result<()> {
+            let registry = configuration_registry(id)?;
             let mut registry = registry.borrow_mut();
             let mut on_client_exit = registry.plugins.on_client_exit;
-            for (name, value) in options.iter() {
-                let name = name_string(name.clone())?;
+            for (name, value) in fields {
                 match name.as_str() {
                     "on-client-exit" => {
-                        on_client_exit = match name_string(value.clone())?.as_str() {
+                        on_client_exit = match name_string(value)?.as_str() {
                             "keep" => zess_plugin::OnClientExit::Keep,
                             "stop-if-unused" => zess_plugin::OnClientExit::StopIfUnused,
                             _ => {
@@ -401,34 +398,20 @@ fn register_session_options(engine: &mut Engine, id: usize) {
 }
 
 fn register_view_options(engine: &mut Engine, id: usize) {
+    engine.register_fn("%option-record", |fields: Vec<(String, Json)>| {
+        let mut options = serde_json::Map::new();
+        zess_plugin::merge_options(&mut options, fields.into_iter().map(|(k, v)| (k, v.0)));
+        Json(Value::Object(options))
+    });
     engine.register_fn(
-        "set-view-options!",
-        move |kind: SteelVal, options: SteelVal| -> steel::rvals::Result<()> {
-            let kinds = match kind {
-                kind @ (SteelVal::ListV(_) | SteelVal::VectorV(_)) => {
-                    Vec::<SteelVal>::from_steelval(&kind)?
-                        .into_iter()
-                        .map(name_string)
-                        .collect::<steel::rvals::Result<Vec<_>>>()?
-                }
-                kind => vec![name_string(kind)?],
-            };
-            let options = Json::from_steelval(&options)?.0;
-
-            if !options.is_object() {
-                return Err(SteelErr::new(
-                    ErrorKind::TypeMismatch,
-                    "view options must be an object".into(),
-                ));
-            }
-
-            let registry = registry_for(id)?;
+        "%configure-view-options",
+        move |kind: String, fields: Vec<(String, Json)>| -> steel::rvals::Result<()> {
+            let registry = configuration_registry(id)?;
             let mut registry = registry.borrow_mut();
-            for kind in kinds {
-                registry.plugins.set_view_options(&kind, options.clone());
-            }
+            registry
+                .plugins
+                .update_view_options(&kind, fields.into_iter().map(|(k, v)| (k, v.0)));
             registry.status_revision += 1;
-
             Ok(())
         },
     );
@@ -436,12 +419,13 @@ fn register_view_options(engine: &mut Engine, id: usize) {
 
 fn register_commands(engine: &mut Engine, id: usize) {
     engine.register_fn(
-        "register-command-alias",
-        move |alias: SteelVal, name: SteelVal| -> steel::rvals::Result<()> {
-            registry_for(id)?
-                .borrow_mut()
-                .plugins
-                .register_command_alias(&name_string(alias)?, &name_string(name)?);
+        "%configure-aliases",
+        move |aliases: Vec<(String, String)>| -> steel::rvals::Result<()> {
+            let registry = configuration_registry(id)?;
+            let mut registry = registry.borrow_mut();
+            for (alias, name) in aliases {
+                registry.plugins.register_command_alias(&alias, &name);
+            }
             Ok(())
         },
     );
@@ -529,54 +513,43 @@ fn register_keymap(engine: &mut Engine, id: usize) {
     );
 
     engine.register_fn(
-        "map-key",
-        move |scope: SteelVal,
-              mode: SteelVal,
-              keys: SteelVal,
-              command: SteelVal|
+        "%configure-keys",
+        move |scope: String,
+              mode: String,
+              entries: Vec<(SteelVal, SteelVal)>|
               -> steel::rvals::Result<()> {
-            let (command, argument) = match command {
-                value @ SteelVal::ListV(_) => {
-                    let values = Vec::<SteelVal>::from_steelval(&value)?;
-                    let [name, argument] = values.as_slice() else {
-                        return Err(SteelErr::new(
-                            ErrorKind::TypeMismatch,
-                            "expected a command name and one argument".into(),
-                        ));
+            let bindings = entries
+                .iter()
+                .map(|(keys, command)| {
+                    let keys = key_sequence(keys.clone())?;
+                    let (command, argument) = match command {
+                        SteelVal::BoolV(false) => (None, None),
+                        SteelVal::ListV(_) => {
+                            let values = Vec::<SteelVal>::from_steelval(command)?;
+                            let [name, argument] = values.as_slice() else {
+                                return Err(SteelErr::new(
+                                    ErrorKind::TypeMismatch,
+                                    "expected a command name and one argument".into(),
+                                ));
+                            };
+                            (
+                                Some(name_string(name.clone())?),
+                                Some(name_string(argument.clone())?),
+                            )
+                        }
+                        name => (Some(name_string(name.clone())?), None),
                     };
-                    (
-                        name_string(name.clone())?,
-                        Some(name_string(argument.clone())?),
-                    )
-                }
-                name => (name_string(name)?, None),
-            };
-            registry_for(id)?
-                .borrow_mut()
-                .plugins
-                .keymap
-                .map_with_argument(
-                    &name_string(scope)?,
-                    &name_string(mode)?,
-                    key_sequence(keys)?,
-                    Some(command),
-                    argument,
-                );
-
-            Ok(())
-        },
-    );
-
-    engine.register_fn(
-        "unmap-key",
-        move |scope: SteelVal, mode: SteelVal, keys: SteelVal| -> steel::rvals::Result<()> {
-            registry_for(id)?.borrow_mut().plugins.keymap.map(
-                &name_string(scope)?,
-                &name_string(mode)?,
-                key_sequence(keys)?,
-                None,
-            );
-
+                    Ok((keys, command, argument))
+                })
+                .collect::<steel::rvals::Result<Vec<_>>>()?;
+            let registry = configuration_registry(id)?;
+            let mut registry = registry.borrow_mut();
+            for (keys, command, argument) in bindings {
+                registry
+                    .plugins
+                    .keymap
+                    .map_with_argument(&scope, &mode, keys, command, argument);
+            }
             Ok(())
         },
     );
@@ -636,6 +609,17 @@ fn registry_for(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> 
         })
 }
 
+fn configuration_registry(id: usize) -> steel::rvals::Result<Rc<RefCell<ScriptRegistry>>> {
+    let registry = registry_for(id)?;
+    if !registry.borrow().configuration_open {
+        return Err(SteelErr::new(
+            ErrorKind::Generic,
+            "configure is only available while loading configuration".into(),
+        ));
+    }
+    Ok(registry)
+}
+
 fn status_element(value: SteelVal) -> steel::rvals::Result<zess_plugin::StatusElement> {
     use zess_plugin::StatusElement;
     match value {
@@ -675,7 +659,7 @@ fn status_element(value: SteelVal) -> steel::rvals::Result<zess_plugin::StatusEl
 
 fn key_sequence(value: SteelVal) -> steel::rvals::Result<Vec<String>> {
     let keys = match value {
-        SteelVal::StringV(key) => vec![key.to_string()],
+        SteelVal::StringV(key) | SteelVal::SymbolV(key) => vec![key.to_string()],
         value @ (SteelVal::ListV(_) | SteelVal::VectorV(_)) => {
             Vec::<SteelVal>::from_steelval(&value)?
                 .into_iter()
@@ -685,7 +669,7 @@ fn key_sequence(value: SteelVal) -> steel::rvals::Result<Vec<String>> {
         _ => {
             return Err(SteelErr::new(
                 ErrorKind::TypeMismatch,
-                "keys must be a string, list, or vector of key tokens".into(),
+                "keys must be a name, list, or vector of key tokens".into(),
             ));
         }
     };

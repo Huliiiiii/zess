@@ -38,7 +38,7 @@ fn configured_labels_override_defaults_and_keep_their_full_length() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "require \"zess/status\"\nset-mode-labels! : obj 'normal \"Editing\" \"custom\" \"Custom\"\n",
+        "require \"zess/status\"\nconfigure\n  mode-labels\n    normal \"Editing\"\n    custom \"Custom\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -67,10 +67,10 @@ fn configured_labels_override_defaults_and_keep_their_full_length() {
 fn invalid_mode_label_configuration_is_rejected() {
     let fixture = Fixture::new();
     let config = fixture.0.join("config.w");
-    for labels in ["#f", "(obj 'normal 42)", "(hash 42 \"bad\")"] {
+    for labels in ["normal 42", "insert #f", "42 \"bad\""] {
         fs::write(
             &config,
-            format!("require \"zess/status\"\nset-mode-labels! {labels}\n"),
+            format!("require \"zess/status\"\nconfigure\n  mode-labels\n    {labels}\n"),
         )
         .unwrap();
         let session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();

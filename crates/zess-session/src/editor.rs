@@ -686,7 +686,8 @@ pub struct Session {
     scripts: Option<ScriptRuntime>,
     identities: IdentityRegistry,
     builtins: BuiltinPlugins,
-    theme: Theme,
+    configured_theme: Theme,
+    theme_override: Option<Theme>,
     generation: u64,
     buffers: BTreeMap<BufferId, Buffer>,
     next_id: u64,
@@ -735,9 +736,10 @@ impl Session {
         config: Option<PathBuf>,
         services: NativeServices,
     ) -> Result<Self> {
-        let syntax_provider = Arc::new(HelixSyntaxProvider::with_platform(
+        let syntax_provider = Arc::new(HelixSyntaxProvider::with_config(
             Arc::new(zess_platform::NativePlatform),
             services.file_system(),
+            config.as_deref(),
         ));
         let mut session =
             Self::with_capabilities(workspace, files, config, services, syntax_provider.clone())?;
@@ -778,7 +780,8 @@ impl Session {
             services,
             scripts: None,
             identities: IdentityRegistry::default(),
-            theme: Theme::default(),
+            configured_theme: Theme::default(),
+            theme_override: None,
             generation: 0,
             buffers: BTreeMap::new(),
             next_id: 1,
@@ -3290,22 +3293,20 @@ impl Session {
             HostRequest::ConfigureView { options } => {
                 let kind =
                     self.buffers[&self.client_state.views[&view].location.buffer].plugin_kind();
-                self.scripts
+                let runtime = self
+                    .scripts
                     .as_ref()
-                    .context("plugin runtime unavailable")?
-                    .validate_view_options_value(kind, &options)?;
-                let Value::Object(options) = options else {
-                    unreachable!("view options were validated as an object");
-                };
-                self.client_state
+                    .context("plugin runtime unavailable")?;
+                let overrides = self
+                    .client_state
                     .views
                     .get_mut(&view)
                     .unwrap()
                     .location
                     .options
                     .as_object_mut()
-                    .context("view options must be an object")?
-                    .extend(options);
+                    .context("view options must be an object")?;
+                Self::configure_view(runtime, kind, overrides, options)?;
             }
             HostRequest::OpenFile { path, line } => self.open_plugin_file(view, &path, line)?,
             HostRequest::OpenBrowserSource { path, line } => {

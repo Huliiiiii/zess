@@ -60,11 +60,7 @@ fn file_preview_wrap_is_enabled_by_default_and_can_be_disabled() {
     let content = "abcdefghijklmnopqrstuvwxyz".repeat(30);
     fs::write(fixture.0.join("note.txt"), &content).unwrap();
     let config = fixture.0.join("config.w");
-    fs::write(
-        &config,
-        "set-view-options! \"files\" : obj 'preview-wrap #f\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  files\n    preview-wrap #f\n").unwrap();
     for (config, wrap) in [(None, true), (Some(config), false)] {
         let mut session = Session::new(fixture.0.clone(), &[], config).unwrap();
         session.resize(80, 10);
@@ -237,11 +233,7 @@ fn unwrapped_previews_preserve_their_viewport_until_replacement_contents_shrink(
     fs::write(fixture.0.join("a.txt"), content("a")).unwrap();
     fs::write(fixture.0.join("b.txt"), content("b")).unwrap();
     let config = fixture.0.join("config.w");
-    fs::write(
-        &config,
-        "set-view-options! \"files\" : obj 'preview-wrap #f\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  files\n    preview-wrap #f\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("files").unwrap();
     settle(&mut session);

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod tests;
 
 use anyhow::{Context, Result, anyhow};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
     BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle,
@@ -45,6 +45,20 @@ struct ContextRegistration {
     events: Vec<String>,
 }
 
+pub fn merge_options(
+    options: &mut Map<String, Value>,
+    fields: impl IntoIterator<Item = (String, Value)>,
+) {
+    for (key, value) in fields {
+        match (options.get_mut(&key), value) {
+            (Some(Value::Object(current)), Value::Object(patch)) => merge_options(current, patch),
+            (_, value) => {
+                options.insert(key, value);
+            }
+        }
+    }
+}
+
 pub struct Registry<H> {
     identities: IdentityRegistry,
     buffers: BTreeMap<BufferKindId, BufferBackend<H>>,
@@ -55,8 +69,7 @@ pub struct Registry<H> {
     pub events: BTreeMap<String, H>,
     contexts: BTreeMap<BufferKindId, Vec<ContextRegistration>>,
     pub statuslines: BTreeMap<String, H>,
-    view_defaults: BTreeMap<BufferKindId, serde_json::Map<String, Value>>,
-    view_options: BTreeMap<BufferKindId, Value>,
+    view_options: BTreeMap<BufferKindId, Map<String, Value>>,
     pub editor_options: EditorOptions,
     pub on_client_exit: crate::OnClientExit,
     pub keymap: Keymap,
@@ -82,7 +95,6 @@ impl<H> Registry<H> {
             events: BTreeMap::new(),
             contexts: BTreeMap::new(),
             statuslines: BTreeMap::new(),
-            view_defaults: BTreeMap::new(),
             view_options: BTreeMap::new(),
             editor_options: EditorOptions::default(),
             on_client_exit: crate::OnClientExit::default(),
@@ -144,9 +156,13 @@ impl<H> Registry<H> {
         self.buffers.values()
     }
 
-    pub fn set_view_options(&mut self, kind: &str, options: Value) {
-        self.view_options
-            .insert(self.identities.intern_buffer_kind(kind), options);
+    pub fn update_view_options(
+        &mut self,
+        kind: &str,
+        fields: impl IntoIterator<Item = (String, Value)>,
+    ) {
+        let kind = self.identities.intern_buffer_kind(kind);
+        merge_options(self.view_options.entry(kind).or_default(), fields);
     }
 
     pub const fn catalog(&self) -> &CommandCatalog {
@@ -346,17 +362,14 @@ impl<H> Registry<H> {
         kind: &str,
         overrides: Option<&serde_json::Map<String, Value>>,
     ) -> Value {
-        let mut options = serde_json::Map::new();
-        if let Some(kind) = self.identities.buffer_kind(kind) {
-            if let Some(defaults) = self.view_defaults.get(&kind) {
-                options.clone_from(defaults);
-            }
-            if let Some(configured) = self.view_options.get(&kind).and_then(Value::as_object) {
-                options.extend(configured.clone());
-            }
-        }
+        let mut options = self
+            .identities
+            .buffer_kind(kind)
+            .and_then(|id| self.view_options.get(&id))
+            .cloned()
+            .unwrap_or_default();
         if let Some(overrides) = overrides {
-            options.extend(overrides.clone());
+            merge_options(&mut options, overrides.clone());
         }
         Value::Object(options)
     }
@@ -366,13 +379,11 @@ impl<H> Registry<H> {
     }
 
     pub fn all_view_options(&self) -> BTreeMap<String, Value> {
-        self.view_defaults
-            .keys()
-            .chain(self.view_options.keys())
-            .map(|kind| {
+        self.view_options
+            .iter()
+            .map(|(kind, options)| {
                 let name = self.identities.buffer_kind_name(*kind).to_string();
-                let options = self.view_options(&name);
-                (name, options)
+                (name, Value::Object(options.clone()))
             })
             .collect()
     }
@@ -436,12 +447,7 @@ impl<H> Registry<H> {
     }
 
     pub fn validate_view_options(&self) -> Result<()> {
-        let kinds = self
-            .view_defaults
-            .keys()
-            .chain(self.view_options.keys())
-            .collect::<BTreeSet<_>>();
-        for kind in kinds {
+        for kind in self.view_options.keys() {
             let name = self.identities.buffer_kind_name(*kind).to_string();
             self.validate_view_options_value(Some(&name), &self.view_options(&name))
                 .with_context(|| format!("view options for {name}"))?;
@@ -492,9 +498,12 @@ impl<H> Registry<H> {
 }
 
 impl<H> PluginRegistrar for Registry<H> {
-    fn view_defaults(&mut self, kind: &str, options: serde_json::Map<String, Value>) {
-        self.view_defaults
-            .insert(self.identities.intern_buffer_kind(kind), options);
+    fn view_defaults(&mut self, kind: &str, mut options: Map<String, Value>) {
+        let kind = self.identities.intern_buffer_kind(kind);
+        if let Some(configured) = self.view_options.remove(&kind) {
+            merge_options(&mut options, configured);
+        }
+        self.view_options.insert(kind, options);
     }
 
     fn scope(&mut self, id: &str, label: &str) {

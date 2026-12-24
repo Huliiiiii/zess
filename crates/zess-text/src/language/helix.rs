@@ -32,6 +32,8 @@ pub struct HelixSyntaxProvider {
     configuration_error: Option<anyhow::Error>,
 }
 
+static SHARED: OnceLock<Arc<HelixSyntaxProvider>> = OnceLock::new();
+
 impl Default for HelixSyntaxProvider {
     fn default() -> Self {
         Self::with_platform(Arc::new(NativePlatform), Arc::new(NativeFileSystem))
@@ -41,15 +43,26 @@ impl Default for HelixSyntaxProvider {
 impl HelixSyntaxProvider {
     /// Loads the host's language configuration, falling back to the bundled catalog on error.
     pub fn with_platform(platform: Arc<dyn Platform>, filesystem: Arc<dyn FileSystem>) -> Self {
-        let (loader, configuration_error) =
-            match load_user_config(platform.as_ref(), filesystem.as_ref(), language_loader) {
-                Ok(loader) => (loader, None),
-                Err(error) => (
-                    language_loader(bundled_config())
-                        .expect("bundled language configuration is valid"),
-                    Some(error),
-                ),
-            };
+        Self::with_config(platform, filesystem, None)
+    }
+
+    pub fn with_config(
+        platform: Arc<dyn Platform>,
+        filesystem: Arc<dyn FileSystem>,
+        entry: Option<&Path>,
+    ) -> Self {
+        let (loader, configuration_error) = match load_user_config(
+            platform.as_ref(),
+            filesystem.as_ref(),
+            entry,
+            language_loader,
+        ) {
+            Ok(loader) => (loader, None),
+            Err(error) => (
+                language_loader(bundled_config()).expect("bundled language configuration is valid"),
+                Some(error),
+            ),
+        };
         Self {
             platform,
             filesystem,
@@ -65,8 +78,19 @@ impl HelixSyntaxProvider {
 
     /// Returns the language catalog shared by buffers on this host.
     pub fn shared() -> Arc<Self> {
-        static PROVIDER: OnceLock<Arc<HelixSyntaxProvider>> = OnceLock::new();
-        PROVIDER.get_or_init(|| Arc::new(Self::default())).clone()
+        SHARED.get_or_init(|| Arc::new(Self::default())).clone()
+    }
+
+    /// Selects the local client's startup file before it creates any buffers.
+    pub fn initialize_shared(entry: &Path) -> Result<()> {
+        let provider = Self::with_config(
+            Arc::new(NativePlatform),
+            Arc::new(NativeFileSystem),
+            Some(entry),
+        );
+        SHARED
+            .set(Arc::new(provider))
+            .map_err(|_| anyhow!("client language settings have already been loaded"))
     }
 
     pub(crate) fn language_for_filename(&self, filename: &Path) -> Option<Language> {

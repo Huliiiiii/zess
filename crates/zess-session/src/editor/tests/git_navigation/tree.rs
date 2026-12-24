@@ -96,7 +96,7 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
         .request(
             flat,
             HostRequest::ConfigureView {
-                options: json!({"git-view":"flat"}),
+                options: json!({"file-layout":"flat"}),
             },
         )
         .unwrap();
@@ -129,7 +129,7 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
     session.command("config-reload").unwrap();
     settle(&mut session);
     assert_eq!(
-        session.client_state.views[&flat].location.options["git-view"],
+        session.client_state.views[&flat].location.options["file-layout"],
         "flat"
     );
     assert!(
@@ -159,11 +159,7 @@ fn changes_can_be_configured_flat_while_commit_files_keep_the_default_tree() {
     git(&fixture, &["commit", "--quiet", "-m", "nested files"]);
     fs::write(fixture.0.join("src/a.rs"), "changed\n").unwrap();
     let config = fixture.0.join("config.w");
-    fs::write(
-        &config,
-        "set-view-options! \"git\" : obj 'git-view \"flat\"\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  git\n    file-layout \"flat\"\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert!(session.generation > 0, "{}", session.client_state.status);
     session.command("git").unwrap();
@@ -229,7 +225,7 @@ fn commit_file_counts_follow_tree_and_flat_projections() {
         .request(
             source,
             HostRequest::ConfigureView {
-                options: json!({"git-view":"flat"}),
+                options: json!({"file-layout":"flat"}),
             },
         )
         .unwrap();
@@ -256,7 +252,7 @@ fn external_file_changes_refresh_line_counts_in_both_projections() {
         .request(
             flat,
             HostRequest::ConfigureView {
-                options: json!({"git-view":"flat"}),
+                options: json!({"file-layout":"flat"}),
             },
         )
         .unwrap();
@@ -280,15 +276,11 @@ fn external_file_changes_refresh_line_counts_in_both_projections() {
 fn invalid_projection_configuration_keeps_the_builtin_tree_at_startup() {
     let fixture = nested_files();
     let config = fixture.0.join("config.w");
-    fs::write(
-        &config,
-        "set-view-options! \"git\" : obj 'git-view \"other\"\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  git\n    file-layout \"other\"\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert_eq!(
         session.client_state.status.to_string(),
-        "reload failed: view options for git: git-view must be \"tree\" or \"flat\""
+        "reload failed: view options for git: file-layout must be \"tree\" or \"flat\""
     );
     session.command("git").unwrap();
     settle(&mut session);

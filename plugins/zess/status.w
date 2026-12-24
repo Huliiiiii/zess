@@ -1,30 +1,24 @@
 require-builtin zess/native
-require "zess/config"
 require "zess/status-layout"
 
 provide
-  . statusline status-span status-mode status-mode-span status-position status-source-position set-mode-labels!
-  . status-modified status-loading status-plugin status-text status-format set-status-formats! default-statusline
-  . statusline-layout set-statusline-layout! register-statusline-component
+  . statusline status-span status-mode status-mode-span status-position status-source-position
+  . status-modified status-loading status-plugin status-text status-format default-statusline
+  . register-statusline-component %configure-mode-labels %configure-status-formats %configure-statusline
 
 define default-status-formats : %status-format-defaults
 define status-formats : hash
 
-define-syntax statusline-layout
-  syntax-rules ()
-    : _ kind region ...
-      set-statusline-layout! 'kind '(region ...)
-
-define : set-status-formats! . entries
+define : %configure-status-formats fields
   let
-    : formats : %validate-status-formats : configuration-map entries
+    : formats : %validate-status-formats fields
     let loop
       : keys : hash-keys->list formats
         updated status-formats
       if (null? keys)
         begin
+          %set-status-formats updated
           set! status-formats updated
-          %set-status-formats status-formats
         let
           : key : car keys
           loop (cdr keys) : hash-insert updated key : hash-ref formats key
@@ -71,25 +65,23 @@ define mode-labels
 
 %set-status-mode-labels mode-labels
 
-define : set-mode-labels! . entries
-  let
-    : labels : configuration-map entries
-    let loop
-      : keys : hash-keys->list labels
-        updated mode-labels
-      if (null? keys)
-        begin
-          set! mode-labels updated
-          %set-status-mode-labels mode-labels
-        let*
-          : key : car keys
-            mode : if (symbol? key) (symbol->string key) key
-            label : hash-ref labels key
-          unless (string? mode)
-            error "mode label keys must be strings or symbols"
-          unless (string? label)
-            error "mode labels must be strings"
-          loop (cdr keys) : hash-insert updated mode label
+define : %configure-mode-labels labels
+  let loop
+    : keys : hash-keys->list labels
+      updated mode-labels
+    if (null? keys)
+      begin
+        %set-status-mode-labels updated
+        set! mode-labels updated
+      let*
+        : key : car keys
+          mode : if (symbol? key) (symbol->string key) key
+          label : hash-ref labels key
+        unless (string? mode)
+          error "mode label keys must be strings or symbols"
+        unless (string? label)
+          error "mode labels must be strings"
+        loop (cdr keys) : hash-insert updated mode label
 
 define : status-mode context
   let

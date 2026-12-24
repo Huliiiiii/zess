@@ -9,13 +9,13 @@ pub(super) use zess_plugin::git_tree::{
 use super::{Event, Page, browser};
 
 pub(super) fn parse_view_mode(page: Page, options: &Value) -> Result<ViewMode> {
-    match options.get("git-view") {
+    match options.get("file-layout") {
         None if page == Page::Sidebar => Ok(ViewMode::Flat),
         None => Ok(ViewMode::Tree),
         Some(value) => match value.as_str() {
             Some("tree") => Ok(ViewMode::Tree),
             Some("flat") => Ok(ViewMode::Flat),
-            _ => bail!("git-view must be \"tree\" or \"flat\""),
+            _ => bail!("file-layout must be \"tree\" or \"flat\""),
         },
     }
 }

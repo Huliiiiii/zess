@@ -8,10 +8,10 @@ fn mode_labels_fit_whole_graphemes_and_reserve_the_same_columns_when_inactive() 
     runtime
         .load(&directory.write(
             "config.w",
-            "require \"zess/status\"\nset-mode-labels! 'normal \"👩‍💻界\"\n",
+            "configure\n  mode-labels\n    normal \"👩‍💻界\"\n",
         ))
         .unwrap();
-    let config = runtime.binding_catalog().status;
+    let config = runtime.configuration().bindings.status;
     for (width, active, expected) in [
         (6, true, " 👩‍💻界 "),
         (6, false, "      "),
@@ -62,7 +62,7 @@ register-statusline "custom"
 #[test]
 fn git_sidebar_status_keeps_the_title_separate_from_totals_at_narrow_widths() {
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
-    let config = runtime.binding_catalog().status;
+    let config = runtime.configuration().bindings.status;
     let context = StatusContext {
         kind: "git-sidebar".into(),
         title: "Git".into(),
@@ -94,20 +94,24 @@ fn binding_catalog_exports_status_configuration_for_client_rendering() {
         .load(&directory.write(
             "config.w",
             r#"require "zess/status"
-set-mode-labels! : obj 'normal "N"
-set-status-formats! : obj 'pending "Waiting {count}"
-set-view-options! 'preview : obj 'statusline "preview" 'gutter #f
-statusline-layout files
-  left mode " " title
-  right
-    join " · " pending (join "/" items custom)
+configure
+  mode-labels
+    normal "N"
+  status-formats
+    pending "Waiting {count}"
+  preview
+    statusline "preview"
+    gutter #f
+  statusline files
+    left '(mode " " title)
+    right '((join " · " pending (join "/" items custom)))
 register-statusline-component 'custom
   lambda : context
     . "custom"
 "#,
         ))
         .unwrap();
-    let catalog = runtime.binding_catalog();
+    let catalog = runtime.configuration().bindings;
     let status = serde_json::to_value(catalog.status).unwrap();
     assert_eq!(status["mode_labels"]["normal"], "N");
     assert_eq!(status["status_formats"]["pending"], "Waiting {count}");
@@ -147,12 +151,14 @@ register-statusline-component 'custom
     );
     let revision = runtime.binding_revision();
     runtime
-        .engine
-        .run("(set-mode-labels! (hash 'normal \"NORMAL\"))")
+        .load(&directory.write(
+            "labels.w",
+            "configure\n  mode-labels\n    normal \"NORMAL\"\n",
+        ))
         .unwrap();
     assert!(runtime.binding_revision() > revision);
     assert_eq!(
-        runtime.binding_catalog().status.mode_labels["normal"],
+        runtime.configuration().bindings.status.mode_labels["normal"],
         "NORMAL"
     );
 }
@@ -163,10 +169,12 @@ fn plugins_can_register_components_and_declare_layouts_from_their_own_module() {
     directory.write(
         "plugin.w",
         r#"provide install
+require "zess/config"
 require "zess/status"
 define : install
-  statusline-layout plugin-buffer
-    center plugin-part
+  configure
+    statusline plugin-buffer
+      center '(plugin-part)
   register-statusline-component 'plugin-part
     lambda : context
       status-span (get context 'title "") "plugin.role"
@@ -204,8 +212,9 @@ fn source_positions_use_the_old_line_when_the_new_line_is_absent() {
 register-statusline-component 'custom
   lambda : context
     . "Configured left"
-statusline-layout diff
-  left custom
+configure
+  statusline diff
+    left '(custom)
 "#,
         ))
         .unwrap();
@@ -231,7 +240,7 @@ statusline-layout diff
     runtime
         .load(&directory.write(
             "right.w",
-            "require \"zess/status\"\nstatusline-layout diff\n  right source-position\n",
+            "configure\n  statusline diff\n    right '(source-position)\n",
         ))
         .unwrap();
     let line = runtime.format_statusline("default", &context).unwrap();
@@ -246,10 +255,10 @@ fn layouts_keep_order_styles_and_only_join_nonempty_components() {
         .load(&directory.write(
             "config.w",
             r#"require "zess/status"
-statusline-layout files
-  right
-    join " · " pending items custom
-  left mode " " title modified loading
+configure
+  statusline files
+    right '((join " · " pending items custom))
+    left '(mode " " title modified loading)
 register-statusline-component 'custom
   lambda : context
     status-span (get context 'title "") "plugin.custom"
@@ -309,9 +318,9 @@ fn nested_joins_preserve_spans_and_skip_empty_groups() {
         .load(&directory.write(
             "config.w",
             r#"require "zess/status"
-statusline-layout files
-  right
-    join "/" "a" (join ":" "" git) "" "b"
+configure
+  statusline files
+    right '((join "/" "a" (join ":" "" git) "" "b"))
 "#,
         ))
         .unwrap();
@@ -356,15 +365,14 @@ fn layout_syntax_errors_do_not_replace_the_previous_layout() {
     runtime
         .load(&directory.write(
             "config.w",
-            "require \"zess/status\"\nstatusline-layout files\n  left \"previous\"\n",
+            "configure\n  statusline files\n    left '(\"previous\")\n",
         ))
         .unwrap();
     for layout in [
-        "statusline-layout files\n  left \"changed\"\n  bottom title\n",
-        "statusline-layout files\n  left title\n  left mode\n",
-        "statusline-layout files\n  right\n    join 4 title\n",
-        "statusline-layout files\n  right\n    style \"error\" title\n",
-        "statusline-layout files\n  right 42\n",
+        "configure\n  statusline files\n    bottom '(title)\n",
+        "configure\n  statusline files\n    right 42\n",
+        "configure\n  statusline files\n    right '((join 4 title))\n",
+        "configure\n  statusline files\n    right '((style \"error\" title))\n",
     ] {
         assert!(
             runtime.load(&directory.write("invalid.w", layout)).is_err(),
@@ -390,7 +398,7 @@ fn component_references_are_checked_after_registration_and_conflicts_are_rejecte
     runtime
         .load(&directory.write(
             "layout.w",
-            "require \"zess/status\"\nstatusline-layout plugin-buffer\n  center plugin-part\n",
+            "configure\n  statusline plugin-buffer\n    center '(plugin-part)\n",
         ))
         .unwrap();
     assert!(
@@ -403,7 +411,7 @@ fn component_references_are_checked_after_registration_and_conflicts_are_rejecte
     runtime
         .load(&directory.write(
             "component.w",
-            "register-statusline-component 'plugin-part : lambda (context) \"ready\"\n",
+            "require \"zess/status\"\nregister-statusline-component 'plugin-part : lambda (context) \"ready\"\n",
         ))
         .unwrap();
     runtime.validate_statusline_layouts().unwrap();
@@ -434,12 +442,13 @@ fn only_builtin_formatters_use_the_layout_for_the_current_kind() {
     runtime
         .load(&directory.write(
             "config.w",
-            r#"statusline-layout files
-  left "files layout"
-statusline-layout preview
-  left "preview layout"
-statusline-layout diff
-  left "diff layout"
+            r#"configure
+  statusline files
+    left '("files layout")
+  statusline preview
+    left '("preview layout")
+  statusline diff
+    left '("diff layout")
 "#,
         ))
         .unwrap();
@@ -483,7 +492,9 @@ fn partial_updates_preserve_default_and_previously_configured_regions() {
         runtime
             .load(&directory.write(
                 "first.w",
-                &format!("statusline-layout {formatter}\n  right \"configured right\"\n"),
+                &format!(
+                    "configure\n  statusline {formatter}\n    right '(\"configured right\")\n"
+                ),
             ))
             .unwrap();
         let line = runtime.format_statusline(formatter, &context).unwrap();
@@ -509,7 +520,9 @@ fn partial_updates_preserve_default_and_previously_configured_regions() {
         runtime
             .load(&directory.write(
                 "second.w",
-                &format!("statusline-layout {formatter}\n  center \"configured center\"\n"),
+                &format!(
+                    "configure\n  statusline {formatter}\n    center '(\"configured center\")\n"
+                ),
             ))
             .unwrap();
         let line = runtime.format_statusline(formatter, &context).unwrap();
@@ -518,7 +531,7 @@ fn partial_updates_preserve_default_and_previously_configured_regions() {
         runtime
             .load(&directory.write(
                 "empty.w",
-                &format!("statusline-layout {formatter}\n  left\n"),
+                &format!("configure\n  statusline {formatter}\n    left '()\n"),
             ))
             .unwrap();
         let line = runtime.format_statusline(formatter, &context).unwrap();
@@ -532,6 +545,12 @@ fn partial_updates_preserve_default_and_previously_configured_regions() {
 fn replacing_a_region_removes_its_old_component_references() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
-    runtime.load(&directory.write("config.w", "require \"zess/status\"\nstatusline-layout files\n  right missing-part\nstatusline-layout files\n  right \"replacement\"\n")).unwrap();
+    runtime
+        .load(&directory.write(
+            "config.w",
+            "configure\n  statusline files\n    right '(missing-part)\n\
+             configure\n  statusline files\n    right '(\"replacement\")\n",
+        ))
+        .unwrap();
     runtime.validate_statusline_layouts().unwrap();
 }

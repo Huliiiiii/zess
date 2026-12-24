@@ -17,18 +17,18 @@ impl Session {
         let Some(runtime) = &self.scripts else {
             return BindingCatalog::default();
         };
-        let mut catalog = runtime.binding_catalog();
-        let overrides = runtime.theme_overrides();
+        let mut config = runtime.configuration();
+        let mut catalog = config.bindings;
         catalog.themes = Theme::ALL
             .into_iter()
             .map(|theme| {
                 let name = theme.name();
-                let overrides = overrides.get(name);
-                let (palette, terminal_blends) = theme.palette(overrides);
+                let overrides = config.theme_overrides.remove(name);
+                let (palette, terminal_blends) = theme.palette(overrides.as_ref());
                 let layer = ThemeStyleLayer {
                     palette,
                     terminal_blends,
-                    overrides: overrides.cloned().unwrap_or_default(),
+                    overrides: overrides.unwrap_or_default(),
                 };
                 (name.to_owned(), layer)
             })

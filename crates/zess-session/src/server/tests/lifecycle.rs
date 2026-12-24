@@ -9,7 +9,7 @@ impl Server {
         policy: &str,
         create_session: impl FnOnce(PathBuf, PathBuf) -> Result<Session> + Send + 'static,
     ) -> Self {
-        let options = format!("set-session-options! : obj 'on-client-exit '{policy}\n");
+        let options = format!("configure\n  session\n    on-client-exit '{policy}\n");
         Self::spawn("lifecycle", move |workspace, endpoint| {
             let config = workspace.join("init.w");
             fs::write(&config, options)?;

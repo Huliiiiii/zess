@@ -4017,6 +4017,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "steel-parser",
  "string-interner",
  "trie-rs",
  "unicode-segmentation",
@@ -4026,6 +4027,7 @@ dependencies = [
  "zess-filter",
  "zess-git",
  "zess-ui",
+ "zess-wisp",
 ]
 
 [[package]]
@@ -4175,6 +4177,8 @@ dependencies = [
  "helix-loader",
  "helix-stdx",
  "serde",
+ "steel-core",
+ "steel-parser",
  "tempfile",
  "toml",
  "unicode-segmentation",
@@ -4185,6 +4189,7 @@ dependencies = [
  "zess-plugin",
  "zess-protocol",
  "zess-ui",
+ "zess-wisp",
 ]
 
 [[package]]
@@ -4214,6 +4219,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hegeltest",
+ "zess-platform",
 ]
 
 [[package]]

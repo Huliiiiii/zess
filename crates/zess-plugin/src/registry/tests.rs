@@ -94,7 +94,7 @@ fn invalid_layout_options_are_rejected_at_startup_and_on_view_updates() {
                 .validate_view_options_value(Some(kind), &options)
                 .is_err()
         );
-        registry.set_view_options(kind, options);
+        registry.update_view_options(kind, options.as_object().unwrap().clone());
         assert!(registry.validate_view_options().is_err());
     }
 }

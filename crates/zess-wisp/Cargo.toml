@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+zess-platform.workspace = true
 
 [dev-dependencies]
 hegel.workspace = true

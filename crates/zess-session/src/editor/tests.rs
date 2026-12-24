@@ -284,7 +284,11 @@ fn system_copy_uses_the_same_command_for_default_and_custom_bindings() {
     let content = "中文 clipboard\nsecond line\n";
     fs::write(&path, content).unwrap();
     let config = fixture.0.join("config.w");
-    fs::write(&config, "map-modal \"text\" \"y\" \"yank-to-clipboard\"\n").unwrap();
+    fs::write(
+        &config,
+        "configure\n  keys text (normal select)\n    \"y\" \"yank-to-clipboard\"\n",
+    )
+    .unwrap();
     for custom in [false, true] {
         let mut session = Session::new(
             fixture.0.clone(),
@@ -939,17 +943,15 @@ fn opening_files_uses_the_same_action_for_default_and_custom_bindings() {
     let fixture = Fixture::new();
     let path = fixture.0.join("note.txt");
     fs::write(&path, "source").unwrap();
+    let config = scripts.write(
+        "custom-key.w",
+        "configure\n  keys files (normal select)\n    \"o\" \"files.open\"",
+    );
     for keys in [vec!["Enter"], vec!["g", "f"], vec!["o"]] {
-        let mut session = fixture.session(&[]);
+        let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
         session.command("files").unwrap();
         settle(&mut session);
         let source = session.client_state.focus;
-        session
-            .scripts
-            .as_mut()
-            .unwrap()
-            .load(&scripts.write("custom-key.w", "map-modal \"files\" \"o\" \"files.open\""))
-            .unwrap();
         for key in keys {
             session.input(key);
         }
@@ -1020,11 +1022,7 @@ fn preview_horizontal_scroll_stops_at_the_content_edges() {
     fs::write(fixture.0.join("note.txt"), "short\n").unwrap();
     let configuration = Fixture::new();
     let config = configuration.0.join("config.w");
-    fs::write(
-        &config,
-        "set-view-options! \"files\" : obj 'preview-wrap #f\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  files\n    preview-wrap #f\n").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     session.command("files").unwrap();
     settle(&mut session);

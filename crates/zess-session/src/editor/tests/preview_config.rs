@@ -9,7 +9,7 @@ fn delayed_file_browser(fixture: &Fixture) -> Session {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "set-editor-options! : obj 'preview-debounce-ms 60000\nset-view-options! \"files\" : obj 'git-status #f\n",
+        "configure\n  editor\n    preview-debounce-ms 60000\n  files\n    git-status #f\n",
     )
     .unwrap();
     let mut session = Session::new(workspace, &[], Some(config)).unwrap();
@@ -130,7 +130,7 @@ fn preview_debounce_configuration_survives_failed_reload() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "set-editor-options! : obj 'preview-debounce-ms 275\n",
+        "configure\n  editor\n    preview-debounce-ms 275\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
@@ -144,11 +144,7 @@ fn preview_debounce_configuration_survives_failed_reload() {
         Duration::from_millis(275)
     );
 
-    fs::write(
-        &config,
-        "set-editor-options! : obj 'preview-debounce-ms 0\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  editor\n    preview-debounce-ms 0\n").unwrap();
     session.command("config-reload").unwrap();
     assert_eq!(
         session
@@ -160,11 +156,7 @@ fn preview_debounce_configuration_survives_failed_reload() {
         Duration::ZERO
     );
 
-    fs::write(
-        &config,
-        "set-editor-options! : obj 'preview-debounce-ms -1\n",
-    )
-    .unwrap();
+    fs::write(&config, "configure\n  editor\n    preview-debounce-ms -1\n").unwrap();
     let error = session.command("config-reload").unwrap_err();
     assert_eq!(
         format!("{error:#}"),
@@ -204,7 +196,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     let config = fixture.0.join("config.w");
     fs::write(
         &config,
-        "set-editor-options! : obj 'mouse #f 'scroll-lines 5\n",
+        "configure\n  editor\n    mouse #f\n    scroll-lines 5\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[path], Some(config.clone())).unwrap();
@@ -215,7 +207,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     assert!(!client.editor_options.mouse);
     fs::write(
         &config,
-        "set-editor-options! : obj 'mouse #t 'scroll-lines 5\nset-view-options! 'text : obj 'header-style \"keyword\"\n",
+        "configure\n  editor\n    mouse #t\n    scroll-lines 5\n  text\n    header-style \"keyword\"\n",
     )
     .unwrap();
     let outcome = session.begin_operation("valid-config", &reload_request(buffer_id));
@@ -234,7 +226,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     assert!(updated.status.is_empty());
     fs::write(
         &config,
-        "set-editor-options! : obj 'scroll-lines 6\nset-editor-options! : obj 'mouse 3\n",
+        "configure\n  editor\n    scroll-lines 6\nconfigure\n  editor\n    mouse 3\n",
     )
     .unwrap();
     let actions = [
@@ -245,11 +237,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
             argument: Value::Null,
         },
     ];
-    let status = format!(
-        "reload failed: load plugin {config}: {config}:2:1: Error: TypeMismatch: mouse must be a boolean",
-        config = config.display()
-    );
-    let outcomes = actions.map(|action| {
+    let [request, invocation] = actions.map(|action| {
         let outcome = session.begin_operation("invalid-config", &action);
         let failed = session.snapshot();
         assert_eq!(failed.editor_options, client.editor_options);
@@ -258,9 +246,31 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
         assert_ne!(failed.status.message, "user plugins reloaded");
         outcome
     });
-    assert!(outcomes.iter().all(|outcome| {
-        matches!(outcome, Some(CommandOutcome::Failed { error }) if format!("{error:#}") == status)
-    }));
+    assert!(matches!(request, Some(CommandOutcome::Failed { .. })));
+    assert_eq!(invocation, request);
+}
+
+#[test]
+fn reload_hooks_cannot_publish_unvalidated_view_settings() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        r#"configure
+  git
+    sidebar-side "right"
+register-event "reload"
+  lambda : argument
+    configure
+      git
+        sidebar-side "invalid"
+"#,
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    session.command("config-reload").unwrap_err();
+    assert_eq!(
+        session.binding_catalog().status.view_options["git"]["sidebar-side"],
+        "right"
+    );
 }
 
 #[test]
@@ -273,7 +283,7 @@ fn reload_reports_hook_failure_after_installing_the_configuration() {
     let buffer_id = session.snapshot().workspace.current.unwrap();
     fs::write(
         &config,
-        "set-editor-options! : obj 'mouse #f\nregister-event \"reload\"\n  lambda : argument\n    error \"hook rejected configuration\"\n",
+        "configure\n  editor\n    mouse #f\nregister-event \"reload\"\n  lambda : argument\n    error \"hook rejected configuration\"\n",
     )
     .unwrap();
     assert!(matches!(

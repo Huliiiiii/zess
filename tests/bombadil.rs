@@ -78,8 +78,11 @@ impl Fixture {
         fs::write(workspace.join("diff.txt"), diff_lines("WORKTREE_BETA"))?;
         let config = root.path().join("init.w");
         let settings = if case == "pages" {
-            r#"set-view-options! 'files : obj 'double-click-command "data.move-down"
-map-modal "git-diff-editor" (list "C-g" "a") "diff.apply-selection"
+            r#"configure
+  files
+    double-click-command "data.move-down"
+  keys git-diff-editor (normal select)
+    ("C-g" "a") "diff.apply-selection"
 "#
         } else {
             ""

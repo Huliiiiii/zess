@@ -22,6 +22,8 @@ smallvec.workspace = true
 zess-ui.workspace = true
 
 [dev-dependencies]
+steel-parser.workspace = true
+zess-wisp.workspace = true
 blart.workspace = true
 fst.workspace = true
 trie-rs.workspace = true

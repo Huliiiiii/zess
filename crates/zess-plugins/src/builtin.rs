@@ -241,7 +241,7 @@ impl BuiltinPlugins {
                 .into_iter()
                 .collect::<serde_json::Map<_, _>>();
             if matches!(kind, "git" | "git-commit-files") {
-                defaults.insert("git-view".into(), serde_json::json!("tree"));
+                defaults.insert("file-layout".into(), serde_json::json!("tree"));
                 defaults.insert("stats-alignment".into(), serde_json::json!("all"));
                 defaults.insert("default-yank-register".into(), serde_json::json!("+"));
             }

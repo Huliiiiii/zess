@@ -1,6 +1,6 @@
 require-builtin zess/native
 
-provide set-statusline-layout! register-statusline-component
+provide %configure-statusline register-statusline-component
 
 define register-statusline-component %register-statusline-component
 
@@ -66,25 +66,23 @@ define : status-region compiled name
       %make-statusline-region (status-fragment-render fragment) (status-fragment-components fragment) : cadr entry
     . #f
 
-define : set-statusline-layout! kind regions
-  unless (list? regions)
-    error "statusline layout regions must be a list"
+define : %configure-statusline kind regions
   let loop
-    : remaining regions
+    : names : hash-keys->list regions
       compiled : hash
-    if (null? remaining)
+    if (null? names)
       %register-statusline-layout kind
         status-region compiled 'left
         status-region compiled 'center
         status-region compiled 'right
       let*
-        : region : car remaining
-          name : if (and (list? region) (pair? region)) (car region) #f
+        : name : car names
+          elements : hash-ref regions name
         unless (member name '(left center right))
           error : string-append "unknown statusline region: " : to-string name
-        when (hash-contains? compiled name)
-          error : string-append "duplicate statusline region: " : to-string name
+        unless (list? elements)
+          error "statusline region requires a list of elements"
         let
-          : fragment : status-sequence (map compile-status-element (cdr region)) '()
-          loop (cdr remaining)
-            hash-insert compiled name : list fragment : cdr region
+          : fragment : status-sequence (map compile-status-element elements) '()
+          loop (cdr names)
+            hash-insert compiled name : list fragment elements

@@ -417,10 +417,6 @@ impl TerminalFocus {
         }
     }
 
-    pub(super) const fn is_remote(&self) -> bool {
-        matches!(self, Self::Remote { .. })
-    }
-
     pub(super) const fn message(&self) -> Option<ClientMessage> {
         let Self::Remote {
             generation,

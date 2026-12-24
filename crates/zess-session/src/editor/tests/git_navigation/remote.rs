@@ -111,7 +111,9 @@ fn a_script_bound_to_a_key_can_push_and_set_the_upstream() {
 register-command "publish-main" 'workspace "Push main"
   lambda : argument
     request-action "git" : obj 'argument "push -u origin main"
-map-modal "text" "X" "publish-main"
+configure
+  keys text (normal select)
+    "X" "publish-main"
 "#,
     );
     let mut session = Session::new(local.0.clone(), &[], Some(config)).unwrap();

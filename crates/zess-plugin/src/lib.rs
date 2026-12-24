@@ -16,7 +16,7 @@ mod bindings;
 pub use bindings::{BindingCatalog, BindingCommand, FILTER_LIST_KEY_SCOPE, ITEM_FILTER_MODE};
 
 mod registry;
-pub use registry::{BufferBackend, ModeRegistration, Registry};
+pub use registry::{BufferBackend, ModeRegistration, Registry, merge_options};
 
 mod buffer;
 pub use buffer::{
@@ -59,7 +59,7 @@ mod layout;
 pub use layout::{Direction, GitLayoutOptions, Placement};
 
 mod options;
-pub use options::{DEFAULT_PREVIEW_DEBOUNCE, EditorOptions, OnClientExit};
+pub use options::{Configuration, DEFAULT_PREVIEW_DEBOUNCE, EditorOptions, OnClientExit};
 
 mod status;
 pub use status::{

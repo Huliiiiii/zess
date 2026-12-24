@@ -5,6 +5,7 @@ provide
 
 require-builtin zess/filter
 require "zess/keys"
+require "zess/config"
 require "zess/buffer"
 require "zess/ui"
 
@@ -87,16 +88,18 @@ define : outline-handler input
     outline-update input
 
 %register-builtin-outline outline-handler
-define-mode "outline" "filter"
+register-mode "outline" "filter"
 
 for-each
   lambda : entry
     match entry
-      : list event description keys
+      : list event description key
         let
           : name : string-append "outline." event
           register-buffer-command name description "outline" event
-          map-modal "outline" keys name
+          configure
+            keys outline (normal select)
+              ,key name
   list
     list "open" "Go to symbol" "Enter"
     list "toggle" "Toggle children" "Tab"

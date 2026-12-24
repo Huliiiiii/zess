@@ -93,6 +93,70 @@ fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
 }
 
 #[test]
+fn configured_theme_is_applied_on_startup_and_tracks_configuration_reload() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        "configure\n  editor\n    theme \"zed-one-dark\"\n",
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
+
+    assert_eq!(
+        session.snapshot().styles["ui.background"].background,
+        Some(rgb(40, 44, 51))
+    );
+
+    fs::write(
+        &config,
+        "configure\n  editor\n    theme \"catppuccin-mocha\"\n",
+    )
+    .unwrap();
+    session.command("config-reload").unwrap();
+    assert_eq!(
+        session.snapshot().styles["ui.background"].background,
+        Some(rgb(30, 30, 46))
+    );
+
+    fs::write(&config, "").unwrap();
+    session.command("config-reload").unwrap();
+    session.command("theme").unwrap();
+    assert!(
+        session
+            .client_state
+            .status
+            .message
+            .starts_with("Theme: default")
+    );
+}
+
+#[test]
+fn manually_selected_default_theme_survives_configuration_reload() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "config.w",
+        "configure\n  editor\n    theme \"zed-one-dark\"\n",
+    );
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
+    session.command("theme default").unwrap();
+
+    fs::write(
+        &config,
+        "configure\n  editor\n    theme \"catppuccin-mocha\"\n",
+    )
+    .unwrap();
+    session.command("config-reload").unwrap();
+    session.command("theme").unwrap();
+
+    assert!(
+        session
+            .client_state
+            .status
+            .message
+            .starts_with("Theme: default")
+    );
+}
+
+#[test]
 fn staged_diff_backgrounds_are_subtler_and_keep_word_highlights_in_every_theme() {
     for theme in Theme::ALL {
         let (styles, _) = theme.palette(None);
@@ -185,15 +249,7 @@ fn selected_git_rows_use_the_configured_background_and_keep_file_colors() {
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        "configure-theme zed-one-dark
-  selection bg 79
-  ui.row.selected bg 81
-  git.added fg 82
-  selection.git.deleted fg 83
-configure-theme catppuccin-mocha
-  selection bg 84
-  ui.row.selected fg 85
-",
+        "configure\n  theme zed-one-dark selection\n    bg 79\n  theme zed-one-dark ui.row.selected\n    bg 81\n  theme zed-one-dark git.added\n    fg 82\n  theme zed-one-dark selection.git.deleted\n    fg 83\n  theme catppuccin-mocha selection\n    bg 84\n  theme catppuccin-mocha ui.row.selected\n    fg 85\n",
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     for (theme, background) in [("zed-one-dark", 81), ("catppuccin-mocha", 84)] {
@@ -255,15 +311,23 @@ fn configured_colors_determine_each_staged_channel_unless_explicitly_overridden(
     let fixture = Fixture::new();
     let config = fixture.write(
         "config.w",
-        r##"configure-theme default
-  diff.added bg "#304050"
-  diff.added.staged fg 231
-  diff.added.word bg "#405060"
-  diff.deleted bg "#506070"
-  diff.deleted.word.staged bg 81
-  added.marker fg "#90a0b0"
-  added.marker.staged bg 9
-  deleted.marker.staged fg "#ffffff"
+        r##"configure
+  theme default diff.added
+    bg "#304050"
+  theme default diff.added.staged
+    fg 231
+  theme default diff.added.word
+    bg "#405060"
+  theme default diff.deleted
+    bg "#506070"
+  theme default diff.deleted.word.staged
+    bg 81
+  theme default added.marker
+    fg "#90a0b0"
+  theme default added.marker.staged
+    bg 9
+  theme default deleted.marker.staged
+    fg "#ffffff"
 "##,
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
@@ -312,18 +376,7 @@ fn configured_backgrounds_make_staged_colors_independent_of_the_terminal_after_r
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     fs::write(
         &config,
-        "configure-theme default
-  ui.background bg 81
-configure-theme catppuccin-latte
-  ui.background bg 81
-  diff.added bg 29
-configure-theme catppuccin-mocha
-  ui.background bg \"#102030\"
-  diff.added bg \"#304050\"
-configure-theme zed-one-dark
-  ui.background bg \"#102030\"
-  diff.added bg \"#304050\"
-",
+        "configure\n  theme default ui.background\n    bg 81\n  theme catppuccin-latte ui.background\n    bg 81\n  theme catppuccin-latte diff.added\n    bg 29\n  theme catppuccin-mocha ui.background\n    bg \"#102030\"\n  theme catppuccin-mocha diff.added\n    bg \"#304050\"\n  theme zed-one-dark ui.background\n    bg \"#102030\"\n  theme zed-one-dark diff.added\n    bg \"#304050\"\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();
@@ -359,22 +412,25 @@ configure-theme zed-one-dark
 #[test]
 fn configured_diff_colors_follow_the_active_theme_and_configuration_reload() {
     let fixture = Fixture::new();
-    let config = fixture.0.join("config.w");
-    fs::write(
-        &config,
-        r##"configure-theme default
-  diff.added bg "#28394b"
-  diff.added.gutter bg 81
-  diff.deleted fg "#f1abab"
-  diff.deleted.gutter bg "#9d4279"
-  diff.deleted.selected bg "#713865"
-configure-theme default
-  diff.added fg 231
-configure-theme catppuccin-latte
-  diff.added bg "#242c46"
+    let config = fixture.write(
+        "config.w",
+        r##"configure
+  theme default diff.added
+    bg "#28394b"
+  theme default diff.added
+    fg 231
+  theme default diff.added.gutter
+    bg 81
+  theme default diff.deleted
+    fg "#f1abab"
+  theme default diff.deleted.gutter
+    bg "#9d4279"
+  theme default diff.deleted.selected
+    bg "#713865"
+  theme catppuccin-latte diff.added
+    bg "#242c46"
 "##,
-    )
-    .unwrap();
+    );
     let defaults = fixture.session(&[]).snapshot().styles;
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
 
@@ -384,14 +440,7 @@ configure-theme catppuccin-latte
         Some(StyleColor::Indexed(231))
     );
     for (scope, color) in [
-        (
-            "diff.added",
-            StyleColor::Rgb {
-                red: 0x28,
-                green: 0x39,
-                blue: 0x4b,
-            },
-        ),
+        ("diff.added", rgb(0x28, 0x39, 0x4b)),
         ("diff.added.gutter", StyleColor::Indexed(81)),
         (
             "diff.deleted.gutter",
@@ -449,7 +498,7 @@ configure-theme catppuccin-latte
 
     fs::write(
         &config,
-        "configure-theme catppuccin-latte\n  diff.added bg 29\n",
+        "configure\n  theme catppuccin-latte diff.added\n    bg 29\n",
     )
     .unwrap();
     session.command("config-reload").unwrap();
@@ -466,22 +515,33 @@ configure-theme catppuccin-latte
 fn invalid_theme_configuration_preserves_the_active_colors() {
     let fixture = Fixture::new();
     let config = fixture.0.join("config.w");
-    fs::write(&config, "configure-theme default\n  diff.added bg 29\n").unwrap();
+    fs::write(
+        &config,
+        "configure\n  theme default diff.added\n    bg 29\n",
+    )
+    .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     let previous = session.snapshot().styles;
 
     for (configuration, diagnostic) in [
         (
-            "configure-theme missing\n  diff.added bg 81\n",
+            "configure\n  theme missing diff.added\n    bg 81\n",
             "unknown theme \"missing\"",
         ),
         (
-            "configure-theme default\n  diff.added foreground 81\n",
+            "configure\n  editor\n    theme \"missing\"\n",
+            "unknown theme \"missing\"",
+        ),
+        (
+            "configure\n  theme default diff.added\n    foreground 81\n",
             "use fg or bg",
         ),
-        ("configure-theme default\n  diff.added bg 256\n", "0 to 255"),
         (
-            "configure-theme default\n  diff.added bg \"#abcd\"\n",
+            "configure\n  theme default diff.added\n    bg 256\n",
+            "0 to 255",
+        ),
+        (
+            "configure\n  theme default diff.added\n    bg \"#abcd\"\n",
             "#RRGGBB",
         ),
     ] {

@@ -643,7 +643,7 @@ impl Session {
                     let names = Theme::ALL.iter().map(Theme::name).collect::<Vec<_>>();
                     self.client_state.status = format!(
                         "Theme: {} (available: {})",
-                        self.theme.name(),
+                        self.theme().name(),
                         names.join(", ")
                     )
                     .into();
@@ -797,9 +797,10 @@ impl Session {
     }
 
     pub(super) fn set_theme(&mut self, name: &str) -> Result<()> {
-        self.theme = Theme::named(name)
+        let theme = Theme::named(name)
             .with_context(|| format!("Unknown theme {name:?}. Run :theme to list themes."))?;
-        self.client_state.status = format!("Theme: {}", self.theme.name()).into();
+        self.client_state.status = format!("Theme: {}", theme.name()).into();
+        self.theme_override = Some(theme);
         Ok(())
     }
 

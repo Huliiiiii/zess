@@ -3,6 +3,8 @@
 
 use anyhow::{Result, bail, ensure};
 
+pub mod modules;
+
 #[cfg(test)]
 mod tests;
 

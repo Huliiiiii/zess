@@ -15,6 +15,7 @@ use std::{
     hint::black_box,
     time::{Duration, Instant},
 };
+use steel_parser::{ast::ExprKind, interner::InternedString, parser::Parser};
 use zess_plugin::{KeyResolution, KeyScopeId, KeyState, Keymap, ModeId, ResolvedBinding};
 
 #[derive(Clone)]
@@ -136,61 +137,122 @@ fn fixture(size: usize, deep: bool) -> Fixture {
     }
 }
 
-// Parse only the literal map-modal/map-key declarations currently in defaults.w.
-// This is the actual script distribution; NativePlugin registrations are excluded.
+// Parse the top-level literal key declarations in defaults.w. Nested dynamic
+// configure calls and NativePlugin registrations are outside the fixture.
 fn defaults() -> Vec<Mapping> {
     let mut mappings = Vec::new();
-    for line in include_str!("../../../plugins/defaults.w").lines() {
-        let modal = line.starts_with("map-modal ");
-        if !modal && !line.starts_with("map-key ") {
+    let source = zess_wisp::read(include_str!("../../../plugins/defaults.w")).unwrap();
+    let forms = Parser::parse_without_lowering(&source).unwrap();
+    for form in forms {
+        let Some(configure) = form.list() else {
+            continue;
+        };
+        if configure
+            .first_ident()
+            .is_none_or(|head| head.resolve() != "configure")
+        {
             continue;
         }
-        let mut strings = Vec::new();
-        let mut rest = line;
-        while let Some(start) = rest.find('"') {
-            rest = &rest[start..];
-            let mut escaped = false;
-            let end = rest
-                .char_indices()
-                .skip(1)
-                .find_map(|(index, c)| {
-                    if escaped {
-                        escaped = false;
-                        None
-                    } else if c == '\\' {
-                        escaped = true;
-                        None
-                    } else if c == '"' {
-                        Some(index)
-                    } else {
-                        None
+        for configuration in &configure.args[1..] {
+            let Some(keys) = configuration.list() else {
+                continue;
+            };
+            if keys
+                .first_ident()
+                .is_none_or(|head| head.resolve() != "keys")
+            {
+                continue;
+            }
+            let [_, scopes, modes, bindings @ ..] = keys.args.as_slice() else {
+                panic!("key configuration should have scope and mode selectors");
+            };
+            let scopes = literal_names(scopes);
+            let modes = literal_names(modes);
+
+            for binding in bindings {
+                let binding = binding
+                    .list()
+                    .filter(|binding| !binding.improper)
+                    .expect("key configuration entries should be proper lists");
+                let [key, command] = binding.args.as_slice() else {
+                    panic!("key configuration entries should contain a key and command");
+                };
+                let keys = literal_keys(key);
+                let command = literal_command(command);
+
+                for scope in &scopes {
+                    for mode in &modes {
+                        mappings.push(Mapping {
+                            scope: scope.clone(),
+                            mode: mode.clone(),
+                            keys: keys.clone(),
+                            command: Some(command.clone()),
+                        });
                     }
-                })
-                .unwrap();
-            strings.push(serde_json::from_str::<String>(&rest[..=end]).unwrap());
-            rest = &rest[end + 1..];
-        }
-        let offset = if modal { 1 } else { 2 };
-        assert!(
-            strings.len() > offset + 1,
-            "unsupported defaults declaration: {line}"
-        );
-        let command = strings.last().unwrap();
-        let explicit_mode = [strings[1].as_str()];
-        for mode in if modal {
-            &["normal", "select"][..]
-        } else {
-            &explicit_mode
-        } {
-            mappings.push(Mapping {
-                scope: strings[0].clone(),
-                mode: (*mode).into(),
-                keys: strings[offset..strings.len() - 1].to_vec(),
-                command: Some(command.clone()),
-            });
+                }
+            }
         }
     }
     mappings
+}
+
+fn literal_names(expression: &ExprKind) -> Vec<String> {
+    let names = if let Some(names) = expression.list().filter(|names| !names.improper) {
+        names.args.as_slice()
+    } else {
+        std::slice::from_ref(expression)
+    };
+    names
+        .iter()
+        .map(|name| {
+            name.atom_identifier()
+                .map(InternedString::resolve)
+                .or_else(|| name.string_literal())
+                .expect("key selectors should contain literal names")
+                .to_owned()
+        })
+        .collect()
+}
+
+fn literal_keys(expression: &ExprKind) -> Vec<String> {
+    if let Some(key) = expression.string_literal() {
+        return vec![key.to_owned()];
+    }
+    let keys = expression
+        .list()
+        .filter(|keys| !keys.improper)
+        .expect("key configuration should use literal keys");
+    keys.args
+        .iter()
+        .map(|key| {
+            key.string_literal()
+                .expect("multi-key bindings should contain string literals")
+                .to_owned()
+        })
+        .collect()
+}
+
+fn literal_command(expression: &ExprKind) -> String {
+    if let Some(command) = expression.string_literal() {
+        return command.to_owned();
+    }
+    let arguments = expression
+        .list()
+        .filter(|arguments| !arguments.improper)
+        .expect("key commands should be string literals or list expressions");
+    assert!(
+        arguments
+            .first_ident()
+            .is_some_and(|head| head.resolve() == "list"),
+        "key command arguments should use a list expression"
+    );
+    let [_, command, _arguments @ ..] = arguments.args.as_slice() else {
+        panic!("key command arguments should start with a command name");
+    };
+    command
+        .string_literal()
+        .expect("key command names should be string literals")
+        .to_owned()
 }
 
 fn physical_fixture() -> Fixture {

@@ -54,7 +54,7 @@ register-buffer "cancellable"
         buffer-display (if (> cancel-attempts 1) "cancelled" "ready") "" '() #f ""
         . #f
         if (cancelling? input) (list (request-mode "normal")) '()
-define-mode "cancellable" "filter"
+register-mode "cancellable" "filter"
 register-command "cancellable" 'workspace "Open a cancellable input"
   lambda : argument
     request-open-buffer "cancellable" argument
@@ -321,7 +321,7 @@ register-buffer "query-aware"
       buffer-output
         buffer-display (if (input-query input) "query present" "query missing") "" '() #f ""
         . #f '()
-define-mode "query-aware" "filter"
+register-mode "query-aware" "filter"
 register-command "query-aware" 'workspace "Open a query-aware buffer"
   lambda : argument
     request-open-buffer "query-aware" argument
