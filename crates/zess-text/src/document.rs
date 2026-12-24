@@ -126,6 +126,13 @@ impl super::TextView {
             mode: self.mode().to_owned(),
             scroll: self.scroll(),
             horizontal_scroll: self.horizontal_scroll(),
+            wrapped_anchor: if self.scroll_mode == ScrollMode::UserControlled {
+                self.wrapped
+                    .as_ref()
+                    .and_then(super::wrap::Viewport::anchor)
+            } else {
+                None
+            },
         }
     }
 }
@@ -313,6 +320,26 @@ impl TextBuffer {
         }
     }
 
+    pub fn restore_workspace_view(
+        &mut self,
+        id: u64,
+        state: &zess_protocol::workspace_view::DocumentViewState,
+    ) -> Result<()> {
+        self.restore_view(
+            id,
+            &state.ranges,
+            state.primary,
+            &state.mode,
+            state.scroll,
+            state.horizontal_scroll,
+        )?;
+        let anchor = state
+            .wrapped_anchor
+            .map(|pos| pos.min(self.rope.len_chars()));
+        self.views.get_mut(&id).unwrap().wrapped = Some(super::wrap::Viewport::Restored(anchor));
+        Ok(())
+    }
+
     pub fn restore_view(
         &mut self,
         id: u64,
@@ -364,6 +391,7 @@ impl TextBuffer {
         );
         view.scroll = scroll.min(self.rope.len_lines().saturating_sub(1));
         view.horizontal_scroll = horizontal_scroll;
+        view.wrapped = None;
         view.scroll_mode = ScrollMode::UserControlled;
         self.refresh_cursors();
         Ok(())

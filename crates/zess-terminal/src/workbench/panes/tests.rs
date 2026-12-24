@@ -781,6 +781,7 @@ fn restoring_a_view_after_document_shrink_preserves_its_positions_within_the_doc
                         mode: "select".into(),
                         scroll: 1,
                         horizontal_scroll: 2,
+                        wrapped_anchor: None,
                     }),
                 },
             }],
@@ -810,6 +811,7 @@ fn restoring_a_view_after_document_shrink_preserves_its_positions_within_the_doc
                 mode: "select".into(),
                 scroll: 1,
                 horizontal_scroll: 2,
+                wrapped_anchor: None,
             }),
         }
     );

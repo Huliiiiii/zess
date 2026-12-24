@@ -125,7 +125,7 @@ fn scrolled_diff_selections_stay_within_their_split() {
     let ViewContent::Items { rows } = &mut view.content else {
         unreachable!();
     };
-    rows[0].cells = vec![vec![span("abcdefg".into(), "ansi.diff")]];
+    rows[0].cells = vec![vec![span("abcdefg".into(), "diff.added")]];
     let mut right = view.clone();
     right.view_id = 5;
     right.horizontal_scroll = 2;
@@ -155,7 +155,7 @@ fn scrolled_diff_selections_stay_within_their_split() {
             .collect::<String>(),
         " abcde │▏cdefg▕"
     );
-    assert_eq!(&row[row.len() - 2], &span("cdefg".into(), "ansi.diff"));
+    assert_eq!(&row[row.len() - 2], &span("cdefg".into(), "diff.added"));
     let narrow = render(
         &state,
         1,
@@ -165,7 +165,7 @@ fn scrolled_diff_selections_stay_within_their_split() {
         state.styles.clone(),
     )
     .unwrap();
-    assert_eq!(narrow.rows[0].spans, [span("c".into(), "ansi.diff")]);
+    assert_eq!(narrow.rows[0].spans, [span("c".into(), "diff.added")]);
 }
 
 #[test]

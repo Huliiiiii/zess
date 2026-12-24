@@ -28,6 +28,7 @@ fn pane_stacks_roundtrip_through_save_workspace_view_and_attached_messages() {
                                     mode: "normal".into(),
                                     scroll: 1,
                                     horizontal_scroll: 0,
+                                    wrapped_anchor: None,
                                 },
                             )]
                             .into(),

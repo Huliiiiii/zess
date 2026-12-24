@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use anyhow::{Context, Result};
-use helix_core::{RopeSlice, chars::char_is_word};
+use helix_core::{LineEnding, RopeSlice, chars::char_is_word};
 use helix_stdx::rope::RopeSliceExt;
 use unicode_width::UnicodeWidthStr;
 
@@ -57,7 +57,7 @@ pub struct SourceLine {
     pub text: String,
 }
 
-fn cell_width(grapheme: RopeSlice<'_>, column: usize, tab_width: usize) -> usize {
+pub(super) fn cell_width(grapheme: RopeSlice<'_>, column: usize, tab_width: usize) -> usize {
     if grapheme == "\t" {
         tab_width - column % tab_width
     } else {
@@ -172,7 +172,7 @@ impl TextBuffer {
             let mut column = 0;
             let mut start = None;
             for grapheme in self.rope.line(line).graphemes() {
-                if grapheme == "\n" || grapheme == "\r\n" || grapheme == "\r" {
+                if LineEnding::from_rope_slice(&grapheme).is_some() {
                     start.get_or_insert((pos, column));
                     pos += grapheme.len_chars();
                     break;
@@ -197,6 +197,21 @@ impl TextBuffer {
         self.layout_text_view(id, width, height);
         let view = self.view(id);
         self.unwrapped_source_lines(view.scroll(), view.horizontal_scroll(), width, height)
+    }
+
+    pub fn wrapped_view_source_lines(
+        &mut self,
+        id: u64,
+        width: usize,
+        height: usize,
+    ) -> Vec<SourceLine> {
+        let rows = self.layout_wrapped_view(id, width, height, 0);
+        rows.into_iter()
+            .map(|row| {
+                let line = self.rope.char_to_line(row.chars.start);
+                self.source_fragment(line, row.chars.start, row.chars.end, row.first_column)
+            })
+            .collect()
     }
 
     pub fn surface_source_lines(

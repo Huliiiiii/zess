@@ -12,6 +12,7 @@ use super::{fixtures::*, *};
 #[test]
 fn clicks_follow_rendered_graphemes_after_horizontal_scrolling() {
     let mut terminal = Terminal::document("\t界a\u{301}🙂Z0123456789\n");
+    terminal.state.text_options = json!({"soft-wrap": false});
     terminal.width = 10;
     terminal.height = 8;
     let frame = terminal.render();
@@ -56,6 +57,26 @@ fn clicks_follow_rendered_graphemes_after_horizontal_scrolling() {
     terminal.mouse(MouseKind::Press, cell(&frame, "界"));
     assert_eq!(terminal.active_view(), view);
     assert_eq!(terminal.selection(), (1, 1));
+}
+
+#[test]
+fn clicks_on_wrapped_text_follow_the_source_column_and_ignore_the_blank_gutter() {
+    let mut terminal = Terminal::document("ABCDEFG界J\nnext\n");
+    terminal.width = 10;
+    terminal.height = 8;
+    let frame = terminal.render();
+    let (_, first) = cell(&frame, " 1 ABCDEFG");
+    let (x, y) = cell(&frame, "界J");
+    assert_eq!(y, first + 1);
+    assert_eq!(cell(&frame, "   界J"), (0, y));
+    assert_eq!(cell(&frame, " 2 next"), (0, y + 1));
+
+    terminal.mouse(MouseKind::Press, (x + 1, y));
+    assert_eq!(terminal.selection(), (7, 7));
+    terminal.mouse(MouseKind::Press, (x + 2, y));
+    assert_eq!(terminal.selection(), (8, 8));
+    terminal.mouse(MouseKind::Press, (x - 1, y));
+    assert_eq!(terminal.selection(), (8, 8));
 }
 
 #[test]

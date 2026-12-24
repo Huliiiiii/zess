@@ -417,6 +417,7 @@ fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
                         mode: "insert".into(),
                         scroll: 0,
                         horizontal_scroll: 0,
+                        wrapped_anchor: None,
                     }),
                 },
             }],
@@ -432,6 +433,7 @@ fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
                 mode: "insert".into(),
                 scroll: 0,
                 horizontal_scroll: 0,
+                wrapped_anchor: None,
             },
         }),
         ..Default::default()

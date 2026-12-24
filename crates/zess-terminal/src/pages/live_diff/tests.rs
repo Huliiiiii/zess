@@ -842,6 +842,7 @@ fn unstaging_a_cursor_hunk_uses_the_whole_hunk_even_with_a_partial_selection() {
         mode: "select".into(),
         scroll: 0,
         horizontal_scroll: 0,
+        wrapped_anchor: None,
     };
     documents
         .restore_view(pane.buffer_id, pane.view_id, &selection)

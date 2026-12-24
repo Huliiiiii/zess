@@ -31,6 +31,8 @@ configure
   editor
     theme "zed-one-dark"
     scroll-lines 5
+  text
+    soft-wrap #f
   git
     sidebar-side "right"
   keys global (normal select)
@@ -38,6 +40,8 @@ configure
   statusline files
     left '(mode " " title)
 ```
+
+文本缓冲区默认开启软换行。长行会随窗口宽度折行显示，文件内容保持不变。上例中的 `soft-wrap #f` 关闭软换行。
 
 Git 侧栏、变更页和提交文件页都按目录树显示文件。上面的设置把 Git 侧栏放在右侧。多个视图共用一组设置时，可将它们写在一起，例如 `(git git-commit-files)`。动态目标可用 `,kinds` 引用表达式的值。
 

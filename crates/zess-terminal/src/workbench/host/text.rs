@@ -134,7 +134,7 @@ pub(super) fn render(
                 None,
             );
         }
-        let content = line.text.trim_end_matches(['\r', '\n']);
+        let content = line.text.lines().next().unwrap_or_default();
         let mut position = line.first_char;
         let mut highlights = line.highlights.as_slice();
         let mut rendered_end = true;
@@ -197,7 +197,7 @@ pub(super) fn render(
             let number = line.line + 1;
             let digits = viewport.gutter - 1;
             for (index, row) in rows[first_row..].iter_mut().enumerate() {
-                let text = if index == 0 {
+                let text = if index == 0 && (!viewport.soft_wrap || line.first_column == 0) {
                     format!("{number:>digits$} ")
                 } else {
                     String::new()

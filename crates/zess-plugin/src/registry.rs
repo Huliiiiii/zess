@@ -424,6 +424,13 @@ impl<H> Registry<H> {
         {
             return Err(anyhow!("gutter must be a boolean"));
         }
+        if matches!(kind, Some("text") | None)
+            && options
+                .get("soft-wrap")
+                .is_some_and(|value| !value.is_boolean())
+        {
+            return Err(anyhow!("soft-wrap must be a boolean"));
+        }
         if options
             .get("double-click-command")
             .is_some_and(|command| !command.is_string())

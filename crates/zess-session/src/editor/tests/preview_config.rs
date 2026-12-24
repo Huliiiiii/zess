@@ -205,9 +205,13 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     let buffer_id = client.workspace.current.unwrap();
     assert_eq!(client.workspace_root, fixture.0.to_string_lossy());
     assert!(!client.editor_options.mouse);
+    assert!(zess_plugin::text_soft_wrap(
+        "text",
+        Some(&client.text_options)
+    ));
     fs::write(
         &config,
-        "configure\n  editor\n    mouse #t\n    scroll-lines 5\n  text\n    header-style \"keyword\"\n",
+        "configure\n  editor\n    mouse #t\n    scroll-lines 5\n  text\n    header-style \"keyword\"\n    soft-wrap #f\n",
     )
     .unwrap();
     let outcome = session.begin_operation("valid-config", &reload_request(buffer_id));
@@ -222,6 +226,10 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
     assert!(client.editor_options.mouse);
     assert_eq!(client.editor_options.scroll_lines, 5);
     assert_eq!(client.text_options["header-style"], "keyword");
+    assert!(!zess_plugin::text_soft_wrap(
+        "text",
+        Some(&client.text_options)
+    ));
     assert_eq!(session.client_state.focus, id);
     assert!(updated.status.is_empty());
     fs::write(

@@ -182,6 +182,21 @@ fn wrapped_previews_start_at_the_visible_fragment_and_realign_tabs_after_a_wrap(
 }
 
 #[test]
+fn a_fragment_ending_in_a_lone_carriage_return_keeps_its_control_glyph() {
+    let mut fragment = line(0, 0, "a\r");
+    fragment.end_of_line = false;
+    let (rows, _) = render(
+        &[fragment],
+        &TextViewport {
+            width: 2,
+            soft_wrap: true,
+            ..viewport()
+        },
+    );
+    assert_eq!(rows[0].spans[0].text, "a␍");
+}
+
+#[test]
 fn a_selection_ending_after_crlf_places_the_block_cursor_on_the_line_ending() {
     let lines = [line(0, 0, "ab\r\n"), line(1, 4, "")];
     let selection = ViewSelection::Text {

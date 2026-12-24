@@ -1,8 +1,14 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const DEFAULT_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
+
+pub fn text_soft_wrap(kind: &str, options: Option<&Value>) -> bool {
+    kind == "text"
+        && options.and_then(|options| options.get("soft-wrap")) != Some(&Value::Bool(false))
+}
 
 /// The data produced by configuration, independent of the script engine and its callbacks.
 #[derive(Serialize, Deserialize)]

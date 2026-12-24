@@ -284,23 +284,31 @@ impl Workbench {
                 spans: vec![span(fit(header, area.width), header_style(Some(options)))],
             });
         }
+        let soft_wrap = zess_plugin::text_soft_wrap(kind, Some(options));
         if let Some(mut render) =
             self.documents
-                .render(buffer_id, view_id, area.width - gutter, height, caret)
+                .render(document, area.width - gutter, height, caret, soft_wrap)
         {
             let position = self
                 .documents
                 .position(buffer_id, view_id)
                 .unwrap_or_default();
             let git_lines = self.git_gutter_lines(document, state);
-            for (i, mut row) in render.rows.into_iter().enumerate().take(height) {
+            for (mut row, line) in render
+                .rows
+                .into_iter()
+                .zip(render.source_lines)
+                .take(height)
+            {
                 if line_number_width > 0 {
-                    let line = render.scroll + i + 1;
                     row.spans.insert(
                         0,
                         span(
-                            line_number_text(line, line_number_width),
-                            if focused && position.0 + 1 == line {
+                            line.map_or_else(
+                                || " ".repeat(line_number_width),
+                                |line| line_number_text(line + 1, line_number_width),
+                            ),
+                            if focused && line == Some(position.0) {
                                 "linenr.current"
                             } else {
                                 "linenr"
@@ -309,8 +317,8 @@ impl Workbench {
                     );
                 }
                 if mark_width > 0 {
-                    let marker = git_lines
-                        .and_then(|changes| changes.line_mark(lines, render.scroll + i))
+                    let marker = line
+                        .and_then(|line| git_lines?.line_mark(lines, line))
                         .map_or_else(|| span(" ", "linenr"), ChangedLine::gutter);
                     row.spans.insert(0, marker);
                 }

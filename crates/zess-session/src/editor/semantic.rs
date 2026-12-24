@@ -436,10 +436,12 @@ impl Session {
             | Buffer::PreviewText { text, .. } => {
                 let digits = text.line_count().to_string().len();
                 let gutter = gutter_width(&options, digits, body.width);
-                let lines = if area.is_some() {
-                    text.view_source_lines(id, body.width - gutter, body.height)
-                } else {
+                let lines = if area.is_none() {
                     Vec::new()
+                } else if zess_plugin::text_soft_wrap(&kind, Some(&options)) {
+                    text.wrapped_view_source_lines(id, body.width - gutter, body.height)
+                } else {
+                    text.view_source_lines(id, body.width - gutter, body.height)
                 };
                 metrics = Some(text_metrics(text));
                 version = Some(text.version());

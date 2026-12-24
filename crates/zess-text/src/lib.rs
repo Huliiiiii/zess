@@ -33,6 +33,7 @@ mod commands;
 mod diagnostics;
 pub mod diff;
 mod source;
+mod wrap;
 pub use diagnostics::DiagnosticDirection;
 pub use source::{SourceCopyCommand, SourceLine};
 pub use zess_protocol::editor_events::Cursor;
@@ -281,6 +282,7 @@ enum PendingInput {
         kind: TextPromptKind,
         selection: Selection,
         scroll: usize,
+        wrapped: Option<wrap::Viewport>,
         horizontal_scroll: usize,
         scroll_mode: ScrollMode,
         input: String,
@@ -379,6 +381,7 @@ pub struct TextView {
     scroll: usize,
     horizontal_scroll: usize,
     scroll_mode: ScrollMode,
+    wrapped: Option<wrap::Viewport>,
     viewport_width: usize,
     viewport_height: usize,
     projected_lines: Option<Vec<ops::Range<usize>>>,
@@ -400,6 +403,7 @@ impl Default for TextView {
             scroll: 0,
             horizontal_scroll: 0,
             scroll_mode: ScrollMode::FollowSelection,
+            wrapped: None,
             viewport_width: 0,
             viewport_height: 1,
             projected_lines: None,
@@ -444,11 +448,42 @@ impl TextView {
         self.cursor
     }
 
+    fn cursor_char(&self, slice: RopeSlice) -> usize {
+        if self.mode == TextMode::Insert {
+            self.selection.primary().head
+        } else {
+            self.selection.primary().cursor(slice)
+        }
+    }
+
+    fn jump_labels(&self, slice: RopeSlice) -> HashMap<usize, char> {
+        let words = match &self.pending {
+            PendingInput::GotoWord { words, .. } => words.as_slice(),
+            _ => &[],
+        };
+        let labels =
+            (b'a'..=b'z').flat_map(|first| (b'a'..=b'z').map(move |second| (first, second)));
+        words
+            .iter()
+            .zip(labels)
+            .flat_map(|(range, (first, second))| {
+                [
+                    (range.from(), char::from(first)),
+                    (
+                        next_grapheme_boundary(slice, range.from()),
+                        char::from(second),
+                    ),
+                ]
+            })
+            .collect()
+    }
+
     fn cancel_pending_input(&mut self) {
         self.clipboard_read = None;
         if let PendingInput::Regex {
             selection,
             scroll,
+            wrapped,
             horizontal_scroll,
             scroll_mode,
             ..
@@ -456,6 +491,7 @@ impl TextView {
         {
             self.selection = selection;
             self.scroll = scroll;
+            self.wrapped = wrapped;
             self.horizontal_scroll = horizontal_scroll;
             self.scroll_mode = scroll_mode;
         }
@@ -491,6 +527,8 @@ impl ClipboardRead {
 pub struct RenderResult {
     /// Character positions for rendered cells, produced alongside the grapheme layout.
     pub hit_positions: Vec<Vec<usize>>,
+    /// Zero-based source line at each row, with no number on continuation rows.
+    pub source_lines: Vec<Option<usize>>,
     pub rows: Vec<FrameRow>,
     pub cursor: Option<(u16, u16)>,
     pub scroll: usize,
@@ -1304,6 +1342,7 @@ impl TextBuffer {
         if let PendingInput::Regex {
             selection,
             scroll,
+            wrapped,
             horizontal_scroll,
             scroll_mode,
             ..
@@ -1311,6 +1350,7 @@ impl TextBuffer {
         {
             view.selection = selection.clone();
             view.scroll = *scroll;
+            view.wrapped = wrapped.clone();
             view.horizontal_scroll = *horizontal_scroll;
             view.scroll_mode = *scroll_mode;
         }
@@ -1344,6 +1384,7 @@ impl TextBuffer {
         if let PendingInput::Regex {
             selection,
             scroll,
+            wrapped,
             horizontal_scroll,
             scroll_mode,
             ..
@@ -1351,6 +1392,7 @@ impl TextBuffer {
         {
             view.selection = selection.clone();
             view.scroll = *scroll;
+            view.wrapped = wrapped.clone();
             view.horizontal_scroll = *horizontal_scroll;
             view.scroll_mode = *scroll_mode;
         }
@@ -1621,12 +1663,7 @@ impl TextBuffer {
         let slice = self.rope.slice(..);
 
         for view in self.views.values_mut() {
-            let pos = if view.mode == TextMode::Insert {
-                view.selection.primary().head
-            } else {
-                view.selection.primary().cursor(slice)
-            }
-            .min(slice.len_chars());
+            let pos = view.cursor_char(slice).min(slice.len_chars());
             let row = slice.char_to_line(pos);
 
             view.cursor = (row, pos - slice.line_to_char(row));
@@ -1744,10 +1781,14 @@ impl TextBuffer {
             }
         }
 
-        if let Some(id) = id
-            && let Some(selection) = selection.or_else(|| transaction.selection().cloned())
-        {
-            self.views.get_mut(&id).unwrap().selection = selection;
+        if let Some(id) = id {
+            let view = self.views.get_mut(&id).unwrap();
+            if !changes.is_empty() {
+                view.scroll_mode = ScrollMode::FollowSelection;
+            }
+            if let Some(selection) = selection.or_else(|| transaction.selection().cloned()) {
+                view.selection = selection;
+            }
         }
 
         let slice = self.rope.slice(..);
@@ -2053,7 +2094,12 @@ impl TextBuffer {
         let candidates = |lines: &ops::Range<usize>, direction| {
             let start = slice.line_to_char(lines.start.min(slice.len_lines()));
             let end = slice.line_to_char(lines.end.min(slice.len_lines()));
-            jump_words(slice, start..end, cursor, direction)
+            let visible = if let Some(wrap::Viewport::Visible { chars, .. }) = &view.wrapped {
+                chars.start.clamp(start, end)..chars.end.clamp(start, end)
+            } else {
+                start..end
+            };
+            jump_words(slice, visible, cursor, direction)
         };
         let mut forward = lines
             .iter()
@@ -2647,6 +2693,15 @@ impl TextBuffer {
 
     pub fn scroll_view(&mut self, id: u64, horizontal: isize, vertical: isize) {
         self.ensure_view(id);
+        let view = &self.views[&id];
+        if matches!(view.wrapped, Some(wrap::Viewport::Visible { .. })) {
+            if vertical != 0 {
+                let (width, height) = (view.viewport_width, view.viewport_height);
+                self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::UserControlled;
+                self.layout_wrapped_view(id, width, height, vertical);
+            }
+            return;
+        }
         let line_count = self.rope.len_lines();
         let maximum_column = if horizontal == 0 {
             None
@@ -2724,6 +2779,7 @@ impl TextBuffer {
             self.readonly,
             tab_width,
             TextPaint {
+                wrapped_rows: None,
                 viewport: PreviewViewport {
                     scroll: viewport.scroll,
                     horizontal_scroll: viewport.horizontal_scroll,
@@ -2940,6 +2996,7 @@ impl TextBuffer {
         };
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
+        view.wrapped = None;
         if let Some(maximum_column) = maximum_column {
             view.horizontal_scroll = view
                 .horizontal_scroll
@@ -2954,11 +3011,7 @@ impl TextBuffer {
                 .min(slice.len_lines().saturating_sub(height.max(1)));
         }
         let (row, _) = view.cursor;
-        let cursor_char = if view.mode == TextMode::Insert {
-            view.selection.primary().head
-        } else {
-            view.selection.primary().cursor(slice)
-        };
+        let cursor_char = view.cursor_char(slice);
         let line_start = slice.line_to_char(row);
         let cursor_column =
             visual_width(&slice.slice(line_start..cursor_char).to_string(), tab_width);
@@ -3005,25 +3058,7 @@ impl TextBuffer {
             .unwrap_or_else(|| std::slice::from_ref(&default_lines));
         let scroll = lines.first().map_or(0, |lines| lines.start);
 
-        let words = match &view.pending {
-            PendingInput::GotoWord { words, .. } => words.as_slice(),
-            _ => &[],
-        };
-        let labels =
-            (b'a'..=b'z').flat_map(|first| (b'a'..=b'z').map(move |second| (first, second)));
-        let jump_labels = words
-            .iter()
-            .zip(labels)
-            .flat_map(|(range, (first, second))| {
-                [
-                    (range.from(), char::from(first)),
-                    (
-                        next_grapheme_boundary(slice, range.from()),
-                        char::from(second),
-                    ),
-                ]
-            })
-            .collect::<HashMap<_, _>>();
+        let jump_labels = view.jump_labels(slice);
         let mut rows = Vec::new();
         let mut hit_positions = Vec::new();
         let mut cursor = None;
@@ -3045,6 +3080,7 @@ impl TextBuffer {
                 self.readonly,
                 tab_width,
                 TextPaint {
+                    wrapped_rows: None,
                     viewport: PreviewViewport {
                         scroll: lines.start,
                         horizontal_scroll: view.horizontal_scroll,
@@ -3068,6 +3104,7 @@ impl TextBuffer {
         }
 
         RenderResult {
+            source_lines: lines.iter().cloned().flatten().map(Some).collect(),
             hit_positions,
             rows,
             cursor,
@@ -3199,6 +3236,7 @@ impl<'a> SyntaxStyles<'a> {
 }
 
 struct TextPaint<'a> {
+    wrapped_rows: Option<&'a [wrap::Row]>,
     viewport: PreviewViewport,
     selection: Option<&'a Selection>,
     projected_selection: Option<&'a [ops::Range<usize>]>,
@@ -3216,6 +3254,7 @@ fn paint_text(
     readonly: bool,
     tab_width: usize,
     TextPaint {
+        wrapped_rows,
         viewport,
         selection,
         projected_selection,
@@ -3226,13 +3265,15 @@ fn paint_text(
     let width = viewport.width;
     let height = viewport.height;
     let slice = rope.slice(..);
-    let start_byte = slice.line_to_byte(viewport.scroll);
-    let end_row = (viewport.scroll + height).min(slice.len_lines());
-    let end_byte = if end_row == slice.len_lines() {
-        slice.len_bytes()
-    } else {
-        slice.line_to_byte(end_row)
-    };
+    let lines = viewport.scroll..(viewport.scroll + height).min(slice.len_lines());
+    let start_char = wrapped_rows
+        .and_then(|rows| rows.first())
+        .map_or_else(|| slice.line_to_char(lines.start), |row| row.chars.start);
+    let end_char = wrapped_rows
+        .and_then(|rows| rows.last())
+        .map_or_else(|| slice.line_to_char(lines.end), |row| row.chars.end);
+    let start_byte = slice.char_to_byte(start_char);
+    let end_byte = slice.char_to_byte(end_char);
     let highlights = language.as_mut().map_or_else(Vec::new, |language| {
         language.highlights(rope, start_byte..end_byte)
     });
@@ -3242,8 +3283,6 @@ fn paint_text(
         scopes: scopes.as_deref().map_or(&[], Vec::as_slice),
     };
 
-    let start_char = slice.byte_to_char(start_byte);
-    let end_char = slice.byte_to_char(end_byte);
     let ranges = selection.map_or(&[][..], Selection::ranges);
     let first_range = ranges.partition_point(|range| {
         range.to() < start_char || (range.to() == start_char && range.from() != start_char)
@@ -3289,12 +3328,18 @@ fn paint_text(
     let mut rows = Vec::new();
 
     let mut hit_positions = Vec::new();
-    for line_index in viewport.scroll..(viewport.scroll + height).min(slice.len_lines()) {
-        let line = slice.line(line_index);
+    let row_count = wrapped_rows.map_or_else(|| lines.len(), <[_]>::len);
+    for index in 0..row_count {
+        let (start_char, line) = if let Some(rows) = wrapped_rows {
+            let row = &rows[index];
+            (row.chars.start, slice.slice(row.chars.clone()))
+        } else {
+            let line = lines.start + index;
+            (slice.line_to_char(line), slice.line(line))
+        };
         let text = line.to_string();
-        let text = text.trim_end_matches(['\r', '\n']);
-        let start_char = slice.line_to_char(line_index);
-        let start_byte = slice.line_to_byte(line_index);
+        let text = text.lines().next().unwrap_or_default();
+        let start_byte = slice.char_to_byte(start_char);
         let mut char_offset = 0;
         let mut column = 0;
         let mut spans: Vec<Span> = Vec::new();
@@ -3388,7 +3433,15 @@ fn paint_text(
                 base_style: None,
             });
         }
-        hits.resize(width, end_char);
+        let fill = if wrapped_rows.is_some()
+            && end_char < slice.len_chars()
+            && end_char == start_char + line.len_chars()
+        {
+            hits.last().copied().unwrap_or(end_char)
+        } else {
+            end_char
+        };
+        hits.resize(width, fill);
         hit_positions.push(hits);
         rows.push(FrameRow { spans });
     }

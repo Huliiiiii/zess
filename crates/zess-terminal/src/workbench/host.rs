@@ -164,7 +164,7 @@ fn render_view(
                     gutter,
                     tab_width: metrics.tab_width,
                     horizontal_scroll: view.horizontal_scroll,
-                    soft_wrap: false,
+                    soft_wrap: zess_plugin::text_soft_wrap(&view.kind, options),
                     selection: Some(&view.selection),
                     mode: &view.mode,
                     focused,

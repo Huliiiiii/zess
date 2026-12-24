@@ -350,3 +350,119 @@ fn cancelling_a_search_restores_the_selection_mode_and_viewport() {
     );
     assert!(view.scroll_mode == original.scroll_mode);
 }
+
+#[test]
+fn wrapped_rows_keep_source_positions_through_selection_and_resize() {
+    let mut buffer = TextBuffer::new("abc界e\u{301}f\nlast");
+    let render = buffer.render_wrapped(1, 4, 3, true);
+    assert_eq!(rendered_text(&render), "abc\n界e\u{301}f\nlast");
+    assert_eq!(render.source_lines, [Some(0), None, Some(1)]);
+    assert_eq!(render.hit_positions[0], [0, 1, 2, 2]);
+    assert_eq!(render.hit_positions[1], [3, 3, 4, 6]);
+
+    buffer.select_at(1, render.hit_positions[1][2], false);
+    let selected = buffer.render_wrapped(1, 4, 3, true);
+    assert_eq!(selected.cursor, Some((2, 1)));
+    assert_eq!(styled_text(&selected, SELECTION_STYLE), "e\u{301}");
+    let wide = buffer.render_wrapped(1, 8, 3, true);
+    assert_eq!(wide.cursor, Some((5, 0)));
+    assert_eq!(wide.source_lines, [Some(0), Some(1)]);
+}
+
+#[test]
+fn wrapped_scroll_moves_by_screen_rows_and_editing_follows_the_cursor() {
+    let mut buffer = TextBuffer::new("abcdefghijkl");
+    buffer.render_wrapped(1, 4, 2, true);
+    buffer.scroll_view(1, 0, 1);
+    let scrolled = buffer.render_wrapped(1, 4, 2, true);
+    assert_eq!(rendered_text(&scrolled), "efgh\nijkl");
+    assert_eq!(scrolled.cursor, None);
+    let lines = buffer.wrapped_view_source_lines(1, 4, 2);
+    assert_eq!((lines[0].first_char, lines[0].first_column), (4, 4));
+    assert_eq!(lines[1].text, "ijkl");
+
+    buffer.render_wrapped(1, 4, 1, true);
+    buffer.scroll_view(1, 0, -1);
+    assert_eq!(rendered_text(&buffer.render_wrapped(1, 4, 1, true)), "abcd");
+    buffer.set_text_mode(1, TextMode::Insert).unwrap();
+    buffer.select_at(1, 12, false);
+    let end = buffer.render_wrapped(1, 4, 2, true);
+    assert_eq!(end.cursor, Some((0, 1)));
+    buffer.scroll_view(1, 0, -2);
+    buffer.input_text(1, "m").unwrap();
+    let edited = buffer.render_wrapped(1, 4, 2, true);
+    assert_eq!(rendered_text(&edited), "ijkl\nm");
+    assert_eq!(edited.cursor, Some((1, 1)));
+    assert_eq!(buffer.text(), "abcdefghijklm");
+
+    buffer.scroll_view(1, 0, -2);
+    buffer.paste_text(1, "no").unwrap();
+    let pasted = buffer.render_wrapped(1, 4, 2, true);
+    assert_eq!(rendered_text(&pasted), "ijkl\nmno");
+    assert_eq!(pasted.cursor, Some((3, 1)));
+}
+
+#[test]
+fn a_lone_carriage_return_occupies_one_cell_even_at_a_wrap_boundary() {
+    let mut buffer = TextBuffer::new("a\rb\r\nc");
+    buffer.select_at(1, 2, false);
+    let wide = buffer.render_wrapped(1, 8, 3, true);
+    assert_eq!(rendered_text(&wide), "a␍b\nc");
+    assert_eq!(wide.cursor, Some((2, 0)));
+
+    let narrow = buffer.render_wrapped(1, 2, 3, true);
+    assert_eq!(rendered_text(&narrow), "a␍\nb\nc");
+    assert_eq!(narrow.cursor, Some((0, 1)));
+    assert_eq!(narrow.hit_positions[0], [0, 1]);
+    let lines = buffer.wrapped_view_source_lines(1, 2, 3);
+    assert_eq!(
+        (lines[1].line, lines[1].first_char, lines[1].first_column),
+        (0, 2, 2)
+    );
+}
+
+#[test]
+fn wrapped_keycaps_use_the_same_cell_width_for_line_breaks_and_the_cursor() {
+    let mut buffer = TextBuffer::new("*️⃣abcd");
+    buffer.select_at(1, 5, false);
+    let render = buffer.render_wrapped(1, 4, 2, true);
+    assert_eq!(rendered_text(&render), "*️⃣ab\ncd");
+    assert_eq!(render.cursor, Some((0, 1)));
+    assert_eq!(render.hit_positions[0], [0, 0, 3, 4]);
+}
+
+#[test]
+fn cancelling_search_restores_a_manually_scrolled_continuation() {
+    let mut buffer = TextBuffer::new("abcdefghijklmnop");
+    buffer.render_wrapped(1, 4, 2, true);
+    buffer.scroll_view(1, 0, 2);
+    assert_eq!(
+        rendered_text(&buffer.render_wrapped(1, 4, 2, true)),
+        "ijkl\nmnop"
+    );
+    buffer.execute(1, TextCommand::SearchForward).unwrap();
+    buffer.input_text(1, "b").unwrap();
+    assert_eq!(buffer.render_wrapped(1, 4, 2, true).cursor, Some((1, 0)));
+    buffer.input_text(1, "Esc").unwrap();
+    assert_eq!(
+        rendered_text(&buffer.render_wrapped(1, 4, 2, true)),
+        "ijkl\nmnop"
+    );
+}
+
+#[test]
+fn restored_wrapped_views_preserve_manual_scroll_and_reveal_a_followed_cursor() {
+    let mut buffer = TextBuffer::new("abcdefghijklmnop");
+    buffer.select_at(1, 15, false);
+    buffer.render_wrapped(1, 8, 2, true);
+    let position = buffer.view(1).workspace_state();
+    buffer.restore_workspace_view(2, &position).unwrap();
+    assert_eq!(buffer.render_wrapped(2, 4, 2, true).cursor, Some((3, 1)));
+    buffer.scroll_view(2, 0, -1);
+    let position = buffer.view(2).workspace_state();
+    buffer.restore_workspace_view(3, &position).unwrap();
+    assert_eq!(
+        rendered_text(&buffer.render_wrapped(3, 4, 2, true)),
+        "efgh\nijkl"
+    );
+}

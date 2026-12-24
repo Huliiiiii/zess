@@ -102,6 +102,7 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
                 mode: "normal".into(),
                 scroll: 0,
                 horizontal_scroll: 0,
+                wrapped_anchor: None,
             },
         )
         .unwrap();
@@ -975,6 +976,7 @@ fn refreshing_a_staged_comparison_restores_the_current_document_view() {
         mode: "select".into(),
         scroll: 1,
         horizontal_scroll: 4,
+        wrapped_anchor: None,
     };
     workbench
         .documents

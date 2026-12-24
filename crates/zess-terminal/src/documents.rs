@@ -992,14 +992,7 @@ impl Documents {
                 doc.queue(Action::Step(step));
             }
             for (id, state) in views {
-                doc.text.restore_view(
-                    id,
-                    &state.ranges,
-                    state.primary,
-                    &state.mode,
-                    state.scroll,
-                    state.horizontal_scroll,
-                )?;
+                doc.text.restore_workspace_view(id, &state)?;
             }
         }
         Ok(())
@@ -1312,15 +1305,20 @@ impl Documents {
 
     pub(crate) fn render(
         &mut self,
-        buffer: u64,
-        view: u64,
+        pane: DocumentPane,
         width: usize,
         height: usize,
         focused: bool,
+        soft_wrap: bool,
     ) -> Option<RenderResult> {
-        let doc = self.copies.get_mut(&buffer)?;
-        doc.ensure_view(view);
-        Some(doc.text.render(view, width, height, focused))
+        let doc = self.copies.get_mut(&pane.buffer_id)?;
+        doc.ensure_view(pane.view_id);
+        Some(if soft_wrap {
+            doc.text
+                .render_wrapped(pane.view_id, width, height, focused)
+        } else {
+            doc.text.render(pane.view_id, width, height, focused)
+        })
     }
 
     pub(crate) fn render_at(
@@ -1409,14 +1407,7 @@ impl Documents {
             .get_mut(&buffer)
             .context("document has not loaded")?;
         doc.ensure_view(view);
-        doc.text.restore_view(
-            view,
-            &state.ranges,
-            state.primary,
-            &state.mode,
-            state.scroll,
-            state.horizontal_scroll,
-        )
+        doc.text.restore_workspace_view(view, state)
     }
 
     pub(super) fn restore_deferred_view(

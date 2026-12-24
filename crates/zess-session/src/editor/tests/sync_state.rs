@@ -135,7 +135,10 @@ fn scrolled_text_retains_source_positions_syntax_and_selection() {
             "comment".repeat(16)
         ),
     );
-    let mut session = fixture.session(&[path]);
+    let config_dir = Fixture::new();
+    let config = config_dir.write("config.w", "configure\n  text\n    soft-wrap #f\n");
+    let mut session = Session::new(fixture.0.clone(), &[path], Some(config)).unwrap();
+    assert!(session.generation > 0, "{}", session.client_state.status);
     session.resize(45, 8);
     session.snapshot();
     for key in ["v", "l"] {

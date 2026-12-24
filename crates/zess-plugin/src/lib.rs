@@ -59,7 +59,9 @@ mod layout;
 pub use layout::{Direction, GitLayoutOptions, Placement};
 
 mod options;
-pub use options::{Configuration, DEFAULT_PREVIEW_DEBOUNCE, EditorOptions, OnClientExit};
+pub use options::{
+    Configuration, DEFAULT_PREVIEW_DEBOUNCE, EditorOptions, OnClientExit, text_soft_wrap,
+};
 
 mod status;
 pub use status::{

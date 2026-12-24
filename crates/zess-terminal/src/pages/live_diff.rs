@@ -1961,11 +1961,11 @@ impl Editor {
             )
         } else {
             documents.render(
-                buffer_id,
-                view_id,
+                self.pane,
                 worktree_area.width - gutter,
                 height,
                 worktree_focused,
+                false,
             )
         };
         let mut rows = vec![header(after, worktree_area.width)];

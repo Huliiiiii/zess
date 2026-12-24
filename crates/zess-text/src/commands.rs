@@ -503,6 +503,7 @@ impl TextBuffer {
             kind,
             selection: view.selection.clone(),
             scroll: view.scroll,
+            wrapped: view.wrapped.clone(),
             horizontal_scroll: view.horizontal_scroll,
             scroll_mode: view.scroll_mode,
             input: String::new(),
@@ -1237,6 +1238,7 @@ impl TextBuffer {
             mut input,
             selection,
             scroll,
+            wrapped,
             horizontal_scroll,
             scroll_mode,
         } = pending
@@ -1253,6 +1255,7 @@ impl TextBuffer {
                     kind,
                     selection,
                     scroll,
+                    wrapped,
                     horizontal_scroll,
                     scroll_mode,
                     input: input.clone(),

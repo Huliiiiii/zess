@@ -84,6 +84,7 @@ fn default_yank_register_requires_one_writable_character() {
 #[test]
 fn invalid_layout_options_are_rejected_at_startup_and_on_view_updates() {
     for (kind, options) in [
+        ("text", serde_json::json!({"soft-wrap": "false"})),
         ("stack-manager", serde_json::json!({"placement": "above"})),
         ("git", serde_json::json!({"sidebar-side": "current"})),
         ("git", serde_json::json!({"split-direction": 1})),

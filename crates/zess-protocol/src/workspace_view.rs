@@ -18,6 +18,9 @@ pub struct DocumentViewState {
     pub mode: String,
     pub scroll: usize,
     pub horizontal_scroll: usize,
+    /// First visible character when the user scrolled a wrapped view away from the cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_anchor: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

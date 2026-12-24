@@ -196,6 +196,7 @@ fn position(view: &ViewSnapshot) -> Option<DocumentViewState> {
         mode: view.mode.clone(),
         scroll: view.scroll,
         horizontal_scroll: view.horizontal_scroll,
+        wrapped_anchor: None,
     })
 }
 
