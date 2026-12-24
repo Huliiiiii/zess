@@ -1,84 +1,36 @@
 use super::*;
+use crate::presentation::InlineChange;
 use zess_plugin::ProjectDiffFoldCommand;
 use zess_protocol::workspace_view::SectionPosition;
 use zess_ui::SELECTION_STYLE;
 
 #[derive(Clone, Copy)]
 struct SectionRow {
-    indentation: Option<(usize, usize, &'static str)>,
-    replacement: bool,
+    replacement: Option<usize>,
     original: Option<usize>,
     current: Option<usize>,
     changed: bool,
 }
 
 impl SectionRow {
-    fn compare_indentation(&mut self, original: &TextBuffer, current: &TextBuffer) {
-        let (Some(a), Some(b)) = (self.original, self.current) else {
-            return;
-        };
-        if self.changed {
-            return;
-        }
-        let old = original.rope().line(a);
-        let new = current.rope().line(b);
-        let indent = |c: &char| matches!(c, ' ' | '\t');
-        if old
-            .chars()
-            .take_while(indent)
-            .eq(new.chars().take_while(indent))
-        {
-            return;
-        }
-        let measure = |text: &TextBuffer, line| {
-            let tab = text.tab_width();
-            text.rope()
-                .line(line)
-                .chars()
-                .take_while(indent)
-                .fold((0, 0), |(n, col), c| {
-                    let width = if c == '\t' { tab - col % tab } else { 1 };
-                    (n + 1, col + width)
-                })
-        };
-        let (from, left) = measure(original, a);
-        let (to, right) = measure(current, b);
-        let arrow = match left.cmp(&right) {
-            std::cmp::Ordering::Less => "→",
-            std::cmp::Ordering::Greater => "←",
-            std::cmp::Ordering::Equal => "↔",
-        };
-        self.indentation = Some((from, to, arrow));
-    }
-
-    fn map_column(self, column: usize, baseline: bool) -> usize {
-        let Some((old, new, _)) = self.indentation else {
-            return column;
-        };
-        let (from, to) = if baseline { (old, new) } else { (new, old) };
-        if column < from {
-            column.min(to)
-        } else {
-            column - from + to
-        }
-    }
-
     fn at(changes: &[AlignedChange], row: usize, layout: Layout) -> Self {
         let next = changes.partition_point(|change| match layout {
             Layout::Unified => change.display.end <= row,
             Layout::Split => change.split.end <= row,
         });
-        let replacement = changes.get(next).is_some_and(|change| {
-            section_diff::is_replacement(&change.lines)
-                && match layout {
-                    Layout::Unified => change.display.contains(&row),
-                    Layout::Split => change.split.contains(&row),
-                }
-        });
+        let replacement = changes
+            .get(next)
+            .is_some_and(|change| {
+                section_diff::is_replacement(&change.lines)
+                    && match layout {
+                        Layout::Unified => change.display.contains(&row),
+                        Layout::Split => change.split.contains(&row),
+                    }
+            })
+            .then_some(next);
         if matches!(layout, Layout::Unified) {
             let unified = UnifiedRow::at(changes, row);
             return Self {
-                indentation: None,
                 replacement,
                 original: unified.original(),
                 current: unified.current(),
@@ -96,7 +48,6 @@ impl SectionRow {
         {
             let offset = row - change.split.start;
             return Self {
-                indentation: None,
                 replacement,
                 original: change.lines.original.clone().nth(offset),
                 current: change.lines.modified.clone().nth(offset),
@@ -113,7 +64,6 @@ impl SectionRow {
         });
         let offset = row - end;
         Self {
-            indentation: None,
             replacement,
             original: Some(original + offset),
             current: Some(current + offset),
@@ -524,9 +474,8 @@ fn context_selection(
             continue;
         }
 
-        let baseline = source == SectionSource::Baseline;
-        let relative_start = row.map_column(selected_start - start, baseline);
-        let relative_end = row.map_column(selected_end - start, baseline);
+        let relative_start = selected_start - start;
+        let relative_end = selected_end - start;
         let other_start = other.line_to_char(other_line);
         mapped.push(other_start + relative_start..other_start + relative_end);
     }
@@ -1884,6 +1833,28 @@ impl Editor {
         Some((source, position))
     }
 
+    pub(crate) fn focus_comparison_side(
+        &mut self,
+        side: SectionSource,
+        documents: &mut Documents,
+    ) -> bool {
+        if let Some(diff) = &self.section_diff
+            && self.comparison_matches_document(documents)
+            && let Some((source, position)) = self.section_point(documents)
+            && source != side
+            && let Some(target) =
+                diff.paired_position(source, self.section_source_cursor(documents), position)
+        {
+            self.move_section_cursor(documents, side, |text, view| {
+                if !has_explicit_selection(text, view) {
+                    text.select_at(view, target, false);
+                }
+            });
+            return true;
+        }
+        self.focus_side(side, documents)
+    }
+
     pub(crate) fn goto_section_point(
         &mut self,
         documents: &mut Documents,
@@ -2018,18 +1989,12 @@ impl Editor {
         let geometry_available = self.can_render_comparison(current_lines);
         let changes = self.section_changes(documents);
         let old_lines = self.index.line_count();
-        let mut rows = viewport.project_rows(
+        let rows = viewport.project_rows(
             changes,
             geometry_available.then_some(&self.section_folds),
             old_lines,
             current_lines,
         );
-        if comparison_ready && self.section_diff.is_some() {
-            let current = documents.text(pane.buffer_id).unwrap();
-            for row in rows.iter_mut().flatten() {
-                row.compare_indentation(&self.index, current);
-            }
-        }
         let unified_rows = (!split).then(|| {
             rows.iter()
                 .map(|row| {
@@ -2212,7 +2177,7 @@ impl Editor {
             let (current_line, mut current_hit) = row.current.and_then(|_| current.next()).unzip();
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
-            let marker = if file_marker.is_some() && (row.changed || row.indentation.is_some()) {
+            let marker = if file_marker.is_some() && row.changed {
                 file_marker
             } else if let Some(hunks) = project_hunks {
                 let raw = row
@@ -2224,15 +2189,13 @@ impl Editor {
                     project_hunk_at(&self.changes, hunks, raw, viewport.layout)
                 })
                 .map(ProjectHunk::marker)
-            } else if row.changed || row.indentation.is_some() {
+            } else if row.changed {
                 staged_marker
             } else {
                 None
             };
-            let inline = self
-                .section_diff
-                .as_ref()
-                .filter(|_| row.replacement && comparison_ready);
+            let replacement = self.section_diff.as_ref().zip(row.replacement);
+            let indentation = replacement.and_then(|(diff, index)| diff.indentation.get(&index));
             for (line, output, hit, width, gutter, change) in [
                 (
                     row.original,
@@ -2252,22 +2215,24 @@ impl Editor {
                 ),
             ] {
                 let Some(line) = line else { continue };
-                if let Some((_, _, arrow)) = row.indentation {
-                    prepend_gutter(output, line, gutter, Some(change), marker);
-                    if gutter > 0 {
-                        output.spans[1].text = arrow.into();
-                    }
-                } else if let (Some(diff), Some(hit)) = (inline, hit) {
-                    let ranges = match change {
-                        ChangedLine::Deleted => &diff.removed,
-                        ChangedLine::Added => &diff.added,
+                if comparison_ready && let (Some((diff, _)), Some(hit)) = (replacement, hit) {
+                    let ranges = match (indentation, change) {
+                        (Some(pair), ChangedLine::Deleted) => {
+                            InlineChange::Indentation(&pair.removed)
+                        }
+                        (Some(pair), ChangedLine::Added) => InlineChange::Indentation(&pair.added),
+                        (None, ChangedLine::Deleted) => InlineChange::Words(&diff.removed),
+                        (None, ChangedLine::Added) => InlineChange::Words(&diff.added),
                     };
                     change.with_marker(marker).paint_ranges(
                         &mut output.spans,
                         width - gutter,
                         hit,
-                        ranges,
+                        &ranges,
                     );
+                    prepend_gutter(output, line, gutter, Some(change), marker);
+                } else if indentation.is_some() {
+                    // The pair still owns both rows while its character ranges are stale.
                     prepend_gutter(output, line, gutter, Some(change), marker);
                 } else {
                     render_line(
@@ -2297,11 +2262,7 @@ impl Editor {
                     (old_hit, current_hit, to, from)
                 };
                 target.clear();
-                target.extend(
-                    source.iter().map(|position| {
-                        row.map_column(position - from, show_original_context) + to
-                    }),
-                );
+                target.extend(source.iter().map(|position| position - from + to));
             }
             self.baseline_hit.positions.push(old_hit);
             self.worktree.positions.push(current_hit);

@@ -134,8 +134,8 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
     let render = |editor: &mut Editor, documents: &mut Documents| {
         let mut frame = Frame {
             width: 48,
-            height: 3,
-            rows: vec![FrameRow::default(); 3],
+            height: 4,
+            rows: vec![FrameRow::default(); 4],
             ..Frame::default()
         };
         let viewport = SectionViewport {
@@ -144,7 +144,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
                 x: 0,
                 y: 0,
                 width: 48,
-                height: 3,
+                height: 4,
             },
             first_display_row: 0,
             layout: Layout::Unified,
@@ -160,7 +160,12 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
             .iter()
             .any(|span| span.text == "new" && span.style == "diff.added.word")
     );
-    assert!(before[2].spans.iter().any(|span| span.text == "→"));
+    assert!(
+        before[3]
+            .spans
+            .iter()
+            .any(|span| span.text == "    " && span.style == "diff.added")
+    );
 
     let Source::Worktree(index) = &editor.source else {
         panic!("the preview should compare the worktree to the index");
@@ -173,7 +178,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
 
     documents
         .edit(pane.buffer_id, pane.view_id, |text| {
-            text.replace_line_range(pane.view_id, 0..1, "new longer opening\n".into())
+            text.replace_line_range(pane.view_id, 0..1, "new title\n".into())
         })
         .unwrap();
     let edited = render(&mut editor, &mut documents);
@@ -183,15 +188,25 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
             .iter()
             .any(|span| span.text == "new" && span.style == "diff.added.word")
     );
+    for (row, text) in [(2, "context 02"), (3, "    context 02")] {
+        assert!(edited[row].spans.iter().any(|span| {
+            span.text == text && span.style.is_empty() && span.base_style.is_none()
+        }));
+    }
     wait(&mut editor, &documents);
     let refreshed = render(&mut editor, &mut documents);
     assert!(
         refreshed[1]
             .spans
             .iter()
-            .any(|span| span.text.trim() == "longer" && span.style == "diff.added.word")
+            .any(|span| span.text.trim() == "title" && span.style == "diff.added.word")
     );
-    assert!(!refreshed[2].spans.iter().any(|span| span.text == "→"));
+    assert!(
+        refreshed[2]
+            .spans
+            .iter()
+            .any(|span| span.text == "    context 02" && span.style.is_empty())
+    );
 }
 
 #[test]

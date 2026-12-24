@@ -135,7 +135,7 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     assert_diff_background(&frame, x, y, "diff.deleted");
     let (x, y) = hit(&frame, "read(id)");
     assert_eq!(y, hit(&frame, "let (id)").1 + 1);
-    assert_eq!(hit(&frame, "←").1, y);
+    assert_diff_background(&frame, x - 1, y, "diff.deleted");
     let span = span_at(&frame, x, y);
     assert!(
         !span
@@ -144,7 +144,18 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
             .unwrap_or(&span.style)
             .starts_with("diff.")
     );
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "read(id)");
+    workbench
+        .mouse(
+            &MouseEvent {
+                kind: MouseKind::Press,
+                column: x - 4,
+                row: y + 1,
+            },
+            &state,
+            frame.width,
+            frame.height,
+        )
+        .unwrap();
     let pane = workbench.active_pane().unwrap();
     assert_eq!(workbench.documents.position(7, pane.view_id), Some((1, 4)));
     command(&mut workbench, &state, "git.diff.layout.toggle");

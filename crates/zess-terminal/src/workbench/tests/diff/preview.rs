@@ -214,28 +214,74 @@ fn project_diff_matches_return_values_across_a_blank_line() {
 
 #[test]
 fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
-    let (mut workbench, state) = open_project_diff_for(&["example.rs"]);
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(
         &mut workbench,
         &state,
         &read,
         7,
-        "\tread(id);\n",
-        "  read(id);\n",
+        "    first();\n\t  read(id);\n",
+        "first();\n      read(id);\n",
     );
     command(&mut workbench, &state, "git.diff.layout.toggle");
     let split = project_frame_with_deletion(&mut workbench, &state, "read(id)");
-    let (old, _) = hit(&split, "read(id)");
+    let (x, y) = hit(&split, "read(id)");
+    let row = &split.rows[usize::from(y)];
+    let text: String = row.spans.iter().map(|span| span.text.as_str()).collect();
+    let right = u16::try_from(text[..text.rfind("read(id)").unwrap()].width()).unwrap();
+    assert!(right > x);
+    for column in 3..=6 {
+        assert_diff_background(&split, x - column, y, "diff.deleted");
+        assert_diff_background(&split, right - column, y, "diff.added");
+    }
+    for column in [x - 2, x - 1, right - 2, right - 1] {
+        let span = span_at(&split, column, y);
+        assert!(
+            !span
+                .base_style
+                .as_ref()
+                .unwrap_or(&span.style)
+                .starts_with("diff.")
+        );
+    }
     command(&mut workbench, &state, "git.diff.layout.toggle");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
     let frame = workbench.render(&state, 100, 12).unwrap();
-    let (current, row) = hit(&frame, "read(id)");
-    assert_eq!(hit(&frame, "←").1, row);
-    assert_eq!(current + 2, old);
+    let (x, y) = hit(&frame, "read(id)");
+    for (kind, column) in [
+        (MouseKind::Press, x),
+        (MouseKind::Drag, x + 3),
+        (MouseKind::Release, x + 3),
+    ] {
+        workbench
+            .mouse(
+                &MouseEvent {
+                    kind,
+                    column,
+                    row: y + 1,
+                },
+                &state,
+                frame.width,
+                frame.height,
+            )
+            .unwrap();
+    }
     command(&mut workbench, &state, "focus-left");
     let frame = workbench.render(&state, 100, 12).unwrap();
-    assert_eq!(hit(&frame, "read(id)"), (old, row));
+    assert_eq!(frame.cursor, Some((x + 3, y)));
+    assert_eq!(hit(&frame, "read(id)"), (x, y));
+    assert_diff_gutter(&frame, x - 6, y, "diff.deleted");
+    assert_diff_gutter(&frame, x - 6, y + 1, "diff.added");
+    command(&mut workbench, &state, "focus-right");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(frame.cursor, Some((x + 3, y + 1)));
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "read"
+    )));
+
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "read(id)");
     mouse(&mut workbench, &state, &frame, MouseKind::Drag, "d(id)");
     mouse(&mut workbench, &state, &frame, MouseKind::Release, "d(id)");
@@ -243,6 +289,45 @@ fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { primary: false, text } if text == "read"
     )));
+}
+
+#[test]
+fn project_diff_highlights_only_the_extra_indentation() {
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "                first();\n        second();\n",
+        "        first();\n                second();\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "first()");
+    let (x, y) = hit(&frame, "first()");
+    let start = x - 16;
+    for (row, indent, role) in [
+        (y, 16, "diff.deleted"),
+        (y + 1, 8, "diff.added"),
+        (y + 2, 8, "diff.deleted"),
+        (y + 3, 16, "diff.added"),
+    ] {
+        assert_diff_gutter(&frame, start, row, role);
+        for offset in 8..indent {
+            assert_diff_background(&frame, start + offset, row, role);
+        }
+        for offset in (0..8).chain([indent, indent + 5]) {
+            let span = span_at(&frame, start + offset, row);
+            assert!(
+                !span
+                    .base_style
+                    .as_ref()
+                    .unwrap_or(&span.style)
+                    .starts_with("diff.")
+            );
+        }
+    }
 }
 
 #[test]

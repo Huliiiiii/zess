@@ -1657,7 +1657,7 @@ impl Workbench {
             } else {
                 SectionSource::Current
             };
-            if editor.focus_side(side, &mut self.documents) {
+            if editor.focus_comparison_side(side, &mut self.documents) {
                 return true;
             }
         }

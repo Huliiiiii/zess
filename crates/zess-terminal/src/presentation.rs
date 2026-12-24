@@ -63,6 +63,11 @@ impl ChangedLine {
     }
 }
 
+pub(crate) enum InlineChange<'a> {
+    Words(&'a [Range<usize>]),
+    Indentation(&'a Range<usize>),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ChangedLineStyle {
     change: ChangedLine,
@@ -76,6 +81,17 @@ impl ChangedLineStyle {
             (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.staged",
             (ChangedLine::Added, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.added",
             (ChangedLine::Deleted, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.deleted",
+        }
+    }
+
+    const fn word_style(self) -> &'static str {
+        match (self.change, self.marker) {
+            (ChangedLine::Added, HunkMarker::Staged) => "diff.added.word.staged",
+            (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.word.staged",
+            (ChangedLine::Added, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.added.word",
+            (ChangedLine::Deleted, HunkMarker::Unstaged | HunkMarker::Overlap) => {
+                "diff.deleted.word"
+            }
         }
     }
 
@@ -113,24 +129,28 @@ impl ChangedLineStyle {
         spans: &mut Vec<Span>,
         width: usize,
         positions: &[usize],
-        ranges: &[Range<usize>],
+        inline: &InlineChange<'_>,
     ) {
+        let (ranges, highlight, background) = match *inline {
+            InlineChange::Words(ranges) => (ranges, self.word_style(), Some(self.body_style())),
+            InlineChange::Indentation(range) => {
+                (std::slice::from_ref(range), self.body_style(), None)
+            }
+        };
         let Some((&first, &last)) = positions.first().zip(positions.last()) else {
-            return self.paint(spans, width);
+            if background.is_some() {
+                self.paint(spans, width);
+            }
+            return;
         };
         let index = ranges.partition_point(|range| range.end <= first);
         if ranges.get(index).is_none_or(|range| range.start > last) {
-            return self.paint(spans, width);
+            if background.is_some() {
+                self.paint(spans, width);
+            }
+            return;
         }
 
-        let word_style = match (self.change, self.marker) {
-            (ChangedLine::Added, HunkMarker::Staged) => "diff.added.word.staged",
-            (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.word.staged",
-            (ChangedLine::Added, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.added.word",
-            (ChangedLine::Deleted, HunkMarker::Unstaged | HunkMarker::Overlap) => {
-                "diff.deleted.word"
-            }
-        };
         let mut ranges = ranges[index..].iter().peekable();
         let mut column = 0;
         for span in std::mem::take(spans) {
@@ -151,17 +171,18 @@ impl ChangedLineStyle {
                     style: span.style.clone(),
                     base_style: span.base_style.clone(),
                 };
-                let style = if changed {
-                    word_style
-                } else {
-                    self.body_style()
-                };
-                self.paint_span(&mut part, style);
+                if changed {
+                    self.paint_span(&mut part, highlight);
+                } else if let Some(style) = background {
+                    self.paint_span(&mut part, style);
+                }
                 spans.push(part);
                 previous = Some(changed);
             }
         }
-        self.pad(spans, width);
+        if background.is_some() {
+            self.pad(spans, width);
+        }
     }
 }
 
