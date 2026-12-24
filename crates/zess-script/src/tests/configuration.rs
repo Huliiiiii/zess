@@ -35,7 +35,7 @@ configure
       options
         args : array "--paging=always"
   git-sidebar
-    file-layout "tree"
+    statusline ""
 "#,
         ))
         .unwrap();
@@ -61,7 +61,7 @@ configure
     );
     assert_eq!(
         runtime.view_options("git-sidebar"),
-        serde_json::json!({"file-layout": "tree"})
+        serde_json::json!({"statusline": ""})
     );
 }
 

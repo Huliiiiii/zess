@@ -1469,9 +1469,14 @@ impl Page {
             |row, style| {
                 if let super::PageRows::Git(files) = &self.rows
                     && frame.styles.contains_key("ui.sidebar.directory")
-                    && let Some(range) = files.tree.sidebar_directory(row)
+                    && files.tree.is_sidebar_directory(&row.id)
                 {
-                    style.item_label_with_style(row, jump, range, "ui.sidebar.directory")
+                    style.item_label_with_style(
+                        row,
+                        jump,
+                        0..row.text.len(),
+                        "ui.sidebar.directory",
+                    )
                 } else {
                     zess_ui::item_label(row, style, jump)
                 }

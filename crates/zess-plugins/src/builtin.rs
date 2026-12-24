@@ -90,7 +90,6 @@ enum Event {
     Left,
     Right,
     Toggle,
-    ToggleView,
     YankPath,
     YankAbsolutePath,
     YankName,
@@ -140,7 +139,6 @@ impl Event {
             "left" => Self::Left,
             "right" => Self::Right,
             "toggle" => Self::Toggle,
-            "toggle-view" => Self::ToggleView,
             "yank-path" => Self::YankPath,
             "yank-absolute-path" => Self::YankAbsolutePath,
             "yank-name" => Self::YankName,
@@ -243,7 +241,6 @@ impl BuiltinPlugins {
                 .into_iter()
                 .collect::<serde_json::Map<_, _>>();
             if matches!(kind, "git" | "git-commit-files") {
-                defaults.insert("file-layout".into(), serde_json::json!("tree"));
                 defaults.insert("stats-alignment".into(), serde_json::json!("all"));
                 defaults.insert("default-yank-register".into(), serde_json::json!("+"));
             }
@@ -311,12 +308,6 @@ impl BuiltinPlugins {
                 name: "git.diff".into(),
                 argument: serde_json::Value::Null,
             },
-        );
-        browser::register_buffer_command(
-            registry,
-            "git-sidebar",
-            "toggle-layout",
-            "Toggle tree / flat view",
         );
         for (event, description, key) in [
             ("left", "Collapse / parent directory", "h"),
@@ -546,19 +537,6 @@ impl BuiltinPlugins {
             "Return to commits",
         );
         registry.binding("git-commit-files", "normal", &["Esc"], &back);
-        registry.scoped_buffer_command(
-            "git.files.toggle-layout",
-            "Toggle tree / flat view",
-            CommandScope::Buffer(vec!["git".into(), "git-sidebar".into()]),
-            "git",
-            "toggle-view",
-        );
-        registry.buffer_command(
-            "git.commit-files.toggle-layout",
-            "Toggle tree / flat view",
-            "git-commit-files",
-            "toggle-view",
-        );
         for kind in ["git", "git-commit-files"] {
             browser::bind_event(
                 registry,

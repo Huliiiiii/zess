@@ -81,7 +81,7 @@ fn directory_navigation_keeps_tree_selection_and_opens_leaf_diffs() {
 }
 
 #[test]
-fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
+fn split_views_keep_independent_tree_expansion_after_refresh_and_reload() {
     let fixture = nested_files();
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
@@ -91,154 +91,65 @@ fn tree_expansion_and_local_flat_projection_remain_independent_after_reload() {
     session.input("h");
     assert_eq!(selected_row(&session, source).text, "▸ nested");
     session.command("vsplit").unwrap();
-    let flat = session.client_state.focus;
-    session
-        .request(
-            flat,
-            HostRequest::ConfigureView {
-                options: json!({"file-layout":"flat"}),
-            },
-        )
-        .unwrap();
-    session.command("git.refresh").unwrap();
+    let split = session.client_state.focus;
     settle(&mut session);
-    assert!(
-        session.client_state.views[&flat]
-            .location
-            .display
-            .rows
-            .iter()
-            .all(|row| row.depth == 0 && row.style != "directory")
-    );
-    assert!(
-        session.client_state.views[&flat]
-            .location
-            .display
-            .rows
-            .iter()
-            .any(|row| row.id == "file:src/nested/b.rs")
-    );
-    assert!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows
-            .iter()
-            .any(|row| row.text == "▸ nested")
-    );
-    session.command("config-reload").unwrap();
-    settle(&mut session);
-    assert_eq!(
-        session.client_state.views[&flat].location.options["file-layout"],
-        "flat"
-    );
-    assert!(
-        session.client_state.views[&flat]
-            .location
-            .display
-            .rows
-            .iter()
-            .all(|row| row.depth == 0 && row.style != "directory")
-    );
-    assert!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows
-            .iter()
-            .any(|row| row.text == "▸ nested")
-    );
+    assert_eq!(selected_row(&session, split).text, "▸ nested");
+    session.input("l");
+    for command in ["git.refresh", "config-reload"] {
+        session.command(command).unwrap();
+        settle(&mut session);
+        assert_eq!(selected_row(&session, split).text, "▾ nested");
+        assert_eq!(selected_row(&session, source).text, "▸ nested");
+    }
     session.focus_view(source).unwrap();
     assert_eq!(selected_row(&session, source).text, "▸ nested");
 }
 
 #[test]
-fn changes_can_be_configured_flat_while_commit_files_keep_the_default_tree() {
+fn filtering_changes_keeps_the_matching_file_and_its_parent_directory() {
+    let fixture = nested_changes();
+    let mut session = fixture.session(&[]);
+    session.command("git").unwrap();
+    settle(&mut session);
+    let source = session.client_state.focus;
+    session.input("/");
+    for key in "modified".chars() {
+        session.input(&key.to_string());
+    }
+    session.input("Enter");
+    assert_eq!(selected_row(&session, source).id, "file:dir/modified.txt");
+    let rows = &session.client_state.views[&source].location.display.rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, "directory:dir");
+    assert_eq!(rows[1].id, "file:dir/modified.txt");
+}
+
+#[test]
+fn switching_from_changes_to_commit_files_shows_the_committed_tree_and_counts() {
     let fixture = nested_files();
     git(&fixture, &["add", "."]);
     git(&fixture, &["commit", "--quiet", "-m", "nested files"]);
     fs::write(fixture.0.join("src/a.rs"), "changed\n").unwrap();
-    let config = fixture.0.join("config.w");
-    fs::write(&config, "configure\n  git\n    file-layout \"flat\"\n").unwrap();
-    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert!(session.generation > 0, "{}", session.client_state.status);
+    let mut session = fixture.session(&[]);
     session.command("git").unwrap();
     settle(&mut session);
     let source = session.client_state.focus;
-    assert!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows
-            .iter()
-            .all(|row| row.depth == 0 && row.style != "directory")
-    );
-    assert!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows
-            .iter()
-            .any(|row| { row.id == "file:src/a.rs" && trailing_text(row) == "+1 -1" })
-    );
+    let selected = selected_row(&session, source);
+    assert_eq!(selected.id, "file:src/a.rs");
+    assert_eq!(trailing_text(selected), "+1 -1");
     for key in ["C-w", "2", "Enter"] {
         session.input(key);
         settle(&mut session);
     }
-    assert!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows
-            .iter()
-            .any(|row| row.text == "▾ src")
-    );
-    assert!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows
-            .iter()
-            .any(|row| {
-                row.depth == 2 && row.id == "file:src/nested/b.rs" && trailing_text(row) == "+1 -0"
-            })
-    );
-}
-
-#[test]
-fn commit_file_counts_follow_tree_and_flat_projections() {
-    let fixture = nested_files();
-    git(&fixture, &["add", "."]);
-    git(&fixture, &["commit", "--quiet", "-m", "nested files"]);
-    let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    for key in ["C-w", "2", "Enter"] {
-        session.input(key);
-        settle(&mut session);
-    }
-    let source = session.client_state.focus;
+    assert_eq!(session.client_state.focus, source);
     insta::assert_json_snapshot!(
         "commit_files_tree",
         session.client_state.views[&source].location.display.rows
     );
-    session
-        .request(
-            source,
-            HostRequest::ConfigureView {
-                options: json!({"file-layout":"flat"}),
-            },
-        )
-        .unwrap();
-    session.input("j");
-    settle(&mut session);
-    insta::assert_json_snapshot!(
-        "commit_files_flat",
-        session.client_state.views[&source].location.display.rows
-    );
 }
 
 #[test]
-fn external_file_changes_refresh_line_counts_in_both_projections() {
+fn external_file_changes_refresh_line_counts_in_both_views() {
     let (fixture, path) = repository();
     let mut session = fixture.session(&[]);
     session.command("git").unwrap();
@@ -247,19 +158,11 @@ fn external_file_changes_refresh_line_counts_in_both_projections() {
     assert_eq!(selected_row(&session, source).text, "note.txt");
     assert_eq!(trailing_text(selected_row(&session, source)), "+1 -1");
     session.command("vsplit").unwrap();
-    let flat = session.client_state.focus;
-    session
-        .request(
-            flat,
-            HostRequest::ConfigureView {
-                options: json!({"file-layout":"flat"}),
-            },
-        )
-        .unwrap();
+    let split = session.client_state.focus;
     settle(&mut session);
     fs::write(&path, "historical\nextra\nsecond\n").unwrap();
     wait_until(&mut session, |session| {
-        [source, flat].into_iter().all(|view| {
+        [source, split].into_iter().all(|view| {
             session.client_state.views[&view]
                 .location
                 .display
@@ -269,29 +172,7 @@ fn external_file_changes_refresh_line_counts_in_both_projections() {
         })
     });
     assert_eq!(selected_row(&session, source).style, "modified");
-    assert_eq!(selected_row(&session, flat).style, "modified");
-}
-
-#[test]
-fn invalid_projection_configuration_keeps_the_builtin_tree_at_startup() {
-    let fixture = nested_files();
-    let config = fixture.0.join("config.w");
-    fs::write(&config, "configure\n  git\n    file-layout \"other\"\n").unwrap();
-    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert_eq!(
-        session.client_state.status.to_string(),
-        "reload failed: view options for git: file-layout must be \"tree\" or \"flat\""
-    );
-    session.command("git").unwrap();
-    settle(&mut session);
-    assert!(
-        session.client_state.views[&session.client_state.focus]
-            .location
-            .display
-            .rows
-            .iter()
-            .any(|row| row.style == "directory")
-    );
+    assert_eq!(selected_row(&session, split).style, "modified");
 }
 
 #[test]

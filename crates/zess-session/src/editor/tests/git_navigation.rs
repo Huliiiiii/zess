@@ -17,7 +17,6 @@ mod project_symbols;
 mod remote;
 mod staging;
 mod temporary_navigation;
-mod toggle_view;
 mod totals;
 mod tree;
 

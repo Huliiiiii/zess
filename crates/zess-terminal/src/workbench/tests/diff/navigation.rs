@@ -895,6 +895,48 @@ fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests
 }
 
 #[test]
+fn filtering_the_git_sidebar_keeps_matching_selections_and_shows_the_new_primary() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench::default();
+    let (sidebar, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = [
+        "a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs", "h.rs", "z.txt",
+    ];
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        sidebar,
+        generation,
+        DiffSide::Unstaged,
+        &files,
+    );
+    workbench.render(&state, 100, 6).unwrap();
+    command(&mut workbench, &state, "data.goto-last");
+    command(&mut workbench, &state, "data.select-all");
+    let pages = &mut workbench.git.as_mut().unwrap().pages;
+    let before = pages.git_sidebar_position().unwrap();
+    assert_eq!(before.selection.primary.as_deref(), Some("file:z.txt"));
+    assert!(before.scroll > 0);
+
+    pages.filter(Some(&PageFilter {
+        kind: FilterKind::Plain,
+        text: ".rs".into(),
+    }));
+
+    let selection = pages.git_sidebar_position().unwrap().selection;
+    assert_eq!(selection.primary.as_deref(), Some("file:a.rs"));
+    assert_eq!(
+        selection.selected,
+        files[..8]
+            .iter()
+            .map(|path| format!("file:{path}"))
+            .collect::<Vec<_>>()
+    );
+    let frame = workbench.render(&state, 100, 6).unwrap();
+    assert_eq!(hit(&frame, "M a.rs").1, 0);
+}
+
+#[test]
 fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
     let (mut workbench, state) = project_diff_with_collapsed_sidebar_directory();
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);

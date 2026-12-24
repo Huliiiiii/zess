@@ -24,30 +24,6 @@ use self::filter::FileMatches;
 pub use self::presentation::line_stats_cells;
 
 #[derive(Clone, Copy, Default, PartialEq)]
-pub enum ViewMode {
-    #[default]
-    Tree,
-    Flat,
-}
-
-impl ViewMode {
-    #[must_use]
-    pub const fn toggled(self) -> Self {
-        match self {
-            Self::Tree => Self::Flat,
-            Self::Flat => Self::Tree,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tree => "tree",
-            Self::Flat => "flat",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
 pub enum LineCountState {
     #[default]
     Loading,
@@ -328,7 +304,6 @@ pub struct GitTree {
     source: Option<TreeSource>,
     query: Query,
     matches: Vec<(FileIndex, FileMatches)>,
-    mode: ViewMode,
     counts: LineCountState,
     tree: Tree,
     file_rows: Vec<DisplayRow>,
@@ -348,7 +323,6 @@ impl GitTree {
     pub fn update(
         &mut self,
         files: TreeFiles<'_>,
-        mode: ViewMode,
         revision: u64,
         filter: &PathFilter,
         counts: LineCountState,
@@ -365,8 +339,8 @@ impl GitTree {
                 order: files.sorted_indices(),
             });
         }
-        let matches_changed = source_changed || &self.query != filter.query();
-        if matches_changed {
+        let sidebar = kind == TreeKind::Sidebar;
+        if source_changed || &self.query != filter.query() {
             let source = self
                 .source
                 .as_ref()
@@ -379,20 +353,12 @@ impl GitTree {
                 })
                 .collect();
             self.query.clone_from(filter.query());
-        }
-
-        let sidebar = kind == TreeKind::Sidebar;
-        if matches_changed || self.mode != mode {
-            self.mode = mode;
-            self.tree = Tree::new(
-                self.matches.iter().map(|(index, _)| files.file(*index)),
-                mode,
-            );
+            self.tree = Tree::new(self.matches.iter().map(|(index, _)| files.file(*index)));
             self.file_rows = self
                 .matches
                 .iter()
                 .map(|(index, matches)| {
-                    presentation::file_row(&files.file(*index), matches, mode, sidebar, counts)
+                    presentation::file_row(&files.file(*index), matches, sidebar, counts)
                 })
                 .collect();
             self.rows_revision += 1;
@@ -420,22 +386,11 @@ impl GitTree {
         })
     }
 
-    /// Byte range of the directory in a sidebar label, excluding any rename source.
-    pub fn sidebar_directory(&self, row: &DisplayRow) -> Option<std::ops::Range<usize>> {
-        if self.source.as_ref()?.kind != TreeKind::Sidebar {
-            return None;
-        }
-        match ItemPath::parse(&row.id)? {
-            ItemPath::Directory(_) => Some(0..row.text.len()),
-            ItemPath::File(path) if self.mode == ViewMode::Flat => {
-                let file = self.tree.files.get(path)?;
-                let label = &self.file_rows[file.match_index].text;
-                let (parent, name) = GitPath::new(path).parent_and_name();
-                parent?;
-                Some(label.len() - path.len()..label.len() - name.len())
-            }
-            ItemPath::File(_) => None,
-        }
+    pub fn is_sidebar_directory(&self, id: &str) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.kind == TreeKind::Sidebar)
+            && matches!(ItemPath::parse(id), Some(ItemPath::Directory(_)))
     }
 
     pub fn item_path(&self, id: &str) -> Option<ItemPath<'_>> {
@@ -555,17 +510,14 @@ struct Tree {
 }
 
 impl Tree {
-    fn new<'a>(files: impl Iterator<Item = TreeFile<'a>>, mode: ViewMode) -> Self {
+    fn new<'a>(files: impl Iterator<Item = TreeFile<'a>>) -> Self {
         let mut tree = Self::default();
         for (match_index, file) in files.enumerate() {
             let path = file.path();
-            let parent = match mode {
-                ViewMode::Tree => GitPath::new(path)
-                    .parent_and_name()
-                    .0
-                    .map(|path| tree.directory(path)),
-                ViewMode::Flat => None,
-            };
+            let parent = GitPath::new(path)
+                .parent_and_name()
+                .0
+                .map(|path| tree.directory(path));
             let (staged, unstaged) = match file {
                 TreeFile::Changed(entry) => (
                     entry.has_changes(DiffSide::Staged),

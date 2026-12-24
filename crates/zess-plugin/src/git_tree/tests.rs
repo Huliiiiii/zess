@@ -84,15 +84,14 @@ fn a_recreated_path_is_one_file_with_both_comparison_targets() {
         Case::Sensitive,
     )
     .unwrap();
-    for mode in [ViewMode::Flat, ViewMode::Tree] {
-        let items = SidebarItems::from_entries(&entries);
+    let check = |entries: &[GitEntry]| {
+        let items = SidebarItems::from_entries(entries);
         for targets in [items.targets, items.staged, items.unstaged] {
             assert_eq!(targets.as_slice(), std::slice::from_ref(&target));
         }
         let mut tree = GitTree::default();
         tree.update(
-            TreeFiles::Changes(&entries),
-            mode,
+            TreeFiles::Changes(entries),
             1,
             &filter,
             LineCountState::Ready,
@@ -107,8 +106,10 @@ fn a_recreated_path_is_one_file_with_both_comparison_targets() {
             let targets = tree.file_targets(&file.id, Some(side));
             assert_eq!(targets.as_slice(), std::slice::from_ref(&target));
         }
-        entries.reverse();
-    }
+    };
+    check(&entries);
+    entries.reverse();
+    check(&entries);
 }
 
 #[test]
@@ -135,7 +136,6 @@ fn filtering_scoped_git_renames_matches_the_old_name_only_inside_the_destination
     let mut tree = GitTree::default();
     tree.update(
         TreeFiles::Sidebar(&entries),
-        ViewMode::Tree,
         1,
         &filter,
         LineCountState::Ready,
@@ -153,7 +153,7 @@ fn filtering_scoped_git_renames_matches_the_old_name_only_inside_the_destination
 }
 
 #[test]
-fn switching_git_view_projects_the_same_rename_filter_onto_the_visible_path() {
+fn rename_filter_highlights_the_source_path_and_destination_name() {
     let entries = [GitEntry {
         path: "src/école.rs".into(),
         original_path: Some("old/école.rs".into()),
@@ -172,31 +172,25 @@ fn switching_git_view_projects_the_same_rename_filter_onto_the_visible_path() {
     )
     .unwrap();
     let mut tree = GitTree::default();
-    for (view, path) in [
-        (ViewMode::Tree, "école.rs"),
-        (ViewMode::Flat, "src/école.rs"),
-    ] {
-        tree.update(
-            TreeFiles::Sidebar(&entries),
-            view,
-            1,
-            &filter,
-            LineCountState::Ready,
-        );
-        let rows = tree.rows();
-        let row = rows.last().unwrap();
-        assert_eq!(row.id, "file:src/école.rs");
-        assert_eq!(row.text, format!("old/école.rs → {path}"));
-        assert_eq!(
-            row.matches
-                .iter()
-                .map(|range| &row.text[range.clone()])
-                .collect::<Vec<_>>(),
-            ["old/école.rs → ", path],
-        );
-        assert_eq!(row.prefix[0].style, zess_ui::MATCH_STYLE);
-        assert_eq!(row.prefix[1].style, zess_ui::MATCH_STYLE);
-    }
+    tree.update(
+        TreeFiles::Sidebar(&entries),
+        1,
+        &filter,
+        LineCountState::Ready,
+    );
+    let rows = tree.rows();
+    let row = rows.last().unwrap();
+    assert_eq!(row.id, "file:src/école.rs");
+    assert_eq!(row.text, "old/école.rs → école.rs");
+    assert_eq!(
+        row.matches
+            .iter()
+            .map(|range| &row.text[range.clone()])
+            .collect::<Vec<_>>(),
+        ["old/école.rs → ", "école.rs"],
+    );
+    assert_eq!(row.prefix[0].style, zess_ui::MATCH_STYLE);
+    assert_eq!(row.prefix[1].style, zess_ui::MATCH_STYLE);
 }
 
 #[test]
@@ -211,7 +205,6 @@ fn changing_the_git_line_count_phase_updates_cells_and_preserves_collapsed_direc
     let filter = PathFilter::default();
     tree.update(
         TreeFiles::Changes(&entries),
-        ViewMode::Tree,
         1,
         &filter,
         LineCountState::Loading,
@@ -223,7 +216,6 @@ fn changing_the_git_line_count_phase_updates_cells_and_preserves_collapsed_direc
 
     tree.update(
         TreeFiles::Changes(&entries),
-        ViewMode::Tree,
         1,
         &filter,
         LineCountState::Failed,

@@ -94,67 +94,26 @@ fn opening_a_buffer_can_transfer_focus_from_the_sidebar() {
 fn wide_file_labels_do_not_expand_the_git_sidebar_beyond_a_quarter_of_the_available_width() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench::default();
-    command(&mut workbench, &state, "git.sidebar");
-    let (subscription_id, generation) = workbench
-        .pages
-        .take_requests()
-        .into_iter()
-        .find_map(|message| match message {
-            ClientMessage::Resource {
-                request:
-                    ResourceRequest::Subscribe {
-                        subscription_id,
-                        input,
-                        ..
-                    },
-            } => Some((subscription_id, input.generation)),
-            _ => None,
-        })
-        .unwrap();
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
     let path = format!("src/{}.rs", "文".repeat(15));
-    workbench
-        .apply_resource(
-            ResourceUpdate {
-                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                kind: ResourceUpdateKind::Page,
-                document_scoped: false,
-                subscription_id,
-                generation,
-                metadata: None,
-                document: None,
-                patch_revision: None,
-                output: PluginOutput {
-                    display: Some(Display {
-                        rows: vec![DisplayRow {
-                            id: format!("file:{path}"),
-                            text: path,
-                            prefix: vec![zess_ui::Span {
-                                base_style: None,
-                                text: "M ".into(),
-                                style: "modified".into(),
-                            }],
-                            style: "modified".into(),
-                            depth: 1,
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            },
-            &state,
-        )
-        .unwrap();
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &[&path],
+    );
 
     for (width, expected) in [(100, 24), (50, 12)] {
         let frame = workbench.render(&state, width, 18).unwrap();
-        let file_row = frame.rows[0]
+        let file_row = frame.rows[1]
             .spans
             .iter()
             .map(|span| span.text.as_str())
             .collect::<String>();
         let (sidebar, _) = file_row.split_once('│').unwrap();
-        assert!(sidebar.starts_with("  M src/文"));
+        assert!(sidebar.starts_with("   M 文"));
         assert_eq!(sidebar.width(), expected);
     }
 }
@@ -201,7 +160,7 @@ fn git_sidebar_keeps_directory_and_file_colors_across_selection_and_filter_match
         ],
     );
     let frame = workbench.render(&state, 120, 12).unwrap();
-    assert_ne!(hit(&frame, "src/x\ty.rs").1, hit(&frame, "src/xy.rs").1);
+    assert_ne!(hit(&frame, "M x\ty.rs").1, hit(&frame, "M xy.rs").1);
 
     workbench
         .git
@@ -218,75 +177,20 @@ fn git_sidebar_keeps_directory_and_file_colors_across_selection_and_filter_match
         let row = crate::TerminalRow::new(Some(&frame.rows[usize::from(y)]), &frame.styles);
         row.style(span_at(&frame, x, y))
     };
-    for (path, background) in [("目录/src/alpha.rs", selected), ("目录/src/atom.rs", panel)] {
-        let (x, y) = hit(&frame, path);
-        let start = x + u16::try_from("目录/sr".width()).unwrap();
-        assert_eq!(style_at(x, y).foreground, directory);
-        for column in start..start + 3 {
-            assert_eq!(style_at(column, y).foreground, matched);
-            assert_eq!(style_at(column, y).background, background);
-        }
-        assert_eq!(style_at(start + 3, y).foreground, modified);
-        for column in [x - 2, x, start + 3, x + 20] {
+    for label in ["▾ 目录", "▾ src"] {
+        let (x, y) = hit(&frame, label);
+        assert_eq!(style_at(x + 2, y).foreground, directory);
+        assert_eq!(style_at(x + 2, y).background, panel);
+    }
+    for (label, background) in [("M alpha.rs", selected), ("M atom.rs", panel)] {
+        let (x, y) = hit(&frame, label);
+        assert_eq!(style_at(x + 2, y).foreground, matched);
+        assert_eq!(style_at(x + 3, y).foreground, modified);
+        for column in [x, x + 2, x + 3, x + 20] {
             assert_eq!(style_at(column, y).background, background);
         }
     }
-    assert_eq!(style_at(0, 3).background, panel);
-}
-
-#[test]
-fn submitting_the_git_layout_alias_targets_the_focused_sidebar() {
-    let mut registry = Registry::<()>::default();
-    registry.scoped_buffer_command(
-        "git.files.toggle-layout",
-        "",
-        zess_plugin::CommandScope::Buffer(vec!["git".into(), "git-sidebar".into()]),
-        "git",
-        "toggle-view",
-    );
-    registry.command_alias("toggle-layout-alias", "git.files.toggle-layout");
-    registry.buffer_command(
-        "git.sidebar.toggle-layout",
-        "",
-        "git-sidebar",
-        "toggle-layout",
-    );
-    for (mode, key, action) in [
-        ("normal", ":", "command-prompt"),
-        ("prompt", "Enter", "prompt.submit"),
-    ] {
-        registry.register_action(
-            action,
-            "",
-            zess_plugin::CommandScope::Workspace,
-            CommandImplementation::Native,
-        );
-        registry.binding("global", mode, &[key], action);
-    }
-    let state = SessionSnapshot::default();
-    let mut workbench = Workbench::default();
-    workbench.set_catalog(registry.binding_catalog());
-    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
-    publish_sidebar(
-        &mut workbench,
-        &state,
-        subscription,
-        generation,
-        DiffSide::Unstaged,
-        &["src/main.rs"],
-    );
-
-    workbench.key(":", &state, 100).unwrap();
-    workbench.paste("toggle-layout-alias", &state).unwrap();
-    let effects = workbench.key("Enter", &state, 100).unwrap();
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::Command(CommandAction::Invoke {
-            name,
-            target: CommandTarget::Page { subscription_id, .. },
-            ..
-        })] if name == "git.sidebar.toggle-layout" && *subscription_id == subscription
-    ));
+    assert_eq!(style_at(0, 4).background, panel);
 }
 
 #[test]

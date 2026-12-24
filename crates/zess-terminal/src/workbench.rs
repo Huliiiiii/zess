@@ -2715,13 +2715,10 @@ impl Workbench {
 
     fn command(
         &mut self,
-        mut call: zess_plugin::CommandInvocation,
+        call: zess_plugin::CommandInvocation,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
-        if call.name == "git.files.toggle-layout" && self.git_sidebar_focused() {
-            call.name = "git.sidebar.toggle-layout".into();
-        }
         let name = &call.name;
         let binding = self
             .editor

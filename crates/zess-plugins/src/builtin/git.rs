@@ -36,7 +36,7 @@ use mutation::{MutationIntent, MutationState, RunningMutation, finish_mutation_u
 use preview::PreviewUpdate;
 use snapshot::{PendingSnapshot, SnapshotUpdate, SourceEdit};
 
-use tree::{GitTree, ItemPath, LineCountState, TreeFiles, ViewMode};
+use tree::{GitTree, ItemPath, LineCountState, TreeFiles};
 
 #[cfg(test)]
 mod mutation_tests;
@@ -154,12 +154,11 @@ impl Page {
 struct GitOptions {
     diff_pager: Option<PagerCommand>,
     diff_file_header: bool,
-    tree_mode: ViewMode,
     column_alignment: ColumnAlignment,
 }
 
 impl GitOptions {
-    fn parse(page: Page, options: &Value) -> Result<Self> {
+    fn parse(options: &Value) -> Result<Self> {
         let diff_pager = options
             .get("diff-pager")
             .map(|value| {
@@ -186,11 +185,6 @@ impl GitOptions {
             })
             .transpose()?
             .unwrap_or(false);
-        let tree_mode = if page == Page::History {
-            ViewMode::Tree
-        } else {
-            tree::parse_view_mode(page, options)?
-        };
         let column_alignment = match options.get("stats-alignment") {
             None => ColumnAlignment::All,
             Some(value) => match value.as_str() {
@@ -203,7 +197,6 @@ impl GitOptions {
         Ok(Self {
             diff_pager,
             diff_file_header,
-            tree_mode,
             column_alignment,
         })
     }
@@ -613,7 +606,6 @@ impl GitView {
         &mut self,
         model: &Model,
         page: Page,
-        tree_mode: ViewMode,
         event: Event,
         input: &PluginInput,
         output: &mut PluginOutput,
@@ -651,7 +643,6 @@ impl GitView {
             };
             self.tree.update(
                 files,
-                tree_mode,
                 items_revision,
                 &self.filter,
                 match (&model.result, &model.totals) {
@@ -1031,7 +1022,7 @@ impl BufferPlugin for Git {
     }
 
     fn validate_view_options(&self, options: &Value) -> Result<()> {
-        GitOptions::parse(self.page, options).map(|_| ())
+        GitOptions::parse(options).map(|_| ())
     }
 
     #[expect(
@@ -1058,10 +1049,7 @@ impl BufferPlugin for Git {
             );
         }
         let view = self.views.entry(key).or_default();
-        let options = view.options.resolve(&input.options, |options| {
-            GitOptions::parse(self.page, options)
-        })?;
-        let mut tree_mode = options.tree_mode;
+        let options = view.options.resolve(&input.options, GitOptions::parse)?;
         let model = self.models.entry(input.buffer_id).or_default();
         let mut output = PluginOutput::default();
         let publishes_worktree = self.page.publishes_worktree();
@@ -1091,17 +1079,6 @@ impl BufferPlugin for Git {
         }
         // A later status publication can change which files a directory contains.
         let mutation = view.mutation.capture(self.page, event, input, model);
-        let toggle_tree = match self.page {
-            Page::Changes | Page::CommitFiles => event == Event::ToggleView,
-            Page::Sidebar => input.event == "toggle-layout",
-            Page::History => false,
-        };
-        if toggle_tree {
-            tree_mode = tree_mode.toggled();
-            output.requests.push(HostRequest::ConfigureView {
-                options: json!({"file-layout": tree_mode.as_str()}),
-            });
-        }
         let (request, received_files) = model.load_request(self.page, event, input)?;
         let watch = request
             .watch()
@@ -1171,7 +1148,7 @@ impl BufferPlugin for Git {
                 .poll_load(model, self.page, &self.services, &request, &mut output)?
                 .or(comparison_refresh);
         }
-        let rows = view.project_items(model, self.page, tree_mode, event, input, &mut output);
+        let rows = view.project_items(model, self.page, event, input, &mut output);
         output.display =
             Some(view.display(model, self.page, &options, input, rows, received_files));
         output.item_source_revision = model.item_source_revision();

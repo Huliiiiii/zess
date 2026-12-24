@@ -1182,7 +1182,6 @@ fn project_diff_with_collapsed_sidebar_directory() -> (Workbench, SessionSnapsho
     };
     let (subscription_id, generation) = open_git_sidebar(&mut workbench, &state);
     let metadata = zess_protocol::resource::PageMetadata {
-        options: json!({"file-layout": "tree"}),
         item_filter_domain: zess_plugin::ItemFilterDomain::default(),
         ..git_file_metadata(&workbench, subscription_id)
     };

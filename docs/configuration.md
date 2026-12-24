@@ -31,15 +31,15 @@ configure
   editor
     theme "zed-one-dark"
     scroll-lines 5
-  git-sidebar
-    file-layout "tree"
+  git
+    sidebar-side "right"
   keys global (normal select)
     ("space" "g" "g") "git.sidebar"
   statusline files
     left '(mode " " title)
 ```
 
-`git` 和 `git-commit-files` 默认使用树形文件布局。上面的设置单独调整 `git-sidebar`。多个视图共用一组设置时，可将它们写在一起，例如 `(git git-commit-files)`。动态目标可用 `,kinds` 引用表达式的值。
+Git 侧栏、变更页和提交文件页都按目录树显示文件。上面的设置把 Git 侧栏放在右侧。多个视图共用一组设置时，可将它们写在一起，例如 `(git git-commit-files)`。动态目标可用 `,kinds` 引用表达式的值。
 
 键位按作用域、模式和按键序列合并，值为 `#f` 时解除该绑定。其余布尔字段中的 `#f` 表示关闭。状态栏按 `left`、`center`、`right` 分别设置，空列表 `'()` 清空指定区域。
 

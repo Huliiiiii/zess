@@ -5,7 +5,7 @@ use zess_git::{
     GitWorktreeUpdate,
 };
 use zess_plugin::git_tree::{
-    GitTree, LineCountState, SidebarItems, TreeFiles, TreeNavigation, ViewMode,
+    GitTree, ItemPath, LineCountState, SidebarItems, TreeFiles, TreeNavigation,
 };
 use zess_plugin::{FileBadges, GitFilePage, PathFilter};
 
@@ -347,15 +347,6 @@ impl Page {
         }
     }
 
-    fn git_files_mode(&self, page: GitFilePage) -> ViewMode {
-        match self.options["file-layout"].as_str() {
-            Some("tree") => ViewMode::Tree,
-            Some("flat") => ViewMode::Flat,
-            _ if page == GitFilePage::Sidebar => ViewMode::Flat,
-            _ => ViewMode::Tree,
-        }
-    }
-
     pub(super) fn prepare_git_files(&mut self) -> bool {
         if !matches!(self.cache_policy, PageCachePolicy::GitFiles(_)) {
             return false;
@@ -392,7 +383,6 @@ impl Page {
         if !self.prepare_git_files() {
             return;
         }
-        let mode = self.git_files_mode(page);
         let counts = match snapshot.line_counts {
             GitLineCountPhase::Pending => LineCountState::Loading,
             GitLineCountPhase::Complete => LineCountState::Ready,
@@ -402,13 +392,9 @@ impl Page {
         let PageRows::Git(projection) = &mut self.rows else {
             unreachable!("a Git file page owns its projection");
         };
-        projection.tree.update(
-            files,
-            mode,
-            worktree.items_revision,
-            &projection.filter,
-            counts,
-        );
+        projection
+            .tree
+            .update(files, worktree.items_revision, &projection.filter, counts);
         self.set_git_file_rows(anchors, height);
         let status = &mut self.display.status["git"];
         for field in ["additions", "deletions", "unknown_files"] {
@@ -427,7 +413,7 @@ impl Page {
         }
     }
 
-    fn set_git_file_rows(&mut self, anchors: ItemAnchors, height: u16) {
+    fn set_git_file_rows(&mut self, mut anchors: ItemAnchors, height: u16) {
         let PageRows::Git(files) = &self.rows else {
             unreachable!("a Git file page owns its projection");
         };
@@ -441,33 +427,36 @@ impl Page {
         {
             self.jump = None;
         }
-        let previous_primary = self.position.selection.primary.clone();
+        let reveal = if anchors
+            .selection
+            .primary
+            .as_deref()
+            .is_none_or(|id| !files.filter.is_empty() && files.tree.item_path(id).is_none())
+            && let Some((index, row)) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| matches!(ItemPath::parse(&row.id), Some(ItemPath::File(_))))
+        {
+            anchors.selection.primary = Some(row.id.clone());
+            Some(index)
+        } else {
+            None
+        };
         self.display.rows = rows;
         self.measure_display();
-        self.restore_item_anchors(anchors, height);
-        if previous_primary.is_none()
-            && let Some(row) = self
-                .display
-                .rows
-                .iter()
-                .find(|row| row.id.starts_with("file:"))
+        let moved = self.restore_item_anchors(anchors, height);
+        let visible_rows = self.item_rows(height);
+        if let Some(index) = reveal
+            && !visible_rows.is_empty()
         {
-            self.position.selection = ItemSelection {
-                primary: Some(row.id.clone()),
-                selected: vec![row.id.clone()],
-                anchor: Some(row.id.clone()),
-            };
+            self.position.scroll =
+                zess_ui::scroll_with_margin(self.position.scroll, index, visible_rows.len(), 5);
         }
-        if previous_primary != self.position.selection.primary {
-            if let Some(subscription) = &mut self.subscription {
-                subscription
-                    .reconcile_source_navigation(self.position.selection.primary.as_deref());
-            }
-            if self.preview_primary.is_some()
-                && self.preview_primary != self.position.selection.primary
-            {
-                self.preview_selection_pending();
-            }
+        if moved
+            && self.preview_primary.is_some()
+            && self.preview_primary != self.position.selection.primary
+        {
+            self.preview_selection_pending();
         }
     }
 

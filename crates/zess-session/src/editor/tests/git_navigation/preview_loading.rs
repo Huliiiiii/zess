@@ -59,15 +59,6 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
     }
     settle(&mut session);
     let source = session.client_state.focus;
-    session
-        .request(
-            source,
-            HostRequest::ConfigureView {
-                options: json!({"file-layout":"flat"}),
-            },
-        )
-        .unwrap();
-    settle(&mut session);
     assert_eq!(selected_row(&session, source).id, "file:dir/modified.txt");
     assert_eq!(
         session
@@ -114,10 +105,16 @@ fn continuous_file_navigation_preserves_the_entire_previous_diff_group() {
         .as_u64()
         .unwrap();
 
-    for key in ["h", "j", "k", "j", "j", "h", "l"] {
+    // Right on a leaf starts the debounce interval without changing the preview target.
+    for (key, file) in [
+        ("l", "file:dir/modified.txt"),
+        ("k", "file:dir/nested/deleted.txt"),
+        ("k", "file:dir/nested/deeper/new.txt"),
+        ("j", "file:dir/nested/deleted.txt"),
+    ] {
         session.input(key);
         session.dispatch(source, "tick", Value::Null).unwrap();
-        assert!(selected_row(&session, source).id.starts_with("file:"));
+        assert_eq!(selected_row(&session, source).id, file);
         assert_eq!(
             session
                 .client_state

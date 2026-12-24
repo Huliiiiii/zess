@@ -197,7 +197,7 @@ fn commit_files_use_their_own_alignment() {
         "configure\n  git\n    stats-alignment \"none\"\n  git-commit-files\n    stats-alignment \"consecutive\"\n",
     )
     .unwrap();
-    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
+    let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
     session.command("git").unwrap();
     for key in ["C-w", "2", "Enter"] {
         session.input(key);
@@ -207,6 +207,21 @@ fn commit_files_use_their_own_alignment() {
     assert_eq!(
         view_snapshot(&mut session, source).column_alignment,
         ColumnAlignment::Consecutive
+    );
+
+    let selected = selected_row(&session, source).id.clone();
+    fs::write(
+        config,
+        "configure\n  git-commit-files\n    stats-alignment \"none\"\n",
+    )
+    .unwrap();
+    session.command("config-reload").unwrap();
+    settle(&mut session);
+    assert_eq!(session.client_state.focus, source);
+    assert_eq!(selected_row(&session, source).id, selected);
+    assert_eq!(
+        view_snapshot(&mut session, source).column_alignment,
+        ColumnAlignment::None
     );
 }
 

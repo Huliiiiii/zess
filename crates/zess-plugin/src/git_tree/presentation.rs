@@ -6,7 +6,7 @@ use zess_ui::{DisplayCell, DisplayRow, MATCH_STYLE, Span, tree_disclosure};
 
 use crate::project_match_ranges;
 
-use super::{DirectoryId, FileMatches, ItemPath, LineCountState, NodeId, Tree, TreeFile, ViewMode};
+use super::{DirectoryId, FileMatches, ItemPath, LineCountState, NodeId, Tree, TreeFile};
 
 pub fn line_stats_cells(stats: LineStats) -> Vec<DisplayCell> {
     [
@@ -142,18 +142,12 @@ fn append_rows(
 pub(super) fn file_row(
     file: &TreeFile<'_>,
     matches: &FileMatches,
-    mode: ViewMode,
     sidebar: bool,
     counts: LineCountState,
 ) -> DisplayRow {
     let path = file.path();
-    let (name, depth) = match mode {
-        ViewMode::Tree => {
-            let path = GitPath::new(path);
-            (path.parent_and_name().1, path.depth())
-        }
-        ViewMode::Flat => (path, 0),
-    };
+    let git_path = GitPath::new(path);
+    let name = git_path.parent_and_name().1;
     let mut text = String::new();
     file.append_rename(&mut text);
     let rename_end = text.len();
@@ -195,7 +189,7 @@ pub(super) fn file_row(
         prefix,
         cells,
         style: file.style().into(),
-        depth,
+        depth: git_path.depth(),
         matches,
     }
 }

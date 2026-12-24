@@ -9,7 +9,7 @@ use crate::editor::filter::{FilterExit, FilterTarget};
 use super::*;
 
 pub(crate) struct ItemAnchors {
-    selection: ItemSelection,
+    pub(super) selection: ItemSelection,
     primary_row: Option<usize>,
     top: Option<(String, usize)>,
     scroll: usize,

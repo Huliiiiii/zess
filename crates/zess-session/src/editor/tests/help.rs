@@ -170,7 +170,6 @@ fn renamed_commands_only_resolve_under_their_current_names() {
     let session = fixture.session(&[]);
     let catalog = session.binding_catalog();
     for (old, current) in [
-        ("git.toggle-view", "git.files.toggle-layout"),
         ("git-commit-files.back", "git.commit-files.back"),
         ("git-history.preview", "git.history.preview"),
         ("git-sidebar.open", "git.sidebar.open"),
@@ -268,7 +267,6 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
                 "git.sidebar.discard",
                 operation == Some("git-sidebar-unstaged"),
             ),
-            ("git.files.toggle-layout", sidebar),
             ("git.diff.layout.toggle", layout),
             ("git.diff.layout.split", layout),
             ("git.diff.layout.unified", layout),
