@@ -217,6 +217,13 @@ impl Formatter<'_> {
             } else {
                 String::new()
             }),
+            "deleted" => plain(
+                if matches!(ctx.content, StatusContent::Text { deleted: true, .. }) {
+                    self.template("deleted", &[])
+                } else {
+                    String::new()
+                },
+            ),
             "loading" => plain(if ctx.loading {
                 self.template("loading", &[])
             } else {
@@ -247,6 +254,7 @@ impl Formatter<'_> {
                     position,
                     selection_count,
                     encoding,
+                    ..
                 } => self.template(
                     "text",
                     &[
@@ -302,6 +310,7 @@ impl Formatter<'_> {
                 if ctx.kind != "files" || pending.is_empty() {
                     left.extend(self.component("modified")?);
                 }
+                left.extend(self.component("deleted")?);
                 if !show_git_totals || !self.git_pending() {
                     left.extend(self.component("loading")?);
                 }

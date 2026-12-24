@@ -55,6 +55,7 @@ fn a_diff_keeps_its_unsaved_worktree_while_waiting_for_the_first_snapshot() {
         id: 8,
         kind: BufferKind::Text { path: None },
         modified: true,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });
@@ -387,6 +388,7 @@ fn the_file_gutter_reuses_the_project_diff_after_switching_documents() {
                     path: Some(path.into()),
                 },
                 modified: false,
+                deleted: false,
                 definition_supported: false,
                 diagnostics: None,
             })
@@ -487,6 +489,7 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
                 path: Some("/repo/note.txt".into()),
             },
             modified: false,
+            deleted: false,
             definition_supported: false,
             diagnostics: None,
         }],

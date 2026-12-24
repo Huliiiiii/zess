@@ -1075,6 +1075,7 @@ fn open_two_file_project_diff() -> (Workbench, SessionSnapshot) {
             id: 8,
             kind: BufferKind::Text { path: None },
             modified: false,
+            deleted: false,
             definition_supported: false,
             diagnostics: None,
         }],
@@ -1151,6 +1152,7 @@ fn restore_two_file_project(workbench: &Workbench, state: &mut SessionSnapshot) 
         id: 7,
         kind: BufferKind::Text { path: None },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });
@@ -1263,6 +1265,7 @@ fn workbench_with_a_modified_document() -> (Workbench, SessionSnapshot, Document
                 path: Some(path.into()),
             },
             modified: false,
+            deleted: false,
             definition_supported: false,
             diagnostics: None,
         }],

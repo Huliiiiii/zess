@@ -1,5 +1,5 @@
 use super::*;
-use zess_plugin::{StatusContent, StatusContext, StatusPosition};
+use zess_plugin::{StatusContent, StatusContext};
 use zess_protocol::{
     PromptSnapshot, SemanticRow, SessionSnapshot, SourceHighlight, SurfaceSnapshot, TextMetrics,
     TextRange, ViewArea, ViewContent, ViewSelection, ViewSnapshot, VisibleTextLine,
@@ -371,6 +371,7 @@ impl Session {
         let view = &self.client_state.views[&id];
         let buffer_id = view.location.buffer;
         let (kind, title, modified) = self.view_metadata(id);
+        let deleted = self.file_deleted(buffer_id);
         let mut options = self.effective_view_options(id, &kind);
         if self.client_state.views.presentation(id) == LayerPresentation::Inline {
             options["gutter"] = Value::Bool(false);
@@ -446,15 +447,8 @@ impl Session {
                 scroll = state.scroll();
                 horizontal_scroll = state.horizontal_scroll();
                 state.mode().clone_into(&mut mode);
-                let (row, column) = state.cursor();
-                context.content = StatusContent::Text {
-                    position: StatusPosition {
-                        row: row + 1,
-                        column: column + 1,
-                    },
-                    selection_count: state.selection_count(),
-                    encoding: "UTF-8".into(),
-                };
+                context.content =
+                    StatusContent::text(state.cursor(), state.selection_count(), deleted);
                 (
                     text_content(lines),
                     ViewSelection::Text {
@@ -807,6 +801,7 @@ impl Session {
             id,
             kind,
             modified,
+            deleted: self.file_deleted(id),
             definition_supported: self.language_servers.supports_definition(id),
             diagnostics: match buffer {
                 Buffer::Text(text) => self.language_servers.diagnostics(id, text),

@@ -276,6 +276,8 @@ pub struct BufferSummary {
     pub kind: BufferKind,
     pub modified: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub definition_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DocumentDiagnostics>,

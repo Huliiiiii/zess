@@ -342,6 +342,7 @@ fn view_state(kind: BufferKind, content: ViewContent, scopes: &[&str]) -> Sessio
             id: 7,
             kind,
             modified: false,
+            deleted: false,
             definition_supported: false,
             diagnostics: None,
         }],
@@ -956,6 +957,7 @@ fn quitting_the_last_pane_exits_with_a_clean_hidden_buffer() {
             path: Some("note.txt".into()),
         },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });

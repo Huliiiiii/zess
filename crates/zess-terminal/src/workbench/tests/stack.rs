@@ -34,6 +34,7 @@ fn documents(buffers: &[u64]) -> (Workbench, SessionSnapshot) {
                     path: Some(format!("/project/{id}.rs")),
                 },
                 modified: false,
+                deleted: false,
                 definition_supported: false,
                 diagnostics: None,
             })
@@ -566,6 +567,7 @@ fn a_refused_exit_keeps_the_previous_yank_when_deleting_the_entire_stack() {
         id: 9,
         kind: BufferKind::Text { path: None },
         modified: true,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });

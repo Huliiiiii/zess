@@ -37,6 +37,7 @@ pub fn format_mode_label(label: &str, width: usize, active: bool) -> String {
 
 pub const DEFAULT_STATUS_FORMATS: &[(&str, &str)] = &[
     ("modified", " [+]"),
+    ("deleted", " [deleted]"),
     ("loading", " …"),
     ("pending", "{count} pending"),
     ("items", "{selected} selected / {items} items"),
@@ -135,6 +136,8 @@ pub enum StatusContent {
         position: StatusPosition,
         selection_count: usize,
         encoding: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deleted: bool,
     },
     Diff {
         old_line: Option<usize>,
@@ -146,6 +149,21 @@ pub enum StatusContent {
         primary: Option<String>,
         item_count: usize,
     },
+}
+
+impl StatusContent {
+    /// Convert a zero-based cursor to the one-based position shown in the status line.
+    pub fn text((row, column): (usize, usize), selection_count: usize, deleted: bool) -> Self {
+        Self::Text {
+            position: StatusPosition {
+                row: row + 1,
+                column: column + 1,
+            },
+            selection_count,
+            encoding: "UTF-8".into(),
+            deleted,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

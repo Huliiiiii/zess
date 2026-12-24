@@ -13,6 +13,7 @@ fn mixed_stack() -> (Workbench, SessionSnapshot, Vec<u64>) {
             id: buffer_id,
             kind: BufferKind::Text { path: None },
             modified: true,
+            deleted: false,
             definition_supported: false,
             diagnostics: None,
         });

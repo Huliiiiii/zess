@@ -7,6 +7,7 @@ pub(super) struct FileWatch {
     path: PathBuf,
     observation: Observation,
     reload: Reload,
+    deleted: bool,
 }
 
 enum Reload {
@@ -21,11 +22,13 @@ impl FileWatch {
             path: path.to_owned(),
             observation: services.observe_file(path)?,
             reload: Reload::Idle,
+            deleted: false,
         })
     }
 
     fn poll(&mut self, text: &mut TextBuffer, services: &mut NativeServices) -> Result<bool> {
-        if self.observation.changed() {
+        let observed = self.observation.changed();
+        if observed {
             self.observation.acknowledge();
             self.reload = Reload::Pending;
         }
@@ -33,7 +36,8 @@ impl FileWatch {
         match &mut self.reload {
             Reload::Idle => Ok(false),
             Reload::Pending => {
-                if !text.modified() {
+                // Check for deletion on disk even while local edits prevent a reload.
+                if !text.modified() || (observed && text.has_saved_file_snapshot()) {
                     self.reload = Reload::Reading {
                         task: services.start_file_read(&self.path)?,
                         version: text.version(),
@@ -42,41 +46,36 @@ impl FileWatch {
                 Ok(false)
             }
             Reload::Reading { task, version } => {
-                if text.modified() || text.version() != *version {
-                    self.reload = Reload::Pending;
-                    return Ok(false);
-                }
+                let version = *version;
                 let result = match services.poll_query(task) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        self.reload = Reload::Idle;
-                        return Err(error);
-                    }
+                    Ok(QueryPoll::Pending) => return Ok(false),
+                    Ok(QueryPoll::Ready(result)) => result,
+                    Err(error) => Err(error),
                 };
-                match result {
-                    QueryPoll::Pending => Ok(false),
-                    QueryPoll::Ready(result) => {
-                        self.reload = Reload::Idle;
-                        match result {
-                            Ok(QueryResult::FileRead { file }) => match file {
-                                FileRead::Missing { error } => {
-                                    if text.has_saved_file_snapshot() {
-                                        return Err(error);
-                                    }
-                                    Ok(false)
-                                }
-                                FileRead::Present {
-                                    target,
-                                    text: contents,
-                                } => {
-                                    let before = text.version();
-                                    text.reload_contents(target, &contents);
-                                    Ok(before != text.version())
-                                }
-                            },
-                            Ok(_) => bail!("file read returned an unexpected result"),
-                            Err(error) => Err(error),
+                let can_reload = !text.modified() && text.version() == version;
+                self.reload = if can_reload {
+                    Reload::Idle
+                } else {
+                    Reload::Pending
+                };
+                let was_deleted = std::mem::take(&mut self.deleted);
+                let QueryResult::FileRead { file } = result? else {
+                    bail!("file read returned an unexpected result");
+                };
+                match file {
+                    FileRead::Missing { .. } => {
+                        self.deleted = text.has_saved_file_snapshot();
+                        Ok(was_deleted != self.deleted)
+                    }
+                    FileRead::Present {
+                        target,
+                        text: contents,
+                    } => {
+                        if !can_reload {
+                            return Ok(was_deleted);
                         }
+                        text.reload_contents(target, &contents);
+                        Ok(was_deleted || version != text.version())
                     }
                 }
             }
@@ -249,6 +248,12 @@ impl Session {
 
     pub(super) fn remove_file_watch(&mut self, buffer: BufferId) {
         self.file_watches.remove(&buffer);
+    }
+
+    pub(super) fn file_deleted(&self, buffer: BufferId) -> bool {
+        self.file_watches
+            .get(&buffer)
+            .is_some_and(|watch| watch.deleted)
     }
 
     pub(super) fn poll_file_changes(&mut self) -> bool {

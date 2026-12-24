@@ -7,6 +7,15 @@ fn contents(session: &Session, buffer: BufferId) -> String {
     }
 }
 
+fn buffer_summary(session: &mut Session, buffer: BufferId) -> zess_protocol::BufferSummary {
+    session
+        .snapshot()
+        .buffers
+        .into_iter()
+        .find(|summary| summary.id == buffer)
+        .unwrap()
+}
+
 #[test]
 fn a_queued_reload_rejects_a_clean_save_as_that_changed_the_path_without_changing_the_version() {
     let fixture = Fixture::new();
@@ -62,6 +71,7 @@ fn watching_a_new_file_reports_no_reload_error_and_loads_external_creation() {
     };
     wait_until(&mut session, read_pending);
     wait_until(&mut session, |session| !read_pending(session));
+    assert!(!buffer_summary(&mut session, buffer).deleted);
     assert!(
         session.client_state.status.is_empty(),
         "{}",
@@ -105,7 +115,7 @@ fn external_changes_refresh_clean_files_without_changing_the_view() {
 }
 
 #[test]
-fn local_edits_delay_external_changes_until_undo_restores_the_saved_file() {
+fn local_edits_survive_deletion_and_delay_reloading_a_recreated_file_until_undo() {
     let fixture = Fixture::new();
     let path = fixture.0.join("note.txt");
     fs::write(&path, "original\n").unwrap();
@@ -116,14 +126,16 @@ fn local_edits_delay_external_changes_until_undo_restores_the_saved_file() {
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
-    let sentinel = fixture.0.join("sentinel.txt");
-    fs::write(&sentinel, "before\n").unwrap();
-    let sentinel_buffer = session.load_file(&sentinel).unwrap();
-    fs::write(&path, "external\n").unwrap();
-    fs::write(&sentinel, "after\n").unwrap();
-
+    fs::remove_file(&path).unwrap();
     wait_until(&mut session, |session| {
-        contents(session, sentinel_buffer) == "after\n"
+        buffer_summary(session, buffer).deleted
+    });
+    assert!(buffer_summary(&mut session, buffer).modified);
+    assert!(session.client_state.status.is_empty());
+
+    fs::write(&path, "external\n").unwrap();
+    wait_until(&mut session, |session| {
+        !buffer_summary(session, buffer).deleted
     });
     assert_eq!(contents(&session, buffer), "!original\n");
     session.input("u");
@@ -134,7 +146,7 @@ fn local_edits_delay_external_changes_until_undo_restores_the_saved_file() {
 }
 
 #[test]
-fn deleting_a_file_keeps_its_contents_and_recreation_refreshes_it() {
+fn the_deleted_marker_clears_even_when_the_file_returns_with_identical_contents() {
     let fixture = Fixture::new();
     let path = fixture.0.join("note.txt");
     fs::write(&path, "original\n").unwrap();
@@ -142,18 +154,41 @@ fn deleting_a_file_keeps_its_contents_and_recreation_refreshes_it() {
     let buffer = session.client_state.views[&session.client_state.focus]
         .location
         .buffer;
+    let version = session.document_snapshot(buffer).unwrap().version;
     fs::remove_file(&path).unwrap();
-    let missing_file = fs::read_to_string(&path).unwrap_err();
-    let expected_error = format!("file reload: read {}: {missing_file}", path.display());
     wait_until(&mut session, |session| {
-        session.client_state.status.to_string() == expected_error
+        buffer_summary(session, buffer).deleted
     });
+    assert!(session.client_state.status.is_empty());
+    assert!(!buffer_summary(&mut session, buffer).modified);
     assert_eq!(contents(&session, buffer), "original\n");
 
-    fs::write(&path, "recreated\n").unwrap();
+    fs::write(&path, "original\n").unwrap();
     wait_until(&mut session, |session| {
-        contents(session, buffer) == "recreated\n"
+        !buffer_summary(session, buffer).deleted
     });
+    assert_eq!(session.document_snapshot(buffer).unwrap().version, version);
+}
+
+#[test]
+fn recreating_a_file_with_invalid_utf8_clears_the_deleted_marker_and_reports_the_error() {
+    let fixture = Fixture::new();
+    let path = fixture.write("note.txt", "original\n");
+    let mut session = fixture.session(std::slice::from_ref(&path));
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
+    fs::remove_file(&path).unwrap();
+    wait_until(&mut session, |session| {
+        buffer_summary(session, buffer).deleted
+    });
+
+    fs::write(&path, [0xff]).unwrap();
+    wait_until(&mut session, |session| {
+        !session.client_state.status.errors.is_empty()
+    });
+    assert!(!buffer_summary(&mut session, buffer).deleted);
+    assert_eq!(contents(&session, buffer), "original\n");
 }
 
 #[test]

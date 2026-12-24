@@ -35,12 +35,21 @@ pub(crate) fn context(context: &StatusContext) -> steel::rvals::Result<SteelVal>
             mode.clone().into_steelval()?,
         );
     }
-    match &context.content {
-        StatusContent::None => {}
+    insert_content(&mut fields, &context.content)?;
+    Ok(SteelVal::HashMapV(Gc::new(fields).into()))
+}
+
+fn insert_content(
+    fields: &mut HashMap<SteelVal, SteelVal>,
+    content: &StatusContent,
+) -> steel::rvals::Result<()> {
+    let selection_count = match content {
+        StatusContent::None => return Ok(()),
         StatusContent::Text {
             position,
             selection_count,
             encoding,
+            deleted,
         } => {
             fields.insert(
                 SteelVal::SymbolV("position".into()),
@@ -50,13 +59,14 @@ pub(crate) fn context(context: &StatusContext) -> steel::rvals::Result<SteelVal>
                 ]),
             );
             fields.insert(
-                SteelVal::SymbolV("selection_count".into()),
-                selection_count.into_steelval()?,
-            );
-            fields.insert(
                 SteelVal::SymbolV("encoding".into()),
                 encoding.clone().into_steelval()?,
             );
+            fields.insert(
+                SteelVal::SymbolV("deleted".into()),
+                deleted.into_steelval()?,
+            );
+            selection_count
         }
         StatusContent::Diff {
             old_line,
@@ -74,20 +84,13 @@ pub(crate) fn context(context: &StatusContext) -> steel::rvals::Result<SteelVal>
             );
             fields.insert(SteelVal::SymbolV("old_line".into()), old_line);
             fields.insert(SteelVal::SymbolV("new_line".into()), new_line);
-            fields.insert(
-                SteelVal::SymbolV("selection_count".into()),
-                selection_count.into_steelval()?,
-            );
+            selection_count
         }
         StatusContent::Items {
             selection_count,
             primary,
             item_count,
         } => {
-            fields.insert(
-                SteelVal::SymbolV("selection_count".into()),
-                selection_count.into_steelval()?,
-            );
             fields.insert(
                 SteelVal::SymbolV("selected_count".into()),
                 selection_count.into_steelval()?,
@@ -103,9 +106,14 @@ pub(crate) fn context(context: &StatusContext) -> steel::rvals::Result<SteelVal>
                 SteelVal::SymbolV("item_count".into()),
                 item_count.into_steelval()?,
             );
+            selection_count
         }
-    }
-    Ok(SteelVal::HashMapV(Gc::new(fields).into()))
+    };
+    fields.insert(
+        SteelVal::SymbolV("selection_count".into()),
+        selection_count.into_steelval()?,
+    );
+    Ok(())
 }
 
 fn hash<const N: usize>(fields: [(&str, SteelVal); N]) -> SteelVal {

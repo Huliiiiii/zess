@@ -33,6 +33,7 @@ fn two_file_state() -> SessionSnapshot {
             path: Some("8.txt".into()),
         },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });

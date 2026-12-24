@@ -3,7 +3,7 @@ require "zess/status-layout"
 
 provide
   . statusline status-span status-mode status-mode-span status-position status-source-position
-  . status-modified status-loading status-plugin status-text status-format default-statusline
+  . status-modified status-deleted status-loading status-plugin status-text status-format default-statusline
   . register-statusline-component %configure-mode-labels %configure-status-formats %configure-statusline
 
 define default-status-formats : %status-format-defaults
@@ -118,6 +118,9 @@ define : status-source-position context
 
 define : status-modified context
   if (status-get context 'modified #f) (status-format context 'modified) ""
+
+define : status-deleted context
+  if (status-get context 'deleted #f) (status-format context 'deleted) ""
 
 define : status-loading context
   if (status-get context 'loading #f) (status-format context 'loading) ""
@@ -245,6 +248,7 @@ define : default-statusline context
           . " "
           status-get context 'title ""
           if (and (equal? kind "files") (not (equal? (status-pending context) ""))) "" : status-modified context
+          status-deleted context
           if (and (not history) (status-git-pending? context)) "" : status-loading context
           if (equal? kind "git-sidebar") " " ""
       if (hash? files)
@@ -257,6 +261,7 @@ define : default-statusline context
   lambda : context
     status-get context 'title ""
 %register-builtin-statusline-component 'modified status-modified
+%register-builtin-statusline-component 'deleted status-deleted
 %register-builtin-statusline-component 'loading status-loading
 %register-builtin-statusline-component 'pending status-pending
 %register-builtin-statusline-component 'items

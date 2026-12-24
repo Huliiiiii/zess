@@ -233,6 +233,7 @@ fn run_commit_editor(keys: &[char], mut read_reply: Option<DocumentEvent>) -> Ve
             path: Some(".git/COMMIT_EDITMSG".into()),
         },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });

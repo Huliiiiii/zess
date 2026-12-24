@@ -34,6 +34,37 @@ fn mode_labels_fit_whole_graphemes_and_reserve_the_same_columns_when_inactive() 
 }
 
 #[test]
+fn default_statusline_shows_file_deletion_independently_of_unsaved_changes() {
+    let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
+    let config = runtime.configuration().bindings.status;
+    for (modified, deleted, expected) in [
+        (false, true, " NOR  main.rs [deleted]"),
+        (true, true, " NOR  main.rs [+] [deleted]"),
+        (true, false, " NOR  main.rs [+]"),
+    ] {
+        let context = StatusContext {
+            title: "main.rs".into(),
+            mode: Some("normal".into()),
+            active: true,
+            width: 80,
+            modified,
+            content: StatusContent::text((0, 0), 1, deleted),
+            ..Default::default()
+        };
+        let local = config.format_local("default", &context).unwrap();
+        let script = runtime.format_statusline("default", &context).unwrap();
+        for line in [local, script] {
+            let text = line
+                .left
+                .into_iter()
+                .map(|span| span.text)
+                .collect::<String>();
+            assert_eq!(text, expected);
+        }
+    }
+}
+
+#[test]
 fn a_grapheme_split_across_status_spans_leaves_room_for_the_right_region() {
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();

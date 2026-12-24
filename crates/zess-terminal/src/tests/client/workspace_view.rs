@@ -27,6 +27,7 @@ fn detach_waiting_for_workspace_positions_is_cancelled_when_a_fullscreen_file_is
         id: 8,
         kind: BufferKind::Text { path: path.clone() },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });
@@ -362,6 +363,7 @@ fn a_replayed_page_open_waits_for_the_covered_page_and_its_saved_layer() {
             path: Some("page.txt".into()),
         },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });
@@ -571,6 +573,7 @@ fn complete_document_open(
             path: Some("other.txt".into()),
         },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });
@@ -643,6 +646,7 @@ fn complete_document_open(
             id: 9,
             kind: BufferKind::Text { path: None },
             modified: false,
+            deleted: false,
             definition_supported: false,
             diagnostics: None,
         });
@@ -845,6 +849,7 @@ fn quitting_the_new_scratch_exits_after_replacing_the_unused_default_scratch() {
         id: 8,
         kind: BufferKind::Text { path: None },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });

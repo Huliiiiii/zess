@@ -146,6 +146,7 @@ fn a_split_and_a_restored_view_follow_the_current_side_between_two_deletions() {
         id: 7,
         kind: BufferKind::Text { path: None },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });

@@ -353,7 +353,7 @@ fn dynamic_callbacks_preserve_nested_json_numbers_exactly() {
 
 #[test]
 fn default_statusline_keeps_integer_positions_in_a_one_column_view() {
-    use zess_plugin::{StatusContent, StatusContext, StatusPosition};
+    use zess_plugin::{StatusContent, StatusContext};
 
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     let line = runtime
@@ -363,11 +363,7 @@ fn default_statusline_keeps_integer_positions_in_a_one_column_view() {
                 active: true,
                 width: 1,
                 mode: Some("normal".into()),
-                content: StatusContent::Text {
-                    position: StatusPosition { row: 1, column: 2 },
-                    selection_count: 1,
-                    encoding: "UTF-8".into(),
-                },
+                content: StatusContent::text((0, 1), 1, false),
                 ..StatusContext::default()
             },
         )
@@ -521,7 +517,7 @@ register-buffer "dynamic"
 
 #[test]
 fn statusline_context_keeps_available_content_fields_and_exact_ids() {
-    use zess_plugin::{StatusContent, StatusContext, StatusPosition};
+    use zess_plugin::{StatusContent, StatusContext};
     let directory = SourceDirectory::new();
     let mut runtime = ScriptRuntime::new(|_, _| Value::Null).unwrap();
     runtime.load(&directory.write("context.scm", r#"
@@ -541,11 +537,7 @@ fn statusline_context_keeps_available_content_fields_and_exact_ids() {
     let mut context = StatusContext {
         buffer_id: u64::MAX,
         plugin_status: serde_json::json!([{"text": "ready", "style": "status"}]),
-        content: StatusContent::Text {
-            position: StatusPosition { row: 12, column: 4 },
-            selection_count: 2,
-            encoding: "UTF-8".into(),
-        },
+        content: StatusContent::text((11, 3), 2, false),
         ..Default::default()
     };
     for (content, expected) in [

@@ -301,6 +301,7 @@ fn writing_and_quitting_a_file_layer_returns_to_the_focused_git_sidebar_after_th
             path: Some(path.into()),
         },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });
@@ -1246,6 +1247,7 @@ fn a_late_file_comparison_does_not_replace_a_new_document_visit() {
             path: Some("/repo/other.txt".into()),
         },
         modified: false,
+        deleted: false,
         definition_supported: false,
         diagnostics: None,
     });

@@ -6,10 +6,10 @@ use crate::statusline::{Target, loading_text};
 use anyhow::Result;
 use serde_json::Value;
 use zess_platform::display_absolute_path;
-use zess_plugin::{
-    PreviewArea, StatusContent, StatusContext, StatusPosition, command_menu::render_key_hints,
+use zess_plugin::{PreviewArea, StatusContent, StatusContext, command_menu::render_key_hints};
+use zess_protocol::{
+    BufferKind, BufferSummary, SessionSnapshot, ViewSnapshot, workspace_view::DocumentPane,
 };
-use zess_protocol::{BufferKind, SessionSnapshot, ViewSnapshot, workspace_view::DocumentPane};
 use zess_text::{TextEffect, TextObjectPrompt};
 use zess_ui::{
     CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, clip_spans, fit, spans_width,
@@ -81,16 +81,13 @@ pub(super) fn add_subframe(frame: &mut Frame, area: PreviewArea, part: Frame, fo
 fn document_title<'a>(
     state: &'a SessionSnapshot,
     view: Option<&'a ViewSnapshot>,
-    buffer_id: u64,
+    buffer: Option<&'a BufferSummary>,
 ) -> Cow<'a, str> {
     view.map(|view| view.title.as_str())
         .filter(|s| !s.is_empty())
         .map(|title| Cow::Borrowed(relative_title(title, &state.workspace_root).unwrap_or(title)))
         .or_else(|| {
-            state
-                .buffers
-                .iter()
-                .find(|s| s.id == buffer_id)
+            buffer
                 .and_then(|s| match &s.kind {
                     BufferKind::Text { path } => path.as_deref(),
                     _ => None,
@@ -125,21 +122,16 @@ impl Workbench {
         text.pending_text_object(view)
     }
 
-    fn document_status_content(&self, document: DocumentPane) -> StatusContent {
+    fn document_status_content(&self, document: DocumentPane, deleted: bool) -> StatusContent {
         let DocumentPane { buffer_id, view_id } = document;
-        self.documents
-            .position(buffer_id, view_id)
-            .map_or(StatusContent::None, |(row, column)| StatusContent::Text {
-                position: StatusPosition {
-                    row: row + 1,
-                    column: column + 1,
-                },
-                selection_count: self
-                    .documents
-                    .selection_count(buffer_id, view_id)
-                    .unwrap_or(1),
-                encoding: "UTF-8".into(),
-            })
+        let Some(position) = self.documents.position(buffer_id, view_id) else {
+            return StatusContent::None;
+        };
+        let selection_count = self
+            .documents
+            .selection_count(buffer_id, view_id)
+            .unwrap_or(1);
+        StatusContent::text(position, selection_count, deleted)
     }
 
     fn render_stack_manager(
@@ -359,9 +351,10 @@ impl Workbench {
         rows.resize_with(area.height - usize::from(status), FrameRow::default);
         let mode = self.documents.mode(buffer_id, view_id).unwrap_or("normal");
         if status {
+            let buffer = state.buffers.iter().find(|buffer| buffer.id == buffer_id);
             let context = StatusContext {
                 kind: kind.to_owned(),
-                title: document_title(state, view, buffer_id).into_owned(),
+                title: document_title(state, view, buffer).into_owned(),
                 view_id,
                 buffer_id,
                 active: focused && !self.editor.help_focused(),
@@ -370,7 +363,8 @@ impl Workbench {
                 width: area.width,
                 mode: Some(mode.into()),
                 options: options.clone(),
-                content: self.document_status_content(document),
+                content: self
+                    .document_status_content(document, buffer.is_some_and(|buffer| buffer.deleted)),
                 ..Default::default()
             };
             let previous = view.and_then(|view| view.statusline.as_ref());

@@ -258,22 +258,12 @@ impl Content {
     }
 
     fn status(&self) -> (&str, StatusContent) {
-        use zess_plugin::StatusPosition;
-
         match self {
             Content::Text { buffer, .. } => {
                 let view = buffer.view(PREVIEW_VIEW);
-                let (line, column) = view.cursor();
                 (
                     view.mode(),
-                    StatusContent::Text {
-                        position: StatusPosition {
-                            row: line + 1,
-                            column: column + 1,
-                        },
-                        selection_count: view.selection_count(),
-                        encoding: "UTF-8".into(),
-                    },
+                    StatusContent::text(view.cursor(), view.selection_count(), false),
                 )
             }
             Content::Diff(diff) => diff.status(),

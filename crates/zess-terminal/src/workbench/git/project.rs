@@ -5,9 +5,7 @@ use std::{
     time::Instant,
 };
 
-use zess_plugin::{
-    HunkMotion, ProjectDiffFoldCommand, StatusContent, StatusContext, StatusPosition,
-};
+use zess_plugin::{HunkMotion, ProjectDiffFoldCommand, StatusContent, StatusContext};
 use zess_protocol::{
     resource::GitComparisonDocument,
     workspace_view::{self, ProjectPosition},
@@ -4021,7 +4019,7 @@ impl Workbench {
                 if let Some(text) = editor.and_then(DiffEditor::active_baseline) {
                     let view = text.view(BASELINE_VIEW);
                     (view.mode(), Some(view.cursor()), view.selection_count())
-                } else {
+                } else if editor.is_some() {
                     (
                         self.documents.mode(buffer_id, view_id).unwrap_or("normal"),
                         self.documents.position(buffer_id, view_id),
@@ -4029,22 +4027,21 @@ impl Workbench {
                             .selection_count(buffer_id, view_id)
                             .unwrap_or(1),
                     )
+                } else {
+                    ("normal", None, 0)
                 };
-            let config = self.editor.catalog().map(|catalog| &catalog.status);
             let view = state.views.iter().find(|view| view.buffer_id == buffer_id);
             let options = view
                 .and_then(|view| view.options.as_ref())
                 .or_else(|| config.and_then(|config| config.view_options.get("text")))
                 .unwrap_or(&state.text_options);
-            let content =
-                position.map_or(StatusContent::None, |(row, column)| StatusContent::Text {
-                    position: StatusPosition {
-                        row: row + 1,
-                        column: column + 1,
-                    },
-                    selection_count,
-                    encoding: "UTF-8".into(),
-                });
+            let content = position.map_or(StatusContent::None, |position| {
+                let deleted = state
+                    .buffers
+                    .iter()
+                    .any(|buffer| buffer.id == buffer_id && buffer.deleted);
+                StatusContent::text(position, selection_count, deleted)
+            });
             let context = StatusContext {
                 kind: "text".into(),
                 title: target.path.clone(),
