@@ -43,6 +43,59 @@ fn diff_lines(marker: &str) -> String {
     lines
 }
 
+const OLD_IMPL: &str = r"// Quantify the borrow of the fields independently of any lifetime in the input record.
+impl<B, K: InputRecord> RegisterParameters<B> for K";
+const NEW_IMPL: &str = r"// Quantify over field borrows independently of any lifetimes in `K`.
+// Since `K::Values<'a>` requires `K: 'a`, using it under `for<'a>` would
+// require `K: 'static` and rule out records that borrow local data.
+impl<I, K: InputRecord> RegisterParameters<I> for K";
+
+const OLD_STATEMENT: &str = "        let statement = NamedStatement::new(self.handle, self.lease);";
+const NEW_STATEMENT: &str =
+    "        let statement = NamedStatement::new(self.handle, self.lease, sql);";
+
+const OLD_COMMIT: &str = r#"        if ready {
+            tx_repo
+                .commit()
+                .await
+                .db_context("commit correction submission")?;
+        }"#;
+const NEW_COMMIT: &str = r#"        tx_repo
+            .commit()
+            .await
+            .db_context("commit correction submission")?;"#;
+
+fn parameters(header: &str, limit: u8, updated_calls: bool) -> String {
+    let (statement, commit) = if updated_calls {
+        (NEW_STATEMENT, NEW_COMMIT)
+    } else {
+        (OLD_STATEMENT, OLD_COMMIT)
+    };
+
+    format!(
+        "{header}
+where
+    K: Sized,
+{{
+    fn count(&self) -> usize {{
+        self.fields().len()
+    }}
+}}
+
+const LIMIT: usize = {limit};
+
+fn submit(&self, ready: bool) -> Result<()> {{
+    if let Some(sql) = self.sql() {{
+{statement}
+{commit}
+        let _ = statement;
+    }}
+    Ok(())
+}}
+"
+    )
+}
+
 fn git(workspace: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .arg("-C")
@@ -66,11 +119,18 @@ fn prepare_git_fixture(workspace: &Path, case: &str) -> Result<()> {
         return Ok(());
     }
 
-    let (file, baseline, worktree) = (
-        "diff.txt",
-        diff_lines("BASELINE_ALPHA"),
-        diff_lines("WORKTREE_BETA"),
-    );
+    let (file, baseline, worktree) = match case {
+        "alignment" => (
+            "parameters.rs",
+            parameters(OLD_IMPL, 1, false),
+            parameters(NEW_IMPL, 2, true),
+        ),
+        _ => (
+            "diff.txt",
+            diff_lines("BASELINE_ALPHA"),
+            diff_lines("WORKTREE_BETA"),
+        ),
+    };
 
     fs::write(workspace.join(file), baseline)?;
     for arguments in [
@@ -104,15 +164,17 @@ impl Fixture {
         fs::write(workspace.join("origin.txt"), "abcdef\n")?;
         prepare_git_fixture(&workspace, case)?;
         let config = root.path().join("init.w");
-        let settings = if case == "pages" {
-            r#"configure
+        let settings = match case {
+            "alignment" => "configure\n  editor\n    theme \"zed-one-dark\"\n",
+            "pages" => {
+                r#"configure
   files
     double-click-command "data.move-down"
   keys git-diff-editor (normal select)
     ("C-g" "a") "diff.apply-selection"
 "#
-        } else {
-            ""
+            }
+            _ => "",
         };
         fs::write(&config, settings)?;
         let socket = root.path().join("session.sock");
@@ -431,6 +493,17 @@ fn browser_pages_preserve_unsaved_text_while_staging_selected_diff_rows() -> Res
             ("diff.txt", diff_lines("WORKTREE_BETA").as_bytes()),
         ],
         &[("diff.txt", index.as_bytes())],
+    )
+}
+
+#[test]
+#[ignore = "requires Bombadil 0.7.10; set BOMBADIL_BIN or install it on PATH"]
+fn git_aligns_similar_lines_and_stages_only_the_selected_hunk() -> Result<()> {
+    explore(
+        "alignment",
+        &["aligned-impl", "first-hunk-staged", "closed-normally"],
+        &[("parameters.rs", parameters(NEW_IMPL, 2, true).as_bytes())],
+        &[("parameters.rs", parameters(NEW_IMPL, 1, false).as_bytes())],
     )
 }
 

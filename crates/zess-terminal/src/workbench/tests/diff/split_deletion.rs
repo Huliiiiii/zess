@@ -105,6 +105,38 @@ fn a_selection_from_the_current_side_copies_only_current_text_and_pure_deletions
 }
 
 #[test]
+fn current_selection_skips_padding_between_two_rewritten_lines() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "first(old)\npadding\nsecond(old)\n",
+        "first(new)\nsecond(new)\nextra\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "padding");
+    let (column, start) = hit(&frame, "first(new)");
+    assert_eq!(hit(&frame, "padding").1, start + 1);
+    assert_eq!(hit(&frame, "second(old)").1, start + 2);
+    assert_eq!(hit(&frame, "second(new)").1, start + 2);
+    assert_eq!(hit(&frame, "extra").1, start + 3);
+    assert_ne!(span_at(&frame, column, start + 1).style, "diff.deleted");
+
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "first(new)");
+    }
+    for key in ["v", "j"] {
+        workbench.key(key, &state, frame.width).unwrap();
+    }
+    let effects = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { primary: false, text } if text == "first(new)\ns"
+    )));
+}
+
+#[test]
 fn counted_motion_crosses_a_closed_fold_and_lands_on_the_deletion() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();

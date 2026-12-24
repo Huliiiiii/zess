@@ -1498,10 +1498,6 @@ impl Workbench {
                 "wait for Git to finish updating this file"
             );
             if self.git_has_selection(state) {
-                ensure!(
-                    self.git_selection_side(state) == Some(side),
-                    "select changes from the requested Git comparison"
-                );
                 name = "diff.apply-selection";
             } else {
                 match project.cursor_hunk(&self.documents) {
@@ -1549,7 +1545,7 @@ impl Workbench {
                 self.capture_stacks();
                 return self.remove_layers(&[id], false, state, effects);
             }
-            return self.git_comparison_command(name, effects);
+            return self.git_comparison_command(name, requested, effects);
         }
         Ok(false)
     }
@@ -1845,7 +1841,12 @@ impl Workbench {
         clippy::too_many_lines,
         reason = "The dispatch keeps each comparison command beside the side, pane, and subscription that determine its local edit or server request."
     )]
-    fn git_comparison_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
+    fn git_comparison_command(
+        &mut self,
+        name: &str,
+        requested: Option<DiffSide>,
+        effects: &mut Vec<Effect>,
+    ) -> Result<bool> {
         if name == "preview.return" {
             let pane = self.active_pane().unwrap();
             return Ok(self.close_git_comparison(pane));
@@ -1859,7 +1860,7 @@ impl Workbench {
                 | "git.diff.stage-hunk"
                 | "git.diff.unstage-hunk"
                 | "git.diff.restore-hunk"
-        ) && self.git_project_hunk_command(name, effects)?
+        ) && self.git_project_hunk_command(name, requested, effects)?
         {
             self.prepare_git_project_patch_jump(name);
             return Ok(true);

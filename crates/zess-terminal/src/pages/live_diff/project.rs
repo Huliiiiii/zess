@@ -1,37 +1,36 @@
 use super::*;
-use crate::presentation::InlineChange;
 use zess_plugin::ProjectDiffFoldCommand;
 use zess_protocol::workspace_view::SectionPosition;
 use zess_ui::SELECTION_STYLE;
 
 #[derive(Clone, Copy)]
-struct SectionRow {
-    replacement: Option<usize>,
-    original: Option<usize>,
-    current: Option<usize>,
+pub(super) struct SectionRow {
+    pub(super) replacement_start: Option<usize>,
+    pub(super) original: Option<usize>,
+    pub(super) current: Option<usize>,
     changed: bool,
 }
 
 impl SectionRow {
-    fn at(changes: &[AlignedChange], row: usize, layout: Layout) -> Self {
+    pub(super) fn at(changes: &[AlignedChange], row: usize, layout: Layout) -> Self {
         let next = changes.partition_point(|change| match layout {
             Layout::Unified => change.display.end <= row,
             Layout::Split => change.split.end <= row,
         });
-        let replacement = changes
+        let replacement_start = changes
             .get(next)
-            .is_some_and(|change| {
+            .filter(|change| {
                 section_diff::is_replacement(&change.lines)
                     && match layout {
                         Layout::Unified => change.display.contains(&row),
                         Layout::Split => change.split.contains(&row),
                     }
             })
-            .then_some(next);
+            .map(|change| change.lines.original.start);
         if matches!(layout, Layout::Unified) {
             let unified = UnifiedRow::at(changes, row);
             return Self {
-                replacement,
+                replacement_start,
                 original: unified.original(),
                 current: unified.current(),
                 changed: !matches!(
@@ -48,7 +47,7 @@ impl SectionRow {
         {
             let offset = row - change.split.start;
             return Self {
-                replacement,
+                replacement_start,
                 original: change.lines.original.clone().nth(offset),
                 current: change.lines.modified.clone().nth(offset),
                 changed: true,
@@ -64,7 +63,7 @@ impl SectionRow {
         });
         let offset = row - end;
         Self {
-            replacement,
+            replacement_start,
             original: Some(original + offset),
             current: Some(current + offset),
             changed: false,
@@ -567,10 +566,8 @@ impl CombinedSection {
                     "the selection contains overlapping edits; open the exact Git comparison"
                 ),
                 ProjectHunk::Unstaged { .. } => {
-                    ensure!(
-                        change.lines.allows_partial_staging() || selection_covers(&lines, rows),
-                        "select the entire replacement to stage it"
-                    );
+                    self.editor
+                        .validate_stage_selection(&change.lines, &lines)?;
                     unstaged = true;
                 }
                 ProjectHunk::Staged { baseline, line } => {
@@ -873,6 +870,36 @@ fn combine_project_changes(
 }
 
 impl Editor {
+    pub(super) fn validate_stage_selection(
+        &self,
+        change: &LineChange,
+        lines: &[RangeInclusive<usize>],
+    ) -> Result<()> {
+        if change.original.is_empty() || selection_covers(lines, change.modified.clone()) {
+            return Ok(());
+        }
+
+        // Partial staging replaces Index lines by offset. A display-only gap
+        // can put a different old line (or no line) opposite the selected text.
+        let split = self.projected_changes(Layout::Split);
+        let aligned = |line| {
+            let offset = line - change.modified.start;
+            let old = change.original.start + offset;
+            section_source_row(split, Layout::Split, old, true)
+                == section_source_row(split, Layout::Split, line, false)
+        };
+        ensure!(
+            change.allows_partial_staging()
+                && lines.iter().all(|range| {
+                    let start = change.modified.start.max(*range.start());
+                    let end = change.modified.end.min(range.end().saturating_add(1));
+                    (start..end).all(aligned)
+                }),
+            "select the entire replacement to stage it"
+        );
+        Ok(())
+    }
+
     fn rebuild_section(&mut self, document: &TextBuffer, combined: bool) {
         self.section_diff = self
             .changes
@@ -890,7 +917,7 @@ impl Editor {
             &self.changes,
             self.section_diff
                 .as_ref()
-                .map_or(&self.changes, |diff| &diff.changes),
+                .map_or(&self.changes, |diff| &diff.split),
             self.index.line_count(),
             document.line_count(),
         );
@@ -919,7 +946,7 @@ impl Editor {
         if !self.section_layout_ready(documents) {
             return line;
         }
-        for change in self.section_changes(documents) {
+        for change in self.section_changes(documents, Layout::Split) {
             let (before, after) = match source {
                 SectionSource::Baseline => (&change.lines.original, &change.lines.modified),
                 SectionSource::Current => (&change.lines.modified, &change.lines.original),
@@ -966,9 +993,9 @@ impl Editor {
         }
     }
 
-    fn section_changes(&self, documents: &Documents) -> &[AlignedChange] {
+    fn section_changes(&self, documents: &Documents, layout: Layout) -> &[AlignedChange] {
         if self.section_geometry_available(documents) {
-            self.projected_changes()
+            self.projected_changes(layout)
         } else {
             &[]
         }
@@ -979,13 +1006,16 @@ impl Editor {
             return self.index.line_count();
         }
         let current = documents.line_count(self.pane.buffer_id).unwrap_or(1);
-        let offset = self.section_changes(documents).last().map_or(0, |change| {
-            let end = match layout {
-                Layout::Split => change.split.end,
-                Layout::Unified => change.display.end,
-            };
-            end - change.lines.modified.end
-        });
+        let offset = self
+            .section_changes(documents, layout)
+            .last()
+            .map_or(0, |change| {
+                let end = match layout {
+                    Layout::Split => change.split.end,
+                    Layout::Unified => change.display.end,
+                };
+                end - change.lines.modified.end
+            });
         let hidden = if self.section_geometry_available(documents) {
             self.section_folds.hidden_rows()
         } else {
@@ -1098,7 +1128,7 @@ impl Editor {
 
     fn section_cursor_raw(&self, documents: &Documents, layout: Layout) -> usize {
         section_source_row(
-            self.section_changes(documents),
+            self.section_changes(documents, layout),
             layout,
             self.section_source_cursor(documents),
             self.focus.is_baseline(),
@@ -1156,7 +1186,7 @@ impl Editor {
         row: usize,
     ) -> Option<(SectionSource, usize)> {
         let row = self.section_unfolded_row(documents, layout, row);
-        let entry = SectionRow::at(self.section_changes(documents), row, layout);
+        let entry = SectionRow::at(self.section_changes(documents, layout), row, layout);
         if let Some(line) = entry
             .original
             .filter(|&line| line < self.index.line_count())
@@ -1183,7 +1213,12 @@ impl Editor {
             documents.line_count(self.pane.buffer_id).unwrap_or(1)
         };
         let line = line.min(lines.saturating_sub(1));
-        let raw = section_source_row(self.section_changes(documents), layout, line, baseline);
+        let raw = section_source_row(
+            self.section_changes(documents, layout),
+            layout,
+            line,
+            baseline,
+        );
         self.section_display_row(documents, layout, raw)
     }
 
@@ -1279,7 +1314,7 @@ impl Editor {
         {
             return &diff.split_deletions;
         }
-        self.section_changes(documents)
+        self.section_changes(documents, layout)
     }
 
     pub(crate) fn section_line(
@@ -1295,7 +1330,7 @@ impl Editor {
                 raw.min(self.index.line_count() - 1),
             );
         }
-        let changes = self.section_changes(documents);
+        let changes = self.section_changes(documents, layout);
         let entry = SectionRow::at(changes, raw, layout);
         if let Some(line) = entry.current {
             return (SectionSource::Current, line);
@@ -1476,7 +1511,7 @@ impl Editor {
         baseline: bool,
     ) {
         let baseline = baseline || self.is_worktree_deleted();
-        let changes = self.section_changes(documents);
+        let changes = self.section_changes(documents, layout);
         let entry = SectionRow::at(changes, row, layout);
         let deletion = !baseline
             && layout == Layout::Split
@@ -1591,7 +1626,7 @@ impl Editor {
         layout: Layout,
         line: usize,
     ) {
-        let row = section_source_row(self.section_changes(documents), layout, line, false);
+        let row = section_source_row(self.section_changes(documents, layout), layout, line, false);
         let display = if self.section_geometry_available(documents) {
             let display = self.section_folds.display_row(layout, row);
             self.expand_section_row(documents, layout, display);
@@ -1987,7 +2022,7 @@ impl Editor {
         let split = matches!(viewport.layout, Layout::Split);
         let comparison_ready = self.comparison_matches_document(documents);
         let geometry_available = self.can_render_comparison(current_lines);
-        let changes = self.section_changes(documents);
+        let changes = self.section_changes(documents, viewport.layout);
         let old_lines = self.index.line_count();
         let rows = viewport.project_rows(
             changes,
@@ -2194,8 +2229,10 @@ impl Editor {
             } else {
                 None
             };
-            let replacement = self.section_diff.as_ref().zip(row.replacement);
-            let indentation = replacement.and_then(|(diff, index)| diff.indentation.get(&index));
+            let diff = self.section_diff.as_ref().filter(|_| row.changed);
+            let indentation = diff
+                .zip(row.replacement_start)
+                .and_then(|(diff, start)| diff.indentation.get(&start));
             for (line, output, hit, width, gutter, change) in [
                 (
                     row.original,
@@ -2215,15 +2252,8 @@ impl Editor {
                 ),
             ] {
                 let Some(line) = line else { continue };
-                if comparison_ready && let (Some((diff, _)), Some(hit)) = (replacement, hit) {
-                    let ranges = match (indentation, change) {
-                        (Some(pair), ChangedLine::Deleted) => {
-                            InlineChange::Indentation(&pair.removed)
-                        }
-                        (Some(pair), ChangedLine::Added) => InlineChange::Indentation(&pair.added),
-                        (None, ChangedLine::Deleted) => InlineChange::Words(&diff.removed),
-                        (None, ChangedLine::Added) => InlineChange::Words(&diff.added),
-                    };
+                if comparison_ready && let (Some(diff), Some(hit)) = (diff, hit) {
+                    let ranges = diff.inline_change(row.replacement_start, change);
                     change.with_marker(marker).paint_ranges(
                         &mut output.spans,
                         width - gutter,

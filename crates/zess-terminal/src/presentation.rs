@@ -65,7 +65,7 @@ impl ChangedLine {
 
 pub(crate) enum InlineChange<'a> {
     Words(&'a [Range<usize>]),
-    Indentation(&'a Range<usize>),
+    Indentation(Range<usize>),
 }
 
 #[derive(Clone, Copy)]
@@ -147,8 +147,8 @@ impl ChangedLineStyle {
         positions: &[usize],
         inline: &InlineChange<'_>,
     ) {
-        let (ranges, highlight, background) = match *inline {
-            InlineChange::Words(ranges) => (ranges, self.word_style(), Some(self.body_style())),
+        let (ranges, highlight, background) = match inline {
+            InlineChange::Words(ranges) => (*ranges, self.word_style(), Some(self.body_style())),
             InlineChange::Indentation(range) => {
                 (std::slice::from_ref(range), self.body_style(), None)
             }

@@ -122,6 +122,136 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
 }
 
 #[test]
+fn staging_selected_lines_requires_matching_offsets_or_the_whole_replacement() {
+    let baseline = "first(old)\npadding\nsecond(old)\n";
+    let current = "first(new)\nsecond(new)\nextra\n";
+    for (line, extend, expected) in [
+        ("second(new)", false, None),
+        ("extra", false, None),
+        (
+            "first(new)",
+            false,
+            Some("first(new)\npadding\nsecond(old)\n"),
+        ),
+        ("first(new)", true, Some(current)),
+    ] {
+        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(&mut workbench, &state, &read, 7, baseline, current);
+        let frame = project_frame_with_deletion(&mut workbench, &state, "padding");
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &frame, kind, line);
+        }
+        workbench.key("v", &state, 100).unwrap();
+        if extend {
+            for _ in 0..2 {
+                workbench.key("j", &state, 100).unwrap();
+            }
+        }
+
+        let Some(expected) = expected else {
+            assert!(workbench.git_selection_side(&state).is_none());
+            for name in ["diff.apply-selection", "git.diff.stage-hunk"] {
+                let mut effects = Vec::new();
+                assert!(
+                    workbench
+                        .native(name, Value::Null, &state, &mut effects)
+                        .is_err()
+                );
+                assert!(effects.is_empty());
+                assert!(workbench.documents.requests().is_empty());
+            }
+            continue;
+        };
+        for key in ["space", "g", "a"] {
+            workbench.key(key, &state, 100).unwrap();
+        }
+        let requests = workbench.documents.requests();
+        let [
+            DocumentRequest::Stage {
+                buffer_id: 7,
+                request,
+                ..
+            },
+        ] = requests.as_slice()
+        else {
+            panic!("the selection should stage exactly one change");
+        };
+        assert_eq!(
+            zess_git::select_lines(baseline, current, &request.lines).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_combined_diff_rejects_partial_staging_across_a_shifted_pair() {
+    let mut state = SessionSnapshot::default();
+    state.editor_options.mouse = true;
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = ["note.txt"];
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(&state, &files, &files, &files),
+        &[],
+    );
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    // Only the combined view spends its alignment budget on these staged edits.
+    let prefix = |value: &str| {
+        let pair = format!("{}\n", value.repeat(255)).repeat(2);
+        let mut text = String::new();
+        for i in 0..4 {
+            write!(text, "context {i}\n{pair}").unwrap();
+        }
+        text
+    };
+    let old = "context\nfirst(old)\npadding\nsecond(old)\n";
+    let head = format!("removed\n{}{old}", prefix("a"));
+    let index = format!("{}{old}", prefix("b"));
+    let current = format!("{}context\nfirst(new)\nsecond(new)\nextra\n", prefix("b"));
+    publish_project_file(&mut workbench, &state, &unstaged, 7, &index, &current);
+    workbench.render(&state, 100, 28).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(&mut workbench, &state, &staged, 9, &head, &index);
+    let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "removed", 28);
+    assert_eq!(hit(&frame, "padding").1, hit(&frame, "second(new)").1);
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "second(new)");
+    }
+    workbench.key("v", &state, 100).unwrap();
+    assert!(workbench.git_selection_side(&state).is_none());
+    assert!(
+        workbench
+            .native("git.diff.stage-hunk", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    assert!(workbench.documents.requests().is_empty());
+    command(&mut workbench, &state, "escape");
+    workbench.key("k", &state, 100).unwrap();
+    workbench.key("v", &state, 100).unwrap();
+    assert_eq!(
+        workbench.git_selection_side(&state),
+        Some(DiffSide::Unstaged)
+    );
+    let mut effects = Vec::new();
+    assert!(
+        workbench
+            .native("git.diff.unstage-hunk", Value::Null, &state, &mut effects)
+            .is_err()
+    );
+    assert!(effects.is_empty());
+    assert!(workbench.documents.requests().is_empty());
+}
+
+#[test]
 fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
     state.styles = diff_styles();
@@ -142,15 +272,19 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     assert_diff_background(&frame, x, y, "diff.deleted");
     let (x, y) = hit(&frame, "read(id)");
     assert_eq!(y, hit(&frame, "let (id)").1 + 1);
-    assert_diff_background(&frame, x - 1, y, "diff.deleted");
-    let span = span_at(&frame, x, y);
-    assert!(
-        !span
-            .base_style
-            .as_ref()
-            .unwrap_or(&span.style)
-            .starts_with("diff.")
-    );
+    for column in x - 8..x - 4 {
+        assert_diff_background(&frame, column, y, "diff.deleted");
+    }
+    for (column, row) in [(x - 1, y), (x, y), (x - 4, y + 1)] {
+        let span = span_at(&frame, column, row);
+        assert!(
+            !span
+                .base_style
+                .as_ref()
+                .unwrap_or(&span.style)
+                .starts_with("diff.")
+        );
+    }
     workbench
         .mouse(
             &MouseEvent {

@@ -23,6 +23,7 @@ use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, diff_lin
 
 use super::presentation::{put_row, put_rows};
 
+mod alignment;
 mod project;
 mod section_diff;
 mod words;
@@ -996,10 +997,13 @@ impl Editor {
         matches!(self.source, Source::WorktreeDeletion(_))
     }
 
-    fn projected_changes(&self) -> &[AlignedChange] {
+    fn projected_changes(&self, layout: Layout) -> &[AlignedChange] {
         self.section_diff
             .as_ref()
-            .map_or(&self.changes, |diff| &diff.changes)
+            .map_or(&self.changes, |diff| match layout {
+                Layout::Split => &diff.split,
+                Layout::Unified => &diff.changes,
+            })
     }
 
     pub(crate) fn source_line(&self, documents: &Documents) -> Result<usize> {
@@ -1014,7 +1018,9 @@ impl Editor {
             );
             let line = self.index.view(BASELINE_VIEW).cursor().0;
             return Ok(LineChange::map_old_line(
-                self.projected_changes().iter().map(|change| &change.lines),
+                self.projected_changes(Layout::Split)
+                    .iter()
+                    .map(|change| &change.lines),
                 line,
             ));
         }
@@ -1056,7 +1062,7 @@ impl Editor {
             }
         } else if let Some(viewport) = &self.unified {
             let display_cursor = viewport.cursor.map_or(viewport.scroll, |(_, row)| row);
-            let projected = self.projected_changes();
+            let projected = self.projected_changes(Layout::Unified);
             let aligned = UnifiedRow::at(projected, display_cursor).original();
             let Some(line) = self
                 .changes
@@ -1261,12 +1267,17 @@ impl Editor {
             "wait for the Git comparison to finish"
         );
         let lines = selected_worktree_lines(self.pane, documents)?;
-        ensure!(
-            self.project_hunks()
-                .any(|change| !change.modified.is_empty()
-                    && intersects_selection(&change.modified, &lines)),
-            "select a Git change"
-        );
+        let mut selected_change = false;
+        for change in self.project_hunks() {
+            if change.modified.is_empty() || !intersects_selection(&change.modified, &lines) {
+                continue;
+            }
+            if matches!(self.source, Source::Worktree(_)) {
+                self.validate_stage_selection(change, &lines)?;
+            }
+            selected_change = true;
+        }
+        ensure!(selected_change, "select a Git change");
         // The line-based stage protocol uses the next current line as a deletion
         // anchor. Project Diff selects deleted text on the baseline instead.
         let last = documents

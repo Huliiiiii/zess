@@ -193,6 +193,54 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
 }
 
 #[test]
+fn split_diff_pairs_a_rewritten_signature_after_inserted_comments() {
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let before = "impl<B, K: InputRecord> RegisterParameters<B> for K";
+    let after = "impl<I, K: InputRecord> RegisterParameters<I> for K";
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        &format!(
+            "// Quantify the borrow of the fields independently of any lifetime in the input record.\n{before}\n"
+        ),
+        &format!(
+            "// Quantify over field borrows independently of any lifetimes in `K`.\n// Since `K::Values<'a>` requires `K: 'a`, using it under `for<'a>` would\n// require `K: 'static` and rule out records that borrow local data.\n{after}\n"
+        ),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "impl<B");
+    let frame = workbench.render(&state, 220, 12).unwrap();
+    let (left, first) = hit(&frame, "// Quantify the");
+    assert_eq!(hit(&frame, "// Quantify over").1, first);
+    for (row, comment) in [(first + 1, "// Since"), (first + 2, "// require")] {
+        assert_eq!(hit(&frame, comment).1, row);
+        assert!(span_at(&frame, left, row).text.trim().is_empty());
+    }
+    for (signature, body, word) in [
+        (before, "diff.deleted", "diff.deleted.word"),
+        (after, "diff.added", "diff.added.word"),
+    ] {
+        let (x, y) = hit(&frame, signature);
+        assert_eq!(y, first + 3);
+        for (offset, _) in (0u16..).zip(signature.chars()) {
+            let role = if matches!(offset, 5 | 43) { word } else { body };
+            assert_diff_background(&frame, x + offset, y, role);
+        }
+    }
+
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, before);
+    workbench.key("g", &state, frame.width).unwrap();
+    let effects = workbench.key("space", &state, frame.width).unwrap();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::OpenComparisonSource { line: 3, .. }]
+    ));
+}
+
+#[test]
 fn project_diff_matches_return_values_across_a_blank_line() {
     let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
     state.styles = diff_styles();
@@ -288,6 +336,51 @@ fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { primary: false, text } if text == "read"
     )));
+}
+
+#[test]
+fn aligning_a_shifted_block_does_not_move_the_cursor_inside_shared_indentation() {
+    let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "    first();\n        nested();\n",
+        "first();\n    nested();\n",
+    );
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let frame = project_frame_with_deletion(&mut workbench, &state, "nested()");
+    let (x, y) = hit(&frame, "nested()");
+    let column = x - 8 + 1;
+    assert_diff_background(&frame, column, y, "diff.deleted");
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        workbench
+            .mouse(
+                &MouseEvent {
+                    kind,
+                    column,
+                    row: y + 1,
+                },
+                &state,
+                frame.width,
+                frame.height,
+            )
+            .unwrap();
+    }
+    command(&mut workbench, &state, "focus-left");
+    assert_eq!(
+        workbench.render(&state, 100, 12).unwrap().cursor,
+        Some((column, y))
+    );
+    command(&mut workbench, &state, "focus-right");
+    assert_eq!(
+        workbench.render(&state, 100, 12).unwrap().cursor,
+        Some((column, y + 1))
+    );
 }
 
 #[test]

@@ -1,24 +1,30 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::BTreeMap,
+    ops::{Range, RangeInclusive},
+};
 
 use imara_diff::{Algorithm, Diff, InternedInput};
 use zess_git::LineChange;
 use zess_text::TextBuffer;
 
-use super::{AlignedChange, SectionSource, words};
+use super::{AlignedChange, SectionSource, alignment, words};
+use crate::presentation::{ChangedLine, InlineChange};
 
 #[derive(Default)]
 pub(super) struct SectionDiff {
     pub changes: Vec<AlignedChange>,
+    pub split: Vec<AlignedChange>,
     pub split_deletions: Vec<AlignedChange>,
-    // Each key is the index of a one-line replacement in changes.
+    // Each key is the original line, shared by the split and unified projections.
     pub indentation: BTreeMap<usize, IndentationChange>,
     pub removed: Vec<Range<usize>>,
     pub added: Vec<Range<usize>>,
 }
 
 pub(super) struct IndentationChange {
-    pub removed: Range<usize>,
-    pub added: Range<usize>,
+    removed: Range<usize>,
+    added: Range<usize>,
+    highlight_shift: usize,
 }
 
 impl IndentationChange {
@@ -27,7 +33,7 @@ impl IndentationChange {
         old: usize,
         current: &TextBuffer,
         new: usize,
-    ) -> Option<Self> {
+    ) -> Option<(Self, RangeInclusive<usize>)> {
         let indent = |c: &char| matches!(c, ' ' | '\t');
         let before = original.rope().line(old);
         let after = current.rope().line(new);
@@ -47,15 +53,28 @@ impl IndentationChange {
             .chars_at(old_len)
             .reversed()
             .zip(after.chars_at(new_len).reversed())
-            .take(old_len.min(new_len) - prefix)
+            .take(old_len.min(new_len))
             .take_while(|(a, b)| a == b)
             .count();
-        let old_start = original.line_to_char(old);
-        let new_start = current.line_to_char(new);
-        Some(Self {
-            removed: old_start + prefix..old_start + old_len - suffix,
-            added: new_start + prefix..new_start + new_len - suffix,
-        })
+        // When the common prefix and suffix overlap, several positions describe
+        // the same edit. Keep those choices until we see the whole shifted block.
+        let shared = (prefix + suffix).min(old_len.min(new_len));
+        let old_start = original.line_to_char(old) + prefix;
+        let new_start = current.line_to_char(new) + prefix;
+        let change = Self {
+            removed: old_start..old_start + (old_len - shared),
+            added: new_start..new_start + (new_len - shared),
+            highlight_shift: 0,
+        };
+        Some((change, shared - suffix..=prefix))
+    }
+
+    const fn highlight(&self, side: ChangedLine) -> Range<usize> {
+        let range = match side {
+            ChangedLine::Deleted => &self.removed,
+            ChangedLine::Added => &self.added,
+        };
+        range.start - self.highlight_shift..range.end - self.highlight_shift
     }
 }
 
@@ -65,8 +84,11 @@ fn source(text: &TextBuffer, lines: &Range<usize>) -> String {
         .to_string()
 }
 
-fn lines(text: &str) -> impl Iterator<Item = &str> {
+fn lines(text: &str, count: usize) -> impl Iterator<Item = &str> {
+    // A range that includes the final empty line has no separator for that line.
     text.split_inclusive('\n')
+        .chain([""])
+        .take(count)
         .map(|line| line.trim_start_matches([' ', '\t']))
 }
 
@@ -75,6 +97,59 @@ pub(super) fn is_replacement(lines: &LineChange) -> bool {
 }
 
 impl SectionDiff {
+    pub(super) fn inline_change(
+        &self,
+        replacement: Option<usize>,
+        change: ChangedLine,
+    ) -> InlineChange<'_> {
+        match (
+            replacement.and_then(|line| self.indentation.get(&line)),
+            change,
+        ) {
+            (Some(pair), _) => InlineChange::Indentation(pair.highlight(change)),
+            (None, ChangedLine::Deleted) => InlineChange::Words(&self.removed),
+            (None, ChangedLine::Added) => InlineChange::Words(&self.added),
+        }
+    }
+
+    fn align_indentation(
+        &mut self,
+        original: &TextBuffer,
+        current: &TextBuffer,
+        old: Range<usize>,
+        new: usize,
+        projected: &mut Vec<LineChange>,
+    ) {
+        let mut pairs = old
+            .zip(new..)
+            .filter_map(|(left, right)| {
+                let (change, offsets) = IndentationChange::between(original, left, current, right)?;
+                projected.push(LineChange {
+                    original: left..left + 1,
+                    modified: right..right + 1,
+                });
+                Some((left, change, offsets))
+            })
+            .collect::<Vec<_>>();
+        for block in pairs.chunk_by_mut(|(a, before, _), (b, after, _)| {
+            a + 1 == *b
+                && before.removed.len() == after.removed.len()
+                && before.added.len() == after.added.len()
+        }) {
+            let column = block
+                .iter()
+                .map(|(_, _, offsets)| *offsets.end())
+                .min()
+                .expect("each indentation block contains a changed line");
+            // Align only the paint. Switching sides still follows the source positions.
+            for (_, change, offsets) in block {
+                change.highlight_shift = offsets.end() - column.max(*offsets.start());
+            }
+        }
+        self.indentation
+            .extend(pairs.into_iter().map(|(line, change, _)| (line, change)));
+    }
+
     pub(super) fn new(
         original: &TextBuffer,
         current: &TextBuffer,
@@ -95,8 +170,8 @@ impl SectionDiff {
             let before = source(original, &group.original);
             let after = source(current, &group.modified);
             let mut input = InternedInput::default();
-            input.update_before(lines(&before));
-            input.update_after(lines(&after));
+            input.update_before(lines(&before, group.original.len()));
+            input.update_after(lines(&after, group.modified.len()));
             let diff = Diff::compute(Algorithm::Histogram, &input);
             let mut hunks = diff.hunks();
             let mut old = group.original.start;
@@ -106,19 +181,9 @@ impl SectionDiff {
                 let end = hunk.as_ref().map_or(group.original.end, |hunk| {
                     group.original.start + hunk.before.start as usize
                 });
-                // Each pair matched after trimming occupies one split row and
-                // two unified rows only when the original indentation differs.
-                while old < end {
-                    if let Some(change) = IndentationChange::between(original, old, current, new) {
-                        result.indentation.insert(projected.len(), change);
-                        projected.push(LineChange {
-                            original: old..old + 1,
-                            modified: new..new + 1,
-                        });
-                    }
-                    old += 1;
-                    new += 1;
-                }
+                result.align_indentation(original, current, old..end, new, &mut projected);
+                new += end - old;
+                old = end;
                 let Some(hunk) = hunk else { break };
                 let lines = LineChange {
                     original: old..group.original.start + hunk.before.end as usize,
@@ -176,6 +241,13 @@ impl SectionDiff {
                 .map(|change| change.lines.clone())
                 .collect(),
         );
+        let mut split = Vec::with_capacity(projected.len());
+        // Bound the total character comparisons across all replacements in this file.
+        let mut remaining = 1_048_576;
+        for change in &projected {
+            alignment::align(original, current, change, &mut remaining, &mut split);
+        }
+        result.split = AlignedChange::project(split);
         result.changes = AlignedChange::project(projected);
         result
     }
@@ -189,8 +261,12 @@ impl SectionDiff {
         let index = self
             .changes
             .partition_point(|change| source.comparison_ranges(&change.lines).0.end <= line);
-        let pair = self.indentation.get(&index)?;
-        let (lines, _) = source.comparison_ranges(&self.changes[index].lines);
+        let change = &self.changes.get(index)?.lines;
+        if !is_replacement(change) {
+            return None;
+        }
+        let pair = self.indentation.get(&change.original.start)?;
+        let (lines, _) = source.comparison_ranges(change);
         if !lines.contains(&line) {
             return None;
         }

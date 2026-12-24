@@ -1,0 +1,122 @@
+use zess_git::LineChange;
+use zess_text::TextBuffer;
+
+// Ignore whitespace and score the longest common subsequence as a percentage
+// of the two lines' average length. Below 50%, keep positional pairing.
+fn similarity(before: &[char], after: &[char], lengths: &mut [usize]) -> usize {
+    let total = before.len() + after.len();
+    if total == 0 || before.len().min(after.len()) * 4 < total {
+        return 0;
+    }
+
+    lengths[..=after.len()].fill(0);
+    for a in before {
+        let mut diagonal = 0;
+        for (j, b) in after.iter().enumerate() {
+            let above = lengths[j + 1];
+            lengths[j + 1] = if a == b {
+                diagonal + 1
+            } else {
+                above.max(lengths[j])
+            };
+            diagonal = above;
+        }
+    }
+    let common = lengths[after.len()];
+    if common * 4 < total {
+        0
+    } else {
+        200 * common / total
+    }
+}
+
+pub(super) fn align(
+    original: &TextBuffer,
+    current: &TextBuffer,
+    change: &LineChange,
+    remaining: &mut usize,
+    output: &mut Vec<LineChange>,
+) {
+    let old = &change.original;
+    let new = &change.modified;
+    // Bound both the line matrix and the sum of all character comparisons.
+    if *remaining == 0
+        || old.is_empty()
+        || new.is_empty()
+        || old.len() + new.len() == 2
+        || old.len() + new.len() > 60
+    {
+        output.push(change.clone());
+        return;
+    }
+
+    let old_chars = original.line_to_char(old.end) - original.line_to_char(old.start);
+    let new_chars = current.line_to_char(new.end) - current.line_to_char(new.start);
+    if old_chars + new_chars > 1024 || old_chars * new_chars > *remaining {
+        output.push(change.clone());
+        return;
+    }
+
+    *remaining -= old_chars * new_chars;
+
+    let lines = |text: &TextBuffer, range: std::ops::Range<usize>| {
+        range
+            .map(|line| {
+                text.rope()
+                    .line(line)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = lines(original, old.clone());
+    let after = lines(current, new.clone());
+    let mut lengths = vec![0; new_chars + 1];
+    let stride = new.len() + 1;
+    let mut scores = vec![0; (old.len() + 1) * stride];
+    for (i, a) in before.iter().enumerate() {
+        for (j, b) in after.iter().enumerate() {
+            let cell = (i + 1) * stride + j + 1;
+            let paired = similarity(a, b, &mut lengths) + scores[cell - stride - 1];
+            scores[cell] = paired.max(scores[cell - stride]).max(scores[cell - 1]);
+        }
+    }
+
+    // Trace backwards, dropping later candidates on ties. A single old line
+    // should line up with the first of several equally similar new lines.
+    let start = output.len();
+    let (mut i, mut j) = (old.len(), new.len());
+    let (mut old_end, mut new_end) = (old.end, new.end);
+    while i > 0 && j > 0 {
+        let cell = i * stride + j;
+        if scores[cell] == scores[cell - stride] {
+            i -= 1;
+        } else if scores[cell] == scores[cell - 1] {
+            j -= 1;
+        } else {
+            i -= 1;
+            j -= 1;
+            let (a, b) = (old.start + i, new.start + j);
+            if a + 1 < old_end || b + 1 < new_end {
+                output.push(LineChange {
+                    original: a + 1..old_end,
+                    modified: b + 1..new_end,
+                });
+            }
+            output.push(LineChange {
+                original: a..a + 1,
+                modified: b..b + 1,
+            });
+            old_end = a;
+            new_end = b;
+        }
+    }
+    if old.start < old_end || new.start < new_end {
+        output.push(LineChange {
+            original: old.start..old_end,
+            modified: new.start..new_end,
+        });
+    }
+    output[start..].reverse();
+}
