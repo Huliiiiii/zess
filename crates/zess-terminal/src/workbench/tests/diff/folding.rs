@@ -41,6 +41,7 @@ fn counted_vertical_motions_cross_project_diff_folds_without_expanding_them() {
 #[test]
 fn clicking_a_project_diff_fold_reveals_the_unchanged_source_lines() {
     let (mut workbench, state) = show_folded_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let folded = workbench.render(&state, 100, 12).unwrap();
     hit(&folded, "context 03");
     hit(&folded, "context 16");

@@ -253,6 +253,7 @@ fn editing_a_project_diff_line_keeps_the_published_geometry_until_comparison_fin
     use crate::workbench::git::CursorHunk;
 
     let (mut workbench, mut state) = show_folded_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     state.editor_options.scroll_lines = 1;
     modal_diff_bindings(&mut workbench);
     let before = workbench.render(&state, 100, 12).unwrap();

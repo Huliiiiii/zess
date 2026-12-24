@@ -59,6 +59,7 @@ fn unstaging_an_unstaged_hunk_only_visits_the_next_change() {
         "first\ncontext\nsecond\nafter\ntail\n",
         "new first\ncontext\nnew second\nafter\ntail\n",
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     project_frame_with_deletion(&mut workbench, &state, "first");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
     let before = workbench.render(&state, 100, 8).unwrap();
@@ -133,6 +134,7 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
         "let (removed, id) =\n    if ready {\n        read(id);\n    };\n",
         "let (id) = if ready {\n    read(id);\n};\n",
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "let (removed, id)");
     let (x, y) = hit(&frame, "removed");
     assert_diff_background(&frame, x, y, "diff.deleted.word");
@@ -414,6 +416,7 @@ fn staging_the_last_hunk_of_a_file_advances_to_the_next_staged_file() {
         &[],
     );
     let [read] = comparison_reads(&workbench).try_into().unwrap();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     show_project_file(&mut workbench, &state, &read, 7, "old a\n", "new a\n");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
     command(&mut workbench, &state, "git.diff.stage-hunk");

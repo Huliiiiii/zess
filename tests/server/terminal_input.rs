@@ -496,21 +496,21 @@ fn git_sidebar_keys_switch_between_split_and_unified_comparisons() {
     let terminal = Terminal::attach(&server);
     terminal.wait_screen(|screen| screen.contains(" NOR "));
     terminal.keys(&["Space", "g", "g"]);
-    let unified = |screen: &str| {
+    let split = |screen: &str| {
+        screen
+            .lines()
+            .any(|line| line.contains("previous version") && line.contains("current version"))
+    };
+    terminal.wait_screen(split);
+    terminal.keys(&["Space", "g", "v"]);
+    terminal.wait_screen(|screen| {
         screen.lines().any(|line| line.contains("previous version"))
             && screen
                 .lines()
                 .any(|line| line.contains("current version") && !line.contains("previous version"))
-    };
-    terminal.wait_screen(unified);
-    terminal.keys(&["Space", "g", "s"]);
-    terminal.wait_screen(|screen| {
-        screen
-            .lines()
-            .any(|line| line.contains("previous version") && line.contains("current version"))
     });
-    terminal.keys(&["Space", "g", "v"]);
-    terminal.wait_screen(unified);
+    terminal.keys(&["Space", "g", "s"]);
+    terminal.wait_screen(split);
 }
 
 #[test]

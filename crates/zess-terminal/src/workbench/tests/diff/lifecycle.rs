@@ -37,7 +37,7 @@ fn restoring_a_project_preserves_the_visible_file_in_each_diff() {
     command(&mut workbench, &state, "git.sidebar.open");
     assert_eq!(workbench.active_pane().unwrap().view_id, original.view_id);
 
-    let mut restored = restore_two_file_project(&workbench, &mut state);
+    let mut restored = restore_project(&workbench, &mut state, &["alpha.txt", "beta.txt"]);
     let [beta, alpha] = comparison_reads(&restored).try_into().unwrap();
     assert_eq!((&*beta.3.path, &*alpha.3.path), ("beta.txt", "alpha.txt"));
     publish_project_file(&mut restored, &state, &beta, 8, "base", "beta");
@@ -46,6 +46,18 @@ fn restoring_a_project_preserves_the_visible_file_in_each_diff() {
     assert_eq!(restored.active_document(&state).unwrap().buffer_id, 8);
     restored.focus_pane(copy.view_id);
     assert_eq!(restored.active_document(&state).unwrap().buffer_id, 7);
+}
+
+#[test]
+fn restoring_a_project_keeps_the_chosen_layout_when_the_active_file_is_gone() {
+    let (mut workbench, mut state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
+
+    let mut restored = restore_project(&workbench, &mut state, &["beta.txt"]);
+    let [beta] = comparison_reads(&restored).try_into().unwrap();
+    publish_project_file(&mut restored, &state, &beta, 8, "beta base", "beta live");
+    let frame = project_frame_with_deletion(&mut restored, &state, "beta base");
+    assert!(hit(&frame, "beta base").1 < hit(&frame, "beta live").1);
 }
 
 #[test]
@@ -153,6 +165,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
             &state,
         )
         .unwrap();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame =
         project_frame_with_deletion_at_height(&mut workbench, &state, "old staged line", 20);
     let staged_row = hit(&frame, "new staged line").1;

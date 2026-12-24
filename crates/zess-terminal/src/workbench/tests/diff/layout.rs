@@ -280,7 +280,6 @@ fn writing_and_quitting_a_file_layer_returns_to_the_focused_git_sidebar_after_th
 fn window_focus_moves_through_both_diff_sides_between_the_sidebar_and_a_split() {
     let (mut workbench, state) = open_two_file_project_diff();
     command(&mut workbench, &state, "data.move-down");
-    command(&mut workbench, &state, "git.diff.layout.toggle");
     command(&mut workbench, &state, "focus-right");
     command(&mut workbench, &state, "move-down");
     let project = workbench.active_pane().unwrap();
@@ -326,6 +325,7 @@ fn window_focus_moves_through_both_diff_sides_between_the_sidebar_and_a_split() 
 #[test]
 fn moving_left_from_a_unified_diff_without_deletions_focuses_the_sidebar() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(
         &mut workbench,
@@ -749,17 +749,25 @@ fn closing_the_sidebar_keeps_the_project_diff_subscription_until_the_diff_closes
 fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     let (mut workbench, state) = open_two_file_project_diff();
     let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&frame, "alpha base").1, hit(&frame, "alpha live").1);
     assert!(hit(&frame, "alpha live").1 < hit(&frame, "beta live").1);
     let (column, row) = hit(&frame, "alpha live");
     assert_eq!(span_at(&frame, column, row).style, "selection");
     assert_inline_diff(&frame, "alpha ", "base", "diff.deleted");
     assert_inline_diff(&frame, "alpha ", "live", "diff.added");
-    for key in ":git.diff.layout.split".chars() {
+    for key in ":git.diff.layout.unified".chars() {
         workbench.key(&key.to_string(), &state, 100).unwrap();
     }
     workbench.key("Enter", &state, 100).unwrap();
     assert!(!workbench.editor.prompt_active());
     assert!(workbench.git_sidebar_focused());
+    let unified = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&unified, "alpha base").1 < hit(&unified, "alpha live").1);
+    assert_inline_diff(&unified, "alpha ", "base", "diff.deleted");
+    assert_inline_diff(&unified, "alpha ", "live", "diff.added");
+    for key in ["space", "g", "s"] {
+        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
+    }
     let split = workbench.render(&state, 100, 12).unwrap();
     let (before_column, before_row) = hit(&split, "alpha base");
     let (after_column, after_row) = hit(&split, "alpha live");
@@ -812,12 +820,12 @@ fn project_diff_and_sidebar_follow_navigation_in_both_directions() {
     assert!(workbench.documents.requests().is_empty());
 
     assert!(workbench.active_git_baseline().is_some());
-    for key in ["j", "space", "a"] {
-        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
-    }
+    assert!(workbench.key("j", &state, 100).unwrap().is_empty());
+    command(&mut workbench, &state, "git.diff.stage-hunk");
     assert!(matches!(
         workbench.documents.requests().as_slice(),
-        [DocumentRequest::Stage { buffer_id: 8, .. }]
+        [DocumentRequest::Stage { buffer_id: 8, request, .. }]
+            if request.lines == std::slice::from_ref(&(0..=1))
     ));
     command(&mut workbench, &state, "move-up");
     assert!(workbench.active_git_baseline().is_some());
@@ -970,7 +978,6 @@ fn project_diff_navigates_syntax_objects_on_the_focused_source_side() {
             &state,
         )
         .unwrap();
-    command(&mut workbench, &state, "git.diff.layout.toggle");
     workbench.render(&state, 100, 12).unwrap();
 
     for (direction, baseline, expected) in [

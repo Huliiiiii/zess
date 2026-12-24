@@ -1163,7 +1163,11 @@ fn assert_inline_diff(frame: &Frame, prefix: &str, word: &str, role: &str) {
     );
 }
 
-fn restore_two_file_project(workbench: &Workbench, state: &mut SessionSnapshot) -> Workbench {
+fn restore_project(
+    workbench: &Workbench,
+    state: &mut SessionSnapshot,
+    files: &[&str],
+) -> Workbench {
     state.buffers.push(zess_protocol::BufferSummary {
         id: 7,
         kind: BufferKind::Text { path: None },
@@ -1183,7 +1187,7 @@ fn restore_two_file_project(workbench: &Workbench, state: &mut SessionSnapshot) 
         subscription,
         generation,
         DiffSide::Unstaged,
-        &["alpha.txt", "beta.txt"],
+        files,
     );
     restored
 }

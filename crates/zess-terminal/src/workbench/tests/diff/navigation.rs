@@ -16,6 +16,7 @@ fn reconnecting_project_diff_refreshes_the_active_file_before_pending_prefetches
         DiffSide::Staged,
         &["alpha.txt", "beta.txt"],
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let [alpha] = comparison_reads(&workbench).try_into().unwrap();
     show_project_file(
         &mut workbench,
@@ -288,6 +289,7 @@ fn scrolling_down_keeps_loaded_rows_visible_until_the_next_diff_arrives() {
         "original",
         numbered_lines("alpha", 0..30).trim_end(),
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "original");
     assert!(comparison_reads(&workbench).is_empty());
     mouse(
@@ -421,7 +423,7 @@ fn saving_a_restored_diff_includes_dirty_files_outside_the_prefetch_window() {
     let (mut workbench, mut state) = open_two_file_project_diff();
     command(&mut workbench, &state, "git.sidebar.focus-editor");
     state.buffers[0].modified = true;
-    let mut restored = restore_two_file_project(&workbench, &mut state);
+    let mut restored = restore_project(&workbench, &mut state, &["alpha.txt", "beta.txt"]);
     let [alpha] = comparison_reads(&restored).try_into().unwrap();
     publish_project_file(&mut restored, &state, &alpha, 7, "old", "alpha");
     restored
@@ -587,6 +589,7 @@ fn unified_project_diff_half_page_scroll_lands_on_the_visible_source() {
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     let baseline = format!("start\n{}end", numbered_lines("removed", 1..=10));
     publish_project_file(&mut workbench, &state, &read, 7, &baseline, "start\nend");
+    command(&mut workbench, &state, "git.diff.layout.unified");
     project_frame_with_deletion(&mut workbench, &state, "removed 01");
     command(&mut workbench, &state, "focus-right");
     let pane = workbench.active_pane().unwrap();
@@ -972,6 +975,7 @@ fn project_diff_reveals_a_collapsed_sidebar_file_when_scrolling_into_it() {
 #[test]
 fn inserting_a_line_above_the_project_diff_viewport_keeps_its_source_anchor() {
     let (mut workbench, mut state) = show_folded_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     state.editor_options.scroll_lines = 6;
     let pane = workbench.active_pane().unwrap();
     let before = workbench.render(&state, 100, 12).unwrap();
@@ -1022,6 +1026,7 @@ fn unified_project_diff_moves_through_removed_lines_and_preserves_the_target_col
         "first\nearlier\nsecond\nthird\nshared line\nx\nremoved line\nlast",
         "first\nsecond\nthird\nshared line\nadded line\nlast",
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "removed line", 18);
     mouse(
         &mut workbench,
@@ -1068,6 +1073,7 @@ fn unified_project_diff_moves_through_removed_lines_and_preserves_the_target_col
 #[test]
 fn unified_project_diff_moves_across_the_line_break_between_removed_and_added_text() {
     let (mut workbench, state) = show_folded_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let pane = workbench.active_pane().unwrap();
     workbench.key("h", &state, 100).unwrap();
     let (text, _) = workbench.active_git_baseline().unwrap();
@@ -1080,6 +1086,7 @@ fn unified_project_diff_moves_across_the_line_break_between_removed_and_added_te
 #[test]
 fn unified_project_diff_visits_deletions_on_both_sides_of_a_file_boundary() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let [alpha] = comparison_reads(&workbench).try_into().unwrap();
     publish_comparison(
         &mut workbench,

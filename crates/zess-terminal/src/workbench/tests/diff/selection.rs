@@ -12,6 +12,7 @@ fn unified_selection_includes_deletions_between_current_lines_and_blocks_edits()
         "shared\nold Ω\nend",
         "shared\nnew text\nend",
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "old Ω");
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "shared");
     mouse(&mut workbench, &state, &frame, MouseKind::Release, "shared");
@@ -47,6 +48,7 @@ fn counted_selection_between_deletions_includes_the_intervening_addition() {
         "old first\nshared\nold last",
         "new first\nshared\nnew last",
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "old first");
     mouse(
         &mut workbench,
@@ -95,6 +97,7 @@ fn unified_source_selections_copy_intervening_deletions_once() {
             "first\nremoved\nlast",
             "first\nlast",
         );
+        command(&mut workbench, &state, "git.diff.layout.unified");
         let frame = project_frame_with_deletion(&mut workbench, &state, "removed");
         mouse(&mut workbench, &state, &frame, MouseKind::Press, "first");
         mouse(&mut workbench, &state, &frame, MouseKind::Release, "first");
@@ -116,6 +119,7 @@ fn unified_horizontal_selection_crosses_the_line_ending_before_an_addition() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(&mut workbench, &state, &read, 7, "old Ω\r\n", "new\r\n");
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "old Ω");
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "new");
     mouse(&mut workbench, &state, &frame, MouseKind::Release, "new");
@@ -133,6 +137,7 @@ fn dragging_from_an_addition_to_a_deletion_copies_both_in_display_order() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     show_project_file(&mut workbench, &state, &read, 7, "old Ω", "new text");
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = workbench.render(&state, 100, 12).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "w text");
     mouse(&mut workbench, &state, &frame, MouseKind::Drag, "Ω");
@@ -158,6 +163,7 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     );
     let [beta] = comparison_reads(&workbench).try_into().unwrap();
     show_project_file(&mut workbench, &state, &beta, 8, "original B", "beta live");
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = workbench.render(&state, 100, 12).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "Ω");
     mouse(&mut workbench, &state, &frame, MouseKind::Release, "Ω");
@@ -196,6 +202,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
     show_project_file(&mut workbench, &state, &alpha, 7, "before A", "alpha Ω");
     let [beta] = comparison_reads(&workbench).try_into().unwrap();
     show_project_file(&mut workbench, &state, &beta, 8, "before B", "beta live");
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = workbench.render(&state, 100, 12).unwrap();
     let (_, row) = hit(&frame, "beta live");
     let gutter = u16::try_from(document_column(&workbench, &frame))
@@ -244,6 +251,7 @@ fn dragging_backwards_across_project_files_copies_in_file_order_after_layout_swi
 #[test]
 fn a_split_diff_copies_the_baseline_cursor_and_moves_independently() {
     let (mut workbench, state) = show_folded_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let original = workbench.active_pane().unwrap();
     workbench.key("h", &state, 100).unwrap();
     command(&mut workbench, &state, "vsplit");
@@ -263,6 +271,7 @@ fn a_split_diff_copies_the_baseline_cursor_and_moves_independently() {
 #[test]
 fn a_split_diff_keeps_the_cross_file_selection_when_the_original_clears_it() {
     let (mut workbench, state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = workbench.render(&state, 100, 12).unwrap();
     mouse(
         &mut workbench,
@@ -322,7 +331,7 @@ fn a_split_sidebar_opens_its_own_diff_without_moving_the_original_selection() {
 fn restoring_git_reconnects_the_sidebar_to_the_selected_file() {
     let (mut workbench, mut state) = open_two_file_project_diff();
     command(&mut workbench, &state, "data.move-down");
-    let restored = restore_two_file_project(&workbench, &mut state);
+    let restored = restore_project(&workbench, &mut state, &["alpha.txt", "beta.txt"]);
     assert!(restored.git_sidebar_focused());
     let panes = restored.pane_rectangles(161, 24);
     assert_eq!((panes[0].1.width, panes[1].1.width), (40, 120));
@@ -523,6 +532,7 @@ fn built_in_diff_yanks_source_text_with_ordinary_selections() {
 #[test]
 fn unified_project_diff_keeps_selection_on_the_baseline_while_the_worktree_shrinks() {
     let (mut workbench, state) = show_folded_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = workbench.render(&state, 100, 48).unwrap();
     mouse(
         &mut workbench,

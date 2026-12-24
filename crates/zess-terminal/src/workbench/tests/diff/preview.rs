@@ -225,7 +225,6 @@ fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
         "    first();\n\t  read(id);\n",
         "first();\n      read(id);\n",
     );
-    command(&mut workbench, &state, "git.diff.layout.toggle");
     let split = project_frame_with_deletion(&mut workbench, &state, "read(id)");
     let (x, y) = hit(&split, "read(id)");
     let row = &split.rows[usize::from(y)];
@@ -304,6 +303,7 @@ fn project_diff_highlights_only_the_extra_indentation() {
         "                first();\n        second();\n",
         "        first();\n                second();\n",
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "first()");
     let (x, y) = hit(&frame, "first()");
     let start = x - 16;
@@ -343,6 +343,7 @@ fn project_diff_highlights_only_inserted_words_on_a_replaced_line() {
         "column: Ident,\n",
         "column: &'a Ident,\n",
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "column: Ident,");
     assert_solid_diff_line(&frame, "column: Ident,", frame.width, "diff.deleted");
     let (x, y) = hit(&frame, "&'a");
@@ -367,6 +368,7 @@ fn project_diff_keeps_deleted_function_lines_uniform_after_a_rewritten_header() 
         "impl<'a> ScalarField<'a> {\n    fn get(&'a self) -> &'a Ident {\n        &self.column\n    }\n\n",
         "impl ScalarField<'_> {\n",
     );
+    command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "impl<'a>");
     let (x, y) = hit(&frame, "impl<'a>");
     assert_diff_background(&frame, x + 4, y, "diff.deleted.word");

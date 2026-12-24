@@ -407,7 +407,7 @@ impl ProjectDiff {
             top: SectionPosition::default(),
             top_line: None,
             direction: ScrollDirection::Down,
-            layout: Layout::Unified,
+            layout: Layout::default(),
             folds_open: false,
             area: None,
             cursor: ViewportCursor::Last(None),
@@ -516,6 +516,14 @@ impl ProjectDiff {
         position: &ProjectPosition,
         documents: &mut Documents,
     ) {
+        if position.active_path.is_empty() {
+            return;
+        }
+        self.layout = if position.split {
+            Layout::Split
+        } else {
+            Layout::Unified
+        };
         let Some(active) = self.file(&position.active_path) else {
             return;
         };
@@ -523,11 +531,6 @@ impl ProjectDiff {
         self.top = SectionPosition {
             file: self.file(&position.top_path).unwrap_or(active),
             row: position.top_row,
-        };
-        self.layout = if position.split {
-            Layout::Split
-        } else {
-            Layout::Unified
         };
         let saved = &position.editor;
         self.folds_open = saved.folds_open;
