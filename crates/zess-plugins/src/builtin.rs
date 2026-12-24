@@ -173,6 +173,7 @@ pub struct BuiltinPlugins {
     files: BufferPluginHandle,
     changes: BufferPluginHandle,
     git_sidebar: BufferPluginHandle,
+    git_gutter: BufferPluginHandle,
     history: BufferPluginHandle,
     commit_files: BufferPluginHandle,
     search: BufferPluginHandle,
@@ -190,6 +191,7 @@ impl BuiltinPlugins {
                 services.clone(),
                 git::Page::Sidebar,
             ))),
+            git_gutter: Rc::new(RefCell::new(git::Gutter)),
             history: Rc::new(RefCell::new(git::Git::new(
                 services.clone(),
                 git::Page::History,
@@ -206,7 +208,7 @@ impl BuiltinPlugins {
         search::register(registry, &self.search);
         self.register_browsers(registry);
         Self::register_git_sidebar(registry);
-        Self::register_project_diff(registry);
+        self.register_project_diff(registry);
         Self::register_browser_commands(registry);
         Self::register_git_pages(registry);
         Self::register_git_diff(registry);
@@ -377,7 +379,7 @@ impl BuiltinPlugins {
         );
     }
 
-    fn register_project_diff(registry: &mut dyn PluginRegistrar) {
+    fn register_project_diff(&self, registry: &mut dyn PluginRegistrar) {
         for (command, description, scope) in [
             (
                 "git.project-diff.symbols",
@@ -428,7 +430,7 @@ impl BuiltinPlugins {
                 }
             }
         }
-        registry.buffer("git-gutter", Rc::new(RefCell::new(git::Gutter)));
+        registry.buffer("git-gutter", self.git_gutter.clone());
         registry.scope("git-gutter", "Git gutter");
         register_action_command(
             registry,

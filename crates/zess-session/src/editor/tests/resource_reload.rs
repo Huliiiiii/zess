@@ -638,6 +638,31 @@ register-command "back-outer" 'workspace "Return to the outer view"
 }
 
 #[test]
+fn configuration_reload_keeps_the_git_gutter_open() {
+    let root = Fixture::new();
+    let config = root.write("init.w", "");
+    let mut session = Session::new(root.0.clone(), &[], Some(config.clone())).unwrap();
+    let mut input = page_input();
+    input.active = false;
+    let before = subscribe(&mut session, 1, 1, "git-gutter", input)
+        .into_iter()
+        .find_map(|update| update.metadata)
+        .unwrap();
+
+    fs::write(config, "configure\n  editor\n    mouse #f\n").unwrap();
+    session.command("config-reload").unwrap();
+
+    assert!(!session.snapshot().editor_options.mouse);
+    let after = session
+        .take_resource_updates()
+        .into_iter()
+        .find_map(|update| update.metadata)
+        .unwrap();
+    assert_eq!(after.buffer_id, before.buffer_id);
+    assert_eq!(after.view_id, before.view_id);
+}
+
+#[test]
 fn native_file_drafts_survive_reload_and_prevent_changing_their_backend() {
     let root = Fixture::new();
     let config = root.write("init.w", "");
