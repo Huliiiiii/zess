@@ -38,13 +38,13 @@ impl ProjectDiffFoldCommand {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Toggle => "Toggle fold at cursor",
-            Self::Open => "Open fold at cursor",
-            Self::Close => "Close fold at cursor",
-            Self::OpenAll => "Open all Project Diff folds",
-            Self::CloseAll => "Close all Project Diff folds",
-            Self::Next => "Go to next fold in file",
-            Self::Previous => "Go to previous fold in file",
+            Self::Toggle => "Toggle fold",
+            Self::Open => "Open fold",
+            Self::Close => "Close fold",
+            Self::OpenAll => "Open all folds",
+            Self::CloseAll => "Close all folds",
+            Self::Next => "Go to next fold",
+            Self::Previous => "Go to previous fold",
         }
     }
 

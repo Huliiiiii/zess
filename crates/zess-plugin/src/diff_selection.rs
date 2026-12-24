@@ -35,27 +35,27 @@ impl DiffSelectionCommand {
         (
             Self::GotoEdge(DiffEdge::First),
             "diff.goto-first",
-            "First diff line",
+            "Go to first diff line",
         ),
         (
             Self::GotoEdge(DiffEdge::Last),
             "diff.goto-last",
-            "Last diff line",
+            "Go to last diff line",
         ),
         (
             Self::HalfPage(ScrollDirection::Down),
             "diff.page-half-down",
-            "Half-page down",
+            "Scroll half-page down",
         ),
         (
             Self::HalfPage(ScrollDirection::Up),
             "diff.page-half-up",
-            "Half-page up",
+            "Scroll half-page up",
         ),
         (
             Self::ToggleMode,
             "diff.toggle-selection",
-            "Switch line / hunk selection",
+            "Switch line or hunk selection",
         ),
         (
             Self::ToggleRange,
@@ -67,11 +67,7 @@ impl DiffSelectionCommand {
             "diff.cancel-range-selection",
             "Cancel diff range selection",
         ),
-        (
-            Self::SelectHunk,
-            "diff.select-hunk",
-            "Select current change block",
-        ),
+        (Self::SelectHunk, "diff.select-hunk", "Select change block"),
     ];
 
     pub fn action_infos() -> impl Iterator<Item = (&'static str, &'static str)> {

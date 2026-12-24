@@ -275,18 +275,13 @@ impl BuiltinPlugins {
             browser::register(registry, kind);
         }
         for kind in ["files", "git"] {
-            browser::register_file_actions(
-                registry,
-                kind,
-                "Open source file",
-                "Edit file in a temporary fullscreen layer",
-            );
+            browser::register_file_actions(registry, kind, "Open source file", "Edit file");
         }
         browser::register_file_actions(
             registry,
             "git-commit-files",
             "Open historical file",
-            "Read historical file in a temporary fullscreen layer",
+            "Read historical file",
         );
     }
 
@@ -310,23 +305,15 @@ impl BuiltinPlugins {
             },
         );
         for (event, description, key) in [
-            ("left", "Collapse / parent directory", "h"),
-            ("right", "Expand / child directory", "l"),
+            ("left", "Collapse or go to parent directory", "h"),
+            ("right", "Expand or go to child directory", "l"),
         ] {
             browser::bind_event(registry, "git-sidebar", event, description, &[key]);
         }
         for (event, description, scope) in [
-            (
-                "stage",
-                "Stage whole files from disk",
-                "git-sidebar-unstaged",
-            ),
-            ("unstage", "Unstage whole files", "git-sidebar-staged"),
-            (
-                "discard",
-                "Discard working changes in selected files",
-                "git-sidebar-unstaged",
-            ),
+            ("stage", "Stage files", "git-sidebar-unstaged"),
+            ("unstage", "Unstage files", "git-sidebar-staged"),
+            ("discard", "Discard file changes", "git-sidebar-unstaged"),
         ] {
             let command = format!("git.sidebar.{event}");
             registry.scoped_buffer_command(
@@ -359,7 +346,7 @@ impl BuiltinPlugins {
         register_action_command(
             registry,
             "git.sidebar.open",
-            "Focus selected file in the Project Diff",
+            "Focus file in diff",
             CommandScope::focused(&["git-sidebar"]),
         );
         register_action_command(
@@ -374,7 +361,7 @@ impl BuiltinPlugins {
         for (command, description, scope) in [
             (
                 "git.project-diff.symbols",
-                "Find symbols in Project Diff",
+                "Find symbols",
                 CommandScope::focused(&["git-sidebar", "git-project-diff"]),
             ),
             (
@@ -384,7 +371,7 @@ impl BuiltinPlugins {
             ),
             (
                 "git.project-diff.symbols.close",
-                "Close Project Diff symbols",
+                "Close symbols",
                 CommandScope::focused(&["git-project-symbols"]),
             ),
         ] {
@@ -444,10 +431,10 @@ impl BuiltinPlugins {
         );
         for (event, description, keys) in [
             ("open", "Open selected file", vec!["Enter"]),
-            ("left", "Collapse / parent directory", vec!["h"]),
+            ("left", "Collapse or go to parent directory", vec!["h"]),
             ("right", "Expand directory", vec!["l"]),
-            ("create", "Create file / directory", vec!["a"]),
-            ("create", "Create file / directory", vec!["i"]),
+            ("create", "Create file or directory", vec!["a"]),
+            ("create", "Create file or directory", vec!["i"]),
             ("rename", "Rename selection", vec!["r"]),
             ("delete", "Mark selection for deletion", vec!["d"]),
             ("undo_pending", "Undo pending operations", vec!["u"]),
@@ -455,12 +442,7 @@ impl BuiltinPlugins {
             browser::bind_event(registry, "files", event, description, &keys);
         }
         registry.mode("files", "find");
-        registry.buffer_command(
-            "files.toggle",
-            "Expand / collapse directory",
-            "files",
-            "toggle",
-        );
+        registry.buffer_command("files.toggle", "Toggle directory", "files", "toggle");
         browser::bind_event(registry, "files", "find", "Find files recursively", &["f"]);
         for (key, command) in [
             ("Tab", "data.move-down"),
@@ -474,7 +456,7 @@ impl BuiltinPlugins {
         }
         registry.buffer_command(
             "files.toggle_ignored",
-            "Show / hide ignored paths",
+            "Toggle ignored paths",
             "files",
             "toggle_ignored",
         );
@@ -518,15 +500,11 @@ impl BuiltinPlugins {
             browser::bind_event(registry, kind, "open", description, &["Enter"]);
         }
         for (event, description, keys) in [
-            ("stage", "Stage whole files / directories", &["s"][..]),
-            ("unstage", "Unstage whole files / directories", &["u"][..]),
-            (
-                "discard",
-                "Discard working changes in files / directories",
-                &["d"][..],
-            ),
-            ("ignore", "Ignore in .gitignore (shared)", &["i", "g"][..]),
-            ("exclude", "Ignore in info/exclude (local)", &["i", "l"][..]),
+            ("stage", "Stage changes", &["s"][..]),
+            ("unstage", "Unstage changes", &["u"][..]),
+            ("discard", "Discard changes", &["d"][..]),
+            ("ignore", "Ignore in .gitignore", &["i", "g"][..]),
+            ("exclude", "Ignore in info/exclude", &["i", "l"][..]),
         ] {
             browser::bind_event(registry, "git", event, description, keys);
         }
@@ -542,10 +520,16 @@ impl BuiltinPlugins {
                 registry,
                 kind,
                 "left",
-                "Collapse / parent directory",
+                "Collapse or go to parent directory",
                 &["h"],
             );
-            browser::bind_event(registry, kind, "right", "Expand / child directory", &["l"]);
+            browser::bind_event(
+                registry,
+                kind,
+                "right",
+                "Expand or go to child directory",
+                &["l"],
+            );
         }
     }
 
@@ -554,15 +538,12 @@ impl BuiltinPlugins {
         register_action_command(
             registry,
             "git.diff.layout.toggle",
-            "Switch Git comparison layout",
+            "Switch diff layout",
             CommandScope::focused(scopes),
         );
         for (command, description) in [
-            ("git.diff.layout.split", "Show Git comparison side by side"),
-            (
-                "git.diff.layout.unified",
-                "Show Git comparison in a single column",
-            ),
+            ("git.diff.layout.split", "Show side by side"),
+            ("git.diff.layout.unified", "Show in one column"),
         ] {
             registry.command(
                 command,
@@ -604,7 +585,7 @@ impl BuiltinPlugins {
         for (command, description, scopes) in [
             (
                 "git.diff.stage-hunk",
-                "Stage Git hunk",
+                "Stage hunk",
                 &[
                     "git-project-diff",
                     "git-hunk-unstaged",
@@ -614,12 +595,12 @@ impl BuiltinPlugins {
             ),
             (
                 "git.diff.unstage-hunk",
-                "Unstage Git hunk",
+                "Unstage hunk",
                 &["git-project-diff", "git-hunk-staged", "git-preview-staged"],
             ),
             (
                 "git.diff.restore-hunk",
-                "Restore Git hunk",
+                "Restore hunk",
                 &["git-hunk-unstaged"],
             ),
         ] {
@@ -632,7 +613,7 @@ impl BuiltinPlugins {
         }
         registry.command(
             "git.diff.restore-deleted-file",
-            "Recreate deleted file on disk from the Index",
+            "Restore deleted file",
             CommandScope::focused(&["git-hunk-deleted-file"]),
             HostRequest::Action {
                 name: "git.diff.restore-hunk".into(),
@@ -642,13 +623,13 @@ impl BuiltinPlugins {
         register_action_command(
             registry,
             "git.diff.show-staged",
-            "Toggle staged comparison for the current file",
+            "Toggle staged changes",
             CommandScope::focused(&["git-project-diff", "git-sidebar"]),
         );
         register_action_command(
             registry,
             "git.diff.show-unstaged",
-            "Toggle working comparison for the current file",
+            "Toggle unstaged changes",
             CommandScope::focused(&["git-project-diff", "git-sidebar"]),
         );
     }

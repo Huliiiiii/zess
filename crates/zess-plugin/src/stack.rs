@@ -49,7 +49,7 @@ impl StackCommand {
         (
             Self::OpenManager,
             "stack.open-manager",
-            "Open the Stack Manager",
+            "Open Stack Manager",
         ),
         (
             Self::SaveAndRemove,
@@ -64,42 +64,38 @@ impl StackCommand {
         (
             Self::Move(Direction::Left),
             "stack.move-left",
-            "Move layers to the pane on the left",
+            "Move layers left",
         ),
         (
             Self::Move(Direction::Right),
             "stack.move-right",
-            "Move layers to the pane on the right",
+            "Move layers right",
         ),
-        (
-            Self::Move(Direction::Up),
-            "stack.move-up",
-            "Move layers to the pane above",
-        ),
+        (Self::Move(Direction::Up), "stack.move-up", "Move layers up"),
         (
             Self::Move(Direction::Down),
             "stack.move-down",
-            "Move layers to the pane below",
+            "Move layers down",
         ),
         (
             Self::Split(Direction::Left),
             "stack.split-left",
-            "Move layers into a new pane on the left",
+            "Move layers to new pane on left",
         ),
         (
             Self::Split(Direction::Right),
             "stack.split-right",
-            "Move layers into a new pane on the right",
+            "Move layers to new pane on right",
         ),
         (
             Self::Split(Direction::Up),
             "stack.split-up",
-            "Move layers into a new pane above",
+            "Move layers to new pane above",
         ),
         (
             Self::Split(Direction::Down),
             "stack.split-down",
-            "Move layers into a new pane below",
+            "Move layers to new pane below",
         ),
     ];
 

@@ -318,10 +318,7 @@ fn system_copy_uses_the_same_command_for_default_and_custom_bindings() {
                     .iter()
                     .find(|command| command.id == "yank-to-clipboard")
                     .unwrap();
-                assert_eq!(
-                    command.description,
-                    "Copy selections to the system clipboard"
-                );
+                assert_eq!(command.description, "Copy selections to clipboard");
             });
         }
         session.input("y");

@@ -20,10 +20,10 @@ impl HunkMotion {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Previous => "Go to previous Git hunk",
-            Self::Next => "Go to next Git hunk",
-            Self::First => "Go to first Git hunk",
-            Self::Last => "Go to last Git hunk",
+            Self::Previous => "Go to previous hunk",
+            Self::Next => "Go to next hunk",
+            Self::First => "Go to first hunk",
+            Self::Last => "Go to last hunk",
         }
     }
 

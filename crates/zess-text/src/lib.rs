@@ -100,8 +100,8 @@ macro_rules! text_commands {
         pub const TEXT_COMMANDS: &[(&str, &str)] = &[
             $( ($id, $description), )+
             $(
-                (concat!("goto-previous-", $capture), concat!("Go to the previous ", $object_label)),
-                (concat!("goto-next-", $capture), concat!("Go to the next ", $object_label)),
+                (concat!("goto-previous-", $capture), concat!("Go to previous ", $object_label)),
+                (concat!("goto-next-", $capture), concat!("Go to next ", $object_label)),
             )+
         ];
     };
@@ -134,13 +134,13 @@ text_commands! {
     ExtendLines => ("extend-lines", "Select complete lines containing selections"),
     FindBackward => ("find-backward", "Select to the previous occurrence of a character"),
     FindForward => ("find-forward", "Select to the next occurrence of a character"),
-    GotoFileEnd => ("goto-file-end", "Go to the last line, or the counted line"),
-    GotoFileStart => ("goto-file-start", "Go to the first line, or the counted line"),
-    GotoFirstNonwhitespace => ("goto-first-nonwhitespace", "Go to the first nonwhitespace character of each line"),
-    GotoLineEnd => ("goto-line-end", "Go to each line end"),
-    GotoLineStart => ("goto-line-start", "Go to each line start"),
-    GotoNextParagraph => ("goto-next-paragraph", "Go to the next paragraph"),
-    GotoPreviousParagraph => ("goto-previous-paragraph", "Go to the previous paragraph"),
+    GotoFileEnd => ("goto-file-end", "Go to last line"),
+    GotoFileStart => ("goto-file-start", "Go to first line"),
+    GotoFirstNonwhitespace => ("goto-first-nonwhitespace", "Go to first nonwhitespace character"),
+    GotoLineEnd => ("goto-line-end", "Go to line end"),
+    GotoLineStart => ("goto-line-start", "Go to line start"),
+    GotoNextParagraph => ("goto-next-paragraph", "Go to next paragraph"),
+    GotoPreviousParagraph => ("goto-previous-paragraph", "Go to previous paragraph"),
     GotoWord => ("goto-word", "Jump to a two-character word label"),
     Insert => ("insert", "Enter insert mode before selections"),
     InsertLineStart => ("insert-line-start", "Enter insert mode at first nonwhitespace characters"),
@@ -202,7 +202,7 @@ text_commands! {
     TillForward => ("till-forward", "Select until before the next occurrence of a character"),
     Undo => ("undo", "Undo edits"),
     Yank => ("yank", "Copy selections to a register"),
-    YankToClipboard => ("yank-to-clipboard", "Copy selections to the system clipboard");
+    YankToClipboard => ("yank-to-clipboard", "Copy selections to clipboard");
     Function => ("function", "function"),
     Class => ("class", "type definition"),
     Parameter => ("parameter", "argument or parameter"),

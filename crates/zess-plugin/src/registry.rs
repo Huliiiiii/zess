@@ -124,7 +124,7 @@ impl<H> Registry<H> {
         );
         self.register_command(
             OUTLINE,
-            "Open outline buffer",
+            "Open outline",
             crate::CommandScope::Focused {
                 scopes: vec!["text".into(), "multi-buffer".into()],
                 surface: Some(crate::CommandSurface::Workspace),

@@ -37,7 +37,7 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   ],
   [
     "a, i",
-    "a, i                 Create file / directory"
+    "a, i                 Create file or directory"
   ],
   [
     "d",
@@ -45,7 +45,7 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   ],
   [
     "e",
-    "e                    Edit file in a temporary fullscreen layer"
+    "e                    Edit file"
   ],
   [
     "f",
@@ -57,7 +57,7 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   ],
   [
     "h",
-    "h                    Collapse / parent directory"
+    "h                    Collapse or go to parent directory"
   ],
   [
     "l",
@@ -113,11 +113,11 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   ],
   [
     "C-d",
-    "C-d                  Half-page down"
+    "C-d                  Scroll half-page down"
   ],
   [
     "C-u",
-    "C-u                  Half-page up"
+    "C-u                  Scroll half-page up"
   ],
   [
     "Down, j",
@@ -133,11 +133,11 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   ],
   [
     "g e",
-    "g e                  Last item"
+    "g e                  Go to last item"
   ],
   [
     "g g",
-    "g g                  First item"
+    "g g                  Go to first item"
   ],
   [
     "g w",
@@ -197,7 +197,7 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   ],
   [
     "C-w q, space w q",
-    "C-w q, space w q     Close the current view or quit when the last editor pane closes"
+    "C-w q, space w q     Close view or quit"
   ],
   [
     "space /",

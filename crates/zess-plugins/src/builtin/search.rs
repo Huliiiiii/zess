@@ -290,14 +290,14 @@ pub(super) fn register(registry: &mut dyn PluginRegistrar, backend: &BufferPlugi
         registry,
         KIND,
         "next-page",
-        "Next page of matches",
+        "Go to next page of matches",
         &["]", "s"],
     );
     browser::bind_event(
         registry,
         KIND,
         "previous-page",
-        "Previous page of matches",
+        "Go to previous page of matches",
         &["[", "s"],
     );
     registry.binding(KIND, "normal", &["Esc"], "workspace.search.close");
