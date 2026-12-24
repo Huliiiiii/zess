@@ -327,11 +327,7 @@ impl Workspace {
                 source,
                 files,
                 render,
-            } => Ok(QueryResult::GitDiff {
-                diff: self
-                    .repository()?
-                    .diff_files(source, files, render, cancellation)?,
-            }),
+            } => self.query_diff_files(source, files, render.as_ref(), cancellation),
             QueryRequest::Log {} => Ok(QueryResult::Log {
                 commits: self.repository()?.log(cancellation)?,
             }),
@@ -369,6 +365,22 @@ impl Workspace {
         }
         cancellation.check()?;
         Ok(result)
+    }
+
+    fn query_diff_files(
+        &self,
+        source: &zess_git::DiffSource,
+        files: &[zess_git::DiffTarget],
+        render: Option<&zess_git::DiffRenderOptions>,
+        cancellation: &Cancellation,
+    ) -> Result<QueryResult> {
+        let repository = self.repository()?;
+        let diff = if let Some(render) = render {
+            repository.diff_files(source, files, render, cancellation)?
+        } else {
+            repository.diff_files_raw(source, files, cancellation)?
+        };
+        Ok(QueryResult::GitDiff { diff })
     }
 
     pub(crate) fn path(&self, relative: &str) -> Result<PathBuf> {

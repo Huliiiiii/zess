@@ -33,80 +33,6 @@ pub(super) struct PendingDiffSource {
 }
 
 impl Session {
-    pub(super) fn focus_diff(&mut self, id: ViewId) {
-        let view = self.client_state.views.get_mut(&id).unwrap();
-        if view.location.diff_presentation != diff::Presentation::Rendered {
-            return;
-        }
-        let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
-            return;
-        };
-        if diff.mapped_rendering() {
-            if view.location.scroll_mode == ScrollMode::UserControlled {
-                let visible = view.location.scroll
-                    ..view
-                        .location
-                        .scroll
-                        .saturating_add(view.viewport_height.max(1));
-                view.location
-                    .diff_selection
-                    .focus_visible(diff.index(diff::Presentation::Rendered), visible);
-                view.location.scroll_mode = ScrollMode::FollowSelection;
-            }
-            return;
-        }
-        if view.location.scroll_mode == ScrollMode::UserControlled {
-            let selection = diff.raw_selection_at_rendered(view.location.scroll);
-            let current = view.location.diff_selection.row();
-            let same_file = current
-                .and_then(|row| diff.file_at(row))
-                .map(|file| &file.target)
-                == selection
-                    .row()
-                    .and_then(|row| diff.file_at(row))
-                    .map(|file| &file.target);
-            if !same_file {
-                view.location.diff_selection = selection;
-            }
-        }
-        view.location.diff_presentation = diff::Presentation::Raw;
-        view.location.scroll = view.location.diff_selection.row().unwrap_or(0);
-        view.location.horizontal_scroll = 0;
-        view.location.scroll_mode = ScrollMode::FollowSelection;
-    }
-
-    pub(super) fn blur_diff(&mut self, id: ViewId) {
-        let Some(view) = self.client_state.views.get_mut(&id) else {
-            return;
-        };
-        let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
-            return;
-        };
-        if diff.rendered.is_some() {
-            if view.location.diff_presentation == diff::Presentation::Raw {
-                if diff.mapped_rendering() {
-                    view.location.diff_selection.reconcile(
-                        diff,
-                        diff,
-                        diff::Presentation::Raw,
-                        diff::Presentation::Rendered,
-                    );
-                    view.location.scroll = view.location.diff_selection.row().unwrap_or(0);
-                } else {
-                    view.location.scroll = diff.rendered_row_at_raw(
-                        view.location
-                            .diff_selection
-                            .row()
-                            .unwrap_or(view.location.scroll),
-                    );
-                }
-                view.location.horizontal_scroll = 0;
-            }
-            view.location.diff_presentation = diff::Presentation::Rendered;
-            view.location.scroll_mode = ScrollMode::UserControlled;
-        }
-    }
-
     pub(super) fn preview_source(&self, target: ViewId) -> Option<ViewId> {
         let page = self.client_state.views.page(target);
         (page.main.id != target).then_some(page.main.id)
@@ -464,7 +390,7 @@ impl Session {
             },
             PreviewContent::GitDiff { diff } => Buffer::PreviewDiff {
                 path: path.to_owned(),
-                diff: diff::Diff::from_git(diff, &self.workspace),
+                diff: diff::Diff::from_git(diff),
             },
             PreviewContent::Snapshot { snapshot } => {
                 let mut text = TextBuffer::new_preview_with_capabilities(
@@ -756,22 +682,14 @@ impl Session {
         }
         let diff = match content {
             PreviewContent::Diff { text } => diff::Diff::new(text),
-            PreviewContent::GitDiff { diff } => diff::Diff::from_git(diff, &self.workspace),
+            PreviewContent::GitDiff { diff } => diff::Diff::from_git(diff),
             _ => unreachable!(),
         };
         let reused = target.filter(|id| matches!(&self.buffers[&self.client_state.views[id].location.buffer], Buffer::PreviewDiff { path: old, diff: previous } if old == &path && previous.source == diff.source)).map(|id| self.client_state.views[&id].location.buffer);
         if let Some(buffer) = reused {
             self.reconcile_diff_views(buffer, &diff);
         }
-        let selection = diff
-            .index(if diff.mapped_rendering() {
-                diff::Presentation::Rendered
-            } else {
-                diff::Presentation::Raw
-            })
-            .initial_selection();
-        let external = diff.rendered.is_some();
-        let mapped = diff.mapped_rendering();
+        let selection = diff.index.initial_selection();
         let first = diff
             .index
             .rows
@@ -798,22 +716,8 @@ impl Session {
         {
             if reused.is_none() {
                 view.location.diff_selection = selection.clone();
-                view.location.diff_presentation =
-                    if external && (view.id != self.client_state.focus || mapped) {
-                        diff::Presentation::Rendered
-                    } else {
-                        diff::Presentation::Raw
-                    };
-                view.location.scroll =
-                    if view.location.diff_presentation == diff::Presentation::Rendered {
-                        0
-                    } else {
-                        first
-                    };
+                view.location.scroll = first;
                 view.location.horizontal_scroll = 0;
-            }
-            if !external {
-                view.location.diff_presentation = diff::Presentation::Raw;
             }
             view.location.selection = ItemSelection::default();
         }
@@ -821,7 +725,6 @@ impl Session {
     }
 
     fn reconcile_diff_views(&mut self, buffer: BufferId, diff: &diff::Diff) {
-        let mut reselect = false;
         let Buffer::PreviewDiff { diff: old, .. } = &self.buffers[&buffer] else {
             unreachable!()
         };
@@ -831,30 +734,8 @@ impl Session {
             .values_mut()
             .filter(|view| view.location.buffer == buffer)
         {
-            let presentation = if diff.rendered.is_some()
-                && (view.id != self.client_state.focus || diff.mapped_rendering())
-            {
-                diff::Presentation::Rendered
-            } else {
-                diff::Presentation::Raw
-            };
-            reselect |= view.location.diff_selection.reconcile(
-                old,
-                diff,
-                view.location.diff_presentation,
-                presentation,
-            );
-            if view.location.diff_presentation != presentation {
-                view.location.scroll = view.location.diff_selection.row().unwrap_or(0);
-                view.location.horizontal_scroll = 0;
-            } else if presentation == diff::Presentation::Rendered {
-                view.location.scroll = diff.reconcile_rendered_scroll(old, view.location.scroll);
-            }
-            view.location.diff_presentation = presentation;
-        }
-        if reselect {
-            self.client_state.status =
-                "Diff layout changed; reselect changes before staging".into();
+            view.location.diff_selection.reconcile(old, diff);
+            view.location.scroll = view.location.diff_selection.row().unwrap_or(0);
         }
     }
 
@@ -920,21 +801,19 @@ impl Session {
             Buffer::PreviewDiff { diff, .. } => {
                 let view = self.client_state.views.get_mut(&target).unwrap();
                 view.location.scroll = view.location.scroll.saturating_add_signed(vertical).min(
-                    diff.display_rows(view.location.diff_presentation)
+                    diff.index
+                        .rows
+                        .len()
                         .saturating_sub(view.viewport_height.max(1)),
                 );
                 view.location.horizontal_scroll = view
                     .location
                     .horizontal_scroll
                     .saturating_add_signed(horizontal);
-                if view.location.diff_presentation == diff::Presentation::Rendered {
-                    view.location.horizontal_scroll = view.location.horizontal_scroll.min(
-                        diff.display_width(view.location.diff_presentation)
-                            .saturating_sub(zess_ui::diff_width_inside_gutters(
-                                view.viewport_width,
-                            )),
-                    );
-                }
+                view.location.horizontal_scroll = view.location.horizontal_scroll.min(
+                    diff.width
+                        .saturating_sub(zess_ui::diff_width_inside_gutters(view.viewport_width)),
+                );
                 view.location.scroll_mode = ScrollMode::UserControlled;
             }
             Buffer::PreviewRows { .. } => {
@@ -998,12 +877,10 @@ impl Session {
                     .location
                     .scroll
                     .saturating_add(view.viewport_height.max(1));
-            if view.location.scroll_mode == ScrollMode::UserControlled
-                && view.location.diff_presentation == diff::Presentation::Raw
-            {
+            if view.location.scroll_mode == ScrollMode::UserControlled {
                 view.location
                     .diff_selection
-                    .focus_visible(diff.index(view.location.diff_presentation), visible);
+                    .focus_visible(&diff.index, visible);
                 view.location.scroll_mode = ScrollMode::FollowSelection;
             }
         }
@@ -1054,12 +931,7 @@ impl Session {
             .registers
             .search_pattern()
             .filter(|pattern| !pattern.is_empty())
-            && let Some(row) = diff.search(
-                view.location.diff_presentation,
-                &pattern,
-                view.location.diff_selection.row(),
-                forward,
-            )?
+            && let Some(row) = diff.search(&pattern, view.location.diff_selection.row(), forward)?
         {
             view.location.diff_selection.set_head(Some(row));
             view.location.scroll_mode = ScrollMode::FollowSelection;
@@ -1075,7 +947,7 @@ impl Session {
             }
             return;
         };
-        let index = diff.index(view.location.diff_presentation);
+        let index = &diff.index;
         let selection = &mut view.location.diff_selection;
         match command {
             DiffSelectionCommand::Move(direction) => {
@@ -1170,10 +1042,7 @@ impl Session {
             bail!("historical diffs cannot be staged");
         };
         let side = *side;
-        let (file, rows) = diff.selected_patch_rows(
-            view.location.diff_presentation,
-            &view.location.diff_selection,
-        )?;
+        let (file, rows) = diff.selected_patch_rows(&view.location.diff_selection)?;
         self.start_git_patch(
             git_patch::PatchTarget::View {
                 source,
@@ -1199,9 +1068,6 @@ impl Session {
             .location
             .diff_selection
             .row()
-            .context("this diff has no selected source line")?;
-        let row = diff
-            .raw_row(view.location.diff_presentation, row)
             .context("this diff has no selected source line")?;
         let mut line = diff.index.rows[row]
             .source_line
@@ -1250,11 +1116,16 @@ impl Session {
                 path: file.target.path.clone(),
                 line,
             },
-            zess_git::DiffSource::Commit { commit } => SourceLine::Commit {
-                commit: commit.clone(),
-                path: file.target.path.clone(),
-                line,
-            },
+            zess_git::DiffSource::Commit { .. } => {
+                let source = diff
+                    .commit_line(row, None)
+                    .context("no source for this revision")?;
+                SourceLine::Commit {
+                    commit: source.commit.into(),
+                    path: source.path.into(),
+                    line: source.line,
+                }
+            }
         })
     }
 

@@ -302,6 +302,16 @@ impl DiffRowLayout {
         if let Some(change) = change {
             change.paint(&mut spans, self.body_width);
         }
+        self.decorate(spans, number, change, selected)
+    }
+
+    pub(crate) fn decorate(
+        &self,
+        mut spans: Vec<Span>,
+        number: Option<usize>,
+        change: Option<ChangedLineStyle>,
+        selected: bool,
+    ) -> FrameRow {
         if self.number_width > 0 {
             let text = number.map_or_else(
                 || " ".repeat(self.number_width),

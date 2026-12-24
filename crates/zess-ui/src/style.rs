@@ -152,12 +152,11 @@ pub struct ThemeStyleContext {
     #[serde(default, skip_serializing_if = "TerminalBlends::is_empty")]
     pub terminal_blends: TerminalBlends,
     pub git: HashMap<String, TextStyle>,
-    pub external_diff: HashMap<String, TextStyle>,
 }
 
 impl ThemeStyleContext {
     pub fn is_empty(&self) -> bool {
-        self.terminal_blends.is_empty() && self.git.is_empty() && self.external_diff.is_empty()
+        self.terminal_blends.is_empty() && self.git.is_empty()
     }
 
     pub fn styles(
@@ -173,7 +172,6 @@ impl ThemeStyleContext {
                 *style = std::mem::take(style).patch(override_style);
             }
         }
-        styles.extend(self.external_diff.clone());
         styles
     }
 }

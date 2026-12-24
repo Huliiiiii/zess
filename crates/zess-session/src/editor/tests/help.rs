@@ -631,22 +631,14 @@ fn the_git_sidebar_and_diff_editor_use_the_global_window_keys() {
 }
 
 #[test]
-fn diff_previews_inherit_text_selection_and_only_formatted_diffs_offer_a_text_toggle() {
+fn diff_previews_inherit_text_selection() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);
     let keymap = session.binding_catalog().bind_keymap(&session.identities);
     for scopes in [
         &["global", "text", "preview", "git-diff", "diff-text"][..],
-        &[
-            "global",
-            "text",
-            "preview",
-            "diff-formatted",
-            "diff",
-            "git-diff",
-        ],
+        &["global", "text", "preview", "diff", "git-diff"],
         &["global", "text", "git-diff-editor"],
-        &["global", "text", "git-diff-editor", "diff-formatted"],
         &["global", "text", "git-diff-editor", "git-project-diff"],
     ] {
         for mode in ["normal", "select"] {
@@ -656,12 +648,10 @@ fn diff_previews_inherit_text_selection_and_only_formatted_diffs_offer_a_text_to
                     KeyResolution::Command(resolved) if resolved == command
                 ));
             }
-            let toggle = keymap.resolve(scopes, mode, &["space".into(), "t".into()]);
-            if scopes.contains(&"diff-formatted") {
-                assert!(matches!(toggle, KeyResolution::Command("diff.toggle-text")));
-            } else {
-                assert!(matches!(toggle, KeyResolution::Unbound));
-            }
+            assert!(matches!(
+                keymap.resolve(scopes, mode, &["space".into(), "t".into()]),
+                KeyResolution::Unbound
+            ));
         }
     }
 }

@@ -1617,6 +1617,16 @@ impl Workbench {
     }
 
     fn git_focus_command(&mut self, name: &str) -> bool {
+        if !self.git_sidebar_focused()
+            && matches!(name, "focus-left" | "focus-right")
+            && self.pages.focus_preview_side(if name == "focus-left" {
+                SectionSource::Baseline
+            } else {
+                SectionSource::Current
+            })
+        {
+            return true;
+        }
         if matches!(name, "focus-left" | "focus-right")
             && self.active_git_comparison()
             && self.git_project_selection_mode().is_none()
@@ -1782,6 +1792,9 @@ impl Workbench {
     }
 
     fn change_git_diff_layout(&mut self, layout: Option<Layout>) -> Result<()> {
+        if !self.git_sidebar_focused() && self.pages.change_git_preview_layout(layout) {
+            return Ok(());
+        }
         if self.git_project_visible() {
             self.git
                 .as_mut()

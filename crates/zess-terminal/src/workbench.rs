@@ -167,7 +167,10 @@ fn host_view(state: &SessionSnapshot) -> Option<&ViewSnapshot> {
 fn is_document(state: &SessionSnapshot, buffer: u64) -> bool {
     state.buffers.iter().any(|summary| {
         summary.id == buffer
-            && matches!(summary.kind, BufferKind::Text { .. } | BufferKind::Snapshot)
+            && matches!(
+                summary.kind,
+                BufferKind::Text { .. } | BufferKind::Snapshot { .. }
+            )
     })
 }
 
@@ -213,6 +216,7 @@ pub(super) fn page_count_digit(name: &str) -> Option<u8> {
 }
 
 struct WorkbenchKeys {
+    focused_scope: Option<KeyScopeId>,
     scopes: Vec<KeyScopeId>,
     mode: ModeId,
     git_operations: std::ops::Range<usize>,
@@ -226,6 +230,7 @@ impl WorkbenchKeys {
             scopes: &self.scopes,
             mode: self.mode,
             command_buffer_kind,
+            focused_scope: self.focused_scope,
             page_scope: self.project_scope,
             hint_group: (!operations.is_empty()).then_some(("Git operations", operations)),
         }
@@ -425,14 +430,11 @@ impl Workbench {
             return (scopes, mode_id(mode));
         }
         if let Some(pane) = self.pages.live_document() {
-            let mut scopes = vec![
+            let scopes = vec![
                 scope_id("global"),
                 scope_id("text"),
                 scope_id("git-diff-editor"),
             ];
-            if self.pages.can_toggle_diff_text() {
-                scopes.push(scope_id("diff-formatted"));
-            }
             return (
                 scopes,
                 self.documents
@@ -513,10 +515,12 @@ impl Workbench {
 
     fn key_context(&self, state: &SessionSnapshot) -> WorkbenchKeys {
         let (mut scopes, mode) = self.focused_key_context(state);
+        let focused_scope = scopes.last().copied();
         let scope_id = |name: &str| self.pages.identities().intern_scope(name);
         let can_change_layout = (scopes.contains(&scope_id("git-sidebar"))
             && self.git_project_visible())
-            || (scopes.contains(&scope_id("git-diff-editor")) && self.active_git_comparison());
+            || (scopes.contains(&scope_id("git-diff-editor")) && self.active_git_comparison())
+            || (!self.git_sidebar_focused() && self.pages.has_git_preview());
         if can_change_layout {
             scopes.push(scope_id("git-diff-layout"));
         }
@@ -532,6 +536,7 @@ impl Workbench {
         let git_operations = git_operations_start..scopes.len();
         scopes.extend(project_scope);
         WorkbenchKeys {
+            focused_scope,
             scopes,
             mode,
             git_operations,

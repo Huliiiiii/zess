@@ -54,6 +54,10 @@ impl Workbench {
             };
             let path = match &buffer.kind {
                 BufferKind::Text { path } => path.as_deref(),
+                BufferKind::Snapshot { title: Some(title) } => {
+                    paths.insert(*buffer_id, (title.as_str(), None, buffer.modified));
+                    continue;
+                }
                 _ => None,
             };
             let name = path

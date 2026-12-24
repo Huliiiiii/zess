@@ -1,11 +1,11 @@
 mod diff_commands;
 mod diff_preview;
+mod patch;
 
 pub(super) use diff_commands::PreviewSource;
 use diff_preview::DiffPreview;
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -21,11 +21,14 @@ use zess_text::{
     PreviewViewport, RenderResult, TextBuffer, TextCommand, TextEffect, TextPromptKind,
 };
 use zess_ui::{
-    DisplayRow, Frame, FrameRow, RowColumns, RowStyle, Span, TextStyle, align_row, clip_spans, fit,
+    DisplayRow, Frame, FrameRow, RowColumns, RowStyle, Span, align_row, clip_spans, fit,
     skip_columns, spans_width,
 };
 
-use super::Page;
+use super::{
+    Page,
+    live_diff::{Layout, SectionSource},
+};
 use crate::documents::Documents;
 use crate::presentation::{gutter_width, header_style, line_number_text};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
@@ -96,7 +99,7 @@ fn item_rows_with_labels(
         .collect()
 }
 
-// Each preview owns one buffer, so its local text view has a stable identity.
+// Each preview source owns its buffer and one local view.
 const PREVIEW_VIEW: u64 = 1;
 
 #[derive(Clone)]
@@ -158,7 +161,7 @@ impl Items {
 
 enum Content {
     Text {
-        buffer: TextBuffer,
+        buffer: Box<TextBuffer>,
         snapshot: Option<zess_plugin::SnapshotId>,
     },
     Rows {
@@ -171,23 +174,21 @@ enum Content {
 }
 
 impl Content {
-    fn new(content: PreviewContent, path: &str, root: &Path) -> Self {
+    fn new(content: PreviewContent, path: &str) -> Self {
         match content {
             PreviewContent::Text { text } => Self::Text {
-                buffer: TextBuffer::new_remote_preview(&text, Path::new(path)),
+                buffer: Box::new(TextBuffer::new_remote_preview(&text, Path::new(path))),
                 snapshot: None,
             },
             PreviewContent::Snapshot { snapshot } => Self::Text {
-                buffer: TextBuffer::new_remote_preview(
+                buffer: Box::new(TextBuffer::new_remote_preview(
                     &snapshot.text,
                     Path::new(&snapshot.id.path),
-                ),
+                )),
                 snapshot: Some(snapshot.id),
             },
             PreviewContent::Diff { text } => Self::Diff(DiffPreview::new(Diff::new(text))),
-            PreviewContent::GitDiff { diff } => {
-                Self::Diff(DiffPreview::new(Diff::from_git(diff, root)))
-            }
+            PreviewContent::GitDiff { diff } => Self::Diff(DiffPreview::new(Diff::from_git(diff))),
             PreviewContent::Rows {
                 rows,
                 column_alignment,
@@ -244,7 +245,7 @@ impl Content {
     fn text_buffer(&mut self) -> Option<&mut TextBuffer> {
         match self {
             Self::Text { buffer, .. } => Some(buffer),
-            Self::Diff(diff) => diff.text.as_mut().map(|text| &mut text.buffer),
+            Self::Diff(diff) => diff.text.as_mut().map(|text| text.buffer_mut()),
             Self::Rows { .. } => None,
         }
     }
@@ -320,7 +321,7 @@ impl Pane {
                     )?;
                 }
                 Content::Text {
-                    buffer: copy,
+                    buffer: Box::new(copy),
                     snapshot: snapshot.clone(),
                 }
             }
@@ -372,7 +373,7 @@ impl Pane {
         }
     }
 
-    fn new(pane: PreviewPane, root: &Path, old: &mut Vec<Self>) -> Self {
+    fn new(pane: PreviewPane, old: &mut Vec<Self>) -> Self {
         let (id, path, header, loading, content, interactive, key_scope) = match pane {
             PreviewPane::Surface {
                 id,
@@ -429,7 +430,7 @@ impl Pane {
         } else {
             None
         };
-        let mut content = Content::new(content, &path, root);
+        let mut content = Content::new(content, &path);
         if interactive && let Content::Text { buffer, .. } = &mut content {
             buffer.ensure_view(PREVIEW_VIEW);
         }
@@ -469,7 +470,6 @@ impl Pane {
         area: PreviewArea,
         focused: bool,
         wrap: bool,
-        styles: &mut HashMap<String, TextStyle>,
         config: Option<&'a StatusConfig>,
         loading: bool,
     ) -> (Vec<FrameRow>, Option<(&'a str, StatusContext)>) {
@@ -500,7 +500,7 @@ impl Pane {
             height: self.viewport.height,
             ..area
         };
-        self.render_content(&mut rows, body, focused, wrap, styles, options);
+        self.render_content(&mut rows, body, focused, wrap, options);
         rows.resize_with(area.height - status_height, FrameRow::default);
         let status = (status_height > 0).then(|| {
             let (mode, content) = self.content.status();
@@ -541,7 +541,6 @@ impl Pane {
         area: PreviewArea,
         focused: bool,
         wrap: bool,
-        styles: &mut HashMap<String, TextStyle>,
         options: Option<&Value>,
     ) {
         let height = area.height;
@@ -629,7 +628,6 @@ impl Pane {
                         focused,
                         self.interactive,
                         options,
-                        styles,
                     ));
                 }
             }
@@ -677,12 +675,12 @@ impl PreviewPublication {
 pub(super) struct Previews {
     panes: Vec<Pane>,
     layout: PreviewLayout,
+    pub(super) diff_layout: Layout,
     area: Option<PreviewArea>,
     active: usize,
     focused: bool,
     dragging: Option<String>,
     publication: PreviewPublication,
-    root: PathBuf,
 }
 
 impl Default for Previews {
@@ -690,12 +688,12 @@ impl Default for Previews {
         Self {
             panes: Vec::new(),
             layout: PreviewLayout::Rows,
+            diff_layout: Layout::default(),
             area: None,
             active: 0,
             focused: false,
             dragging: None,
             publication: PreviewPublication::Ready,
-            root: PathBuf::new(),
         }
     }
 }
@@ -718,11 +716,11 @@ impl Previews {
                 .map(Pane::split)
                 .collect::<anyhow::Result<_>>()?,
             layout: self.layout,
+            diff_layout: self.diff_layout,
             area: None,
             active: self.active,
             focused: self.focused,
             publication: self.publication.clone(),
-            root: self.root.clone(),
             dragging: None,
         })
     }
@@ -733,6 +731,30 @@ impl Previews {
             .map(|pane| pane.id.as_str())
     }
 
+    pub(super) fn has_git_diff(&self) -> bool {
+        self.panes
+            .iter()
+            .any(|pane| matches!(&pane.content, Content::Diff(diff) if diff.text.is_some()))
+    }
+
+    pub(super) fn focus_diff_side(&mut self, side: SectionSource) -> bool {
+        if !self.has_interactive_focus() {
+            return false;
+        }
+        let Some((preview, _)) = self.diff_view() else {
+            return false;
+        };
+        let Some(text) = &mut preview.text else {
+            return false;
+        };
+        if !text.focus_side(&preview.diff, side) {
+            return false;
+        }
+        preview.selection = preview.patch_selection_at_cursor();
+        preview.follow_selection = true;
+        true
+    }
+
     const fn has_interactive_focus(&self) -> bool {
         self.focused && !self.retains_stale_content()
     }
@@ -741,7 +763,7 @@ impl Previews {
         self.focused_slot().filter(|_| self.has_interactive_focus())
     }
 
-    pub(super) fn live_diff_candidate(&self) -> Option<(&str, usize, bool)> {
+    pub(super) fn live_diff_candidate(&self) -> Option<(&str, usize)> {
         if !matches!(self.publication, PreviewPublication::Ready) {
             return None;
         }
@@ -773,7 +795,7 @@ impl Previews {
             .iter()
             .filter(|row| matches!(row.kind, Some(LineKind::Addition | LineKind::Deletion)))
             .find_map(|row| row.source_line)?;
-        Some((&file.target.path, line, preview.diff.rendered.is_some()))
+        Some((&file.target.path, line))
     }
 
     pub(super) fn focus_live_diff(&mut self) {
@@ -831,10 +853,6 @@ impl Previews {
         })
     }
 
-    pub(super) fn set_root(&mut self, path: &str) {
-        self.root = path.into();
-    }
-
     pub(super) fn scope(&self) -> Option<&str> {
         if !self.has_interactive_focus() {
             return None;
@@ -861,7 +879,7 @@ impl Previews {
         match &self.panes.get(self.active)?.content {
             Content::Text { buffer, .. } => Some(buffer.view(PREVIEW_VIEW).mode()),
             Content::Diff(diff) => diff.text.as_ref().map_or(Some("normal"), |text| {
-                Some(text.buffer.view(PREVIEW_VIEW).mode())
+                Some(text.buffer().view(PREVIEW_VIEW).mode())
             }),
             Content::Rows {
                 items: Some(items), ..
@@ -870,18 +888,17 @@ impl Previews {
         }
     }
 
-    pub(super) fn can_toggle_diff_text(&self) -> bool {
-        self.has_interactive_focus()
-            && self.panes.get(self.active).is_some_and(
-                |pane| matches!(&pane.content, Content::Diff(diff) if diff.diff.rendered.is_some()),
-            )
-    }
-
     pub(super) fn poll_syntax(&mut self) -> bool {
         let mut changed = false;
         for pane in &mut self.panes {
-            if let Content::Text { buffer, .. } = &mut pane.content {
-                changed |= buffer.poll_syntax();
+            match &mut pane.content {
+                Content::Text { buffer, .. } => changed |= buffer.poll_syntax(),
+                Content::Diff(diff) => {
+                    if let Some(text) = &mut diff.text {
+                        changed |= text.poll_syntax();
+                    }
+                }
+                Content::Rows { .. } => {}
             }
         }
         changed
@@ -911,9 +928,6 @@ impl Previews {
         registers: zess_text::Registers,
     ) -> Option<anyhow::Result<TextEffect>> {
         let command = TextCommand::parse(name)?;
-        if self.can_toggle_diff_text() && self.kind() == Some("diff") {
-            self.command("diff.toggle-text", 1);
-        }
         let diff_text = self.kind() == Some("diff-text");
         let (text, view) = self.text_view()?;
         if diff_text {
@@ -990,7 +1004,7 @@ impl Previews {
         if let Some(pane) = self.panes.get_mut(self.active)
             && let Content::Diff(diff) = &mut pane.content
         {
-            diff.deactivate(&mut pane.viewport);
+            diff.deactivate();
         }
         self.focused = false;
         true
@@ -1009,7 +1023,7 @@ impl Previews {
         };
         self.focused = true;
         if let Content::Diff(diff) = &mut pane.content {
-            diff.activate(&mut pane.viewport);
+            diff.activate(&pane.viewport);
         }
         true
     }
@@ -1057,9 +1071,9 @@ impl Previews {
             .checked_sub(body)
             .filter(|&row| row < pane.viewport.height)
             .map(|row| pane.viewport.scroll + row);
-        let (diff_row, switches_to_raw) = match &pane.content {
-            Content::Diff(diff) => diff.hit_row(row),
-            _ => (row, false),
+        let diff_row = match &pane.content {
+            Content::Diff(diff) => diff.hit_row(area, x, row),
+            _ => None,
         };
         if !extend {
             if self.active != index {
@@ -1084,7 +1098,7 @@ impl Previews {
                 }
                 position.is_some()
             }
-            Content::Diff(diff) => diff.select_at(diff_row, position, extend, switches_to_raw),
+            Content::Diff(diff) => diff.select_at(diff_row, position, extend),
             Content::Rows {
                 rows,
                 items: Some(items),
@@ -1122,7 +1136,7 @@ impl Previews {
         });
         self.panes = panes
             .into_iter()
-            .map(|pane| Pane::new(pane, &self.root, &mut old))
+            .map(|pane| Pane::new(pane, &mut old))
             .collect();
         self.dragging = dragged_diff.and_then(|(id, diff)| {
             self.panes
@@ -1247,7 +1261,6 @@ impl Previews {
                         message: String::new(),
                     },
                 },
-                &self.root,
                 &mut Vec::new(),
             ));
         }
@@ -1289,13 +1302,6 @@ impl Previews {
                     return false;
                 };
                 match &mut pane.content {
-                    Content::Diff(diff) if name == "diff.toggle-text" => {
-                        let toggled = diff.toggle_text(&mut pane.viewport);
-                        if toggled {
-                            self.dragging = None;
-                        }
-                        toggled
-                    }
                     Content::Diff(diff) => {
                         let Some(command) = DiffSelectionCommand::parse(name) else {
                             return false;
@@ -1664,6 +1670,7 @@ impl Page {
                     (live_diff.as_mut(), documents.as_deref_mut())
             {
                 preview.area = Some(area);
+                editor.change_layout(Some(previews.diff_layout));
                 editor.render_preview(
                     frame,
                     area,
@@ -1689,8 +1696,11 @@ impl Page {
                         preview.loading.then_some(LoadingScope::View(generation)),
                     )
             });
-            let (mut rows, status) =
-                preview.render(area, focused, wrap, &mut frame.styles, config, loading);
+            if let Content::Diff(diff) = &mut preview.content {
+                let options = config.and_then(|config| config.view_options.get("diff"));
+                diff.set_layout(previews.diff_layout, area, options);
+            }
+            let (mut rows, status) = preview.render(area, focused, wrap, config, loading);
             if let Some((name, context)) = status {
                 rows.push(FrameRow {
                     spans: statuslines.render(status_target, config, name, context, None),

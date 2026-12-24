@@ -208,7 +208,6 @@ struct ViewLocation {
     columns: zess_ui::RowColumns,
     selection: ItemSelection,
     diff_selection: diff::Selection,
-    diff_presentation: diff::Presentation,
     scroll: usize,
     horizontal_scroll: usize,
     scroll_mode: ScrollMode,
@@ -237,7 +236,6 @@ impl ViewLocation {
             columns: zess_ui::RowColumns::default(),
             selection: ItemSelection::default(),
             diff_selection: diff::Selection::default(),
-            diff_presentation: diff::Presentation::Raw,
             scroll: 0,
             horizontal_scroll: 0,
             scroll_mode: ScrollMode::FollowSelection,
@@ -1573,10 +1571,7 @@ impl Session {
         {
             json!({"view_id":self.client_state.focus,"buffer_id":view.location.buffer,"cursors":text.selections(self.client_state.focus)})
         } else if let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] {
-            let range = view
-                .location
-                .diff_selection
-                .rows(diff.index(view.location.diff_presentation));
+            let range = view.location.diff_selection.rows(&diff.index);
             json!({"view_id":self.client_state.focus,"buffer_id":view.location.buffer,"diff_selection":{"row": view.location.diff_selection.row(),"start_row":range.as_ref().map(std::ops::RangeInclusive::start),"end_row":range.as_ref().map(std::ops::RangeInclusive::end)}})
         } else {
             json!({"view_id":self.client_state.focus,"buffer_id":view.location.buffer,"selection":view.location.selection})
@@ -1722,7 +1717,6 @@ impl Session {
         self.ensure_focus_allowed(view)?;
         if self.client_state.focus != view {
             self.cancel_input_context()?;
-            self.blur_diff(self.client_state.focus);
         }
         anyhow::ensure!(
             self.client_state.views.contains_key(&view),
@@ -1748,7 +1742,6 @@ impl Session {
                     kind: zess_protocol::ClientActionKind::Activate { buffer_id: buffer },
                 });
         }
-        self.focus_diff(view);
         self.client_state.views.activate_preview(view);
     }
 
@@ -2043,7 +2036,7 @@ impl Session {
             Buffer::PreviewDiff { diff, .. } => {
                 let mut scopes = smallvec![global, scope("preview"), scope("diff")];
                 let location = &view.location;
-                let index = diff.index(location.diff_presentation);
+                let index = &diff.index;
                 if let Some(zess_git::DiffSource::Changes { side }) = &diff.source
                     && self.preview_source(id).is_some()
                     && self.ensure_diff_ready(id).is_ok()
@@ -2051,9 +2044,7 @@ impl Session {
                         .diff_selection
                         .rows(index)
                         .is_some_and(|mut rows| rows.any(|row| index.rows[row].block.is_some()))
-                    && diff
-                        .selected_patch_rows(location.diff_presentation, &location.diff_selection)
-                        .is_ok()
+                    && diff.selected_patch_rows(&location.diff_selection).is_ok()
                 {
                     scopes.push(scope(match side {
                         zess_git::DiffSide::Unstaged => "git-selection-unstaged",
@@ -2516,12 +2507,9 @@ impl Session {
                 let Buffer::PreviewDiff { diff, .. } = &self.buffers[&view.location.buffer] else {
                     bail!("search requires a diff")
                 };
-                if let Some(row) = diff.search(
-                    view.location.diff_presentation,
-                    &prompt.text,
-                    search.selection.row(),
-                    search.forward,
-                )? {
+                if let Some(row) =
+                    diff.search(&prompt.text, search.selection.row(), search.forward)?
+                {
                     view.location.diff_selection.set_head(Some(row));
                     view.location.scroll_mode = ScrollMode::FollowSelection;
                 }
@@ -2753,12 +2741,7 @@ impl Session {
                     bail!("search requires a diff")
                 };
                 if !prompt.text.is_empty() {
-                    match diff.search(
-                        view.location.diff_presentation,
-                        &prompt.text,
-                        search.selection.row(),
-                        search.forward,
-                    ) {
+                    match diff.search(&prompt.text, search.selection.row(), search.forward) {
                         Ok(Some(row)) => {
                             view.location.diff_selection.set_head(Some(row));
                             view.location.scroll_mode = ScrollMode::FollowSelection;
@@ -3560,7 +3543,6 @@ impl Session {
             self.client_state.views.page_id(target),
             axis,
         );
-        self.blur_diff(self.client_state.focus);
         self.activate_view(target);
         self.dispatch(target, "view_cloned", json!({"source_view":source}))?;
         Ok(())
@@ -3989,18 +3971,9 @@ impl Session {
         &self,
         terminal_blends: zess_ui::TerminalBlends,
     ) -> zess_ui::ThemeStyleContext {
-        let mut external_diff = HashMap::new();
-        for buffer in self.buffers.values() {
-            if let Buffer::PreviewDiff { diff, .. } = buffer
-                && let Some(rendered) = &diff.rendered
-            {
-                external_diff.extend(rendered.styles.clone());
-            }
-        }
         zess_ui::ThemeStyleContext {
             terminal_blends,
             git: self.services.borrow().git_styles(),
-            external_diff,
         }
     }
 }

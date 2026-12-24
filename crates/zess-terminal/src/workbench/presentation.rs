@@ -86,16 +86,13 @@ fn document_title<'a>(
     view.map(|view| view.title.as_str())
         .filter(|s| !s.is_empty())
         .map(|title| Cow::Borrowed(relative_title(title, &state.workspace_root).unwrap_or(title)))
-        .or_else(|| {
-            buffer
-                .and_then(|s| match &s.kind {
-                    BufferKind::Text { path } => path.as_deref(),
-                    _ => None,
-                })
-                .map(|path| {
-                    relative_title(path, &state.workspace_root)
-                        .map_or_else(|| display_absolute_path(path), Cow::Borrowed)
-                })
+        .or_else(|| match &buffer?.kind {
+            BufferKind::Text { path: Some(path) } => Some(
+                relative_title(path, &state.workspace_root)
+                    .map_or_else(|| display_absolute_path(path), Cow::Borrowed),
+            ),
+            BufferKind::Snapshot { title: Some(title) } => Some(Cow::Borrowed(title)),
+            _ => None,
         })
         .unwrap_or(Cow::Borrowed("[scratch]"))
 }

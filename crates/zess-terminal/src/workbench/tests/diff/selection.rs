@@ -477,7 +477,7 @@ fn built_in_diff_yanks_source_text_with_ordinary_selections() {
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file("note.txt", raw, None)]),
+        git_diff(vec![file("note.txt", raw)]),
         true,
     );
 
@@ -520,7 +520,7 @@ fn built_in_diff_yanks_source_text_with_ordinary_selections() {
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file("note.txt", &refreshed, None)]),
+        git_diff(vec![file("note.txt", &refreshed)]),
         false,
     );
     assert_eq!(
@@ -562,7 +562,7 @@ fn clicking_a_change_in_the_source_preview_keeps_its_whole_block_selected() {
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file("note.txt", REPLACEMENT, None)]),
+        git_diff(vec![file("note.txt", REPLACEMENT)]),
         false,
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
@@ -586,7 +586,12 @@ fn clicking_a_change_in_the_source_preview_keeps_its_whole_block_selected() {
         let gutter = assert_diff_gutter(&frame, column, row, role);
         assert_eq!(gutter.style, format!("{role}.gutter"));
         assert_eq!(span_at(&frame, column, row).style, role);
-        assert_eq!(span_at(&frame, frame.width - 2, row).style, role);
+        let end = if role == "diff.deleted" {
+            hit(&frame, "▕│").0 - 1
+        } else {
+            frame.width - 2
+        };
+        assert_eq!(span_at(&frame, end, row).style, role);
     }
     assert!(frame.cursor.is_some());
     assert!(!frame.rows.iter().flat_map(|row| &row.spans).any(|span| {
@@ -610,7 +615,7 @@ fn clicking_a_change_in_the_source_preview_keeps_its_whole_block_selected() {
 #[test]
 fn dragging_diff_rows_selects_a_range_that_survives_refresh() {
     let (mut workbench, state) = browser();
-    let content = |raw| git_diff(vec![file("note.txt", raw, None)]);
+    let content = |raw| git_diff(vec![file("note.txt", raw)]);
     publish(&mut workbench, &state, content(REPLACEMENT), true);
     let frame = workbench.render(&state, 100, 18).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, " after");
@@ -663,7 +668,7 @@ fn clicking_a_scrolled_diff_with_a_range_selects_the_line_under_the_pointer() {
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file("new", &raw, None)]),
+        git_diff(vec![file("new", &raw)]),
         true,
     );
     command(&mut workbench, &state, "diff.range-selection");
@@ -757,216 +762,14 @@ fn clicking_patch_metadata_preserves_the_selected_source_line() {
 }
 
 #[test]
-fn a_mapped_change_selects_the_original_patch_rows_in_block_and_line_modes() {
-    let (mut workbench, state) = browser();
-    let raw = concat!(
-        "diff --git a/note.txt b/note.txt\n",
-        "index 1111111..2222222 100644\n",
-        "--- a/note.txt\n",
-        "+++ b/note.txt\n",
-        "@@ -1,4 +1,4 @@\n",
-        "-old-a1\n-old-a2\n+new-a1\n+new-a2\n context\n-old-b\n+new-b\n",
-    );
-    let rendered = concat!(
-        "\x1b]1717;1;f;;;note.txt\x07note.txt for review\n",
-        "\x1b]1717;1;d;1;1;note.txt\x07\x1b]1717;1;a;1;;note.txt\x07A first\n",
-        "\x1b]1717;1;d;4;4;note.txt\x07\x1b]1717;1;a;4;;note.txt\x07B only\n",
-        "\x1b]1717;1;d;1;2;note.txt\x07\x1b]1717;1;a;2;;note.txt\x07A second\n",
-    );
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![file("note.txt", raw, Some(rendered))]),
-        false,
-    );
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert!(selected(&frame).is_empty());
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "A second");
-    for (next, expected) in [
-        (None, vec!["A first", "A second"]),
-        (Some("diff.move-next"), vec!["B only"]),
-        (Some("diff.move-previous"), vec!["A first", "A second"]),
-    ] {
-        if let Some(next) = next {
-            command(&mut workbench, &state, next);
-        }
-        let frame = workbench.render(&state, 100, 18).unwrap();
-        assert_eq!(selected(&frame), expected);
-        assert!(frame.cursor.is_none());
-    }
-    let request = patch(&mut workbench, &state);
-    assert_eq!(request.target.path, "note.txt");
-    assert_eq!(
-        request.rows,
-        [
-            PatchRow(5)..=PatchRow(5),
-            PatchRow(6)..=PatchRow(6),
-            PatchRow(7)..=PatchRow(7),
-            PatchRow(8)..=PatchRow(8),
-        ]
-    );
-
-    command(&mut workbench, &state, "diff.toggle-selection");
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "A second");
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert_eq!(selected(&frame), ["A second"]);
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(6)..=PatchRow(6), PatchRow(8)..=PatchRow(8)]
-    );
-}
-
-#[test]
-fn clicking_a_scrolled_external_preview_focuses_the_clicked_file() {
-    let (mut workbench, state) = browser();
-    let output = |label| {
-        let mut text = String::new();
-        for row in 0..8 {
-            writeln!(text, "\x1b[31m{label} rendered {row:02}\x1b[0m").unwrap();
-        }
-        text
-    };
-    let first = output("first file");
-    let second = output("second file");
-    let first_raw = REPLACEMENT.replace("note.txt", "first.txt");
-    let second_raw = REPLACEMENT
-        .replace("note.txt", "second.txt")
-        .replace("before", "second before");
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![
-            file("first.txt", &first_raw, Some(&first)),
-            file("second.txt", &second_raw, Some(&second)),
-        ]),
-        false,
-    );
-    let frame = workbench.render(&state, 100, 10).unwrap();
-    let (column, row) = hit(&frame, "first file rendered 00");
-    assert!(frame.rows[usize::from(row)].spans.iter().any(|span| {
-        span.text.contains("first file rendered 00")
-            && frame.styles[&span.style].foreground == Some(StyleColor::Indexed(1))
-    }));
-    for _ in 0..10 {
-        workbench
-            .mouse(
-                &MouseEvent {
-                    kind: MouseKind::ScrollDown,
-                    column,
-                    row,
-                },
-                &state,
-                frame.width,
-                frame.height,
-            )
-            .unwrap();
-    }
-    let frame = workbench.render(&state, 100, 10).unwrap();
-    assert_eq!(workbench.pages.scope(), Some("git"));
-    assert!(selected(&frame).is_empty());
-    mouse(
-        &mut workbench,
-        &state,
-        &frame,
-        MouseKind::Press,
-        "second file rendered 07",
-    );
-    let frame = workbench.render(&state, 100, 10).unwrap();
-    assert_eq!(workbench.pages.scope(), Some("git-diff"));
-    assert!(selected(&frame).iter().any(|row| row == "-second before"));
-    assert!(
-        frame
-            .rows
-            .iter()
-            .flat_map(|row| &row.spans)
-            .all(|span| { !span.text.contains("file rendered") })
-    );
-    assert_eq!(patch(&mut workbench, &state).target.path, "second.txt");
-
-    command(&mut workbench, &state, "diff.toggle-selection");
-    command(&mut workbench, &state, "diff.move-next");
-    command(&mut workbench, &state, "preview.return");
-    let frame = workbench.render(&state, 100, 10).unwrap();
-    hit(&frame, "second file rendered 00");
-    assert!(selected(&frame).is_empty());
-    command(&mut workbench, &state, "preview.focus");
-    let frame = workbench.render(&state, 100, 10).unwrap();
-    assert_eq!(selected(&frame), ["+after  ␛"]);
-    let request = patch(&mut workbench, &state);
-    assert_eq!(request.target.path, "second.txt");
-    assert_eq!(request.rows, [PatchRow(7)..=PatchRow(7)]);
-}
-
-#[test]
-fn mapped_file_headers_preserve_selection_and_source_navigation_uses_the_clicked_file() {
-    let (mut workbench, state) = browser();
-    let make_file = |name: &str| {
-        let path = format!("dir/{name}.txt");
-        let raw = format!(
-            "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"
-        );
-        let rendered = format!(
-            "\x1b]1717;1;d;1;1;{path}\x07{name} old\n\x1b]1717;1;a;1;;{path}\x07{name} new\n"
-        );
-        let mut file = file(&path, &raw, Some(&rendered));
-        file.rendered.as_mut().unwrap().file_header = true;
-        file
-    };
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![make_file("first"), make_file("second")]),
-        false,
-    );
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    hit(&frame, "dir/first.txt");
-    mouse(
-        &mut workbench,
-        &state,
-        &frame,
-        MouseKind::Press,
-        "dir/second.txt",
-    );
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert_eq!(selected(&frame), ["first old", "first new"]);
-    mouse(
-        &mut workbench,
-        &state,
-        &frame,
-        MouseKind::Press,
-        "second new",
-    );
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert_eq!(selected(&frame), ["second old", "second new"]);
-    let request = patch(&mut workbench, &state);
-    assert_eq!(request.target.path, "dir/second.txt");
-    assert_eq!(
-        request.rows,
-        [PatchRow(5)..=PatchRow(5), PatchRow(6)..=PatchRow(6)]
-    );
-    workbench.pages.take_requests();
-    command(&mut workbench, &state, "diff.edit-source");
-    assert!(matches!(
-        workbench.pages.take_requests().as_slice(),
-        [ClientMessage::Resource {
-            request: ResourceRequest::Update {
-                event: ResourceEvent::OpenSource {path, line: 0, fullscreen: true},
-                ..
-            }
-        }] if path == "dir/second.txt"
-    ));
-}
-
-#[test]
 fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
     let (mut workbench, state) = browser();
     let mut registry = Registry::<()>::default();
     for (scope, mode, key, command) in [
-        ("diff", "normal", "/", "diff.search-forward"),
-        ("diff", "normal", "?", "diff.search-backward"),
-        ("diff", "normal", "n", "diff.search-next"),
-        ("diff", "normal", "N", "diff.search-previous"),
+        ("diff-text", "normal", "/", "diff.search-forward"),
+        ("diff-text", "normal", "?", "diff.search-backward"),
+        ("diff-text", "normal", "n", "diff.search-next"),
+        ("diff-text", "normal", "N", "diff.search-previous"),
         ("global", "prompt", "Enter", "prompt.submit"),
         ("global", "prompt", "Esc", "prompt.cancel"),
     ] {
@@ -984,11 +787,7 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file(
-            "note.txt",
-            REPLACEMENT,
-            Some("formatted diff without row metadata\n"),
-        )]),
+        git_diff(vec![file("note.txt", REPLACEMENT)]),
         true,
     );
 
@@ -998,10 +797,15 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
         let line = frame
             .rows
             .iter()
-            .flat_map(|row| &row.spans)
-            .find(|span| span.style == "selection.match")
-            .map(|span| {
-                let line = span.text.trim_end();
+            .find(|row| row.spans.iter().any(|span| span.style == "selection.match"))
+            .map(|row| {
+                let text = row
+                    .spans
+                    .iter()
+                    .filter(|span| span.style == "selection.match")
+                    .map(|span| span.text.as_str())
+                    .collect::<String>();
+                let line = text.trim_end();
                 assert!(selected.iter().any(|selected| selected == line));
                 line.to_owned()
             });
@@ -1015,19 +819,19 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
     }
     assert_eq!(
         match_line(&mut workbench),
-        (Some("+second addition".into()), "search:addition".into())
+        (Some("second addition".into()), "search:addition".into())
     );
     for key in ["Enter", "n"] {
         workbench.key(key, &state, 100).unwrap();
     }
     assert_eq!(
         match_line(&mut workbench),
-        (Some("+third addition".into()), String::new())
+        (Some("third addition".into()), String::new())
     );
     workbench.key("N", &state, 100).unwrap();
     assert_eq!(
         match_line(&mut workbench),
-        (Some("+second addition".into()), String::new())
+        (Some("second addition".into()), String::new())
     );
     assert_eq!(patch(&mut workbench, &state).rows, block);
 
@@ -1037,29 +841,66 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
     assert_eq!(
         match_line(&mut workbench),
         (
-            Some("+third addition".into()),
+            Some("third addition".into()),
             "reverse search:addition".into()
         )
     );
     workbench.key("Esc", &state, 100).unwrap();
     assert_eq!(
         match_line(&mut workbench),
-        (Some("+second addition".into()), String::new())
+        (Some("second addition".into()), String::new())
     );
 }
 
 #[test]
-fn changing_a_mapped_diff_cancels_search_and_retains_the_presearch_selection() {
+fn a_native_change_selects_its_original_patch_rows_in_block_and_line_modes() {
+    let (mut workbench, state) = browser();
+    let raw = concat!(
+        "diff --git a/note.txt b/note.txt\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/note.txt\n",
+        "+++ b/note.txt\n",
+        "@@ -1,4 +1,4 @@\n",
+        "-old-a1\n-old-a2\n+new-a1\n+new-a2\n context\n-old-b\n+new-b\n",
+    );
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", raw)]),
+        false,
+    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "new-a2");
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(selected(&frame), ["old-a1", "new-a1", "old-a2", "new-a2"]);
+    command(&mut workbench, &state, "diff.move-next");
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(selected(&frame), ["old-b", "new-b"]);
+    command(&mut workbench, &state, "diff.move-previous");
+    assert_eq!(
+        patch(&mut workbench, &state).rows,
+        [PatchRow(5)..=PatchRow(8)]
+    );
+
+    command(&mut workbench, &state, "diff.toggle-selection");
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "new-a2");
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(selected(&frame), ["new-a2"]);
+    assert_eq!(
+        patch(&mut workbench, &state).rows,
+        [PatchRow(8)..=PatchRow(8)]
+    );
+}
+
+#[test]
+fn changing_a_native_diff_cancels_search_and_retains_the_presearch_selection() {
     let (mut workbench, state) = browser();
     workbench.set_catalog(zess_plugin::BindingCatalog::default());
-    let compact = concat!(
-        "\x1b]1717;1;d;2;2;note.txt\x07\x1b]1717;1;a;2;;note.txt\x07replacement\n",
-        "\x1b]1717;1;a;3;;note.txt\x07second addition\n",
-        "\x1b]1717;1;a;4;;note.txt\x07third addition\n",
-    );
-    let decorated = format!("{}{compact}", "decoration\n".repeat(16));
-    let preview = |output| git_diff(vec![file("note.txt", REPLACEMENT, Some(output))]);
-    publish(&mut workbench, &state, preview(&decorated), true);
+    let native = REPLACEMENT.replace("+after\t\x1b", "+replacement");
+    let changed = native.replace("+third addition", "+fourth addition");
+    let preview = |raw| git_diff(vec![file("note.txt", raw)]);
+    publish(&mut workbench, &state, preview(&native), true);
     command(&mut workbench, &state, "diff.toggle-selection");
     command(&mut workbench, &state, "diff.goto-last");
     let frame = workbench.render(&state, 100, 12).unwrap();
@@ -1070,63 +911,18 @@ fn changing_a_mapped_diff_cancels_search_and_retains_the_presearch_selection() {
     let frame = workbench.render(&state, 100, 13).unwrap();
     assert_eq!(frame.prompt, "search:replacement");
     assert_eq!(selected(&frame), ["replacement"]);
-    publish(&mut workbench, &state, preview(&decorated), false);
+    publish(&mut workbench, &state, preview(&native), false);
     let frame = workbench.render(&state, 100, 13).unwrap();
     assert!(frame.prompt.contains("replacement"));
     assert_eq!(selected(&frame), ["replacement"]);
 
     workbench.render(&state, 110, 13).unwrap();
-    publish(&mut workbench, &state, preview(compact), false);
+    publish(&mut workbench, &state, preview(&changed), false);
     let frame = workbench.render(&state, 110, 13).unwrap();
     assert!(frame.prompt.is_empty());
-    assert_eq!(selected(&frame), ["third addition"]);
+    assert_eq!(selected(&frame), ["fourth addition"]);
     assert_eq!(
         patch(&mut workbench, &state).rows,
         [PatchRow(9)..=PatchRow(9)]
-    );
-}
-
-#[test]
-fn focusing_a_scrolled_mapped_preview_selects_the_visible_change_block() {
-    let (mut workbench, state) = browser();
-    let raw = concat!(
-        "diff --git a/note.txt b/note.txt\n",
-        "--- a/note.txt\n",
-        "+++ b/note.txt\n",
-        "@@ -1,3 +1,3 @@\n",
-        "-old-a\n+new-a\n context\n-old-b\n+new-b\n",
-    );
-    let rendered = format!(
-        "\x1b]1717;1;d;1;1;note.txt\x07\x1b]1717;1;a;1;;note.txt\x07first change\n{}\x1b]1717;1;d;3;3;note.txt\x07\x1b]1717;1;a;3;;note.txt\x07second change\n",
-        "decoration\n".repeat(20),
-    );
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![file("note.txt", raw, Some(&rendered))]),
-        false,
-    );
-    let frame = workbench.render(&state, 100, 10).unwrap();
-    for _ in 0..10 {
-        mouse(
-            &mut workbench,
-            &state,
-            &frame,
-            MouseKind::ScrollDown,
-            "first change",
-        );
-    }
-    let frame = workbench.render(&state, 100, 10).unwrap();
-    assert_eq!(workbench.pages.scope(), Some("git"));
-    assert!(selected(&frame).is_empty());
-    let position = hit(&frame, "second change");
-
-    command(&mut workbench, &state, "preview.focus");
-    let frame = workbench.render(&state, 100, 10).unwrap();
-    assert_eq!(hit(&frame, "second change"), position);
-    assert_eq!(selected(&frame), ["second change"]);
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(7)..=PatchRow(7), PatchRow(8)..=PatchRow(8)]
     );
 }

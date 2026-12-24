@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde_json::json;
-use zess_git::{DiffRenderOptions, DiffSide, DiffSource};
+use zess_git::{DiffSide, DiffSource};
 use zess_plugin::{
     HostRequest, Navigation, PluginInput, PluginOutput, PreviewContent, PreviewLayout, PreviewPane,
 };
@@ -90,7 +90,6 @@ impl PreviewUpdate<'_> {
             input,
             output,
             view,
-            options,
             event,
             ..
         } = self;
@@ -114,20 +113,7 @@ impl PreviewUpdate<'_> {
             (DiffSide::Staged, "Staged"),
         ]
         .map(|(side, header)| (side, header, view.tree.file_targets(item_id, Some(side))));
-        let [(_, _, unstaged), (_, _, staged)] = &sides;
-        let shared_file_header = matches!(
-            (unstaged.as_slice(), staged.as_slice()),
-            ([unstaged], [staged]) if unstaged == staged
-        );
         let layout = PreviewLayout::Responsive { min_pane_width: 60 };
-        let count = sides
-            .iter()
-            .filter(|(_, _, files)| !files.is_empty())
-            .count();
-        let mut areas = input
-            .preview_area
-            .map_or_else(Default::default, |area| layout.rectangles(area, count))
-            .into_iter();
         let mut panes = Vec::new();
         for (browser, (side, header, files)) in view.diffs.iter_mut().zip(sides) {
             if matches!(view.diff_refresh, DiffRefresh::WaitingForStatus { .. }) {
@@ -156,15 +142,7 @@ impl PreviewUpdate<'_> {
                 request: QueryRequest::DiffFiles {
                     source: DiffSource::Changes { side },
                     files,
-                    render: DiffRenderOptions {
-                        file_header: options.diff_file_header
-                            && (!shared_file_header || side == DiffSide::Unstaged),
-                        width: areas
-                            .next()
-                            .map(|area| area.width)
-                            .filter(|width| *width > 0),
-                        pager: options.diff_pager.clone(),
-                    },
+                    render: None,
                 },
                 path: path.into(),
             });
@@ -246,7 +224,6 @@ impl PreviewUpdate<'_> {
             output,
             view,
             model,
-            options,
             ..
         } = self;
         let Some((id, item)) =
@@ -261,14 +238,7 @@ impl PreviewUpdate<'_> {
                     commit: model.commit.clone(),
                 },
                 files: view.tree.file_targets(id, None),
-                render: DiffRenderOptions {
-                    file_header: options.diff_file_header,
-                    width: input
-                        .preview_area
-                        .map(|area| area.width)
-                        .filter(|width| *width > 0),
-                    pager: options.diff_pager.clone(),
-                },
+                render: None,
             },
             path: path.into(),
         });

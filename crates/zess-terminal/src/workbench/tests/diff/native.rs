@@ -1,0 +1,296 @@
+use super::*;
+
+fn history(file: FileDiff) -> PreviewContent {
+    PreviewContent::GitDiff {
+        diff: GitDiff {
+            source: DiffSource::Commit {
+                commit: "new".into(),
+            },
+            files: vec![file],
+            commit_parent: Some("old".into()),
+        },
+    }
+}
+
+fn source_event(workbench: &Workbench) -> ResourceEvent {
+    workbench
+        .pages
+        .take_requests()
+        .into_iter()
+        .find_map(|message| match message {
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::Update {
+                        event: event @ ResourceEvent::CommitSource { .. },
+                        ..
+                    },
+            } => Some(event),
+            _ => None,
+        })
+        .expect("opening a diff source should issue a resource event")
+}
+
+#[test]
+fn switching_columns_cannot_jump_from_a_deleted_file_to_an_added_file() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let files = vec![
+        file(
+            "a.txt",
+            "diff --git a/a.txt b/a.txt\ndeleted file mode 100644\n--- a/a.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-a-only-line\n",
+        ),
+        file(
+            "b.txt",
+            "diff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+b-only-line\n",
+        ),
+    ];
+    publish(&mut workbench, &state, git_diff(files), true);
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    hit(&frame, "a.txt");
+    hit(&frame, "b.txt");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "a-only-line",
+    );
+    command(&mut workbench, &state, "focus-right");
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    assert_eq!(selected(&frame), ["a-only-line"]);
+    assert_eq!(patch(&mut workbench, &state).target.path, "a.txt");
+}
+
+#[test]
+fn changing_layout_keeps_an_opposite_side_deletion_out_of_the_selection() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let raw = concat!(
+        "diff --git a/note.txt b/note.txt\n",
+        "--- a/note.txt\n+++ b/note.txt\n",
+        "@@ -1,3 +1,4 @@\n",
+        "+new top\n common\n-old only\n retained\n+new bottom\n",
+    );
+    let note = file("note.txt", raw);
+    publish(&mut workbench, &state, git_diff(vec![note.clone()]), true);
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    for (kind, marker) in [
+        (MouseKind::Press, "new top"),
+        (MouseKind::Drag, "new bottom"),
+    ] {
+        mouse(&mut workbench, &state, &frame, kind, marker);
+    }
+    let frame = workbench.render(&state, 48, 16).unwrap();
+    for kind in [MouseKind::Drag, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "new b");
+    }
+    let copied = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(copied.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { text, .. } if text == "new top\ncommon\nretained\nn"
+    )));
+    for width in [48, 160] {
+        if width == 160 {
+            let other = file("before.txt", "@@ -0,0 +1 @@\n+unrelated\n");
+            publish(
+                &mut workbench,
+                &state,
+                git_diff(vec![other, note.clone()]),
+                false,
+            );
+        }
+        workbench.render(&state, width, 16).unwrap();
+        assert_eq!(
+            patch(&mut workbench, &state).rows,
+            [PatchRow(4)..=PatchRow(5), PatchRow(7)..=PatchRow(8)],
+        );
+    }
+}
+
+#[test]
+fn refreshing_a_drag_on_the_right_excludes_a_new_deletion_on_the_left() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let preview = |hunk: &str| {
+        let raw =
+            format!("diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n{hunk}");
+        git_diff(vec![file("note.txt", &raw)])
+    };
+    publish(
+        &mut workbench,
+        &state,
+        preview("@@ -1,2 +1,3 @@\n ctx\n+new\n old\n"),
+        true,
+    );
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    let (column, _) = hit(&frame, "new");
+    for (kind, marker) in [
+        (MouseKind::Press, "ctx"),
+        (MouseKind::Drag, "new"),
+        (MouseKind::Release, "new"),
+    ] {
+        let (_, row) = hit(&frame, marker);
+        workbench
+            .mouse(
+                &MouseEvent { kind, column, row },
+                &state,
+                frame.width,
+                frame.height,
+            )
+            .unwrap();
+    }
+    workbench.render(&state, 150, 16).unwrap();
+    publish(
+        &mut workbench,
+        &state,
+        preview("@@ -1,2 +1,2 @@\n ctx\n-old\n+new\n"),
+        false,
+    );
+    let frame = workbench.render(&state, 150, 16).unwrap();
+    hit(&frame, "old");
+    assert_eq!(
+        patch(&mut workbench, &state).rows,
+        [PatchRow(4)..=PatchRow(4), PatchRow(6)..=PatchRow(6)]
+    );
+}
+
+#[test]
+fn refreshing_another_file_keeps_the_hunk_cursor_on_the_clicked_addition() {
+    let (mut workbench, state) = browser();
+    let note = file("note.txt", "@@ -1 +1 @@\n-before\n+after\n");
+    publish(&mut workbench, &state, git_diff(vec![note.clone()]), true);
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "after");
+    }
+    workbench.render(&state, 150, 16).unwrap();
+    let other = file("other.txt", "@@ -0,0 +1 @@\n+unrelated\n");
+    publish(&mut workbench, &state, git_diff(vec![other, note]), false);
+    command(&mut workbench, &state, "diff.toggle-selection");
+    let frame = workbench.render(&state, 150, 16).unwrap();
+    assert_eq!(selected(&frame), ["after"]);
+}
+
+#[test]
+fn historical_rename_uses_the_old_path_in_its_parent_after_return_and_focus() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let raw = concat!(
+        "diff --git a/old/note.txt b/new/note.txt\n",
+        "similarity index 80%\n",
+        "rename from old/note.txt\n",
+        "rename to new/note.txt\n",
+        "--- a/old/note.txt\n",
+        "+++ b/new/note.txt\n",
+        "@@ -1,3 +1,3 @@\n",
+        " shared line\n",
+        "-before\n",
+        "+after\n",
+        " tail line\n",
+    );
+    let mut renamed = file("new/note.txt", raw);
+    renamed.target.original_path = Some("old/note.txt".into());
+    publish(&mut workbench, &state, history(renamed), true);
+    let frame = workbench.render(&state, 160, 18).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "shared line",
+    );
+    command(&mut workbench, &state, "preview.return");
+    workbench.render(&state, 48, 18).unwrap();
+    command(&mut workbench, &state, "preview.focus");
+    workbench.render(&state, 48, 18).unwrap();
+    assert_eq!(
+        workbench.pages.file_references().unwrap().0.as_deref(),
+        Some("old/note.txt")
+    );
+    for key in ["g", "space"] {
+        workbench.key(key, &state, 48).unwrap();
+    }
+
+    assert!(matches!(
+        source_event(&workbench),
+        ResourceEvent::CommitSource {
+            commit,
+            path,
+            line: 0,
+            fullscreen: true,
+        } if commit == "old" && path == "old/note.txt"
+    ));
+}
+
+#[test]
+fn an_empty_last_line_aligns_with_its_replacement_on_either_side() {
+    for raw in ["@@ -1 +1 @@\n-\n+x\n", "@@ -1 +1 @@\n-x\n+\n"] {
+        let (mut workbench, state) = browser();
+        publish(
+            &mut workbench,
+            &state,
+            history(file("empty.txt", raw)),
+            true,
+        );
+        let frame = workbench.render(&state, 160, 10).unwrap();
+        let (_, row) = hit(&frame, "▕│▏");
+        let numbers = frame.rows[usize::from(row)]
+            .spans
+            .iter()
+            .filter(|span| span.text.trim() == "1")
+            .count();
+        assert_eq!(numbers, 2);
+    }
+}
+
+#[test]
+fn end_of_file_opens_the_last_historical_line_even_with_a_final_newline() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let patch = file("note.txt", "@@ -1 +1 @@\n-before\n+after\n");
+    publish(&mut workbench, &state, history(patch), true);
+    workbench.render(&state, 120, 12).unwrap();
+    command(&mut workbench, &state, "focus-right");
+    for key in ["g", "e", "g", "space"] {
+        workbench.key(key, &state, 120).unwrap();
+    }
+    assert!(matches!(
+        source_event(&workbench),
+        ResourceEvent::CommitSource {commit, path, line: 0, fullscreen: true}
+            if commit == "new" && path == "note.txt"
+    ));
+}
+
+#[test]
+fn clicking_the_left_columns_edge_keeps_the_cursor_on_that_line() {
+    let (mut workbench, state) = browser();
+    text_bindings(&mut workbench);
+    let raw = "@@ -1,2 +1,2 @@\n-abcdefghij\n+x\n context\n";
+    publish(&mut workbench, &state, history(file("note.txt", raw)), true);
+    let frame = workbench.render(&state, 160, 14).unwrap();
+    let (column, second_row) = hit(&frame, "context");
+    let text = frame.rows[usize::from(second_row)]
+        .spans
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<String>();
+    let divider = text
+        .chars()
+        .enumerate()
+        .find(|&(x, c)| c == '│' && x > usize::from(column))
+        .unwrap()
+        .0;
+    workbench
+        .mouse(
+            &MouseEvent {
+                kind: MouseKind::Press,
+                column: u16::try_from(divider - 1).unwrap(),
+                row: second_row,
+            },
+            &state,
+            frame.width,
+            frame.height,
+        )
+        .unwrap();
+    let frame = workbench.render(&state, 160, 14).unwrap();
+    assert_eq!(frame.cursor.unwrap().1, second_row);
+}

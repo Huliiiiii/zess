@@ -964,7 +964,7 @@ impl QueryWorkerGate {
                 path: "a".into(),
                 original_path: None,
             }],
-            render: DiffRenderOptions {
+            render: Some(DiffRenderOptions {
                 pager: Some(zess_git::PagerCommand {
                     program: "sh".into(),
                     args: vec![
@@ -974,7 +974,7 @@ impl QueryWorkerGate {
                     ],
                 }),
                 ..DiffRenderOptions::default()
-            },
+            }),
         };
         // NativeServices has four query workers. Hold all four at real pager
         // processes so refresh/stage can establish a waiting intent deterministically.
@@ -1338,28 +1338,6 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
     assert_eq!(rows[0].prefix[0].text, " ");
     assert_eq!(rows[0].prefix[1].text, " ");
     assert_eq!(rows[0].style, "modified");
-}
-
-#[test]
-fn pager_configuration_rejects_shell_strings_and_invalid_command_objects() {
-    let workspace = Workspace::new();
-    let mut git = workspace.plugin();
-    for pager in [
-        json!("cat -n"),
-        json!({ "args": [] }),
-        json!({ "program": "  ", "args": [] }),
-        json!({ "program": "cat", "args": "-n" }),
-        json!({ "program": "cat", "args": [1] }),
-        json!({ "program": "cat", "args": ["\0"] }),
-    ] {
-        let mut input = input();
-        input.options = json!({ "diff-pager": pager });
-        assert!(
-            git.update(&input).is_err(),
-            "accepted invalid pager: {}",
-            input.options
-        );
-    }
 }
 
 #[test]

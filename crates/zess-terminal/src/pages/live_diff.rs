@@ -24,9 +24,11 @@ use crate::presentation::{CHANGE_GUTTER_WIDTH, ChangedLine, HunkMarker, diff_lin
 use super::presentation::{put_row, put_rows};
 
 mod alignment;
+mod patch;
 mod project;
 mod section_diff;
 mod words;
+pub(super) use patch::PatchProjection;
 pub(crate) use project::{CombinedSection, ProjectHunk, SectionSelection, SectionViewport};
 #[cfg(test)]
 mod tests;
@@ -712,7 +714,6 @@ struct SplitScroll {
 pub(crate) struct Editor {
     pub(crate) pane: DocumentPane,
     pub(super) primary: String,
-    pub(super) fallback: bool,
     target: Option<DiffTarget>,
     source: Source,
     layout: Layout,
@@ -885,7 +886,6 @@ impl Editor {
         Self {
             pane,
             primary,
-            fallback: false,
             target,
             source,
             layout: Layout::default(),
@@ -2105,7 +2105,7 @@ impl Editor {
         let (before, after) = path
             .as_deref()
             .map_or(("Index", worktree), |path| ("", path));
-        if self.target.is_some() && (body.width < 24 || matches!(self.layout, Layout::Unified)) {
+        if matches!(self.layout.at_width(body.width), Layout::Unified) {
             let heading = header(after, body.width);
             self.render_unified(frame, body, focused, documents, heading, loading);
         } else {

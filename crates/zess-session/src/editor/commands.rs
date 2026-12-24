@@ -99,7 +99,6 @@ native_commands!(PreviewCommand, PREVIEW_COMMANDS, {
     DiffSearchPrevious => ("diff.search-previous", "Go to previous diff search match"),
     DiffApplySelection => ("diff.apply-selection", "Stage or unstage lines"),
     DiffEditSource => ("diff.edit-source", "Edit source at this line"),
-    DiffToggleText => ("diff.toggle-text", "Switch between formatted diff and source text"),
     MoveLeft => ("preview.move-left", "Scroll preview left"),
     MoveDown => ("preview.move-down", "Scroll preview down"),
     MoveUp => ("preview.move-up", "Scroll preview up"),
@@ -339,7 +338,6 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             | PreviewCommand::DiffSearchPrevious
             | PreviewCommand::DiffEditSource,
         ) => &["diff", "diff-text", "git-diff-editor"],
-        NativeAction::Preview(PreviewCommand::DiffToggleText) => &["diff-formatted"],
         NativeAction::Preview(_) => &["preview", "data", "text"],
         NativeAction::DiffSelection(DiffSelectionCommand::MoveHunk(_)) => &[
             "git-gutter",
@@ -491,9 +489,6 @@ impl Session {
             PreviewCommand::DiffSearchPrevious => self.search_diff(origin, false)?,
             PreviewCommand::DiffApplySelection => self.apply_diff_selection(origin)?,
             PreviewCommand::DiffEditSource => self.edit_diff_source(origin)?,
-            PreviewCommand::DiffToggleText => {
-                bail!("switching diff presentation requires a terminal preview")
-            }
             PreviewCommand::OpenSource => self.open_preview_source(origin)?,
             PreviewCommand::MoveLeft => self.move_preview(origin, ViewDirection::Left),
             PreviewCommand::MoveRight => self.move_preview(origin, ViewDirection::Right),

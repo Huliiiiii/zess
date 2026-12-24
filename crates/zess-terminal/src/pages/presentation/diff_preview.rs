@@ -1,15 +1,18 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use serde_json::Value;
 use zess_git::{DiffSide, DiffSource, patch::LineKind};
 use zess_plugin::{DiffEdge, DiffSelectionCommand, PreviewArea, PreviewContent, StatusContent};
 use zess_protocol::editor_events::{DiffSelection, EditorSelection};
-use zess_text::diff::{Diff, Presentation, Selection};
-use zess_text::{PreviewViewport, RenderResult, TextBuffer, TextPromptKind};
-use zess_ui::{FrameRow, HalfPageScroll, SELECTION_MATCH_STYLE, ScrollDirection, TextStyle};
+use zess_text::diff::{Diff, Selection};
+use zess_text::{PreviewViewport, RenderResult, TextPromptKind};
+use zess_ui::{FrameRow, HalfPageScroll, SELECTION_MATCH_STYLE, ScrollDirection};
 
-use super::{PREVIEW_VIEW, span};
+use super::{
+    PREVIEW_VIEW,
+    patch::{DiffText, Highlight, PatchHit},
+    span,
+};
 use crate::presentation::{ChangedLine, ChangedLineStyle, DiffRowLayout, HunkMarker};
 
 struct Search {
@@ -31,138 +34,25 @@ impl Search {
     }
 }
 
-pub(super) struct DiffText {
-    pub(super) buffer: TextBuffer,
-    raw_rows: Vec<usize>,
-    patch_selection: Option<(Vec<zess_text::Cursor>, zess_text::TextMode)>,
-}
-
-impl DiffText {
-    fn split(&self) -> anyhow::Result<Self> {
-        let mut buffer = TextBuffer::new(&self.buffer.text());
-        buffer.set_readonly(true);
-        let state = self.buffer.view(PREVIEW_VIEW).workspace_state();
-        buffer.restore_view(
-            PREVIEW_VIEW,
-            &state.ranges,
-            state.primary,
-            &state.mode,
-            state.scroll,
-            state.horizontal_scroll,
-        )?;
-        Ok(Self {
-            buffer,
-            raw_rows: self.raw_rows.clone(),
-            patch_selection: self.patch_selection.clone(),
-        })
-    }
-
-    fn new(diff: &Diff, raw_row: Option<usize>) -> Option<Self> {
-        let mut source = String::new();
-        let mut raw_rows = Vec::new();
-        for raw in 0..diff.index.rows.len() {
-            let Some(line) = diff.source_text(raw) else {
-                continue;
-            };
-            if !raw_rows.is_empty() && !source.ends_with('\n') {
-                source.push('\n');
-            }
-            source.push_str(line);
-            raw_rows.push(raw);
-        }
-        if raw_rows.is_empty() {
-            return None;
-        }
-        let mut text = Self {
-            buffer: TextBuffer::new(&source),
-            raw_rows,
-            patch_selection: None,
-        };
-        text.buffer.set_readonly(true);
-        text.goto_raw(raw_row);
-        Some(text)
-    }
-
-    fn goto_raw(&mut self, raw_row: Option<usize>) {
-        let line = raw_row
-            .and_then(|raw| self.raw_rows.binary_search(&raw).ok())
-            .unwrap_or(0);
-        self.buffer.goto_line(PREVIEW_VIEW, line);
-        self.mark_patch_selection();
-    }
-
-    fn mark_patch_selection(&mut self) {
-        self.patch_selection = Some((
-            self.buffer.selections(PREVIEW_VIEW),
-            self.buffer.view(PREVIEW_VIEW).text_mode(),
-        ));
-    }
-
-    pub(super) fn patch_selected(&self) -> bool {
-        self.patch_selection
-            .as_ref()
-            .is_some_and(|(cursors, mode)| {
-                self.buffer.view(PREVIEW_VIEW).text_mode() == *mode
-                    && self.buffer.selections(PREVIEW_VIEW) == *cursors
-            })
-    }
-
-    pub(super) fn retain_patch_selection(&mut self) {
-        if !self.patch_selected() {
-            self.patch_selection = None;
-        }
-    }
-
-    pub(super) fn raw_row(&self, line: usize) -> Option<usize> {
-        self.raw_rows.get(line).copied()
-    }
-
-    pub(super) fn cursor_raw_row(&self) -> Option<usize> {
-        self.raw_row(self.buffer.view(PREVIEW_VIEW).cursor().0)
-    }
-
-    pub(super) fn patch_selection_for(
-        &self,
-        diff: &Diff,
-        cursor: &zess_text::Cursor,
-    ) -> Option<Selection> {
-        let mut selection = Selection::Line { head: None };
-        let head = self.raw_row(cursor.row)?;
-        let anchor = self.raw_row(cursor.anchor_row)?;
-        selection.select_at(&diff.index, anchor, false);
-        if anchor != head {
-            selection.select_at(&diff.index, head, true);
-        }
-        Some(selection)
-    }
-}
-
 pub(super) struct DiffPreview {
     pub(super) diff: Rc<Diff>,
-    pub(super) presentation: Presentation,
     pub(super) selection: Selection,
     pub(super) follow_selection: bool,
     show_search_match: bool,
     search: Option<Search>,
-    pub(super) text: Option<DiffText>,
+    pub(super) text: Option<Box<DiffText>>,
 }
 
 impl DiffPreview {
     pub(super) fn new(diff: Diff) -> Self {
-        let presentation = if diff.rendered.is_some() {
-            Presentation::Rendered
-        } else {
-            Presentation::Raw
-        };
-        let selection = diff.index(presentation).initial_selection();
-        let text = if presentation == Presentation::Raw && diff.source.is_some() {
+        let selection = diff.index.initial_selection();
+        let text = if diff.source.is_some() {
             DiffText::new(&diff, selection.row())
         } else {
             None
         };
         Self {
             diff: Rc::new(diff),
-            presentation,
             selection,
             follow_selection: true,
             show_search_match: false,
@@ -182,17 +72,20 @@ impl DiffPreview {
     pub(super) fn split(&self) -> anyhow::Result<Self> {
         Ok(Self {
             diff: self.diff.clone(),
-            presentation: self.presentation,
             selection: self.selection.clone(),
             follow_selection: self.follow_selection,
             show_search_match: false,
             search: None,
-            text: self.text.as_ref().map(DiffText::split).transpose()?,
+            text: self
+                .text
+                .as_ref()
+                .map(|text| text.split(&self.diff))
+                .transpose()?,
         })
     }
 
     pub(super) fn initial_scroll(&self) -> usize {
-        if self.presentation == Presentation::Raw && self.text.is_none() {
+        if self.text.is_none() {
             self.diff
                 .index
                 .rows
@@ -218,13 +111,13 @@ impl DiffPreview {
     }
 
     pub(super) fn advance_patch_selection(&mut self, side: zess_git::DiffSide) {
-        let index = self.diff.index(self.presentation);
+        let index = &self.diff.index;
         let forward = side == zess_git::DiffSide::Unstaged;
         let edge = if let Some(text) = &self.text
             && !text.patch_selected()
         {
             let rows = text
-                .buffer
+                .buffer()
                 .selections(PREVIEW_VIEW)
                 .into_iter()
                 .flat_map(|cursor| [cursor.row, cursor.anchor_row])
@@ -255,7 +148,7 @@ impl DiffPreview {
         self.follow_selection = true;
         self.show_search_match = false;
         if let Some(text) = &mut self.text {
-            text.buffer
+            text.buffer_mut()
                 .set_text_mode(PREVIEW_VIEW, zess_text::TextMode::Normal)
                 .expect("read-only previews support normal mode");
             text.goto_raw(self.selection.row());
@@ -263,31 +156,31 @@ impl DiffPreview {
     }
 
     pub(super) fn restore_from(&mut self, previous: &Self, viewport: &PreviewViewport) {
-        self.presentation =
-            if previous.presentation == Presentation::Rendered && self.diff.rendered.is_none() {
-                Presentation::Raw
-            } else {
-                previous.presentation
-            };
         self.selection = previous.patch_selection_at_cursor();
-        self.selection.reconcile(
-            &previous.diff,
-            &self.diff,
-            previous.presentation,
-            self.presentation,
-        );
+        self.selection.reconcile(&previous.diff, &self.diff);
         self.follow_selection = previous.follow_selection;
-        if self.presentation == Presentation::Rendered {
-            self.text = None;
-        } else if let Some(text) = &mut self.text {
-            text.goto_raw(self.selection.row());
-        } else if previous.text.is_some() {
-            self.text = DiffText::new(&self.diff, self.selection.row());
+        if let Some(text) = &mut self.text {
+            if let Some(old) = &previous.text {
+                text.side = old.side;
+                text.layout = old.layout;
+                let explicit =
+                    crate::pages::live_diff::has_explicit_selection(old.buffer(), PREVIEW_VIEW);
+                if (old.patch_selected() && !explicit)
+                    || !text.restore_selection(old, &previous.diff, &self.diff)
+                {
+                    if explicit {
+                        self.selection = Selection::Line { head: None };
+                    }
+                    text.goto_raw(self.selection.row());
+                }
+            } else {
+                text.goto_raw(self.selection.row());
+            }
         }
         if !self.follow_selection
             && let Some(text) = &mut self.text
         {
-            text.buffer.scroll_view(
+            text.buffer_mut().scroll_view(
                 PREVIEW_VIEW,
                 isize::try_from(viewport.horizontal_scroll).unwrap_or(isize::MAX),
                 isize::try_from(viewport.scroll).unwrap_or(isize::MAX),
@@ -300,10 +193,10 @@ impl DiffPreview {
             && !text.patch_selected()
         {
             return EditorSelection::Text {
-                cursors: text.buffer.selections(PREVIEW_VIEW),
+                cursors: text.buffer().selections(PREVIEW_VIEW),
             };
         }
-        let rows = self.selection.rows(self.diff.index(self.presentation));
+        let rows = self.selection.rows(&self.diff.index);
         EditorSelection::Diff {
             diff_selection: DiffSelection {
                 row: self.selection.row(),
@@ -319,14 +212,12 @@ impl DiffPreview {
         } else {
             self.selection
                 .row()
-                .and_then(|i| self.diff.index(self.presentation).rows.get(i))
+                .and_then(|i| self.diff.index.rows.get(i))
         };
         let mode = if let Some(text) = &self.text
             && !text.patch_selected()
         {
-            text.buffer.view(PREVIEW_VIEW).mode()
-        } else if self.presentation == Presentation::Rendered && !self.diff.mapped_rendering() {
-            "browse"
+            text.buffer().view(PREVIEW_VIEW).mode()
         } else {
             match &self.selection {
                 Selection::Block { .. } => "hunk",
@@ -344,110 +235,45 @@ impl DiffPreview {
         )
     }
 
-    pub(super) const fn cancel_search(&mut self, viewport: &mut PreviewViewport) {
+    pub(super) fn cancel_search(&mut self, viewport: &mut PreviewViewport) {
         if let Some(search) = self.search.take() {
             self.selection = search.selection;
             self.follow_selection = search.follow_selection;
             self.show_search_match = search.show_search_match;
+            if let Some(text) = &mut self.text {
+                text.goto_raw(self.selection.row());
+            }
             viewport.scroll = search.scroll;
             viewport.horizontal_scroll = search.horizontal_scroll;
         }
     }
 
-    pub(super) fn toggle_text(&mut self, viewport: &mut PreviewViewport) -> bool {
-        if self.diff.rendered.is_none() {
-            return false;
-        }
-        self.cancel_search(viewport);
-        if self.text.is_some() {
-            self.selection = self.patch_selection_at_cursor();
-            self.text = None;
-            let raw = self.selection.row().unwrap_or(0);
-            self.selection.reconcile(
-                &self.diff,
-                &self.diff,
-                Presentation::Raw,
-                Presentation::Rendered,
-            );
-            viewport.scroll = self.diff.rendered_row_at_raw(raw);
-            self.presentation = Presentation::Rendered;
-        } else {
-            let raw = match self.presentation {
-                Presentation::Raw => self.selection.row(),
-                Presentation::Rendered if self.diff.mapped_rendering() => {
-                    let row = self.selection.row().unwrap_or(viewport.scroll);
-                    self.diff
-                        .raw_row(Presentation::Rendered, row)
-                        .or_else(|| self.diff.raw_selection_at_rendered(row).row())
-                }
-                Presentation::Rendered if self.follow_selection => self.selection.row(),
-                Presentation::Rendered => {
-                    self.diff.raw_selection_at_rendered(viewport.scroll).row()
-                }
-            };
-            let Some(text) = DiffText::new(&self.diff, raw) else {
-                return true;
-            };
-            if self.presentation == Presentation::Rendered {
-                self.selection.reconcile(
-                    &self.diff,
-                    &self.diff,
-                    Presentation::Rendered,
-                    Presentation::Raw,
-                );
-            }
-            self.text = Some(text);
-            self.presentation = Presentation::Raw;
-        }
-        viewport.horizontal_scroll = 0;
-        self.follow_selection = true;
-        self.show_search_match = false;
-        true
-    }
-
-    pub(super) fn activate(&mut self, viewport: &mut PreviewViewport) {
+    pub(super) fn activate(&mut self, viewport: &PreviewViewport) {
         if let Some(text) = &mut self.text {
-            if !self.follow_selection && text.patch_selected() {
-                let first_visible = viewport.scroll.min(text.raw_rows.len() - 1);
-                let last_visible = viewport
-                    .scroll
-                    .saturating_add(viewport.height.saturating_sub(1))
-                    .min(text.raw_rows.len() - 1);
-                self.selection.focus_visible(
-                    &self.diff.index,
-                    text.raw_rows[first_visible]..text.raw_rows[last_visible] + 1,
-                );
-                text.goto_raw(self.selection.row());
+            if !self.follow_selection
+                && text.patch_selected()
+                && let Some(row) = text.visible_target(
+                    &self.diff,
+                    viewport.scroll..viewport.scroll.saturating_add(viewport.height),
+                )
+            {
+                self.selection.focus_visible(&self.diff.index, row..row + 1);
+                text.goto_raw(Some(row));
             }
             self.follow_selection = true;
             return;
         }
-        if self.presentation == Presentation::Rendered && !self.diff.mapped_rendering() {
-            if !self.follow_selection {
-                self.selection = self.diff.raw_selection_at_rendered(viewport.scroll);
-            }
-            self.presentation = Presentation::Raw;
-            viewport.scroll = self.selection.row().unwrap_or(0);
-            viewport.horizontal_scroll = 0;
-        } else if !self.follow_selection {
+        if !self.follow_selection {
             self.selection.focus_visible(
-                self.diff.index(self.presentation),
+                &self.diff.index,
                 viewport.scroll..viewport.scroll.saturating_add(viewport.height.max(1)),
             );
         }
         self.follow_selection = true;
     }
 
-    pub(super) fn deactivate(&mut self, viewport: &mut PreviewViewport) {
+    pub(super) const fn deactivate(&mut self) {
         self.show_search_match = false;
-        if self.text.is_none()
-            && self.presentation == Presentation::Raw
-            && self.diff.rendered.is_some()
-        {
-            viewport.scroll = self.diff.rendered_row_at_raw(viewport.scroll);
-            self.presentation = Presentation::Rendered;
-            viewport.horizontal_scroll = 0;
-        }
     }
 
     pub(super) fn selection_command(
@@ -456,7 +282,7 @@ impl DiffPreview {
         count: usize,
         height: usize,
     ) {
-        let index = self.diff.index(self.presentation);
+        let index = &self.diff.index;
         let mut selection = self.patch_selection_at_cursor();
         match command {
             DiffSelectionCommand::MoveHunk(motion) => {
@@ -496,39 +322,51 @@ impl DiffPreview {
         }
     }
 
-    pub(super) fn hit_row(&self, row: Option<usize>) -> (Option<usize>, bool) {
-        if let Some(text) = &self.text {
-            (row.and_then(|row| text.raw_row(row)), false)
-        } else if self.presentation == Presentation::Rendered && !self.diff.mapped_rendering() {
-            (
-                row.and_then(|row| self.diff.raw_selection_at_rendered(row).row()),
-                true,
-            )
-        } else {
-            (row, false)
+    pub(super) fn hit_row(
+        &self,
+        area: PreviewArea,
+        x: usize,
+        row: Option<usize>,
+    ) -> Option<PatchHit> {
+        let raw = row?;
+        match &self.text {
+            Some(text) => text.hit(area, x, raw),
+            None => Some(PatchHit { raw, side: None }),
         }
     }
 
     pub(super) fn select_at(
         &mut self,
-        row: Option<usize>,
+        hit: Option<PatchHit>,
         position: Option<usize>,
         extend: bool,
-        switches_to_raw: bool,
     ) -> bool {
-        let selected = row.is_some_and(|row| {
-            let index = self.diff.index(self.presentation);
-            if !extend && self.text.is_some() && index.rows[row].kind == Some(LineKind::Context) {
+        let Some(hit) = hit else { return false };
+        if let Some(text) = &mut self.text
+            && !text.focus_hit(hit, extend)
+        {
+            return false;
+        }
+        let row = hit.raw;
+        let selected = {
+            let index = &self.diff.index;
+            if !extend
+                && self.text.is_some()
+                && index
+                    .rows
+                    .get(row)
+                    .is_some_and(|r| r.kind == Some(LineKind::Context))
+            {
                 self.selection = Selection::Line { head: None };
             }
             self.selection.select_at(index, row, extend)
-        });
+        };
         if selected {
-            self.follow_selection = extend || switches_to_raw;
+            self.follow_selection = extend;
             self.show_search_match = false;
             if let Some(text) = &mut self.text {
                 if let Some(position) = position {
-                    text.buffer.select_at(PREVIEW_VIEW, position, extend);
+                    text.buffer_mut().select_at(PREVIEW_VIEW, position, extend);
                     text.mark_patch_selection();
                 } else {
                     text.goto_raw(self.selection.row());
@@ -553,6 +391,23 @@ impl DiffPreview {
         Some(change.with_marker(staged.then_some(HunkMarker::Staged)))
     }
 
+    pub(super) fn set_layout(
+        &mut self,
+        layout: super::Layout,
+        area: PreviewArea,
+        options: Option<&Value>,
+    ) {
+        if let Some(text) = &mut self.text {
+            let (left, right) = area.split_preview();
+            let available = |column: PreviewArea| {
+                DiffRowLayout::new(column.width, options, Some(self.diff.line_number_width))
+                    .with_change_gutter()
+                    .body_width()
+            };
+            text.layout = layout.at_width(available(left) + available(right));
+        }
+    }
+
     pub(super) fn render_text(
         &mut self,
         area: PreviewArea,
@@ -561,34 +416,18 @@ impl DiffPreview {
         options: Option<&Value>,
     ) -> Option<(PreviewArea, RenderResult)> {
         let text = self.text.as_mut()?;
-        let layout = DiffRowLayout::new(area.width, options, Some(self.diff.line_number_width))
-            .with_change_gutter();
-        let body = PreviewArea {
-            x: area.x + layout.body_start(),
-            y: area.y,
-            width: layout.body_width(),
-            height: area.height,
-        };
-        let mut render = text
-            .buffer
-            .render(PREVIEW_VIEW, body.width, body.height, focused);
-        viewport.horizontal_scroll = text.buffer.view(PREVIEW_VIEW).horizontal_scroll();
-        let patch_selected = text.patch_selected();
-        for (i, row) in render.rows.iter_mut().enumerate() {
-            let Some(raw) = text.raw_row(render.scroll + i) else {
-                continue;
-            };
-            let metadata = &self.diff.index.rows[raw];
-            *row = layout.render(
-                std::mem::take(&mut row.spans),
-                "",
-                metadata.new_line.or(metadata.old_line),
-                Self::line_style(&self.diff, metadata.kind),
-                0,
-                focused && patch_selected && self.selection.contains(&self.diff.index, raw),
-            );
-        }
-        Some((body, render))
+        let render = text.render(
+            &self.diff,
+            viewport,
+            focused,
+            Highlight {
+                selection: &self.selection,
+                search_match: self.show_search_match,
+            },
+            self.follow_selection,
+            options,
+        );
+        Some((area, render))
     }
 
     pub(super) fn render(
@@ -597,18 +436,16 @@ impl DiffPreview {
         focused: bool,
         interactive: bool,
         options: Option<&Value>,
-        styles: &mut HashMap<String, TextStyle>,
     ) -> Vec<FrameRow> {
         let width = viewport.width;
         let height = viewport.height;
-        let index = self.diff.index(self.presentation);
+        let index = &self.diff.index;
         let search_match = if focused && self.show_search_match {
             self.selection.row()
         } else {
             None
         };
         if self.follow_selection
-            && (self.presentation == Presentation::Raw || self.diff.mapped_rendering())
             && let Some(range) = self.selection.rows(index)
         {
             viewport.scroll = viewport.scroll.min(*range.start());
@@ -618,54 +455,18 @@ impl DiffPreview {
                     .max(head.saturating_add(1).saturating_sub(height.max(1)));
             }
         }
-        viewport.scroll = viewport.scroll.min(
-            self.diff
-                .display_rows(self.presentation)
-                .saturating_sub(height.max(1)),
-        );
-        let line_numbers = interactive && self.presentation == Presentation::Raw;
+        viewport.scroll = viewport
+            .scroll
+            .min(index.rows.len().saturating_sub(height.max(1)));
         let layout = DiffRowLayout::new(
             width,
             options,
-            line_numbers.then_some(self.diff.line_number_width),
+            interactive.then_some(self.diff.line_number_width),
         );
-        viewport.horizontal_scroll = viewport.horizontal_scroll.min(
-            self.diff
-                .display_width(self.presentation)
-                .saturating_sub(layout.body_width()),
-        );
-        let range = viewport.scroll
-            ..viewport
-                .scroll
-                .saturating_add(height)
-                .min(self.diff.display_rows(self.presentation));
-        if self.presentation == Presentation::Rendered
-            && let Some(rendered) = &self.diff.rendered
-        {
-            styles.extend(rendered.styles.clone());
-            return range
-                .map(|index_row| {
-                    let mut spans = rendered.rows[index_row].spans.clone();
-                    let matched = search_match == Some(index_row);
-                    if matched {
-                        for span in &mut spans {
-                            span.base_style = Some(std::mem::take(&mut span.style));
-                            span.style = SELECTION_MATCH_STYLE.into();
-                        }
-                    }
-                    layout.render(
-                        spans,
-                        if matched { SELECTION_MATCH_STYLE } else { "" },
-                        None,
-                        None,
-                        viewport.horizontal_scroll,
-                        focused
-                            && self.diff.mapped_rendering()
-                            && self.selection.contains(index, index_row),
-                    )
-                })
-                .collect();
-        }
+        viewport.horizontal_scroll = viewport
+            .horizontal_scroll
+            .min(self.diff.width.saturating_sub(layout.body_width()));
+        let range = viewport.scroll..viewport.scroll.saturating_add(height).min(index.rows.len());
         range
             .map(|i| {
                 let metadata = &self.diff.index.rows[i];
@@ -680,9 +481,7 @@ impl DiffPreview {
                 } else {
                     base
                 };
-                let change = if search_match != Some(i)
-                    && matches!(self.diff.source, Some(DiffSource::Changes { .. }))
-                {
+                let change = if search_match != Some(i) && self.diff.source.is_some() {
                     Self::line_style(&self.diff, metadata.kind)
                 } else {
                     None
@@ -723,6 +522,9 @@ impl DiffPreview {
             return Ok(false);
         };
         self.selection.clone_from(&search.selection);
+        if let Some(text) = &mut self.text {
+            text.goto_raw(self.selection.row());
+        }
         viewport.scroll = search.scroll;
         viewport.horizontal_scroll = search.horizontal_scroll;
         self.follow_selection = search.follow_selection;
@@ -730,14 +532,14 @@ impl DiffPreview {
         if pattern.is_empty() {
             return Ok(false);
         }
-        let found = self.diff.search(
-            self.presentation,
-            pattern,
-            self.selection.row(),
-            search.forward,
-        )?;
+        let found = self
+            .diff
+            .search(pattern, self.selection.row(), search.forward)?;
         if let Some(found) = found {
             self.selection.set_head(Some(found));
+            if let Some(text) = &mut self.text {
+                text.goto_raw(self.selection.row());
+            }
             self.follow_selection = true;
             self.show_search_match = true;
         }
@@ -752,11 +554,12 @@ impl DiffPreview {
         if pattern.is_empty() {
             return Ok(false);
         }
-        let found = self
-            .diff
-            .search(self.presentation, pattern, self.selection.row(), forward)?;
+        let found = self.diff.search(pattern, self.selection.row(), forward)?;
         if let Some(found) = found {
             self.selection.set_head(Some(found));
+            if let Some(text) = &mut self.text {
+                text.goto_raw(self.selection.row());
+            }
             self.follow_selection = true;
             self.show_search_match = true;
         }

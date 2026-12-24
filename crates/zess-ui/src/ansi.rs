@@ -12,25 +12,6 @@ mod tests;
 pub struct AnsiText {
     pub rows: Vec<FrameRow>,
     pub styles: HashMap<String, TextStyle>,
-    pub diff_metadata: Vec<Vec<DiffLineMetadata>>,
-    pub invalid_diff_metadata: bool,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum DiffLineKind {
-    Context,
-    Addition,
-    Deletion,
-    File,
-    Hunk,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiffLineMetadata {
-    pub kind: DiffLineKind,
-    pub new_line: Option<usize>,
-    pub old_line: Option<usize>,
-    pub path: String,
 }
 
 impl AnsiText {
@@ -41,10 +22,9 @@ impl AnsiText {
             style: TextStyle::reset(),
             style_key: String::new(),
             text_after_tab: (0, 0),
-            diff_metadata: Vec::new(),
         };
         vte::Parser::new().advance(&mut decoder, text.as_bytes());
-        if !decoder.row.spans.is_empty() || !decoder.diff_metadata.is_empty() {
+        if !decoder.row.spans.is_empty() {
             decoder.finish_row();
         }
         decoder.output
@@ -57,15 +37,11 @@ struct Decoder {
     style: TextStyle,
     style_key: String,
     text_after_tab: (usize, usize),
-    diff_metadata: Vec<DiffLineMetadata>,
 }
 
 impl Decoder {
     fn finish_row(&mut self) {
         self.output.rows.push(std::mem::take(&mut self.row));
-        self.output
-            .diff_metadata
-            .push(std::mem::take(&mut self.diff_metadata));
         self.text_after_tab = (0, 0);
     }
 
@@ -132,73 +108,6 @@ impl Perform for Decoder {
                 self.text_after_tab = (index, self.row.spans[index].text.len());
             }
             _ => {}
-        }
-    }
-
-    fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
-        if params.first() != Some(&b"1717".as_slice()) {
-            return;
-        }
-        if params == [b"1717".as_slice(), b"1".as_slice()] {
-            return;
-        }
-        if params.get(1) == Some(&b"1".as_slice())
-            && params
-                .get(2)
-                .is_some_and(|kind| !matches!(*kind, b"c" | b"a" | b"d" | b"f" | b"h"))
-        {
-            return;
-        }
-        let parse = || {
-            if params.len() < 6 || params[1] != b"1" {
-                return None;
-            }
-            let kind = match params[2] {
-                b"c" => DiffLineKind::Context,
-                b"a" => DiffLineKind::Addition,
-                b"d" => DiffLineKind::Deletion,
-                b"f" => DiffLineKind::File,
-                b"h" => DiffLineKind::Hunk,
-                _ => return None,
-            };
-            let number = |bytes: &[u8]| {
-                if bytes.is_empty() {
-                    Some(None)
-                } else if bytes.iter().all(u8::is_ascii_digit) {
-                    Some(Some(std::str::from_utf8(bytes).ok()?.parse().ok()?))
-                } else {
-                    None
-                }
-            };
-            let new_line = number(params[3])?;
-            let old_line = number(params[4])?;
-            let path = String::from_utf8(params[5..].join(&b';')).ok()?;
-            if path.is_empty()
-                || path.chars().any(char::is_control)
-                || match kind {
-                    DiffLineKind::File => new_line.is_some() || old_line.is_some(),
-                    DiffLineKind::Deletion => {
-                        new_line.is_none() || old_line.is_none_or(|line| line == 0)
-                    }
-                    DiffLineKind::Context | DiffLineKind::Addition => {
-                        new_line.is_none_or(|line| line == 0) || old_line.is_some()
-                    }
-                    DiffLineKind::Hunk => new_line.is_none() || old_line.is_some(),
-                }
-            {
-                return None;
-            }
-            Some(DiffLineMetadata {
-                kind,
-                new_line,
-                old_line,
-                path,
-            })
-        };
-        if let Some(metadata) = parse() {
-            self.diff_metadata.push(metadata);
-        } else {
-            self.output.invalid_diff_metadata = true;
         }
     }
 

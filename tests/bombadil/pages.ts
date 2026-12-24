@@ -42,11 +42,13 @@ function previewRows(state: State): string[][] {
     );
   });
 }
+const previewGutter = /^▏? *[▊┃]? *(\d+)(?: |$)/;
 function previewPaneShows(pane: string | undefined, expected: string): boolean {
   const [number, source] = expected.split(" ");
-  const rendered = pane?.replace(/^▏|▕ *$/g, "").match(/^ *(\d+)(?: (.*))?$/);
-  if (!rendered || rendered[1] !== number) return false;
-  const cells = rendered[2] ?? "";
+  if (pane === undefined) return false;
+  const gutter = pane.match(previewGutter);
+  if (!gutter || gutter[1] !== number) return false;
+  const cells = pane.slice(gutter[0].length).replace(/▕ *$/, "");
   const visible = cells.trimEnd();
   if (source === undefined) return visible === "";
   return (
@@ -88,7 +90,7 @@ const worktreeEndVisible = (state: State) =>
 function worktreeLineHighlighted(state: State, row: number, unselected: number) {
   const screenRow = state.grid.rowText(row);
   const paneStart = screenRow.lastIndexOf("│") + 1;
-  const gutter = screenRow.slice(paneStart).match(/^ *\d+ /)?.[0];
+  const gutter = screenRow.slice(paneStart).match(previewGutter)?.[0];
   if (gutter === undefined) return false;
   const start = paneStart + gutter.length;
   const selected = state.grid.row(row);
@@ -119,6 +121,7 @@ const historicalPreviewLineSelected = (
   selected: { number: number; row: string },
 ) =>
   commitFiles(state) &&
+  previewDividers(state).length >= 2 &&
   diffStatus(state).match(/^NOR\s+(\d+)$/)?.[1] === String(selected.number) &&
   currentPreviewCursorOn(state, selected.row);
 const historicalPreviewRestored = (state: State) =>
@@ -378,10 +381,7 @@ const exploration = explore([
   {
     name: "changes-reopened-for-staging",
     action: text(":git\r"),
-    reached: (state) =>
-      changesListFocused(state) &&
-      indexPreviewLineVisible(state, fixtureLine("BASELINE_ALPHA", 40)) &&
-      currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 40)),
+    reached: (state) => changesListFocused(state) && unstagedLineVisible(state, 1),
   },
   {
     name: "staging-preview-focused",

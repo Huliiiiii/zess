@@ -1228,7 +1228,7 @@ fn a_batch_diff_notification_matches_the_source_and_targets() {
                 path: "first.txt".into(),
                 original_path: None,
             }],
-            render: zess_git::DiffRenderOptions::default(),
+            render: None,
         },
         path: "directory".into(),
     };

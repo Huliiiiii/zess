@@ -1,59 +1,6 @@
 use super::*;
 
 #[test]
-fn each_rendered_row_keeps_all_diff_identities_without_inheriting_them() {
-    let text = AnsiText::parse(concat!(
-        "\x1b]1717;1\x1b\\",
-        "\x1b]1717;1;f;;;dir/a;b\x1b\\\x1b]1717;1;h;1;;dir/a;b\x1b\\header\n",
-        "\x1b]1717;1;d;2;2;dir/a;b\x1b\\\x1b]1717;1;a;2;;dir/a;b\x1b\\change\n",
-        "decoration\n",
-        "\x1b]1717;1;a;2;;dir/a;b\x07continued\n",
-        "\x1b]1717;1;c;3;;dir/a;b\x1b\\\n",
-    ));
-    assert!(!text.invalid_diff_metadata);
-    assert_eq!(text.rows.len(), 5);
-    assert_eq!(
-        text.diff_metadata.iter().map(Vec::len).collect::<Vec<_>>(),
-        [2, 2, 0, 1, 1]
-    );
-    assert_eq!(text.diff_metadata[0][0].kind, DiffLineKind::File);
-    assert_eq!(text.diff_metadata[0][1].kind, DiffLineKind::Hunk);
-    assert_eq!(text.diff_metadata[1][0].kind, DiffLineKind::Deletion);
-    assert_eq!(text.diff_metadata[1][0].old_line, Some(2));
-    assert_eq!(text.diff_metadata[1][1], text.diff_metadata[3][0]);
-    assert_eq!(text.diff_metadata[1][1].path, "dir/a;b");
-    assert!(text.rows[4].spans.is_empty());
-}
-
-#[test]
-fn malformed_diff_metadata_is_reported_without_exposing_terminal_sequences() {
-    for record in [
-        "1;a;;;file",
-        "1;d;2;;file",
-        "1;f;1;;file",
-        "2;a;1;;file",
-        "1;a;1;;",
-    ] {
-        let text = AnsiText::parse(&format!("\x1b]1717;{record}\x1b\\visible\n"));
-        assert!(text.invalid_diff_metadata, "{record}");
-        assert!(text.diff_metadata[0].is_empty());
-        assert_eq!(text.rows[0].spans[0].text, "visible");
-    }
-}
-
-#[test]
-fn unknown_diff_record_types_do_not_invalidate_known_line_identities() {
-    let text = AnsiText::parse(concat!(
-        "\x1b]1717;1;x;future-fields;not-a-number;another-path\x07decoration\n",
-        "\x1b]1717;1;y\x07\x1b]1717;1;a;1;;file\x07new\n",
-    ));
-    assert!(!text.invalid_diff_metadata);
-    assert!(text.diff_metadata[0].is_empty());
-    assert_eq!(text.diff_metadata[1].len(), 1);
-    assert_eq!(text.diff_metadata[1][0].kind, DiffLineKind::Addition);
-}
-
-#[test]
 fn terminal_colors_and_resets_become_independent_span_styles() {
     let text = AnsiText::parse("\x1b[1;31mred\x1b[22;38;2;12;34;56;48;5;200mrgb\x1b[0mplain\n");
     let spans = &text.rows[0].spans;

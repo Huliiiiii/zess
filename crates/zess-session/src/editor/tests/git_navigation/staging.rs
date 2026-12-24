@@ -882,6 +882,7 @@ fn staged_source_navigation_waits_while_the_unstaged_pane_is_loading() {
                 path: path.clone(),
                 content: PreviewContent::GitDiff {
                     diff: zess_git::GitDiff {
+                        commit_parent: None,
                         source: diff.source.clone().unwrap(),
                         files: diff.files.clone(),
                     },

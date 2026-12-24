@@ -556,18 +556,13 @@ fn a_binary_diff_has_no_text_selection_or_source_jump() {
 }
 
 #[test]
-fn switching_a_delta_row_to_source_text_preserves_patch_identity() {
+fn selecting_a_native_diff_row_preserves_patch_identity() {
     let (mut workbench, state) = browser();
     text_bindings(&mut workbench);
-    let rendered = concat!(
-        "\x1b]1717;1;a;2;;note.txt\x07first formatted addition\n",
-        "\x1b]1717;1;a;3;;note.txt\x07second formatted addition\n",
-        "\x1b]1717;1;a;4;;note.txt\x07third formatted addition\n",
-    );
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file("note.txt", REPLACEMENT, Some(rendered))]),
+        git_diff(vec![file("note.txt", REPLACEMENT)]),
         true,
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
@@ -577,15 +572,7 @@ fn switching_a_delta_row_to_source_text_preserves_patch_identity() {
         &state,
         &frame,
         MouseKind::Press,
-        "second formatted addition",
-    );
-    for key in ["space", "t"] {
-        workbench.key(key, &state, 100).unwrap();
-    }
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert_eq!(
-        frame.cursor.map(|(_, row)| row),
-        Some(hit(&frame, "second").1)
+        "second addition",
     );
     for key in ["m", "i", "w", "y"] {
         workbench.key(key, &state, 100).unwrap();
@@ -597,12 +584,6 @@ fn switching_a_delta_row_to_source_text_preserves_patch_identity() {
         patch(&mut workbench, &state).rows,
         [PatchRow(8)..=PatchRow(8)]
     );
-
-    for key in ["space", "t"] {
-        workbench.key(key, &state, 100).unwrap();
-    }
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert_eq!(selected(&frame), ["second formatted addition"]);
 }
 
 #[test]

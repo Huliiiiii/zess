@@ -43,7 +43,7 @@ pub enum QueryRequest {
     DiffFiles {
         source: DiffSource,
         files: Vec<DiffTarget>,
-        render: zess_git::DiffRenderOptions,
+        render: Option<zess_git::DiffRenderOptions>,
     },
     Log {},
     CommitFiles {

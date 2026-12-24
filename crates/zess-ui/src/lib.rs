@@ -8,7 +8,7 @@ pub use style::{
 };
 
 mod ansi;
-pub use ansi::{AnsiText, DiffLineKind, DiffLineMetadata};
+pub use ansi::AnsiText;
 
 mod item_jump;
 pub use item_jump::{ItemJump, JumpInput};

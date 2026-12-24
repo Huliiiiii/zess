@@ -147,6 +147,82 @@ fn diff_files_keep_requested_order_and_include_untracked_contents() {
 }
 
 #[test]
+fn native_diff_files_bypass_configured_external_renderers() {
+    use zess_git::{DiffSide, DiffSource, DiffTarget};
+
+    let fixture = Fixture::new();
+    git(&fixture.0, &["init", "--quiet"]);
+    fs::write(fixture.0.join("note.txt"), "old\n").unwrap();
+    git(&fixture.0, &["add", "."]);
+    git(&fixture.0, &["commit", "--quiet", "-m", "baseline"]);
+    fs::write(fixture.0.join("note.txt"), "new\n").unwrap();
+    fs::write(
+        fixture.0.join("renderer.sh"),
+        "touch external-started\nprintf 'external\\n'\n",
+    )
+    .unwrap();
+    git(&fixture.0, &["config", "diff.external", "sh ./renderer.sh"]);
+
+    let mut services = fixture.services();
+    let mut task = services
+        .start_query(super::QueryRequest::DiffFiles {
+            source: DiffSource::Changes {
+                side: DiffSide::Unstaged,
+            },
+            files: vec![DiffTarget {
+                path: "note.txt".into(),
+                original_path: None,
+            }],
+            render: None,
+        })
+        .unwrap();
+    let super::QueryResult::GitDiff { diff } = ready_query(&mut services, &mut task) else {
+        panic!("native diff-files query should return a Git diff");
+    };
+
+    assert!(diff.commit_parent.is_none());
+    assert!(diff.files[0].rendered.is_none());
+    assert!(diff.files[0].raw.contains("-old\n+new\n"));
+    assert!(!fixture.0.join("external-started").exists());
+}
+
+#[test]
+fn native_commit_diff_files_return_the_first_parent_used_by_the_patch() {
+    use zess_git::{DiffSource, DiffTarget};
+
+    let fixture = Fixture::new();
+    git(&fixture.0, &["init", "--quiet"]);
+    fs::write(fixture.0.join("note.txt"), "old\n").unwrap();
+    git(&fixture.0, &["add", "."]);
+    git(&fixture.0, &["commit", "--quiet", "-m", "baseline"]);
+    fs::write(fixture.0.join("note.txt"), "new\n").unwrap();
+    git(&fixture.0, &["add", "."]);
+    git(&fixture.0, &["commit", "--quiet", "-m", "change"]);
+    let mut services = fixture.services();
+    let log = services.call("git.log", &json!({}));
+    let commit = log["commits"][0]["oid"].as_str().unwrap();
+    let parent = log["commits"][1]["oid"].as_str().unwrap();
+    let mut task = services
+        .start_query(super::QueryRequest::DiffFiles {
+            source: DiffSource::Commit {
+                commit: commit.into(),
+            },
+            files: vec![DiffTarget {
+                path: "note.txt".into(),
+                original_path: None,
+            }],
+            render: None,
+        })
+        .unwrap();
+    let super::QueryResult::GitDiff { diff } = ready_query(&mut services, &mut task) else {
+        panic!("native commit diff-files query should return a Git diff");
+    };
+
+    assert_eq!(diff.commit_parent.as_deref(), Some(parent));
+    assert!(diff.files[0].raw.contains("-old\n+new\n"));
+}
+
+#[test]
 fn changing_diff_attributes_refreshes_the_configured_rendering() {
     let fixture = Fixture::new();
     git(&fixture.0, &["init", "--quiet"]);
@@ -226,6 +302,7 @@ fn commit_diff_files_preserve_rename_targets_without_filesystem_watches() {
     let handle = start(&mut services, "git.diff-files", &request);
     let result = ready(&mut services, handle);
     assert_eq!(result["diff"]["source"], source);
+    assert!(result["diff"].get("commit_parent").is_none());
     let diffs = result["diff"]["files"].as_array().unwrap();
     assert_eq!(diffs.len(), 2);
     assert_eq!(diffs[0]["target"], files[0]);

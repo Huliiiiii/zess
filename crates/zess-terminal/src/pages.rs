@@ -234,9 +234,10 @@ impl Page {
     }
 
     fn live_diff_visible(&self) -> bool {
-        self.live_diff.as_ref().is_some_and(|editor| {
-            !editor.fallback && self.position.selection.primary.as_ref() == Some(&editor.primary)
-        }) && self.previews.has_live_diff_slot()
+        self.live_diff
+            .as_ref()
+            .is_some_and(|editor| self.position.selection.primary.as_ref() == Some(&editor.primary))
+            && self.previews.has_live_diff_slot()
             && !self.previews.retains_stale_content()
     }
 
@@ -401,7 +402,7 @@ impl Page {
         position.map_mode(|mode| self.transport.identities.mode_name(mode).to_string())
     }
 
-    fn restore(position: PagePosition, workspace: &str, transport: &Rc<PageTransport>) -> Self {
+    fn restore(position: PagePosition, transport: &Rc<PageTransport>) -> Self {
         let mut page = Self::new(
             position.page_id,
             position.source.clone(),
@@ -410,7 +411,7 @@ impl Page {
         );
         page.position = position.map_mode(|name| transport.identities.intern_mode(&name));
         page.restore_project_symbols();
-        page.previews.set_root(workspace);
+
         page
     }
 }
@@ -558,7 +559,7 @@ impl Pages {
         {
             return false;
         }
-        let Some((path, line, external)) = page.previews.live_diff_candidate() else {
+        let Some((path, line)) = page.previews.live_diff_candidate() else {
             return false;
         };
         let path = path.to_owned();
@@ -578,14 +579,11 @@ impl Pages {
                 && Some(&editor.primary) == page.position.selection.primary.as_ref()
                 && !editor.awaiting_baseline
             {
-                editor.fallback = false;
                 if page.previews.focused_slot() != before.as_deref() {
                     self.focus_changed();
                 }
                 return true;
             }
-        } else if external && !page.live_diff_visible() {
-            return false;
         }
         let identity = (
             path,
@@ -702,10 +700,30 @@ impl Pages {
         self.stack.last()?.live_diff.as_ref()
     }
 
-    pub(crate) fn can_toggle_diff_text(&self) -> bool {
+    pub(crate) fn has_git_preview(&self) -> bool {
         self.stack
             .last()
-            .is_some_and(|page| page.previews.can_toggle_diff_text())
+            .is_some_and(|page| page.previews.has_git_diff())
+    }
+
+    pub(crate) fn change_git_preview_layout(&mut self, layout: Option<live_diff::Layout>) -> bool {
+        let Some(page) = self
+            .stack
+            .last_mut()
+            .filter(|page| page.previews.has_git_diff())
+        else {
+            return false;
+        };
+        page.previews.diff_layout.set_or_toggle(layout);
+        true
+    }
+
+    pub(crate) fn focus_preview_side(&mut self, side: live_diff::SectionSource) -> bool {
+        self.live_document().is_none()
+            && self
+                .stack
+                .last_mut()
+                .is_some_and(|page| page.previews.focus_diff_side(side))
     }
 
     pub(crate) fn preview_patch_scope(&self) -> Option<&'static str> {
@@ -755,14 +773,6 @@ impl Pages {
             "git.diff.restore-hunk" => editor.restore_hunk(documents)?,
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
                 editor.move_hunk(motion, documents)?;
-            }
-            "diff.toggle-text"
-                if page
-                    .previews
-                    .live_diff_candidate()
-                    .is_some_and(|(_, _, external)| external) =>
-            {
-                editor.fallback = true;
             }
             "preview.open-source" => {
                 let path = editor.primary.strip_prefix("file:").unwrap().to_owned();
@@ -1049,7 +1059,6 @@ impl Pages {
             page.invalidate_workspace_search();
             page.visible_preview = None;
             page.visible_rows = None;
-            page.previews.set_root(&self.workspace);
         }
     }
 
@@ -1319,14 +1328,10 @@ impl Pages {
                 scope_id("preview"),
             ]),
             "diff" | "diff-text" => {
-                let formatted = self.can_toggle_diff_text();
-                if kind == "diff-text" || formatted {
+                if kind == "diff-text" {
                     scopes.push(scope_id("text"));
                 }
                 scopes.push(scope_id("preview"));
-                if formatted {
-                    scopes.push(scope_id("diff-formatted"));
-                }
                 if kind == "diff-text" && scope != kind {
                     scopes.push(scope_id(scope));
                 }
@@ -1437,7 +1442,7 @@ impl Pages {
 
     fn restore_page(&mut self, mut position: PagePosition) -> Page {
         self.restore_child_tabs(std::mem::take(&mut position.inactive_tabs));
-        Page::restore(position, &self.workspace, &self.transport)
+        Page::restore(position, &self.transport)
     }
 
     fn restore_child_tabs(&mut self, tabs: Vec<PageTabPosition>) {
@@ -1605,8 +1610,7 @@ impl Pages {
         }) {
             let mut position = self.clone_stack_position(&page.snapshot());
             position.source_buffer = source_buffer;
-            self.stack
-                .push(Page::restore(position, &self.workspace, &self.transport));
+            self.stack.push(Page::restore(position, &self.transport));
             self.subscribe();
             return;
         }
@@ -1625,7 +1629,7 @@ impl Pages {
         };
         page.activated_at = self.transport.subscription.get() + 1;
         page.position.source_buffer = source_buffer;
-        page.previews.set_root(&self.workspace);
+
         self.stack.push(page);
         self.subscribe();
     }
@@ -2054,18 +2058,6 @@ impl Pages {
 
     fn preview_command(&mut self, name: &str, count: usize) -> bool {
         if name == "diff.edit-source" && self.request_live_diff(true) {
-            return true;
-        }
-        if name == "diff.toggle-text"
-            && self.stack.last().is_some_and(|page| {
-                page.previews.focused_slot() == Some(DiffSide::Unstaged.as_str())
-                    && page
-                        .live_diff
-                        .as_ref()
-                        .is_some_and(|editor| editor.fallback)
-            })
-            && self.request_live_diff(true)
-        {
             return true;
         }
         let Some(page) = self.stack.last_mut().filter(|page| page.ready()) else {

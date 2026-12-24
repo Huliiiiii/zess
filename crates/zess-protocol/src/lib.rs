@@ -290,11 +290,20 @@ pub const GOTO_DEFINITION_COMMAND: &str = "goto-definition";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BufferKind {
-    Text { path: Option<String> },
-    Data { name: String },
-    Snapshot,
+    Text {
+        path: Option<String>,
+    },
+    Data {
+        name: String,
+    },
+    Snapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     Preview,
-    Items { name: String },
+    Items {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

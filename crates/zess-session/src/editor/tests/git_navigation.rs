@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use super::*;
 use zess_protocol::resource::{PageId, PageInput, PageSource, ResourceRequest};
 
-mod diff_rendering;
 mod file_actions;
 mod file_mutations;
 mod grid;

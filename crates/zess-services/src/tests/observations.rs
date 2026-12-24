@@ -756,7 +756,7 @@ fn diff_files_observations_distinguish_source_order_and_rename_identity() {
     git(&fixture.0, &["init", "--quiet"]);
     let mut services = fixture.services();
     let request = QueryRequest::DiffFiles {
-        render: zess_git::DiffRenderOptions::default(),
+        render: Some(zess_git::DiffRenderOptions::default()),
         source: DiffSource::Changes {
             side: DiffSide::Unstaged,
         },
@@ -785,26 +785,26 @@ fn diff_files_observations_distinguish_source_order_and_rename_identity() {
     renamed[0].original_path = Some("old.txt".into());
     for request in [
         QueryRequest::DiffFiles {
-            render: zess_git::DiffRenderOptions::default(),
+            render: Some(zess_git::DiffRenderOptions::default()),
             source: DiffSource::Changes {
                 side: DiffSide::Staged,
             },
             files: files.clone(),
         },
         QueryRequest::DiffFiles {
-            render: zess_git::DiffRenderOptions::default(),
+            render: Some(zess_git::DiffRenderOptions::default()),
             source: DiffSource::Commit {
                 commit: "a".repeat(40),
             },
             files,
         },
         QueryRequest::DiffFiles {
-            render: zess_git::DiffRenderOptions::default(),
+            render: Some(zess_git::DiffRenderOptions::default()),
             source: source.clone(),
             files: reversed,
         },
         QueryRequest::DiffFiles {
-            render: zess_git::DiffRenderOptions::default(),
+            render: Some(zess_git::DiffRenderOptions::default()),
             source,
             files: renamed,
         },
@@ -829,17 +829,17 @@ fn diff_file_observations_share_filesystem_watches_across_display_widths() {
             path: "note.txt".into(),
             original_path: None,
         }],
-        render: zess_git::DiffRenderOptions {
+        render: Some(zess_git::DiffRenderOptions {
             file_header: false,
             width: Some(44),
             pager: None,
-        },
+        }),
     };
     let original = services.acquire_query(&request).unwrap();
     let QueryRequest::DiffFiles { render, .. } = &mut request else {
         unreachable!();
     };
-    render.width = Some(120);
+    render.as_mut().unwrap().width = Some(120);
     assert!(Arc::ptr_eq(
         &original,
         &services.acquire_query(&request).unwrap()

@@ -1173,7 +1173,7 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
     publish_file(
         &mut workbench,
         &state,
-        git_diff(vec![file("note.txt", raw, None)]),
+        git_diff(vec![file("note.txt", raw)]),
         false,
         "file:note.txt",
     );
@@ -1251,7 +1251,7 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
     assert_eq!(workbench.pages.subscription(), Some(*subscription_id));
     assert!(workbench.workspace_view(&state).page_document.is_none());
     let layout = workbench.pages.identities().intern_scope("git-diff-layout");
-    assert!(!workbench.key_context(&state).scopes.contains(&layout));
+    assert!(workbench.key_context(&state).scopes.contains(&layout));
     for key in ["i", "X", "Esc", "space", "a", "i", "Y"] {
         assert!(workbench.key(key, &state, 100).unwrap().is_empty());
     }
@@ -1349,29 +1349,29 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
 }
 
 #[test]
-fn selecting_text_in_a_formatted_preview_stages_only_the_selected_lines() {
+fn selecting_a_native_preview_line_stages_only_that_patch_row() {
     let (mut workbench, state) = browser();
     text_bindings(&mut workbench);
-    let rendered = concat!(
-        "\x1b]1717;1;a;2;;note.txt\x07first formatted addition\n",
-        "\x1b]1717;1;a;3;;note.txt\x07second formatted addition\n",
-        "\x1b]1717;1;a;4;;note.txt\x07third formatted addition\n",
-    );
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file("note.txt", REPLACEMENT, Some(rendered))]),
+        git_diff(vec![file("note.txt", REPLACEMENT)]),
         true,
     );
-    for key in ["v", "j", "space", "g"] {
-        workbench.key(key, &state, 100).unwrap();
-    }
-    assert_eq!(workbench.pages.mode(), Some(zess_plugin::ModeId::SELECT));
-    let effects = workbench.key("a", &state, 100).unwrap();
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "second addition",
+    );
+    command(&mut workbench, &state, "diff.toggle-selection");
+    let effects = command(&mut workbench, &state, "diff.apply-selection");
     assert!(matches!(
         effects.as_slice(),
         [Effect::Command(CommandAction::ApplyPagePatch { request, .. })]
-            if request.rows == [PatchRow(7)..=PatchRow(8)]
+            if request.rows == [PatchRow(8)..=PatchRow(8)]
     ));
 }
 
@@ -1382,13 +1382,13 @@ fn staging_at_the_preview_cursor_requires_a_change_and_includes_its_whole_hunk()
     publish(
         &mut workbench,
         &state,
-        git_diff(vec![file("note.txt", REPLACEMENT, None)]),
+        git_diff(vec![file("note.txt", REPLACEMENT)]),
         true,
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "context");
     assert_eq!(workbench.pages.preview_patch_scope(), None);
-    for key in ["j", "j", "space", "g"] {
+    for key in ["j", "space", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }
     let effects = workbench.key("a", &state, 100).unwrap();
@@ -1413,10 +1413,11 @@ fn unstaging_a_preview_selection_moves_to_the_previous_hunk_after_success() {
         &state,
         PreviewContent::GitDiff {
             diff: GitDiff {
+                commit_parent: None,
                 source: DiffSource::Changes {
                     side: DiffSide::Staged,
                 },
-                files: vec![file("note.txt", raw, None)],
+                files: vec![file("note.txt", raw)],
             },
         },
         true,
@@ -1533,40 +1534,6 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
         if *subscription_id == subscription && path == "deleted.txt" && *index == baseline.index)
     );
     assert_eq!(workbench.documents.text(8).unwrap().text(), "");
-}
-
-#[test]
-fn a_mapped_range_with_an_unresolved_row_cannot_be_staged() {
-    let (mut workbench, state) = browser();
-    let rendered = concat!(
-        "\x1b]1717;1;d;2;2;note.txt\x07\x1b]1717;1;a;2;;note.txt\x07replacement\n",
-        "\x1b]1717;1;a;99;;note.txt\x07unresolved\n",
-        "\x1b]1717;1;a;3;;note.txt\x07second addition\n",
-    );
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![file("note.txt", REPLACEMENT, Some(rendered))]),
-        true,
-    );
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    command(&mut workbench, &state, "diff.toggle-selection");
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(6)..=PatchRow(6), PatchRow(7)..=PatchRow(7)]
-    );
-    for (kind, marker) in [
-        (MouseKind::Press, "replacement"),
-        (MouseKind::Drag, "second addition"),
-        (MouseKind::Release, "second addition"),
-    ] {
-        mouse(&mut workbench, &state, &frame, kind, marker);
-    }
-    let effects = command(&mut workbench, &state, "diff.apply-selection");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::Error(error)] if error.message == "selected row has no reliable original patch mapping"
-    ));
 }
 
 #[test]

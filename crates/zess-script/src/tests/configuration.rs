@@ -22,18 +22,8 @@ configure
     preview-debounce-ms 0
   ,kinds
     stats-alignment : string-append "con" "secutive"
-    diff-file-header #t
-    diff-pager
-      options
-        program "delta"
-    diff-pager
-      options
-        args : array "--paging=never" "--file-style=omit"
   git
     gutter #f
-    diff-pager
-      options
-        args : array "--paging=always"
   git-sidebar
     statusline ""
 "#,
@@ -48,16 +38,12 @@ configure
         runtime.view_options("git"),
         serde_json::json!({
             "sidebar-side": "left", "split-direction": "right",
-            "stats-alignment": "consecutive", "diff-file-header": true, "gutter": false,
-            "diff-pager": {"program": "delta", "args": ["--paging=always"]}
+            "stats-alignment": "consecutive", "gutter": false
         })
     );
     assert_eq!(
         runtime.view_options("git-commit-files"),
-        serde_json::json!({
-            "stats-alignment": "consecutive", "diff-file-header": true,
-            "diff-pager": {"program": "delta", "args": ["--paging=never", "--file-style=omit"]}
-        })
+        serde_json::json!({"stats-alignment": "consecutive"})
     );
     assert_eq!(
         runtime.view_options("git-sidebar"),

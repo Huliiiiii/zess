@@ -1,9 +1,8 @@
-use std::{collections::HashMap, fmt::Write as _, path::PathBuf};
+use std::{collections::HashMap, fmt::Write as _};
 
 use unicode_width::UnicodeWidthStr;
 use zess_git::{
-    DiffSide, DiffSource, DiffTarget, FileDiff, GitDiff, IndexSnapshot, RenderedDiff,
-    patch::PatchRow,
+    DiffSide, DiffSource, DiffTarget, FileDiff, GitDiff, IndexSnapshot, patch::PatchRow,
 };
 use zess_plugin::{
     CommandImplementation, HunkMotion, ItemSelection, PluginOutput, PluginRegistrar,
@@ -25,6 +24,7 @@ mod bindings;
 mod folding;
 mod layout;
 mod lifecycle;
+mod native;
 mod navigation;
 mod pending;
 mod preview;
@@ -67,18 +67,14 @@ fn browser() -> (Workbench, SessionSnapshot) {
     (workbench, state)
 }
 
-fn file(path: &str, raw: &str, rendered: Option<&str>) -> FileDiff {
+fn file(path: &str, raw: &str) -> FileDiff {
     FileDiff {
         target: DiffTarget {
             path: path.into(),
             original_path: None,
         },
         raw: raw.into(),
-        rendered: rendered.map(|text| RenderedDiff {
-            file_header: false,
-            text: text.into(),
-            repository_root: PathBuf::new(),
-        }),
+        rendered: None,
     }
 }
 
@@ -180,6 +176,7 @@ fn publish_file(
 fn git_diff(files: Vec<FileDiff>) -> PreviewContent {
     PreviewContent::GitDiff {
         diff: GitDiff {
+            commit_parent: None,
             source: DiffSource::Changes {
                 side: DiffSide::Unstaged,
             },
@@ -533,13 +530,14 @@ fn text_bindings(workbench: &mut Workbench) {
             ("text", &["Up"][..], "move-up"),
             ("text", &["Down"][..], "move-down"),
             ("text", &["v"][..], "select-mode"),
+            ("text", &["g", "e"][..], "goto-file-end"),
+            ("diff-text", &["g", "space"][..], "diff.edit-source"),
             ("text", &["m", "i"][..], "textobject-inside"),
             ("text", &["y"][..], "yank"),
             ("text", &["space", "y"][..], "yank-to-clipboard"),
             ("text", &["ctrl-y", "s"][..], "copy-symbol-name"),
             ("text", &["ctrl-y", "p"][..], "copy-relative-path"),
             ("text", &["ctrl-y", "l"][..], "copy-location"),
-            ("diff-formatted", &["space", "t"][..], "diff.toggle-text"),
             (
                 "git-diff-editor",
                 &["g", "space"][..],

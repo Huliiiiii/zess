@@ -11,7 +11,6 @@ register-key-scope "data" "Items"
 register-key-scope "filter-list" "List filtering"
 register-key-scope "diff" "Diff"
 register-key-scope "diff-text" "Diff text"
-register-key-scope "diff-formatted" "Externally formatted diff"
 register-key-scope "preview" "Preview"
 register-key-scope "preview-source" "Preview source"
 register-key-scope "preview-rows" "Preview rows"
@@ -238,8 +237,6 @@ configure
     "r" "session.manager.restart"
     "Home" "data.goto-first"
     "End" "data.goto-last"
-  keys diff-formatted (normal select)
-    ("space" "t") "diff.toggle-text"
   keys diff-text (normal select)
     ("g" "space") "diff.edit-source"
   keys preview-source (normal select)

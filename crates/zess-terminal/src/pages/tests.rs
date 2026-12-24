@@ -1606,6 +1606,7 @@ fn git_preview(id: u64, revision: Option<u64>) -> ResourceUpdate {
             key_scope: None,
             content: PreviewContent::GitDiff {
                 diff: GitDiff {
+                    commit_parent: None,
                     source: DiffSource::Changes {
                         side: DiffSide::Unstaged,
                     },

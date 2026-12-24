@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use zess_git::{DiffSide, DiffSource, patch::RawPatch};
-use zess_text::diff::{Presentation, Selection};
+use zess_text::diff::Selection;
 
 use super::diff_preview::DiffPreview;
 
@@ -37,19 +37,13 @@ impl Previews {
         }
         let pane = self.current().ok()?;
         let (path, buffer) = match &pane.content {
-            Content::Text { buffer, .. } => (pane.path.as_str(), buffer),
+            Content::Text { buffer, .. } => (pane.path.as_str(), buffer.as_ref()),
             Content::Diff(preview) => {
                 let text = preview.text.as_ref()?;
-                let path = text.cursor_raw_row().and_then(|row| {
-                    let target = &preview.diff.file_at(row)?.target;
-                    let metadata = &preview.diff.index.rows[row];
-                    if metadata.new_line.is_none() && metadata.old_line.is_some() {
-                        Some(target.original_path.as_deref().unwrap_or(&target.path))
-                    } else {
-                        Some(target.path.as_str())
-                    }
-                });
-                (path.unwrap_or(&pane.path), &text.buffer)
+                let path = text
+                    .cursor_raw_row()
+                    .and_then(|row| preview.diff.source_path(row, Some(text.side)));
+                (path.unwrap_or(&pane.path), text.buffer())
             }
             Content::Rows { .. } => return None,
         };
@@ -97,15 +91,16 @@ impl Previews {
         let DiffSource::Changes { side } = preview.diff.source.as_ref()? else {
             return None;
         };
-        let index = preview.diff.index(preview.presentation);
+        let index = &preview.diff.index;
         let selected = if let Some(text) = &preview.text
             && !text.patch_selected()
         {
             let mut target = None;
             let mut changed = false;
-            for cursor in text.buffer.selections(super::PREVIEW_VIEW) {
-                let start = text.raw_row(cursor.row.min(cursor.anchor_row))?;
-                let end = text.raw_row(cursor.row.max(cursor.anchor_row))?;
+            for cursor in text.buffer().selections(super::PREVIEW_VIEW) {
+                let rows = text.selected_rows(&cursor)?;
+                let start = *rows.first()?;
+                let end = *rows.last()?;
                 let first = &preview.diff.file_at(start)?.target;
                 if target.is_some_and(|target| target != first)
                     || &preview.diff.file_at(end)?.target != first
@@ -113,14 +108,12 @@ impl Previews {
                     return None;
                 }
                 target = Some(first);
-                changed |= index.rows[start..=end]
-                    .iter()
-                    .any(|row| row.block.is_some());
+                changed |= rows.iter().any(|&row| index.rows[row].block.is_some());
             }
             if !changed {
                 return None;
             }
-            crate::pages::live_diff::has_explicit_selection(&text.buffer, super::PREVIEW_VIEW)
+            crate::pages::live_diff::has_explicit_selection(text.buffer(), super::PREVIEW_VIEW)
         } else {
             let selected = !matches!(preview.selection, Selection::Block { .. });
             if !preview
@@ -130,11 +123,8 @@ impl Previews {
             {
                 return None;
             }
-            if selected || preview.presentation == Presentation::Rendered {
-                preview
-                    .diff
-                    .selected_patch_rows(preview.presentation, &preview.selection)
-                    .ok()?;
+            if selected {
+                preview.diff.selected_patch_rows(&preview.selection).ok()?;
             }
             selected
         };
@@ -163,7 +153,7 @@ impl Previews {
                 side == expected,
                 "the preview shows the other side of the change"
             );
-            let index = preview.diff.index(preview.presentation);
+            let index = &preview.diff.index;
             let mut selection = preview.patch_selection_at_cursor();
             ensure!(
                 selection
@@ -172,34 +162,47 @@ impl Previews {
                 "move the cursor onto a Git hunk"
             );
             selection.select_block(index);
-            preview
-                .diff
-                .selected_patch_rows(preview.presentation, &selection)?
+            preview.diff.selected_patch_rows(&selection)?
         } else if let Some(text) = &preview.text
             && !text.patch_selected()
         {
             let mut file = None;
             let mut rows = Vec::new();
-            for cursor in text.buffer.selections(super::PREVIEW_VIEW) {
-                let selection = text
-                    .patch_selection_for(&preview.diff, &cursor)
+            for cursor in text.buffer().selections(super::PREVIEW_VIEW) {
+                let raw = text
+                    .selected_rows(&cursor)
                     .context("selected rows have no patch identity")?;
-                let (candidate, selected) = preview
-                    .diff
-                    .selected_patch_rows(Presentation::Raw, &selection)?;
-                ensure!(
-                    file.is_none_or(|file: &zess_git::FileDiff| file.target == candidate.target),
-                    "cannot stage a selection across files"
-                );
-                file = Some(candidate);
-                rows.extend(selected);
+                // A split selection can skip edits that belong only to the other column.
+                for group in raw.chunk_by(|a, b| *a + 1 == *b) {
+                    let first = group[0];
+                    let last = group[group.len() - 1];
+                    let candidate = preview
+                        .diff
+                        .file_at(first)
+                        .context("selected line has no Git file")?;
+                    ensure!(
+                        file.is_none_or(|file: &zess_git::FileDiff| file.target == candidate.target)
+                            && preview
+                                .diff
+                                .file_at(last)
+                                .is_some_and(|f| f.target == candidate.target),
+                        "cannot stage a selection across files"
+                    );
+                    file = Some(candidate);
+                    let index = &preview.diff.index.rows;
+                    let start = index[first]
+                        .patch_row
+                        .context("selection has no patch start")?;
+                    let end = index[last]
+                        .patch_row
+                        .context("selection has no patch end")?;
+                    rows.push(start..=end);
+                }
             }
             rows.dedup();
             (file.context("this diff has no selected text lines")?, rows)
         } else {
-            preview
-                .diff
-                .selected_patch_rows(preview.presentation, &preview.selection)?
+            preview.diff.selected_patch_rows(&preview.selection)?
         };
         RawPatch::parse(&file.raw)?.selection(side, &rows)?;
         Ok(zess_protocol::resource::PagePatch {
@@ -256,10 +259,7 @@ impl Previews {
                 {
                     text.cursor_raw_row()
                 } else {
-                    preview
-                        .selection
-                        .row()
-                        .and_then(|row| preview.diff.raw_row(preview.presentation, row))
+                    preview.selection.row()
                 }
                 .context("this diff has no selected source line")?;
                 let line = preview.diff.index.rows[row]
@@ -277,11 +277,16 @@ impl Previews {
                     .file_at(row)
                     .context("this diff has no Git source")?;
                 match source {
-                    DiffSource::Commit { commit } => {
+                    DiffSource::Commit { .. } => {
+                        let side = preview.text.as_ref().map(|text| text.side);
+                        let source = preview
+                            .diff
+                            .commit_line(row, side)
+                            .context("no source for this revision")?;
                         return Ok(PreviewSource::Commit {
-                            commit: commit.clone(),
-                            path: file.target.path.clone(),
-                            line,
+                            commit: source.commit.into(),
+                            path: source.path.into(),
+                            line: source.line,
                         });
                     }
                     DiffSource::Changes {
@@ -312,7 +317,9 @@ impl Previews {
         Ok(PreviewSource::Worktree { path, line })
     }
 
-    fn diff_view(&mut self) -> Option<(&mut DiffPreview, &mut zess_text::PreviewViewport)> {
+    pub(super) fn diff_view(
+        &mut self,
+    ) -> Option<(&mut DiffPreview, &mut zess_text::PreviewViewport)> {
         let pane = self.panes.get_mut(self.active)?;
         if let Content::Diff(diff) = &mut pane.content {
             Some((diff, &mut pane.viewport))

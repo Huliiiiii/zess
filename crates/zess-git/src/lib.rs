@@ -190,6 +190,8 @@ pub struct RenderedDiff {
 pub struct GitDiff {
     pub source: DiffSource,
     pub files: Vec<FileDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_parent: Option<String>,
 }
 
 pub struct Blob {
@@ -529,10 +531,6 @@ impl GitFilterDriver {
 }
 
 impl Repository {
-    #[expect(
-        clippy::similar_names,
-        reason = "renderer is the configured process and rendered is the optional output of each file"
-    )]
     pub fn diff_files(
         &self,
         source: &DiffSource,
@@ -540,7 +538,46 @@ impl Repository {
         options: &DiffRenderOptions,
         cancellation: &impl Execution,
     ) -> Result<GitDiff> {
-        let renderer = self.diff_renderer(options, cancellation)?;
+        self.diff_files_with_renderer(source, files, Some(options), cancellation)
+    }
+
+    pub fn diff_files_raw(
+        &self,
+        source: &DiffSource,
+        files: &[DiffTarget],
+        cancellation: &impl Execution,
+    ) -> Result<GitDiff> {
+        self.diff_files_with_renderer(source, files, None, cancellation)
+    }
+
+    #[expect(
+        clippy::similar_names,
+        reason = "renderer is the configured process and rendered is the optional output of each file"
+    )]
+    fn diff_files_with_renderer(
+        &self,
+        source: &DiffSource,
+        files: &[DiffTarget],
+        options: Option<&DiffRenderOptions>,
+        cancellation: &impl Execution,
+    ) -> Result<GitDiff> {
+        let renderer = options
+            .map(|options| self.diff_renderer(options, cancellation))
+            .transpose()?;
+        let commit = match source {
+            DiffSource::Changes { .. } => None,
+            DiffSource::Commit { .. } if files.is_empty() => None,
+            DiffSource::Commit { commit } => {
+                let oid = commit_oid(commit)?;
+                for target in files {
+                    validate_relative(&target.path)?;
+                    if let Some(original) = &target.original_path {
+                        validate_relative(original)?;
+                    }
+                }
+                Some((oid, self.commit_parent(oid, cancellation)?))
+            }
+        };
         let mut diffs = Vec::with_capacity(files.len());
         for target in files {
             cancellation.check()?;
@@ -551,14 +588,24 @@ impl Repository {
                     Some(*side),
                     cancellation,
                 )?,
-                DiffSource::Commit { commit } => self.commit_diff(
-                    commit,
-                    &target.path,
-                    target.original_path.as_deref(),
-                    cancellation,
-                )?,
+                DiffSource::Commit { .. } => {
+                    let (oid, parent) = commit
+                        .as_ref()
+                        .expect("a commit source should have its validated first parent");
+                    self.commit_diff_from_parent(
+                        oid,
+                        parent.as_deref(),
+                        &target.path,
+                        target.original_path.as_deref(),
+                        cancellation,
+                    )?
+                }
             };
-            let rendered = renderer.render(self, source, target, &raw, cancellation)?;
+            let rendered = if let Some(renderer) = &renderer {
+                renderer.render(self, source, target, &raw, cancellation)?
+            } else {
+                None
+            };
             diffs.push(FileDiff {
                 target: target.clone(),
                 raw,
@@ -566,9 +613,16 @@ impl Repository {
             });
         }
         cancellation.check()?;
+        // Script queries supply a renderer and must keep the public result shape unchanged.
+        let commit_parent = if renderer.is_none() {
+            commit.and_then(|(_, parent)| parent)
+        } else {
+            None
+        };
         Ok(GitDiff {
             source: source.clone(),
             files: diffs,
+            commit_parent,
         })
     }
 
@@ -770,6 +824,22 @@ impl Repository {
         let parent = self.commit_parent(oid, cancellation)?;
         let output =
             self.commit_diff_output(oid, parent.as_deref(), "--patch", &paths, cancellation)?;
+        Ok(String::from_utf8_lossy(&output).into_owned())
+    }
+
+    fn commit_diff_from_parent(
+        &self,
+        oid: &str,
+        parent: Option<&str>,
+        path: &str,
+        original_path: Option<&str>,
+        cancellation: &impl Execution,
+    ) -> Result<String> {
+        let mut paths = vec![path];
+        if let Some(original) = original_path {
+            paths.push(original);
+        }
+        let output = self.commit_diff_output(oid, parent, "--patch", &paths, cancellation)?;
         Ok(String::from_utf8_lossy(&output).into_owned())
     }
 

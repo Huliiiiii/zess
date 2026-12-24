@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use zess_error::ErrorReport;
 use zess_git::{
     Commit, CommitFile, CommitFileList, GitEntry, GitLineCountPhase, GitStatusRevision,
-    GitWorktreeSnapshot, GitWorktreeUpdate, LineStats, PagerCommand,
+    GitWorktreeSnapshot, GitWorktreeUpdate, LineStats,
 };
 use zess_plugin::{
     BufferId, GitFilePage, HostRequest, ItemFilterDomain, ItemSourceRevision, ModeId, Navigation,
@@ -152,39 +152,11 @@ impl Page {
 }
 
 struct GitOptions {
-    diff_pager: Option<PagerCommand>,
-    diff_file_header: bool,
     column_alignment: ColumnAlignment,
 }
 
 impl GitOptions {
     fn parse(options: &Value) -> Result<Self> {
-        let diff_pager = options
-            .get("diff-pager")
-            .map(|value| {
-                let pager: PagerCommand = serde_json::from_value(value.clone())
-                    .context("diff-pager must be an object with a program string and an args array of strings")?;
-                anyhow::ensure!(
-                    !pager.program.trim().is_empty(),
-                    "diff-pager program must not be empty"
-                );
-                anyhow::ensure!(
-                    !pager.program.contains('\0')
-                        && pager.args.iter().all(|arg| !arg.contains('\0')),
-                    "diff-pager program and arguments must not contain NUL"
-                );
-                Ok(pager)
-            })
-            .transpose()?;
-        let diff_file_header = options
-            .get("diff-file-header")
-            .map(|value| {
-                value
-                    .as_bool()
-                    .context("diff-file-header must be a boolean")
-            })
-            .transpose()?
-            .unwrap_or(false);
         let column_alignment = match options.get("stats-alignment") {
             None => ColumnAlignment::All,
             Some(value) => match value.as_str() {
@@ -194,11 +166,7 @@ impl GitOptions {
                 _ => bail!("stats-alignment must be \"none\", \"consecutive\", or \"all\""),
             },
         };
-        Ok(Self {
-            diff_pager,
-            diff_file_header,
-            column_alignment,
-        })
+        Ok(Self { column_alignment })
     }
 }
 

@@ -1,12 +1,8 @@
-use std::{
-    ops::{Range, RangeInclusive},
-    path::Path,
-};
+use std::ops::{Range, RangeInclusive};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_git::patch::{LineKind, PatchRow, RawPatch};
-use zess_ui::{DiffLineKind, DiffLineMetadata, FrameRow, TextStyle, spans_width};
 
 #[cfg(test)]
 mod tests;
@@ -14,191 +10,27 @@ mod tests;
 #[derive(Clone, Copy, PartialEq)]
 struct FileIndex(usize);
 
-#[derive(Clone, Copy, Default, PartialEq)]
-pub enum Presentation {
-    #[default]
-    Raw,
-    Rendered,
-}
-
-pub struct Rendered {
-    pub rows: Vec<FrameRow>,
-    pub styles: std::collections::HashMap<String, TextStyle>,
-    pub width: usize,
-    files: Vec<FileIndex>,
-    text: String,
-    metadata: Vec<Vec<DiffLineMetadata>>,
-    mapping: RenderedMapping,
-}
-
-impl Rendered {
-    fn append_file(&mut self, file: FileIndex, patch: &zess_git::FileDiff) -> bool {
-        let text = zess_ui::AnsiText::parse(
-            patch
-                .rendered
-                .as_ref()
-                .map_or(patch.raw.as_str(), |rendered| rendered.text.as_str()),
-        );
-        if patch
-            .rendered
-            .as_ref()
-            .is_some_and(|rendered| rendered.file_header)
-        {
-            let title = patch.target.original_path.as_ref().map_or_else(
-                || patch.target.path.clone(),
-                |original| format!("{original} → {}", patch.target.path),
-            );
-            let title = display_line(&title);
-            self.width = self.width.max(UnicodeWidthStr::width(title.as_str()));
-            self.text.push_str(&title);
-            self.text.push('\n');
-            self.rows.push(FrameRow {
-                spans: vec![zess_ui::Span {
-                    text: title,
-                    style: "ui.heading".into(),
-                    base_style: None,
-                }],
-            });
-            self.files.push(file);
-            self.metadata.push(Vec::new());
-        }
-        for row in &text.rows {
-            for span in &row.spans {
-                self.text.push_str(&span.text);
-            }
-            self.text.push('\n');
-        }
-        self.metadata.extend(text.diff_metadata);
-        self.files
-            .extend(std::iter::repeat_n(file, text.rows.len()));
-        self.width = self.width.max(
-            text.rows
-                .iter()
-                .map(|row| spans_width(&row.spans))
-                .max()
-                .unwrap_or(0),
-        );
-        self.rows.extend(text.rows);
-        self.styles.extend(text.styles);
-
-        !text.invalid_diff_metadata
-    }
-}
-
-enum RenderedMapping {
-    DisplayOnly,
-    SourceMapped {
-        index: DiffIndex,
-        raw_rows: Vec<Vec<usize>>,
-    },
-}
-
-impl RenderedMapping {
-    const fn index(&self) -> Option<&DiffIndex> {
-        match self {
-            Self::DisplayOnly => None,
-            Self::SourceMapped { index, .. } => Some(index),
-        }
-    }
-
-    fn raw_rows(&self) -> &[Vec<usize>] {
-        match self {
-            Self::DisplayOnly => &[],
-            Self::SourceMapped { raw_rows, .. } => raw_rows,
-        }
-    }
-}
-
 pub struct Diff {
     pub source: Option<zess_git::DiffSource>,
+    commit_parent: Option<String>,
     pub files: Vec<zess_git::FileDiff>,
     pub raw: String,
     pub index: DiffIndex,
     hunks: Vec<Hunk>,
     pub width: usize,
     pub line_number_width: usize,
-    pub rendered: Option<Rendered>,
+}
+
+pub struct CommitLine<'a> {
+    pub commit: &'a str,
+    pub path: &'a str,
+    pub line: usize,
 }
 
 pub struct DiffIndex {
     pub rows: Vec<Row>,
     selectable: Vec<SelectableRow>,
     pub blocks: Vec<RangeInclusive<usize>>,
-    block_raw_rows: Vec<Vec<usize>>,
-}
-
-/// The renderer reports either an absolute path or a path relative to its repository.
-/// Its canonical repository root identifies the volume and the host's separators.
-struct RenderedTarget {
-    windows: bool,
-    absolute: String,
-    relative: String,
-}
-
-impl RenderedTarget {
-    fn path(path: &str, windows: bool) -> Option<String> {
-        let mut spelling;
-        let mut path = path;
-        if windows {
-            spelling = path.replace('\\', "/");
-            if let Some(unc) = spelling.strip_prefix("//?/UNC/") {
-                spelling = format!("//{unc}");
-            } else if spelling.starts_with("//?/") {
-                spelling.drain(..4);
-            }
-            if spelling.as_bytes().get(1) == Some(&b':')
-                && spelling.as_bytes()[0].is_ascii_alphabetic()
-            {
-                spelling[..1].make_ascii_uppercase();
-            }
-            path = &spelling;
-        }
-        let mut normalized = if windows && path.starts_with("//") {
-            String::from("//")
-        } else if path.starts_with('/') {
-            String::from("/")
-        } else {
-            String::new()
-        };
-        for part in path.split('/') {
-            match part {
-                "" | "." => continue,
-                ".." => return None,
-                _ => {}
-            }
-            if !normalized.is_empty() && !normalized.ends_with('/') {
-                normalized.push('/');
-            }
-            normalized.push_str(part);
-        }
-        Some(normalized)
-    }
-
-    fn new(file: &zess_git::FileDiff, workspace: &Path) -> Option<Self> {
-        let repository = file.rendered.as_ref()?.repository_root.to_str()?;
-        let windows = repository.starts_with(r"\\")
-            || (repository.as_bytes().get(1) == Some(&b':')
-                && repository.as_bytes()[0].is_ascii_alphabetic());
-        let repository = Self::path(repository, windows)?;
-        let absolute = Self::path(
-            &format!("{}/{}", workspace.to_str()?, file.target.path),
-            windows,
-        )?;
-        let relative = absolute
-            .strip_prefix(repository.trim_end_matches('/'))?
-            .strip_prefix('/')?
-            .to_owned();
-        Some(Self {
-            windows,
-            absolute,
-            relative,
-        })
-    }
-
-    fn matches(&self, path: &str) -> bool {
-        Self::path(path, self.windows)
-            .is_some_and(|path| path == self.absolute || path == self.relative)
-    }
 }
 
 fn display_line(raw: &str) -> String {
@@ -226,277 +58,30 @@ fn display_width(raw: &str) -> usize {
 }
 
 impl Diff {
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "selects a DiffIndex for a presentation, with a raw fallback when no mapping exists"
-    )]
-    pub fn index(&self, presentation: Presentation) -> &DiffIndex {
-        if presentation == Presentation::Rendered
-            && let Some(index) = self
-                .rendered
-                .as_ref()
-                .and_then(|rendered| rendered.mapping.index())
-        {
-            return index;
-        }
-        &self.index
-    }
-
-    pub fn mapped_rendering(&self) -> bool {
-        self.rendered.as_ref().is_some_and(|rendered| {
-            matches!(rendered.mapping, RenderedMapping::SourceMapped { .. })
-        })
-    }
-
-    fn project_rendered_blocks(
-        &self,
-        index: &mut DiffIndex,
-        groups: &[usize],
-        row_blocks: &[Vec<usize>],
-    ) {
-        let mut group_raw_rows = vec![Vec::new(); groups.len()];
-        for (block, rows) in self.index.blocks.iter().enumerate() {
-            group_raw_rows[groups[block]].extend(
-                rows.clone()
-                    .filter(|row| self.index.rows[*row].is_selectable()),
-            );
-        }
-        let mut display_groups = std::collections::HashMap::new();
-        for (display_row, blocks) in row_blocks.iter().enumerate() {
-            let Some(raw_block) = blocks.first() else {
-                continue;
-            };
-            let group = groups[*raw_block];
-            let block = *display_groups.entry(group).or_insert_with(|| {
-                index.blocks.push(display_row..=display_row);
-                index
-                    .block_raw_rows
-                    .push(std::mem::take(&mut group_raw_rows[group]));
-                index.blocks.len() - 1
-            });
-            index.rows[display_row].block = Some(block);
-            index.blocks[block] = *index.blocks[block].start()..=display_row;
-        }
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The row mapping groups every raw block represented on a display line so selection and hunk operations treat that line as indivisible."
-    )]
-    fn rendered_index(
-        &self,
-        rendered: &Rendered,
-        workspace: &Path,
-    ) -> Option<(DiffIndex, Vec<Vec<usize>>)> {
-        if !rendered.metadata.iter().any(|records| !records.is_empty()) {
-            return None;
-        }
-        let targets = self
-            .files
-            .iter()
-            .map(|file| RenderedTarget::new(file, workspace))
-            .collect::<Vec<_>>();
-        let mut identities = std::collections::HashMap::new();
-        for (raw_row, row) in self.index.rows.iter().enumerate() {
-            let (kind, old_line) = match row.kind {
-                Some(LineKind::Context) => (DiffLineKind::Context, None),
-                Some(LineKind::Addition) => (DiffLineKind::Addition, None),
-                Some(LineKind::Deletion) => (DiffLineKind::Deletion, row.old_line),
-                _ => continue,
-            };
-            identities
-                .entry((row.file?.0, kind, row.patch_new_line?, old_line))
-                .and_modify(|candidate| *candidate = None)
-                .or_insert(Some(raw_row));
-        }
-        let mut index = DiffIndex {
-            rows: Vec::new(),
-            selectable: Vec::new(),
-            blocks: Vec::new(),
-            block_raw_rows: Vec::new(),
-        };
-        let mut raw_rows = Vec::new();
-        let mut row_blocks = Vec::new();
-        let mut groups: Vec<usize> = (0..self.index.blocks.len()).collect();
-        let mut offset = 0;
-        for (display_row, line) in rendered.text.split_inclusive('\n').enumerate() {
-            let file = *rendered.files.get(display_row)?;
-            let mut mapped = Vec::new();
-            let mut kind = None;
-            let mut mapping_failed = false;
-            for metadata in &rendered.metadata[display_row] {
-                let line_kind = match metadata.kind {
-                    DiffLineKind::File | DiffLineKind::Hunk => continue,
-                    DiffLineKind::Context => LineKind::Context,
-                    DiffLineKind::Addition => LineKind::Addition,
-                    DiffLineKind::Deletion => LineKind::Deletion,
-                };
-                kind.get_or_insert(line_kind);
-                let raw_row = (|| {
-                    if !targets[file.0].as_ref()?.matches(&metadata.path) {
-                        return None;
-                    }
-                    *identities.get(&(
-                        file.0,
-                        metadata.kind.clone(),
-                        metadata.new_line?,
-                        metadata.old_line,
-                    ))?
-                })();
-                if let Some(raw_row) = raw_row {
-                    if !mapped.contains(&raw_row) {
-                        mapped.push(raw_row);
-                    }
-                } else {
-                    mapping_failed = true;
-                }
-            }
-            let mut blocks = mapped
-                .iter()
-                .filter_map(|row| self.index.rows[*row].block)
-                .collect::<Vec<_>>();
-            blocks.sort_unstable();
-            blocks.dedup();
-            // A display line is indivisible. Its hunk includes every complete
-            // raw block represented on that line, including shared wrapped rows.
-            if let Some((first, remaining)) = blocks.split_first() {
-                let group = groups[*first];
-                for block in remaining {
-                    let previous = groups[*block];
-                    if previous == group {
-                        continue;
-                    }
-                    for candidate in &mut groups {
-                        if *candidate == previous {
-                            *candidate = group;
-                        }
-                    }
-                }
-            } else if mapping_failed {
-                blocks.push(groups.len());
-                groups.push(groups.len());
-            }
-            let first = mapped.first().map(|row| &self.index.rows[*row]);
-            let row = Row {
-                bytes: offset..offset + line.len(),
-                file: Some(file),
-                patch_row: None,
-                old_line: mapped.iter().find_map(|row| self.index.rows[*row].old_line),
-                new_line: mapped.iter().find_map(|row| self.index.rows[*row].new_line),
-                patch_new_line: first.and_then(|row| row.patch_new_line),
-                source_line: mapped
-                    .iter()
-                    .rev()
-                    .find_map(|row| self.index.rows[*row].source_line),
-                kind,
-                hunk: first.and_then(|row| row.hunk),
-                block: None,
-                mapping_failed,
-            };
-            if row.is_selectable() {
-                index.selectable.push(SelectableRow(display_row));
-            }
-            index.rows.push(row);
-            raw_rows.push(mapped);
-            row_blocks.push(blocks);
-            offset += line.len();
-        }
-        self.project_rendered_blocks(&mut index, &groups, &row_blocks);
-        Some((index, raw_rows))
-    }
-
-    pub fn raw_row(&self, presentation: Presentation, row: usize) -> Option<usize> {
-        match presentation {
-            Presentation::Rendered if self.mapped_rendering() => self
-                .rendered
-                .as_ref()?
-                .mapping
-                .raw_rows()
-                .get(row)?
-                .last()
-                .copied(),
-            _ => self.index.rows.get(row).map(|_| row),
-        }
-    }
-
-    fn selection_raw_rows(
-        &self,
-        presentation: Presentation,
-        selection: &Selection,
-    ) -> Option<Vec<usize>> {
-        let index = self.index(presentation);
-        let mut rows = Vec::new();
-        for row in selection.rows(index)? {
-            if !selection.contains(index, row) {
-                continue;
-            }
-            if index.rows[row].mapping_failed {
-                return None;
-            }
-            if presentation == Presentation::Rendered && self.mapped_rendering() {
-                rows.extend_from_slice(self.rendered.as_ref()?.mapping.raw_rows().get(row)?);
-            } else {
-                rows.push(row);
-            }
-        }
-        if matches!(selection, Selection::Block { .. })
-            && presentation == Presentation::Rendered
-            && self.mapped_rendering()
-            && let Some(block) = selection.row().and_then(|row| index.rows[row].block)
-        {
-            rows.clone_from(&index.block_raw_rows[block]);
-        }
-        rows.sort_unstable();
-        rows.dedup();
-        Some(rows)
-    }
-
     pub fn selected_patch_rows(
         &self,
-        presentation: Presentation,
         selection: &Selection,
     ) -> anyhow::Result<(&zess_git::FileDiff, Vec<RangeInclusive<PatchRow>>)> {
-        use anyhow::{Context, ensure};
-        if presentation == Presentation::Rendered {
-            ensure!(
-                self.mapped_rendering(),
-                "diff has no reliable rendered mapping"
-            );
-        }
-        let raw_rows = self
-            .selection_raw_rows(presentation, selection)
-            .context("selected row has no reliable original patch mapping")?;
+        use anyhow::Context;
+        let first = selection
+            .rows(&self.index)
+            .and_then(|mut rows| rows.find(|row| selection.contains(&self.index, *row)))
+            .context("Select lines to stage or unstage")?;
+        let rows = selection
+            .patch_rows(&self.index)
+            .context("selected rows have no patch identity")?;
         let file = self
-            .file_at(
-                *raw_rows
-                    .first()
-                    .context("this diff has no selected text lines")?,
-            )
+            .file_at(first)
             .context("selected line has no Git file")?;
-        ensure!(
-            raw_rows.iter().all(|row| self
-                .file_at(*row)
-                .is_some_and(|candidate| candidate.target == file.target)),
+        anyhow::ensure!(
+            selection.rows(&self.index).is_some_and(|rows| rows
+                .filter(|row| selection.contains(&self.index, *row))
+                .all(|row| self
+                    .file_at(row)
+                    .is_some_and(|candidate| candidate.target == file.target))),
             "cannot stage a selection across files"
         );
-        let rows = if presentation == Presentation::Raw {
-            vec![
-                selection
-                    .patch_rows(&self.index)
-                    .context("selected rows have no patch identity")?,
-            ]
-        } else {
-            raw_rows
-                .into_iter()
-                .map(|row| {
-                    let row = self.index.rows[row]
-                        .patch_row
-                        .context("selected row has no patch identity")?;
-                    Ok(row..=row)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?
-        };
-        Ok((file, rows))
+        Ok((file, vec![rows]))
     }
 
     pub fn new(raw: String) -> Self {
@@ -517,36 +102,23 @@ impl Diff {
             .len();
         Self {
             source: None,
+            commit_parent: None,
             files: Vec::new(),
             raw,
             index,
             hunks,
             width,
             line_number_width,
-            rendered: None,
         }
     }
 
-    pub fn from_git(diff: zess_git::GitDiff, workspace: &Path) -> Self {
+    pub fn from_git(diff: zess_git::GitDiff) -> Self {
         let mut result = Self::new(String::new());
         result.source = Some(diff.source);
+        result.commit_parent = diff.commit_parent;
         result.files = diff.files;
-        let external = result.files.iter().any(|file| file.rendered.is_some());
-        let mut rendered = external.then(|| Rendered {
-            rows: Vec::new(),
-            styles: std::collections::HashMap::new(),
-            width: 0,
-            files: Vec::new(),
-            text: String::new(),
-            metadata: Vec::new(),
-            mapping: RenderedMapping::DisplayOnly,
-        });
-        let mut valid_metadata = true;
         for (file, patch) in result.files.iter().enumerate() {
             let parsed = Self::new(patch.raw.clone());
-            if let Some(rendered) = &mut rendered {
-                valid_metadata &= rendered.append_file(FileIndex(file), patch);
-            }
             let row_offset = result.index.rows.len();
             let byte_offset = result.raw.len();
             let hunk_offset = result.hunks.len();
@@ -583,144 +155,60 @@ impl Diff {
             result.width = result.width.max(parsed.width);
             result.line_number_width = result.line_number_width.max(parsed.line_number_width);
         }
-        if let Some(mut rendered) = rendered {
-            if valid_metadata
-                && let Some((index, raw_rows)) = result.rendered_index(&rendered, workspace)
-            {
-                rendered.mapping = RenderedMapping::SourceMapped { index, raw_rows };
-            }
-            result.rendered = Some(rendered);
-        }
         result
     }
 
     pub fn matches_git(&self, diff: &zess_git::GitDiff) -> bool {
         self.source.as_ref() == Some(&diff.source)
+            && self.commit_parent == diff.commit_parent
             && self.files.len() == diff.files.len()
-            && self.files.iter().zip(&diff.files).all(|(left, right)| {
-                left.target == right.target
-                    && left.raw == right.raw
-                    && left.rendered == right.rendered
-            })
-    }
-
-    pub const fn display_rows(&self, presentation: Presentation) -> usize {
-        match (presentation, &self.rendered) {
-            (Presentation::Rendered, Some(rendered)) => rendered.rows.len(),
-            _ => self.index.rows.len(),
-        }
-    }
-
-    pub const fn display_width(&self, presentation: Presentation) -> usize {
-        match (presentation, &self.rendered) {
-            (Presentation::Rendered, Some(rendered)) => rendered.width,
-            _ => self.width,
-        }
-    }
-
-    pub fn raw_selection_at_rendered(&self, row: usize) -> Selection {
-        let Some(file) = self
-            .rendered
-            .as_ref()
-            .and_then(|rendered| rendered.files.get(row))
-        else {
-            return self.index.initial_selection();
-        };
-        if self.mapped_rendering()
-            && let Some(rendered) = &self.rendered
-            && let Some(raw) = (row..rendered.rows.len())
-                .chain((0..row).rev())
-                .filter(|row| rendered.files[*row] == *file)
-                .find_map(|row| rendered.mapping.raw_rows()[row].last().copied())
-        {
-            let raw = if self.index.rows[raw].block.is_some() {
-                raw
-            } else {
-                self.index
-                    .blocks
-                    .iter()
-                    .filter(|block| self.index.rows[*block.start()].file == Some(*file))
-                    .min_by_key(|block| block.start().abs_diff(raw))
-                    .map_or(raw, |block| *block.start())
-            };
-            return Selection::Block {
-                head: self.index.selectable_at(raw),
-            };
-        }
-        let head = self
-            .index
-            .blocks
-            .iter()
-            .find(|block| self.index.rows[*block.start()].file == Some(*file))
-            .and_then(|block| self.index.selectable_at(*block.start()))
-            .or_else(|| {
-                self.index
-                    .selectable
-                    .iter()
-                    .find(|head| self.index.rows[head.0].file == Some(*file))
-                    .copied()
-            });
-        Selection::Block { head }
-    }
-
-    pub fn rendered_row_at_raw(&self, row: usize) -> usize {
-        if let Some(rendered) = &self.rendered
-            && let Some(row) = rendered
-                .mapping
-                .raw_rows()
-                .iter()
-                .position(|rows| rows.contains(&row))
-        {
-            return row;
-        }
-        let file = self.index.rows.get(row).and_then(|row| row.file);
-        self.rendered
-            .as_ref()
-            .and_then(|rendered| {
-                rendered
-                    .files
-                    .iter()
-                    .position(|candidate| Some(*candidate) == file)
-            })
-            .unwrap_or(0)
-    }
-
-    pub fn reconcile_rendered_scroll(&self, old: &Self, row: usize) -> usize {
-        let Some(previous) = old.rendered.as_ref() else {
-            return 0;
-        };
-        let Some(file) = previous.files.get(row) else {
-            return 0;
-        };
-        let target = &old.files[file.0].target;
-        let offset = row
-            - previous
+            && self
                 .files
                 .iter()
-                .position(|candidate| candidate == file)
-                .unwrap();
-        let Some(rendered) = &self.rendered else {
-            return 0;
+                .zip(&diff.files)
+                .all(|(left, right)| left.target == right.target && left.raw == right.raw)
+    }
+
+    pub fn commit_line(
+        &self,
+        row: usize,
+        side: Option<zess_protocol::workspace_view::SectionSource>,
+    ) -> Option<CommitLine<'_>> {
+        let zess_git::DiffSource::Commit { commit } = self.source.as_ref()? else {
+            return None;
         };
-        let Some(file) = self.files.iter().position(|file| &file.target == target) else {
-            return 0;
+        let metadata = self.index.rows.get(row)?;
+        let (commit, line) = if metadata.is_baseline(side) {
+            (self.commit_parent.as_deref()?, metadata.old_line?)
+        } else {
+            (commit.as_str(), metadata.new_line?)
         };
-        let Some(start) = rendered
-            .files
-            .iter()
-            .position(|candidate| candidate.0 == file)
-        else {
-            return 0;
-        };
-        let len = rendered.files[start..]
-            .iter()
-            .take_while(|candidate| candidate.0 == file)
-            .count();
-        start + offset.min(len.saturating_sub(1))
+        Some(CommitLine {
+            commit,
+            path: self.source_path(row, side)?,
+            line: line.checked_sub(1)?,
+        })
+    }
+
+    pub fn source_path(
+        &self,
+        row: usize,
+        side: Option<zess_protocol::workspace_view::SectionSource>,
+    ) -> Option<&str> {
+        let target = &self.file_at(row)?.target;
+        if self.index.rows[row].is_baseline(side) {
+            Some(target.original_path.as_deref().unwrap_or(&target.path))
+        } else {
+            Some(&target.path)
+        }
     }
 
     pub fn file_at(&self, row: usize) -> Option<&zess_git::FileDiff> {
-        self.files.get(self.index.rows.get(row)?.file?.0)
+        self.files.get(self.file_index(row)?)
+    }
+
+    pub fn file_index(&self, row: usize) -> Option<usize> {
+        self.index.rows.get(row)?.file.map(|file| file.0)
     }
 
     pub fn line(&self, row: usize) -> &str {
@@ -740,6 +228,31 @@ impl Diff {
             return Some(line.trim_end_matches('\n'));
         }
         Some(line)
+    }
+
+    fn same_position(&self, row: usize, previous: &Self, old_row: usize) -> bool {
+        let current = &self.index.rows[row];
+        let old = &previous.index.rows[old_row];
+        let old_target = previous.file_at(old_row).map(|file| &file.target);
+        current.old_line == old.old_line
+            && current.new_line == old.new_line
+            && self.file_at(row).map(|file| &file.target) == old_target
+    }
+
+    pub fn same_source_row(&self, row: usize, previous: &Self, old_row: usize) -> bool {
+        self.same_position(row, previous, old_row)
+            && self.source == previous.source
+            && self.source_text(row) == previous.source_text(old_row)
+    }
+
+    pub fn matching_row(&self, previous: &Self, old_row: usize) -> Option<usize> {
+        let mut matches = self
+            .index
+            .selectable
+            .iter()
+            .filter(|head| self.same_source_row(head.0, previous, old_row));
+        let row = matches.next()?.0;
+        matches.next().is_none().then_some(row)
     }
 
     pub fn display_line(&self, row: usize) -> String {
@@ -781,17 +294,12 @@ impl Diff {
 
     pub fn search(
         &self,
-        presentation: Presentation,
         pattern: &str,
         row: Option<usize>,
         forward: bool,
     ) -> anyhow::Result<Option<SelectableRow>> {
-        let index = self.index(presentation);
-        let text = if presentation == Presentation::Rendered && self.mapped_rendering() {
-            &self.rendered.as_ref().unwrap().text
-        } else {
-            &self.raw
-        };
+        let index = &self.index;
+        let text = &self.raw;
         let crlf = text
             .split_inclusive('\n')
             .next()
@@ -850,7 +358,6 @@ impl DiffIndex {
                     kind: None,
                     hunk: None,
                     block: None,
-                    mapping_failed: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -858,7 +365,6 @@ impl DiffIndex {
             rows,
             selectable: Vec::new(),
             blocks: Vec::new(),
-            block_raw_rows: Vec::new(),
         };
         let mut hunks = Vec::new();
         if let Ok(patch) = RawPatch::parse(raw) {
@@ -976,10 +482,14 @@ pub struct Row {
     pub kind: Option<LineKind>,
     pub hunk: Option<usize>,
     pub block: Option<usize>,
-    mapping_failed: bool,
 }
 
 impl Row {
+    fn is_baseline(&self, side: Option<zess_protocol::workspace_view::SectionSource>) -> bool {
+        self.new_line.is_none()
+            || side == Some(zess_protocol::workspace_view::SectionSource::Baseline)
+    }
+
     const fn is_selectable(&self) -> bool {
         matches!(
             self.kind,
@@ -988,7 +498,7 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SelectableRow(usize);
 
 #[derive(Clone)]
@@ -1235,203 +745,93 @@ impl Selection {
         true
     }
 
-    fn selection_for_raw_rows(
-        &self,
-        diff: &Diff,
-        presentation: Presentation,
-        raw_rows: &[usize],
-    ) -> Option<Self> {
-        let index = diff.index(presentation);
-        let mut positions = if presentation == Presentation::Rendered && diff.mapped_rendering() {
-            let mut positions: Vec<Option<usize>> = vec![None; raw_rows.len()];
-            let previous = self.row().unwrap_or(0);
-            for (display_row, rows) in diff
-                .rendered
-                .as_ref()
-                .unwrap()
-                .mapping
-                .raw_rows()
-                .iter()
-                .enumerate()
-            {
-                for row in rows {
-                    if let Ok(index) = raw_rows.binary_search(row)
-                        && positions[index].is_none_or(|row| {
-                            display_row.abs_diff(previous) < row.abs_diff(previous)
-                        })
-                    {
-                        positions[index] = Some(display_row);
-                    }
-                }
-            }
-            positions.into_iter().flatten().collect()
-        } else {
-            raw_rows.to_vec()
-        };
-        positions.sort_unstable();
-        positions.dedup();
-        let first = positions.first().and_then(|row| index.selectable_at(*row));
-        let last = positions.last().and_then(|row| index.selectable_at(*row));
-        let candidate = match (first, last) {
-            (Some(head), _) if matches!(self, Self::Block { .. }) => {
-                Self::Block { head: Some(head) }
-            }
-            (Some(first), Some(last))
-                if first.0 != last.0 || matches!(self, Self::Range { .. }) =>
-            {
-                let reverse = matches!(self, Self::Range { anchor, head } if anchor.0 > head.0);
-                if reverse {
-                    Self::Range {
-                        anchor: last,
-                        head: first,
-                    }
-                } else {
-                    Self::Range {
-                        anchor: first,
-                        head: last,
-                    }
-                }
-            }
-            (Some(head), _) => Self::Line { head: Some(head) },
-            _ => Self::Line { head: None },
-        };
-
-        // A display row can cover extra raw rows, so check the projected selection as a whole.
-        (diff.selection_raw_rows(presentation, &candidate).as_deref() == Some(raw_rows))
-            .then_some(candidate)
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Reconciliation tries the exact raw selection before projecting endpoints or downgrading the selection shape."
-    )]
-    pub fn reconcile(
-        &mut self,
-        old: &Diff,
-        new: &Diff,
-        old_presentation: Presentation,
-        new_presentation: Presentation,
-    ) -> bool {
-        let old_index = old.index(old_presentation);
-        let new_index = new.index(new_presentation);
-        if matches!(self, Self::Line { head: None }) && !old_index.selectable.is_empty() {
-            return false;
+    pub fn reconcile(&mut self, old: &Diff, new: &Diff) {
+        if matches!(self, Self::Line { head: None }) && !old.index.selectable.is_empty() {
+            return;
         }
-        let previous = old.selection_raw_rows(old_presentation, self);
-        if previous.is_none() && self.row().is_some() {
+        if let Self::Range { anchor, head } = *self {
+            *self =
+                Self::restore_range(old, new, anchor, head).unwrap_or(Self::Line { head: None });
+            return;
+        }
+        let head = self.row().and_then(|row| new.matching_row(old, row));
+        if head.is_none() && old.raw == new.raw && self.row().is_some() {
             *self = Self::Line { head: None };
-            return true;
+            return;
         }
-        let mut identities = std::collections::HashMap::new();
-        for head in &new.index.selectable {
-            let row = &new.index.rows[head.0];
-            identities
-                .entry((
-                    row.file.map(|file| &new.files[file.0].target),
-                    row.old_line,
-                    row.new_line,
-                    new.line(head.0),
-                ))
-                .and_modify(|candidate| *candidate = None)
-                .or_insert(Some(head.0));
-        }
-        let matching_raw = |raw: usize| {
-            let row = &old.index.rows[raw];
-            identities
-                .get(&(
-                    row.file.map(|file| &old.files[file.0].target),
-                    row.old_line,
-                    row.new_line,
-                    old.line(raw),
-                ))
-                .copied()
-                .flatten()
-        };
-        if let Some(previous) = previous
-            && !previous.is_empty()
-            && let Some(mut raw_rows) = previous
-                .into_iter()
-                .map(matching_raw)
-                .collect::<Option<Vec<_>>>()
-        {
-            raw_rows.sort_unstable();
-            raw_rows.dedup();
-            if let Some(candidate) = self.selection_for_raw_rows(new, new_presentation, &raw_rows) {
-                *self = candidate;
-                return false;
-            }
-            *self = Self::Line { head: None };
-            return true;
-        }
-        if old.raw == new.raw && self.row().is_some() {
-            *self = Self::Line { head: None };
-            return true;
-        }
-        let project = |raw: usize, previous: usize| {
-            if new_presentation == Presentation::Rendered && new.mapped_rendering() {
-                new.rendered
-                    .as_ref()?
-                    .mapping
-                    .raw_rows()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, rows)| rows.contains(&raw))
-                    .min_by_key(|(row, _)| row.abs_diff(previous))
-                    .and_then(|(row, _)| new_index.selectable_at(row))
-            } else {
-                new_index.selectable_at(raw)
-            }
-        };
-        let map = |head: SelectableRow| {
-            let raw = old.raw_row(old_presentation, head.0)?;
-            let previous = &old.index.rows[raw];
-            let same_file = |row: usize| {
-                previous.file.map(|file| &old.files[file.0].target)
-                    == new.index.rows[row]
-                        .file
-                        .map(|file| &new.files[file.0].target)
-            };
-            let raw = matching_raw(raw)
-                .or_else(|| {
-                    previous.block.and_then(|_| {
-                        new.index
-                            .blocks
-                            .iter()
-                            .filter(|block| same_file(*block.start()))
-                            .min_by_key(|block| block.start().abs_diff(raw))
-                            .map(|block| *block.start())
-                    })
-                })
-                .or_else(|| {
-                    new.index
-                        .selectable
-                        .iter()
-                        .filter(|row| same_file(row.0))
-                        .min_by_key(|row| row.0.abs_diff(raw))
-                        .map(|row| row.0)
-                })?;
-            project(raw, head.0)
-        };
-        let head = self
-            .head()
-            .and_then(map)
-            .or_else(|| new_index.initial_selection().head());
-        *self = match *self {
-            Self::Block { .. } => Self::Block { head },
-            Self::Line { .. } => Self::Line { head },
-            Self::Range { anchor, .. } => match (map(anchor), head) {
-                (Some(anchor), Some(head)) => Self::Range { anchor, head },
-                _ => Self::Line { head },
-            },
-        };
+        let head = head
+            .map(SelectableRow)
+            .or_else(|| {
+                self.row()
+                    .and_then(|row| Self::nearest_after_refresh(old, new, row))
+            })
+            .or_else(|| new.index.initial_selection().head());
+        self.set_head(head);
         if matches!(self, Self::Block { .. })
             && self
                 .row()
-                .is_some_and(|row| new_index.rows[row].block.is_none())
+                .is_some_and(|row| new.index.rows[row].block.is_none())
         {
-            self.select_nearest_block(new_index);
+            self.select_nearest_block(&new.index);
         }
-        false
+    }
+
+    fn restore_range(
+        old: &Diff,
+        new: &Diff,
+        anchor: SelectableRow,
+        head: SelectableRow,
+    ) -> Option<Self> {
+        let start = anchor.0.min(head.0);
+        let end = anchor.0.max(head.0);
+        let first = new.matching_row(old, start)?;
+        let mut candidates = new.index.selectable.iter().skip_while(|row| row.0 < first);
+        let mut last = first;
+        // Every row in the restored range must have been selected before the refresh.
+        for row in (start..=end).filter(|&row| old.index.rows[row].is_selectable()) {
+            last = candidates.next()?.0;
+            if !new.same_source_row(last, old, row) {
+                return None;
+            }
+        }
+        let (anchor, head) = if anchor.0 <= head.0 {
+            (first, last)
+        } else {
+            (last, first)
+        };
+        Some(Self::Range {
+            anchor: SelectableRow(anchor),
+            head: SelectableRow(head),
+        })
+    }
+
+    fn nearest_after_refresh(old: &Diff, new: &Diff, raw: usize) -> Option<SelectableRow> {
+        let target = old.file_at(raw).map(|file| &file.target);
+        let same_file = |row| new.file_at(row).map(|file| &file.target) == target;
+        if let Some(&head) = new
+            .index
+            .selectable
+            .iter()
+            .find(|head| new.same_position(head.0, old, raw))
+        {
+            return Some(head);
+        }
+        if old.index.rows[raw].block.is_some()
+            && let Some(block) = new
+                .index
+                .blocks
+                .iter()
+                .filter(|block| same_file(*block.start()))
+                .min_by_key(|block| block.start().abs_diff(raw))
+        {
+            return new.index.selectable_at(*block.start());
+        }
+        new.index
+            .selectable
+            .iter()
+            .filter(|row| same_file(row.0))
+            .min_by_key(|row| row.0.abs_diff(raw))
+            .copied()
     }
 
     fn select_nearest_block(&mut self, diff: &DiffIndex) {

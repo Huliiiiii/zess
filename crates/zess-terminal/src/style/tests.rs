@@ -389,14 +389,14 @@ fn popup_secondary_text_and_selected_matches_keep_their_backgrounds() {
 }
 
 #[test]
-fn diff_gutter_markers_use_the_theme_alongside_pager_colors() {
+fn diff_selection_markers_keep_their_style_separate_from_the_text() {
     use std::collections::HashMap;
     use zess_ui::Span;
 
     crossterm::style::force_color_output(true);
     let styles = HashMap::from([
         (
-            "ansi.diff".into(),
+            "diff.added".into(),
             TextStyle {
                 foreground: Some(StyleColor::Indexed(2)),
                 background: Some(StyleColor::Indexed(52)),
@@ -415,7 +415,7 @@ fn diff_gutter_markers_use_the_theme_alongside_pager_colors() {
     let row = crate::presentation::DiffRowLayout::new(8, None, None).render(
         vec![Span {
             text: "change".into(),
-            style: "ansi.diff".into(),
+            style: "diff.added".into(),
             base_style: None,
         }],
         "",

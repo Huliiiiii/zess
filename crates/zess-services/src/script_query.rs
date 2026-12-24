@@ -82,7 +82,7 @@ pub(super) fn read(operation: &str, args: &Value) -> Result<QueryRequest> {
             QueryRequest::DiffFiles {
                 source,
                 files,
-                render,
+                render: Some(render),
             }
         }
         "git.log" => {

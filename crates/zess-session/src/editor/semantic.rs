@@ -55,28 +55,11 @@ fn item_content(display: &Display) -> ViewContent {
     }
 }
 
-fn diff_content(diff: &diff::Diff, presentation: diff::Presentation) -> ViewContent {
-    if presentation == diff::Presentation::Rendered
-        && let Some(rendered) = &diff.rendered
-    {
-        return ViewContent::Items {
-            rows: rendered
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(index, row)| SemanticRow {
-                    line_number: None,
-                    id: index.to_string(),
-                    text: String::new(),
-                    matches: Vec::new(),
-                    prefix: Vec::new(),
-                    cells: vec![row.spans.clone()],
-                    style: String::new(),
-                    depth: 0,
-                })
-                .collect(),
-        };
-    }
+fn snapshot_title(id: &SnapshotId) -> String {
+    format!("{}@{}", id.path, &id.commit[..8.min(id.commit.len())])
+}
+
+fn diff_content(diff: &diff::Diff) -> ViewContent {
     ViewContent::Items {
         rows: diff
             .index
@@ -137,12 +120,8 @@ fn gutter_width(options: &Value, digits: usize, width: usize) -> usize {
 }
 
 fn layout_diff_view(view: &mut View, diff: &diff::Diff, body: &ViewBody, options: &Value) {
-    let presentation = view.location.diff_presentation;
-    let index = diff.index(presentation);
+    let index = &diff.index;
     if view.location.scroll_mode == ScrollMode::FollowSelection
-        && (presentation == diff::Presentation::Raw
-            || diff.rendered.is_none()
-            || diff.mapped_rendering())
         && let Some(rows) = view.location.diff_selection.rows(index)
     {
         view.location.scroll = view.location.scroll.min(*rows.start());
@@ -154,19 +133,15 @@ fn layout_diff_view(view: &mut View, diff: &diff::Diff, body: &ViewBody, options
         }
     }
     let inside = zess_ui::diff_width_inside_gutters(body.width);
-    let gutter = if presentation == diff::Presentation::Rendered && diff.rendered.is_some() {
-        0
-    } else {
-        gutter_width(options, diff.line_number_width, inside)
-    };
-    view.location.scroll = view.location.scroll.min(
-        diff.display_rows(presentation)
-            .saturating_sub(body.height.max(1)),
-    );
-    view.location.horizontal_scroll = view.location.horizontal_scroll.min(
-        diff.display_width(presentation)
-            .saturating_sub(inside - gutter),
-    );
+    let gutter = gutter_width(options, diff.line_number_width, inside);
+    view.location.scroll = view
+        .location
+        .scroll
+        .min(diff.index.rows.len().saturating_sub(body.height.max(1)));
+    view.location.horizontal_scroll = view
+        .location
+        .horizontal_scroll
+        .min(diff.width.saturating_sub(inside - gutter));
 }
 
 fn layout_surface_rows(
@@ -283,11 +258,7 @@ impl Session {
                 ),
                 text.modified(),
             ),
-            Buffer::Snapshot { id, .. } => (
-                "snapshot".into(),
-                format!("{}@{}", id.path, &id.commit[..8.min(id.commit.len())]),
-                false,
-            ),
+            Buffer::Snapshot { id, .. } => ("snapshot".into(), snapshot_title(id), false),
             Buffer::PreviewText { path, .. } => ("preview".into(), path.clone(), false),
             Buffer::PreviewDiff { path, .. } => ("diff".into(), path.clone(), false),
             Buffer::Data { kind, modified, .. } => (
@@ -467,15 +438,9 @@ impl Session {
                 )
             }
             Buffer::PreviewDiff { diff, .. } => {
-                let presentation = view.location.diff_presentation;
-                let index = diff.index(presentation);
-                let mapped = presentation == diff::Presentation::Raw
-                    || diff.rendered.is_none()
-                    || diff.mapped_rendering();
-                let selection = mapped
-                    .then(|| view.location.diff_selection.rows(index))
-                    .flatten();
-                let primary = mapped.then(|| view.location.diff_selection.row()).flatten();
+                let index = &diff.index;
+                let selection = view.location.diff_selection.rows(index);
+                let primary = view.location.diff_selection.row();
                 let position = primary.and_then(|row| index.rows.get(row));
                 context.content = StatusContent::Diff {
                     old_line: position.and_then(|r| r.old_line),
@@ -483,11 +448,10 @@ impl Session {
                     selection_count: usize::from(position.is_some()),
                 };
                 context.mode = Some(
-                    match (mapped, &view.location.diff_selection) {
-                        (false, _) => "browse",
-                        (true, diff::Selection::Block { .. }) => "hunk",
-                        (true, diff::Selection::Line { .. }) => "line",
-                        (true, diff::Selection::Range { .. }) => "range",
+                    match &view.location.diff_selection {
+                        diff::Selection::Block { .. } => "hunk",
+                        diff::Selection::Line { .. } => "line",
+                        diff::Selection::Range { .. } => "range",
                     }
                     .into(),
                 );
@@ -503,7 +467,7 @@ impl Session {
                     .map(|row| row.to_string())
                     .collect();
                 (
-                    diff_content(diff, presentation),
+                    diff_content(diff),
                     ViewSelection::Items {
                         ids,
                         primary: primary.map(|row| row.to_string()),
@@ -639,7 +603,7 @@ impl Session {
                 column_alignment = display.column_alignment;
                 item_content(display)
             }
-            Buffer::PreviewDiff { diff, .. } => diff_content(diff, diff::Presentation::Raw),
+            Buffer::PreviewDiff { diff, .. } => diff_content(diff),
             _ => unreachable!("surface content must be a preview buffer"),
         };
         if !matches!(buffer, Buffer::PreviewText { .. }) {
@@ -790,7 +754,12 @@ impl Session {
                 zess_protocol::BufferKind::Data { name: kind.clone() },
                 *modified,
             ),
-            Buffer::Snapshot { .. } => (zess_protocol::BufferKind::Snapshot, false),
+            Buffer::Snapshot { id, .. } => (
+                zess_protocol::BufferKind::Snapshot {
+                    title: Some(snapshot_title(id)),
+                },
+                false,
+            ),
             Buffer::PreviewText { .. }
             | Buffer::PreviewDiff { .. }
             | Buffer::PreviewRows { .. } => (zess_protocol::BufferKind::Preview, false),

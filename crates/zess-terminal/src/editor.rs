@@ -439,6 +439,7 @@ pub(super) struct KeyContext<'a> {
     pub scopes: &'a [KeyScopeId],
     pub mode: ModeId,
     pub command_buffer_kind: Option<&'a str>,
+    pub focused_scope: Option<KeyScopeId>,
     pub page_scope: Option<KeyScopeId>,
     pub hint_group: Option<(&'static str, &'a [KeyScopeId])>,
 }
@@ -897,9 +898,10 @@ impl ClientEditor {
             context.scopes,
             context.mode,
         );
-        let title_scope = scopes
-            .last()
-            .copied()
+        let title_scope = context
+            .focused_scope
+            .filter(|scope| scopes.contains(scope))
+            .or_else(|| scopes.last().copied())
             .unwrap_or_else(|| self.identities.intern_scope("global"));
         let title = keymap.scope_label_id(title_scope).map_or_else(
             || self.identities.scope_name(title_scope).to_string(),

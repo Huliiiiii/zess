@@ -116,26 +116,9 @@ configure
 
 Linux 终端普通复制通过 OSC 52 交给终端，需终端支持并允许该操作。读取使用本机 provider：Wayland 使用 `wl-paste`，X11 使用 `xclip` 或 `xsel`。读取或写入失败时界面显示错误。远程会话使用客户端机器的剪贴板和 provider。
 
-## Git diff pager
+## Git 差异
 
-```wisp
-configure
-  (git git-commit-files)
-    diff-pager
-      options
-        program "delta"
-        args : array "--paging=never"
-  git
-    diff-pager
-      options
-        args : array "--paging=never" "--file-style=omit"
-```
-
-两个视图都会使用 `delta`。第二次声明只替换 `git` 的参数数组，`git-commit-files` 仍使用第一组参数。
-
-`diff-pager` 是包含非空 `program` 字符串和可选 `args` 字符串数组的对象。`args` 默认为空数组。后续声明省略 `args` 会保留已有参数，写 `args : array` 可以清空参数。对历史提交文件视图可同样配置 `git-commit-files`。程序直接以参数数组启动；旧的 shell 命令字符串不再接受。未设置时 Zess 不启动 pager，也不读取 `GIT_PAGER`、`pager.diff`、`core.pager` 或 `PAGER` 来选择 pager。
-
-示例要求 `delta` 已安装在会话所在主机，且位于启动 daemon 时的 PATH。Zess 在会话所在主机的仓库目录启动该程序，将 diff 写入其标准输入，并解析标准输出中的 UTF-8 和 ANSI 样式后展示。示例中的 `--paging=never` 让 delta 直接输出，而不等待交互式翻页。源码跳转和 hunk 导航依赖可靠的行映射；渲染程序提供的映射不足时，不能假定展示行对应源码。程序启动失败、返回非零状态或输出非 UTF-8 时，渲染报告错误。
+`Space g g` 打开的项目差异、`:git` 变更预览和历史提交的文件预览都使用内置差异视图。默认左右分栏，空间不足时自动合并为单栏。按 `Space g v` 切换布局，按 `Space g s` 切回分栏。
 
 ## SSH
 
