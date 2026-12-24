@@ -109,7 +109,8 @@ fn selection_and_secondary_cursors_preserve_syntax_attributes() {
             ..TextStyle::default()
         },
     )]);
-    let row = crate::TerminalRow::new(rows.first(), &styles);
+    let contrast = std::cell::RefCell::default();
+    let row = crate::TerminalRow::new(rows.first(), &styles, &contrast);
     let spans = rows[0]
         .spans
         .iter()

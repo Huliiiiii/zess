@@ -4,8 +4,8 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_ui::{
-    FrameRow, RowColumns, RowStyle, SELECTION_STYLE, Span, align_row, diff_width_inside_gutters,
-    skip_columns, spans_width,
+    FrameRow, JUMP_LABEL_STYLE, MATCH_STYLE, RowColumns, RowStyle, SELECTION_STYLE, SelectionStyle,
+    Span, align_row, diff_width_inside_gutters, skip_columns, spans_width,
 };
 
 pub(crate) fn header_style(options: Option<&Value>) -> &str {
@@ -75,6 +75,22 @@ pub(crate) struct ChangedLineStyle {
 }
 
 impl ChangedLineStyle {
+    pub(crate) fn is_source(span: &Span) -> bool {
+        let role = span.base_style.as_deref().unwrap_or(&span.style);
+        let role = role.strip_suffix(".staged").unwrap_or(role);
+        if !matches!(
+            role.strip_suffix(".word").unwrap_or(role),
+            "diff.added" | "diff.deleted"
+        ) {
+            return false;
+        }
+        // Gutters and editor overlays can inherit the line tint but own their foreground.
+        let top = span.style.as_str();
+        !matches!(top, JUMP_LABEL_STYLE | MATCH_STYLE | "diff.marker.overlap")
+            && !matches!(top.split('.').next(), Some("added" | "deleted" | "cursor"))
+            && SelectionStyle::parse(top).is_none()
+    }
+
     const fn body_style(self) -> &'static str {
         match (self.change, self.marker) {
             (ChangedLine::Added, HunkMarker::Staged) => "diff.added.staged",

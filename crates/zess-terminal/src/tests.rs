@@ -448,7 +448,8 @@ fn narrow_rows_keep_joined_emoji_and_following_cells_visible() {
     ] {
         let mut output = Vec::new();
         let styles = HashMap::default();
-        let row = TerminalRow::new(Some(&row), &styles);
+        let contrast = std::cell::RefCell::default();
+        let row = TerminalRow::new(Some(&row), &styles, &contrast);
         row.write(&mut output, 0..row.fitted(width).0).unwrap();
         assert_eq!(output, expected.as_bytes());
     }
@@ -463,7 +464,8 @@ fn terminal_rows_keep_graphemes_whole_across_style_changes() {
     let row = decoded.rows.pop().unwrap();
     for (width, expected) in [(0, ""), (2, "a"), (3, "a👩‍💻"), (4, "a👩‍💻X")] {
         let mut output = Vec::new();
-        let row = TerminalRow::new(Some(&row), &decoded.styles);
+        let contrast = std::cell::RefCell::default();
+        let row = TerminalRow::new(Some(&row), &decoded.styles, &contrast);
         row.write(&mut output, 0..row.fitted(width).0).unwrap();
 
         let printed = AnsiText::parse(std::str::from_utf8(&output).unwrap());
@@ -499,7 +501,8 @@ fn terminal_rows_fit_control_character_escapes_into_the_available_columns() {
     };
     let mut output = Vec::new();
     let styles = HashMap::default();
-    let row = TerminalRow::new(Some(&row), &styles);
+    let contrast = std::cell::RefCell::default();
+    let row = TerminalRow::new(Some(&row), &styles, &contrast);
     row.write(&mut output, 0..row.fitted(2).0).unwrap();
 
     let printed = zess_ui::AnsiText::parse(std::str::from_utf8(&output).unwrap());

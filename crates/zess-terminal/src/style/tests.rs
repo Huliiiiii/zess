@@ -2,6 +2,132 @@ use super::*;
 use crate::{TerminalRow, presentation::ChangedLine};
 
 #[test]
+fn diff_contrast_lifts_muted_text_without_flattening_the_theme() {
+    use perceive_color::{Color, apca::apca_contrast};
+    use zess_ui::Span;
+
+    let rgb = |red, green, blue| StyleColor::Rgb { red, green, blue };
+    let color = |value| {
+        let Some(StyleColor::Rgb { red, green, blue }) = value else {
+            panic!("the diff uses a true-color palette")
+        };
+        Color::from_srgb8(red, green, blue)
+    };
+    let comment = TextStyle {
+        foreground: Some(rgb(93, 99, 111)),
+        attributes: vec![StyleAttribute::Italic],
+        ..TextStyle::default()
+    };
+    let mut styles = HashMap::from([("comment".into(), comment.clone())]);
+    for (role, background, light_text) in [
+        ("diff.added", rgb(40, 59, 55), true),
+        ("diff.deleted", rgb(62, 52, 59), true),
+        ("diff.added.word", rgb(42, 84, 58), true),
+        ("diff.deleted.word", rgb(104, 15, 32), true),
+        ("diff.added.staged", rgb(224, 237, 220), false),
+        ("diff.deleted.word.staged", rgb(250, 196, 209), false),
+    ] {
+        styles.insert(
+            role.into(),
+            TextStyle {
+                background: Some(background),
+                ..TextStyle::default()
+            },
+        );
+        let contrast = std::cell::RefCell::default();
+        let row = TerminalRow::new(None, &styles, &contrast);
+        let span = Span {
+            text: "changed".into(),
+            style: "comment.line".into(),
+            base_style: Some(role.into()),
+        };
+        let resolved = row.style(&span);
+        assert_eq!(resolved.background, Some(background));
+        assert_eq!(resolved.attributes, comment.attributes);
+        let lc = apca_contrast(color(resolved.foreground), color(resolved.background));
+        assert_eq!(lc.is_sign_negative(), light_text, "{role}: {lc}");
+        let original = apca_contrast(color(comment.foreground), color(Some(background))).abs();
+        if original >= 45.0 {
+            assert_eq!(resolved.foreground, comment.foreground, "{role}");
+        } else {
+            assert!(lc.abs() > original && lc.abs() < 45.0, "{role}: {lc}");
+        }
+        assert_eq!(
+            row.style(&Span {
+                base_style: None,
+                ..span
+            }),
+            comment
+        );
+    }
+}
+
+#[test]
+fn diff_contrast_preserves_readable_text_gutter_colors_and_overlays() {
+    use zess_ui::Span;
+
+    let tint = StyleColor::Rgb {
+        red: 40,
+        green: 59,
+        blue: 55,
+    };
+    let gray = StyleColor::Rgb {
+        red: 93,
+        green: 99,
+        blue: 111,
+    };
+    let foreground = StyleColor::Rgb {
+        red: 172,
+        green: 178,
+        blue: 190,
+    };
+    let style = |foreground, background| TextStyle {
+        foreground,
+        background,
+        ..TextStyle::default()
+    };
+    let styles = HashMap::from([
+        ("diff.added".into(), style(None, Some(tint))),
+        ("keyword".into(), style(Some(foreground), None)),
+        ("added".into(), style(Some(gray), None)),
+        ("added.marker".into(), style(Some(gray), None)),
+        (JUMP_LABEL_STYLE.into(), style(Some(gray), None)),
+        ("ui.background".into(), style(None, Some(tint))),
+        ("function".into(), style(Some(gray), Some(tint))),
+        ("diff.deleted".into(), style(None, None)),
+        ("comment".into(), style(Some(gray), None)),
+        ("variable".into(), style(Some(StyleColor::Indexed(6)), None)),
+    ]);
+    let contrast = std::cell::RefCell::default();
+    let row = TerminalRow::new(None, &styles, &contrast);
+    for (role, foreground) in [
+        ("keyword", foreground),
+        ("added", gray),
+        ("added.marker", gray),
+        (JUMP_LABEL_STYLE, gray),
+        ("function", gray),
+        ("variable", StyleColor::Indexed(6)),
+    ] {
+        let span = Span {
+            text: "a".into(),
+            style: role.into(),
+            base_style: Some("diff.added".into()),
+        };
+        assert_eq!(
+            row.style(&span),
+            style(Some(foreground), Some(tint)),
+            "{role}"
+        );
+    }
+    let untinted = Span {
+        text: "a".into(),
+        style: "comment".into(),
+        base_style: Some("diff.deleted".into()),
+    };
+    assert_eq!(row.style(&untinted), style(Some(gray), Some(tint)));
+}
+
+#[test]
 fn word_jump_labels_use_their_own_colors_on_changed_lines() {
     use zess_ui::{FrameRow, Span};
 
@@ -27,7 +153,8 @@ fn word_jump_labels_use_their_own_colors_on_changed_lines() {
     ];
     ChangedLine::Deleted.with_marker(None).paint(&mut spans, 5);
     let row = FrameRow { spans };
-    let terminal = TerminalRow::new(Some(&row), &styles);
+    let contrast = std::cell::RefCell::default();
+    let terminal = TerminalRow::new(Some(&row), &styles, &contrast);
 
     let label = terminal.style(&row.spans[0]);
     assert_eq!(label.foreground, Some(StyleColor::Indexed(0)));
@@ -80,7 +207,8 @@ fn selected_rows_keep_semantic_foregrounds_and_attributes() {
         ],
     };
     let mut output = Vec::new();
-    let row = TerminalRow::new(Some(&row), &styles);
+    let contrast = std::cell::RefCell::default();
+    let row = TerminalRow::new(Some(&row), &styles, &contrast);
     row.write(&mut output, 0..row.fitted(12).0).unwrap();
     assert_eq!(
         output,
@@ -228,7 +356,8 @@ fn spans_inherit_the_status_background_until_their_role_overrides_it() {
             ],
         };
         let mut output = Vec::new();
-        let row = TerminalRow::new(Some(&row), &styles);
+        let contrast = std::cell::RefCell::default();
+        let row = TerminalRow::new(Some(&row), &styles, &contrast);
         row.write(&mut output, 0..row.fitted(30).0).unwrap();
         assert_eq!(
             output,
@@ -296,7 +425,8 @@ fn diff_gutter_markers_use_the_theme_alongside_pager_colors() {
         true,
     );
     let mut output = Vec::new();
-    let row = TerminalRow::new(Some(&row), &styles);
+    let contrast = std::cell::RefCell::default();
+    let row = TerminalRow::new(Some(&row), &styles, &contrast);
     row.write(&mut output, 0..row.fitted(8).0).unwrap();
     assert_eq!(
         output,

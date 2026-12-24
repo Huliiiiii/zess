@@ -2445,6 +2445,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "perceive-color"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84475964669991bcda58523a7a200915b5333e263b2f322cdb2c8caa707e44f9"
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4150,6 +4156,7 @@ dependencies = [
  "hegeltest",
  "imara-diff",
  "libc",
+ "perceive-color",
  "serde_json",
  "tempfile",
  "unicode-segmentation",

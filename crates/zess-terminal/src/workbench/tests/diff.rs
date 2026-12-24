@@ -258,7 +258,12 @@ fn assert_diff_gutter<'a>(frame: &'a Frame, column: u16, row: u16, role: &str) -
     let gap_column = column
         - u16::try_from(number.text.width()).expect("the fixture gutter fits the terminal width")
         - 1;
-    let terminal_row = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
+    let contrast = std::cell::RefCell::default();
+    let terminal_row = crate::TerminalRow::new(
+        Some(&frame.rows[usize::from(row)]),
+        &frame.styles,
+        &contrast,
+    );
     let number_style = role.strip_prefix("diff.").unwrap();
     let foreground = crate::style::resolve_in(number_style, &frame.styles).foreground;
     let background = crate::style::resolve_in(role, &frame.styles).background;
@@ -275,7 +280,8 @@ fn assert_diff_gutter<'a>(frame: &'a Frame, column: u16, row: u16, role: &str) -
 }
 
 fn assert_diff_background(frame: &Frame, x: u16, y: u16, role: &str) {
-    let row = crate::TerminalRow::new(Some(&frame.rows[usize::from(y)]), &frame.styles);
+    let contrast = std::cell::RefCell::default();
+    let row = crate::TerminalRow::new(Some(&frame.rows[usize::from(y)]), &frame.styles, &contrast);
     let expected = crate::style::resolve_in(role, &frame.styles).background;
     assert!(expected.is_some());
     assert_eq!(
@@ -287,7 +293,12 @@ fn assert_diff_background(frame: &Frame, x: u16, y: u16, role: &str) {
 
 fn assert_solid_diff_line(frame: &Frame, text: &str, right: u16, role: &str) {
     let (column, row) = hit(frame, text);
-    let terminal_row = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
+    let contrast = std::cell::RefCell::default();
+    let terminal_row = crate::TerminalRow::new(
+        Some(&frame.rows[usize::from(row)]),
+        &frame.styles,
+        &contrast,
+    );
     let gutter = assert_diff_gutter(frame, column, row, role);
     let body_style = crate::style::resolve_in(role, &frame.styles);
     assert!(body_style.background.is_some());
@@ -1131,7 +1142,12 @@ fn assert_inline_diff(frame: &Frame, prefix: &str, word: &str, role: &str) {
     let (column, row) = hit(frame, &format!("{prefix}{word}"));
     let word_start = column + u16::try_from(prefix.width()).expect("the prefix fits in the frame");
     let marker = assert_diff_gutter(frame, column, row, role);
-    let terminal = crate::TerminalRow::new(Some(&frame.rows[usize::from(row)]), &frame.styles);
+    let contrast = std::cell::RefCell::default();
+    let terminal = crate::TerminalRow::new(
+        Some(&frame.rows[usize::from(row)]),
+        &frame.styles,
+        &contrast,
+    );
     let line = crate::style::resolve_in(role, &frame.styles).background;
     let changed = crate::style::resolve_in(&format!("{role}.word"), &frame.styles).background;
     assert!(line.is_some() && changed.is_some());

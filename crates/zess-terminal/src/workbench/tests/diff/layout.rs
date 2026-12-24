@@ -174,7 +174,9 @@ fn git_sidebar_keeps_directory_and_file_colors_across_selection_and_filter_match
 
     let frame = workbench.render(&state, 120, 12).unwrap();
     let style_at = |x, y| {
-        let row = crate::TerminalRow::new(Some(&frame.rows[usize::from(y)]), &frame.styles);
+        let contrast = std::cell::RefCell::default();
+        let row =
+            crate::TerminalRow::new(Some(&frame.rows[usize::from(y)]), &frame.styles, &contrast);
         row.style(span_at(&frame, x, y))
     };
     for label in ["▾ 目录", "▾ src"] {

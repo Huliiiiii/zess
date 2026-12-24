@@ -13,6 +13,7 @@ zess-error.workspace = true
 crossterm = { workspace = true, features = ["event-stream", "osc52"] }
 futures-core = "0.3.34"
 imara-diff.workspace = true
+perceive-color = "0.1.1"
 serde_json.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true

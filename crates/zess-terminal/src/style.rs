@@ -10,6 +10,9 @@ use zess_ui::{
     StyleAttribute, StyleColor, TextStyle,
 };
 
+mod contrast;
+pub(crate) use contrast::DiffContrast;
+
 #[cfg(test)]
 mod tests;
 

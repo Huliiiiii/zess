@@ -1,4 +1,6 @@
-use std::{borrow::Cow, collections::HashMap, fmt::Write as _, io::Write, ops::Range};
+use std::{
+    borrow::Cow, cell::RefCell, collections::HashMap, fmt::Write as _, io::Write, ops::Range,
+};
 
 use anyhow::{Context, Result};
 use crossterm::{
@@ -14,7 +16,7 @@ use zess_error::ErrorReport;
 use zess_protocol::SessionStatus;
 use zess_ui::{CursorShape, Frame, FrameRow, Span, StyleAttribute, TextStyle, fitting_prefix};
 
-use crate::style;
+use crate::{presentation::ChangedLineStyle, style};
 
 const BLOCK_CURSOR_STYLE: &str = "cursor.primary";
 
@@ -44,16 +46,22 @@ pub(super) struct TerminalRow<'a> {
     spans: &'a [Span],
     text: Vec<Cow<'a, str>>,
     styles: &'a HashMap<String, TextStyle>,
+    contrast: &'a RefCell<style::DiffContrast>,
 }
 
 impl<'a> TerminalRow<'a> {
-    pub(super) fn new(row: Option<&'a FrameRow>, styles: &'a HashMap<String, TextStyle>) -> Self {
+    pub(super) fn new(
+        row: Option<&'a FrameRow>,
+        styles: &'a HashMap<String, TextStyle>,
+        contrast: &'a RefCell<style::DiffContrast>,
+    ) -> Self {
         let spans = row.map_or(&[][..], |row| row.spans.as_slice());
         let text = spans.iter().map(|span| sanitize(&span.text)).collect();
         Self {
             spans,
             text,
             styles,
+            contrast,
         }
     }
 
@@ -70,10 +78,19 @@ impl<'a> TerminalRow<'a> {
             .get("ui.background")
             .cloned()
             .unwrap_or_default();
-        if let Some(role) = span.base_style.as_deref() {
-            base = base.patch(&resolve(role));
+        let overlay = resolve(&span.style);
+        let has_line_background = if let Some(role) = span.base_style.as_deref() {
+            let layer = resolve(role);
+            base = base.patch(&layer);
+            overlay.background.is_none() && layer.background.is_some()
+        } else {
+            overlay.background.is_some()
+        };
+        let mut resolved = base.patch(&overlay);
+        if has_line_background && ChangedLineStyle::is_source(span) {
+            self.contrast.borrow_mut().apply(&mut resolved);
         }
-        base.patch(&resolve(&span.style))
+        resolved
     }
 
     fn same_style(&self, span: &Span, previous: &Self, old_span: &Span, same_styles: bool) -> bool {
@@ -242,6 +259,7 @@ pub struct TerminalRows {
     size: (u16, u16),
     rows: Vec<FrameRow>,
     styles: HashMap<String, TextStyle>,
+    contrast: style::DiffContrast,
 }
 
 impl TerminalRows {
@@ -254,6 +272,11 @@ impl TerminalRows {
     ) -> Result<()> {
         let same_size = self.size == (width, height);
         let same_styles = same_size && self.styles == *styles;
+        let contrast = RefCell::new(if same_styles {
+            std::mem::take(&mut self.contrast)
+        } else {
+            style::DiffContrast::default()
+        });
         let background = styles
             .get("ui.background")
             .and_then(|style| style.background);
@@ -270,10 +293,10 @@ impl TerminalRows {
                 continue;
             }
 
-            let current = TerminalRow::new(current_row, styles);
+            let current = TerminalRow::new(current_row, styles, &contrast);
             let (end, columns) = current.fitted(width);
             let (start, column, end, repaint_tail) = if same_size {
-                let old = TerminalRow::new(old_row, &self.styles);
+                let old = TerminalRow::new(old_row, &self.styles, &contrast);
                 let (start, column) = current.unchanged_prefix(&old, width, same_styles);
                 let (old_end, old_columns) = old.fitted(width);
                 let end = if columns == old_columns && start < end {
@@ -324,6 +347,7 @@ impl TerminalRows {
         self.size = (width, height);
         self.rows = rows;
         self.styles.clone_from(styles);
+        self.contrast = contrast.into_inner();
         Ok(())
     }
 
