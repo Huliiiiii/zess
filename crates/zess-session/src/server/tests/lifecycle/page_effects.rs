@@ -1061,8 +1061,8 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     use cache::{git, page_input};
     use zess_git::{DiffSide, DiffTarget};
     use zess_protocol::resource::{
-        GitComparison, GitComparisonDocument, GitComparisonOutcome, PagePatch, ResourceEvent,
-        ResourceUpdateKind,
+        GitComparison, GitComparisonDocument, GitComparisonOutcome, PagePatch, ProjectChange,
+        ResourceEvent, ResourceUpdateKind,
     };
 
     let server = Server::start("keep");
@@ -1144,11 +1144,16 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
         original_path: None,
     };
     let other_document = open_staged(&mut client, 2, "file:other.txt", other.clone());
-    assert!(matches!(
-        other_document.comparison,
-        GitComparison::Staged { target, patch_revision: Some(other_revision), .. }
-            if target == other && other_revision != revision
-    ));
+    let GitComparison::Staged {
+        target: other_target,
+        patch_revision: Some(other_revision),
+        ..
+    } = other_document.comparison
+    else {
+        panic!("expected the second staged comparison");
+    };
+    assert_eq!(other_target, other);
+    assert_ne!(other_revision, revision);
 
     client.command(
         1,
@@ -1199,6 +1204,36 @@ fn unstaging_a_hunk_from_the_git_sidebar_comparison_preserves_other_staged_and_d
     );
     assert_eq!(git(&server, &["show", ":other.txt"]), "other staged");
     assert_eq!(fs::read_to_string(&path).unwrap(), disk);
+    let unstage_other = |revision| CommandAction::ApplyProjectChanges {
+        subscription_id: 1,
+        changes: vec![ProjectChange::Unstage {
+            revision,
+            target: other.clone(),
+            ranges: vec![zess_git::LineChange {
+                original: 0..1,
+                modified: 0..1,
+            }],
+        }],
+    };
+    client.command(2, unstage_other(revision));
+    assert!(matches!(
+        client.result(2),
+        OperationResult::Completed {
+            outcome: CommandOutcome::Failed { .. },
+            ..
+        }
+    ));
+    assert_eq!(git(&server, &["show", ":other.txt"]), "other staged");
+
+    client.command(3, unstage_other(other_revision));
+    assert!(matches!(
+        client.result(3),
+        OperationResult::Completed {
+            outcome: CommandOutcome::GitUpdated { .. },
+            ..
+        }
+    ));
+    assert_eq!(git(&server, &["show", ":other.txt"]), "other baseline");
 }
 
 #[test]

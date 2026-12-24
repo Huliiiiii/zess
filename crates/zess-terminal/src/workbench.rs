@@ -1222,7 +1222,9 @@ impl Workbench {
         )?;
         if matches!(
             action,
-            CommandAction::ApplyPagePatch { .. } | CommandAction::StageWorktreeDeletion { .. }
+            CommandAction::ApplyPagePatch { .. }
+                | CommandAction::ApplyProjectChanges { .. }
+                | CommandAction::StageWorktreeDeletion { .. }
         ) {
             self.submit_git_project_patch(id);
         }

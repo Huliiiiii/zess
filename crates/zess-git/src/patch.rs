@@ -457,7 +457,12 @@ impl IndexPatch {
         })
     }
 
-    fn apply(self, repository: &Repository, cancellation: &impl Execution) -> Result<()> {
+    fn apply(
+        self,
+        repository: &Repository,
+        index: Option<&Path>,
+        cancellation: &impl Execution,
+    ) -> Result<()> {
         let prefix = repository.git_checked(&["rev-parse", "--show-prefix"], cancellation)?;
         let prefix = std::str::from_utf8(&prefix)?
             .strip_suffix('\n')
@@ -475,6 +480,9 @@ impl IndexPatch {
             "--cached",
             "--whitespace=nowarn",
         ]);
+        if let Some(index) = index {
+            command.env("GIT_INDEX_FILE", index);
+        }
         if self.side == DiffSide::Staged {
             command.arg("--reverse");
         }
@@ -500,6 +508,15 @@ impl IndexPatch {
 
 impl Repository {
     pub fn apply_patch(&self, request: &PatchRequest, cancellation: &impl Execution) -> Result<()> {
-        IndexPatch::prepare(self, request, cancellation)?.apply(self, cancellation)
+        IndexPatch::prepare(self, request, cancellation)?.apply(self, None, cancellation)
+    }
+
+    pub(super) fn apply_patch_to_index(
+        &self,
+        request: &PatchRequest,
+        index: &Path,
+        cancellation: &impl Execution,
+    ) -> Result<()> {
+        IndexPatch::prepare(self, request, cancellation)?.apply(self, Some(index), cancellation)
     }
 }

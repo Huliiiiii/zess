@@ -312,6 +312,26 @@ impl Pages {
                 target: CommandTarget::Page { input, .. },
                 request: HostRequest::BufferEvent { kind, event, .. },
             } => (input, kind, event),
+            CommandAction::ApplyProjectChanges { changes, .. } => {
+                ensure!(
+                    changes
+                        .iter()
+                        .all(|change| !worktree.pending.contains_key(change.path())),
+                    "wait for Git to finish updating the selected files"
+                );
+                for change in changes {
+                    worktree.pending.insert(
+                        change.path().into(),
+                        PendingStage {
+                            source: StageSource::Command(id),
+                            status: None,
+                            file_side: None,
+                        },
+                    );
+                }
+                worktree.items_revision += 1;
+                return Ok(true);
+            }
             CommandAction::ApplyPagePatch {
                 request:
                     zess_protocol::resource::PagePatch {

@@ -478,15 +478,27 @@ fn project_diff_bindings(registry: &mut Registry<()>) {
 
 fn text_bindings(workbench: &mut Workbench) {
     let mut registry = Registry::<()>::default();
-    registry.command(
-        "git.diff.stage-hunk",
-        "Stage Git hunk",
-        zess_plugin::CommandScope::focused(&["git-preview-unstaged"]),
-        HostRequest::Action {
-            name: "git.diff.stage-hunk".into(),
-            argument: Value::Null,
-        },
-    );
+    for (key, command, scopes) in [
+        (
+            "a",
+            "git.diff.stage-hunk",
+            &["git-project-diff", "git-preview-unstaged"][..],
+        ),
+        ("u", "git.diff.unstage-hunk", &["git-project-diff"]),
+    ] {
+        registry.command(
+            command,
+            command,
+            zess_plugin::CommandScope::focused(scopes),
+            HostRequest::Action {
+                name: command.into(),
+                argument: Value::Null,
+            },
+        );
+        for mode in ["normal", "select"] {
+            registry.binding("git-project-diff", mode, &["space", "g", key], command);
+        }
+    }
     registry.binding(
         "git-preview-unstaged",
         "normal",

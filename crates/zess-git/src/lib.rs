@@ -101,7 +101,7 @@ pub mod mutation;
 pub mod patch;
 mod renderer;
 pub use live_diff::{
-    GitIndexVersion, INDEX_STAGING_PREFIX, IndexIdentity, IndexSnapshot, LineChange,
+    GitIndexVersion, INDEX_STAGING_PREFIX, IndexIdentity, IndexSnapshot, LineChange, ProjectEdit,
     UnsupportedIndexEntry, compare_lines, select_lines,
 };
 pub use renderer::{DiffRenderOptions, DiffRenderer, PagerCommand};

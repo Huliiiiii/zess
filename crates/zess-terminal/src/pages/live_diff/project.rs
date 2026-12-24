@@ -487,39 +487,6 @@ fn selects_fold(text: &TextBuffer, selection: &Range<usize>, lines: Range<usize>
     start.max(selection.start) < end.min(selection.end)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ProjectHunk {
-    Staged { baseline: bool, line: usize },
-    Unstaged { baseline: bool, line: usize },
-    Overlap,
-}
-
-impl ProjectHunk {
-    const fn marker(self) -> HunkMarker {
-        match self {
-            Self::Staged { .. } => HunkMarker::Staged,
-            Self::Unstaged { .. } => HunkMarker::Unstaged,
-            Self::Overlap => HunkMarker::Overlap,
-        }
-    }
-}
-
-fn project_hunk_at(
-    changes: &[AlignedChange],
-    hunks: &[ProjectHunk],
-    row: usize,
-    layout: Layout,
-) -> Option<ProjectHunk> {
-    let rows = |change: &AlignedChange| match layout {
-        Layout::Unified => change.display.start..change.display.end.max(change.display.start + 1),
-        Layout::Split => change.split.start..change.split.end.max(change.split.start + 1),
-    };
-    let index = changes.partition_point(|change| rows(change).end <= row);
-    rows(changes.get(index)?)
-        .contains(&row)
-        .then_some(hunks[index])
-}
-
 enum StagedComparison {
     Published(Rc<[AlignedChange]>),
     Optimistic(u64),
@@ -529,97 +496,9 @@ enum StagedComparison {
 pub(crate) struct CombinedSection {
     pub(crate) editor: Editor,
     staged: StagedComparison,
-    unstaged: Rc<[AlignedChange]>,
-    pub(crate) hunks: Vec<ProjectHunk>,
 }
 
 impl CombinedSection {
-    pub(crate) fn selected_staged_patch(
-        &self,
-        staged: &Editor,
-        documents: &Documents,
-    ) -> Result<Option<PagePatch>> {
-        ensure!(
-            self.editor.section_layout_ready(documents),
-            "wait for the Git comparison to finish"
-        );
-        if self.editor.is_worktree_deleted() {
-            ensure!(
-                self.hunks
-                    .iter()
-                    .all(|hunk| matches!(hunk, ProjectHunk::Unstaged { .. })),
-                "open the unstaged comparison to select the deleted file's Index text"
-            );
-            self.editor.stage_worktree_deletion()?;
-            return Ok(None);
-        }
-        let lines = self.editor.selected_lines(documents)?;
-        let mut unstaged = false;
-        let mut patch = None;
-        for (change, hunk) in self.editor.changes.iter().zip(&self.hunks) {
-            let rows = change.lines.modified.clone();
-            if rows.is_empty() || !intersects_selection(&rows, &lines) {
-                continue;
-            }
-            match *hunk {
-                ProjectHunk::Overlap => anyhow::bail!(
-                    "the selection contains overlapping edits; open the exact Git comparison"
-                ),
-                ProjectHunk::Unstaged { .. } => {
-                    self.editor
-                        .validate_stage_selection(&change.lines, &lines)?;
-                    unstaged = true;
-                }
-                ProjectHunk::Staged { baseline, line } => {
-                    ensure!(
-                        selection_covers(&lines, rows),
-                        "select the entire staged hunk or clear the selection"
-                    );
-                    let source = if baseline {
-                        SectionSource::Baseline
-                    } else {
-                        SectionSource::Current
-                    };
-                    let (revision, target, hunk) = staged
-                        .staged_hunk_at(source, line, documents)
-                        .map_err(anyhow::Error::msg)?;
-                    patch
-                        .get_or_insert_with(|| PagePatch {
-                            revision,
-                            side: DiffSide::Staged,
-                            target: target.clone(),
-                            rows: Vec::new(),
-                        })
-                        .rows
-                        .push(hunk.rows.clone());
-                }
-            }
-        }
-        ensure!(unstaged || patch.is_some(), "select a Git change");
-        ensure!(
-            !unstaged || patch.is_none(),
-            "the selection contains staged and unstaged edits; open the exact Git comparison"
-        );
-        Ok(patch)
-    }
-
-    pub(crate) fn hunk(&self, documents: &Documents, layout: Layout) -> Option<ProjectHunk> {
-        if !self.editor.section_layout_ready(documents) {
-            return None;
-        }
-        project_hunk_at(
-            &self.editor.changes,
-            &self.hunks,
-            section_source_row(
-                &self.editor.changes,
-                layout,
-                self.editor.section_source_cursor(documents),
-                self.editor.focus.is_baseline(),
-            ),
-            layout,
-        )
-    }
-
     pub(crate) fn render(
         &mut self,
         frame: &mut Frame,
@@ -628,19 +507,17 @@ impl CombinedSection {
         section_focused: bool,
         selection: Option<&SectionSelection>,
     ) {
-        self.editor.render_project_section(
-            frame,
-            documents,
-            viewport,
-            section_focused,
-            selection,
-            Some(&self.hunks),
-        );
+        self.editor
+            .render_section(frame, documents, viewport, section_focused, selection);
     }
 
     pub(crate) fn matches_sources(&self, staged: &Editor, unstaged: &Editor) -> bool {
         matches!(&self.staged, StagedComparison::Published(changes) if Rc::ptr_eq(changes, &staged.changes))
-            && Rc::ptr_eq(&self.unstaged, &unstaged.changes)
+            && self
+                .editor
+                .unstaged_changes
+                .as_ref()
+                .is_some_and(|changes| Rc::ptr_eq(changes, &unstaged.changes))
             && unstaged.pending_baseline.is_none()
             && unstaged.optimistic_index().is_none()
     }
@@ -669,12 +546,9 @@ impl CombinedSection {
         replacement.section_folds = unstaged.section_folds.clone();
         replacement.section_diff = unstaged.section_diff.clone();
         let editor = std::mem::replace(unstaged, replacement);
-        let (_, hunks) = combine_project_changes(&[], &editor.changes);
         Some(Self {
             staged: StagedComparison::Confirmed,
-            unstaged: editor.changes.clone(),
             editor,
-            hunks,
         })
     }
 
@@ -689,7 +563,11 @@ impl CombinedSection {
     pub(crate) fn matches_prediction(&self, unstaged: &Editor) -> bool {
         matches!(self.staged, StagedComparison::Optimistic(sequence)
             if unstaged.optimistic_index().is_some_and(|index| index.sequence == sequence))
-            && Rc::ptr_eq(&self.unstaged, &unstaged.changes)
+            && self
+                .editor
+                .unstaged_changes
+                .as_ref()
+                .is_some_and(|changes| Rc::ptr_eq(changes, &unstaged.changes))
     }
 
     pub(crate) fn update(
@@ -704,29 +582,44 @@ impl CombinedSection {
             Source::WorktreeDeletion(identity) => Source::WorktreeDeletion(identity.clone()),
             Source::Staged { .. } => return None,
         };
-        let head;
-        let predicted;
-        let (baseline, changes, staged) = if let Some(index) = unstaged.optimistic_index() {
-            predicted = AlignedChange::project(index.staged.clone());
-            (
-                index.head.as_ref().unwrap_or(&index.baseline).as_str(),
-                predicted.as_slice(),
-                StagedComparison::Optimistic(index.sequence),
-            )
+        let document = documents.text(unstaged.pane.buffer_id)?;
+        let mut comparison = unstaged.head_comparison.borrow_mut();
+        let staged = if let Some((index, previous_lines)) = &unstaged.optimistic {
+            let head = index.head.as_ref().unwrap_or(&index.baseline);
+            if comparison
+                .as_ref()
+                .is_none_or(|(previous, _)| previous != head)
+            {
+                // On the first stage, the previous Index already was HEAD.
+                // Reuse that comparison so the hunk stays visible during prediction.
+                let lines = if head == &index.baseline {
+                    previous_lines.clone()
+                } else {
+                    ComparisonLines::default()
+                };
+                *comparison = Some((head.clone(), lines));
+            }
+            StagedComparison::Optimistic(index.sequence)
         } else {
             let staged = staged?;
             // Only compose snapshots that share the exact same Index text.
             if documents.text(staged.pane.buffer_id)?.rope() != unstaged.index.rope() {
                 return None;
             }
-            head = staged.index.text();
-            (
-                head.as_str(),
-                staged.changes.as_ref(),
-                StagedComparison::Published(staged.changes.clone()),
-            )
+            if comparison
+                .as_ref()
+                .is_none_or(|(previous, _)| staged.index.rope() != previous.as_str())
+            {
+                *comparison = Some((Arc::new(staged.index.text()), ComparisonLines::default()));
+            }
+            StagedComparison::Published(staged.changes.clone())
         };
-        let (changes, hunks) = combine_project_changes(changes, &unstaged.changes);
+        let (baseline, lines) = comparison.as_ref()?;
+        let head = baseline.clone();
+        lines.poll(document, move || (*head).clone());
+        let changes = Rc::clone(&*lines.completed(document.version())?);
+        let baseline = baseline.as_str();
+
         // The worktree may see a newer Index before the staged comparison arrives.
         // Keep the displayed editor and its cursor until both sources agree.
         let mut editor = if let Some(previous) = take_previous() {
@@ -750,156 +643,15 @@ impl CombinedSection {
         };
         editor.pane = unstaged.pane;
         editor.compared_document = unstaged.compared_document;
-        editor.changes = AlignedChange::project(changes).into();
+        editor.changes = changes;
+        editor.unstaged_changes = Some(unstaged.changes.clone());
         editor.sync_section_fold_default(folds_open);
-        editor.rebuild_section(documents.text(editor.pane.buffer_id)?, true);
-        Some(Self {
-            editor,
-            staged,
-            unstaged: unstaged.changes.clone(),
-            hunks,
-        })
+        editor.rebuild_section(document, true);
+        Some(Self { editor, staged })
     }
-}
-
-fn combine_project_changes(
-    staged: &[AlignedChange],
-    unstaged: &[AlignedChange],
-) -> (Vec<LineChange>, Vec<ProjectHunk>) {
-    let staged = staged.iter().map(|change| {
-        let change = &change.lines;
-        let baseline = !change.original.is_empty();
-        let line = if baseline {
-            change.original.start
-        } else {
-            change.modified.start
-        };
-        (
-            change.modified.clone(),
-            change.original.len(),
-            change.modified.len(),
-            ProjectHunk::Staged { baseline, line },
-        )
-    });
-    let unstaged = unstaged.iter().map(|change| {
-        let change = &change.lines;
-        let baseline = change.modified.is_empty();
-        let line = if baseline {
-            change.original.start
-        } else {
-            change.modified.start
-        };
-        (
-            change.original.clone(),
-            change.original.len(),
-            change.modified.len(),
-            ProjectHunk::Unstaged { baseline, line },
-        )
-    });
-    let mut staged = staged.peekable();
-    let mut unstaged = unstaged.peekable();
-    let mut changes = Vec::new();
-    let mut hunks = Vec::new();
-    let mut old_end = 0;
-    let mut index_end = 0;
-    let mut live_end = 0;
-
-    while let Some((mut index, before, after, mut stage)) = match (staged.peek(), unstaged.peek()) {
-        (Some(left), Some(right)) if left.0.start <= right.0.start => staged.next(),
-        (_, Some(_)) => unstaged.next(),
-        (Some(_), None) => staged.next(),
-        (None, None) => None,
-    } {
-        let mut old_delta = 0;
-        let mut live_delta = 0;
-        let mut accumulate = |before: usize, after: usize, stage: ProjectHunk| match stage {
-            ProjectHunk::Staged { .. } => {
-                old_delta += before
-                    .checked_signed_diff(after)
-                    .expect("the staged line count change fits an isize");
-            }
-            ProjectHunk::Unstaged { .. } => {
-                live_delta += after
-                    .checked_signed_diff(before)
-                    .expect("the unstaged line count change fits an isize");
-            }
-            ProjectHunk::Overlap => unreachable!("source comparisons carry one staging side"),
-        };
-        accumulate(before, after, stage);
-        loop {
-            let (take_staged, next_index) = match (staged.peek(), unstaged.peek()) {
-                (Some(left), Some(right)) if left.0.start <= right.0.start => (true, &left.0),
-                (_, Some(right)) => (false, &right.0),
-                (Some(left), None) => (true, &left.0),
-                (None, None) => break,
-            };
-            // A zero-width change at a shared boundary is ambiguous in the combined view.
-            if next_index.start > index.end
-                || (next_index.start == index.end && !next_index.is_empty() && !index.is_empty())
-            {
-                break;
-            }
-            let (next, before, after, next_stage) = if take_staged {
-                staged.next()
-            } else {
-                unstaged.next()
-            }
-            .expect("the next source change was inspected before advancing");
-            index.end = index.end.max(next.end);
-            accumulate(before, after, next_stage);
-            stage = ProjectHunk::Overlap;
-        }
-
-        let gap = index.start - index_end;
-        let original = old_end + gap;
-        let modified = live_end + gap;
-        old_end = (original + index.len())
-            .checked_add_signed(old_delta)
-            .expect("the Index interval contains the staged lines whose length is replaced");
-        live_end = (modified + index.len())
-            .checked_add_signed(live_delta)
-            .expect("the Index interval contains the unstaged lines whose length is replaced");
-        index_end = index.end;
-        changes.push(LineChange {
-            original: original..old_end,
-            modified: modified..live_end,
-        });
-        hunks.push(stage);
-    }
-    (changes, hunks)
 }
 
 impl Editor {
-    pub(super) fn validate_stage_selection(
-        &self,
-        change: &LineChange,
-        lines: &[RangeInclusive<usize>],
-    ) -> Result<()> {
-        if change.original.is_empty() || selection_covers(lines, change.modified.clone()) {
-            return Ok(());
-        }
-
-        // Partial staging replaces Index lines by offset. A display-only gap
-        // can put a different old line (or no line) opposite the selected text.
-        let split = self.projected_changes(Layout::Split);
-        let aligned = |line| {
-            let offset = line - change.modified.start;
-            let old = change.original.start + offset;
-            section_source_row(split, Layout::Split, old, true)
-                == section_source_row(split, Layout::Split, line, false)
-        };
-        ensure!(
-            change.allows_partial_staging()
-                && lines.iter().all(|range| {
-                    let start = change.modified.start.max(*range.start());
-                    let end = change.modified.end.min(range.end().saturating_add(1));
-                    (start..end).all(aligned)
-                }),
-            "select the entire replacement to stage it"
-        );
-        Ok(())
-    }
-
     fn rebuild_section(&mut self, document: &TextBuffer, combined: bool) {
         self.section_diff = self
             .changes
@@ -1624,9 +1376,16 @@ impl Editor {
         &mut self,
         documents: &mut Documents,
         layout: Layout,
+        source: SectionSource,
         line: usize,
     ) {
-        let row = section_source_row(self.section_changes(documents, layout), layout, line, false);
+        let baseline = source == SectionSource::Baseline;
+        let row = section_source_row(
+            self.section_changes(documents, layout),
+            layout,
+            line,
+            baseline,
+        );
         let display = if self.section_geometry_available(documents) {
             let display = self.section_folds.display_row(layout, row);
             self.expand_section_row(documents, layout, display);
@@ -1634,7 +1393,7 @@ impl Editor {
         } else {
             row
         };
-        self.goto_section_row(documents, layout, display, false);
+        self.goto_section_row(documents, layout, display, baseline);
     }
 
     pub(crate) fn section_source<'a>(
@@ -1990,6 +1749,10 @@ impl Editor {
         self.baseline_hit.area = None;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The section projects one sequence of comparison rows into both panes so folds, selection overlays, gutter markers, and pointer hits use the same row mapping."
+    )]
     pub(crate) fn render_section(
         &mut self,
         frame: &mut Frame,
@@ -1997,22 +1760,6 @@ impl Editor {
         viewport: SectionViewport,
         section_focused: bool,
         selection: Option<&SectionSelection>,
-    ) {
-        self.render_project_section(frame, documents, viewport, section_focused, selection, None);
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The section projects one sequence of comparison rows into both panes so folds, selection overlays, gutter markers, and pointer hits use the same row mapping."
-    )]
-    fn render_project_section(
-        &mut self,
-        frame: &mut Frame,
-        documents: &mut Documents,
-        viewport: SectionViewport,
-        section_focused: bool,
-        selection: Option<&SectionSelection>,
-        project_hunks: Option<&[ProjectHunk]>,
     ) {
         let pane = self.pane;
         let Some(current_lines) = documents.line_count(pane.buffer_id) else {
@@ -2214,16 +1961,21 @@ impl Editor {
             let mut after = current_line.unwrap_or_default();
             let marker = if file_marker.is_some() && row.changed {
                 file_marker
-            } else if let Some(hunks) = project_hunks {
-                let raw = row
-                    .original
-                    .map(|line| (line, true))
-                    .or_else(|| row.current.map(|line| (line, false)));
-                raw.and_then(|(line, baseline)| {
-                    let raw = section_source_row(&self.changes, viewport.layout, line, baseline);
-                    project_hunk_at(&self.changes, hunks, raw, viewport.layout)
-                })
-                .map(ProjectHunk::marker)
+            } else if let Some(unstaged) = &self.unstaged_changes {
+                row.original
+                    .map(|line| (SectionSource::Baseline, line))
+                    .or_else(|| row.current.map(|line| (SectionSource::Current, line)))
+                    .and_then(|(source, line)| {
+                        let index = self.changes.partition_point(|change| {
+                            source.comparison_ranges(&change.lines).0.end <= line
+                        });
+                        self.changes
+                            .get(index)
+                            .filter(|change| {
+                                source.comparison_ranges(&change.lines).0.contains(&line)
+                            })
+                            .map(|change| project_hunks::marker(&change.lines, unstaged))
+                    })
             } else if row.changed {
                 staged_marker
             } else {

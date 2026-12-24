@@ -415,6 +415,12 @@ impl Session {
             } => self
                 .apply_page_patch(*subscription_id, request)
                 .map(|()| CommandOutcome::Applied),
+            CommandAction::ApplyProjectChanges {
+                subscription_id,
+                changes,
+            } => self
+                .apply_project_changes(*subscription_id, changes)
+                .map(|()| CommandOutcome::Applied),
             CommandAction::StageWorktreeDeletion {
                 subscription_id,
                 path,

@@ -207,6 +207,7 @@ impl QueuedCommand {
             }
             | CommandAction::AcknowledgeClientAction { .. }
             | CommandAction::SavePage { .. }
+            | CommandAction::ApplyProjectChanges { .. }
             | CommandAction::ApplyPagePatch { .. }
             | CommandAction::StageWorktreeDeletion { .. }
             | CommandAction::RestoreWorktreeDeletion { .. }

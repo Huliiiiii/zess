@@ -442,3 +442,125 @@ fn staging_a_deletion_at_end_of_file_requires_selecting_the_trailing_row() {
     assert_eq!(repo.git(&["show", ":file"]), edited);
     assert_eq!(fs::read_to_string(path).unwrap(), disk);
 }
+
+#[test]
+fn project_changes_restore_selected_head_lines_and_publish_the_whole_batch_together() {
+    use crate::{DiffSide, DiffTarget, LineChange, PatchRequest, ProjectEdit, patch::RawPatch};
+
+    let repo = Repository::new();
+    fs::write(repo.0.join("other"), "other baseline\n").unwrap();
+    fs::write(repo.0.join("deleted"), "removed\n").unwrap();
+    repo.git(&["add", "other", "deleted"]);
+    repo.commit("first\nsecond\nthird\nlast");
+    fs::write(repo.0.join("file"), "one\ntwo\nextra\nthree\nend").unwrap();
+    fs::write(repo.0.join("other"), "other staged\n").unwrap();
+    repo.git(&["add", "file", "other"]);
+    let deleted = repo.0.join("deleted");
+    fs::remove_file(&deleted).unwrap();
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let ComparisonContent::Text(snapshot) = repository
+        .deleted_worktree_snapshot(&deleted, &Execute)
+        .unwrap()
+    else {
+        panic!("expected a text index snapshot");
+    };
+    let raw = repository
+        .diff("other", None, Some(DiffSide::Staged), &Execute)
+        .unwrap();
+    let rows = RawPatch::parse(&raw)
+        .unwrap()
+        .hunks()
+        .next()
+        .unwrap()
+        .rows();
+    let edits = [
+        ProjectEdit::Patch(PatchRequest {
+            path: "other".into(),
+            original_path: None,
+            side: DiffSide::Staged,
+            raw,
+            rows: vec![rows],
+        }),
+        ProjectEdit::StageDeletion {
+            path: "deleted".into(),
+            index: snapshot.index,
+        },
+        ProjectEdit::Unstage {
+            target: DiffTarget {
+                path: "file".into(),
+                original_path: None,
+            },
+            raw: repo.diff(DiffSide::Staged),
+            ranges: vec![
+                LineChange {
+                    original: 1..2,
+                    modified: 1..3,
+                },
+                LineChange {
+                    original: 3..4,
+                    modified: 4..5,
+                },
+            ],
+        },
+    ];
+    fs::write(repo.0.join("file"), "external change\n").unwrap();
+    repo.git(&["add", "file"]);
+    let before = repo.git(&["ls-files", "--stage"]);
+    assert!(repository.apply_project_changes(&edits, &Execute).is_err());
+    assert_eq!(repo.git(&["ls-files", "--stage"]), before);
+
+    fs::write(repo.0.join("file"), "one\ntwo\nextra\nthree\nend").unwrap();
+    repo.git(&["add", "file"]);
+    fs::write(repo.0.join("file"), "disk text\n").unwrap();
+    fs::write(repo.0.join(".gitattributes"), "file filter=example\n").unwrap();
+    repo.git(&["config", "filter.example.clean", "sed s/^/clean-/"]);
+    repository.apply_project_changes(&edits, &Execute).unwrap();
+    assert_eq!(repo.git(&["show", ":file"]), "one\nsecond\nthree\nlast");
+    assert_eq!(repo.git(&["show", ":other"]), "other baseline\n");
+    assert_eq!(repo.git(&["ls-files", "deleted"]), "");
+    assert_eq!(
+        fs::read_to_string(repo.0.join("file")).unwrap(),
+        "disk text\n"
+    );
+}
+
+#[test]
+fn unstaging_a_project_hunk_restores_file_presence_and_mode_from_head() {
+    use crate::{DiffSide, DiffTarget, LineChange, ProjectEdit};
+
+    let repo = Repository::new();
+    let deleted = "deleted script";
+    let added = "added script";
+    fs::write(repo.0.join(deleted), "first\nsecond\nthird").unwrap();
+    repo.git(&["add", deleted]);
+    repo.git(&["update-index", "--chmod=+x", deleted]);
+    repo.git(&["commit", "--quiet", "-m", "baseline"]);
+    let baseline = repo.git(&["ls-files", "--stage"]);
+
+    repo.git(&["rm", "--cached", "--", deleted]);
+    fs::write(repo.0.join(deleted), "first\nworking\nthird").unwrap();
+    fs::write(repo.0.join(added), "first\nsecond\nthird").unwrap();
+    repo.git(&["add", added]);
+    let repository = crate::Repository::open(&repo.0).unwrap();
+    let unstage = |path: &str, original, modified| ProjectEdit::Unstage {
+        target: DiffTarget {
+            path: path.into(),
+            original_path: None,
+        },
+        raw: repository
+            .diff(path, None, Some(DiffSide::Staged), &Execute)
+            .unwrap(),
+        ranges: vec![LineChange { original, modified }],
+    };
+    let edits = [unstage(deleted, 1..2, 0..0), unstage(added, 0..0, 1..2)];
+    repository.apply_project_changes(&edits, &Execute).unwrap();
+    assert_eq!(repo.git(&["ls-files", "--stage"]), baseline);
+    assert_eq!(
+        fs::read_to_string(repo.0.join(deleted)).unwrap(),
+        "first\nworking\nthird"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.0.join(added)).unwrap(),
+        "first\nsecond\nthird"
+    );
+}

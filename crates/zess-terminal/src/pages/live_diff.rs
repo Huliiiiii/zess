@@ -26,10 +26,12 @@ use super::presentation::{put_row, put_rows};
 mod alignment;
 mod patch;
 mod project;
+mod project_hunks;
 mod section_diff;
 mod words;
 pub(super) use patch::PatchProjection;
-pub(crate) use project::{CombinedSection, ProjectHunk, SectionSelection, SectionViewport};
+pub(crate) use project::{CombinedSection, SectionSelection, SectionViewport};
+pub(crate) use project_hunks::ProjectHunks;
 #[cfg(test)]
 mod tests;
 
@@ -232,13 +234,16 @@ fn selected_worktree_lines(
     let document = documents
         .text(pane.buffer_id)
         .context("document has not loaded")?;
-    let lines: Vec<_> = document
-        .selections(pane.view_id)
-        .into_iter()
-        .map(|cursor| cursor.row.min(cursor.anchor_row)..=cursor.row.max(cursor.anchor_row))
-        .collect();
+    let lines = selected_source_lines(document, pane.view_id);
     ensure!(!lines.is_empty(), "select lines in the Git comparison");
     Ok(lines)
+}
+
+fn selected_source_lines(text: &TextBuffer, view: u64) -> Vec<RangeInclusive<usize>> {
+    text.selections(view)
+        .into_iter()
+        .map(|cursor| cursor.row.min(cursor.anchor_row)..=cursor.row.max(cursor.anchor_row))
+        .collect()
 }
 
 fn stage_worktree_lines(
@@ -724,6 +729,8 @@ pub(crate) struct Editor {
     unified: Option<UnifiedViewport>,
     split_scroll: SplitScroll,
     changes: Rc<[AlignedChange]>,
+    head_comparison: RefCell<Option<(Arc<String>, ComparisonLines)>>,
+    unstaged_changes: Option<Rc<[AlignedChange]>>,
     section_folds: project::SectionFolds,
     section_diff: Option<Rc<section_diff::SectionDiff>>,
     compared_document: Option<ComparedDocument>,
@@ -896,6 +903,8 @@ impl Editor {
             unified: None,
             split_scroll: SplitScroll::default(),
             changes: Rc::default(),
+            head_comparison: RefCell::default(),
+            unstaged_changes: None,
             section_folds: project::SectionFolds::default(),
             section_diff: None,
             compared_document: None,
@@ -1258,55 +1267,6 @@ impl Editor {
         selected_worktree_lines(self.pane, documents)
     }
 
-    pub(crate) fn project_selected_lines(
-        &self,
-        documents: &Documents,
-    ) -> Result<Vec<RangeInclusive<usize>>> {
-        ensure!(
-            self.section_layout_ready(documents),
-            "wait for the Git comparison to finish"
-        );
-        let lines = selected_worktree_lines(self.pane, documents)?;
-        let mut selected_change = false;
-        for change in self.project_hunks() {
-            if change.modified.is_empty() || !intersects_selection(&change.modified, &lines) {
-                continue;
-            }
-            if matches!(self.source, Source::Worktree(_)) {
-                self.validate_stage_selection(change, &lines)?;
-            }
-            selected_change = true;
-        }
-        ensure!(selected_change, "select a Git change");
-        // The line-based stage protocol uses the next current line as a deletion
-        // anchor. Project Diff selects deleted text on the baseline instead.
-        let last = documents
-            .line_count(self.pane.buffer_id)
-            .context("wait for the Git comparison to finish")?
-            .saturating_sub(1);
-        let mut selected = Vec::new();
-        for range in lines {
-            let mut start = *range.start();
-            for change in self
-                .project_hunks()
-                .filter(|change| change.modified.is_empty())
-            {
-                let anchor = change.modified_rows(last).start;
-                if !range.contains(&anchor) {
-                    continue;
-                }
-                if start < anchor {
-                    selected.push(start..=anchor - 1);
-                }
-                start = anchor + 1;
-            }
-            if start <= *range.end() {
-                selected.push(start..=*range.end());
-            }
-        }
-        Ok(selected)
-    }
-
     pub(crate) fn stage(&self, documents: &mut Documents) -> Result<()> {
         let lines = self.selected_lines(documents)?;
         self.stage_selected_worktree_lines(documents, lines)
@@ -1407,6 +1367,10 @@ impl Editor {
             .comparison_lines
             .worktree_hunk_at(self.pane, source, line, documents)
             .map_err(anyhow::Error::msg)?;
+        self.restore_change(&change, documents)
+    }
+
+    fn restore_change(&self, change: &LineChange, documents: &mut Documents) -> Result<()> {
         let start = self.index.line_to_char(change.original.start);
         let end = self.index.line_to_char(change.original.end);
         let replacement = self.index.rope().slice(start..end).to_string();

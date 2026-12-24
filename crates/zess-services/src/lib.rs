@@ -124,6 +124,7 @@ impl NativeServices {
         Ok(Self {
             workspace: Workspace {
                 root,
+                index_writer: Arc::default(),
                 index_writes: watcher::IndexWrites::new(filesystem.clone()),
                 comparison_revision: Arc::default(),
                 filesystem,

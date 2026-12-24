@@ -87,8 +87,8 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
         &state,
         &read,
         7,
-        "before\nother\nold\ncontext\n",
-        "a\nb\nc\ncontext\n",
+        "before\nkeep\nother\nkeep2\nold\ncontext\n",
+        "a\nkeep\nb\nkeep2\nc\ncontext\n",
     );
     project_frame_with_deletion(&mut workbench, &state, "before");
     command(&mut workbench, &state, "focus-right");
@@ -101,7 +101,10 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
             &DocumentViewState {
                 ranges: vec![
                     TextRange { anchor: 0, head: 1 },
-                    TextRange { anchor: 4, head: 7 },
+                    TextRange {
+                        anchor: 15,
+                        head: 18,
+                    },
                 ],
                 primary: 1,
                 mode: "normal".into(),
@@ -117,75 +120,12 @@ fn staging_disjoint_selections_keeps_the_gap_when_the_cursor_is_on_context() {
     assert!(matches!(
         workbench.documents.requests().as_slice(),
         [DocumentRequest::Stage { buffer_id: 7, request, .. }]
-            if request.lines == [0..=0, 2..=3]
+            if request.lines == [0..=0, 4..=4]
     ));
 }
 
 #[test]
-fn staging_selected_lines_requires_matching_offsets_or_the_whole_replacement() {
-    let baseline = "first(old)\npadding\nsecond(old)\n";
-    let current = "first(new)\nsecond(new)\nextra\n";
-    for (line, extend, expected) in [
-        ("second(new)", false, None),
-        ("extra", false, None),
-        (
-            "first(new)",
-            false,
-            Some("first(new)\npadding\nsecond(old)\n"),
-        ),
-        ("first(new)", true, Some(current)),
-    ] {
-        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
-        let [read] = comparison_reads(&workbench).try_into().unwrap();
-        publish_project_file(&mut workbench, &state, &read, 7, baseline, current);
-        let frame = project_frame_with_deletion(&mut workbench, &state, "padding");
-        for kind in [MouseKind::Press, MouseKind::Release] {
-            mouse(&mut workbench, &state, &frame, kind, line);
-        }
-        workbench.key("v", &state, 100).unwrap();
-        if extend {
-            for _ in 0..2 {
-                workbench.key("j", &state, 100).unwrap();
-            }
-        }
-
-        let Some(expected) = expected else {
-            assert!(workbench.git_selection_side(&state).is_none());
-            for name in ["diff.apply-selection", "git.diff.stage-hunk"] {
-                let mut effects = Vec::new();
-                assert!(
-                    workbench
-                        .native(name, Value::Null, &state, &mut effects)
-                        .is_err()
-                );
-                assert!(effects.is_empty());
-                assert!(workbench.documents.requests().is_empty());
-            }
-            continue;
-        };
-        for key in ["space", "g", "a"] {
-            workbench.key(key, &state, 100).unwrap();
-        }
-        let requests = workbench.documents.requests();
-        let [
-            DocumentRequest::Stage {
-                buffer_id: 7,
-                request,
-                ..
-            },
-        ] = requests.as_slice()
-        else {
-            panic!("the selection should stage exactly one change");
-        };
-        assert_eq!(
-            zess_git::select_lines(baseline, current, &request.lines).unwrap(),
-            expected
-        );
-    }
-}
-
-#[test]
-fn a_combined_diff_rejects_partial_staging_across_a_shifted_pair() {
+fn selecting_a_shifted_line_stages_the_whole_replacement_in_a_combined_diff() {
     let mut state = SessionSnapshot::default();
     state.editor_options.mouse = true;
     let mut workbench = Workbench {
@@ -227,28 +167,24 @@ fn a_combined_diff_rejects_partial_staging_across_a_shifted_pair() {
         mouse(&mut workbench, &state, &frame, kind, "second(new)");
     }
     workbench.key("v", &state, 100).unwrap();
-    assert!(workbench.git_selection_side(&state).is_none());
-    assert!(
-        workbench
-            .native("git.diff.stage-hunk", Value::Null, &state, &mut Vec::new())
-            .is_err()
-    );
-    assert!(workbench.documents.requests().is_empty());
-    command(&mut workbench, &state, "escape");
-    workbench.key("k", &state, 100).unwrap();
-    workbench.key("v", &state, 100).unwrap();
+    for key in ["space", "g", "a"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id: 7,
+            request,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("the selected line should stage one replacement");
+    };
     assert_eq!(
-        workbench.git_selection_side(&state),
-        Some(DiffSide::Unstaged)
+        zess_git::select_lines(&index, &current, &request.lines).unwrap(),
+        current
     );
-    let mut effects = Vec::new();
-    assert!(
-        workbench
-            .native("git.diff.unstage-hunk", Value::Null, &state, &mut effects)
-            .is_err()
-    );
-    assert!(effects.is_empty());
-    assert!(workbench.documents.requests().is_empty());
 }
 
 #[test]
@@ -1519,12 +1455,6 @@ fn project_diff_can_copy_and_stage_a_deleted_files_index_text() {
                 matches!(effect, Effect::ClipboardWrite { text, .. } if text == "sec")
             })
     );
-    assert!(
-        workbench
-            .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
-            .is_err()
-    );
-    command(&mut workbench, &state, "select-all");
     for key in ["space", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }

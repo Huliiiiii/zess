@@ -19,17 +19,14 @@ fn unified_selection_includes_deletions_between_current_lines_and_blocks_edits()
     for key in ["v", "j", "j", "l"] {
         workbench.key(key, &state, 100).unwrap();
     }
-    assert!(workbench.git_selection_side(&state).is_none());
-    for name in ["delete", "diff.apply-selection"] {
-        let mut effects = Vec::new();
-        assert!(
-            workbench
-                .native(name, Value::Null, &state, &mut effects)
-                .is_err()
-        );
-        assert!(effects.is_empty());
-        assert!(workbench.documents.requests().is_empty());
-    }
+    let mut effects = Vec::new();
+    assert!(
+        workbench
+            .native("delete", Value::Null, &state, &mut effects)
+            .is_err()
+    );
+    assert!(effects.is_empty());
+    assert!(workbench.documents.requests().is_empty());
     let effects = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(effects.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { primary: false, text } if text == "shared\nold Ω\nne"
@@ -180,13 +177,6 @@ fn keyboard_selection_yanks_across_project_files_to_the_chosen_register() {
     let frame = workbench.render(&state, 100, 12).unwrap();
     let (column, row) = hit(&frame, "Ω");
     assert_eq!(span_at(&frame, column, row).style, "selection");
-
-    assert!(workbench.git_selection_side(&state).is_none());
-    let mut effects = Vec::new();
-    let result = workbench.native("diff.apply-selection", Value::Null, &state, &mut effects);
-    assert!(result.is_err());
-    assert!(effects.is_empty());
-    assert!(workbench.documents.requests().is_empty());
 
     let effects = workbench.key("y", &state, 100).unwrap();
     assert!(effects.iter().any(|effect| matches!(effect,

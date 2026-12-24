@@ -43,6 +43,20 @@ fn diff_lines(marker: &str) -> String {
     lines
 }
 
+fn git_flow_version(first: &str, second: &str, third: &str) -> String {
+    let mut lines = String::new();
+    for line in 0..60 {
+        let marker = match line {
+            5 | 6 => first,
+            30 | 31 => second,
+            50 | 51 => third,
+            _ => "BASELINE_ALPHA",
+        };
+        writeln!(lines, "let value = {marker}_{line:02}").unwrap();
+    }
+    lines
+}
+
 const OLD_IMPL: &str = r"// Quantify the borrow of the fields independently of any lifetime in the input record.
 impl<B, K: InputRecord> RegisterParameters<B> for K";
 const NEW_IMPL: &str = r"// Quantify over field borrows independently of any lifetimes in `K`.
@@ -120,6 +134,11 @@ fn prepare_git_fixture(workspace: &Path, case: &str) -> Result<()> {
     }
 
     let (file, baseline, worktree) = match case {
+        "git-flow" => (
+            "diff.txt",
+            git_flow_version("BASELINE_ALPHA", "BASELINE_ALPHA", "BASELINE_ALPHA"),
+            git_flow_version("WORKTREE_DELTA", "STAGED_FAR", "WORKTREE_LAST"),
+        ),
         "alignment" => (
             "parameters.rs",
             parameters(OLD_IMPL, 1, false),
@@ -133,17 +152,33 @@ fn prepare_git_fixture(workspace: &Path, case: &str) -> Result<()> {
     };
 
     fs::write(workspace.join(file), baseline)?;
+    let driver = if case == "git-flow" { "false" } else { "" };
     for arguments in [
         &["init", "--quiet"][..],
         &["config", "user.name", "Terminal fixture"],
         &["config", "user.email", "terminal@example.invalid"],
         &["config", "commit.gpgsign", "false"],
         &["config", "core.hooksPath", "/dev/null"],
-        &["config", "diff.external", ""],
+        &["config", "diff.external", driver],
         &["add", "."],
         &["commit", "--quiet", "-m", "Terminal fixture baseline"],
     ] {
         git(workspace, arguments)?;
+    }
+
+    if case == "git-flow" {
+        let historical = git_flow_version("HISTORICAL_BETA", "BASELINE_ALPHA", "BASELINE_ALPHA");
+        // The second line is already staged, so the first project hunk is partially staged.
+        let index = git_flow_version("STAGED_GAMMA", "STAGED_FAR", "STAGED_LAST")
+            .replace("STAGED_GAMMA_06", "WORKTREE_DELTA_06");
+        fs::write(workspace.join(file), historical)?;
+        git(workspace, &["add", file])?;
+        git(
+            workspace,
+            &["commit", "--quiet", "-m", "Replace historical lines"],
+        )?;
+        fs::write(workspace.join(file), index)?;
+        git(workspace, &["add", file])?;
     }
 
     fs::write(workspace.join(file), worktree)?;
@@ -165,7 +200,7 @@ impl Fixture {
         prepare_git_fixture(&workspace, case)?;
         let config = root.path().join("init.w");
         let settings = match case {
-            "alignment" => "configure\n  editor\n    theme \"zed-one-dark\"\n",
+            "alignment" | "git-flow" => "configure\n  editor\n    theme \"zed-one-dark\"\n",
             "pages" => {
                 r#"configure
   files
@@ -528,6 +563,36 @@ fn git_reuses_the_scratch_pane_and_returns_to_the_file_comparison_after_commit()
         &[],
     )
 }
+
+#[test]
+#[ignore = "requires Bombadil 0.7.10; set BOMBADIL_BIN or install it on PATH"]
+fn git_project_diff_stages_an_overlap_and_unstages_the_selected_hunk() -> Result<()> {
+    let index = git_flow_version("WORKTREE_DELTA", "BASELINE_ALPHA", "STAGED_LAST");
+    let worktree = git_flow_version("WORKTREE_DELTA", "STAGED_FAR", "WORKTREE_LAST");
+    explore(
+        "git-flow",
+        &[
+            "project-diff-opened",
+            "overlap-focused",
+            "overlap-staged-and-next-hunk-focused-with-margin",
+            "one-line-selected",
+            "selected-hunk-unstaged-in-place",
+            "last-hunk-focused",
+            "changes-returned",
+            "history-opened",
+            "historical-commit-files-opened",
+            "historical-preview-defaults-to-split",
+            "historical-preview-unified-layout",
+            "historical-preview-split-layout-restored",
+            "historical-old-side-focused",
+            "historical-old-side-opens-parent-version",
+            "closed-normally",
+        ],
+        &[("diff.txt", worktree.as_bytes())],
+        &[("diff.txt", index.as_bytes())],
+    )
+}
+
 #[test]
 #[ignore = "requires Bombadil 0.7.10; set BOMBADIL_BIN or install it on PATH"]
 fn cancelling_temporary_input_preserves_text_and_named_registers() -> Result<()> {

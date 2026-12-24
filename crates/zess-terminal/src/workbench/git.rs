@@ -1307,27 +1307,10 @@ impl Workbench {
                 self.activate_git_project();
                 self.read_git_project(ProjectRead::Active);
             }
-            "diff.apply-selection"
-            | "git.diff.stage-hunk"
-            | "git.diff.unstage-hunk"
-            | "git.diff.restore-hunk"
-                if !project.active_fresh() =>
-            {
-                anyhow::bail!("wait for the Git comparison to finish");
-            }
             _ if project.active_editor().is_none_or(|editor| {
                 editor.pane != pane || self.documents.text(editor.pane.buffer_id).is_none()
             }) && (TextCommand::parse(name).is_some()
-                || matches!(
-                    name,
-                    "write"
-                        | "write-quit"
-                        | "reload"
-                        | "diff.apply-selection"
-                        | "git.diff.stage-hunk"
-                        | "git.diff.unstage-hunk"
-                        | "git.diff.restore-hunk"
-                )) =>
+                || matches!(name, "write" | "write-quit" | "reload")) =>
             {
                 anyhow::bail!("wait for the Git comparison to finish");
             }
@@ -1476,41 +1459,10 @@ impl Workbench {
             self.begin_git_project_hunk_jump(motion);
             return Ok(true);
         }
-        let requested = match name {
-            "git.diff.stage-hunk" => Some(DiffSide::Unstaged),
-            "git.diff.unstage-hunk" => Some(DiffSide::Staged),
-            _ => None,
-        };
-        let mut name = name;
-        if let Some(side) = requested
-            && self.active_git_project()
+        if self.active_git_project()
+            && let Some(action) = project::HunkAction::parse(name)
         {
-            let git = self.git.as_ref().unwrap();
-            let project = git.project().unwrap();
-            let editor = project
-                .active_editor()
-                .filter(|editor| {
-                    project.active_fresh() && editor.section_layout_ready(&self.documents)
-                })
-                .context("wait for the Git comparison to finish")?;
-            ensure!(
-                !git.pages.git_path_pending(editor.worktree_path()),
-                "wait for Git to finish updating this file"
-            );
-            if self.git_has_selection(state) {
-                name = "diff.apply-selection";
-            } else {
-                match project.cursor_hunk(&self.documents) {
-                    Some(CursorHunk::Exact(current)) if current == side => {}
-                    Some(CursorHunk::Overlap) => anyhow::bail!(
-                        "open the staged or working comparison to apply overlapping changes"
-                    ),
-                    _ => {
-                        self.begin_git_project_hunk_jump(zess_plugin::HunkMotion::Next);
-                        return Ok(true);
-                    }
-                }
-            }
+            return self.git_project_hunk_command(action, state, effects);
         }
         if TextCommand::parse(name).is_some()
             || matches!(
@@ -1545,7 +1497,7 @@ impl Workbench {
                 self.capture_stacks();
                 return self.remove_layers(&[id], false, state, effects);
             }
-            return self.git_comparison_command(name, requested, effects);
+            return self.git_comparison_command(name, effects);
         }
         Ok(false)
     }
@@ -1854,28 +1806,12 @@ impl Workbench {
         clippy::too_many_lines,
         reason = "The dispatch keeps each comparison command beside the side, pane, and subscription that determine its local edit or server request."
     )]
-    fn git_comparison_command(
-        &mut self,
-        name: &str,
-        requested: Option<DiffSide>,
-        effects: &mut Vec<Effect>,
-    ) -> Result<bool> {
+    fn git_comparison_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
         if name == "preview.return" {
             let pane = self.active_pane().unwrap();
             return Ok(self.close_git_comparison(pane));
         }
         if self.active_git_project() && self.git_project_command(name, effects)? {
-            return Ok(true);
-        }
-        if matches!(
-            name,
-            "diff.apply-selection"
-                | "git.diff.stage-hunk"
-                | "git.diff.unstage-hunk"
-                | "git.diff.restore-hunk"
-        ) && self.git_project_hunk_command(name, requested, effects)?
-        {
-            self.prepare_git_project_patch_jump(name);
             return Ok(true);
         }
         let registers = self.documents.registers();
@@ -1975,7 +1911,6 @@ impl Workbench {
                 self.text_effect(target, effect, effects);
             }
         }
-        self.prepare_git_project_patch_jump(name);
         Ok(true)
     }
 }

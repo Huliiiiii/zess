@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ComparisonContent, Execution, Repository, commit_oid, git_query_output};
 
+mod project;
+pub use project::ProjectEdit;
+
 #[cfg(test)]
 mod tests;
 
@@ -539,31 +542,43 @@ impl Repository {
         })
     }
 
-    fn write_stage_zero(
+    fn edit_index(
         &self,
-        root: &Path,
-        expected: &IndexIdentity,
-        entry: Option<&IndexEntry>,
-        execution: &impl Execution,
+        public: &Path,
+        deleted: &[PathBuf],
+        edit: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
-        let mut lock = self.lock_index(&expected.index)?;
-        let current = self.read_index_entry(root, &expected.index, &expected.path, execution)?;
-        ensure!(
-            current == expected.entry,
-            "Git index changed; refresh the comparison and select again"
-        );
-
+        let mut lock = self.lock_index(public)?;
         // Hold Git's public lock while updating the alternate index.
         // Start with the current on-disk index to preserve unrelated entries.
         let temporary = tempfile::Builder::new()
             .prefix(INDEX_STAGING_PREFIX)
-            .tempdir_in(expected.index.parent().context("Git index has no parent")?)?;
+            .tempdir_in(public.parent().context("Git index has no parent")?)?;
         let index = temporary.path().join("index");
-        match self.file_system.copy(&expected.index, &index) {
+        match self.file_system.copy(public, &index) {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("copy Git index"),
         }
+        edit(&index)?;
+        let contents = self.file_system.read(&index)?;
+        self.file_system.write(&lock.path, &contents)?;
+        for path in deleted {
+            self.ensure_worktree_file_deleted(path)?;
+        }
+        self.file_system.rename(&lock.path, public)?;
+        lock.published = true;
+        Ok(())
+    }
+
+    fn update_stage_zero(
+        &self,
+        root: &Path,
+        index: &Path,
+        path: &str,
+        entry: Option<&IndexEntry>,
+        execution: &impl Execution,
+    ) -> Result<()> {
         let arguments: &[&str] = match entry {
             Some(entry) => {
                 // --cacheinfo without --replace preserves indexed paths that overlap this path.
@@ -573,12 +588,12 @@ impl Repository {
                     "--cacheinfo",
                     &entry.mode,
                     &entry.oid,
-                    &expected.path,
+                    path,
                 ]
             }
-            None => &["update-index", "--force-remove", "--", &expected.path],
+            None => &["update-index", "--force-remove", "--", path],
         };
-        let command = self.live_diff_command(root, &index, arguments);
+        let command = self.live_diff_command(root, index, arguments);
         let output = execution.output_mutation(&command, &[])?;
         ensure!(
             output.status.success(),
@@ -586,19 +601,30 @@ impl Repository {
             String::from_utf8_lossy(&output.stderr).trim()
         );
         ensure!(
-            self.read_index_entry(root, &index, &expected.path, execution)?
+            self.read_index_entry(root, index, path, execution)?
                 .as_ref()
                 == entry,
             "Git index did not accept the staged document"
         );
-        let contents = self.file_system.read(&index)?;
-        self.file_system.write(&lock.path, &contents)?;
-        if entry.is_none() {
-            self.ensure_worktree_file_deleted(&root.join(&expected.path))?;
-        }
-        self.file_system.rename(&lock.path, &expected.index)?;
-        lock.published = true;
         Ok(())
+    }
+
+    fn write_stage_zero(
+        &self,
+        root: &Path,
+        expected: &IndexIdentity,
+        entry: Option<&IndexEntry>,
+        execution: &impl Execution,
+    ) -> Result<()> {
+        let deleted = entry.is_none().then(|| root.join(&expected.path));
+        self.edit_index(&expected.index, deleted.as_slice(), |index| {
+            let current = self.read_index_entry(root, index, &expected.path, execution)?;
+            ensure!(
+                current == expected.entry,
+                "Git index changed; refresh the comparison and select again"
+            );
+            self.update_stage_zero(root, index, &expected.path, entry, execution)
+        })
     }
 
     fn prepare_document_stage(

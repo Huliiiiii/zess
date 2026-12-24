@@ -81,6 +81,16 @@ impl crate::NativeServices {
         })
     }
 
+    pub fn start_project_changes(
+        &self,
+        affected: Vec<String>,
+        changes: Vec<zess_git::ProjectEdit>,
+    ) -> Result<PatchTask> {
+        self.start_patch_worker(Some(affected), move |_, repository, execution| {
+            repository.apply_project_changes(&changes, execution)
+        })
+    }
+
     pub fn start_worktree_deletion(
         &self,
         relative: PathBuf,

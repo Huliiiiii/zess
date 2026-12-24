@@ -92,12 +92,7 @@ fn a_diff_keeps_its_unsaved_worktree_while_waiting_for_the_first_snapshot() {
     assert!(workbench.active_git_project());
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "The combined layout shows staged, unstaged, and overlapping hunks so each visible row can be exercised against the corresponding comparison."
-)]
-fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
+fn open_combined_project_diff() -> (Workbench, SessionSnapshot, u64) {
     let mut state = SessionSnapshot::default();
     state.editor_options.mouse = true;
     let mut workbench = Workbench {
@@ -114,6 +109,218 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &["note.txt"]),
         &[],
     );
+    (workbench, state, subscription)
+}
+
+fn publish_staged_first_line(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    staged: &ComparisonRead,
+    head: &str,
+    index: &str,
+) {
+    publish_comparison(
+        workbench,
+        state,
+        staged,
+        9,
+        GitComparison::Staged {
+            target: staged.3.clone(),
+            baseline: head.into(),
+            patch_revision: Some(7),
+            hunks: vec![StagedHunk {
+                change: zess_git::LineChange {
+                    original: 0..1,
+                    modified: 0..1,
+                },
+                rows: PatchRow(3)..=PatchRow(4),
+            }],
+        },
+    );
+    workbench.documents.requests();
+    publish_project_snapshot(workbench, state, 9, DiffSide::Staged, index);
+}
+
+fn assert_first_hunk_unstaged(
+    effects: &[Effect],
+    subscription: u64,
+    target: &zess_git::DiffTarget,
+) {
+    let [
+        Effect::Command(CommandAction::ApplyPagePatch {
+            subscription_id,
+            request,
+        }),
+    ] = effects
+    else {
+        panic!("expected one staged patch to be reversed");
+    };
+    assert_eq!(*subscription_id, subscription);
+    assert_eq!(&request.target, target);
+    assert_eq!(request.side, DiffSide::Staged);
+    assert_eq!(request.revision, 7);
+    assert_eq!(request.rows, [PatchRow(3)..=PatchRow(4)]);
+}
+
+#[test]
+fn an_exact_index_to_live_change_skips_unstage_and_stages_the_live_text() {
+    let (mut workbench, state, _) = open_combined_project_diff();
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    let head = "original\ncontext\nlast\n";
+    let index = "indexed\ncontext\nlast\n";
+    let live = "working\ncontext\nchanged\n";
+    publish_project_file(&mut workbench, &state, &unstaged, 7, index, live);
+    workbench.render(&state, 100, 12).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_staged_first_line(&mut workbench, &state, &staged, head, index);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "original");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "working");
+    assert!(command(&mut workbench, &state, "git.diff.unstage-hunk").is_empty());
+    assert!(workbench.documents.requests().is_empty());
+    assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "working");
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id: 7,
+            request,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("the cursor hunk should produce a single stage request");
+    };
+    assert_eq!(
+        zess_git::select_lines(index, live, &request.lines).unwrap(),
+        "working\ncontext\nlast\n"
+    );
+}
+
+#[test]
+fn selecting_either_line_of_a_partially_staged_hunk_applies_the_requested_direction() {
+    for (keys, line, stage) in [
+        (&["space", "g", "a"][..], "indexed", true),
+        (&["space", "g", "u"], "working", false),
+        (&["space", "a"], "indexed", true),
+    ] {
+        let (mut workbench, state, subscription) = open_combined_project_diff();
+        let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+        let head = "original\nold\n";
+        let index = "indexed\nold\n";
+        let live = "indexed\nworking\n";
+        publish_project_file(&mut workbench, &state, &unstaged, 7, index, live);
+        workbench.render(&state, 100, 12).unwrap();
+        let [staged] = comparison_reads(&workbench).try_into().unwrap();
+        publish_staged_first_line(&mut workbench, &state, &staged, head, index);
+        let frame = project_frame_with_deletion(&mut workbench, &state, "original");
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            mouse(&mut workbench, &state, &frame, kind, line);
+        }
+        workbench.key("v", &state, 100).unwrap();
+        let mut effects = Vec::new();
+        for key in keys {
+            effects.extend(workbench.key(key, &state, 100).unwrap());
+        }
+        let requests = workbench.documents.requests();
+        if stage {
+            assert!(effects.is_empty());
+            let [
+                DocumentRequest::Stage {
+                    buffer_id: 7,
+                    request,
+                    ..
+                },
+            ] = requests.as_slice()
+            else {
+                panic!("staging the hunk should include the second line, got {requests:?}");
+            };
+            assert_eq!(
+                zess_git::select_lines(index, live, &request.lines).unwrap(),
+                live
+            );
+        } else {
+            assert!(requests.is_empty());
+            assert_first_hunk_unstaged(&effects, subscription, &staged.3);
+        }
+    }
+}
+
+#[test]
+fn toggling_a_cross_file_selection_chooses_the_direction_for_each_file() {
+    let mut state = SessionSnapshot::default();
+    state.editor_options.mouse = true;
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(
+            &state,
+            &["alpha.txt", "beta.txt"],
+            &["beta.txt"],
+            &["alpha.txt"],
+        ),
+        &[],
+    );
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    let index = "old first\nkeep\nold second\n";
+    let live = "new first\nkeep\nnew second\n";
+    publish_project_file(&mut workbench, &state, &alpha, 7, index, live);
+    project_frame_with_deletion(&mut workbench, &state, "old first");
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_staged_first_line(
+        &mut workbench,
+        &state,
+        &beta,
+        "before B\n",
+        "beta indexed\n",
+    );
+    command(&mut workbench, &state, "git.diff.layout.split");
+    let frame = project_frame_with_deletion(&mut workbench, &state, "before B");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "new second",
+    );
+    for kind in [MouseKind::Drag, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "indexed");
+    }
+    let effects = command(&mut workbench, &state, "diff.apply-selection");
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id: 7,
+            request,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("only alpha.txt should have a stage request, got {requests:?}");
+    };
+    assert_eq!(
+        zess_git::select_lines(index, live, &request.lines).unwrap(),
+        "old first\nkeep\nnew second\n"
+    );
+    assert_first_hunk_unstaged(&effects, subscription, &beta.3);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The combined layout shows staged and unstaged hunks alongside a reverted line so each visible row can be exercised against the corresponding comparison."
+)]
+fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
+    let (mut workbench, state, subscription) = open_combined_project_diff();
     let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(unstaged.2, DiffSide::Unstaged);
     let head = "old staged line\ncontext a\nold unstaged line\ncontext b\nreverted line\n";
@@ -150,28 +357,15 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
             ],
         },
     );
-    workbench
-        .apply_document(
-            DocumentEvent::Snapshot(DocumentSnapshot {
-                buffer_id: 9,
-                version: 1,
-                modified: false,
-                readonly: true,
-                language: None,
-                path: None,
-                text: index.into(),
-                history: zess_protocol::document::DocumentHistory::default(),
-            }),
-            &state,
-        )
-        .unwrap();
+    workbench.documents.requests();
+    publish_project_snapshot(&mut workbench, &state, 9, DiffSide::Staged, index);
     command(&mut workbench, &state, "git.diff.layout.unified");
     let frame =
         project_frame_with_deletion_at_height(&mut workbench, &state, "old staged line", 20);
     let staged_row = hit(&frame, "new staged line").1;
     let unstaged_row = hit(&frame, "new unstaged line").1;
-    let overlap_row = hit(&frame, "reverted line").1;
-    assert!(staged_row < unstaged_row && unstaged_row < overlap_row);
+    let reverted_row = hit(&frame, "reverted line").1;
+    assert!(staged_row < unstaged_row && unstaged_row < reverted_row);
     for (line, body, word) in [
         (
             "old staged line",
@@ -191,10 +385,10 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         assert_eq!(span_at(&frame, x - 1, y).base_style.as_deref(), Some(body));
     }
     assert!(
-        frame.rows[usize::from(overlap_row)]
+        !frame.rows[usize::from(reverted_row)]
             .spans
             .iter()
-            .any(|span| span.style == "diff.marker.overlap")
+            .any(|span| span.style.contains("marker"))
     );
     assert_eq!(
         frame
@@ -220,16 +414,7 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
         MouseKind::Press,
         "new staged line",
     );
-    for key in ["v", "j", "j"] {
-        workbench.key(key, &state, 100).unwrap();
-    }
-    assert!(workbench.git_selection_side(&state).is_none());
-    assert!(
-        workbench
-            .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
-            .is_err()
-    );
-    for key in ["k", "space", "g"] {
+    for key in ["v", "j", "j", "space", "g"] {
         workbench.key(key, &state, 100).unwrap();
     }
     assert!(matches!(
@@ -239,8 +424,15 @@ fn project_diff_routes_visible_hunks_to_their_git_comparisons() {
                 && request.target == staged.3
                 && request.rows == [PatchRow(3)..=PatchRow(4)]
     ));
-    workbench.key("k", &state, 100).unwrap();
+    assert!(workbench.documents.requests().is_empty());
     command(&mut workbench, &state, "escape");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "new staged line",
+    );
     for baseline in [false, true] {
         if baseline {
             workbench.key("k", &state, 100).unwrap();

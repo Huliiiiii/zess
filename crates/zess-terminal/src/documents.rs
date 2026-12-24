@@ -1110,17 +1110,10 @@ impl Documents {
         })
     }
 
-    pub(super) fn stage(
-        &mut self,
-        pane: DocumentPane,
-        path: &str,
-        request: DocumentStage,
-        baseline: String,
-    ) -> Result<()> {
-        let cursor = self.position(pane.buffer_id, pane.view_id);
+    pub(super) fn check_stage(&self, buffer_id: u64) -> Result<()> {
         let doc = self
             .copies
-            .get_mut(&pane.buffer_id)
+            .get(&buffer_id)
             .context("document has not loaded")?;
         ensure!(!doc.text.readonly(), "buffer is read-only");
         ensure!(doc.reload.is_none(), "wait for the document to reload");
@@ -1132,6 +1125,22 @@ impl Documents {
             !doc.is_staging(),
             "wait for Git to finish staging this file"
         );
+        Ok(())
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        pane: DocumentPane,
+        path: &str,
+        request: DocumentStage,
+        baseline: String,
+    ) -> Result<()> {
+        let cursor = self.position(pane.buffer_id, pane.view_id);
+        self.check_stage(pane.buffer_id)?;
+        let doc = self
+            .copies
+            .get_mut(&pane.buffer_id)
+            .expect("the stage target is loaded");
         doc.queue_recorded_steps();
         doc.queue(Action::Stage {
             path: path.into(),

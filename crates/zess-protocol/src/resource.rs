@@ -278,6 +278,32 @@ pub struct PagePatch {
     pub rows: Vec<std::ops::RangeInclusive<zess_git::patch::PatchRow>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProjectChange {
+    Patch(PagePatch),
+    Unstage {
+        revision: u64,
+        target: zess_git::DiffTarget,
+        /// Zero-based HEAD and Index line ranges in document order.
+        ranges: Vec<zess_git::LineChange>,
+    },
+    StageDeletion {
+        path: String,
+        index: zess_git::IndexIdentity,
+    },
+}
+
+impl ProjectChange {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Patch(patch) => &patch.target.path,
+            Self::Unstage { target, .. } => &target.path,
+            Self::StageDeletion { path, .. } => path,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct DocumentStage {
     pub index: zess_git::IndexIdentity,

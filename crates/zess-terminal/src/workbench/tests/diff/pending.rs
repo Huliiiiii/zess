@@ -501,8 +501,13 @@ fn project_diff_keeps_the_predicted_hunk_until_git_confirms_or_rejects_it() {
 }
 
 #[test]
-fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
-    for (succeeds, moved, expected_row) in [(false, false, 0), (true, false, 2), (true, true, 0)] {
+fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
+    for (succeeds, moved, selected, expected_row) in [
+        (false, false, false, 0),
+        (true, false, false, 2),
+        (true, true, false, 0),
+        (true, false, true, 0),
+    ] {
         let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
         let [read] = comparison_reads(&workbench).try_into().unwrap();
         publish_project_file(
@@ -515,7 +520,12 @@ fn staging_a_project_hunk_moves_to_the_next_change_only_after_success() {
         );
         let frame = project_frame_with_deletion(&mut workbench, &state, "first");
         command(&mut workbench, &state, "git.sidebar.focus-editor");
-        command(&mut workbench, &state, "git.diff.stage-hunk");
+        if selected {
+            workbench.key("v", &state, 100).unwrap();
+        }
+        for key in ["space", "g", "a"] {
+            workbench.key(key, &state, 100).unwrap();
+        }
         let [
             DocumentRequest::Stage {
                 buffer_id,

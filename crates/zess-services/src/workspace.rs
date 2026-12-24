@@ -31,6 +31,7 @@ pub(crate) struct Workspace {
     pub(crate) processes: std::sync::Arc<dyn zess_platform::ProcessRunner>,
     pub(crate) git_queries: std::sync::Arc<dyn zess_git::GitQueries>,
     pub(crate) git_colors: std::sync::Arc<std::sync::Mutex<crate::git_colors::GitColors>>,
+    pub(crate) index_writer: std::sync::Arc<std::sync::Mutex<()>>,
     pub(crate) index_writes: crate::watcher::IndexWrites,
     pub(crate) comparison_revision: std::sync::Arc<AtomicU64>,
     #[cfg(test)]
@@ -49,6 +50,8 @@ impl Workspace {
         run: impl FnOnce(&zess_git::Repository) -> Result<T>,
     ) -> Result<crate::GitWrite<T>> {
         let repository = self.repository()?;
+        // Document staging and project patches can run on separate workers for one selection.
+        let _writer = affected_index_paths.map(|_| self.index_writer.lock().unwrap());
         let pending = affected_index_paths.map(|_| self.index_writes.begin());
         let before = pending
             .as_ref()

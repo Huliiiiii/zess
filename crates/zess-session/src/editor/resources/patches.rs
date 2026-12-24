@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::*;
 use zess_git::{DiffSide, DiffSource, DiffTarget, PatchRequest};
-use zess_protocol::resource::PagePatch;
+use zess_protocol::resource::{PagePatch, ProjectChange};
 
 #[derive(Default)]
 pub(super) struct PublishedPatches {
@@ -77,6 +77,34 @@ impl PublishedPatches {
         self.ready.then_some(self.revision)
     }
 
+    fn resolve_project_change(&self, change: &ProjectChange) -> Result<zess_git::ProjectEdit> {
+        use zess_git::ProjectEdit;
+
+        Ok(match change {
+            ProjectChange::Patch(selection) => ProjectEdit::Patch(self.resolve(selection)?),
+            ProjectChange::Unstage {
+                revision,
+                target,
+                ranges,
+            } => {
+                let (_, raw) = self
+                    .staged
+                    .get(target)
+                    .filter(|(published, _)| published == revision)
+                    .context("Git preview changed; select the changes again")?;
+                ProjectEdit::Unstage {
+                    target: target.clone(),
+                    raw: raw.clone(),
+                    ranges: ranges.clone(),
+                }
+            }
+            ProjectChange::StageDeletion { path, index } => ProjectEdit::StageDeletion {
+                path: path.clone(),
+                index: index.clone(),
+            },
+        })
+    }
+
     fn resolve(&self, selection: &PagePatch) -> Result<PatchRequest> {
         let target = &selection.target;
         let raw = if selection.side == DiffSide::Staged && !self.staged.is_empty() {
@@ -139,6 +167,41 @@ impl Session {
                 buffer: page.buffer,
             },
             patch,
+        )?;
+        self.render_patch_progress(id);
+        Ok(())
+    }
+
+    pub(in crate::editor) fn apply_project_changes(
+        &mut self,
+        id: u64,
+        changes: &[ProjectChange],
+    ) -> Result<()> {
+        let page = self
+            .client_state
+            .resources
+            .active
+            .get(&id)
+            .context("page subscription is closed")?;
+        anyhow::ensure!(
+            page.source.kind.as_str() == "git-sidebar",
+            "project changes require a Git comparison"
+        );
+        let edits = changes
+            .iter()
+            .map(|change| page.patches.resolve_project_change(change))
+            .collect::<Result<Vec<_>>>()?;
+        let paths: Vec<_> = changes
+            .iter()
+            .map(|change| change.path().to_owned())
+            .collect();
+        self.start_git_patch_task(
+            git_patch::PatchTarget::Subscription {
+                buffer: page.buffer,
+            },
+            paths.clone(),
+            "Git index updated",
+            |services| services.start_project_changes(paths, edits),
         )?;
         self.render_patch_progress(id);
         Ok(())

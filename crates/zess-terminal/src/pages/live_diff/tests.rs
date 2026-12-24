@@ -951,3 +951,142 @@ fn a_staged_deletion_of_repeated_text_is_rendered_at_its_patch_position() {
         assert_eq!(editor.staged_hunk_patch(&documents).unwrap().rows, [rows]);
     }
 }
+
+fn project_with_intervening_insertion(
+    head: &str,
+    index: &str,
+    live: &str,
+) -> (CombinedSection, Editor, Editor, Documents) {
+    let (mut staged, mut documents) = staged_comparison(head, index);
+    staged.source = Source::Staged {
+        patch_revision: Some(3),
+        hunks: vec![
+            StagedHunk {
+                change: LineChange {
+                    original: 1..1,
+                    modified: 1..2,
+                },
+                rows: PatchRow(3)..=PatchRow(3),
+            },
+            StagedHunk {
+                change: LineChange {
+                    original: 2..5,
+                    modified: 3..5,
+                },
+                rows: PatchRow(5)..=PatchRow(9),
+            },
+        ],
+    };
+
+    let pane = DocumentPane {
+        buffer_id: 9,
+        view_id: 2,
+    };
+    let mut unstaged = Editor::new(
+        pane,
+        "note.txt".into(),
+        IndexSnapshot {
+            index: serde_json::from_value(serde_json::json!({
+                "index": "/repo/.git/index",
+                "path": "note.txt",
+                "entry": { "mode": "100644", "oid": "abcd" },
+            }))
+            .unwrap(),
+            text: index.into(),
+        },
+    );
+    documents.open(pane.buffer_id);
+    documents.requests();
+    documents.receive(DocumentEvent::Snapshot(DocumentSnapshot {
+        buffer_id: pane.buffer_id,
+        version: 1,
+        modified: false,
+        readonly: false,
+        language: None,
+        path: None,
+        text: live.into(),
+        history: zess_protocol::document::DocumentHistory::default(),
+    }));
+    documents
+        .edit(pane.buffer_id, pane.view_id, |_| Ok(TextEffect::default()))
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let section = loop {
+        unstaged.poll_section(&documents);
+        if unstaged.section_layout_ready(&documents)
+            && let Some(section) =
+                CombinedSection::update(|| None, Some(&staged), &unstaged, &documents, false)
+        {
+            break section;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+
+    (section, staged, unstaged, documents)
+}
+
+#[test]
+fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replacement() {
+    use zess_protocol::resource::ProjectChange;
+
+    let head = "prefix\nsep\nold one\nbridge\nold two\nend\ntail\n";
+    let index = "prefix\nextra\nsep\nnew one\nnew two\nend\ntail\n";
+    let live = "prefix\nsep\nnew one\nbridge\nnew two\nend\nother edit\n";
+    let (section, staged, unstaged, mut documents) =
+        project_with_intervening_insertion(head, index, live);
+
+    // A single selected character on either side of the HEAD comparison
+    // touches the same unstaged insertion. The earlier deletion shifts Index coordinates.
+    for (source, offset, original, modified) in [
+        (
+            SectionSource::Baseline,
+            head.find("old one").unwrap(),
+            2..3,
+            3..4,
+        ),
+        (
+            SectionSource::Current,
+            live.find("new two").unwrap(),
+            4..5,
+            4..5,
+        ),
+    ] {
+        let selection = SectionSelection::Source {
+            source,
+            range: offset..offset + 1,
+        };
+        let selected = section
+            .editor
+            .project_selection(&documents, Some(&selection), Layout::Split)
+            .unwrap();
+        let ProjectChange::Unstage { ranges, .. } = selected.unstage(&staged, &documents).unwrap()
+        else {
+            panic!("neither primary hunk covers the full staged replacement");
+        };
+        assert_eq!(ranges, [LineChange { original, modified }]);
+    }
+
+    let selection = SectionSelection::Source {
+        source: SectionSource::Current,
+        range: live.find("new one").unwrap()..live.find("end").unwrap(),
+    };
+    let selected = section
+        .editor
+        .project_selection(&documents, Some(&selection), Layout::Split)
+        .unwrap();
+    let ProjectChange::Patch(patch) = selected.unstage(&staged, &documents).unwrap() else {
+        panic!("both selected hunks cover the full staged replacement");
+    };
+    assert_eq!(patch.rows, [PatchRow(5)..=PatchRow(9)]);
+
+    selected.stage(&unstaged, &mut documents).unwrap();
+    let requests = documents.requests();
+    let [DocumentRequest::Stage { request, .. }] = requests.as_slice() else {
+        panic!("the shared insertion should produce one staging request");
+    };
+    assert_eq!(
+        zess_git::select_lines(index, live, &request.lines).unwrap(),
+        "prefix\nextra\nsep\nnew one\nbridge\nnew two\nend\ntail\n"
+    );
+}
