@@ -1439,6 +1439,38 @@ fn project_hunk_navigation_visits_deletions_and_insertions_on_their_source_lines
 }
 
 #[test]
+fn project_hunk_navigation_keeps_a_later_hunk_inside_the_viewport_margin() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let mut baseline = (0..60)
+        .map(|line| format!("context {line:02}"))
+        .collect::<Vec<_>>();
+    let mut current = baseline.clone();
+    baseline[1] = "old first".into();
+    current[1] = "new first".into();
+    baseline[35] = "old target".into();
+    current[35] = "new target".into();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        &baseline.join("\n"),
+        &current.join("\n"),
+    );
+    project_frame_with_deletion(&mut workbench, &state, "old first");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+
+    command(&mut workbench, &state, HunkMotion::First.id());
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    let frame = workbench.render(&state, 100, 12).unwrap();
+
+    let cursor_row = frame.cursor.unwrap().1;
+    assert_eq!(cursor_row, hit(&frame, "new target").1);
+    assert_eq!(cursor_row, 5);
+}
+
+#[test]
 fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_comparison() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench {
@@ -1504,6 +1536,10 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
         "header\nnew target\n",
     );
     project_frame_with_deletion(&mut workbench, &state, "old target");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    let cursor_row = frame.cursor.unwrap().1;
+    assert_eq!(cursor_row, hit(&frame, "new target").1);
+    assert_eq!(cursor_row, 5);
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
     assert_eq!(workbench.documents.position(8, 1).unwrap().0, 1);
     assert!(workbench.documents.text(8).unwrap().readonly());

@@ -34,6 +34,21 @@ struct SectionCursor {
     line: (SectionSource, usize),
 }
 
+#[derive(Clone, Copy)]
+enum ViewportCursor {
+    Last(Option<SectionCursor>),
+    RevealWithMargin,
+}
+
+impl ViewportCursor {
+    const fn last(self) -> Option<SectionCursor> {
+        match self {
+            Self::Last(cursor) => cursor,
+            Self::RevealWithMargin => None,
+        }
+    }
+}
+
 enum SectionEntry {
     Row(usize),
     Baseline(usize),
@@ -351,7 +366,7 @@ pub(super) struct ProjectDiff {
     folds_open: bool,
     area: Option<PreviewArea>,
     // The cursor can stay away from the viewport while reading with the mouse wheel.
-    cursor: Option<SectionCursor>,
+    cursor: ViewportCursor,
     enter_row: Option<SectionEntry>,
     pending_symbol: Option<PendingSymbolJump>,
     hunk_jump: Option<HunkJump>,
@@ -395,7 +410,7 @@ impl ProjectDiff {
             layout: Layout::Unified,
             folds_open: false,
             area: None,
-            cursor: None,
+            cursor: ViewportCursor::Last(None),
             enter_row: None,
             pending_symbol: None,
             hunk_jump: None,
@@ -487,6 +502,7 @@ impl ProjectDiff {
                 sections,
                 cursor: self
                     .cursor
+                    .last()
                     .map(|cursor| (cursor.line.0 == SectionSource::Baseline, cursor.line.1)),
                 top_line: self
                     .top_line
@@ -527,10 +543,10 @@ impl ProjectDiff {
         self.top_line = saved
             .top_line
             .map(|(baseline, row)| (Self::hunk_source(baseline), row));
-        self.cursor = saved.cursor.map(|(baseline, row)| SectionCursor {
+        self.cursor = ViewportCursor::Last(saved.cursor.map(|(baseline, row)| SectionCursor {
             file: active,
             line: (Self::hunk_source(baseline), row),
-        });
+        }));
         self.enter_row = None;
         let point = |point: &workspace_view::ProjectPoint| {
             Some(SelectionPoint {
@@ -1287,7 +1303,7 @@ impl ProjectDiff {
             selection.pending_head = Some((next, command));
             self.execute_at_head(documents, TextCommand::Escape)?;
             self.active = next;
-            self.cursor = None;
+            self.cursor = ViewportCursor::Last(None);
             self.enter_selection_head(documents);
         } else if let SelectionMotion::Unified(source, line) = target {
             self.execute_at_head(documents, TextCommand::Escape)?;
@@ -1584,7 +1600,7 @@ impl ProjectDiff {
         self.active = file;
         self.set_top(SectionPosition { file, row: 0 });
         self.top_line = None;
-        self.cursor = None;
+        self.cursor = ViewportCursor::Last(None);
         self.enter_row = Some(SectionEntry::Row(0));
         self.drag = None;
     }
@@ -1690,7 +1706,7 @@ impl ProjectDiff {
             self.explicit_comparison = None;
         }
         if self.files.get(active).map(|file| &file.path) == previous_active.as_ref() {
-            if let Some(cursor) = &mut self.cursor {
+            if let ViewportCursor::Last(Some(cursor)) = &mut self.cursor {
                 cursor.file = active;
             }
             self.active = active;
@@ -1702,7 +1718,7 @@ impl ProjectDiff {
                     row: 0,
                 });
                 self.top_line = None;
-                self.cursor = None;
+                self.cursor = ViewportCursor::Last(None);
             }
             if let Some(offset) = offset {
                 self.restore_cursor_offset(offset, documents);
@@ -1872,7 +1888,7 @@ impl ProjectDiff {
 
     pub(super) fn change_layout(&mut self, layout: Option<Layout>) {
         if self.layout.set_or_toggle(layout) {
-            self.cursor = None;
+            self.cursor = ViewportCursor::Last(None);
         }
     }
 
@@ -1912,12 +1928,12 @@ impl ProjectDiff {
             self.top.row = 1 + editor.section_display_row(documents, layout, top);
             self.top_line = None;
         }
-        self.cursor = None;
+        self.cursor = ViewportCursor::Last(None);
     }
 
     fn cursor_offset(&self, documents: &Documents) -> Option<isize> {
         let height = self.area?.height.saturating_sub(1);
-        if self.enter_row.is_some() || self.cursor? != self.source_cursor(documents)? {
+        if self.enter_row.is_some() || self.cursor.last()? != self.source_cursor(documents)? {
             return None;
         }
         let cursor = self.cursor_position(documents)?;
@@ -1939,7 +1955,7 @@ impl ProjectDiff {
         if let Some(cursor) = self.cursor_position(documents) {
             self.top = self.shifted(cursor, -offset, documents);
             self.top_line = None;
-            self.cursor = self.source_cursor(documents);
+            self.cursor = ViewportCursor::Last(self.source_cursor(documents));
         }
     }
 
@@ -2089,7 +2105,7 @@ impl ProjectDiff {
         } else {
             SectionEntry::Row(row)
         });
-        self.cursor = None;
+        self.cursor = ViewportCursor::Last(None);
         true
     }
 
@@ -2124,7 +2140,7 @@ impl ProjectDiff {
             Some(SectionEntry::Row(row))
         };
         self.active = target.file;
-        self.cursor = None;
+        self.cursor = ViewportCursor::Last(None);
         true
     }
 
@@ -2150,7 +2166,7 @@ impl ProjectDiff {
             };
             editor.goto_section_source_line(documents, layout, line);
             self.enter_row = None;
-            self.cursor = self.source_cursor(documents);
+            self.cursor = ViewportCursor::Last(self.source_cursor(documents));
             return true;
         }
         let (row, baseline, column) = match self.enter_row {
@@ -2173,9 +2189,11 @@ impl ProjectDiff {
                 editor.goto_section_row(documents, layout, row, baseline);
             }
             self.enter_row = None;
-            self.cursor = (self.active == self.top.file)
-                .then(|| self.source_cursor(documents))
-                .flatten();
+            self.cursor = ViewportCursor::Last(
+                (self.active == self.top.file)
+                    .then(|| self.source_cursor(documents))
+                    .flatten(),
+            );
             return true;
         }
         false
@@ -2371,7 +2389,7 @@ impl ProjectDiff {
             self.drag = None;
         }
         self.enter_row = None;
-        self.cursor = None;
+        self.cursor = ViewportCursor::RevealWithMargin;
         true
     }
 
@@ -2679,18 +2697,20 @@ impl ProjectDiff {
             .row
             .min(self.rows(self.top.file, documents).saturating_sub(1));
         let cursor = self.source_cursor(documents);
-        if cursor != self.cursor
+        if cursor != self.cursor.last()
             && let Some(cursor) = self.cursor_position(documents)
         {
-            let offset = isize::try_from(height.saturating_sub(1)).unwrap_or(isize::MAX);
-            let bottom = self.shifted(self.top, offset, documents);
-            if cursor < self.top {
-                self.set_top(cursor);
-            } else if cursor > bottom {
-                self.set_top(self.shifted(cursor, -offset, documents));
-            }
+            let margin = match self.cursor {
+                ViewportCursor::Last(_) => 0,
+                ViewportCursor::RevealWithMargin => zess_ui::scroll_margin(height, 5),
+            };
+            let first = isize::try_from(margin).expect("the margin fits the terminal height");
+            let last = isize::try_from(height.saturating_sub(1) - margin).unwrap_or(isize::MAX);
+            let earliest = self.shifted(cursor, -last, documents);
+            let latest = self.shifted(cursor, -first, documents);
+            self.set_top(self.top.clamp(earliest, latest));
         }
-        self.cursor = cursor;
+        self.cursor = ViewportCursor::Last(cursor);
         if self.top_line.is_none()
             && let Some(row) = self.top.row.checked_sub(1)
             && let Some(editor) = self.editor(self.top.file)
@@ -2971,7 +2991,7 @@ impl ProjectDiff {
                             editor.goto_section_row(documents, layout, row, false);
                         }
                         self.enter_row = None;
-                        self.cursor = self.source_cursor(documents);
+                        self.cursor = ViewportCursor::Last(self.source_cursor(documents));
                         return Ok(true);
                     }
                     self.enter_row = Some(SectionEntry::Row(position.row.saturating_sub(1)));

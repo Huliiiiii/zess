@@ -56,13 +56,17 @@ fn unstaging_an_unstaged_hunk_only_visits_the_next_change() {
         &state,
         &read,
         7,
-        "first\ncontext\nsecond\n",
-        "new first\ncontext\nnew second\n",
+        "first\ncontext\nsecond\nafter\ntail\n",
+        "new first\ncontext\nnew second\nafter\ntail\n",
     );
     project_frame_with_deletion(&mut workbench, &state, "first");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let before = workbench.render(&state, 100, 8).unwrap();
+    hit(&before, "new second");
     let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
     assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
+    let moved = workbench.render(&state, 100, 8).unwrap();
+    assert_eq!(hit(&moved, "tail").1, hit(&moved, "new second").1 + 2);
     assert!(
         !effects
             .iter()
@@ -449,7 +453,7 @@ fn staging_the_last_hunk_of_a_file_advances_to_the_next_staged_file() {
         )
         .unwrap();
     workbench.poll_git_comparison();
-    let frame = workbench.render(&state, 100, 12).unwrap();
+    let frame = workbench.render(&state, 100, 20).unwrap();
     assert!(hit(&frame, "old a").1 < hit(&frame, "new a").1);
     let reads = comparison_reads(&workbench);
     let next = reads.iter().find(|read| read.3.path == "b.txt").unwrap();
@@ -462,8 +466,11 @@ fn staging_the_last_hunk_of_a_file_advances_to_the_next_staged_file() {
         "heading\nold b\n",
         "heading\nnew b\n",
     );
-    let moved = project_frame_with_deletion_at_height(&mut workbench, &state, "old b", 12);
+    let moved = project_frame_with_deletion_at_height(&mut workbench, &state, "old b", 20);
     assert_eq!(hit(&moved, "new a").1, hit(&frame, "new a").1);
+    let cursor_row = moved.cursor.unwrap().1;
+    assert_eq!(cursor_row, hit(&moved, "new b").1);
+    assert!((5..14).contains(&cursor_row));
     assert_eq!(workbench.active_pane().unwrap().buffer_id, 9);
     assert_eq!(workbench.documents.position(9, 1).unwrap().0, 1);
 }

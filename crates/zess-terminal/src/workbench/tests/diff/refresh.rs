@@ -396,9 +396,10 @@ fn staging_the_remaining_replacement_externally_preserves_the_post_stage_cursor(
     let (mut workbench, state, before) = open_unstaged_project(&files);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     let context = numbered_lines("common", 1..=10);
-    let baseline = format!("header\nremoved one\nremoved two\n{context}old one\nold two\n");
-    let index = format!("header\n{context}old one\nold two\n");
-    let current = format!("header\n{context}new one\nnew two\n");
+    let baseline =
+        format!("header\nremoved one\nremoved two\n{context}old one\nold two\nafter\ntail\n");
+    let index = format!("header\n{context}old one\nold two\nafter\ntail\n");
+    let current = format!("header\n{context}new one\nnew two\nafter\ntail\n");
     publish_project_file(&mut workbench, &state, &read, 7, &baseline, &current);
     command(&mut workbench, &state, "git.diff.layout.split");
     project_frame_with_deletion(&mut workbench, &state, "removed one");
@@ -447,18 +448,20 @@ fn staging_the_remaining_replacement_externally_preserves_the_post_stage_cursor(
     let [staged] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(staged.2, DiffSide::Staged);
     publish_project_file(&mut workbench, &state, &staged, 9, &baseline, &index);
-    loop {
+    let target_row = loop {
         workbench.poll_syntax();
-        let frame = workbench.render(&state, 100, 20).unwrap();
+        let frame = workbench.render(&state, 100, 9).unwrap();
         if workbench.documents.position(7, 1) == Some((11, 0))
             && workbench.active_git_baseline().is_none()
         {
-            assert_eq!(frame.cursor.unwrap().1, hit(&frame, "new one").1);
-            break;
+            let row = hit(&frame, "new one").1;
+            assert_eq!(frame.cursor.unwrap().1, row);
+            assert_eq!(hit(&frame, "tail").1, row + 3);
+            break row;
         }
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
-    }
+    };
     let lines = workbench.publish_git_worktree(
         &state.workspace_root,
         7,
@@ -480,12 +483,14 @@ fn staging_the_remaining_replacement_externally_preserves_the_post_stage_cursor(
     publish_project_file(&mut workbench, &state, &next, 10, &baseline, &current);
     while project_pane(&workbench).buffer_id != 10 {
         workbench.poll_syntax();
-        workbench.render(&state, 100, 20).unwrap();
+        workbench.render(&state, 100, 9).unwrap();
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
     assert!(workbench.active_git_baseline().is_none());
     assert_eq!(workbench.documents.position(10, 1), Some((11, 0)));
+    let refreshed = workbench.render(&state, 100, 9).unwrap();
+    assert_eq!(hit(&refreshed, "new one").1, target_row);
 }
 
 #[test]

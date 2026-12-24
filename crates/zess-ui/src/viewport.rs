@@ -62,6 +62,6 @@ pub fn scroll_limit_with_margin(rows: usize, height: usize, scrolloff: usize) ->
     rows.saturating_sub(scroll_margin(height, scrolloff) + 1)
 }
 
-fn scroll_margin(height: usize, scrolloff: usize) -> usize {
+pub fn scroll_margin(height: usize, scrolloff: usize) -> usize {
     scrolloff.min(height.saturating_sub(1) / 2)
 }
