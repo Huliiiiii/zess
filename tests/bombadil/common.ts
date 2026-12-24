@@ -1,5 +1,5 @@
 import type { Tree } from "@antithesishq/bombadil";
-import { actions, extract, type State } from "@antithesishq/bombadil/terminal";
+import { actions, Attributes, extract, type State } from "@antithesishq/bombadil/terminal";
 
 type StepAction =
   | { TypeText: { CharSet: [{ Literal: string }] } }
@@ -24,8 +24,24 @@ export const body = (state: State, expected: string): boolean => {
   const firstLine = line(state, 0).match(/^ *1(?: (.*))?$/);
   return firstLine !== null && (firstLine[1] ?? "") === expected;
 };
+export function cursorVisible(state: State): boolean {
+  if (state.cursor.visible) return true;
+  // The default theme paints the block cursor at the hidden terminal cursor.
+  const { row, column } = state.cursor.position;
+  const { style } = state.grid.row(row)[column];
+  const { foregroundColor, backgroundColor } = style;
+  return (
+    typeof foregroundColor === "object" &&
+    "Palette" in foregroundColor &&
+    foregroundColor.Palette === 0 &&
+    typeof backgroundColor === "object" &&
+    "Palette" in backgroundColor &&
+    backgroundColor.Palette === 15 &&
+    Attributes.has(style, Attributes.Bold)
+  );
+}
 export const cursorOn = (state: State, expected: string): boolean =>
-  state.cursor.visible &&
+  cursorVisible(state) &&
   state.grid.row(state.cursor.position.row)[state.cursor.position.column]
     ?.contents === expected;
 export const prompt = (state: State, expected: string): boolean =>

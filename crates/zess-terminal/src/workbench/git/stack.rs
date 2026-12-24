@@ -34,22 +34,11 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn git_sidebar_pane(&self, view: u64) -> bool {
-        self.visible_git().is_some()
-            && self
-                .stack
-                .layers
-                .get(&view)
-                .and_then(|layers| layers.last())
-                .is_some_and(|layer| matches!(layer.content, LayerContent::GitSidebar { .. }))
+        matches!(self.pane_surface(view), PaneSurface::GitSidebar)
     }
 
     pub(super) fn project_diff_pane(&self, view: u64) -> bool {
-        let Some(git) = self.visible_git() else {
-            return false;
-        };
-        git.projects
-            .get(&self.stack_top(view).filter(|_| git.diff_layer.is_some()))
-            .is_some_and(|project| project.visible && project.view_id == view)
+        matches!(self.pane_surface(view), PaneSurface::ProjectDiff)
     }
 
     pub(super) fn git_diff_visible(&self) -> bool {
@@ -89,16 +78,12 @@ impl Workbench {
         pane: DocumentPane,
         state: &SessionSnapshot,
     ) -> Result<()> {
-        self.capture_stacks();
         let side = self.editor.git_options().sidebar_side;
-        let target = self
-            .git
-            .as_ref()
-            .and_then(|git| git.diff_layer)
-            .unwrap_or_else(|| self.push_stack_diff(pane.view_id));
-        self.reveal_stack_layer(target, None)?;
-        let sidebar = self.split_stack(pane.view_id, side, sidebar_ratio(side));
-        self.stack.push(
+        let target = self.git.as_ref().and_then(|git| git.diff_layer);
+        let (sidebar, diff) =
+            self.place_layer_pair(pane.view_id, target, side, sidebar_ratio(side), state)?;
+        let target = target.unwrap_or_else(|| self.push_stack_diff(diff));
+        self.push_layer(
             sidebar,
             LayerContent::GitSidebar {
                 target: Some(target),
@@ -148,23 +133,22 @@ impl Workbench {
                     layer.id == id && matches!(layer.content, LayerContent::ProjectDiff { .. })
                 })
             });
-        let same_stack = target.is_some_and(|id| self.stack_layer_view(id) == Some(view));
-        if same_stack && !focus {
-            return Ok(false);
-        }
         let options = self.editor.git_options();
         if let Some(target) = target {
-            let side = options.split_direction;
-            self.reveal_stack_layer(
-                target,
-                same_stack.then_some((side, sidebar_ratio(side.opposite()))),
-            )?;
+            if self.stack_layer_view(target) == Some(view) {
+                if !focus {
+                    return Ok(false);
+                }
+                let side = options.split_direction;
+                self.move_layer_beside(view, target, side, sidebar_ratio(side.opposite()), state)?;
+            } else {
+                self.reveal_stack_layer(target)?;
+            }
         } else {
-            let destination = self.split_stack(
-                view,
-                options.sidebar_side.opposite(),
-                sidebar_ratio(options.sidebar_side),
-            );
+            let side = options.sidebar_side;
+            self.capture_stacks();
+            let destination =
+                self.open_adjacent_stack(view, side.opposite(), sidebar_ratio(side), state);
             let id = self.push_stack_diff(destination);
             self.bind_git_target(sidebar, id);
             self.sync_git_stack();

@@ -366,11 +366,9 @@ fn an_updated_git_status_keeps_the_project_diffs_unsaved_worktree_text() {
     hit(&frame, "unsaved on disk");
 }
 
-#[test]
-fn quitting_a_file_comparison_preserves_its_document_layer() {
+fn open_file_comparison() -> (Workbench, SessionSnapshot, DocumentPane, u64) {
     let (mut workbench, state, pane) = workbench_with_a_modified_document();
     command(&mut workbench, &state, "git.diff");
-    let layer = workbench.stack_top(pane.view_id).unwrap();
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_comparison(
         &mut workbench,
@@ -383,11 +381,133 @@ fn quitting_a_file_comparison_preserves_its_document_layer() {
         },
     );
     assert!(workbench.active_git_comparison());
+    (workbench, state, pane, read.0)
+}
+
+#[test]
+fn writing_from_the_baseline_cannot_save_or_close_the_worktree_document() {
+    let (mut workbench, state, _, _) = open_file_comparison();
+    workbench.render(&state, 120, 16).unwrap();
+    command(&mut workbench, &state, "focus-left");
+    assert!(workbench.active_git_baseline().is_some());
+    for name in ["write", "write-quit"] {
+        let error = workbench
+            .native(name, Value::Null, &state, &mut Vec::new())
+            .unwrap_err();
+        assert_eq!(error.to_string(), "buffer is read-only");
+    }
+    assert!(workbench.documents.requests().is_empty());
+    assert!(workbench.active_git_baseline().is_some());
+}
+
+#[test]
+fn writing_and_quitting_the_commit_message_preserves_the_file_comparison() {
+    let (mut workbench, mut state, pane, _) = open_file_comparison();
+
+    open_commit_message(&mut workbench, &mut state);
+    write_and_quit_commit_message(&mut workbench, &state);
+
+    assert_eq!(workbench.active_document(&state), Some(pane));
+    assert!(workbench.active_git_comparison());
+}
+
+#[test]
+fn a_file_comparison_received_while_editing_a_commit_appears_after_the_message_closes() {
+    let (mut workbench, mut state, pane) = workbench_with_a_modified_document();
+    state.styles = diff_styles();
+    command(&mut workbench, &state, "git.diff");
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    open_commit_message(&mut workbench, &mut state);
+
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline: index_snapshot("note.txt", "index", "baseline\n"),
+        },
+    );
+    hit(
+        &workbench.render(&state, 100, 12).unwrap(),
+        "Commit subject",
+    );
+    write_and_quit_commit_message(&mut workbench, &state);
+
+    let frame = project_frame_with_deletion(&mut workbench, &state, "baseline");
+    hit(&frame, "worktree");
+    assert_eq!(workbench.active_document(&state), Some(pane));
+}
+
+#[test]
+fn editing_and_saving_a_commit_message_returns_to_the_stack_manager() {
+    let (mut workbench, mut state, _) = workbench_with_a_modified_document();
+    modal_diff_bindings(&mut workbench);
+    command(&mut workbench, &state, "stack.open-manager");
+    hit(&workbench.render(&state, 100, 12).unwrap(), "Stack Manager");
+    open_commit_message(&mut workbench, &mut state);
+    assert!(
+        workbench
+            .apply_request(
+                HostRequest::OpenBuffer {
+                    kind: "files".into(),
+                    argument: Value::Null,
+                    focus: false,
+                },
+                &state,
+            )
+            .is_err()
+    );
+
+    for key in ["i", "X", "Esc"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    hit(
+        &workbench.render(&state, 100, 12).unwrap(),
+        "XCommit subject",
+    );
+    while let [
+        DocumentRequest::Edit {
+            buffer_id: 9,
+            sequence,
+            base_version,
+            ..
+        }
+        | DocumentRequest::History {
+            buffer_id: 9,
+            sequence,
+            base_version,
+            ..
+        },
+    ] = workbench.documents.requests()[..]
+    {
+        workbench
+            .apply_document(
+                DocumentEvent::Applied {
+                    buffer_id: 9,
+                    sequence,
+                    version: base_version + 1,
+                    modified: true,
+                },
+                &state,
+            )
+            .unwrap();
+    }
+    write_and_quit_commit_message(&mut workbench, &state);
+
+    hit(&workbench.render(&state, 100, 12).unwrap(), "Stack Manager");
+}
+
+#[test]
+fn quitting_a_file_comparison_preserves_its_document_layer() {
+    let (mut workbench, state, pane, subscription) = open_file_comparison();
+    let layer = workbench.stack_top(pane.view_id).unwrap();
     assert!(command(&mut workbench, &state, "quit").is_empty());
     assert_eq!(workbench.active_document(&state), Some(pane));
     assert_eq!(workbench.stack_top(pane.view_id), Some(layer));
     assert!(!workbench.active_git_comparison());
-    assert!(!workbench.git_sidebar_subscription(read.0));
+    assert!(!workbench.git_sidebar_subscription(subscription));
 }
 
 #[test]

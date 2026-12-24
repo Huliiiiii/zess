@@ -151,30 +151,30 @@ impl Workbench {
         true
     }
 
-    fn write_or_close_layer(
+    pub(in crate::workbench) fn write_or_close_layer(
         &mut self,
         host: u64,
-        name: &str,
-        arg: &str,
+        command: WriteOrQuit<'_>,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
-        let layers = &self.stack.layers[&host];
-        let top = layers.last().unwrap();
+        let top = self.stack.layers[&host].last().unwrap();
         let id = top.id;
-        match &top.content {
-            LayerContent::Document { .. } if name == "write-quit" => {
-                let path = (!arg.is_empty()).then(|| arg.to_owned());
-                self.save_layer_as(id, path)?;
+        match (command, &top.content) {
+            (WriteOrQuit::Quit { force }, _) => {
+                self.remove_layers(&[id], force, state, effects)?;
             }
-            LayerContent::Document { .. } | LayerContent::Page(_) if name == "write" => {
+            (WriteOrQuit::Write { path, close: true }, LayerContent::Document { .. }) => {
+                self.save_layer_as(id, path.map(str::to_owned))?;
+            }
+            (
+                WriteOrQuit::Write { close: false, .. },
+                LayerContent::Document { .. } | LayerContent::Page(_),
+            ) => {
                 return Ok(false);
             }
-            _ if matches!(name, "write" | "write-quit") => {
-                self.save_layers(vec![id], name == "write-quit", state, effects)?;
-            }
-            _ => {
-                self.remove_layers(&[id], name == "quit!", state, effects)?;
+            (WriteOrQuit::Write { close, .. }, _) => {
+                self.save_layers(vec![id], close, state, effects)?;
             }
         }
         Ok(true)
@@ -215,28 +215,12 @@ impl Workbench {
         };
         let host = pane.view_id;
         let manager = self.active_manager().map(|m| m.position.target);
-        let closing = matches!(name, "quit" | "quit!" | "write-quit" | "write");
-        if manager.is_none() && !name.starts_with("stack.") && !closing {
+        if manager.is_none() && !name.starts_with("stack.") {
             return Ok(false);
         }
-        if self.draft.is_some()
-            || self.page_document.is_some()
-            || self.pages.live_document().is_some()
-        {
+        self.require_workspace()?;
+        if self.pages.live_document().is_some() {
             return Ok(false);
-        }
-        if matches!(name, "quit" | "quit!") && self.active_document_comparison() {
-            return Ok(false);
-        }
-        if closing {
-            self.capture_stacks();
-            return self.write_or_close_layer(
-                host,
-                name,
-                argument.unwrap_or_default(),
-                state,
-                effects,
-            );
         }
         let Some(command) = StackCommand::parse(name, argument)? else {
             if manager.is_some() {

@@ -3838,9 +3838,6 @@ impl Workbench {
     }
 
     pub(in crate::workbench) fn activate_git_project(&mut self) {
-        if self.editing_file_layer() {
-            return;
-        }
         let Some(git) = &mut self.git else {
             return;
         };
@@ -3973,15 +3970,7 @@ impl Workbench {
             return Ok(false);
         };
         let view_id = project.view_id;
-        if (self
-            .active_pane()
-            .is_some_and(|pane| pane.view_id == view_id)
-            && self.pages.scope().is_some())
-            || self
-                .other_pages
-                .get(&view_id)
-                .is_some_and(|pages| pages.scope().is_some())
-        {
+        if !self.project_diff_pane(view_id) {
             return Ok(false);
         }
         let git = self.git.as_mut().unwrap();
@@ -4004,7 +3993,7 @@ impl Workbench {
         clippy::similar_names,
         reason = "content is the StatusContent field of the StatusContext being built"
     )]
-    pub(super) fn render_git_project(
+    pub(in crate::workbench) fn render_git_project(
         &mut self,
         view_id: u64,
         frame: &mut Frame,

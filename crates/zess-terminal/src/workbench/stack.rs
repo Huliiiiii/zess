@@ -5,6 +5,7 @@ use zess_protocol::workspace_view::{Layer, LayerContent, layout::SplitRatio};
 mod commands;
 mod history;
 pub(super) mod manager;
+mod placement;
 mod save;
 
 type Stacks = BTreeMap<u64, Vec<Layer>>;
@@ -71,7 +72,10 @@ impl StackState {
 
 impl Workbench {
     pub(super) fn stack_manager(&self, view: u64) -> Option<&Manager> {
-        self.stack.managers.get(&self.stack_top(view)?)
+        let PaneSurface::Manager(id) = self.pane_surface(view) else {
+            return None;
+        };
+        self.stack.managers.get(&id)
     }
     pub(super) fn active_manager(&self) -> Option<&Manager> {
         self.stack_manager(self.active_pane()?.view_id)
@@ -85,7 +89,7 @@ impl Workbench {
             .iter()
             .find_map(|(&view, layers)| layers.iter().any(|l| l.id == id).then_some(view))
     }
-    fn pane_pages(&self, view: u64) -> Option<&Pages> {
+    pub(super) fn pane_pages(&self, view: u64) -> Option<&Pages> {
         if self.active_pane()?.view_id == view {
             Some(&self.pages)
         } else {
@@ -160,7 +164,7 @@ impl Workbench {
     }
 
     pub(super) fn sync_stack_pages(&mut self) -> Result<()> {
-        if self.page_document.is_some() {
+        if self.fullscreen.is_some() {
             return Ok(());
         }
         let mut changed = false;
@@ -240,15 +244,11 @@ impl Workbench {
         for pane in saved.text_panes.iter().flat_map(DocumentPanes::panes) {
             let view = pane.view_id;
             saved.stacks.entry(view).or_insert_with(|| {
-                let buffer_id = self
-                    .page_document
-                    .filter(|layer| layer.previous.view_id == view)
-                    .map_or(pane.buffer_id, |layer| layer.previous.buffer_id);
                 saved.layer_watermark += 1;
                 vec![Layer {
                     id: saved.layer_watermark,
                     content: LayerContent::Document {
-                        buffer_id,
+                        buffer_id: pane.buffer_id,
                         position: None,
                     },
                 }]
@@ -375,8 +375,8 @@ impl Workbench {
             let view = pane.view_id;
             let layers = self.stack.layers.get(&view);
             let temporary = self
-                .page_document
-                .is_some_and(|layer| layer.previous.view_id == view);
+                .fullscreen
+                .is_some_and(|layer| layer.pane().view_id == view);
             if layers.is_some_and(Vec::is_empty) && !temporary {
                 self.stack.layers.remove(&view);
                 if panes.close(view) {
@@ -393,11 +393,7 @@ impl Workbench {
                 .page_document
                 .filter(|layer| layer.previous.view_id == view)
                 .map_or(pane.buffer_id, |layer| layer.previous.buffer_id);
-            let binding = if temporary {
-                pane.buffer_id
-            } else {
-                buffer.unwrap_or(previous)
-            };
+            let binding = buffer.unwrap_or(previous);
             if is_document(state, binding) {
                 panes.set_buffer(view, binding);
             } else if let Some(current) =
@@ -628,27 +624,5 @@ impl Workbench {
         let id = self.stack.push(view, content);
         self.unmount_documents();
         id
-    }
-
-    pub(super) fn reveal_stack_layer(
-        &mut self,
-        id: u64,
-        split: Option<(Direction, SplitRatio)>,
-    ) -> Result<()> {
-        let source = self
-            .stack_layer_view(id)
-            .context("the target layer was closed")?;
-        if split.is_none() && self.stack_top(source) == Some(id) {
-            return Ok(());
-        }
-        self.capture_stacks();
-        if let Some((side, ratio)) = split {
-            let focus = self.active_pane().unwrap().view_id;
-            let target = self.split_stack(source, side, ratio);
-            return self.move_layers(source, &[id], target, 0, focus);
-        }
-        let layers = self.stack.remove(&[id]);
-        self.stack.layers.get_mut(&source).unwrap().extend(layers);
-        self.project_stacks()
     }
 }

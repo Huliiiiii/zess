@@ -712,7 +712,7 @@ fn project_diff_shows_loading_for_each_buffer_until_its_first_snapshot() {
             height: 6,
         };
         workbench.statuslines.begin_frame(at);
-        assert!(workbench.render_git_comparison(pane, &mut frame, area, true, &state));
+        workbench.render_git_project(pane.view_id, &mut frame, area, true, &state);
         workbench.statuslines.finish_frame();
         frame
     };

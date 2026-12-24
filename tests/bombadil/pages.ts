@@ -2,6 +2,7 @@ import { always, eventually, now } from "@antithesishq/bombadil";
 import {
   body,
   cursorOn,
+  cursorVisible,
   escape,
   exactRow,
   explore,
@@ -69,7 +70,7 @@ const indexPreviewLineVisible = (state: State, expected: string) =>
     previewPaneShows(panes.at(-2), expected),
   );
 function currentPreviewCursorPane(state: State): string | undefined {
-  if (!state.cursor.visible) return undefined;
+  if (!cursorVisible(state)) return undefined;
   const { row, column } = state.cursor.position;
   const divider = previewDividers(state).at(-1);
   if (divider !== undefined && column > divider) {
@@ -79,7 +80,7 @@ function currentPreviewCursorPane(state: State): string | undefined {
 const currentPreviewCursorOn = (state: State, expected: string) =>
   previewPaneShows(currentPreviewCursorPane(state), expected);
 const changesListFocused = (state: State) =>
-  changes(state) && !state.cursor.visible;
+  changes(state) && !cursorVisible(state);
 const worktreeEndVisible = (state: State) =>
   currentPreviewCursorOn(state, "41") &&
   currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 40)) &&
@@ -124,7 +125,7 @@ const historicalPreviewRestored = (state: State) =>
   historicalSelection !== undefined &&
   historicalPreviewLineSelected(state, historicalSelection);
 const historicalSourceOpened = (state: State) =>
-  historicalSelection !== undefined && state.cursor.visible &&
+  historicalSelection !== undefined && cursorVisible(state) &&
   line(state, state.cursor.position.row).trim() === historicalSelection.row &&
   line(state, state.grid.size.rows - 2).match(
     /^ NOR\s+.+\s{2,}1 sel\s+(\d+):1\s+UTF-8$/,
@@ -357,7 +358,7 @@ const exploration = explore([
   {
     name: "closing-historical-preview-returns-to-commit-files",
     action: text(":q\r"),
-    reached: (state) => commitFiles(state) && !state.cursor.visible,
+    reached: (state) => commitFiles(state) && !cursorVisible(state),
   },
   {
     name: "closing-commit-files-returns-to-history",

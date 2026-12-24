@@ -95,7 +95,9 @@ impl Workbench {
             !self.documents.is_reloading(buffer_id),
             "Document {buffer_id} is reloading."
         );
-        self.documents.save_and_close_layer(buffer_id, path, id)
+        self.documents
+            .save(buffer_id, path, Some(CloseTarget::Layer(id)))?;
+        Ok(())
     }
 
     pub(in crate::workbench) fn close_saved_layer(

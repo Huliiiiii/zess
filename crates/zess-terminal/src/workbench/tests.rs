@@ -113,12 +113,10 @@ fn restoring_a_closed_document_layer_returns_to_its_page() {
         ..Workbench::default()
     };
     workbench.pages.open("git", json!({}));
-    workbench.pages.suspend();
-    workbench.page_document = Some(DocumentLayer {
+    workbench.show_fullscreen(Fullscreen::Page(DocumentPane {
         buffer_id: 8,
-        previous: workbench.active_pane().unwrap(),
-    });
-    workbench.panes.as_mut().unwrap().activate_buffer(8);
+        view_id: 1,
+    }));
     let state = SessionSnapshot {
         buffers: vec![zess_protocol::BufferSummary {
             id: 7,

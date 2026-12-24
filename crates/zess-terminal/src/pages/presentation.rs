@@ -1253,18 +1253,15 @@ impl Previews {
         }
     }
 
-    pub(super) fn command(&mut self, name: &str, count: usize) -> bool {
-        let name = if matches!(name, "q" | "q!" | "quit" | "quit!")
-            && self.focused
+    pub(super) fn focused_diff(&self) -> bool {
+        self.focused
             && self
                 .panes
                 .get(self.active)
                 .is_some_and(|pane| matches!(pane.content, Content::Diff(_)))
-        {
-            "preview.return"
-        } else {
-            name
-        };
+    }
+
+    pub(super) fn command(&mut self, name: &str, count: usize) -> bool {
         if self.retains_stale_content() && name != "preview.return" {
             return false;
         }

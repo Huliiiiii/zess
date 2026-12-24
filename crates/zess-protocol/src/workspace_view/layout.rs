@@ -274,10 +274,15 @@ impl DocumentPanes {
     }
 
     fn pane(&self, view_id: u64) -> DocumentPane {
-        DocumentPane {
+        self.get(view_id)
+            .expect("each layout leaf has a bound buffer")
+    }
+
+    pub fn get(&self, view_id: u64) -> Option<DocumentPane> {
+        Some(DocumentPane {
             view_id,
-            buffer_id: self.buffers[&view_id],
-        }
+            buffer_id: *self.buffers.get(&view_id)?,
+        })
     }
 
     fn view_ids(&self) -> Vec<u64> {

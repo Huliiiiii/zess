@@ -15,7 +15,7 @@ use zess_ui::{
     CursorShape, Frame, FrameRow, MouseEvent, MouseKind, Span, clip_spans, fit, spans_width,
 };
 
-use super::{BASELINE_VIEW, Effect, Workbench, layer};
+use super::{BASELINE_VIEW, Effect, PaneSurface, Workbench, layer};
 
 struct Region {
     document: DocumentPane,
@@ -141,12 +141,9 @@ impl Workbench {
         area: PreviewArea,
         pane: DocumentPane,
         focused: bool,
-    ) -> bool {
-        if self.stack_manager(pane.view_id).is_none() {
-            return false;
-        }
+    ) {
         if area.width == 0 || area.height == 0 {
-            return true;
+            return;
         }
 
         let options = self
@@ -225,7 +222,6 @@ impl Workbench {
             rows.push(FrameRow { spans });
         }
         add_rows(frame, area, rows);
-        true
     }
 
     #[expect(
@@ -509,45 +505,54 @@ impl Workbench {
             }
             for (pane, area) in rectangles {
                 let active = active == Some(pane);
-                if self.git_sidebar_pane(pane.view_id) {
-                    self.render_git_sidebar(&mut frame, area, pane.view_id);
-                    continue;
-                }
                 let focused = active && !self.git_sidebar_focused();
-                if self.render_stack_manager(state, &mut frame, area, pane, focused) {
-                    continue;
-                }
-                let pages = if active {
-                    Some(&mut self.pages)
-                } else {
-                    self.other_pages.get_mut(&pane.view_id)
-                };
-                if let Some(pages) = pages.filter(|pages| pages.scope().is_some()) {
-                    let mut pane_frame = Frame {
-                        width: u16::try_from(area.width).expect("the pane fits the terminal width"),
-                        height: u16::try_from(area.height)
-                            .expect("the pane fits the terminal height")
-                            + 1,
-                        styles: std::mem::take(&mut frame.styles),
-                        ..Frame::default()
-                    };
-                    let config = self.editor.catalog().map(|catalog| &catalog.status);
-                    pages.render_with_documents(
-                        &mut pane_frame,
-                        config,
-                        &mut self.statuslines,
-                        focused,
-                        Some(&mut self.documents),
-                    );
-                    add_subframe(&mut frame, area, pane_frame, focused);
-                } else if !self.render_git_comparison(
-                    pane,
-                    &mut frame,
-                    area,
-                    focused && !self.editor.prompt_active() && !self.editor.help_focused(),
-                    state,
-                ) {
-                    self.render_text(state, &mut frame, area, pane, focused);
+                let caret = focused && !self.editor.prompt_active() && !self.editor.help_focused();
+                match self.pane_surface(pane.view_id) {
+                    PaneSurface::Hidden => {}
+                    PaneSurface::GitSidebar => {
+                        self.render_git_sidebar(&mut frame, area, pane.view_id);
+                    }
+                    PaneSurface::Manager(_) => {
+                        self.render_stack_manager(state, &mut frame, area, pane, focused);
+                    }
+                    PaneSurface::ProjectDiff => {
+                        self.render_git_project(pane.view_id, &mut frame, area, caret, state);
+                    }
+                    PaneSurface::Comparison => {
+                        self.render_git_comparison(pane, &mut frame, area, caret);
+                    }
+                    PaneSurface::Fullscreen(_)
+                    | PaneSurface::Document { .. }
+                    | PaneSurface::PendingComparison => {
+                        self.render_text(state, &mut frame, area, pane, focused);
+                    }
+                    PaneSurface::Page => {
+                        let pages = if active {
+                            &mut self.pages
+                        } else {
+                            self.other_pages
+                                .get_mut(&pane.view_id)
+                                .expect("a visible page belongs to the pane")
+                        };
+                        let mut pane_frame = Frame {
+                            width: u16::try_from(area.width)
+                                .expect("the pane fits the terminal width"),
+                            height: u16::try_from(area.height)
+                                .expect("the pane fits the terminal height")
+                                + 1,
+                            styles: std::mem::take(&mut frame.styles),
+                            ..Frame::default()
+                        };
+                        let config = self.editor.catalog().map(|catalog| &catalog.status);
+                        pages.render_with_documents(
+                            &mut pane_frame,
+                            config,
+                            &mut self.statuslines,
+                            focused,
+                            Some(&mut self.documents),
+                        );
+                        add_subframe(&mut frame, area, pane_frame, focused);
+                    }
                 }
             }
         } else {

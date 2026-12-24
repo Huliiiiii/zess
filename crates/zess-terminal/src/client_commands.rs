@@ -15,6 +15,7 @@ use super::{
 
 pub(super) enum OperationCompletion {
     None,
+    FinishFileLayer,
     Theme,
     PageCommand {
         _edit: Option<PendingFileEdit>,
@@ -54,6 +55,11 @@ impl OperationCompletion {
     pub(super) fn for_action(action: &CommandAction, workbench: &workbench::Workbench) -> Self {
         match action {
             CommandAction::SetTheme { .. } => Self::Theme,
+            CommandAction::ClosePageDocument { buffer_id, .. }
+                if workbench.file_layer() == Some(*buffer_id) =>
+            {
+                Self::FinishFileLayer
+            }
             CommandAction::SavePage { model } => Self::SavePage { model: *model },
             CommandAction::ApplyPagePatch {
                 subscription_id,
@@ -127,6 +133,7 @@ impl OperationCompletion {
             Self::DiscardScratch { buffer_id } => workbench.scratch_discard_result(*buffer_id),
             Self::Reload { buffer_id } => workbench.documents.cancel_queued_reload(*buffer_id),
             Self::None
+            | Self::FinishFileLayer
             | Self::GitPatch { .. }
             | Self::PageCommand { .. }
             | Self::Definition
@@ -309,6 +316,7 @@ impl ClientCommands {
                 continue;
             }
             let action = match &pending.kind {
+                ClientActionKind::OpenPage { .. } if !workbench.workspace_available() => continue,
                 ClientActionKind::Close { buffer_id, force } => {
                     let Some(buffer) = state.buffers.iter().find(|buffer| buffer.id == *buffer_id)
                     else {
@@ -375,7 +383,7 @@ impl ClientCommands {
                                 buffer_id: *buffer_id,
                                 force: true,
                             },
-                            OperationCompletion::None,
+                            OperationCompletion::FinishFileLayer,
                         );
                     }
                     true
@@ -425,11 +433,10 @@ impl ClientCommands {
                         QueuedAction::Command(..) => workbench.documents.command_ready(buffer),
                     };
                     // A queued exit can be waiting on the command that requested this file.
-                    let finishes_file_layer = workbench.pending_file_layer == Some(buffer)
-                        && matches!(
-                            command.action,
-                            QueuedAction::Command(CommandAction::ClosePageDocument { .. }, _)
-                        );
+                    let finishes_file_layer = matches!(
+                        command.action,
+                        QueuedAction::Command(_, OperationCompletion::FinishFileLayer)
+                    );
                     if ready && (!waiting_for_workspace || finishes_file_layer) {
                         return self.queued.remove(index);
                     }
@@ -701,6 +708,7 @@ impl ClientCommands {
                 }
             }
             OperationCompletion::None
+            | OperationCompletion::FinishFileLayer
             | OperationCompletion::PageCommand { .. }
             | OperationCompletion::Definition
             | OperationCompletion::WorkspaceAction { .. } => {}
@@ -835,6 +843,7 @@ impl ClientCommands {
                 );
             }
             OperationCompletion::None
+            | OperationCompletion::FinishFileLayer
             | OperationCompletion::GitPatch { .. }
             | OperationCompletion::PageCommand { .. }
             | OperationCompletion::Definition

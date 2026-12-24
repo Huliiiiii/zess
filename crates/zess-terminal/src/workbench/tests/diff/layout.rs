@@ -200,77 +200,10 @@ fn writing_and_quitting_a_file_layer_returns_to_the_focused_git_sidebar_after_th
     let (mut workbench, mut state) = open_two_file_project_diff();
     let previous = workbench.active_pane();
     assert!(workbench.git_sidebar_focused());
-    let path = ".git/COMMIT_EDITMSG";
-    state.buffers.push(zess_protocol::BufferSummary {
-        id: 9,
-        kind: BufferKind::Text {
-            path: Some(path.into()),
-        },
-        modified: false,
-        deleted: false,
-        definition_supported: false,
-        diagnostics: None,
-    });
-    assert!(workbench.open_file_layer(9, &state));
-    workbench.documents.requests();
-    workbench
-        .apply_document(
-            DocumentEvent::Snapshot(DocumentSnapshot {
-                buffer_id: 9,
-                version: 1,
-                modified: false,
-                readonly: false,
-                language: None,
-                path: Some(path.into()),
-                text: "Commit subject\n".into(),
-                history: zess_protocol::document::DocumentHistory::default(),
-            }),
-            &state,
-        )
-        .unwrap();
-    hit(
-        &workbench.render(&state, 100, 12).unwrap(),
-        "Commit subject",
-    );
-    assert!(!workbench.git_sidebar_focused());
 
-    for action in ["write", "write-quit"] {
-        assert!(command(&mut workbench, &state, action).is_empty());
-        let requests = workbench.documents.requests();
-        let [
-            DocumentRequest::Save {
-                buffer_id: 9,
-                sequence,
-                version,
-                path: None,
-            },
-        ] = requests.as_slice()
-        else {
-            panic!("expected a save of the commit message");
-        };
-        let effects = workbench
-            .apply_document(
-                DocumentEvent::Saved {
-                    buffer_id: 9,
-                    sequence: *sequence,
-                    version: *version,
-                },
-                &state,
-            )
-            .unwrap();
-        if action == "write" {
-            assert!(effects.is_empty());
-        } else {
-            assert!(matches!(
-                effects.as_slice(),
-                [Effect::Command(CommandAction::ClosePageDocument {
-                    buffer_id: 9,
-                    force: false
-                })]
-            ));
-        }
-    }
-    workbench.page_document_closed(9);
+    open_commit_message(&mut workbench, &mut state);
+    write_and_quit_commit_message(&mut workbench, &state);
+
     assert!(workbench.git_sidebar_focused());
     assert_eq!(workbench.active_pane(), previous);
     hit(&workbench.render(&state, 100, 12).unwrap(), "alpha live");
@@ -376,6 +309,150 @@ fn the_git_sidebar_toggle_remains_available_alongside_project_layout_keys() {
     }
     assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
     assert!(workbench.active_git_project());
+}
+
+#[test]
+fn opening_git_from_either_empty_scratch_reuses_both_panes() {
+    for focus_left in [true, false] {
+        let mut terminal = fixtures::Terminal::document("");
+        terminal.native("vsplit");
+        terminal.render();
+        let workbench = &mut terminal.workbench;
+        let state = &terminal.state;
+        let panes = workbench.panes.as_ref().unwrap().panes();
+        let [left, right] = panes.as_slice() else {
+            panic!("vsplit should leave two scratch panes");
+        };
+        if focus_left {
+            workbench.focus_pane(left.view_id);
+        }
+
+        command(workbench, state, "git.sidebar");
+        assert_eq!(workbench.panes.as_ref().unwrap().panes(), panes);
+        assert!(workbench.git_sidebar_focused());
+        assert_eq!(workbench.active_pane(), Some(*left));
+        assert_eq!(project_pane(workbench), *right);
+        let diff = workbench.stack_top(right.view_id);
+
+        command(workbench, state, "git.sidebar");
+        assert_eq!(workbench.active_document(state), Some(*left));
+        command(workbench, state, "git.sidebar");
+        assert_eq!(workbench.panes.as_ref().unwrap().panes(), panes);
+        assert!(workbench.git_sidebar_focused());
+        assert_eq!(workbench.stack_top(right.view_id), diff);
+
+        command(workbench, state, "git.sidebar.focus-editor");
+        command(workbench, state, "quit");
+        assert_eq!(workbench.active_document(state), Some(*right));
+        workbench.focus_pane(left.view_id);
+        command(workbench, state, "git.sidebar.focus-editor");
+        assert_eq!(workbench.panes.as_ref().unwrap().panes(), panes);
+        assert_eq!(workbench.active_pane(), Some(*right));
+        assert_eq!(project_pane(workbench), *right);
+    }
+}
+
+#[test]
+fn git_borrows_a_new_scratch_and_keeps_the_file_beneath_it() {
+    let (mut workbench, mut state, file) = workbench_with_a_modified_document();
+    command(&mut workbench, &state, "vsplit");
+    let copy = workbench.active_pane().unwrap();
+    let effects = command(&mut workbench, &state, "new");
+    let [
+        Effect::OpenDocument {
+            view_id,
+            path: None,
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("new should request a scratch in the active pane");
+    };
+    let scratch = DocumentPane {
+        view_id: *view_id,
+        buffer_id: 8,
+    };
+    state.buffers.push(zess_protocol::BufferSummary {
+        id: scratch.buffer_id,
+        kind: BufferKind::Text { path: None },
+        modified: false,
+        deleted: false,
+        definition_supported: false,
+        diagnostics: None,
+    });
+    workbench.document_opened(scratch.view_id, scratch.buffer_id, &state);
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: scratch.buffer_id,
+                version: 1,
+                text: String::new(),
+                path: None,
+                language: None,
+                modified: false,
+                readonly: false,
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    workbench.render(&state, 120, 20).unwrap();
+    command(&mut workbench, &state, "focus-left");
+
+    command(&mut workbench, &state, "git.sidebar");
+    assert_eq!(workbench.panes.as_ref().unwrap().panes(), [file, scratch]);
+    assert_eq!(project_pane(&workbench), scratch);
+    command(&mut workbench, &state, "quit");
+    assert_eq!(workbench.active_document(&state), Some(file));
+    command(&mut workbench, &state, "focus-right");
+    command(&mut workbench, &state, "quit");
+    assert_eq!(workbench.active_document(&state), Some(scratch));
+    command(&mut workbench, &state, "quit");
+    assert_eq!(workbench.active_document(&state), Some(copy));
+}
+
+#[test]
+fn expanding_a_stacked_diff_moves_it_above_the_adjacent_scratch() {
+    let mut terminal = fixtures::Terminal::document("");
+    terminal.native("vsplit");
+    terminal.render();
+    let workbench = &mut terminal.workbench;
+    let state = &terminal.state;
+    let mut catalog = BindingCatalog::default();
+    catalog
+        .status
+        .view_options
+        .insert("git".into(), json!({"split-direction":"left"}));
+    workbench.set_catalog(catalog);
+    command(workbench, state, "git.sidebar");
+    let left = workbench.active_pane().unwrap();
+    let right = project_pane(workbench);
+    let diff = workbench.stack_top(right.view_id);
+    command(workbench, state, "stack.move-right");
+    workbench.focus_pane(right.view_id);
+    command(workbench, state, "git.sidebar.open");
+    assert_eq!(workbench.panes.as_ref().unwrap().panes(), [left, right]);
+    assert_eq!(workbench.active_pane(), Some(left));
+    assert_eq!(workbench.stack_top(left.view_id), diff);
+    command(workbench, state, "quit");
+    assert_eq!(workbench.active_document(state), Some(left));
+}
+
+#[test]
+fn opening_git_leaves_nonempty_or_modified_scratch_panes_visible() {
+    for (text, modified) in [("notes", false), ("", true)] {
+        let mut terminal = fixtures::Terminal::document(text);
+        terminal.state.buffers[0].modified = modified;
+        terminal.native("vsplit");
+        terminal.render();
+        let workbench = &mut terminal.workbench;
+        let right = workbench.active_pane().unwrap();
+        command(workbench, &terminal.state, "focus-left");
+        let left = workbench.active_pane().unwrap();
+        command(workbench, &terminal.state, "git.sidebar");
+        assert_eq!(project_pane(workbench), left);
+        workbench.focus_pane(right.view_id);
+        assert_eq!(workbench.active_document(&terminal.state), Some(right));
+    }
 }
 
 #[test]

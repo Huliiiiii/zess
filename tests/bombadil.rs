@@ -14,6 +14,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
+use zess_ipc::framing;
+use zess_protocol::{ClientMessage, MAX_MESSAGE_BYTES, ServerMessage};
 
 const BOMBADIL_VERSION: &str = "0.7.10";
 
@@ -41,6 +43,57 @@ fn diff_lines(marker: &str) -> String {
     lines
 }
 
+fn git(workspace: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(arguments)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output.stdout)
+}
+
+fn prepare_git_fixture(workspace: &Path, case: &str) -> Result<()> {
+    if case == "input" {
+        return Ok(());
+    }
+
+    let (file, baseline, worktree) = (
+        "diff.txt",
+        diff_lines("BASELINE_ALPHA"),
+        diff_lines("WORKTREE_BETA"),
+    );
+
+    fs::write(workspace.join(file), baseline)?;
+    for arguments in [
+        &["init", "--quiet"][..],
+        &["config", "user.name", "Terminal fixture"],
+        &["config", "user.email", "terminal@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+        &["config", "core.hooksPath", "/dev/null"],
+        &["config", "diff.external", ""],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "Terminal fixture baseline"],
+    ] {
+        git(workspace, arguments)?;
+    }
+
+    fs::write(workspace.join(file), worktree)?;
+    if case == "layers" {
+        git(workspace, &["add", file])?;
+    }
+
+    Ok(())
+}
+
 impl Fixture {
     fn new(case: &str) -> Result<Self> {
         let root = tempfile::Builder::new()
@@ -49,33 +102,7 @@ impl Fixture {
         let workspace = root.path().join("workspace");
         fs::create_dir(&workspace)?;
         fs::write(workspace.join("origin.txt"), "abcdef\n")?;
-        fs::write(workspace.join("diff.txt"), diff_lines("BASELINE_ALPHA"))?;
-        for arguments in [
-            &["init", "--quiet"][..],
-            &["config", "user.name", "Terminal fixture"],
-            &["config", "user.email", "terminal@example.invalid"],
-            &["config", "commit.gpgsign", "false"],
-            &["config", "core.hooksPath", "/dev/null"],
-            &["config", "diff.external", ""],
-            &["add", "."],
-            &["commit", "--quiet", "-m", "Terminal fixture baseline"],
-        ] {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(&workspace)
-                .args(arguments)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
-                .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-                .output()?;
-            ensure!(
-                output.status.success(),
-                "git {arguments:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        fs::write(workspace.join("diff.txt"), diff_lines("WORKTREE_BETA"))?;
+        prepare_git_fixture(&workspace, case)?;
         let config = root.path().join("init.w");
         let settings = if case == "pages" {
             r#"configure
@@ -115,7 +142,10 @@ impl Fixture {
             socket,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while UnixStream::connect(&fixture.socket).is_err() {
+        let mut stream = loop {
+            if let Ok(stream) = UnixStream::connect(&fixture.socket) {
+                break stream;
+            }
             ensure!(
                 fixture.server.0.try_wait()?.is_none(),
                 "server exited during startup: {}",
@@ -123,7 +153,15 @@ impl Fixture {
             );
             ensure!(Instant::now() < deadline, "server startup timed out");
             thread::sleep(Duration::from_millis(10));
-        }
+        };
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+        framing::write(&mut stream, &ClientMessage::Status)?;
+        let response = framing::read(&mut BufReader::new(stream), MAX_MESSAGE_BYTES)?
+            .context("server exited before reporting its initial status")?;
+        ensure!(
+            matches!(framing::decode(&response)?, ServerMessage::Status { .. }),
+            "expected server status before starting Bombadil"
+        );
         Ok(fixture)
     }
 }
@@ -304,21 +342,22 @@ fn explore(
             ensure!(actual == *expected, "saved {name} differs: {actual:?}");
         }
         for (name, expected) in expected_index {
-            let result = Command::new("git")
-                .current_dir(&fixture.workspace)
-                .args(["show", &format!(":{name}")])
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()?;
+            let actual = git(&fixture.workspace, &["show", &format!(":{name}")])?;
             ensure!(
-                result.status.success(),
-                "read staged {name}: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            ensure!(
-                result.stdout == *expected,
+                actual == *expected,
                 "staged {name} differs: {}",
-                String::from_utf8_lossy(&result.stdout)
+                String::from_utf8_lossy(&actual)
+            );
+        }
+        if case == "layers" {
+            let commit = git(
+                &fixture.workspace,
+                &["log", "-1", "--format=%s", "--name-only"],
+            )?;
+            ensure!(
+                commit == b"Update diff fixture\n\ndiff.txt\n",
+                "unexpected commit: {}",
+                String::from_utf8_lossy(&commit)
             );
         }
         if let Some(directory) = reproduce {
@@ -395,6 +434,27 @@ fn browser_pages_preserve_unsaved_text_while_staging_selected_diff_rows() -> Res
     )
 }
 
+#[test]
+#[ignore = "requires Bombadil 0.7.10; set BOMBADIL_BIN or install it on PATH"]
+fn git_reuses_the_scratch_pane_and_returns_to_the_file_comparison_after_commit() -> Result<()> {
+    explore(
+        "layers",
+        &[
+            "git-reuses-both-panes",
+            "closing-sidebar-restores-origin",
+            "closing-diff-restores-scratch",
+            "closing-scratch-restores-copy",
+            "commit-restores-file-comparison",
+            "closing-comparison-restores-unsaved-origin",
+            "closed-normally",
+        ],
+        &[
+            ("origin.txt", b"abcdef\n"),
+            ("diff.txt", diff_lines("WORKTREE_BETA").as_bytes()),
+        ],
+        &[],
+    )
+}
 #[test]
 #[ignore = "requires Bombadil 0.7.10; set BOMBADIL_BIN or install it on PATH"]
 fn cancelling_temporary_input_preserves_text_and_named_registers() -> Result<()> {

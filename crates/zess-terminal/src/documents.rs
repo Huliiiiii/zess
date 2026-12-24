@@ -55,16 +55,17 @@ enum StagePrediction {
 }
 
 #[derive(Clone, Copy)]
-enum CloseAfterSave {
-    View(u64),
+pub(super) enum CloseTarget {
     Layer(u64),
+    Fullscreen(u64),
+    Preview(u64),
 }
 
 enum Action {
     Step(DocumentStep),
     Save {
         path: Option<String>,
-        close: Option<CloseAfterSave>,
+        close: Option<CloseTarget>,
         history_revision: usize,
     },
     Stage {
@@ -347,7 +348,8 @@ impl Replica {
         }
         for pending in &mut self.pending {
             if let Action::Save { close, .. } = &mut pending.action
-                && matches!(*close, Some(CloseAfterSave::View(id)) if id == view)
+                && let Some(CloseTarget::Fullscreen(id) | CloseTarget::Preview(id)) = *close
+                && id == view
             {
                 *close = None;
             }
@@ -359,8 +361,7 @@ impl Replica {
 pub(super) struct DocumentUpdate {
     pub(super) notice: Option<String>,
     pub(super) error: Option<zess_error::ErrorReport>,
-    pub(super) close: Option<DocumentPane>,
-    pub(super) close_layer: Option<(u64, u64)>,
+    pub(super) close: Option<(u64, CloseTarget)>,
     pub(super) saved: Option<(u64, u64)>,
     pub(super) staged: Option<StagedDocument>,
     pub(super) stage_failed: Option<u64>,
@@ -762,12 +763,7 @@ impl Documents {
                     && !conflicted
                     && !doc.modified()
                 {
-                    match close {
-                        CloseAfterSave::View(view_id) => {
-                            update.close = Some(DocumentPane { buffer_id, view_id });
-                        }
-                        CloseAfterSave::Layer(id) => update.close_layer = Some((buffer_id, id)),
-                    }
+                    update.close = Some((buffer_id, close));
                 }
                 conflicted.then(|| conflict_notice(buffer_id))
             }
@@ -1080,26 +1076,7 @@ impl Documents {
         &mut self,
         buffer: u64,
         path: Option<String>,
-        close_view: Option<u64>,
-    ) -> Result<u64> {
-        self.queue_save(buffer, path, close_view.map(CloseAfterSave::View))
-    }
-
-    pub(super) fn save_and_close_layer(
-        &mut self,
-        buffer: u64,
-        path: Option<String>,
-        id: u64,
-    ) -> Result<()> {
-        self.queue_save(buffer, path, Some(CloseAfterSave::Layer(id)))?;
-        Ok(())
-    }
-
-    fn queue_save(
-        &mut self,
-        buffer: u64,
-        path: Option<String>,
-        close: Option<CloseAfterSave>,
+        close: Option<CloseTarget>,
     ) -> Result<u64> {
         let doc = self
             .copies

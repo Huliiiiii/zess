@@ -6,10 +6,6 @@ use super::*;
 mod tests;
 
 impl Workbench {
-    pub(super) fn active_pane(&self) -> Option<DocumentPane> {
-        self.panes.as_ref().map(DocumentPanes::active)
-    }
-
     pub(super) fn set_page_focus(&mut self, previous: u64) {
         let active = self.active_pane().unwrap();
         if previous != active.view_id {
@@ -44,7 +40,7 @@ impl Workbench {
         height: u16,
     ) -> Vec<(DocumentPane, PreviewArea)> {
         let area = self.editor_area(width, height);
-        if self.page_document.is_some() {
+        if self.fullscreen.is_some() {
             return self
                 .active_pane()
                 .map(|pane| (pane, area))
@@ -257,7 +253,8 @@ impl Workbench {
             row: u16::try_from(y.saturating_sub(area.y).min(area.height.saturating_sub(1)))
                 .expect("the mouse row is within the pane height"),
         };
-        let hit = if self.stack_manager(pane.view_id).is_some() {
+        let surface = self.pane_surface(pane.view_id);
+        let hit = if matches!(surface, PaneSurface::Manager(_)) {
             if !state.editor_options.mouse || (dragging && self.page_drag.is_none()) {
                 return Ok(Some(PageMouseHit::Handled));
             }
@@ -265,7 +262,7 @@ impl Workbench {
                 manager.mouse(&local, layers, scroll_lines);
             }
             PageMouseHit::Handled
-        } else {
+        } else if matches!(surface, PaneSurface::Page) {
             let pages = if self.active_pane() == Some(pane) {
                 Some(&mut self.pages)
             } else {
@@ -281,6 +278,8 @@ impl Workbench {
             } else {
                 return Ok(None);
             }
+        } else {
+            return Ok(None);
         };
         if pressing {
             self.focus_pane(pane.view_id);

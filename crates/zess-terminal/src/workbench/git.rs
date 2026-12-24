@@ -89,12 +89,6 @@ enum ComparisonQuery {
     Invalidated(ComparisonRequest),
 }
 
-pub(super) enum GitProjectDocument {
-    OutsideProject,
-    Pending,
-    Available(DocumentPane),
-}
-
 pub(super) enum CursorHunk {
     Exact(DiffSide),
     Overlap,
@@ -286,7 +280,7 @@ impl Workbench {
     }
 
     fn visible_git(&self) -> Option<&GitWorkspace> {
-        self.git.as_ref().filter(|_| !self.editing_file_layer())
+        self.git.as_ref().filter(|_| self.fullscreen.is_none())
     }
 
     pub(super) fn git_sidebar_focused(&self) -> bool {
@@ -417,31 +411,49 @@ impl Workbench {
         add_subframe(frame, area, part, focused);
     }
 
-    pub(super) fn git_comparison_pane(&self, pane: DocumentPane) -> bool {
-        self.visible_git().is_some_and(|git| {
-            self.project_diff_pane(pane.view_id)
-                || git
-                    .comparison
-                    .as_ref()
-                    .is_some_and(|comparison| comparison.pane == pane)
-        })
+    pub(super) fn comparison_surface(
+        &self,
+        pane: DocumentPane,
+        layer: Option<u64>,
+    ) -> Option<PaneSurface> {
+        let git = self.git.as_ref()?;
+        if git
+            .projects
+            .get(&layer.filter(|_| git.diff_layer.is_some()))
+            .is_some_and(|project| project.visible && project.view_id == pane.view_id)
+        {
+            return Some(PaneSurface::ProjectDiff);
+        }
+        if git
+            .comparison
+            .as_ref()
+            .is_some_and(|editor| editor.pane == pane)
+        {
+            return Some(PaneSurface::Comparison);
+        }
+        (layer.is_some() && git.comparison_layer == layer).then_some(PaneSurface::PendingComparison)
     }
 
-    pub(super) fn git_project_document(&self, pane: DocumentPane) -> GitProjectDocument {
-        let project = self.visible_git().and_then(GitWorkspace::project);
-        let Some(project) =
-            project.filter(|project| project.view_id == pane.view_id && self.git_diff_visible())
-        else {
-            return GitProjectDocument::OutsideProject;
-        };
+    pub(super) fn git_comparison_pane(&self, pane: DocumentPane) -> bool {
+        matches!(
+            self.pane_surface(pane.view_id),
+            PaneSurface::ProjectDiff | PaneSurface::Comparison
+        )
+    }
+
+    pub(super) fn git_project_document(&self, pane: DocumentPane) -> Option<DocumentPane> {
+        let project = self
+            .git
+            .as_ref()?
+            .project()
+            .filter(|project| project.view_id == pane.view_id)?;
         if project.awaiting_replacement() {
-            return GitProjectDocument::Pending;
+            return None;
         }
         project
             .active_editor()
             .map(|editor| editor.pane)
             .filter(|pane| self.documents.text(pane.buffer_id).is_some())
-            .map_or(GitProjectDocument::Pending, GitProjectDocument::Available)
     }
 
     fn comparison_workspace_buffer(&self, state: &SessionSnapshot) -> Option<u64> {
@@ -519,17 +531,6 @@ impl Workbench {
                 })
             })
             .collect()
-    }
-
-    pub(super) fn active_document_comparison(&self) -> bool {
-        self.git
-            .as_ref()
-            .and_then(|git| git.comparison_layer)
-            .is_some_and(|id| {
-                self.active_pane()
-                    .and_then(|pane| self.stack_top(pane.view_id))
-                    == Some(id)
-            })
     }
 
     fn close_document_comparison(&mut self) {
@@ -646,15 +647,7 @@ impl Workbench {
         frame: &mut Frame,
         area: PreviewArea,
         focused: bool,
-        state: &SessionSnapshot,
-    ) -> bool {
-        if !self.git_comparison_pane(pane) {
-            return false;
-        }
-        if self.project_diff_pane(pane.view_id) {
-            self.render_git_project(pane.view_id, frame, area, focused, state);
-            return true;
-        }
+    ) {
         let loading = self
             .statuslines
             .show_document_loading(pane, self.documents.is_waiting_for_document(pane.buffer_id));
@@ -674,7 +667,6 @@ impl Workbench {
             .as_mut()
             .unwrap()
             .render(frame, area, focused, &mut self.documents, loading);
-        true
     }
 
     pub(super) fn git_mouse(
@@ -683,7 +675,7 @@ impl Workbench {
         scroll_lines: usize,
         state: &SessionSnapshot,
     ) -> Result<Option<PageMouseHit>> {
-        if self.editing_file_layer() {
+        if self.fullscreen.is_some() {
             return Ok(None);
         }
         let pressing = matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick);
@@ -722,18 +714,7 @@ impl Workbench {
         }
         if let Some(comparison) = self.git.as_mut().and_then(|git| git.comparison.as_mut()) {
             let pane = comparison.pane;
-            let visible = if self.active_pane() == Some(pane) {
-                self.pages.scope().is_none()
-            } else {
-                self.other_pages
-                    .get(&pane.view_id)
-                    .is_none_or(|pages| pages.scope().is_none())
-                    && self
-                        .panes
-                        .as_ref()
-                        .is_some_and(|panes| panes.panes().contains(&pane))
-            };
-            if visible {
+            if matches!(self.pane_surface(pane.view_id), PaneSurface::Comparison) {
                 let comparison = self.git.as_mut().unwrap().comparison.as_mut().unwrap();
                 if comparison.mouse(event, scroll_lines, &mut self.documents)?
                     || comparison.index_hit(event)
@@ -1085,12 +1066,11 @@ impl Workbench {
         request: &ComparisonRequest,
         state: &SessionSnapshot,
     ) {
-        if self.editing_file_layer()
-            || (!self.git_diff_visible()
-                && self
-                    .git
-                    .as_ref()
-                    .is_none_or(|git| git.comparison_layer.is_none()))
+        if !self.git_diff_visible()
+            && self
+                .git
+                .as_ref()
+                .is_none_or(|git| git.comparison_layer.is_none())
         {
             return;
         }
@@ -1107,15 +1087,10 @@ impl Workbench {
         let panes = self.panes.get_or_insert_with(|| {
             DocumentPanes::new(host_view(state).map_or(1, |view| view.view_id), buffer_id)
         });
-        let Some(previous) = request.view_id.map_or_else(
-            || Some(panes.active()),
-            |view_id| {
-                panes
-                    .panes()
-                    .into_iter()
-                    .find(|pane| pane.view_id == view_id)
-            },
-        ) else {
+        let Some(previous) = request
+            .view_id
+            .map_or_else(|| Some(panes.active()), |view_id| panes.get(view_id))
+        else {
             return;
         };
         let pane = DocumentPane {
@@ -1231,20 +1206,22 @@ impl Workbench {
     }
 
     pub(super) fn close_git_comparison(&mut self, pane: DocumentPane) -> bool {
-        if let Some(id) = self.git.as_ref().and_then(|git| git.comparison_layer)
-            && self.stack_top(pane.view_id) == Some(id)
-        {
-            self.close_document_comparison();
-            return true;
-        }
-        if !self.git_comparison_pane(pane) {
-            return false;
+        let surface = self.pane_surface(pane.view_id);
+        match surface {
+            PaneSurface::PendingComparison | PaneSurface::Comparison
+                if self
+                    .git
+                    .as_ref()
+                    .is_some_and(|git| git.comparison_layer.is_some()) =>
+            {
+                self.close_document_comparison();
+                return true;
+            }
+            PaneSurface::ProjectDiff | PaneSurface::Comparison => {}
+            _ => return false,
         }
         let git = self.git.as_mut().unwrap();
-        if git
-            .project()
-            .is_some_and(|project| project.view_id == pane.view_id)
-        {
+        if matches!(surface, PaneSurface::ProjectDiff) {
             let project = git.projects.remove(&git.diff_layer).unwrap();
             git.project_requested = false;
             git.query = ComparisonQuery::Idle;
@@ -1557,8 +1534,8 @@ impl Workbench {
             return self.git_sidebar_command(name, state, effects);
         }
         if self.active_git_comparison()
-            || self.active_document_comparison()
-                && matches!(name, "quit" | "quit!" | "preview.return")
+            || name == "preview.return"
+                && matches!(self.active_surface(), PaneSurface::PendingComparison)
         {
             if name == "preview.return"
                 && let Some(id) = self
@@ -1609,6 +1586,7 @@ impl Workbench {
             "git.diff.layout.split" => self.change_git_diff_layout(Some(Layout::Split))?,
             "git.diff.layout.unified" => self.change_git_diff_layout(Some(Layout::Unified))?,
             "git.sidebar.open" => {
+                self.require_workspace()?;
                 if let Some(git) = &mut self.git {
                     if git.pages.git_sidebar_directory_selected() {
                         self.command(
@@ -1669,7 +1647,7 @@ impl Workbench {
                     .is_some_and(|git| git.sidebar_layer.is_some())
                     && (self.git_sidebar_focused() || self.active_git_project()) =>
             {
-                if self.page_document.is_none() && self.draft.is_none() && self.prompt.is_none() {
+                if self.fullscreen.is_none() && self.draft.is_none() && self.prompt.is_none() {
                     self.focus_pane_by_command(name);
                 }
             }
@@ -1707,6 +1685,7 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
+        self.require_workspace()?;
         if let Some(id) = self.git.as_ref().and_then(|git| git.sidebar_layer) {
             if self
                 .stack_layer_view(id)
@@ -1714,7 +1693,7 @@ impl Workbench {
             {
                 self.remove_layers(&[id], false, state, effects)?;
             } else {
-                self.reveal_stack_layer(id, None)?;
+                self.reveal_stack_layer(id)?;
                 self.focus_git_sidebar(true);
                 self.reveal_git_target(false, state)?;
             }
@@ -1750,6 +1729,7 @@ impl Workbench {
     }
 
     fn open_git_diff(&mut self, state: &SessionSnapshot) -> Result<()> {
+        self.require_workspace()?;
         if self.git.as_ref().is_some_and(|git| git.visible) {
             self.reveal_git_target(true, state)?;
             self.git.as_mut().unwrap().project_requested = true;
@@ -1799,28 +1779,10 @@ impl Workbench {
     }
 
     pub(super) fn git_project_visible(&self) -> bool {
-        if !self.git_diff_visible() {
-            return false;
-        }
-        let Some(view_id) = self
-            .visible_git()
-            .and_then(GitWorkspace::project)
-            .map(|p| p.view_id)
-        else {
-            return false;
-        };
-        let pages = if self
-            .active_pane()
-            .is_some_and(|pane| pane.view_id == view_id)
-        {
-            Some(&self.pages)
-        } else {
-            self.other_pages.get(&view_id)
-        };
-        self.panes
+        self.git
             .as_ref()
-            .is_some_and(|panes| panes.panes().iter().any(|pane| pane.view_id == view_id))
-            && pages.is_none_or(|pages| pages.scope().is_none())
+            .and_then(GitWorkspace::project)
+            .is_some_and(|project| self.project_diff_pane(project.view_id))
     }
 
     fn change_git_diff_layout(&mut self, layout: Option<Layout>) -> Result<()> {
@@ -1884,7 +1846,7 @@ impl Workbench {
         reason = "The dispatch keeps each comparison command beside the side, pane, and subscription that determine its local edit or server request."
     )]
     fn git_comparison_command(&mut self, name: &str, effects: &mut Vec<Effect>) -> Result<bool> {
-        if matches!(name, "quit" | "quit!" | "preview.return") {
+        if name == "preview.return" {
             let pane = self.active_pane().unwrap();
             return Ok(self.close_git_comparison(pane));
         }
@@ -1983,7 +1945,7 @@ impl Workbench {
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
                 comparison.move_hunk(motion, &mut self.documents)?;
             }
-            "write" | "write-quit" | "reload" if comparison.active_baseline().is_some() => {
+            "reload" if comparison.active_baseline().is_some() => {
                 anyhow::bail!("buffer is read-only");
             }
             _ => {

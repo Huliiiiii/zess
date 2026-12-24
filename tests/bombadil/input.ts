@@ -161,8 +161,14 @@ const exploration = explore([
       fileStatus(state, "origin.txt"),
   },
   {
-    name: "closed-normally",
+    name: "closing-origin-restores-register-output",
     action: text(":quit\r"),
+    reached: (state) =>
+      body(state, "ZAFTER") && fileStatus(state, "register-output.txt"),
+  },
+  {
+    name: "closed-normally",
+    action: text(":exit\r"),
     reached: (state) => state.exitStatus?.code === 0,
   },
 ]);

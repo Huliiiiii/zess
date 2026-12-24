@@ -239,7 +239,8 @@ fn reload_after_an_unacknowledged_save_preserves_later_external_edits() {
 #[test]
 fn only_the_successful_receipt_for_a_sent_save_can_close_its_view() {
     let mut docs = open();
-    docs.save(7, None, Some(12)).unwrap();
+    docs.save(7, None, Some(CloseTarget::Fullscreen(12)))
+        .unwrap();
     let saved = DocumentEvent::Saved {
         buffer_id: 7,
         sequence: 1,
@@ -265,13 +266,10 @@ fn only_the_successful_receipt_for_a_sent_save_can_close_its_view() {
         .close
         .is_none()
     );
-    assert_eq!(
+    assert!(matches!(
         docs.receive(saved.clone()).close,
-        Some(DocumentPane {
-            buffer_id: 7,
-            view_id: 12,
-        })
-    );
+        Some((7, CloseTarget::Fullscreen(12)))
+    ));
     assert!(docs.receive(saved).close.is_none());
 }
 

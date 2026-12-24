@@ -69,22 +69,26 @@ impl Workbench {
             self.text_effect(TextTarget::Draft, effect, effects);
             return Ok(true);
         }
-        if matches!(name, "quit" | "quit!" | "write" | "write-quit") {
-            if let Some(action) =
-                self.pages
-                    .submit_input(&draft.purpose, None, &draft.text.text(), name == "quit!")
-                && let CommandAction::PagePrompt {
-                    subscription_id,
-                    purpose,
-                    ..
-                } = &action
-            {
-                self.submitted_prompt = Some((*subscription_id, purpose.clone()));
-                effects.push(Effect::Command(action));
-            }
-            return Ok(true);
-        }
         Ok(false)
+    }
+
+    pub(super) fn finish_draft(&mut self, cancel: bool, effects: &mut Vec<Effect>) -> bool {
+        let Some(draft) = &self.draft else {
+            return false;
+        };
+        if let Some(action) =
+            self.pages
+                .submit_input(&draft.purpose, None, &draft.text.text(), cancel)
+            && let CommandAction::PagePrompt {
+                subscription_id,
+                purpose,
+                ..
+            } = &action
+        {
+            self.submitted_prompt = Some((*subscription_id, purpose.clone()));
+            effects.push(Effect::Command(action));
+        }
+        true
     }
 
     pub(super) fn layer_pending(&mut self, key: &str, effects: &mut Vec<Effect>) -> Result<bool> {

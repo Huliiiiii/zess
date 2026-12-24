@@ -1366,3 +1366,76 @@ fn standalone_staged_comparison(text: &str) -> (Workbench, SessionSnapshot) {
     publish_project_file(&mut workbench, &state, &read, 8, "before\n", text);
     (workbench, state)
 }
+
+fn open_commit_message(workbench: &mut Workbench, state: &mut SessionSnapshot) {
+    let path = ".git/COMMIT_EDITMSG";
+    state.buffers.push(zess_protocol::BufferSummary {
+        id: 9,
+        kind: BufferKind::Text {
+            path: Some(path.into()),
+        },
+        modified: false,
+        deleted: false,
+        definition_supported: false,
+        diagnostics: None,
+    });
+    assert!(workbench.open_file_layer(9, state));
+    workbench.documents.requests();
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: 9,
+                version: 1,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: Some(path.into()),
+                text: "Commit subject\n".into(),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            state,
+        )
+        .unwrap();
+    hit(&workbench.render(state, 100, 12).unwrap(), "Commit subject");
+    assert!(!workbench.git_sidebar_focused());
+}
+
+fn write_and_quit_commit_message(workbench: &mut Workbench, state: &SessionSnapshot) {
+    for action in ["write", "write-quit"] {
+        assert!(command(workbench, state, action).is_empty());
+        let requests = workbench.documents.requests();
+        let [
+            DocumentRequest::Save {
+                buffer_id: 9,
+                sequence,
+                version,
+                path: None,
+            },
+        ] = requests.as_slice()
+        else {
+            panic!("expected a save of the commit message");
+        };
+        let effects = workbench
+            .apply_document(
+                DocumentEvent::Saved {
+                    buffer_id: 9,
+                    sequence: *sequence,
+                    version: *version,
+                },
+                state,
+            )
+            .unwrap();
+        if action == "write" {
+            assert!(effects.is_empty());
+        } else {
+            assert!(matches!(
+                effects.as_slice(),
+                [Effect::Command(CommandAction::ClosePageDocument {
+                    buffer_id: 9,
+                    force: false
+                })]
+            ));
+        }
+    }
+    workbench.page_document_closed(9);
+}

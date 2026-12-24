@@ -1993,6 +1993,18 @@ impl Pages {
         }
     }
 
+    pub(crate) fn quit_preview(&mut self) -> bool {
+        if !self
+            .stack
+            .last()
+            .is_some_and(|page| page.ready() && page.previews.focused_diff())
+            && self.live_document().is_none()
+        {
+            return false;
+        }
+        self.preview_command("preview.return", 1)
+    }
+
     pub(crate) fn command(&mut self, name: &str, count: usize) -> bool {
         let count = count.max(1);
         if self.outline_command(name) || self.workspace_search_command(name) {
@@ -2017,8 +2029,8 @@ impl Pages {
                 page.begin_jump(self.height);
                 true
             }
-            "q" | "quit" => self.close(false),
-            "q!" | "quit!" => self.close(true),
+            "q" | "quit" => self.quit_preview() || self.close(false),
+            "q!" | "quit!" => self.quit_preview() || self.close(true),
             "data.escape" | "preview.return" => {
                 if page.previews.leave() {
                     self.focus_changed();
