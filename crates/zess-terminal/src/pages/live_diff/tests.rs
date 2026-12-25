@@ -154,18 +154,14 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
     };
     wait(&mut editor, &documents);
     let before = render(&mut editor, &mut documents);
-    assert!(
-        before[1]
-            .spans
-            .iter()
-            .any(|span| span.text == "new" && span.style == "diff.added.word")
-    );
-    assert!(
-        before[3]
-            .spans
-            .iter()
-            .any(|span| span.text == "    " && span.style == "diff.added")
-    );
+    for (row, text) in [(1, "new"), (3, "    ")] {
+        assert!(
+            before[row]
+                .spans
+                .iter()
+                .any(|span| span.text == text && span.style == "diff.added.word")
+        );
+    }
 
     let Source::Worktree(index) = &editor.source else {
         panic!("the preview should compare the worktree to the index");
@@ -188,10 +184,20 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
             .iter()
             .any(|span| span.text == "new" && span.style == "diff.added.word")
     );
-    for (row, text) in [(2, "context 02"), (3, "    context 02")] {
+    for (row, text, role) in [
+        (2, "context 02", "diff.deleted"),
+        (3, "    context 02", "diff.added"),
+    ] {
         assert!(edited[row].spans.iter().any(|span| {
-            span.text == text && span.style.is_empty() && span.base_style.is_none()
+            span.text == text && (span.style == role || span.base_style.as_deref() == Some(role))
         }));
+        let word = format!("{role}.word");
+        assert!(
+            edited[row]
+                .spans
+                .iter()
+                .all(|span| { span.style != word && span.base_style.as_deref() != Some(&word) })
+        );
     }
     wait(&mut editor, &documents);
     let refreshed = render(&mut editor, &mut documents);

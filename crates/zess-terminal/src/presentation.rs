@@ -147,23 +147,17 @@ impl ChangedLineStyle {
         positions: &[usize],
         inline: &InlineChange<'_>,
     ) {
-        let (ranges, highlight, background) = match inline {
-            InlineChange::Words(ranges) => (*ranges, self.word_style(), Some(self.body_style())),
-            InlineChange::Indentation(range) => {
-                (std::slice::from_ref(range), self.body_style(), None)
-            }
+        let (ranges, highlight) = match inline {
+            InlineChange::Words(ranges) => (*ranges, self.word_style()),
+            InlineChange::Indentation(range) => (std::slice::from_ref(range), self.word_style()),
         };
         let Some((&first, &last)) = positions.first().zip(positions.last()) else {
-            if background.is_some() {
-                self.paint(spans, width);
-            }
+            self.paint(spans, width);
             return;
         };
         let index = ranges.partition_point(|range| range.end <= first);
         if ranges.get(index).is_none_or(|range| range.start > last) {
-            if background.is_some() {
-                self.paint(spans, width);
-            }
+            self.paint(spans, width);
             return;
         }
 
@@ -189,16 +183,14 @@ impl ChangedLineStyle {
                 };
                 if changed {
                     self.paint_span(&mut part, highlight);
-                } else if let Some(style) = background {
-                    self.paint_span(&mut part, style);
+                } else {
+                    self.paint_span(&mut part, self.body_style());
                 }
                 spans.push(part);
                 previous = Some(changed);
             }
         }
-        if background.is_some() {
-            self.pad(spans, width);
-        }
+        self.pad(spans, width);
     }
 }
 

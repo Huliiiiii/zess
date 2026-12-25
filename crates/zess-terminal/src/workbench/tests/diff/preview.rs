@@ -241,6 +241,31 @@ fn split_diff_pairs_a_rewritten_signature_after_inserted_comments() {
 }
 
 #[test]
+fn split_diff_leaves_unmatched_lines_unpaired_around_a_rewritten_condition() {
+    let before = "else {\n    return Err(first);\n};\nlet Item(v) = item else {\n    return Err(second);\n};\n\n    accept(v);\n";
+    let after = "&& let Item(v) = item\n{\n        accept(v);\n";
+    for (old, new) in [(before, after), (after, before)] {
+        let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
+        state.styles = diff_styles();
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(&mut workbench, &state, &read, 7, old, new);
+        let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "Item(v)", 16);
+        let (_, condition) = hit(&frame, "&& let");
+        let (_, body) = hit(&frame, "accept(v)");
+        let row = |y: u16| fixtures::row_text(&frame.rows[usize::from(y)]);
+        assert!(row(condition).contains("item else"));
+        assert_eq!(row(body).matches("accept(v)").count(), 2);
+        let divider = u16::try_from(row(condition).rsplit_once('│').unwrap().0.width()).unwrap();
+        for y in [condition, body] {
+            assert_diff_background(&frame, divider - 1, y, "diff.deleted");
+            assert_diff_background(&frame, frame.width - 1, y, "diff.added");
+        }
+        assert!((condition + 1..body).any(|y| row(y).contains('{')));
+        assert_eq!(body - condition, 5);
+    }
+}
+
+#[test]
 fn project_diff_matches_return_values_across_a_blank_line() {
     let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
     state.styles = diff_styles();
@@ -280,18 +305,16 @@ fn project_diff_keeps_both_sides_of_an_indentation_only_change_accessible() {
     let right = u16::try_from(text[..text.rfind("read(id)").unwrap()].width()).unwrap();
     assert!(right > x);
     for column in 3..=6 {
-        assert_diff_background(&split, x - column, y, "diff.deleted");
-        assert_diff_background(&split, right - column, y, "diff.added");
+        assert_diff_background(&split, x - column, y, "diff.deleted.word");
+        assert_diff_background(&split, right - column, y, "diff.added.word");
     }
-    for column in [x - 2, x - 1, right - 2, right - 1] {
-        let span = span_at(&split, column, y);
-        assert!(
-            !span
-                .base_style
-                .as_ref()
-                .unwrap_or(&span.style)
-                .starts_with("diff.")
-        );
+    for (column, role) in [
+        (x - 2, "diff.deleted"),
+        (x - 1, "diff.deleted"),
+        (right - 2, "diff.added"),
+        (right - 1, "diff.added"),
+    ] {
+        assert_diff_background(&split, column, y, role);
     }
     command(&mut workbench, &state, "git.diff.layout.toggle");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
@@ -356,7 +379,7 @@ fn aligning_a_shifted_block_does_not_move_the_cursor_inside_shared_indentation()
     let frame = project_frame_with_deletion(&mut workbench, &state, "nested()");
     let (x, y) = hit(&frame, "nested()");
     let column = x - 8 + 1;
-    assert_diff_background(&frame, column, y, "diff.deleted");
+    assert_diff_background(&frame, column, y, "diff.deleted.word");
     for kind in [MouseKind::Press, MouseKind::Release] {
         workbench
             .mouse(
@@ -384,7 +407,7 @@ fn aligning_a_shifted_block_does_not_move_the_cursor_inside_shared_indentation()
 }
 
 #[test]
-fn project_diff_highlights_only_the_extra_indentation() {
+fn project_diff_keeps_hunk_background_and_highlights_extra_indentation() {
     let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
     state.styles = diff_styles();
     let [read] = comparison_reads(&workbench).try_into().unwrap();
@@ -393,33 +416,44 @@ fn project_diff_highlights_only_the_extra_indentation() {
         &state,
         &read,
         7,
-        "                first();\n        second();\n",
-        "        first();\n                second();\n",
+        "context\n                first();\n        second();\n",
+        "context\n        first();\n                second();\n",
     );
     command(&mut workbench, &state, "git.diff.layout.unified");
     let frame = project_frame_with_deletion(&mut workbench, &state, "first()");
     let (x, y) = hit(&frame, "first()");
     let start = x - 16;
-    for (row, indent, role) in [
-        (y, 16, "diff.deleted"),
-        (y + 1, 8, "diff.added"),
-        (y + 2, 8, "diff.deleted"),
-        (y + 3, 16, "diff.added"),
+    for (row, indent, role, code) in [
+        (y, 16, "diff.deleted", "first()"),
+        (y + 1, 8, "diff.added", "first()"),
+        (y + 2, 8, "diff.deleted", "second()"),
+        (y + 3, 16, "diff.added", "second()"),
     ] {
         assert_diff_gutter(&frame, start, row, role);
-        for offset in 8..indent {
-            assert_diff_background(&frame, start + offset, row, role);
-        }
-        for offset in (0..8).chain([indent, indent + 5]) {
-            let span = span_at(&frame, start + offset, row);
-            assert!(
-                !span
-                    .base_style
-                    .as_ref()
-                    .unwrap_or(&span.style)
-                    .starts_with("diff.")
+        let text: String = frame.rows[usize::from(row)]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        let code_start = u16::try_from(text[..text.find(code).unwrap()].width()).unwrap();
+        for offset in 0..indent {
+            assert_diff_background(
+                &frame,
+                code_start - indent + offset,
+                row,
+                if indent > 8 && offset >= 8 {
+                    if role == "diff.deleted" {
+                        "diff.deleted.word"
+                    } else {
+                        "diff.added.word"
+                    }
+                } else {
+                    role
+                },
             );
         }
+        assert_diff_background(&frame, start + indent, row, role);
+        assert_diff_background(&frame, start + indent + 5, row, role);
     }
 }
 

@@ -1,8 +1,10 @@
+use std::ops::Range;
+
 use zess_git::LineChange;
 use zess_text::TextBuffer;
 
 // Ignore whitespace and score the longest common subsequence as a percentage
-// of the two lines' average length. Below 50%, keep positional pairing.
+// of the two lines' average length. Ignore pairs below 50%.
 fn similarity(before: &[char], after: &[char], lengths: &mut [usize]) -> usize {
     let total = before.len() + after.len();
     if total == 0 || before.len().min(after.len()) * 4 < total {
@@ -27,6 +29,23 @@ fn similarity(before: &[char], after: &[char], lengths: &mut [usize]) -> usize {
         0
     } else {
         200 * common / total
+    }
+}
+
+// Traceback runs in reverse. Once a match anchors the alignment, leave
+// unmatched lines on their own side instead of pairing them by position.
+fn push_unmatched(output: &mut Vec<LineChange>, old: Range<usize>, new: Range<usize>) {
+    if !new.is_empty() {
+        output.push(LineChange {
+            original: old.end..old.end,
+            modified: new.clone(),
+        });
+    }
+    if !old.is_empty() {
+        output.push(LineChange {
+            original: old,
+            modified: new.start..new.start,
+        });
     }
 }
 
@@ -87,6 +106,10 @@ pub(super) fn align(
     // should line up with the first of several equally similar new lines.
     let start = output.len();
     let (mut i, mut j) = (old.len(), new.len());
+    if scores[i * stride + j] == 0 {
+        output.push(change.clone());
+        return;
+    }
     let (mut old_end, mut new_end) = (old.end, new.end);
     while i > 0 && j > 0 {
         let cell = i * stride + j;
@@ -98,12 +121,7 @@ pub(super) fn align(
             i -= 1;
             j -= 1;
             let (a, b) = (old.start + i, new.start + j);
-            if a + 1 < old_end || b + 1 < new_end {
-                output.push(LineChange {
-                    original: a + 1..old_end,
-                    modified: b + 1..new_end,
-                });
-            }
+            push_unmatched(output, a + 1..old_end, b + 1..new_end);
             output.push(LineChange {
                 original: a..a + 1,
                 modified: b..b + 1,
@@ -112,11 +130,6 @@ pub(super) fn align(
             new_end = b;
         }
     }
-    if old.start < old_end || new.start < new_end {
-        output.push(LineChange {
-            original: old.start..old_end,
-            modified: new.start..new_end,
-        });
-    }
+    push_unmatched(output, old.start..old_end, new.start..new_end);
     output[start..].reverse();
 }

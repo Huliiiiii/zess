@@ -232,21 +232,21 @@ impl SectionDiff {
                 output.extend(ranges.into_iter().map(|r| start + r.start..start + r.end));
             }
         }
-        // The right column visits current lines and pure deletions. Replacement
-        // padding has no text, even when indentation alignment splits the hunk.
-        result.split_deletions = AlignedChange::project(
-            changes
-                .iter()
-                .filter(|change| change.lines.modified.is_empty())
-                .map(|change| change.lines.clone())
-                .collect(),
-        );
         let mut split = Vec::with_capacity(projected.len());
         // Bound the total character comparisons across all replacements in this file.
         let mut remaining = 1_048_576;
         for change in &projected {
             alignment::align(original, current, change, &mut remaining, &mut split);
         }
+        // The right column visits deletions isolated by line alignment, but
+        // skips padding within a replacement that still spans both sources.
+        result.split_deletions = AlignedChange::project(
+            split
+                .iter()
+                .filter(|lines| lines.modified.is_empty())
+                .cloned()
+                .collect(),
+        );
         result.split = AlignedChange::project(split);
         result.changes = AlignedChange::project(projected);
         result

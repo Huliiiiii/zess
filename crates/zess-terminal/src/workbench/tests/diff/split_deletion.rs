@@ -52,29 +52,34 @@ fn vertical_motion_skips_replacement_padding_and_returns_to_the_current_column()
     }
 }
 
+fn click(workbench: &mut Workbench, state: &SessionSnapshot, frame: &Frame, column: u16, row: u16) {
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        workbench
+            .mouse(
+                &MouseEvent { kind, column, row },
+                state,
+                frame.width,
+                frame.height,
+            )
+            .unwrap();
+    }
+}
+
 #[test]
 fn clicking_the_blank_half_of_a_deletion_visits_the_original_line() {
     let (mut workbench, state, frame) = split();
     let (column, _) = hit(&frame, "current");
     let (_, row) = hit(&frame, "removed Ω");
     let (_, padding) = hit(&frame, "padding");
-    assert_ne!(span_at(&frame, column, padding).style, "diff.deleted");
+    click(&mut workbench, &state, &frame, column, padding);
+    assert!(workbench.active_git_baseline().is_none());
     // The right gutter contains the change marker, gap, one digit and a space.
     for x in column - 4..frame.width {
         let span = span_at(&frame, x, row);
         assert_eq!(span.style, "diff.deleted");
         assert!(span.text.trim().is_empty());
     }
-    for kind in [MouseKind::Press, MouseKind::Release] {
-        workbench
-            .mouse(
-                &MouseEvent { kind, column, row },
-                &state,
-                frame.width,
-                frame.height,
-            )
-            .unwrap();
-    }
+    click(&mut workbench, &state, &frame, column, row);
     let (text, _) = workbench.active_git_baseline().unwrap();
     assert_eq!(text.view(BASELINE_VIEW).cursor(), (4, 0));
     workbench.key("j", &state, 100).unwrap();
@@ -105,7 +110,7 @@ fn a_selection_from_the_current_side_copies_only_current_text_and_pure_deletions
 }
 
 #[test]
-fn current_selection_skips_padding_between_two_rewritten_lines() {
+fn current_selection_includes_the_deletion_between_two_rewritten_lines() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(
@@ -113,27 +118,124 @@ fn current_selection_skips_padding_between_two_rewritten_lines() {
         &state,
         &read,
         7,
-        "first(old)\npadding\nsecond(old)\n",
+        "first(old)\nremoved\nsecond(old)\n",
         "first(new)\nsecond(new)\nextra\n",
     );
-    let frame = project_frame_with_deletion(&mut workbench, &state, "padding");
-    let (column, start) = hit(&frame, "first(new)");
-    assert_eq!(hit(&frame, "padding").1, start + 1);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "removed");
+    let (_, start) = hit(&frame, "first(new)");
+    assert_eq!(hit(&frame, "removed").1, start + 1);
     assert_eq!(hit(&frame, "second(old)").1, start + 2);
     assert_eq!(hit(&frame, "second(new)").1, start + 2);
     assert_eq!(hit(&frame, "extra").1, start + 3);
-    assert_ne!(span_at(&frame, column, start + 1).style, "diff.deleted");
 
     for kind in [MouseKind::Press, MouseKind::Release] {
         mouse(&mut workbench, &state, &frame, kind, "first(new)");
     }
-    for key in ["v", "j"] {
+    for key in ["v", "j", "j"] {
         workbench.key(key, &state, frame.width).unwrap();
     }
     let effects = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(effects.iter().any(|effect| matches!(effect,
-        Effect::ClipboardWrite { primary: false, text } if text == "first(new)\ns"
+        Effect::ClipboardWrite { primary: false, text } if text == "first(new)\nremoved\ns"
     )));
+}
+
+#[test]
+fn stage_hunk_after_moving_to_an_aligned_deletion_uses_the_whole_replacement() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let index = "first(old)\nremoved\nsecond(old)\ncontext\nold tail\n";
+    let current = "first(new)\nsecond(new)\ncontext\nnew tail\n";
+    publish_project_file(&mut workbench, &state, &read, 7, index, current);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "removed");
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "first(new)",
+    );
+    workbench.key("j", &state, frame.width).unwrap();
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), (1, 0));
+
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id: 7,
+            request,
+            ..
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("the deletion should stage one replacement");
+    };
+    assert_eq!(
+        zess_git::select_lines(index, current, &request.lines).unwrap(),
+        "first(new)\nsecond(new)\ncontext\nold tail\n"
+    );
+}
+
+#[test]
+fn unstage_hunk_after_clicking_a_deletion_in_the_right_column_uses_the_whole_replacement() {
+    let mut state = SessionSnapshot::default();
+    state.editor_options.mouse = true;
+    let mut workbench = Workbench {
+        panes: Some(DocumentPanes::new(1, 7)),
+        ..Default::default()
+    };
+    text_bindings(&mut workbench);
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    let files = ["note.txt"];
+    publish_project_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        git_worktree_snapshot(&state, &files, &files, &[]),
+        &[],
+    );
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        9,
+        GitComparison::Staged {
+            target: read.3.clone(),
+            baseline: "first(old)\nremoved\nsecond(old)\n".into(),
+            patch_revision: Some(7),
+            hunks: vec![StagedHunk {
+                change: zess_git::LineChange {
+                    original: 0..3,
+                    modified: 0..2,
+                },
+                rows: PatchRow(3)..=PatchRow(7),
+            }],
+        },
+    );
+    publish_project_snapshot(
+        &mut workbench,
+        &state,
+        9,
+        DiffSide::Staged,
+        "first(new)\nsecond(new)\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "removed");
+    let (column, _) = hit(&frame, "first(new)");
+    let (_, row) = hit(&frame, "removed");
+    click(&mut workbench, &state, &frame, column, row);
+    let (text, _) = workbench.active_git_baseline().unwrap();
+    assert_eq!(text.view(BASELINE_VIEW).cursor(), (1, 0));
+
+    let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
+    let [Effect::Command(CommandAction::ApplyPagePatch { request, .. })] = effects.as_slice()
+    else {
+        panic!("the deletion should reverse the staged replacement");
+    };
+    assert_eq!(request.side, DiffSide::Staged);
+    assert_eq!(request.rows, [PatchRow(3)..=PatchRow(7)]);
 }
 
 #[test]

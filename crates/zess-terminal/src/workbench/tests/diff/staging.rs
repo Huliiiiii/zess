@@ -209,18 +209,11 @@ fn project_diff_aligns_reindented_lines_without_changing_the_staged_range() {
     let (x, y) = hit(&frame, "read(id)");
     assert_eq!(y, hit(&frame, "let (id)").1 + 1);
     for column in x - 8..x - 4 {
-        assert_diff_background(&frame, column, y, "diff.deleted");
+        assert_diff_background(&frame, column, y, "diff.deleted.word");
     }
-    for (column, row) in [(x - 1, y), (x, y), (x - 4, y + 1)] {
-        let span = span_at(&frame, column, row);
-        assert!(
-            !span
-                .base_style
-                .as_ref()
-                .unwrap_or(&span.style)
-                .starts_with("diff.")
-        );
-    }
+    assert_diff_background(&frame, x - 1, y, "diff.deleted");
+    assert_diff_background(&frame, x, y, "diff.deleted");
+    assert_diff_background(&frame, x - 4, y + 1, "diff.added");
     workbench
         .mouse(
             &MouseEvent {

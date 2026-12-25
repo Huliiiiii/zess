@@ -1024,13 +1024,18 @@ impl Editor {
         self.expand_section_row(documents, layout, row);
     }
 
+    fn split_motion_changes(&self) -> &[AlignedChange] {
+        self.section_diff
+            .as_ref()
+            .map_or(&self.changes, |diff| &diff.split_deletions)
+    }
+
     fn is_split_deletion(&self, line: usize) -> bool {
-        let next = self
-            .changes
-            .partition_point(|change| change.lines.original.end <= line);
-        self.changes.get(next).is_some_and(|change| {
-            change.lines.modified.is_empty() && change.lines.original.contains(&line)
-        })
+        let changes = self.split_motion_changes();
+        let next = changes.partition_point(|change| change.lines.original.end <= line);
+        changes
+            .get(next)
+            .is_some_and(|change| change.lines.original.contains(&line))
     }
 
     pub(crate) fn follows_current(&self) -> bool {
@@ -1060,11 +1065,8 @@ impl Editor {
     }
 
     fn motion_changes(&self, documents: &Documents, layout: Layout) -> &[AlignedChange] {
-        if layout == Layout::Split
-            && self.section_geometry_available(documents)
-            && let Some(diff) = &self.section_diff
-        {
-            return &diff.split_deletions;
+        if layout == Layout::Split && self.section_geometry_available(documents) {
+            return self.split_motion_changes();
         }
         self.section_changes(documents, layout)
     }
@@ -1982,9 +1984,6 @@ impl Editor {
                 None
             };
             let diff = self.section_diff.as_ref().filter(|_| row.changed);
-            let indentation = diff
-                .zip(row.replacement_start)
-                .and_then(|(diff, start)| diff.indentation.get(&start));
             for (line, output, hit, width, gutter, change) in [
                 (
                     row.original,
@@ -2012,9 +2011,6 @@ impl Editor {
                         hit,
                         &ranges,
                     );
-                    prepend_gutter(output, line, gutter, Some(change), marker);
-                } else if indentation.is_some() {
-                    // The pair still owns both rows while its character ranges are stale.
                     prepend_gutter(output, line, gutter, Some(change), marker);
                 } else {
                     render_line(
