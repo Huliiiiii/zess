@@ -409,8 +409,10 @@ impl Session {
                 let gutter = gutter_width(&options, digits, body.width);
                 let lines = if area.is_none() {
                     Vec::new()
-                } else if zess_plugin::text_soft_wrap(&kind, Some(&options)) {
-                    text.wrapped_view_source_lines(id, body.width - gutter, body.height)
+                } else if let Some(indicator) =
+                    zess_plugin::text_wrap_indicator(&kind, Some(&options))
+                {
+                    text.wrapped_view_source_lines(id, body.width - gutter, body.height, indicator)
                 } else {
                     text.view_source_lines(id, body.width - gutter, body.height)
                 };

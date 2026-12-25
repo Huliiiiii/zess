@@ -209,9 +209,13 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
         "text",
         Some(&client.text_options)
     ));
+    assert_eq!(
+        zess_plugin::text_wrap_indicator("text", Some(&client.text_options)),
+        Some(zess_plugin::DEFAULT_WRAP_INDICATOR)
+    );
     fs::write(
         &config,
-        "configure\n  editor\n    mouse #t\n    scroll-lines 5\n  text\n    header-style \"keyword\"\n    soft-wrap #f\n",
+        "configure\n  editor\n    mouse #t\n    scroll-lines 5\n  text\n    header-style \"keyword\"\n    soft-wrap #f\n    wrap-indicator \"-> \"\n",
     )
     .unwrap();
     let outcome = session.begin_operation("valid-config", &reload_request(buffer_id));
@@ -230,6 +234,7 @@ fn configuration_reload_publishes_mouse_settings_and_preserves_the_view() {
         "text",
         Some(&client.text_options)
     ));
+    assert_eq!(client.text_options["wrap-indicator"], "-> ");
     assert_eq!(session.client_state.focus, id);
     assert!(updated.status.is_empty());
     fs::write(

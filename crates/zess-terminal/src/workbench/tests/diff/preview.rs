@@ -296,6 +296,8 @@ fn project_diff_wraps_both_columns_without_moving_the_following_line_or_edit_tar
         2
     );
     for y in first + 1..=last {
+        let text = fixtures::row_text(&frame.rows[usize::from(y)]);
+        assert_eq!(text.matches("↪ ").count(), 1);
         assert_diff_background(&frame, x, y, "diff.filler");
         assert_diff_background(&frame, end, y, "diff.added");
     }
@@ -314,10 +316,29 @@ fn project_diff_wraps_both_columns_without_moving_the_following_line_or_edit_tar
     let unified = workbench.render(&state, 100, 12).unwrap();
     assert!(hit(&unified, "last").1 > hit(&unified, "right").1);
     assert_eq!(unified.cursor, Some(hit(&unified, "last")));
+    assert_eq!(hit(&unified, "↪ ").1, hit(&unified, "last").1);
     mouse(&mut workbench, &state, &unified, MouseKind::Press, "right");
     state.text_options = json!({"soft-wrap": false});
     let unwrapped = workbench.render(&state, 100, 12).unwrap();
     assert_eq!(hit(&unwrapped, "context").1, hit(&unwrapped, "left").1 + 2);
+}
+
+#[test]
+fn project_diff_wrap_indicators_keep_the_line_background_next_to_changed_words() {
+    let (mut workbench, mut state) = open_project_diff_for(&["note.txt"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let before = format!("let value = {} + suffix;\n", "x".repeat(60));
+    let after = format!("let value = {} + suffix;\n", "y".repeat(60));
+    publish_project_file(&mut workbench, &state, &read, 7, &before, &after);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "let value");
+    let (left, y) = hit(&frame, "↪ ");
+    let text = fixtures::row_text(&frame.rows[usize::from(y)]);
+    let right = u16::try_from(text[..text.rfind("↪ ").unwrap()].width()).unwrap();
+    assert_diff_background(&frame, left, y, "diff.deleted");
+    assert_diff_background(&frame, left + 2, y, "diff.deleted.word");
+    assert_diff_background(&frame, right, y, "diff.added");
+    assert_diff_background(&frame, right + 2, y, "diff.added.word");
 }
 
 #[test]

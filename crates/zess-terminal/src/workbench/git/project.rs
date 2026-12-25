@@ -2779,7 +2779,7 @@ impl ProjectDiff {
                 documents,
                 area,
                 layout,
-                zess_plugin::text_soft_wrap("text", Some(options)),
+                zess_plugin::text_wrap_indicator("text", Some(options)),
             );
         }
         if let Some(offset) = offset {

@@ -36,7 +36,7 @@ configure
     theme "zed-one-dark"
     scroll-lines 5
   text
-    soft-wrap #f
+    wrap-indicator "↪ "
   git
     sidebar-side "right"
   keys global (normal select)
@@ -45,7 +45,9 @@ configure
     left '(mode " " title)
 ```
 
-文本缓冲区默认开启软换行。长行会随窗口宽度折行显示，文件内容保持不变。上例中的 `soft-wrap #f` 关闭软换行。
+文本缓冲区默认开启软换行，并用 `↪ ` 标记续行。长行会随窗口宽度折行显示，文件内容保持不变。`wrap-indicator` 可设为其他可打印文本，空字符串 `""` 会隐藏标记但保留软换行。设置 `soft-wrap #f` 可关闭软换行。
+
+续行标记使用 `ui.virtual.wrap` 主题角色，可在当前主题中调整其前景色。
 
 Git 侧栏、变更页和提交文件页都按目录树显示文件。上面的设置把 Git 侧栏放在右侧。多个视图共用一组设置时，可将它们写在一起，例如 `(git git-commit-files)`。动态目标可用 `,kinds` 引用表达式的值。
 

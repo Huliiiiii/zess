@@ -60,7 +60,8 @@ pub use layout::{Direction, GitLayoutOptions, Placement};
 
 mod options;
 pub use options::{
-    Configuration, DEFAULT_PREVIEW_DEBOUNCE, EditorOptions, OnClientExit, text_soft_wrap,
+    Configuration, DEFAULT_PREVIEW_DEBOUNCE, DEFAULT_WRAP_INDICATOR, EditorOptions, OnClientExit,
+    text_soft_wrap, text_wrap_indicator,
 };
 
 mod status;

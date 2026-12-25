@@ -204,12 +204,17 @@ impl TextBuffer {
         id: u64,
         width: usize,
         height: usize,
+        indicator: &str,
     ) -> Vec<SourceLine> {
-        let rows = self.layout_wrapped_view(id, width, height, 0);
+        let indicator_width = super::wrap_indicator_width(indicator, width);
+        let rows = self.layout_wrapped_view(id, width, height, 0, indicator_width);
         rows.into_iter()
             .map(|row| {
                 let line = self.rope.char_to_line(row.chars.start);
-                self.source_fragment(line, row.chars.start, row.chars.end, row.first_column)
+                let mut fragment =
+                    self.source_fragment(line, row.chars.start, row.chars.end, row.first_column);
+                fragment.end_of_line = !row.continues;
+                fragment
             })
             .collect()
     }

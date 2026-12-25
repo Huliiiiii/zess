@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zess_protocol::{TextRange, ViewSelection, VisibleTextLine};
-use zess_ui::{FrameRow, SELECTION_STYLE, Span, fit};
+use zess_ui::{FrameRow, SELECTION_STYLE, Span, WRAP_INDICATOR_STYLE, fit};
 
 #[cfg(test)]
 mod tests;
@@ -14,7 +14,7 @@ pub(super) struct TextViewport<'a> {
     pub gutter: usize,
     pub horizontal_scroll: usize,
     pub tab_width: usize,
-    pub soft_wrap: bool,
+    pub wrap_indicator: Option<&'a str>,
     pub selection: Option<&'a ViewSelection>,
     pub mode: &'a str,
     pub focused: bool,
@@ -37,11 +37,16 @@ fn glyph_width(grapheme: &str, column: usize, tab_width: usize) -> usize {
     }
 }
 
-fn visible_glyph(grapheme: &str, cells: usize, visible: usize, wrapped: bool) -> Cow<'_, str> {
+fn visible_glyph(
+    grapheme: &str,
+    cells: usize,
+    visible: usize,
+    wrapped_preview: bool,
+) -> Cow<'_, str> {
     if cells != visible || grapheme == "\t" {
         return " ".repeat(visible).into();
     }
-    if !wrapped && UnicodeWidthStr::width(grapheme) == 0 {
+    if !wrapped_preview && UnicodeWidthStr::width(grapheme) == 0 {
         return " ".into();
     }
     if grapheme.chars().any(char::is_control) {
@@ -94,19 +99,35 @@ pub(super) fn render(
         _ => (&[][..], 0),
     };
     let tab_width = viewport.tab_width.max(1);
-    let left = if viewport.soft_wrap {
+    let soft_wrap = viewport.wrap_indicator.is_some();
+    let wrapped_preview = soft_wrap && viewport.readonly;
+    let left = if soft_wrap {
         0
     } else {
         viewport.horizontal_scroll
     };
     let right = left.saturating_add(width);
+    let indicator = viewport.wrap_indicator.unwrap_or_default();
+    let indicator_width = zess_text::wrap_indicator_width(indicator, width);
+    let continuation = || {
+        if indicator_width > 0 {
+            super::row(indicator.to_owned(), WRAP_INDICATOR_STYLE)
+        } else {
+            FrameRow::default()
+        }
+    };
 
     for line in lines {
         if rows.len() == viewport.height {
             break;
         }
         let first_row = rows.len();
-        rows.push(FrameRow::default());
+        let wrapped = soft_wrap && line.first_column > 0;
+        rows.push(if wrapped {
+            continuation()
+        } else {
+            FrameRow::default()
+        });
         let mut primary_line = false;
         let mut locate_cursor = |position, end, column, row| {
             if ranges
@@ -121,12 +142,12 @@ pub(super) fn render(
                 }
             }
         };
-        let mut column = if viewport.soft_wrap {
-            0
+        let mut column = if wrapped {
+            indicator_width
         } else {
             line.first_column
         };
-        if column > left {
+        if !wrapped && column > left {
             append(
                 &mut rows[first_row],
                 &" ".repeat((column - left).min(width)),
@@ -141,13 +162,13 @@ pub(super) fn render(
         for grapheme in content.graphemes(true) {
             let end = position + grapheme.chars().count();
             let mut cells = glyph_width(grapheme, column, tab_width);
-            if viewport.soft_wrap && column != 0 && cells > width.saturating_sub(column) {
+            if soft_wrap && position != line.first_char && cells > width.saturating_sub(column) {
                 if rows.len() == viewport.height {
                     rendered_end = false;
                     break;
                 }
-                rows.push(FrameRow::default());
-                column = 0;
+                rows.push(continuation());
+                column = indicator_width;
                 cells = glyph_width(grapheme, column, tab_width);
             }
             locate_cursor(position, end, column, rows.len() - 1);
@@ -183,7 +204,7 @@ pub(super) fn render(
                 let (style, base_style) = overlay.map_or((syntax, None), |style| {
                     (style, (!syntax.is_empty()).then_some(syntax))
                 });
-                let value = visible_glyph(grapheme, cells, visible, viewport.soft_wrap);
+                let value = visible_glyph(grapheme, cells, visible, wrapped_preview);
                 append(rows.last_mut().unwrap(), &value, style, base_style);
             }
             position = end;
@@ -197,7 +218,7 @@ pub(super) fn render(
             let number = line.line + 1;
             let digits = viewport.gutter - 1;
             for (index, row) in rows[first_row..].iter_mut().enumerate() {
-                let text = if index == 0 && (!viewport.soft_wrap || line.first_column == 0) {
+                let text = if index == 0 && !wrapped {
                     format!("{number:>digits$} ")
                 } else {
                     String::new()

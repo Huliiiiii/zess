@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use zess_ui::{
     JUMP_LABEL_STYLE, MATCH_STYLE, SELECTION_STYLE,
     StyleAttribute::{Bold, Italic, Strike},
-    StyleColor, TextStyle,
+    StyleColor, TextStyle, WRAP_INDICATOR_STYLE,
 };
 
 use super::{DiffPalette, apply_backgrounds, apply_hunk_markers, apply_styles, channels, rgb};
@@ -76,6 +76,7 @@ pub(super) fn apply(
             ("warn", rgb(0xdec184), None, &[]),
             ("warning", rgb(0xdec184), None, &[]),
             ("error", rgb(0xd07277), None, &[]),
+            (WRAP_INDICATOR_STYLE, MUTED, None, &[]),
         ],
     );
     apply_syntax(styles);

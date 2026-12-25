@@ -277,10 +277,10 @@ impl Workbench {
                 spans: vec![span(fit(header, area.width), header_style(Some(options)))],
             });
         }
-        let soft_wrap = zess_plugin::text_soft_wrap(kind, Some(options));
+        let wrap_indicator = zess_plugin::text_wrap_indicator(kind, Some(options));
         if let Some(mut render) =
             self.documents
-                .render(document, area.width - gutter, height, caret, soft_wrap)
+                .render(document, area.width - gutter, height, caret, wrap_indicator)
         {
             let position = self
                 .documents

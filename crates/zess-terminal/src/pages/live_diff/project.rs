@@ -1974,6 +1974,7 @@ impl Editor {
                     old_rows,
                     section_focused && self.focus.is_baseline(),
                     old_selection,
+                    &wrap.indicator,
                 ),
                 text.render_wrapped_projected(
                     pane.view_id,
@@ -1981,6 +1982,7 @@ impl Editor {
                     new_rows,
                     pane_focused,
                     current_selection,
+                    &wrap.indicator,
                 ),
             )
         } else {

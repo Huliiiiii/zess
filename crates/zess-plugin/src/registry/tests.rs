@@ -107,6 +107,68 @@ fn invalid_layout_options_are_rejected_at_startup_and_on_view_updates() {
 }
 
 #[test]
+fn wrap_indicator_accepts_printable_text_and_rejects_control_characters() {
+    let registry = Registry::<()>::default();
+    for indicator in ["", "↪ ", "↪→", "e\u{301}"] {
+        registry
+            .validate_view_options_value(
+                Some("text"),
+                &serde_json::json!({"wrap-indicator": indicator}),
+            )
+            .unwrap();
+    }
+    for indicator in ["line\nbreak", "tab\there", "\u{1b}[31m"] {
+        assert!(
+            registry
+                .validate_view_options_value(
+                    Some("text"),
+                    &serde_json::json!({"wrap-indicator": indicator}),
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        registry
+            .validate_view_options_value(
+                Some("text"),
+                &serde_json::json!({"wrap-indicator": true}),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn text_wrap_indicator_follows_soft_wrap_and_uses_the_configured_value() {
+    assert_eq!(
+        crate::text_wrap_indicator("text", None),
+        Some(crate::DEFAULT_WRAP_INDICATOR)
+    );
+    assert_eq!(
+        crate::text_wrap_indicator(
+            "text",
+            Some(&serde_json::json!({
+                "wrap-indicator": "↪  ",
+            }))
+        ),
+        Some("↪  ")
+    );
+    assert_eq!(
+        crate::text_wrap_indicator(
+            "text",
+            Some(&serde_json::json!({
+                "wrap-indicator": "",
+            }))
+        ),
+        Some("")
+    );
+    assert_eq!(
+        crate::text_wrap_indicator("text", Some(&serde_json::json!({"soft-wrap": false}))),
+        None
+    );
+    assert_eq!(crate::text_wrap_indicator("help", None), None);
+}
+
+#[test]
 fn binding_validation_follows_the_native_command_behind_an_alias() {
     for (id, argument) in [
         ("delete", "before"),

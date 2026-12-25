@@ -42,6 +42,18 @@ fn the_published_command_catalog_completes_available_theme_names() {
 }
 
 #[test]
+fn every_builtin_theme_defines_the_wrap_indicator_role() {
+    for theme in Theme::ALL {
+        let (styles, _) = theme.palette(None);
+        assert!(
+            styles.contains_key(zess_ui::WRAP_INDICATOR_STYLE),
+            "{}",
+            theme.name()
+        );
+    }
+}
+
+#[test]
 fn theme_commands_publish_the_selected_palette_and_restore_the_default() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);

@@ -1295,13 +1295,13 @@ impl Documents {
         width: usize,
         height: usize,
         focused: bool,
-        soft_wrap: bool,
+        wrap_indicator: Option<&str>,
     ) -> Option<RenderResult> {
         let doc = self.copies.get_mut(&pane.buffer_id)?;
         doc.ensure_view(pane.view_id);
-        Some(if soft_wrap {
+        Some(if let Some(indicator) = wrap_indicator {
             doc.text
-                .render_wrapped(pane.view_id, width, height, focused)
+                .render_wrapped(pane.view_id, width, height, focused, indicator)
         } else {
             doc.text.render(pane.view_id, width, height, focused)
         })

@@ -7,6 +7,7 @@ mod tests;
 
 pub const MATCH_STYLE: &str = "ui.match";
 pub const JUMP_LABEL_STYLE: &str = "ui.virtual.jump-label";
+pub const WRAP_INDICATOR_STYLE: &str = "ui.virtual.wrap";
 pub const SELECTION_MATCH_STYLE: &str = "selection.match";
 pub const SELECTION_STYLE: &str = "selection";
 const SELECTION_STYLE_PREFIX: &str = "selection.";

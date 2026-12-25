@@ -442,6 +442,18 @@ impl<H> Registry<H> {
         {
             return Err(anyhow!("soft-wrap must be a boolean"));
         }
+        if matches!(kind, Some("text") | None)
+            && let Some(value) = options.get("wrap-indicator")
+        {
+            let Some(indicator) = value.as_str() else {
+                return Err(anyhow!("wrap-indicator must be a string"));
+            };
+            if indicator.chars().any(char::is_control) {
+                return Err(anyhow!(
+                    "wrap-indicator must not contain control characters"
+                ));
+            }
+        }
         if options
             .get("double-click-command")
             .is_some_and(|command| !command.is_string())

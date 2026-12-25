@@ -36,6 +36,7 @@ mod source;
 mod wrap;
 pub use diagnostics::DiagnosticDirection;
 pub use source::{SourceCopyCommand, SourceLine};
+pub use wrap::wrap_indicator_width;
 pub use zess_protocol::editor_events::Cursor;
 
 mod document;
@@ -2708,11 +2709,14 @@ impl TextBuffer {
     pub fn scroll_view(&mut self, id: u64, horizontal: isize, vertical: isize) {
         self.ensure_view(id);
         let view = &self.views[&id];
-        if matches!(view.wrapped, Some(wrap::Viewport::Visible { .. })) {
+        if let Some(wrap::Viewport::Visible {
+            indicator_width, ..
+        }) = view.wrapped
+        {
             if vertical != 0 {
                 let (width, height) = (view.viewport_width, view.viewport_height);
                 self.views.get_mut(&id).unwrap().scroll_mode = ScrollMode::UserControlled;
-                self.layout_wrapped_view(id, width, height, vertical);
+                self.layout_wrapped_view(id, width, height, vertical, indicator_width);
             }
             return;
         }
@@ -3249,8 +3253,15 @@ impl<'a> SyntaxStyles<'a> {
     }
 }
 
+struct WrappedRows<'a> {
+    ranges: &'a [ops::Range<usize>],
+    source_lines: &'a [Option<usize>],
+    indicator: &'a str,
+    indicator_width: usize,
+}
+
 struct TextPaint<'a> {
-    wrapped_rows: Option<&'a [ops::Range<usize>]>,
+    wrapped_rows: Option<WrappedRows<'a>>,
     viewport: PreviewViewport,
     selection: Option<&'a Selection>,
     projected_selection: Option<&'a [ops::Range<usize>]>,
@@ -3268,7 +3279,7 @@ fn paint_text(
     readonly: bool,
     tab_width: usize,
     TextPaint {
-        wrapped_rows,
+        wrapped_rows: wrapped,
         viewport,
         selection,
         projected_selection,
@@ -3280,6 +3291,7 @@ fn paint_text(
     let height = viewport.height;
     let slice = rope.slice(..);
     let lines = viewport.scroll..(viewport.scroll + height).min(slice.len_lines());
+    let wrapped_rows = wrapped.as_ref().map(|rows| rows.ranges);
     let start_char = wrapped_rows
         .and_then(|rows| rows.first())
         .map_or_else(|| slice.line_to_char(lines.start), |row| row.start);
@@ -3358,6 +3370,19 @@ fn paint_text(
         let mut column = 0;
         let mut spans: Vec<Span> = Vec::new();
         let mut hits = Vec::with_capacity(width);
+
+        if let Some(rows) = &wrapped
+            && rows.indicator_width > 0
+            && rows.source_lines[index].is_none()
+        {
+            spans.push(Span {
+                text: rows.indicator.into(),
+                style: zess_ui::WRAP_INDICATOR_STYLE.into(),
+                base_style: None,
+            });
+            hits.resize(rows.indicator_width, start_char);
+            column = rows.indicator_width;
+        }
 
         for (byte, grapheme) in text.grapheme_indices(true) {
             let display_width = if grapheme == "\t" {

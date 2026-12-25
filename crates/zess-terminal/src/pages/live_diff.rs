@@ -1953,7 +1953,7 @@ impl Editor {
                 worktree_area.width - gutter,
                 height,
                 worktree_focused,
-                false,
+                None,
             )
         };
         let mut rows = vec![header(after, worktree_area.width)];

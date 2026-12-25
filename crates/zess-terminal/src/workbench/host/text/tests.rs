@@ -12,7 +12,7 @@ fn viewport() -> TextViewport<'static> {
         mode: "normal",
         focused: true,
         readonly: false,
-        soft_wrap: false,
+        wrap_indicator: None,
     }
 }
 
@@ -156,6 +156,69 @@ fn selection_and_secondary_cursors_preserve_syntax_attributes() {
 }
 
 #[test]
+fn wrapped_fragments_align_tabs_and_the_line_ending_cursor_after_the_indicator() {
+    let mut body = line(2, 12, "\tXY");
+    body.first_column = 6;
+    body.end_of_line = false;
+    let mut ending = line(2, 15, "\r\n");
+    ending.first_column = 10;
+    let selection = ViewSelection::Text {
+        ranges: vec![TextRange {
+            anchor: 15,
+            head: 17,
+        }],
+        primary: 0,
+    };
+    let (rows, cursor) = render(
+        &[body, ending, line(3, 17, "z")],
+        &TextViewport {
+            gutter: 2,
+            wrap_indicator: Some("↪ "),
+            selection: Some(&selection),
+            ..viewport()
+        },
+    );
+    let text = rows
+        .iter()
+        .map(|row| {
+            row.spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(text, ["  ↪   XY", "  ↪ ", "4 z"]);
+    assert_eq!(cursor, Some((4, 1)));
+}
+
+#[test]
+fn a_zero_width_grapheme_on_a_continuation_keeps_the_next_character_under_the_cursor() {
+    let mut fragment = line(0, 4, "\u{200b}x");
+    fragment.first_column = 4;
+    fragment.end_of_line = false;
+    let selection = ViewSelection::Text {
+        ranges: vec![TextRange { anchor: 5, head: 5 }],
+        primary: 0,
+    };
+    let (rows, cursor) = render(
+        &[fragment],
+        &TextViewport {
+            width: 4,
+            wrap_indicator: Some("↪ "),
+            selection: Some(&selection),
+            ..viewport()
+        },
+    );
+    let row = rows[0]
+        .spans
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect::<String>();
+    assert_eq!(row, "↪  x");
+    assert_eq!(cursor, Some((3, 0)));
+}
+
+#[test]
 fn wrapped_previews_start_at_the_visible_fragment_and_realign_tabs_after_a_wrap() {
     let mut first = line(9, 30, "ab界\tc\r\n");
     first.first_column = 11;
@@ -163,7 +226,7 @@ fn wrapped_previews_start_at_the_visible_fragment_and_realign_tabs_after_a_wrap(
         &[first, line(10, 37, "d")],
         &TextViewport {
             width: 3,
-            soft_wrap: true,
+            wrap_indicator: Some(""),
             readonly: true,
             focused: false,
             ..viewport()
@@ -190,7 +253,7 @@ fn a_fragment_ending_in_a_lone_carriage_return_keeps_its_control_glyph() {
         &[fragment],
         &TextViewport {
             width: 2,
-            soft_wrap: true,
+            wrap_indicator: Some(""),
             ..viewport()
         },
     );

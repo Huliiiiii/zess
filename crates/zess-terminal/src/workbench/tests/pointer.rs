@@ -68,15 +68,17 @@ fn clicks_on_wrapped_text_follow_the_source_column_and_ignore_the_blank_gutter()
     let (_, first) = cell(&frame, " 1 ABCDEFG");
     let (x, y) = cell(&frame, "界J");
     assert_eq!(y, first + 1);
-    assert_eq!(cell(&frame, "   界J"), (0, y));
+    assert_eq!(cell(&frame, "   ↪ 界J"), (0, y));
     assert_eq!(cell(&frame, " 2 next"), (0, y + 1));
 
     terminal.mouse(MouseKind::Press, (x + 1, y));
     assert_eq!(terminal.selection(), (7, 7));
     terminal.mouse(MouseKind::Press, (x + 2, y));
     assert_eq!(terminal.selection(), (8, 8));
-    terminal.mouse(MouseKind::Press, (x - 1, y));
+    terminal.mouse(MouseKind::Press, (x - 3, y));
     assert_eq!(terminal.selection(), (8, 8));
+    terminal.mouse(MouseKind::Press, (x - 1, y));
+    assert_eq!(terminal.selection(), (7, 7));
 }
 
 #[test]

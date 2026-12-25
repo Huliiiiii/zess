@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use zess_ui::{
     MATCH_STYLE, SELECTION_MATCH_STYLE, SELECTION_STYLE, StyleAttribute, StyleColor,
-    TerminalBlends, TextStyle,
+    TerminalBlends, TextStyle, WRAP_INDICATOR_STYLE,
 };
 
 const fn rgb(hex: u32) -> StyleColor {
@@ -148,12 +148,15 @@ impl Theme {
             Self::Default => {
                 apply_styles(
                     &mut styles,
-                    &[(
-                        "diff.filler",
-                        StyleColor::Indexed(8),
-                        Some(StyleColor::Default),
-                        &[],
-                    )],
+                    &[
+                        (
+                            "diff.filler",
+                            StyleColor::Indexed(8),
+                            Some(StyleColor::Default),
+                            &[],
+                        ),
+                        (WRAP_INDICATOR_STYLE, StyleColor::Indexed(8), None, &[]),
+                    ],
                 );
                 DEFAULT_DIFF.apply(&mut styles, StyleColor::Indexed(10), StyleColor::Indexed(9));
                 apply_hunk_markers(

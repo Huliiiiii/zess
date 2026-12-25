@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use zess_ui::{
     JUMP_LABEL_STYLE, MATCH_STYLE, SELECTION_STYLE,
     StyleAttribute::{Bold, Italic, Strike, Underline},
-    StyleColor, TextStyle,
+    StyleColor, TextStyle, WRAP_INDICATOR_STYLE,
 };
 
 use super::{DiffPalette, apply_backgrounds, apply_hunk_markers, apply_styles, rgb};
@@ -86,6 +86,7 @@ impl Palette {
                 ("warn", self.yellow, None, &[]),
                 ("warning", self.yellow, None, &[]),
                 ("error", self.red, None, &[]),
+                (WRAP_INDICATOR_STYLE, self.overlay2, None, &[]),
             ],
         );
 

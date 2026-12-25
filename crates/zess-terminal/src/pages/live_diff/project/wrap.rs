@@ -32,6 +32,7 @@ impl WrappedPair {
 
 pub(super) struct Wrapping {
     key: WrapKey,
+    pub(super) indicator: String,
     pairs: Vec<WrappedPair>,
 }
 
@@ -204,9 +205,9 @@ impl Editor {
         documents: &Documents,
         area: PreviewArea,
         layout: Layout,
-        enabled: bool,
+        indicator: Option<&str>,
     ) {
-        let Some(current) = documents.text(self.pane.buffer_id).filter(|_| enabled) else {
+        let Some((current, indicator)) = documents.text(self.pane.buffer_id).zip(indicator) else {
             self.section_folds.wrapping = None;
             return;
         };
@@ -223,7 +224,7 @@ impl Editor {
             .section_folds
             .wrapping
             .as_ref()
-            .is_some_and(|wrap| wrap.key == key)
+            .is_some_and(|wrap| wrap.key == key && wrap.indicator == indicator)
         {
             return;
         }
@@ -231,12 +232,16 @@ impl Editor {
         let changes = self.section_changes(documents, layout);
         let mut wrap = Wrapping {
             key,
+            indicator: indicator.to_owned(),
             pairs: Vec::new(),
         };
-        let continuations = |text: &TextBuffer, line: Option<usize>, width| {
+        let prefixes = key
+            .widths
+            .map(|width| zess_text::wrap_indicator_width(indicator, width));
+        let continuations = |text: &TextBuffer, line: Option<usize>, side: usize| {
             line.filter(|&line| line < text.line_count())
                 .map_or_else(Vec::new, |line| {
-                    text.wrapped_line_starts(line, width)
+                    text.wrapped_line_starts(line, key.widths[side], prefixes[side])
                         .skip(1)
                         .collect::<Vec<_>>()
                 })
@@ -251,8 +256,8 @@ impl Editor {
                 line
             };
             let entry = SectionRow::at(changes, raw, layout);
-            let original = continuations(original, entry.original, key.widths[0]);
-            let current = continuations(current, entry.current, key.widths[1]);
+            let original = continuations(original, entry.original, 0);
+            let current = continuations(current, entry.current, 1);
             let extra = original.len().max(current.len());
             if extra > 0 {
                 let start = line + wrap.height_delta();

@@ -2,6 +2,13 @@ use std::collections::VecDeque;
 
 use super::*;
 
+/// Leave room for a double-width grapheme even in narrow split panes.
+pub fn wrap_indicator_width(indicator: &str, width: usize) -> usize {
+    let (bytes, cells) =
+        zess_ui::fitting_prefix(std::iter::once(indicator), width.saturating_sub(2));
+    if bytes == indicator.len() { cells } else { 0 }
+}
+
 #[derive(Clone)]
 pub(super) enum Viewport {
     Restored(Option<usize>),
@@ -10,6 +17,7 @@ pub(super) enum Viewport {
         first_column: usize,
         width: usize,
         tab_width: usize,
+        indicator_width: usize,
         version: u64,
     },
 }
@@ -26,6 +34,7 @@ impl Viewport {
 pub(super) struct Row {
     pub(super) chars: ops::Range<usize>,
     pub(super) first_column: usize,
+    pub(super) continues: bool,
 }
 
 struct Layout<'a> {
@@ -34,6 +43,7 @@ struct Layout<'a> {
     height: usize,
     tab_width: usize,
     cursor: usize,
+    indicator_width: usize,
 }
 
 // Track both the source column for the protocol and the screen column for tabs.
@@ -45,18 +55,22 @@ fn row_starts(
     mut column: usize,
     width: usize,
     tab_width: usize,
-    cursor: usize,
+    indicator_width: usize,
 ) -> impl Iterator<Item = (usize, usize)> {
-    let mut x = 0;
+    let mut x = if column == 0 { 0 } else { indicator_width };
+    let mut first = true;
     text.graphemes()
         .chain(std::iter::once(text.slice(..0)))
         .filter_map(move |g| {
             let newline = LineEnding::from_rope_slice(&g).is_some();
+            // The newline or EOF occupies one cell even when the cursor is elsewhere.
             let cells = source::cell_width(g, x, tab_width);
-            if (pos == cursor || (!newline && g.len_chars() > 0)) && x > 0 && x + cells > width {
-                x = 0;
+            let wrap = !first && x + cells > width;
+            if wrap {
+                x = indicator_width;
             }
-            let start = (x == 0).then_some((pos, column));
+            let start = (first || wrap).then_some((pos, column));
+            first = newline;
             if newline {
                 x = 0;
                 column = 0;
@@ -83,7 +97,7 @@ impl Layout<'_> {
             start.1,
             self.width,
             self.tab_width,
-            self.cursor,
+            self.indicator_width,
         )
         .peekable();
         let mut rows = VecDeque::new();
@@ -91,7 +105,10 @@ impl Layout<'_> {
         let mut index = 0usize;
         let retained = self.height.max(vertical.min(0).unsigned_abs() + 1);
         while let Some((start, first_column)) = starts.next() {
-            let next = starts.peek().map(|&(pos, _)| pos);
+            let (next, continues) = match starts.peek() {
+                Some(&(pos, column)) => (Some(pos), column != 0),
+                None => (None, false),
+            };
             let end = next.unwrap_or_else(|| self.slice.len_chars());
             if rows.len() == retained {
                 rows.pop_front();
@@ -99,6 +116,7 @@ impl Layout<'_> {
             rows.push_back(Row {
                 chars: start..end,
                 first_column,
+                continues,
             });
             if top.is_none() && next.is_none_or(|next| anchor < next) {
                 top = Some(index.saturating_add_signed(vertical));
@@ -124,13 +142,14 @@ impl TextBuffer {
         &self,
         line: usize,
         width: usize,
+        indicator_width: usize,
     ) -> impl Iterator<Item = usize> + '_ {
         let start = self.rope.line_to_char(line);
         let text = self.rope.line(line);
         let tabs = self.tab_width();
         let continuations = (text.len_chars() >= width.div_ceil(tabs.max(2))).then(|| {
             let end = helix_core::line_ending::rope_end_without_line_ending(&text);
-            row_starts(text.slice(..end), start, 0, width, tabs, start + end)
+            row_starts(text.slice(..end), start, 0, width, tabs, indicator_width)
                 .skip(1)
                 .map(|(pos, _)| pos)
         });
@@ -143,6 +162,7 @@ impl TextBuffer {
         width: usize,
         height: usize,
         vertical: isize,
+        indicator_width: usize,
     ) -> Vec<Row> {
         self.ensure_view(id);
         self.refresh_cursors();
@@ -184,11 +204,13 @@ impl TextBuffer {
                 first_column,
                 width: previous_width,
                 tab_width: tabs,
+                indicator_width: previous_indicator_width,
                 version,
             }) if back == 0
                 && chars.start == anchor
                 && *previous_width == width
                 && *tabs == tab_width
+                && *previous_indicator_width == indicator_width
                 && *version == self.version =>
             {
                 (anchor, *first_column)
@@ -202,6 +224,7 @@ impl TextBuffer {
             height,
             tab_width,
             cursor,
+            indicator_width,
         };
         let mut rows = layout.rows(start, anchor, vertical, follow);
         if !follow && rows.len() < height && start.0 != 0 {
@@ -217,6 +240,7 @@ impl TextBuffer {
                 first_column: first.first_column,
                 width,
                 tab_width,
+                indicator_width,
                 version: self.version,
             });
         }
@@ -229,13 +253,15 @@ impl TextBuffer {
         width: usize,
         height: usize,
         focused: bool,
+        indicator: &str,
     ) -> RenderResult {
+        let indicator_width = wrap_indicator_width(indicator, width);
         let ranges: Vec<_> = self
-            .layout_wrapped_view(id, width, height, 0)
+            .layout_wrapped_view(id, width, height, 0, indicator_width)
             .into_iter()
             .map(|row| row.chars)
             .collect();
-        self.paint_wrapped(id, width, &ranges, focused, None)
+        self.paint_wrapped(id, width, &ranges, focused, None, indicator)
     }
 
     /// Paints visible screen rows in source order. Each range contains absolute
@@ -247,6 +273,7 @@ impl TextBuffer {
         rows: Vec<ops::Range<usize>>,
         focused: bool,
         selection_override: Option<&[ops::Range<usize>]>,
+        indicator: &str,
     ) -> RenderResult {
         self.ensure_view(id);
         self.refresh_cursors();
@@ -259,7 +286,7 @@ impl TextBuffer {
         view.scroll = rows
             .first()
             .map_or(0, |row| self.rope.char_to_line(row.start));
-        let result = self.paint_wrapped(id, width, &rows, focused, selection_override);
+        let result = self.paint_wrapped(id, width, &rows, focused, selection_override, indicator);
         self.views.get_mut(&id).unwrap().projection = Some(Projection::WrappedRows(rows));
         result
     }
@@ -271,10 +298,19 @@ impl TextBuffer {
         ranges: &[ops::Range<usize>],
         focused: bool,
         selection_override: Option<&[ops::Range<usize>]>,
+        indicator: &str,
     ) -> RenderResult {
         let tab_width = self.tab_width();
         let view = &self.views[&id];
         let slice = self.rope.slice(..);
+        let indicator_width = wrap_indicator_width(indicator, width);
+        let source_lines: Vec<_> = ranges
+            .iter()
+            .map(|row| {
+                let line = slice.char_to_line(row.start);
+                (row.start == slice.line_to_char(line)).then_some(line)
+            })
+            .collect();
         let cursor_char = view.cursor_char(slice);
         let cursor = if focused {
             ranges.iter().enumerate().find_map(|(y, row)| {
@@ -284,7 +320,15 @@ impl TextBuffer {
                 if !(row.contains(&cursor_char) || at_eof) {
                     return None;
                 }
-                let x = visual_width(&slice.slice(row.start..cursor_char).to_string(), tab_width);
+                let first = if source_lines[y].is_none() {
+                    indicator_width
+                } else {
+                    0
+                };
+                let x = slice
+                    .slice(row.start..cursor_char)
+                    .graphemes()
+                    .fold(first, |x, g| x + source::cell_width(g, x, tab_width));
                 if x >= width {
                     return None;
                 }
@@ -293,13 +337,6 @@ impl TextBuffer {
         } else {
             None
         };
-        let source_lines = ranges
-            .iter()
-            .map(|row| {
-                let line = slice.char_to_line(row.start);
-                (row.start == slice.line_to_char(line)).then_some(line)
-            })
-            .collect();
         let jump_labels = view.jump_labels(slice);
         let mut rows = Vec::new();
         let mut hit_positions = Vec::new();
@@ -311,7 +348,12 @@ impl TextBuffer {
                 self.readonly,
                 tab_width,
                 TextPaint {
-                    wrapped_rows: Some(run),
+                    wrapped_rows: Some(WrappedRows {
+                        ranges: run,
+                        source_lines: &source_lines[rows.len()..][..run.len()],
+                        indicator,
+                        indicator_width,
+                    }),
                     viewport: PreviewViewport {
                         width,
                         height: run.len(),

@@ -102,8 +102,10 @@ impl ChangedLineStyle {
         }
         // Gutters and editor overlays can inherit the line tint but own their foreground.
         let top = span.style.as_str();
-        !matches!(top, JUMP_LABEL_STYLE | MATCH_STYLE | "diff.marker.overlap")
-            && !matches!(top.split('.').next(), Some("added" | "deleted" | "cursor"))
+        !matches!(
+            top,
+            JUMP_LABEL_STYLE | MATCH_STYLE | zess_ui::WRAP_INDICATOR_STYLE | "diff.marker.overlap"
+        ) && !matches!(top.split('.').next(), Some("added" | "deleted" | "cursor"))
             && SelectionStyle::parse(top).is_none()
     }
 
@@ -179,7 +181,13 @@ impl ChangedLineStyle {
 
         let mut ranges = ranges[index..].iter().peekable();
         let mut column = 0;
-        for span in std::mem::take(spans) {
+        for mut span in std::mem::take(spans) {
+            if span.style == zess_ui::WRAP_INDICATOR_STYLE {
+                column += spans_width(std::slice::from_ref(&span));
+                self.paint_span(&mut span, self.body_style());
+                spans.push(span);
+                continue;
+            }
             let mut previous = None;
             for grapheme in span.text.graphemes(true) {
                 let position = positions[column];
