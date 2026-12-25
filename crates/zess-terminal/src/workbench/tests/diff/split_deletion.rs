@@ -76,7 +76,7 @@ fn clicking_the_blank_half_of_a_deletion_visits_the_original_line() {
     // The right gutter contains the change marker, gap, one digit and a space.
     for x in column - 4..frame.width {
         let span = span_at(&frame, x, row);
-        assert_eq!(span.style, "diff.deleted");
+        assert_eq!(span.style, "diff.filler");
         assert!(span.text.trim().is_empty());
     }
     click(&mut workbench, &state, &frame, column, row);

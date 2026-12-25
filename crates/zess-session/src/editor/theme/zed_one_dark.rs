@@ -69,6 +69,7 @@ pub(super) fn apply(
             ("modified", MODIFIED, None, &[]),
             ("git.added", rgb(ADDED), None, &[]),
             ("git.deleted", rgb(DELETED), None, &[]),
+            ("diff.filler", STATUS_BAR, Some(rgb(0x22262d)), &[]),
             ("diff.selection", ACCENT, None, &[]),
             ("diff.hunk", ACCENT, None, &[]),
             ("pending", rgb(0xdec184), None, &[Bold]),

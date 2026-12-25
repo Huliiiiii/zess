@@ -12,7 +12,7 @@ use zess_ui::{FrameRow, SELECTION_MATCH_STYLE, scroll_with_margin, spans_width};
 use super::{PREVIEW_VIEW, span};
 use crate::{
     pages::live_diff::{Layout, PatchProjection, SectionSource, header},
-    presentation::{ChangedLine, DiffRowLayout, HunkMarker},
+    presentation::{ChangedLine, DiffRowLayout, HunkMarker, diff_filler, diff_filler_char},
 };
 
 struct Source {
@@ -616,11 +616,12 @@ impl PatchPaint<'_> {
         if self.layout == Layout::Unified {
             return;
         }
+        let filler = diff_filler_char(self.options);
         for row in &mut render.rows {
             let end = area.x + area.width;
             let width = spans_width(&row.spans);
             if end > width {
-                row.spans.push(span(" ".repeat(end - width), ""));
+                row.spans.push(diff_filler(filler, end - width));
             }
         }
     }

@@ -5,6 +5,7 @@ mod tests;
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value};
+use unicode_width::UnicodeWidthChar;
 
 use crate::{
     BindingCatalog, BindingCommand, BufferKindId, BufferKindName, BufferPluginHandle,
@@ -393,6 +394,16 @@ impl<H> Registry<H> {
             return Err(anyhow!("view options must be an object"));
         }
         match kind {
+            Some("diff") => {
+                if let Some(value) = options.get("filler-char") {
+                    let ch = value.as_str().and_then(|text| text.parse::<char>().ok());
+                    if ch.and_then(UnicodeWidthChar::width) != Some(1) {
+                        return Err(anyhow!(
+                            "diff filler-char must be a single character occupying one terminal cell"
+                        ));
+                    }
+                }
+            }
             Some("stack-manager") => {
                 crate::Placement::parse(options)?;
             }

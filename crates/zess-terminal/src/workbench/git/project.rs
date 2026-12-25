@@ -2852,6 +2852,7 @@ impl ProjectDiff {
         }
         let options = config.and_then(|config| config.view_options.get("diff"));
         let loading = loading_text(config, options);
+        let filler_char = crate::presentation::diff_filler_char(options);
         let layout = self.effective_layout();
         let height = area.height.saturating_sub(1);
         self.reveal_cursor_in_viewport(documents, layout, height);
@@ -2889,6 +2890,7 @@ impl ProjectDiff {
             };
             let viewport = SectionViewport {
                 body,
+                filler_char,
                 first_display_row: row - 1,
                 layout,
                 file_side: pages

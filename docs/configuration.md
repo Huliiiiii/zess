@@ -45,6 +45,16 @@ configure
 
 Git 侧栏、变更页和提交文件页都按目录树显示文件。上面的设置把 Git 侧栏放在右侧。多个视图共用一组设置时，可将它们写在一起，例如 `(git git-commit-files)`。动态目标可用 `,kinds` 引用表达式的值。
 
+分栏 Diff 用空格填充左右两栏对齐时缺少的行。要显示斜纹，可在 `init.w` 中加入以下设置。
+
+```wisp
+configure
+  diff
+    filler-char "╱"
+```
+
+`filler-char` 必须是只占一个终端单元格的单个字符。用 `theme zed-one-dark diff.filler` 的 `fg` 和 `bg` 可以分别调整斜纹颜色和底色。
+
 键位按作用域、模式和按键序列合并，值为 `#f` 时解除该绑定。其余布尔字段中的 `#f` 表示关闭。状态栏按 `left`、`center`、`right` 分别设置，空列表 `'()` 清空指定区域。
 
 `aliases` 以别名为键、命令名为值。`mode-labels` 和 `status-formats` 分别设置模式名称和状态文本模板。`theme zed-one-dark diff.added` 可单独指定该角色的 `fg` 或 `bg`。

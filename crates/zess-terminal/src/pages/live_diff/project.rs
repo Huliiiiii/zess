@@ -314,6 +314,7 @@ pub(crate) struct SectionViewport {
     pub(crate) first_display_row: usize,
     pub(crate) layout: Layout,
     pub(crate) file_side: Option<DiffSide>,
+    pub(crate) filler_char: char,
 }
 
 struct Columns {
@@ -2126,7 +2127,15 @@ impl Editor {
                     ChangedLine::Added,
                 ),
             ] {
-                let Some(line) = line else { continue };
+                let Some(line) = line else {
+                    if split && (row.original.is_some() || row.current.is_some()) {
+                        output.spans.push(crate::presentation::diff_filler(
+                            viewport.filler_char,
+                            width,
+                        ));
+                    }
+                    continue;
+                };
                 let number = (!row.continuation).then_some(line);
                 if comparison_ready && let (Some(diff), Some(hit)) = (diff, hit) {
                     let ranges = diff.inline_change(row.replacement_start, change);
@@ -2189,15 +2198,6 @@ impl Editor {
             self.baseline_hit.positions.push(old_hit);
             self.worktree.positions.push(current_hit);
             if split {
-                if row.current.is_none()
-                    && row
-                        .original
-                        .is_some_and(|line| self.is_split_deletion(line))
-                {
-                    ChangedLine::Deleted
-                        .with_marker(marker)
-                        .paint(&mut after.spans, current_area.width);
-                }
                 put_row(frame, PreviewArea { y, ..old_area }, before);
                 put_row(frame, PreviewArea { y, ..current_area }, after);
             } else {

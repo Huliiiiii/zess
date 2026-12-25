@@ -260,8 +260,21 @@ fn split_diff_leaves_unmatched_lines_unpaired_around_a_rewritten_condition() {
             assert_diff_background(&frame, divider - 1, y, "diff.deleted");
             assert_diff_background(&frame, frame.width - 1, y, "diff.added");
         }
-        assert!((condition + 1..body).any(|y| row(y).contains('{')));
+        let brace = (condition + 1..body)
+            .find(|&y| row(y).contains('{'))
+            .unwrap();
+        // The return, closing brace and empty line each have no counterpart.
         assert_eq!(body - condition, 5);
+        for y in condition + 1..body {
+            let source = if y == brace { after } else { before };
+            let (left, right) = if source == new {
+                ("diff.filler", "diff.added")
+            } else {
+                ("diff.deleted", "diff.filler")
+            };
+            assert_diff_background(&frame, divider - 1, y, left);
+            assert_diff_background(&frame, frame.width - 1, y, right);
+        }
     }
 }
 
@@ -273,7 +286,7 @@ fn project_diff_wraps_both_columns_without_moving_the_following_line_or_edit_tar
     let long = format!("right {} last\ncontext\n", "a".repeat(106));
     publish_project_file(&mut workbench, &state, &read, 7, "left\ncontext\n", &long);
     let frame = project_frame_with_deletion(&mut workbench, &state, "left");
-    let (_, first) = hit(&frame, "left");
+    let (x, first) = hit(&frame, "left");
     let (end, last) = hit(&frame, "last");
     assert!(last > first);
     assert_eq!(
@@ -283,6 +296,7 @@ fn project_diff_wraps_both_columns_without_moving_the_following_line_or_edit_tar
         2
     );
     for y in first + 1..=last {
+        assert_diff_background(&frame, x, y, "diff.filler");
         assert_diff_background(&frame, end, y, "diff.added");
     }
     for kind in [MouseKind::Press, MouseKind::Release] {
@@ -628,6 +642,33 @@ fn a_binary_diff_has_no_text_selection_or_source_jump() {
         [Effect::Error(error)] if error.message == "this diff has no selected source line"
     ));
     assert!(workbench.pages.take_requests().is_empty());
+}
+
+#[test]
+fn split_patch_fills_only_the_missing_side_of_an_added_blank_line() {
+    let (mut workbench, state) = browser();
+    let mut catalog = BindingCatalog::default();
+    catalog
+        .status
+        .view_options
+        .insert("diff".into(), json!({"filler-char": "╱"}));
+    workbench.set_catalog(catalog);
+    let raw = "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1 +1,2 @@\n context\n+\n";
+    publish(
+        &mut workbench,
+        &state,
+        git_diff(vec![file("note.txt", raw)]),
+        true,
+    );
+    let frame = workbench.render(&state, 160, 16).unwrap();
+    let (_, y) = hit(&frame, "context");
+    let row = fixtures::row_text(&frame.rows[usize::from(y + 1)]);
+    let (_, panes) = row.split_once('│').unwrap();
+    let (left, right) = panes.split_once('│').unwrap();
+    assert!(!left.is_empty());
+    assert_eq!(left, "╱".repeat(left.width()));
+    assert!(right.contains('2'));
+    assert!(!right.contains('╱'));
 }
 
 #[test]

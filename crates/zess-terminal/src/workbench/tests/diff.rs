@@ -217,6 +217,7 @@ fn span_at(frame: &Frame, column: u16, row: u16) -> &Span {
 
 fn diff_styles() -> HashMap<String, TextStyle> {
     let mut styles: HashMap<_, _> = [
+        ("diff.filler", 235),
         ("diff.added", 22),
         ("diff.added.word", 28),
         ("diff.added.gutter", 29),

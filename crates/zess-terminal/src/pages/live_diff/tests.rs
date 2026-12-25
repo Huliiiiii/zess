@@ -140,6 +140,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
         };
         let viewport = SectionViewport {
             file_side: None,
+            filler_char: ' ',
             body: PreviewArea {
                 x: 0,
                 y: 0,
@@ -678,6 +679,7 @@ fn project_diff_jumps_to_words_on_the_visible_source_rows() {
     for layout in [Layout::Split, Layout::Unified] {
         let viewport = SectionViewport {
             file_side: None,
+            filler_char: ' ',
             body: area,
             first_display_row: 2,
             layout,
@@ -758,6 +760,7 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
             &mut documents,
             SectionViewport {
                 file_side: None,
+                filler_char: ' ',
                 body: area,
                 first_display_row: 0,
                 layout: Layout::Unified,

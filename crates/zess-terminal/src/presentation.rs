@@ -30,6 +30,22 @@ pub(crate) fn gutter_width(options: Option<&Value>, digits: usize, width: usize)
         .min(width.saturating_sub(1))
 }
 
+pub(crate) fn diff_filler_char(options: Option<&Value>) -> char {
+    options
+        .and_then(|options| options.get("filler-char"))
+        .and_then(Value::as_str)
+        .and_then(|text| text.chars().next())
+        .unwrap_or(' ')
+}
+
+pub(crate) fn diff_filler(ch: char, width: usize) -> Span {
+    Span {
+        text: std::iter::repeat_n(ch, width).collect(),
+        style: "diff.filler".into(),
+        base_style: None,
+    }
+}
+
 pub(crate) fn line_number_text(number: usize, width: usize) -> String {
     let mut text = format!("{number:>digits$} ", digits = width - 1);
     text.truncate(width);

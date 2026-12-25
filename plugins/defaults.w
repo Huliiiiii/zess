@@ -313,3 +313,4 @@ configure
   diff
     statusline "diff"
     gutter-left-padding 0
+    filler-char " "

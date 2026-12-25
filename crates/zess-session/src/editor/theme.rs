@@ -146,6 +146,15 @@ impl Theme {
         let mut styles = HashMap::new();
         match self {
             Self::Default => {
+                apply_styles(
+                    &mut styles,
+                    &[(
+                        "diff.filler",
+                        StyleColor::Indexed(8),
+                        Some(StyleColor::Default),
+                        &[],
+                    )],
+                );
                 DEFAULT_DIFF.apply(&mut styles, StyleColor::Indexed(10), StyleColor::Indexed(9));
                 apply_hunk_markers(
                     &mut styles,
