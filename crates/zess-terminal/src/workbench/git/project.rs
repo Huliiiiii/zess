@@ -32,12 +32,17 @@ struct SectionPosition {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SectionCursor {
     file: usize,
+    continuation: usize,
     line: (SectionSource, usize),
 }
 
 #[derive(Clone, Copy)]
 enum ViewportCursor {
     Last(Option<SectionCursor>),
+    Restore {
+        cursor: SectionCursor,
+        offset: isize,
+    },
     RevealWithMargin,
 }
 
@@ -45,6 +50,7 @@ impl ViewportCursor {
     const fn last(self) -> Option<SectionCursor> {
         match self {
             Self::Last(cursor) => cursor,
+            Self::Restore { cursor, .. } => Some(cursor),
             Self::RevealWithMargin => None,
         }
     }
@@ -436,7 +442,7 @@ pub(super) struct ProjectDiff {
     pub(super) previous: Option<DocumentPane>,
     active: usize,
     top: SectionPosition,
-    top_line: Option<(SectionSource, usize)>,
+    top_line: Option<(SectionSource, usize, usize)>,
     direction: ScrollDirection,
     layout: Layout,
     folds_open: bool,
@@ -582,7 +588,7 @@ impl ProjectDiff {
                     .map(|cursor| (cursor.line.0 == SectionSource::Baseline, cursor.line.1)),
                 top_line: self
                     .top_line
-                    .map(|(source, row)| (source == SectionSource::Baseline, row)),
+                    .map(|(source, row, _)| (source == SectionSource::Baseline, row)),
             }),
         }
     }
@@ -621,9 +627,10 @@ impl ProjectDiff {
         });
         self.top_line = saved
             .top_line
-            .map(|(baseline, row)| (Self::hunk_source(baseline), row));
+            .map(|(baseline, row)| (Self::hunk_source(baseline), row, 0));
         self.cursor = ViewportCursor::Last(saved.cursor.map(|(baseline, row)| SectionCursor {
             file: active,
+            continuation: 0,
             line: (Self::hunk_source(baseline), row),
         }));
         self.enter_row = None;
@@ -1718,7 +1725,9 @@ impl ProjectDiff {
             self.explicit_comparison = None;
         }
         if self.files.get(active).map(|file| &file.path) == previous_active.as_ref() {
-            if let ViewportCursor::Last(Some(cursor)) = &mut self.cursor {
+            if let ViewportCursor::Last(Some(cursor)) | ViewportCursor::Restore { cursor, .. } =
+                &mut self.cursor
+            {
                 cursor.file = active;
             }
             self.active = active;
@@ -1944,6 +1953,11 @@ impl ProjectDiff {
     }
 
     fn cursor_offset(&self, documents: &Documents) -> Option<isize> {
+        if let ViewportCursor::Restore { cursor, offset } = self.cursor
+            && self.source_cursor(documents) == Some(cursor)
+        {
+            return Some(offset);
+        }
         let height = self.area?.height.saturating_sub(1);
         // A provisional Index comparison has different rows from the incoming HEAD comparison.
         if self.enter_row.is_some()
@@ -1990,8 +2004,10 @@ impl ProjectDiff {
     }
 
     fn source_cursor(&self, documents: &Documents) -> Option<SectionCursor> {
-        let line = self.active_editor()?.cursor_source_line(documents).ok()?;
+        let editor = self.active_editor()?;
+        let line = editor.cursor_source_line(documents).ok()?;
         Some(SectionCursor {
+            continuation: editor.cursor_continuation(documents, self.effective_layout()),
             file: self.active,
             line,
         })
@@ -2146,8 +2162,21 @@ impl ProjectDiff {
         let delta = if down { distance } else { -distance };
         let cursor = self.cursor_position(documents).unwrap_or(self.top);
         let target = self.shifted(cursor, delta, documents);
-        self.set_top(self.shifted(self.top, delta, documents));
-        let row = target.row.saturating_sub(1);
+        let mut top = self.shifted(self.top, delta, documents);
+        let mut row = target.row.saturating_sub(1);
+        if self.effective_layout() == Layout::Split
+            && let Some(editor) = self.editor(target.file)
+        {
+            let destination =
+                editor.page_row(documents, row, target.file == self.active && baseline, down);
+            top = self.shifted(
+                top,
+                destination.cast_signed() - row.cast_signed(),
+                documents,
+            );
+            row = destination;
+        }
+        self.set_top(top);
         self.enter_row = if matches!(self.effective_layout(), Layout::Unified) {
             Some(SectionEntry::Vertical { row, column })
         } else if target.file == self.active && baseline {
@@ -2204,6 +2233,7 @@ impl ProjectDiff {
             } else {
                 editor.goto_section_row(documents, layout, row, baseline);
             }
+            editor.enter_fragment(documents, layout, row);
             self.enter_row = None;
             self.cursor = ViewportCursor::Last(
                 (self.active == self.top.file)
@@ -2569,8 +2599,11 @@ impl ProjectDiff {
         let offset = self.cursor_offset(documents);
         let changed =
             self.poll_sections(documents, awaiting_worktree) | self.publish_sections(documents);
-        if changed && let Some(offset) = offset {
-            self.restore_cursor_offset(offset, documents);
+        if changed
+            && let Some(offset) = offset
+            && let Some(cursor) = self.source_cursor(documents)
+        {
+            self.cursor = ViewportCursor::Restore { cursor, offset };
         }
         self.restore_sections(documents);
         changed
@@ -2701,11 +2734,66 @@ impl ProjectDiff {
         changed
     }
 
-    fn reveal_cursor_in_viewport(&mut self, documents: &Documents, layout: Layout, height: usize) {
+    fn layout_sections(
+        &mut self,
+        documents: &Documents,
+        area: PreviewArea,
+        state: &SessionSnapshot,
+    ) {
+        let offset = self
+            .area
+            .filter(|previous| previous.width != area.width)
+            .and_then(|_| self.cursor_offset(documents));
+        self.area = Some(area);
+        let layout = self.effective_layout();
         if self.enter_row.is_none()
             && let Some(editor) = self.active_editor_mut()
         {
             editor.reveal_section_cursor(documents, layout);
+        }
+        for editor in self
+            .editors
+            .values_mut()
+            .chain(self.retained.values_mut())
+            .chain(
+                self.combined
+                    .values_mut()
+                    .map(|section| &mut section.editor),
+            )
+        {
+            let options = state
+                .views
+                .iter()
+                .find(|view| {
+                    view.buffer_id == editor.pane.buffer_id && view.view_id == editor.pane.view_id
+                })
+                .or_else(|| {
+                    state
+                        .views
+                        .iter()
+                        .find(|view| view.buffer_id == editor.pane.buffer_id)
+                })
+                .and_then(|view| view.options.as_ref())
+                .unwrap_or(&state.text_options);
+            editor.layout_section(
+                documents,
+                area,
+                layout,
+                zess_plugin::text_soft_wrap("text", Some(options)),
+            );
+        }
+        if let Some(offset) = offset {
+            self.restore_cursor_offset(offset, documents);
+        }
+    }
+
+    fn reveal_cursor_in_viewport(&mut self, documents: &Documents, layout: Layout, height: usize) {
+        if let ViewportCursor::Restore { cursor, offset } = self.cursor
+            && self
+                .source_cursor(documents)
+                .is_some_and(|now| now.file == cursor.file && now.line == cursor.line)
+        {
+            self.restore_cursor_offset(offset, documents);
         }
         if let Some(line) = self.top_line
             && let Some(editor) = self.editor(self.top.file)
@@ -2721,7 +2809,7 @@ impl ProjectDiff {
             && let Some(cursor) = self.cursor_position(documents)
         {
             let margin = match self.cursor {
-                ViewportCursor::Last(_) => 0,
+                ViewportCursor::Last(_) | ViewportCursor::Restore { .. } => 0,
                 ViewportCursor::RevealWithMargin => zess_ui::scroll_margin(height, 5),
             };
             let first = isize::try_from(margin).expect("the margin fits the terminal height");
@@ -2750,9 +2838,8 @@ impl ProjectDiff {
         documents: &mut Documents,
         focused: bool,
         pages: &Pages,
-        (loading, statuslines): (&str, &mut Statuslines),
+        (config, statuslines): (Option<&zess_plugin::StatusConfig>, &mut Statuslines),
     ) {
-        self.area = Some(area);
         if self.files.is_empty() {
             return;
         }
@@ -2763,6 +2850,8 @@ impl ProjectDiff {
         for combined in self.combined.values_mut() {
             combined.editor.clear_section_hit();
         }
+        let options = config.and_then(|config| config.view_options.get("diff"));
+        let loading = loading_text(config, options);
         let layout = self.effective_layout();
         let height = area.height.saturating_sub(1);
         self.reveal_cursor_in_viewport(documents, layout, height);
@@ -4041,17 +4130,14 @@ impl Workbench {
             .get_mut(&layer.filter(|_| git.diff_layer.is_some()))
             .expect("the pane displays a live project diff");
         let config = self.editor.catalog().map(|catalog| &catalog.status);
-        let loading = loading_text(
-            config,
-            config.and_then(|config| config.view_options.get("diff")),
-        );
+        project.layout_sections(&self.documents, area, state);
         project.render(
             frame,
             area,
             &mut self.documents,
             focused,
             &git.pages,
-            (loading, &mut self.statuslines),
+            (config, &mut self.statuslines),
         );
         if area.height > 0
             && let Some(target) = project.files.get(project.active)

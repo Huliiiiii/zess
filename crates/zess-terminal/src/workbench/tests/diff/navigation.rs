@@ -1588,3 +1588,47 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
         assert_eq!(workbench.documents.position(buffer, 1).unwrap().0, line);
     }
 }
+
+#[test]
+fn half_page_scroll_keeps_the_cursor_visible_inside_a_wrapped_line() {
+    for layout in ["git.diff.layout.split", "git.diff.layout.unified"] {
+        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let current = format!("start {}\n", "x".repeat(1600));
+        publish_project_file(&mut workbench, &state, &read, 7, "old\n", &current);
+        project_frame_with_deletion(&mut workbench, &state, "old");
+        command(&mut workbench, &state, layout);
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        mouse(&mut workbench, &state, &frame, MouseKind::Press, "start");
+        let pane = workbench.active_pane().unwrap();
+        command(&mut workbench, &state, "page-half-down");
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert!(frame.cursor.is_some(), "{layout}");
+        let (row, column) = workbench.documents.position(7, pane.view_id).unwrap();
+        assert_eq!(row, 0);
+        assert!(column > 100, "{layout}: {column}");
+        command(&mut workbench, &state, "page-half-up");
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(frame.cursor, Some(hit(&frame, "start")));
+    }
+}
+
+#[test]
+fn half_page_scroll_skips_wrap_padding_on_the_focused_side() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let baseline = format!("old {}\nend", "x".repeat(1600));
+    publish_project_file(&mut workbench, &state, &read, 7, &baseline, "start\nend");
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "start");
+    let pane = workbench.active_pane().unwrap();
+    for (motion, row) in [("page-half-down", 1), ("page-half-up", 0)] {
+        command(&mut workbench, &state, motion);
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert!(frame.cursor.is_some());
+        assert_eq!(
+            workbench.documents.position(7, pane.view_id),
+            Some((row, 0))
+        );
+    }
+}

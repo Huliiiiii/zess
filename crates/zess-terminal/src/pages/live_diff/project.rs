@@ -3,12 +3,17 @@ use zess_plugin::ProjectDiffFoldCommand;
 use zess_protocol::workspace_view::SectionPosition;
 use zess_ui::SELECTION_STYLE;
 
+mod wrap;
+
 #[derive(Clone, Copy)]
 pub(super) struct SectionRow {
     pub(super) replacement_start: Option<usize>,
     pub(super) original: Option<usize>,
     pub(super) current: Option<usize>,
     changed: bool,
+    continuation: bool,
+    padding: Option<(SectionSource, usize)>,
+    hunk: Option<usize>,
 }
 
 impl SectionRow {
@@ -31,6 +36,9 @@ impl SectionRow {
             let unified = UnifiedRow::at(changes, row);
             return Self {
                 replacement_start,
+                continuation: false,
+                padding: None,
+                hunk: None,
                 original: unified.original(),
                 current: unified.current(),
                 changed: !matches!(
@@ -48,6 +56,9 @@ impl SectionRow {
             let offset = row - change.split.start;
             return Self {
                 replacement_start,
+                continuation: false,
+                padding: None,
+                hunk: None,
                 original: change.lines.original.clone().nth(offset),
                 current: change.lines.modified.clone().nth(offset),
                 changed: true,
@@ -64,6 +75,9 @@ impl SectionRow {
         let offset = row - end;
         Self {
             replacement_start,
+            continuation: false,
+            padding: None,
+            hunk: None,
             original: Some(original + offset),
             current: Some(current + offset),
             changed: false,
@@ -113,6 +127,7 @@ impl SectionFold {
 #[derive(Clone, Default)]
 pub(super) struct SectionFolds {
     folds: Vec<SectionFold>,
+    wrapping: Option<Rc<wrap::Wrapping>>,
     default_open: bool,
     // Navigation and closing a fold may put the caret on its marker.
     cursor_on_closed_fold: Option<(bool, usize)>,
@@ -129,6 +144,7 @@ impl SectionFolds {
         const CONTEXT: usize = 3;
         const MINIMUM_FOLD: usize = 3;
 
+        self.wrapping = None;
         let previous = std::mem::take(&mut self.folds);
         let Some(last) = changes.last() else {
             return;
@@ -269,6 +285,7 @@ impl SectionFolds {
     }
 
     fn reproject(&mut self, start: usize) {
+        self.wrapping = None;
         let mut hidden = self.folds.get(start).map_or(0, |fold| fold.hidden_before);
         for fold in &mut self.folds[start..] {
             fold.hidden_before = hidden;
@@ -299,16 +316,45 @@ pub(crate) struct SectionViewport {
     pub(crate) file_side: Option<DiffSide>,
 }
 
+struct Columns {
+    old_area: PreviewArea,
+    current_area: PreviewArea,
+    old_gutter: usize,
+    current_gutter: usize,
+}
+
+impl Columns {
+    fn new(body: PreviewArea, layout: Layout, old: usize, current: usize) -> Self {
+        let (old_area, current_area) = match layout {
+            Layout::Split => body.split_preview(),
+            Layout::Unified => (body, body),
+        };
+        let digits_for = |lines| {
+            if layout == Layout::Split {
+                lines
+            } else {
+                old.max(current)
+            }
+        };
+        Self {
+            old_area,
+            current_area,
+            old_gutter: gutter_width(digits_for(old), old_area.width),
+            current_gutter: gutter_width(digits_for(current), current_area.width),
+        }
+    }
+
+    const fn widths(&self) -> [usize; 2] {
+        [
+            self.old_area.width - self.old_gutter,
+            self.current_area.width - self.current_gutter,
+        ]
+    }
+}
+
 impl SectionViewport {
     const fn display_rows(self) -> Range<usize> {
         self.first_display_row..self.first_display_row + self.body.height
-    }
-
-    fn source_areas(self) -> (PreviewArea, PreviewArea) {
-        match self.layout {
-            Layout::Split => self.body.split_preview(),
-            Layout::Unified => (self.body, self.body),
-        }
     }
 
     const fn screen_y(self, offset: usize) -> usize {
@@ -317,21 +363,36 @@ impl SectionViewport {
 
     fn project_rows(
         self,
-        changes: &[AlignedChange],
-        folds: Option<&SectionFolds>,
-        old_lines: usize,
+        editor: &Editor,
+        documents: &Documents,
         current_lines: usize,
     ) -> Vec<Result<SectionRow, usize>> {
+        let changes = editor.section_changes(documents, self.layout);
+        let wrapping = editor.wrapping(self.layout);
         self.display_rows()
             .map(|display_row| {
-                let unfolded_row = if let Some(folds) = folds {
-                    folds.raw_row(self.layout, display_row)?
-                } else {
-                    display_row
-                };
-                let mut row = SectionRow::at(changes, unfolded_row, self.layout);
-                row.original = row.original.filter(|&line| line < old_lines);
+                let raw = editor.section_raw_row(documents, self.layout, display_row)?;
+                let mut row = SectionRow::at(changes, raw, self.layout);
+                row.original = row
+                    .original
+                    .filter(|&line| line < editor.index.line_count());
                 row.current = row.current.filter(|&line| line < current_lines);
+                if row.changed {
+                    let (source, line) = if let Some(line) = row.original {
+                        (SectionSource::Baseline, line)
+                    } else if let Some(line) = row.current {
+                        (SectionSource::Current, line)
+                    } else {
+                        return Ok(row);
+                    };
+                    let index = editor.changes.partition_point(|change| {
+                        source.comparison_ranges(&change.lines).0.end <= line
+                    });
+                    row.hunk = Some(index);
+                }
+                if let Some(wrap) = wrapping {
+                    wrap.project(display_row, &mut row);
+                }
                 Ok(row)
             })
             .collect()
@@ -476,7 +537,10 @@ fn context_selection(
         let relative_start = selected_start - start;
         let relative_end = selected_end - start;
         let other_start = other.line_to_char(other_line);
-        mapped.push(other_start + relative_start..other_start + relative_end);
+        let range = other_start + relative_start..other_start + relative_end;
+        if mapped.last() != Some(&range) {
+            mapped.push(range);
+        }
     }
     mapped
 }
@@ -753,7 +817,21 @@ impl Editor {
         }
     }
 
+    fn wrapping(&self, layout: Layout) -> Option<&wrap::Wrapping> {
+        self.section_folds
+            .wrapping
+            .as_deref()
+            .filter(|wrap| wrap.layout() == layout)
+    }
+
     pub(crate) fn section_len(&self, documents: &Documents, layout: Layout) -> usize {
+        self.section_logical_len(documents, layout)
+            + self
+                .wrapping(layout)
+                .map_or(0, wrap::Wrapping::height_delta)
+    }
+
+    fn section_logical_len(&self, documents: &Documents, layout: Layout) -> usize {
         if matches!(layout, Layout::Unified) && self.is_worktree_deleted() {
             return self.index.line_count();
         }
@@ -893,11 +971,28 @@ impl Editor {
         layout: Layout,
         raw: usize,
     ) -> usize {
-        if self.section_geometry_available(documents) {
+        let line = if self.section_geometry_available(documents) {
             self.section_folds.display_row(layout, raw)
         } else {
             raw
-        }
+        };
+        self.wrapping(layout)
+            .map_or(line, |wrap| wrap.screen_row(line))
+    }
+
+    pub(crate) fn cursor_continuation(&self, documents: &Documents, layout: Layout) -> usize {
+        let Some(wrap) = self.wrapping(layout) else {
+            return 0;
+        };
+        let row = self.section_display_row(
+            documents,
+            layout,
+            self.section_cursor_raw(documents, layout),
+        );
+        self.section_point(documents)
+            .map_or(0, |(source, position)| {
+                wrap.cursor_offset(row, source, position)
+            })
     }
 
     pub(crate) fn section_cursor(&self, documents: &Documents, layout: Layout) -> usize {
@@ -905,7 +1000,7 @@ impl Editor {
             documents,
             layout,
             self.section_cursor_raw(documents, layout),
-        )
+        ) + self.cursor_continuation(documents, layout)
     }
 
     fn section_raw_row(
@@ -914,6 +1009,7 @@ impl Editor {
         layout: Layout,
         row: usize,
     ) -> Result<usize, usize> {
+        let row = self.wrapping(layout).map_or(row, |wrap| wrap.line(row));
         if self.section_geometry_available(documents) {
             self.section_folds.raw_row(layout, row)
         } else {
@@ -936,27 +1032,30 @@ impl Editor {
         documents: &Documents,
         layout: Layout,
         row: usize,
-    ) -> Option<(SectionSource, usize)> {
+    ) -> Option<(SectionSource, usize, usize)> {
+        let part = self
+            .wrapping(layout)
+            .map_or(0, |wrap| wrap.continuation(row));
         let row = self.section_unfolded_row(documents, layout, row);
         let entry = SectionRow::at(self.section_changes(documents, layout), row, layout);
         if let Some(line) = entry
             .original
             .filter(|&line| line < self.index.line_count())
         {
-            return Some((SectionSource::Baseline, line));
+            return Some((SectionSource::Baseline, line, part));
         }
         let lines = documents.line_count(self.pane.buffer_id)?;
         entry
             .current
             .filter(|&line| line < lines)
-            .map(|line| (SectionSource::Current, line))
+            .map(|line| (SectionSource::Current, line, part))
     }
 
     pub(crate) fn section_top_row(
         &self,
         documents: &Documents,
         layout: Layout,
-        (source, line): (SectionSource, usize),
+        (source, line, part): (SectionSource, usize, usize),
     ) -> usize {
         let baseline = source == SectionSource::Baseline;
         let lines = if baseline {
@@ -971,7 +1070,16 @@ impl Editor {
             line,
             baseline,
         );
-        self.section_display_row(documents, layout, raw)
+        let row = self.section_display_row(documents, layout, raw);
+        let next = row.saturating_add(part);
+        if self
+            .wrapping(layout)
+            .is_some_and(|wrap| wrap.line(next) == wrap.line(row))
+        {
+            next
+        } else {
+            row
+        }
     }
 
     pub(crate) fn expand_section_row(
@@ -1389,9 +1497,9 @@ impl Editor {
             baseline,
         );
         let display = if self.section_geometry_available(documents) {
-            let display = self.section_folds.display_row(layout, row);
+            let display = self.section_display_row(documents, layout, row);
             self.expand_section_row(documents, layout, display);
-            self.section_folds.display_row(layout, row)
+            self.section_display_row(documents, layout, row)
         } else {
             row
         };
@@ -1767,18 +1875,20 @@ impl Editor {
         let Some(current_lines) = documents.line_count(pane.buffer_id) else {
             return;
         };
-        let (old_area, current_area) = viewport.source_areas();
-        let split = matches!(viewport.layout, Layout::Split);
-        let comparison_ready = self.comparison_matches_document(documents);
-        let geometry_available = self.can_render_comparison(current_lines);
-        let changes = self.section_changes(documents, viewport.layout);
-        let old_lines = self.index.line_count();
-        let rows = viewport.project_rows(
-            changes,
-            geometry_available.then_some(&self.section_folds),
-            old_lines,
+        let Columns {
+            old_area,
+            current_area,
+            old_gutter,
+            current_gutter,
+        } = Columns::new(
+            viewport.body,
+            viewport.layout,
+            self.index.line_count(),
             current_lines,
         );
+        let split = matches!(viewport.layout, Layout::Split);
+        let comparison_ready = self.comparison_matches_document(documents);
+        let rows = viewport.project_rows(self, documents, current_lines);
         let unified_rows = (!split).then(|| {
             rows.iter()
                 .map(|row| {
@@ -1793,26 +1903,6 @@ impl Editor {
                 })
                 .collect()
         });
-        let old_gutter = gutter_width(
-            if split {
-                old_lines
-            } else {
-                old_lines.max(current_lines)
-            },
-            old_area.width,
-        );
-        let current_gutter = gutter_width(
-            if split {
-                current_lines
-            } else {
-                old_lines.max(current_lines)
-            },
-            current_area.width,
-        );
-        let original =
-            visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.original));
-        let modified =
-            visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.current));
         let projected_selection;
         let show_original_context = self.focus.is_baseline()
             && !matches!(selection, Some(SectionSelection::Unified { .. }));
@@ -1854,22 +1944,68 @@ impl Editor {
             } else {
                 (None, None)
             };
-        let old = self.index.render_projected(
-            BASELINE_VIEW,
-            old_area.width - old_gutter,
-            original,
-            section_focused && self.focus.is_baseline(),
-            old_selection,
-        );
-        let current = documents
-            .render_projected(
-                pane,
-                current_area.width - current_gutter,
-                modified,
-                section_focused && !self.focus.is_baseline(),
-                current_selection,
+        let wrapping = self
+            .section_folds
+            .wrapping
+            .clone()
+            .filter(|wrap| wrap.layout() == viewport.layout);
+        let pane_focused = section_focused && !self.focus.is_baseline();
+        let (old, current) = if let Some(wrap) = wrapping {
+            let old_rows = wrap.fragments(
+                &self.index,
+                SectionSource::Baseline,
+                viewport.first_display_row,
+                &rows,
+            );
+            let text = documents
+                .text_mut(pane.buffer_id)
+                .expect("the project section has a document");
+            let new_rows = wrap.fragments(
+                text,
+                SectionSource::Current,
+                viewport.first_display_row,
+                &rows,
+            );
+            (
+                self.index.render_wrapped_projected(
+                    BASELINE_VIEW,
+                    old_area.width - old_gutter,
+                    old_rows,
+                    section_focused && self.focus.is_baseline(),
+                    old_selection,
+                ),
+                text.render_wrapped_projected(
+                    pane.view_id,
+                    current_area.width - current_gutter,
+                    new_rows,
+                    pane_focused,
+                    current_selection,
+                ),
             )
-            .expect("the project section has a document");
+        } else {
+            let original =
+                visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.original));
+            let modified =
+                visible_source_runs(rows.iter().filter_map(|row| row.as_ref().ok()?.current));
+            (
+                self.index.render_projected(
+                    BASELINE_VIEW,
+                    old_area.width - old_gutter,
+                    original,
+                    section_focused && self.focus.is_baseline(),
+                    old_selection,
+                ),
+                documents
+                    .render_projected(
+                        pane,
+                        current_area.width - current_gutter,
+                        modified,
+                        pane_focused,
+                        current_selection,
+                    )
+                    .expect("the project section has a document"),
+            )
+        };
         if section_focused {
             let (text, view_id) = if self.focus.is_baseline() {
                 frame.cursor =
@@ -1961,28 +2097,16 @@ impl Editor {
             let (current_line, mut current_hit) = row.current.and_then(|_| current.next()).unzip();
             let mut before = old_line.unwrap_or_default();
             let mut after = current_line.unwrap_or_default();
-            let marker = if file_marker.is_some() && row.changed {
-                file_marker
-            } else if let Some(unstaged) = &self.unstaged_changes {
-                row.original
-                    .map(|line| (SectionSource::Baseline, line))
-                    .or_else(|| row.current.map(|line| (SectionSource::Current, line)))
-                    .and_then(|(source, line)| {
-                        let index = self.changes.partition_point(|change| {
-                            source.comparison_ranges(&change.lines).0.end <= line
-                        });
-                        self.changes
-                            .get(index)
-                            .filter(|change| {
-                                source.comparison_ranges(&change.lines).0.contains(&line)
-                            })
-                            .map(|change| project_hunks::marker(&change.lines, unstaged))
-                    })
-            } else if row.changed {
-                staged_marker
-            } else {
-                None
-            };
+            let hunk = row.hunk.map(|index| &self.changes[index].lines);
+            let marker = hunk.and_then(|hunk| {
+                file_marker.or_else(|| {
+                    self.unstaged_changes
+                        .as_ref()
+                        .map_or(staged_marker, |unstaged| {
+                            Some(project_hunks::marker(hunk, unstaged))
+                        })
+                })
+            });
             let diff = self.section_diff.as_ref().filter(|_| row.changed);
             for (line, output, hit, width, gutter, change) in [
                 (
@@ -2003,6 +2127,7 @@ impl Editor {
                 ),
             ] {
                 let Some(line) = line else { continue };
+                let number = (!row.continuation).then_some(line);
                 if comparison_ready && let (Some(diff), Some(hit)) = (diff, hit) {
                     let ranges = diff.inline_change(row.replacement_start, change);
                     change.with_marker(marker).paint_ranges(
@@ -2011,11 +2136,11 @@ impl Editor {
                         hit,
                         &ranges,
                     );
-                    prepend_gutter(output, line, gutter, Some(change), marker);
+                    prepend_gutter(output, number, gutter, Some(change), marker);
                 } else {
                     render_line(
                         output,
-                        line,
+                        number,
                         width,
                         gutter,
                         row.changed.then_some(change),
@@ -2041,6 +2166,25 @@ impl Editor {
                 };
                 target.clear();
                 target.extend(source.iter().map(|position| position - from + to));
+            }
+            // A shorter wrapped side still belongs to its source line. Map clicks
+            // in its padding to the line end without inserting selectable text.
+            if let Some((source, line)) = row.padding
+                && let Some(text) = self.section_source(documents, source)
+            {
+                let end = if line + 1 < text.line_count() {
+                    text.previous_grapheme_boundary(text.line_to_char(line + 1))
+                } else {
+                    text.rope().len_chars()
+                };
+                match source {
+                    SectionSource::Baseline => {
+                        old_hit = Some(vec![end; old_area.width - old_gutter]);
+                    }
+                    SectionSource::Current => {
+                        current_hit = Some(vec![end; current_area.width - current_gutter]);
+                    }
+                }
             }
             self.baseline_hit.positions.push(old_hit);
             self.worktree.positions.push(current_hit);

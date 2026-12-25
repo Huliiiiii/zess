@@ -370,6 +370,53 @@ fn wrapped_rows_keep_source_positions_through_selection_and_resize() {
 }
 
 #[test]
+fn projected_wrapping_counts_crlf_as_one_cell_and_keeps_empty_lines() {
+    let buffer = TextBuffer::new("abc界e\u{301}f\r\nabcde\tf\n");
+    for (line, expected) in [(0, &[0, 3, 7][..]), (1, &[9, 13, 15]), (2, &[17])] {
+        assert_eq!(
+            buffer.wrapped_line_starts(line, 4).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn full_projected_rows_leave_the_cursor_a_cell_at_newline_and_eof() {
+    let mut buffer = TextBuffer::new("abcd\nefgh");
+    assert_eq!(buffer.wrapped_line_starts(0, 4).collect::<Vec<_>>(), [0, 4]);
+    assert_eq!(buffer.wrapped_line_starts(1, 4).collect::<Vec<_>>(), [5, 9]);
+
+    buffer.set_text_mode(1, TextMode::Insert).unwrap();
+    for (position, row) in [(4, 1), (9, 3)] {
+        buffer.select_at(1, position, false);
+        let rows = vec![0..4, 4..5, 5..9, 9..9];
+        let rendered = buffer.render_wrapped_projected(1, 4, rows, true, None);
+        assert_eq!(rendered.cursor, Some((0, row)));
+        assert_eq!(rendered.hit_positions[usize::from(row)], [position; 4]);
+    }
+}
+
+#[test]
+fn wrapped_projection_limits_word_jumps_to_visible_fragments() {
+    let mut buffer = TextBuffer::new("hide beta\nhidden\nfour");
+    let rows = vec![5..10, 17..21];
+    buffer.select_at(1, 5, false);
+    let selected = [5..7, 18..20];
+    let rendered = buffer.render_wrapped_projected(1, 5, rows.clone(), true, Some(&selected));
+    assert_eq!(rendered.source_lines, [None, Some(2)]);
+    assert_eq!(rendered.cursor, Some((0, 0)));
+    assert_eq!(
+        rendered.hit_positions,
+        [vec![5, 6, 7, 8, 9], vec![17, 18, 19, 20, 21]]
+    );
+    assert_eq!(styled_text(&rendered, SELECTION_STYLE), "beou");
+
+    buffer.execute_command(1, "goto-word").unwrap();
+    let rendered = buffer.render_wrapped_projected(1, 5, rows, true, None);
+    assert_eq!(rendered_text(&rendered), "beta\naaur");
+}
+
+#[test]
 fn wrapped_scroll_moves_by_screen_rows_and_editing_follows_the_cursor() {
     let mut buffer = TextBuffer::new("abcdefghijkl");
     buffer.render_wrapped(1, 4, 2, true);

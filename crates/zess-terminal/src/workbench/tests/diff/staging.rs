@@ -161,7 +161,7 @@ fn selecting_a_shifted_line_stages_the_whole_replacement_in_a_combined_diff() {
     workbench.render(&state, 100, 28).unwrap();
     let [staged] = comparison_reads(&workbench).try_into().unwrap();
     publish_project_file(&mut workbench, &state, &staged, 9, &head, &index);
-    let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "removed", 28);
+    let frame = project_frame_with_deletion_at_height(&mut workbench, &state, "removed", 100);
     assert_eq!(hit(&frame, "padding").1, hit(&frame, "second(new)").1);
     for kind in [MouseKind::Press, MouseKind::Release] {
         mouse(&mut workbench, &state, &frame, kind, "second(new)");

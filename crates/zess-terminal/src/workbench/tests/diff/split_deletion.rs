@@ -345,3 +345,27 @@ fn a_split_and_a_restored_view_follow_the_current_side_between_two_deletions() {
     }
     check(&mut restored);
 }
+
+#[test]
+fn stage_hunk_after_clicking_wrap_padding_uses_the_change_on_that_row() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let index = format!("first(old)\ncontext\nsecond({} @)\n", "a".repeat(90));
+    let current = "first(new)\ncontext\nsecond(new)\n";
+    publish_project_file(&mut workbench, &state, &read, 7, &index, current);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "first(old)");
+    let (column, row) = hit(&frame, "first(new)");
+    click(&mut workbench, &state, &frame, column, row);
+    let (_, last) = hit(&frame, "@");
+    assert!(last > hit(&frame, "second(new)").1);
+    click(&mut workbench, &state, &frame, column, last);
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let requests = workbench.documents.requests();
+    let [DocumentRequest::Stage { request, .. }] = requests.as_slice() else {
+        panic!("clicking the second change should stage a single hunk");
+    };
+    assert_eq!(
+        zess_git::select_lines(&index, current, &request.lines).unwrap(),
+        "first(old)\ncontext\nsecond(new)\n"
+    );
+}

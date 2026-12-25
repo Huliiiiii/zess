@@ -762,7 +762,7 @@ fn status_row(text: &str, width: usize) -> FrameRow {
 
 fn prepend_gutter(
     row: &mut FrameRow,
-    line: usize,
+    line: Option<usize>,
     gutter: usize,
     change: Option<ChangedLine>,
     hunk: Option<HunkMarker>,
@@ -778,13 +778,19 @@ fn prepend_gutter(
         (None, Some(_)) => HunkMarker::Unstaged.gutter(change),
         (None, None) => gap.clone(),
     };
-    let number = diff_line_number(format!("{:>digits$} ", line + 1), style);
+    let number = diff_line_number(
+        line.map_or_else(
+            || " ".repeat(digits + 1),
+            |line| format!("{:>digits$} ", line + 1),
+        ),
+        style,
+    );
     row.spans.splice(..0, [marker, gap, number]);
 }
 
 fn render_line(
     row: &mut FrameRow,
-    line: usize,
+    line: Option<usize>,
     width: usize,
     gutter: usize,
     change: Option<ChangedLine>,
@@ -1878,7 +1884,14 @@ impl Editor {
             self.baseline_hit.positions.push(original_hit);
             self.worktree.positions.push(current_hit);
             let marker = change.and(staged_marker);
-            render_line(&mut rendered, line, area.width, gutter, change, marker);
+            render_line(
+                &mut rendered,
+                Some(line),
+                area.width,
+                gutter,
+                change,
+                marker,
+            );
             rows.push(rendered);
         }
         put_rows(frame, area, rows);
@@ -1962,14 +1975,21 @@ impl Editor {
                 {
                     prepend_gutter(
                         &mut row,
-                        line,
+                        Some(line),
                         gutter,
                         Some(ChangedLine::Deleted),
                         staged_marker,
                     );
                 } else {
                     let marker = change.and(staged_marker);
-                    render_line(&mut row, line, worktree_area.width, gutter, change, marker);
+                    render_line(
+                        &mut row,
+                        Some(line),
+                        worktree_area.width,
+                        gutter,
+                        change,
+                        marker,
+                    );
                 }
                 rows.push(row);
             }
@@ -2027,7 +2047,7 @@ impl Editor {
                 let marker = change.and(staged_marker);
                 render_line(
                     &mut row,
-                    line,
+                    Some(line),
                     index_area.width,
                     index_gutter,
                     change,

@@ -111,7 +111,7 @@ fn clicking_a_project_diff_fold_reveals_the_unchanged_source_lines() {
 #[test]
 fn a_project_diff_fold_remains_clickable_when_the_gutter_has_no_line_numbers() {
     let (mut workbench, state) = show_folded_project_diff();
-    let narrow = workbench.render(&state, 4, 12).unwrap();
+    let narrow = workbench.render(&state, 4, 64).unwrap();
     assert_fold_marker(&workbench, &narrow);
     mouse(&mut workbench, &state, &narrow, MouseKind::Press, "+");
 

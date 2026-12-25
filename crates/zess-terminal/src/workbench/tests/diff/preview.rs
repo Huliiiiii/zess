@@ -211,8 +211,8 @@ fn split_diff_pairs_a_rewritten_signature_after_inserted_comments() {
             "// Quantify over field borrows independently of any lifetimes in `K`.\n// Since `K::Values<'a>` requires `K: 'a`, using it under `for<'a>` would\n// require `K: 'static` and rule out records that borrow local data.\n{after}\n"
         ),
     );
-    project_frame_with_deletion(&mut workbench, &state, "impl<B");
-    let frame = workbench.render(&state, 220, 12).unwrap();
+    project_frame_with_deletion_at_height(&mut workbench, &state, "impl<B", 28);
+    let frame = workbench.render(&state, 280, 12).unwrap();
     let (left, first) = hit(&frame, "// Quantify the");
     assert_eq!(hit(&frame, "// Quantify over").1, first);
     for (row, comment) in [(first + 1, "// Since"), (first + 2, "// require")] {
@@ -263,6 +263,47 @@ fn split_diff_leaves_unmatched_lines_unpaired_around_a_rewritten_condition() {
         assert!((condition + 1..body).any(|y| row(y).contains('{')));
         assert_eq!(body - condition, 5);
     }
+}
+
+#[test]
+fn project_diff_wraps_both_columns_without_moving_the_following_line_or_edit_target() {
+    let (mut workbench, mut state) = open_project_diff_for(&["note.txt"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let long = format!("right {} last\ncontext\n", "a".repeat(106));
+    publish_project_file(&mut workbench, &state, &read, 7, "left\ncontext\n", &long);
+    let frame = project_frame_with_deletion(&mut workbench, &state, "left");
+    let (_, first) = hit(&frame, "left");
+    let (end, last) = hit(&frame, "last");
+    assert!(last > first);
+    assert_eq!(
+        fixtures::row_text(&frame.rows[usize::from(last + 1)])
+            .matches("context")
+            .count(),
+        2
+    );
+    for y in first + 1..=last {
+        assert_diff_background(&frame, end, y, "diff.added");
+    }
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "last");
+    }
+    let pane = workbench.active_pane().unwrap();
+    assert_eq!(
+        workbench.documents.position(7, pane.view_id),
+        Some((0, 113))
+    );
+    let wide = workbench.render(&state, 400, 12).unwrap();
+    assert_eq!(hit(&wide, "last").1, hit(&wide, "left").1);
+    assert_eq!(wide.cursor, Some(hit(&wide, "last")));
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    let unified = workbench.render(&state, 100, 12).unwrap();
+    assert!(hit(&unified, "last").1 > hit(&unified, "right").1);
+    assert_eq!(unified.cursor, Some(hit(&unified, "last")));
+    mouse(&mut workbench, &state, &unified, MouseKind::Press, "right");
+    state.text_options = json!({"soft-wrap": false});
+    let unwrapped = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&unwrapped, "context").1, hit(&unwrapped, "left").1 + 2);
 }
 
 #[test]

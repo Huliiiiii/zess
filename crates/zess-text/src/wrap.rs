@@ -36,42 +36,40 @@ struct Layout<'a> {
     cursor: usize,
 }
 
-impl Layout<'_> {
-    // Track both the source column for the protocol and the screen column for tabs.
-    // Helix's formatter assumes ASCII-leading graphemes occupy a single cell, but
-    // keycap sequences can occupy two cells in the terminal.
-    fn row_starts(
-        &self,
-        mut pos: usize,
-        mut column: usize,
-    ) -> impl Iterator<Item = (usize, usize)> {
-        let mut x = 0;
-        self.slice
-            .slice(pos..)
-            .graphemes()
-            .chain(std::iter::once(self.slice.slice(..0)))
-            .filter_map(move |g| {
-                let newline = LineEnding::from_rope_slice(&g).is_some();
-                let width = source::cell_width(g, x, self.tab_width);
-                if (pos == self.cursor || (!newline && g.len_chars() > 0))
-                    && x > 0
-                    && x + width > self.width
-                {
-                    x = 0;
-                }
-                let start = (x == 0).then_some((pos, column));
-                if newline {
-                    x = 0;
-                    column = 0;
-                } else {
-                    x += source::cell_width(g, x, self.tab_width);
-                    column += source::cell_width(g, column, self.tab_width);
-                }
-                pos += g.len_chars();
-                start
-            })
-    }
+// Track both the source column for the protocol and the screen column for tabs.
+// Helix's formatter assumes ASCII-leading graphemes occupy a single cell, but
+// keycap sequences can occupy two cells in the terminal.
+fn row_starts(
+    text: RopeSlice<'_>,
+    mut pos: usize,
+    mut column: usize,
+    width: usize,
+    tab_width: usize,
+    cursor: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    let mut x = 0;
+    text.graphemes()
+        .chain(std::iter::once(text.slice(..0)))
+        .filter_map(move |g| {
+            let newline = LineEnding::from_rope_slice(&g).is_some();
+            let cells = source::cell_width(g, x, tab_width);
+            if (pos == cursor || (!newline && g.len_chars() > 0)) && x > 0 && x + cells > width {
+                x = 0;
+            }
+            let start = (x == 0).then_some((pos, column));
+            if newline {
+                x = 0;
+                column = 0;
+            } else {
+                x += source::cell_width(g, x, tab_width);
+                column += source::cell_width(g, column, tab_width);
+            }
+            pos += g.len_chars();
+            start
+        })
+}
 
+impl Layout<'_> {
     fn rows(
         &self,
         start: (usize, usize),
@@ -79,7 +77,15 @@ impl Layout<'_> {
         vertical: isize,
         follow: bool,
     ) -> Vec<Row> {
-        let mut starts = self.row_starts(start.0, start.1).peekable();
+        let mut starts = row_starts(
+            self.slice.slice(start.0..),
+            start.0,
+            start.1,
+            self.width,
+            self.tab_width,
+            self.cursor,
+        )
+        .peekable();
         let mut rows = VecDeque::new();
         let mut top = None;
         let mut index = 0usize;
@@ -111,6 +117,26 @@ impl Layout<'_> {
 }
 
 impl TextBuffer {
+    /// Absolute character starts of the screen rows in one logical line.
+    /// Reserve a cell at the line ending so moving the cursor never changes
+    /// the number of rows in a projection.
+    pub fn wrapped_line_starts(
+        &self,
+        line: usize,
+        width: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let start = self.rope.line_to_char(line);
+        let text = self.rope.line(line);
+        let tabs = self.tab_width();
+        let continuations = (text.len_chars() >= width.div_ceil(tabs.max(2))).then(|| {
+            let end = helix_core::line_ending::rope_end_without_line_ending(&text);
+            row_starts(text.slice(..end), start, 0, width, tabs, start + end)
+                .skip(1)
+                .map(|(pos, _)| pos)
+        });
+        std::iter::once(start).chain(continuations.into_iter().flatten())
+    }
+
     pub(super) fn layout_wrapped_view(
         &mut self,
         id: u64,
@@ -123,7 +149,7 @@ impl TextBuffer {
         let tab_width = self.tab_width();
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
-        view.projected_lines = None;
+        view.projection = None;
         view.viewport_width = width;
         view.viewport_height = height;
         view.viewport_version = self.version;
@@ -204,14 +230,54 @@ impl TextBuffer {
         height: usize,
         focused: bool,
     ) -> RenderResult {
-        let ranges = self.layout_wrapped_view(id, width, height, 0);
+        let ranges: Vec<_> = self
+            .layout_wrapped_view(id, width, height, 0)
+            .into_iter()
+            .map(|row| row.chars)
+            .collect();
+        self.paint_wrapped(id, width, &ranges, focused, None)
+    }
+
+    /// Paints visible screen rows in source order. Each range contains absolute
+    /// character offsets, including any line ending on the final row of a line.
+    pub fn render_wrapped_projected(
+        &mut self,
+        id: u64,
+        width: usize,
+        rows: Vec<ops::Range<usize>>,
+        focused: bool,
+        selection_override: Option<&[ops::Range<usize>]>,
+    ) -> RenderResult {
+        self.ensure_view(id);
+        self.refresh_cursors();
+        let view = self.views.get_mut(&id).unwrap();
+        view.wrapped = None;
+        view.viewport_width = width;
+        view.viewport_height = rows.len();
+        view.viewport_version = self.version;
+        view.horizontal_scroll = 0;
+        view.scroll = rows
+            .first()
+            .map_or(0, |row| self.rope.char_to_line(row.start));
+        let result = self.paint_wrapped(id, width, &rows, focused, selection_override);
+        self.views.get_mut(&id).unwrap().projection = Some(Projection::WrappedRows(rows));
+        result
+    }
+
+    fn paint_wrapped(
+        &mut self,
+        id: u64,
+        width: usize,
+        ranges: &[ops::Range<usize>],
+        focused: bool,
+        selection_override: Option<&[ops::Range<usize>]>,
+    ) -> RenderResult {
         let tab_width = self.tab_width();
         let view = &self.views[&id];
         let slice = self.rope.slice(..);
         let cursor_char = view.cursor_char(slice);
         let cursor = if focused {
             ranges.iter().enumerate().find_map(|(y, row)| {
-                let row = &row.chars;
                 let at_eof = cursor_char == slice.len_chars()
                     && row.end == cursor_char
                     && slice.char_to_line(row.start) == view.cursor.0;
@@ -230,30 +296,41 @@ impl TextBuffer {
         let source_lines = ranges
             .iter()
             .map(|row| {
-                let row = &row.chars;
                 let line = slice.char_to_line(row.start);
                 (row.start == slice.line_to_char(line)).then_some(line)
             })
             .collect();
-        let (rows, hit_positions) = paint_text(
-            &self.rope,
-            &mut self.language,
-            self.readonly,
-            tab_width,
-            TextPaint {
-                wrapped_rows: Some(&ranges),
-                viewport: PreviewViewport {
-                    scroll: view.scroll,
-                    width,
-                    height,
-                    ..PreviewViewport::default()
+        let jump_labels = view.jump_labels(slice);
+        let mut rows = Vec::new();
+        let mut hit_positions = Vec::new();
+        // Keep syntax queries within each visible run, skipping folded text.
+        for run in ranges.chunk_by(|a, b| a.end == b.start) {
+            let (painted, hits) = paint_text(
+                &self.rope,
+                &mut self.language,
+                self.readonly,
+                tab_width,
+                TextPaint {
+                    wrapped_rows: Some(run),
+                    viewport: PreviewViewport {
+                        width,
+                        height: run.len(),
+                        ..PreviewViewport::default()
+                    },
+                    selection: selection_override.is_none().then_some(&view.selection),
+                    projected_selection: selection_override,
+                    focused,
+                    jump_labels: &jump_labels,
                 },
-                selection: Some(&view.selection),
-                projected_selection: None,
-                focused,
-                jump_labels: &view.jump_labels(slice),
-            },
-        );
+            );
+            if rows.is_empty() {
+                rows = painted;
+                hit_positions = hits;
+            } else {
+                rows.extend(painted);
+                hit_positions.extend(hits);
+            }
+        }
         RenderResult {
             hit_positions,
             source_lines,

@@ -374,6 +374,12 @@ impl TextInput {
 }
 
 #[derive(Clone)]
+enum Projection {
+    Lines(Vec<ops::Range<usize>>),
+    WrappedRows(Vec<ops::Range<usize>>),
+}
+
+#[derive(Clone)]
 pub struct TextView {
     selection: Selection,
     mode: TextMode,
@@ -384,7 +390,7 @@ pub struct TextView {
     wrapped: Option<wrap::Viewport>,
     viewport_width: usize,
     viewport_height: usize,
-    projected_lines: Option<Vec<ops::Range<usize>>>,
+    projection: Option<Projection>,
     viewport_version: u64,
     count: CommandCount,
     pending: PendingInput,
@@ -406,7 +412,7 @@ impl Default for TextView {
             wrapped: None,
             viewport_width: 0,
             viewport_height: 1,
-            projected_lines: None,
+            projection: None,
             viewport_version: 0,
             count: CommandCount::default(),
             pending: PendingInput::None,
@@ -2084,32 +2090,40 @@ impl TextBuffer {
     fn start_word_jump(&mut self, id: u64) {
         let slice = self.rope.slice(..);
         let view = &self.views[&id];
-        let default_lines = view.scroll.min(slice.len_lines())
-            ..(view.scroll + view.viewport_height).min(slice.len_lines());
-        let lines = view
-            .projected_lines
-            .as_deref()
-            .unwrap_or_else(|| std::slice::from_ref(&default_lines));
-        let cursor = view.selection.primary().cursor(slice);
-        let candidates = |lines: &ops::Range<usize>, direction| {
-            let start = slice.line_to_char(lines.start.min(slice.len_lines()));
-            let end = slice.line_to_char(lines.end.min(slice.len_lines()));
-            let visible = if let Some(wrap::Viewport::Visible { chars, .. }) = &view.wrapped {
-                chars.start.clamp(start, end)..chars.end.clamp(start, end)
-            } else {
-                start..end
-            };
-            jump_words(slice, visible, cursor, direction)
+        let line_start = |line: usize| slice.line_to_char(line.min(slice.len_lines()));
+        let ranges: Vec<_> = match &view.projection {
+            Some(Projection::Lines(lines)) => lines
+                .iter()
+                .map(|lines| line_start(lines.start)..line_start(lines.end))
+                .collect(),
+            Some(Projection::WrappedRows(rows)) => rows
+                .chunk_by(|a, b| a.end == b.start)
+                .map(|run| {
+                    run[0].start.min(slice.len_chars())
+                        ..run[run.len() - 1].end.min(slice.len_chars())
+                })
+                .collect(),
+            None => {
+                let start = line_start(view.scroll);
+                let end = line_start(view.scroll + view.viewport_height);
+                let visible = if let Some(wrap::Viewport::Visible { chars, .. }) = &view.wrapped {
+                    chars.start.clamp(start, end)..chars.end.clamp(start, end)
+                } else {
+                    start..end
+                };
+                Vec::from_iter(std::iter::once(visible))
+            }
         };
-        let mut forward = lines
+        let cursor = view.selection.primary().cursor(slice);
+        let mut forward = ranges
             .iter()
-            .filter(|lines| slice.line_to_char(lines.end.min(slice.len_lines())) > cursor)
-            .flat_map(|lines| candidates(lines, Direction::Forward));
-        let mut backward = lines
+            .filter(|chars| chars.end > cursor)
+            .flat_map(|chars| jump_words(slice, chars.clone(), cursor, Direction::Forward));
+        let mut backward = ranges
             .iter()
             .rev()
-            .filter(|lines| slice.line_to_char(lines.start.min(slice.len_lines())) < cursor)
-            .flat_map(|lines| candidates(lines, Direction::Backward));
+            .filter(|chars| chars.start < cursor)
+            .flat_map(|chars| jump_words(slice, chars.clone(), cursor, Direction::Backward));
 
         // Keep Helix's alternating, nearest-word-first label order.
         let mut words = Vec::new();
@@ -3049,11 +3063,9 @@ impl TextBuffer {
         let tab_width = self.tab_width();
         let slice = self.rope.slice(..);
         let view = self.views.get_mut(&id).unwrap();
-        view.projected_lines = projected;
         let scroll = view.scroll.min(slice.len_lines());
         let default_lines = scroll..(scroll + height).min(slice.len_lines());
-        let lines = view
-            .projected_lines
+        let lines = projected
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&default_lines));
         let scroll = lines.first().map_or(0, |lines| lines.start);
@@ -3103,9 +3115,11 @@ impl TextBuffer {
             }
         }
 
+        let source_lines = lines.iter().cloned().flatten().map(Some).collect();
+        view.projection = projected.map(Projection::Lines);
         RenderResult {
-            source_lines: lines.iter().cloned().flatten().map(Some).collect(),
             hit_positions,
+            source_lines,
             rows,
             cursor,
             scroll,
@@ -3236,7 +3250,7 @@ impl<'a> SyntaxStyles<'a> {
 }
 
 struct TextPaint<'a> {
-    wrapped_rows: Option<&'a [wrap::Row]>,
+    wrapped_rows: Option<&'a [ops::Range<usize>]>,
     viewport: PreviewViewport,
     selection: Option<&'a Selection>,
     projected_selection: Option<&'a [ops::Range<usize>]>,
@@ -3268,10 +3282,10 @@ fn paint_text(
     let lines = viewport.scroll..(viewport.scroll + height).min(slice.len_lines());
     let start_char = wrapped_rows
         .and_then(|rows| rows.first())
-        .map_or_else(|| slice.line_to_char(lines.start), |row| row.chars.start);
+        .map_or_else(|| slice.line_to_char(lines.start), |row| row.start);
     let end_char = wrapped_rows
         .and_then(|rows| rows.last())
-        .map_or_else(|| slice.line_to_char(lines.end), |row| row.chars.end);
+        .map_or_else(|| slice.line_to_char(lines.end), |row| row.end);
     let start_byte = slice.char_to_byte(start_char);
     let end_byte = slice.char_to_byte(end_char);
     let highlights = language.as_mut().map_or_else(Vec::new, |language| {
@@ -3332,7 +3346,7 @@ fn paint_text(
     for index in 0..row_count {
         let (start_char, line) = if let Some(rows) = wrapped_rows {
             let row = &rows[index];
-            (row.chars.start, slice.slice(row.chars.clone()))
+            (row.start, slice.slice(row.clone()))
         } else {
             let line = lines.start + index;
             (slice.line_to_char(line), slice.line(line))
