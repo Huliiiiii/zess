@@ -148,7 +148,8 @@ impl Target {
 
     fn attach(&self, session: &SessionInfo) -> Box<dyn ConnectionFactory> {
         match self {
-            Self::Local { manager, .. } => Box::new(SessionConnectionFactory {
+            Self::Local { manager, config } => Box::new(SessionConnectionFactory {
+                config: config.clone(),
                 manager: manager.clone(),
                 target: LocalSessionTarget::Session {
                     endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),

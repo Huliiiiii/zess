@@ -124,44 +124,48 @@ fn serve_legacy_replacement(listener: Listener, protocol: u32, workspace: &Path)
     Ok(())
 }
 
-fn serve_newer_session(listener: Listener, workspace: &Path, force: bool) -> Result<()> {
+fn serve_managed_session(
+    listener: Listener,
+    workspace: &Path,
+    force: bool,
+    protocol: u32,
+) -> Result<()> {
     use serde_json::{Value, json};
 
-    let protocol = PROTOCOL_VERSION + 1;
     let accept = || -> Result<BufReader<Stream>> {
         let timeout = Duration::from_secs(3);
         let stream = listener.accept_timeout(timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         Ok(BufReader::new(stream))
     };
-    let mut status = accept()?;
-    let frame = framing::read(&mut status, 1024)?.expect("the manager must probe status");
-    assert_eq!(framing::decode::<Value>(&frame)?, json!({"type": "status"}));
-    framing::write(
-        status.get_mut(),
-        &json!({
-            "type": "status",
-            "protocol_version": protocol,
-            "build_id": "newer-build",
-            "session_id": "newer-session",
-            "name": "newer",
-            "server_instance": "newer-instance",
-            "state_revision": 0,
-            "pid": std::process::id(),
-            "workspace": workspace,
-            "attached": force,
-            "modified": force,
-            "pending": false,
-            "stop_for_replacement": true,
-        }),
-    )?;
-    drop(status);
-
-    let mut management = accept()?;
-    let request = framing::read(&mut management, 1024)?;
-    let frame = request.expect("the advertised management request must be used");
+    let (mut management, request) = loop {
+        let mut stream = accept()?;
+        let frame = framing::read(&mut stream, 1024)?.expect("the manager must send a request");
+        let request = framing::decode::<Value>(&frame)?;
+        if request != json!({"type": "status"}) {
+            break (stream, request);
+        }
+        framing::write(
+            stream.get_mut(),
+            &json!({
+                "type": "status",
+                "protocol_version": protocol,
+                "build_id": "newer-build",
+                "session_id": "newer-session",
+                "name": "newer",
+                "server_instance": "newer-instance",
+                "state_revision": 0,
+                "pid": std::process::id(),
+                "workspace": workspace,
+                "attached": force,
+                "modified": force,
+                "pending": false,
+                "stop_for_replacement": true,
+            }),
+        )?;
+    };
     assert_eq!(
-        framing::decode::<Value>(&frame)?,
+        request,
         json!({
             "type": "stop_for_replacement",
             "expected_session": "newer-session",
@@ -186,7 +190,7 @@ fn check_automatic_replacement(protocol: u32, name: &str) -> Result<()> {
         std::fs::write(root.join("ready"), [])?;
         let workspace = root.join("workspace").canonicalize()?;
         return if protocol > PROTOCOL_VERSION {
-            serve_newer_session(listener, &workspace, false)
+            serve_managed_session(listener, &workspace, false, protocol)
         } else {
             serve_legacy_replacement(listener, protocol, &workspace)
         };
@@ -287,7 +291,9 @@ fn opening_a_session_on_a_newer_edit_protocol_uses_its_advertised_replacement_ca
     check_automatic_replacement(PROTOCOL_VERSION + 1, "newer")
 }
 
-fn with_session_on_newer_edit_protocol(
+fn with_managed_session(
+    force: bool,
+    protocol: u32,
     run: impl FnOnce(&Server, &server::SessionTarget) -> Result<()>,
 ) -> Result<()> {
     let server = Server::new();
@@ -296,7 +302,7 @@ fn with_session_on_newer_edit_protocol(
     *server.daemons.fixture_exit.lock().unwrap() = Some(fixture_exit);
     let workspace = server.workspace.clone();
     let worker = thread::spawn(move || -> Result<()> {
-        serve_newer_session(listener, &workspace, true)?;
+        serve_managed_session(listener, &workspace, force, protocol)?;
         exited.send(())?;
         Ok(())
     });
@@ -313,7 +319,7 @@ fn with_session_on_newer_edit_protocol(
 #[test]
 fn force_stopping_a_session_on_a_newer_edit_protocol_uses_its_advertised_management_request()
 -> Result<()> {
-    with_session_on_newer_edit_protocol(|server, target| {
+    with_managed_session(true, PROTOCOL_VERSION + 1, |server, target| {
         server.manager.stop_target(target, true)?;
         assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 0);
         Ok(())
@@ -323,11 +329,55 @@ fn force_stopping_a_session_on_a_newer_edit_protocol_uses_its_advertised_managem
 #[test]
 fn force_restarting_a_session_on_a_newer_edit_protocol_uses_its_advertised_management_request()
 -> Result<()> {
-    with_session_on_newer_edit_protocol(|server, target| {
+    with_managed_session(true, PROTOCOL_VERSION + 1, |server, target| {
         let replacement =
             server
                 .manager
                 .restart_target(target, None, Some(&server.config), true, None)?;
+        assert_ne!(replacement.session_id.0, "newer-session");
+        assert_eq!(replacement.name.as_deref(), Some("newer"));
+        assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn opening_a_workspace_replaces_a_clean_session_on_a_different_edit_protocol() -> Result<()> {
+    with_managed_session(false, PROTOCOL_VERSION - 1, |server, _| {
+        let (stream, replacement) = server.manager.open_workspace(
+            &server.workspace,
+            &server.endpoint,
+            Some(&server.config),
+            &[],
+        )?;
+        assert_ne!(replacement.session_id.0, "newer-session");
+        assert_eq!(replacement.name.as_deref(), Some("newer"));
+        assert_eq!(replacement.version.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(
+            server.manager.inspect(&server.endpoint)?.session_id,
+            replacement.session_id
+        );
+        drop(stream);
+        Ok(())
+    })
+}
+
+#[test]
+fn stopping_a_clean_endpoint_on_a_different_edit_protocol_does_not_require_force() -> Result<()> {
+    with_managed_session(false, PROTOCOL_VERSION - 1, |server, _| {
+        server.manager.stop(&server.endpoint, false)?;
+        assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn restarting_a_clean_session_on_a_different_edit_protocol_does_not_require_force() -> Result<()> {
+    with_managed_session(false, PROTOCOL_VERSION - 1, |server, target| {
+        let replacement =
+            server
+                .manager
+                .restart_target(target, None, Some(&server.config), false, None)?;
         assert_ne!(replacement.session_id.0, "newer-session");
         assert_eq!(replacement.name.as_deref(), Some("newer"));
         assert_eq!(server.daemons.spawns.load(Ordering::Relaxed), 1);

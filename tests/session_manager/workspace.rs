@@ -95,6 +95,58 @@ fn workspace_open_reports_the_initial_file_error_from_the_daemon() {
 }
 
 #[test]
+fn explicit_stop_disconnects_a_clean_terminal_on_the_same_edit_protocol() {
+    let server = Server::new();
+    let (stream, info) = server
+        .manager
+        .open_workspace(
+            &server.workspace,
+            &server.endpoint,
+            Some(&server.config),
+            &[],
+        )
+        .unwrap();
+    let mut reader = attach_to_pending_session(stream, &info);
+    framing::write(reader.get_mut(), &ClientMessage::ConfirmAttach).unwrap();
+    assert!(matches!(
+        receive_server_message(&mut reader),
+        ServerMessage::AttachConfirmed
+    ));
+    assert!(server.manager.inspect(&server.endpoint).unwrap().attached);
+    server.manager.stop(&server.endpoint, false).unwrap();
+    assert!(!server.endpoint.is_present().unwrap());
+}
+
+#[test]
+fn forced_stop_and_restart_preserve_a_session_awaiting_first_attach() {
+    let server = Server::new();
+    let (stream, info) = server
+        .manager
+        .open_workspace(
+            &server.workspace,
+            &server.endpoint,
+            Some(&server.config),
+            &[],
+        )
+        .unwrap();
+    assert!(server.manager.stop(&server.endpoint, true).is_err());
+    assert!(
+        server
+            .manager
+            .restart(
+                &server.endpoint,
+                Some(&server.workspace),
+                Some(&server.config),
+                true
+            )
+            .is_err()
+    );
+    let reader = attach_to_pending_session(stream, &info);
+    drop(reader);
+    assert!(wait_for_endpoint_removal(&server.endpoint));
+}
+
+#[test]
 fn retrying_after_an_interrupted_first_attach_opens_a_new_session() {
     let server = Server::new();
     let (stream, interrupted) = server

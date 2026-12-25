@@ -385,7 +385,7 @@ impl SessionManager {
         mut stream: Stream,
         info: &SessionInfo,
         force: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         match self.request_on(
             &mut stream,
             &ClientMessage::StopForReplacement {
@@ -394,8 +394,7 @@ impl SessionManager {
                 force,
             },
         )? {
-            ServerMessage::Exited => Ok(true),
-            ServerMessage::Rejected { .. } if !force => Ok(false),
+            ServerMessage::Exited => Ok(()),
             ServerMessage::Rejected { reason } => bail!("{reason}"),
             _ => bail!("unexpected session replacement response"),
         }
@@ -449,7 +448,7 @@ impl SessionManager {
         let label = info.name.as_deref().unwrap_or(&info.id).to_owned();
         let Some(method) = ReplacementMethod::for_session(&info, local.build_id) else {
             return Err(ConnectionError::from(mismatch).context(format!(
-                "Cannot automatically replace session {label}. Use a matching client to attach or stop it on the remote host"
+                "Cannot automatically replace session {label}. Use a matching client to attach or stop it on the server host"
             )));
         };
         let workspace = self
@@ -464,7 +463,9 @@ impl SessionManager {
             Ok(false)
         } else {
             match &method {
-                ReplacementMethod::Managed => self.stop_for_replacement(stream, &info, false),
+                ReplacementMethod::Managed => self
+                    .stop_for_replacement(stream, &info, false)
+                    .map(|()| true),
                 ReplacementMethod::Legacy { exit, version } => match exit {
                     LegacyExit::ExclusiveAttach => self
                         .stop_exclusive_legacy_session(

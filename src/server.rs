@@ -776,6 +776,17 @@ impl SessionManager {
         config: Option<&Path>,
         files: &[PathBuf],
     ) -> Result<(Stream, SessionInfo), ConnectionError> {
+        self.open_workspace_with_confirmation(workspace, endpoint, config, files, |_| Ok(false))
+    }
+
+    pub(crate) fn open_workspace_with_confirmation(
+        &self,
+        workspace: &Path,
+        endpoint: &SocketPath,
+        config: Option<&Path>,
+        files: &[PathBuf],
+        confirm: impl FnOnce(&SessionInfo) -> Result<bool, ConnectionError>,
+    ) -> Result<(Stream, SessionInfo), ConnectionError> {
         self.check_cancellation()
             .map_err(ConnectionError::non_retryable)?;
         let workspace = self
@@ -800,11 +811,18 @@ impl SessionManager {
         };
         if let Some(info) = existing {
             self.check_workspace(&info, &workspace)?;
-            self.check_protocol(&info.version)?;
             if info.management.pending {
                 return Err(ConnectionError::retryable(anyhow!(
                     "the workspace session is awaiting its first attach"
                 )));
+            }
+            if info.version.protocol_version != zess_protocol::PROTOCOL_VERSION {
+                let selected = self.connect_or_replace_selected(
+                    &SessionTarget::instance(info),
+                    config,
+                    confirm,
+                )?;
+                return Ok((selected.stream, selected.info));
             }
             let stream = self
                 .connect(&SocketPath::from(PathBuf::from(&info.endpoint)))
@@ -916,16 +934,45 @@ impl SessionManager {
         }
     }
 
+    fn status_for_stop(
+        &self,
+        target: &SessionTarget,
+        stream: Stream,
+        allow_unresponsive: bool,
+    ) -> Result<Option<SessionInfo>> {
+        match self.status_on(target.endpoint(), stream) {
+            Ok(info) => {
+                target.check_identity(&info)?;
+                Ok(Some(info))
+            }
+            Err(error)
+                if allow_unresponsive
+                    && matches!(target, SessionTarget::Endpoint(_))
+                    && error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut) =>
+            {
+                self.check_cancellation()?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn stop_on(
         &self,
         endpoint: &SocketPath,
         mut stream: Stream,
         process: &dyn ProcessStop,
-        info: Option<&SessionInfo>,
+        info: &SessionInfo,
         force: bool,
     ) -> Result<()> {
-        if force && let Some(info) = info.filter(|info| info.management.stop_for_replacement) {
-            self.stop_for_replacement(stream, info, true)?;
+        // A compatible explicit Stop can disconnect clean terminals, even
+        // those that attached after Status. StopForReplacement protects them.
+        if info.management.stop_for_replacement
+            && (force || info.version.protocol_version != zess_protocol::PROTOCOL_VERSION)
+        {
+            self.stop_for_replacement(stream, info, force)?;
             return self.wait_for_stop(process);
         }
 
@@ -950,16 +997,19 @@ impl SessionManager {
     }
 
     pub fn stop(&self, endpoint: &SocketPath, force: bool) -> Result<()> {
-        let (stream, process) = self.connect_with_peer(endpoint)?;
-        self.stop_on(endpoint, stream, process.as_ref(), None, force)
+        self.stop_target(&SessionTarget::Endpoint(endpoint.clone()), force)
     }
 
     pub fn stop_target(&self, target: &SessionTarget, force: bool) -> Result<()> {
-        let SessionTarget::Instance { endpoint, .. } = target else {
-            return self.stop(target.endpoint(), force);
+        let endpoint = target.endpoint();
+        let (stream, process) = self.connect_with_peer(endpoint)?;
+        let Some(info) = self.status_for_stop(target, stream, force)? else {
+            return process
+                .terminate()
+                .context("stop unresponsive server process");
         };
-        let (stream, info, process) = self.connect_selected(target)?;
-        self.stop_on(endpoint, stream, process.as_ref(), Some(&info), force)
+        let stream = self.reconnect_peer(endpoint, process.as_ref(), "stop")?;
+        self.stop_on(endpoint, stream, process.as_ref(), &info, force)
     }
 
     pub fn restart(
@@ -988,18 +1038,7 @@ impl SessionManager {
     ) -> Result<SessionInfo> {
         let endpoint = target.endpoint();
         let (stream, process) = self.connect_with_peer(endpoint)?;
-        let info = match self.status_on(endpoint, stream) {
-            Ok(info) => {
-                target.check_identity(&info)?;
-                Some(info)
-            }
-            Err(_)
-                if force && workspace.is_some() && matches!(target, SessionTarget::Endpoint(_)) =>
-            {
-                None
-            }
-            Err(error) => return Err(error),
-        };
+        let info = self.status_for_stop(target, stream, force && workspace.is_some())?;
         let current =
             self.filesystem
                 .canonicalize(match &info {
@@ -1022,7 +1061,14 @@ impl SessionManager {
             );
         }
         let stream = self.reconnect_peer(endpoint, process.as_ref(), "restart")?;
-        self.stop_on(endpoint, stream, process.as_ref(), info.as_ref(), force)?;
+        if let Some(info) = &info {
+            self.stop_on(endpoint, stream, process.as_ref(), info, force)?;
+        } else {
+            drop(stream);
+            process
+                .terminate()
+                .context("stop unresponsive server process")?;
+        }
         let name = info
             .as_ref()
             .and_then(|info| info.name.as_deref())

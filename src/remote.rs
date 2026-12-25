@@ -17,9 +17,8 @@ use zess_protocol::{
 };
 use zess_remote::{
     AskpassBroker, ProgressReporter, ProxyFailureRetry, ProxyHandshake, ProxyOperation,
-    ProxyRequest, RemoteProgress, RemoteStage, SessionOpening, SessionReplacement,
-    SessionReplacementDecision, SshPrompt, SshPromptHandler, SshPromptKind, SshTarget, StopTarget,
-    handshake_proxy,
+    ProxyRequest, RemoteProgress, RemoteStage, SessionOpening, SessionReplacementDecision,
+    SshPrompt, SshPromptHandler, SshPromptKind, SshTarget, StopTarget, handshake_proxy,
 };
 use zess_terminal::{
     AuthenticationKind, AuthenticationPrompt, ByteProgress, ConnectionContext, ConnectionFactory,
@@ -361,28 +360,6 @@ impl ConnectionStream for RemoteStream {
     }
 }
 
-fn confirm_remote_replacement(
-    context: &ConnectionContext,
-    session: &SessionReplacement,
-) -> Result<bool, ConnectionError> {
-    let label = session.name.as_ref().map_or_else(
-        || session.session_id.0.clone(),
-        |name| format!("{name} ({})", session.session_id.0),
-    );
-    let state = match (session.attached, session.modified) {
-        (true, true) => "The session has an attached terminal and unsaved changes.",
-        (true, false) => "The session has an attached terminal.",
-        (false, true) => "The session has unsaved changes.",
-        (false, false) => "The session did not shut down automatically.",
-    };
-    context
-        .confirm(format!(
-            "Force restart remote session {label}?\nWorkspace {}\nThe session uses protocol {}. {state}\nRestarting disconnects attached terminals and discards unsaved changes.",
-            session.workspace, session.protocol_version,
-        ))
-        .map_err(ConnectionError::non_retryable)
-}
-
 impl ConnectionFactory for RemoteConnectionFactory {
     fn display_target(&'_ self) -> &'_ str {
         &self.display
@@ -415,10 +392,11 @@ impl ConnectionFactory for RemoteConnectionFactory {
         let mut request = ProxyRequest::new(operation);
         let replacement_confirmation = matches!(
             &request.operation,
-            ProxyOperation::AttachSession {
-                opening: Some(_),
-                ..
-            }
+            ProxyOperation::Attach { .. }
+                | ProxyOperation::AttachSession {
+                    opening: Some(_),
+                    ..
+                }
         );
         request.replacement_confirmation = replacement_confirmation;
         let transport::Channel {
@@ -436,7 +414,7 @@ impl ConnectionFactory for RemoteConnectionFactory {
                     "Unexpected session restart confirmation from the remote proxy"
                 )));
             }
-            confirm_remote_replacement(context, session)
+            crate::confirm_replacement("remote", context, session)
         })?;
         let id = SessionId(
             ready
@@ -744,14 +722,7 @@ fn prompt_for_replacement(
     zess_remote::write_request(
         output,
         &ProxyHandshake::ConfirmReplacement {
-            session: SessionReplacement {
-                session_id: info.session_id.clone(),
-                name: info.name.clone(),
-                workspace: info.workspace.clone(),
-                protocol_version: info.version.protocol_version,
-                attached: info.attached,
-                modified: info.modified,
-            },
+            session: info.into(),
         },
     )
     .map_err(ConnectionError::non_retryable)?;
@@ -1004,8 +975,13 @@ fn prepare_proxy(
             let endpoint = manager
                 .endpoint_for_workspace(&workspace)
                 .map_err(ConnectionError::retryable)?;
-            let (stream, info) =
-                manager.open_workspace(&workspace, &endpoint, config.as_deref(), &files)?;
+            let (stream, info) = manager.open_workspace_with_confirmation(
+                &workspace,
+                &endpoint,
+                config.as_deref(),
+                &files,
+                confirm,
+            )?;
             return open_proxy_stream(manager, stream, info);
         }
         ProxyOperation::CreateAndAttach {

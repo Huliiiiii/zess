@@ -9,7 +9,7 @@ use zess_error::ErrorReport;
 use zess_ipc::{LocalIpc, NativeLocalIpc, SocketPath, framing, platform::take_startup_pipe};
 use zess_platform::{FileSystem, NativeFileSystem, NativePlatform, Platform};
 use zess_protocol::ConnectionError;
-use zess_remote::{SshTarget, StopTarget};
+use zess_remote::{SessionReplacement, SshTarget, StopTarget};
 use zess_session::Session;
 use zess_text::{HelixSyntaxProvider, runtime::NativeGrammarToolchain};
 
@@ -25,7 +25,6 @@ enum LocalSessionTarget {
     Workspace {
         workspace: PathBuf,
         endpoint: SocketPath,
-        config: Option<PathBuf>,
         connected_endpoint: Option<SocketPath>,
     },
     Session {
@@ -37,6 +36,43 @@ enum LocalSessionTarget {
 struct SessionConnectionFactory {
     manager: server::SessionManager,
     target: LocalSessionTarget,
+    config: Option<PathBuf>,
+}
+
+impl From<&server::SessionInfo> for SessionReplacement {
+    fn from(info: &server::SessionInfo) -> Self {
+        Self {
+            session_id: info.session_id.clone(),
+            name: info.name.clone(),
+            workspace: info.workspace.clone(),
+            protocol_version: info.version.protocol_version,
+            attached: info.attached,
+            modified: info.modified,
+        }
+    }
+}
+
+fn confirm_replacement(
+    location: &str,
+    context: &zess_terminal::ConnectionContext,
+    session: &SessionReplacement,
+) -> Result<bool, ConnectionError> {
+    let label = session.name.as_ref().map_or_else(
+        || session.session_id.0.clone(),
+        |name| format!("{name} ({})", session.session_id.0),
+    );
+    let state = match (session.attached, session.modified) {
+        (true, true) => "The session has an attached terminal and unsaved changes.",
+        (true, false) => "The session has an attached terminal.",
+        (false, true) => "The session has unsaved changes.",
+        (false, false) => "The session did not shut down automatically.",
+    };
+    context
+        .confirm(format!(
+            "Force restart {location} session?\nSession {label}\nWorkspace {}\nThe session uses protocol {}. {state}\nY disconnects terminals and discards unsaved changes.\nN keeps this session.\nTo open another, run `zess session new NAME` in the workspace on the server.",
+            session.workspace, session.protocol_version,
+        ))
+        .map_err(ConnectionError::non_retryable)
 }
 
 impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
@@ -52,33 +88,51 @@ impl zess_terminal::ConnectionFactory for SessionConnectionFactory {
             .manager
             .clone()
             .with_cancellation(context.cancellation().clone());
-        let (stream, session_id) = match &mut self.target {
-            LocalSessionTarget::Session { endpoint, id } => (
+        let config = self.config.as_deref();
+        let confirm =
+            |info: &server::SessionInfo| confirm_replacement("local", context, &info.into());
+        let (stream, session_id) = if let Some(id) = context.session_id() {
+            let endpoint = match &self.target {
+                LocalSessionTarget::Session { endpoint, .. } => endpoint,
+                LocalSessionTarget::Workspace {
+                    connected_endpoint, ..
+                } => connected_endpoint
+                    .as_ref()
+                    .context("missing endpoint for attached session")
+                    .map_err(ConnectionError::non_retryable)?,
+            };
+            (
                 manager
                     .connect(endpoint)
                     .map_err(ConnectionError::retryable)?,
                 id.clone(),
-            ),
-            LocalSessionTarget::Workspace {
-                workspace,
-                endpoint,
-                config,
-                connected_endpoint,
-            } => {
-                if let Some(id) = context.session_id() {
-                    let endpoint = connected_endpoint
-                        .as_ref()
-                        .context("missing endpoint for attached session")
-                        .map_err(ConnectionError::non_retryable)?;
-                    (
-                        manager
-                            .connect(endpoint)
-                            .map_err(ConnectionError::retryable)?,
-                        id.clone(),
-                    )
-                } else {
-                    let (stream, info) =
-                        manager.open_workspace(workspace, endpoint, config.as_deref(), &[])?;
+            )
+        } else {
+            match &mut self.target {
+                LocalSessionTarget::Session { endpoint, id } => {
+                    let target = SessionTarget::Instance {
+                        endpoint: endpoint.clone(),
+                        id: id.clone(),
+                    };
+                    let selected = manager.connect_or_replace_selected(&target, config, confirm)?;
+                    *id = selected.info.session_id;
+                    return Ok(Box::new(
+                        zess_terminal::LocalConnection::new(selected.stream, selected.process)
+                            .with_session_id(id.clone()),
+                    ));
+                }
+                LocalSessionTarget::Workspace {
+                    workspace,
+                    endpoint,
+                    connected_endpoint,
+                } => {
+                    let (stream, info) = manager.open_workspace_with_confirmation(
+                        workspace,
+                        endpoint,
+                        config,
+                        &[],
+                        confirm,
+                    )?;
                     *connected_endpoint = Some(SocketPath::from(PathBuf::from(info.endpoint)));
                     (stream, info.session_id)
                 }
@@ -212,7 +266,6 @@ fn local_editor_target(
     socket: SocketPath,
     socket_given: bool,
     selected_session: Option<zess_protocol::SessionId>,
-    config: Option<PathBuf>,
 ) -> Result<LocalSessionTarget> {
     let target = if let Some(id) = selected_session {
         LocalSessionTarget::Session {
@@ -231,7 +284,6 @@ fn local_editor_target(
             LocalSessionTarget::Workspace {
                 workspace: workspace.to_owned(),
                 endpoint: socket,
-                config,
                 connected_endpoint: None,
             }
         } else {
@@ -240,7 +292,6 @@ fn local_editor_target(
                 [session] => session,
                 _ => select_session(&sessions)?,
             };
-            manager.check_protocol(&session.version)?;
             LocalSessionTarget::Session {
                 endpoint: SocketPath::from(PathBuf::from(&session.endpoint)),
                 id: session.session_id.clone(),
@@ -621,7 +672,6 @@ fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         socket,
         socket_given,
         selected_session,
-        config,
     )?;
     let files = files
         .into_iter()
@@ -634,7 +684,11 @@ fn run_editor(mut args: EditorArgs, startup: &mut Option<File>) -> Result<()> {
         })
         .collect::<Vec<_>>();
     zess_terminal::run_with_session_menu(
-        Box::new(SessionConnectionFactory { manager, target }),
+        Box::new(SessionConnectionFactory {
+            manager,
+            target,
+            config,
+        }),
         &files,
         &launcher,
     )

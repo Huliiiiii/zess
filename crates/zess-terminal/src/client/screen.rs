@@ -149,6 +149,7 @@ impl ClientScreen {
             let (width, height) = terminal
                 .size()
                 .unwrap_or((self.frame.width, self.frame.height));
+            self.show_initial_progress |= self.page.awaiting_input();
             if editing {
                 let status = &session.remote.as_ref().unwrap().state.status;
                 let notice = ui.notice(status).filter(|notice| {

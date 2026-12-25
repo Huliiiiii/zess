@@ -61,7 +61,7 @@ fn cancelling_a_force_stop_wait_does_not_signal_the_daemon() {
         .unwrap();
     assert!(matches!(
         zess_ipc::framing::decode::<zess_protocol::ClientMessage>(&request).unwrap(),
-        zess_protocol::ClientMessage::Hello { .. }
+        zess_protocol::ClientMessage::Status
     ));
     cancellation.cancel();
     let error = result

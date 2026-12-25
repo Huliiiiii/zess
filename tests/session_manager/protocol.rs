@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn a_protocol_mismatch_does_not_start_another_session() {
+fn an_unknown_management_contract_does_not_start_another_session() {
     let server = Server::new();
     let build_id = zess_build::BUILD_VERSION.map_or_else(
         || zess_build::development_version(Path::new(env!("CARGO_BIN_EXE_zess"))).unwrap(),
@@ -12,16 +12,18 @@ fn a_protocol_mismatch_does_not_start_another_session() {
     let workspace = server.workspace.clone();
     let endpoint = server.endpoint.clone();
     let worker = thread::spawn(move || manager.open_workspace(&workspace, &endpoint, None, &[]));
-    let mut stream = listener.accept().unwrap();
-    zess_ipc::framing::read(
-        &mut BufReader::new(stream.try_clone().unwrap()),
-        1024 * 1024,
-    )
-    .unwrap()
-    .unwrap();
-    stream
-        .write_all(
-            &zess_ipc::framing::encode(&zess_protocol::ServerMessage::Status {
+    for _ in 0..2 {
+        let mut stream = listener.accept_timeout(Duration::from_secs(3)).unwrap();
+        let request = framing::read(&mut BufReader::new(stream.try_clone().unwrap()), 1024)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            framing::decode::<ClientMessage>(&request).unwrap(),
+            ClientMessage::Status
+        ));
+        framing::write(
+            &mut stream,
+            &ServerMessage::Status {
                 version: VersionInfo {
                     protocol_version: PROTOCOL_VERSION + 1,
                     build_id: build_id.clone(),
@@ -36,10 +38,10 @@ fn a_protocol_mismatch_does_not_start_another_session() {
                 modified: true,
                 pending: false,
                 stop_for_replacement: false,
-            })
-            .unwrap(),
+            },
         )
         .unwrap();
+    }
     let error = worker
         .join()
         .unwrap()
