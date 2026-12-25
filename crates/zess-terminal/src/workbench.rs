@@ -297,6 +297,12 @@ impl Workbench {
                 .is_some_and(|panes| panes.panes().len() == 1)
     }
 
+    fn uses_page_count(&self) -> bool {
+        self.git_sidebar_focused()
+            || self.pages.scope().is_some()
+            || self.active_manager().is_some()
+    }
+
     fn command_count(&self, state: &SessionSnapshot) -> CommandCount {
         if let Some(draft) = &self.draft {
             draft.text.view(layer::VIEW).command_count()
@@ -304,10 +310,7 @@ impl Workbench {
             text.view(BASELINE_VIEW).command_count()
         } else if let Some(pane) = self.active_document(state) {
             self.documents.command_count(pane.buffer_id, pane.view_id)
-        } else if self.git_sidebar_focused()
-            || self.pages.scope().is_some()
-            || self.active_manager().is_some()
-        {
+        } else if self.uses_page_count() {
             self.page_count
         } else {
             CommandCount::default()
@@ -2907,7 +2910,7 @@ impl Workbench {
             );
         } else if state.prompt.is_some() && key.chars().count() == 1 {
             self.native("prompt.insert-text", json!({"text":key}), state, effects)?;
-        } else if (self.pages.scope().is_some() || self.active_manager().is_some())
+        } else if self.uses_page_count()
             && let Ok(digit) = key.parse::<u8>()
             && digit < 10
         {

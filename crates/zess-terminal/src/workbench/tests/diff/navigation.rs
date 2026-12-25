@@ -824,6 +824,32 @@ fn project_diff_opens_the_worktree_at_the_focused_baseline_line() {
 }
 
 #[test]
+fn git_sidebar_uses_each_numeric_prefix_for_one_navigation_command() {
+    let mut terminal = fixtures::Terminal::document("");
+    terminal.bindings(&[
+        ("data", "normal", &["j"], "data.move-down"),
+        ("data", "normal", &["x"], "data.extend-lines"),
+    ]);
+    let (sidebar, generation) = open_git_sidebar(&mut terminal.workbench, &terminal.state);
+    publish_sidebar(
+        &mut terminal.workbench,
+        &terminal.state,
+        sidebar,
+        generation,
+        DiffSide::Unstaged,
+        &["a", "b", "c", "d", "e", "f"],
+    );
+
+    for key in ["2", "j", "2", "x"] {
+        terminal.key(key);
+    }
+    let pages = &terminal.workbench.git.as_ref().unwrap().pages;
+    let selection = pages.git_sidebar_position().unwrap().selection;
+    assert_eq!(selection.primary.as_deref(), Some("file:e"));
+    assert_eq!(selection.selected, ["file:c", "file:d", "file:e"]);
+}
+
+#[test]
 fn filtering_the_git_sidebar_keeps_the_active_project_diff_file_without_requests() {
     let mut registry = Registry::<()>::default();
     registry.mode("git-sidebar", "filter");
