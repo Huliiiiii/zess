@@ -149,12 +149,7 @@ impl Theme {
                 apply_styles(
                     &mut styles,
                     &[
-                        (
-                            "diff.filler",
-                            StyleColor::Indexed(8),
-                            Some(StyleColor::Default),
-                            &[],
-                        ),
+                        ("diff.filler", StyleColor::Indexed(8), None, &[]),
                         (WRAP_INDICATOR_STYLE, StyleColor::Indexed(8), None, &[]),
                     ],
                 );
