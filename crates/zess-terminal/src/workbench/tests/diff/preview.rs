@@ -303,6 +303,39 @@ fn project_diff_wrap_indicators_keep_the_line_background_next_to_changed_words()
 }
 
 #[test]
+fn split_diff_keeps_the_hunk_background_on_realigned_blank_lines() {
+    let (mut workbench, mut state) = open_project_diff_for(&["note.txt"]);
+    state.styles = diff_styles();
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "before\n\nalpha\nsame\nalpha\n",
+        "after\nsame\n\nafter\nsame\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "before");
+    let (left, first) = hit(&frame, "before");
+    let (right, _) = hit(&frame, "after");
+    // The first "same" is inserted. The second is context between two hunks.
+    assert_diff_background(&frame, left, first + 1, "diff.filler");
+    assert_diff_background(&frame, right, first + 1, "diff.added");
+    let blank = first + 2;
+    let row = fixtures::row_text(&frame.rows[usize::from(blank)]);
+    let divider = u16::try_from(row.rsplit_once('│').unwrap().0.width()).unwrap();
+    for column in left..divider {
+        assert_diff_background(&frame, column, blank, "diff.deleted");
+    }
+    for column in right..frame.width {
+        assert_diff_background(&frame, column, blank, "diff.added");
+    }
+    for column in [left, right] {
+        assert!(span_at(&frame, column, blank + 2).style.is_empty());
+    }
+}
+
+#[test]
 fn project_diff_matches_return_values_across_a_blank_line() {
     let (mut workbench, mut state) = open_project_diff_for(&["example.rs"]);
     state.styles = diff_styles();

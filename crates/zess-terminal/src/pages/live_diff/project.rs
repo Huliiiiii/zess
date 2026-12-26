@@ -419,7 +419,9 @@ impl SectionViewport {
                     .original
                     .filter(|&line| line < editor.index.line_count());
                 row.current = row.current.filter(|&line| line < current_lines);
-                if row.changed {
+                // Realigning a replacement can pair identical lines inside a hunk.
+                // Use the source ranges for color, keeping the paired row for selection.
+                if editor.can_render_comparison(current_lines) {
                     let (source, line) = if let Some(line) = row.original {
                         (SectionSource::Baseline, line)
                     } else if let Some(line) = row.current {
@@ -427,10 +429,7 @@ impl SectionViewport {
                     } else {
                         return Ok(row);
                     };
-                    let index = editor.changes.partition_point(|change| {
-                        source.comparison_ranges(&change.lines).0.end <= line
-                    });
-                    row.hunk = Some(index);
+                    row.hunk = editor.section_hunk_index(source, line);
                 }
                 if let Some(wrap) = wrapping {
                     wrap.project(display_row, &mut row);
@@ -1043,20 +1042,23 @@ impl Editor {
             .map_or(line, |wrap| wrap.screen_row(line))
     }
 
+    fn section_hunk_index(&self, source: SectionSource, line: usize) -> Option<usize> {
+        let index = self
+            .changes
+            .partition_point(|change| source.comparison_ranges(&change.lines).0.end <= line);
+        let (lines, _) = source.comparison_ranges(&self.changes.get(index)?.lines);
+        lines.contains(&line).then_some(index)
+    }
+
     pub(crate) fn section_hunk_rows(
         &self,
         documents: &Documents,
         layout: Layout,
     ) -> Option<Range<usize>> {
         let (source, line) = self.cursor_source_line(documents).ok()?;
-        let index = self
-            .changes
-            .partition_point(|change| source.comparison_ranges(&change.lines).0.end <= line);
-        let hunk = &self.changes.get(index)?.lines;
+        let index = self.section_hunk_index(source, line)?;
+        let hunk = &self.changes[index].lines;
         let (lines, other) = source.comparison_ranges(hunk);
-        if !lines.contains(&line) {
-            return None;
-        }
 
         // Alignment can split a Git hunk into several edits. Project both
         // sources so leading deletions and trailing padding count as well.
@@ -2276,14 +2278,7 @@ impl Editor {
                     );
                     prepend_gutter(output, number, gutter, Some(change), marker);
                 } else {
-                    render_line(
-                        output,
-                        number,
-                        width,
-                        gutter,
-                        row.changed.then_some(change),
-                        marker,
-                    );
+                    render_line(output, number, width, gutter, hunk.map(|_| change), marker);
                 }
             }
             if !split
