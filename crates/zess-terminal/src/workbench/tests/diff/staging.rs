@@ -63,11 +63,11 @@ fn unstaging_an_unstaged_hunk_only_visits_the_next_change() {
     project_frame_with_deletion(&mut workbench, &state, "first");
     command(&mut workbench, &state, "git.sidebar.focus-editor");
     let before = workbench.render(&state, 100, 8).unwrap();
-    hit(&before, "new second");
+    let target = hit(&before, "new second");
     let effects = command(&mut workbench, &state, "git.diff.unstage-hunk");
     assert_eq!(workbench.documents.position(7, 1).unwrap().0, 2);
     let moved = workbench.render(&state, 100, 8).unwrap();
-    assert_eq!(hit(&moved, "tail").1, hit(&moved, "new second").1 + 2);
+    assert_eq!(hit(&moved, "new second"), target);
     assert!(
         !effects
             .iter()

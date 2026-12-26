@@ -669,6 +669,66 @@ fn staged_comparison(baseline: &str, current: &str) -> (Editor, Documents) {
 }
 
 #[test]
+fn single_file_hunk_jumps_reveal_both_sides_and_keep_visible_changes_in_place() {
+    let context = "context\n".repeat(30);
+    let old = format!(
+        "header\nold first\n{context}old one\nold two\nold three\nold four\n{context}old last"
+    );
+    let new = format!("header\nnew first\n{context}new one\nnew two\n{context}new last");
+    for (layout, expected_row, last_old) in [(Layout::Split, 4, 7), (Layout::Unified, 7, 6)] {
+        let (mut editor, mut documents) = staged_comparison(&old, &new);
+        editor.layout = layout;
+        let area = PreviewArea {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 12,
+        };
+        let render = |editor: &mut Editor, documents: &mut Documents| {
+            let mut frame = Frame {
+                width: 100,
+                height: 12,
+                rows: vec![FrameRow::default(); area.height],
+                ..Frame::default()
+            };
+            editor.render(&mut frame, area, true, documents, "");
+            frame
+        };
+        let row = |frame: &Frame, marker: &str| {
+            frame
+                .rows
+                .iter()
+                .position(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                        .contains(marker)
+                })
+                .expect("the target hunk should be visible")
+        };
+        let before = render(&mut editor, &mut documents);
+        editor.move_hunk(HunkMotion::First, &mut documents).unwrap();
+        let first = render(&mut editor, &mut documents);
+        assert_eq!(row(&before, "new first"), row(&first, "new first"));
+
+        editor.prepare_patch_jump(&documents, DiffSide::Unstaged);
+        editor.advance_patch(&mut documents, DiffSide::Unstaged);
+        let next = render(&mut editor, &mut documents);
+        assert_eq!(next.cursor.unwrap().1, expected_row);
+        assert_eq!(row(&next, "old four"), last_old);
+        assert_eq!(row(&next, "new two"), usize::from(expected_row + 1));
+
+        editor.move_hunk(HunkMotion::Last, &mut documents).unwrap();
+        render(&mut editor, &mut documents);
+        editor.prepare_patch_jump(&documents, DiffSide::Staged);
+        editor.advance_patch(&mut documents, DiffSide::Staged);
+        let previous = render(&mut editor, &mut documents);
+        assert_eq!(previous.cursor.unwrap().1, expected_row);
+    }
+}
+
+#[test]
 fn project_diff_jumps_to_words_on_the_visible_source_rows() {
     let baseline = "before\nprevious\nvisible\nfollowing\n";
     let current = "before\nprevious\nvisible\nadded\nfollowing\n";

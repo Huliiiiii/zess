@@ -674,5 +674,9 @@ fn only_a_successful_stage_at_an_unchanged_cursor_advances_to_the_next_hunk() {
         };
         workbench.apply_document(receipt, &state).unwrap();
         assert_eq!(workbench.documents.position(7, 1).unwrap().0, expected_row);
+        if expected_row == 2 {
+            let advanced = workbench.render(&state, 100, 12).unwrap();
+            assert_eq!(advanced.cursor.unwrap().1, hit(&frame, "new second").1);
+        }
     }
 }

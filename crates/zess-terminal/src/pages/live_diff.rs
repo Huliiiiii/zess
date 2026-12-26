@@ -106,36 +106,29 @@ impl AlignedChange {
     }
 }
 
-fn hunk_lines(
-    changes: &[AlignedChange],
-    baseline: bool,
-    motion: HunkMotion,
-    from_cursor: bool,
-    cursor: usize,
-    last: usize,
-) -> impl DoubleEndedIterator<Item = usize> + '_ {
-    changes.iter().filter_map(move |change| {
-        let rows = if baseline {
-            &change.lines.original
-        } else {
-            &change.lines.modified
-        };
-        let line = rows.start.min(last);
-        let eligible = !from_cursor
-            || if motion.forward() {
-                line > cursor
-            } else {
-                line < cursor && rows.end <= cursor
-            };
-        eligible.then_some(line)
-    })
+// A tall unified replacement can put the cursor after a screenful of deletions.
+pub(crate) fn hunk_cursor_offset(height: usize, rows: usize, before_cursor: usize) -> usize {
+    let context = if rows <= height {
+        (height - rows) / 2
+    } else {
+        zess_ui::scroll_margin(height, 2)
+    };
+    (context + before_cursor).min(height.saturating_sub(1))
 }
 
-fn destination_hunk(
-    lines: impl DoubleEndedIterator<Item = usize>,
+pub(crate) fn hunk_source(change: &LineChange, prefer_baseline: bool) -> SectionSource {
+    if change.modified.is_empty() || prefer_baseline && !change.original.is_empty() {
+        SectionSource::Baseline
+    } else {
+        SectionSource::Current
+    }
+}
+
+fn destination_hunk<T>(
+    lines: impl DoubleEndedIterator<Item = T>,
     motion: HunkMotion,
     count: usize,
-) -> Option<usize> {
+) -> Option<T> {
     let remaining = if motion.is_edge() { 1 } else { count };
     if motion.forward() {
         lines.take(remaining).last()
@@ -156,13 +149,13 @@ fn select_hunk_line(text: &mut TextBuffer, view: u64, line: usize) {
     text.select_at(view, position, extend);
 }
 
-fn patch_hunk_line<'a>(
+fn patch_hunk<'a>(
     changes: impl DoubleEndedIterator<Item = &'a AlignedChange>,
     side: DiffSide,
     source: SectionSource,
     selection: (&TextBuffer, u64),
     last: usize,
-) -> Option<usize> {
+) -> Option<&'a LineChange> {
     let (text, view) = selection;
     let rows = text
         .selections(view)
@@ -185,7 +178,7 @@ fn patch_hunk_line<'a>(
                 return None;
             }
         }
-        Some(change.lines.modified.start.min(last))
+        Some(&change.lines)
     });
     match side {
         DiffSide::Unstaged => lines.next(),
@@ -536,14 +529,15 @@ impl ComparisonLines {
         let Some(changes) = self.completed(text.version()) else {
             return;
         };
-        if let Some(line) = patch_hunk_line(
+        let last = text.line_count().saturating_sub(1);
+        if let Some(change) = patch_hunk(
             changes.iter(),
             DiffSide::Unstaged,
             SectionSource::Current,
             (text, pane.view_id),
-            text.line_count().saturating_sub(1),
+            last,
         ) {
-            select_patch_hunk(pane, line, documents);
+            select_patch_hunk(pane, change.modified.start.min(last), documents);
         }
     }
 
@@ -560,7 +554,17 @@ impl ComparisonLines {
                 .context("wait for the Git comparison to finish")?;
             let cursor = text.view(pane.view_id).cursor().0;
             let last = text.line_count().saturating_sub(1);
-            let rows = hunk_lines(&changes, false, motion, !motion.is_edge(), cursor, last);
+            let rows = changes.iter().filter_map(|change| {
+                let rows = &change.lines.modified;
+                let line = rows.start.min(last);
+                let eligible = motion.is_edge()
+                    || if motion.forward() {
+                        line > cursor
+                    } else {
+                        line < cursor && rows.end <= cursor
+                    };
+                eligible.then_some(line)
+            });
             if let Some(line) = destination_hunk(rows, motion, count) {
                 select_hunk_line(text, pane.view_id, line);
             }
@@ -668,6 +672,7 @@ impl UnifiedViewport {
         current_lines: usize,
         height: usize,
         (baseline, cursor_line): (bool, usize),
+        reveal: Option<Range<usize>>,
     ) {
         let cursor_row = display_row(changes, cursor_line, baseline);
         let line_count = current_lines
@@ -682,6 +687,14 @@ impl UnifiedViewport {
                 current_lines
             };
             self.scroll = display_row(changes, line.min(lines.saturating_sub(1)), baseline);
+        }
+        if let Some(rows) = reveal
+            && (rows.start < self.scroll || rows.end > self.scroll + height)
+        {
+            let offset =
+                hunk_cursor_offset(height, rows.len(), cursor_row.saturating_sub(rows.start));
+            self.scroll = cursor_row.saturating_sub(offset);
+            self.top_line = None;
         }
         if self.source_cursor != Some((baseline, cursor_line)) {
             if cursor_row < self.scroll {
@@ -714,6 +727,32 @@ impl UnifiedViewport {
 struct SplitScroll {
     baseline: usize,
     current: usize,
+    aligned_on_hunk: bool,
+}
+
+impl SplitScroll {
+    fn other_top(&mut self, changes: &[AlignedChange], source: SectionSource, top: usize) -> usize {
+        let (focused, other) = match source {
+            SectionSource::Baseline => (self.baseline, self.current),
+            SectionSource::Current => (self.current, self.baseline),
+        };
+        // An earlier insertion or deletion can put the two top rows outside
+        // the common context. Keep the two origins until the user scrolls.
+        if self.aligned_on_hunk && top == focused {
+            return other;
+        }
+        self.aligned_on_hunk = false;
+        corresponding_line(changes, source, top)
+    }
+}
+
+enum HunkNavigation {
+    AwaitingPatch {
+        side: DiffSide,
+        target: Range<usize>,
+    },
+    AppliedStage(Range<usize>),
+    Reveal(SectionSource, usize),
 }
 
 pub(crate) struct Editor {
@@ -727,6 +766,7 @@ pub(crate) struct Editor {
     worktree: TextHit,
     unified: Option<UnifiedViewport>,
     split_scroll: SplitScroll,
+    navigation: Option<HunkNavigation>,
     changes: Rc<[AlignedChange]>,
     head_comparison: RefCell<Option<(Arc<String>, ComparisonLines)>>,
     unstaged_changes: Option<Rc<[AlignedChange]>>,
@@ -890,6 +930,7 @@ impl Editor {
             worktree: TextHit::default(),
             unified: None,
             split_scroll: SplitScroll::default(),
+            navigation: None,
             changes: Rc::default(),
             head_comparison: RefCell::default(),
             unstaged_changes: None,
@@ -1040,6 +1081,7 @@ impl Editor {
         {
             return false;
         }
+        self.cancel_hunk_navigation();
         if self.focus.is_baseline() {
             self.index.cancel_pending_command(BASELINE_VIEW);
             self.focus = DiffFocus::Current;
@@ -1217,6 +1259,7 @@ impl Editor {
         }
         self.compared_document = Some(compared);
         self.changes = changes;
+        self.split_scroll.aligned_on_hunk = false;
         true
     }
 
@@ -1557,40 +1600,6 @@ impl Editor {
         }
     }
 
-    pub(crate) fn hunk_lines(
-        &self,
-        documents: &Documents,
-        motion: HunkMotion,
-        baseline: bool,
-        from_cursor: bool,
-    ) -> Option<impl DoubleEndedIterator<Item = usize> + '_> {
-        let baseline = baseline || self.is_worktree_deleted();
-        let DocumentPane { buffer_id, view_id } = self.pane;
-        let document = documents.text(buffer_id)?;
-        if self.compared_document != Some(ComparedDocument::new(document)) {
-            return None;
-        }
-        let (cursor, last) = if baseline {
-            (
-                self.index.view(BASELINE_VIEW).cursor().0,
-                self.index.line_count().saturating_sub(1),
-            )
-        } else {
-            (
-                documents.position(buffer_id, view_id).unwrap_or_default().0,
-                document.line_count().saturating_sub(1),
-            )
-        };
-        Some(hunk_lines(
-            &self.changes,
-            baseline,
-            motion,
-            from_cursor,
-            cursor,
-            last,
-        ))
-    }
-
     pub(crate) fn project_hunks(&self) -> impl DoubleEndedIterator<Item = &LineChange> {
         self.changes.iter().map(|change| &change.lines)
     }
@@ -1616,14 +1625,14 @@ impl Editor {
         Some((source, line))
     }
 
-    fn patch_hunk_line(&self, documents: &Documents, side: DiffSide) -> Option<usize> {
+    fn patch_hunk(&self, documents: &Documents, side: DiffSide) -> Option<&LineChange> {
         let document = documents.text(self.pane.buffer_id)?;
         let (source, selection) = if self.focus.is_baseline() {
             (SectionSource::Baseline, (&self.index, BASELINE_VIEW))
         } else {
             (SectionSource::Current, (document, self.pane.view_id))
         };
-        patch_hunk_line(
+        patch_hunk(
             self.changes.iter(),
             side,
             source,
@@ -1632,12 +1641,68 @@ impl Editor {
         )
     }
 
+    pub(crate) fn prepare_patch_jump(&mut self, documents: &Documents, side: DiffSide) {
+        // The worktree stays fixed when staging, HEAD when unstaging.
+        self.navigation = self.patch_hunk(documents, side).map(|change| {
+            let target = match side {
+                DiffSide::Unstaged => change.modified.clone(),
+                DiffSide::Staged => change.original.clone(),
+            };
+            HunkNavigation::AwaitingPatch { side, target }
+        });
+    }
+
+    pub(crate) fn cancel_hunk_navigation(&mut self) {
+        self.navigation = None;
+    }
+
     pub(crate) fn advance_patch(&mut self, documents: &mut Documents, side: DiffSide) {
-        if self.section_layout_ready(documents)
-            && let Some(line) = self.patch_hunk_line(documents, side)
-        {
-            self.goto_patch_hunk(documents, self.is_worktree_deleted(), line);
+        let Some(HunkNavigation::AwaitingPatch {
+            side: pending,
+            ref target,
+        }) = self.navigation
+        else {
+            return;
+        };
+        if pending != side {
+            return;
         }
+        let target = target.clone();
+        self.navigation = None;
+        match side {
+            // The receipt precedes the Index refresh. A pure deletion's old
+            // line number may change when the preceding edit is staged.
+            DiffSide::Unstaged => self.navigation = Some(HunkNavigation::AppliedStage(target)),
+            DiffSide::Staged => {
+                self.jump_to_patch_target(documents, SectionSource::Baseline, &target)
+            }
+        }
+    }
+
+    fn jump_to_patch_target(
+        &mut self,
+        documents: &mut Documents,
+        stable: SectionSource,
+        target: &Range<usize>,
+    ) {
+        let index = self.changes.partition_point(|change| {
+            stable.comparison_ranges(&change.lines).0.start < target.start
+        });
+        if let Some(change) = self.changes.get(index)
+            && stable.comparison_ranges(&change.lines).0 == target
+        {
+            let source = hunk_source(&change.lines, false);
+            let line = source.comparison_ranges(&change.lines).0.start;
+            self.goto_patch_hunk(documents, source == SectionSource::Baseline, line);
+            self.reveal_destination(source, line, false);
+        }
+    }
+
+    fn reveal_destination(&mut self, source: SectionSource, line: usize, prefer_baseline: bool) {
+        if self.unified.is_none() && !prefer_baseline && source == SectionSource::Baseline {
+            self.follow_split_deletion();
+        }
+        self.navigation = Some(HunkNavigation::Reveal(source, line));
     }
 
     pub(crate) fn goto_patch_hunk(
@@ -1680,18 +1745,75 @@ impl Editor {
         motion: HunkMotion,
         documents: &mut Documents,
     ) -> Result<()> {
+        self.cancel_hunk_navigation();
         let count = self.take_hunk_count(documents);
-        let baseline = self.focus.is_baseline();
-        let line = {
-            let lines = self
-                .hunk_lines(documents, motion, baseline, !motion.is_edge())
-                .context("wait for the Git comparison to finish")?;
-            destination_hunk(lines, motion, count)
-        };
-        if let Some(line) = line {
-            self.goto_hunk_line(documents, baseline, line)?;
+        ensure!(
+            self.comparison_matches_document(documents),
+            "wait for the Git comparison to finish"
+        );
+        let prefer_baseline = !self.follows_current();
+        let (source, cursor) = self.cursor_source_line(documents)?;
+        let hunks = self.project_hunks().filter(|change| {
+            let (rows, _) = source.comparison_ranges(change);
+            motion.is_edge()
+                || if motion.forward() {
+                    rows.start > cursor
+                } else {
+                    rows.end <= cursor
+                }
+        });
+        if let Some(change) = destination_hunk(hunks, motion, count) {
+            let source = hunk_source(change, prefer_baseline);
+            let line = source.comparison_ranges(change).0.start;
+            self.goto_hunk_line(documents, source == SectionSource::Baseline, line)?;
+            self.reveal_destination(source, line, prefer_baseline);
         }
         Ok(())
+    }
+
+    fn take_hunk_reveal(&mut self, documents: &Documents) -> Option<&AlignedChange> {
+        let Some(HunkNavigation::Reveal(source, line)) = self.navigation else {
+            return None;
+        };
+        self.navigation = None;
+        if self.cursor_source_line(documents).ok()? != (source, line) {
+            return None;
+        }
+        let index = self
+            .changes
+            .partition_point(|change| source.comparison_ranges(&change.lines).0.start < line);
+        let change = self.changes.get(index)?;
+        (source.comparison_ranges(&change.lines).0.start == line).then_some(change)
+    }
+
+    fn reveal_split_hunk(&mut self, documents: &mut Documents, height: usize) {
+        let scroll = self.split_scroll;
+        let baseline = self.focus.is_baseline();
+        let Some(change) = self.take_hunk_reveal(documents) else {
+            return;
+        };
+        let visible = |lines: &Range<usize>, top: usize| {
+            lines.is_empty() || (top <= lines.start && lines.end <= top + height)
+        };
+        if !visible(&change.lines.original, scroll.baseline)
+            || !visible(&change.lines.modified, scroll.current)
+        {
+            let offset = hunk_cursor_offset(height, change.split.len(), 0);
+            self.split_scroll = SplitScroll {
+                baseline: change.lines.original.start.saturating_sub(offset),
+                current: change.lines.modified.start.saturating_sub(offset),
+                aligned_on_hunk: true,
+            };
+        }
+        if baseline {
+            self.index
+                .set_view_top_line(BASELINE_VIEW, self.split_scroll.baseline);
+        } else {
+            let DocumentPane { buffer_id, view_id } = self.pane;
+            documents.edit_existing_view(buffer_id, view_id, |text| {
+                text.set_view_top_line(view_id, self.split_scroll.current);
+            });
+        }
     }
 
     fn can_render_comparison(&self, lines: usize) -> bool {
@@ -1721,6 +1843,9 @@ impl Editor {
             put_rows(frame, area, rows);
             return;
         };
+        let reveal = self
+            .take_hunk_reveal(documents)
+            .map(|change| change.display.clone());
         let comparison_ready = self.compared_document == Some(ComparedDocument::new(document));
         let current_lines = document.line_count();
         let geometry_available = self.can_render_comparison(current_lines);
@@ -1759,6 +1884,7 @@ impl Editor {
             current_lines,
             height,
             (baseline, cursor_line),
+            reveal,
         );
 
         let old_lines = visible_source_lines(
@@ -1909,7 +2035,9 @@ impl Editor {
                 .render(BASELINE_VIEW, index_width, height, baseline_focused)
         });
         let worktree = if let Some(baseline) = &baseline {
-            let first = corresponding_line(changes, SectionSource::Baseline, baseline.scroll);
+            let first =
+                self.split_scroll
+                    .other_top(changes, SectionSource::Baseline, baseline.scroll);
             documents.render_at(
                 self.pane,
                 worktree_area.width - gutter,
@@ -1987,7 +2115,9 @@ impl Editor {
             self.baseline_hit.header_rows = 1;
             let mut index_rows = vec![header("", index_area.width)];
             let render = baseline.unwrap_or_else(|| {
-                let first = corresponding_line(changes, SectionSource::Current, scroll);
+                let first = self
+                    .split_scroll
+                    .other_top(changes, SectionSource::Current, scroll);
                 self.index
                     .render_at(BASELINE_VIEW, index_width, height, first, false)
             });
@@ -2041,6 +2171,14 @@ impl Editor {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        if let Some(HunkNavigation::AppliedStage(ref target)) = self.navigation
+            && !self.awaiting_baseline
+            && self.section_layout_ready(documents)
+        {
+            let target = target.clone();
+            self.navigation = None;
+            self.jump_to_patch_target(documents, SectionSource::Current, &target);
+        }
         let mut body = area;
         if area.height >= 3 {
             body.height -= 1;
@@ -2050,6 +2188,7 @@ impl Editor {
             self.render_unified(frame, body, focused, documents, loading);
         } else {
             self.unified = None;
+            self.reveal_split_hunk(documents, body.height.saturating_sub(1));
             self.render_split(frame, body, focused, documents, loading);
         }
         if body.height < area.height {
@@ -2085,6 +2224,9 @@ impl Editor {
         if event.kind == MouseKind::Release {
             return Ok(std::mem::take(&mut self.baseline_hit.dragging)
                 | std::mem::take(&mut self.worktree.dragging));
+        }
+        if self.worktree.contains(event) || self.baseline_hit.contains(event) {
+            self.cancel_hunk_navigation();
         }
         let extend = event.kind == MouseKind::Drag;
         let scrolling = matches!(event.kind, MouseKind::ScrollUp | MouseKind::ScrollDown);

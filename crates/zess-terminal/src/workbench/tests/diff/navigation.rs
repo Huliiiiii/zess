@@ -1431,6 +1431,148 @@ fn reselecting_a_stale_project_symbol_jumps_to_its_refreshed_staged_source_line(
     );
 }
 
+fn open_file_diff(baseline: &str, current: &str) -> (Workbench, SessionSnapshot, Frame) {
+    let (mut workbench, mut state, pane) = workbench_with_a_modified_document();
+    state.editor_options.mouse = true;
+    state.editor_options.scroll_lines = 1;
+    workbench
+        .apply_document(
+            DocumentEvent::Snapshot(DocumentSnapshot {
+                buffer_id: pane.buffer_id,
+                version: 2,
+                modified: false,
+                readonly: false,
+                language: None,
+                path: Some("/repo/note.txt".into()),
+                text: current.into(),
+                history: zess_protocol::document::DocumentHistory::default(),
+            }),
+            &state,
+        )
+        .unwrap();
+    command(&mut workbench, &state, "git.diff");
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline: index_snapshot("note.txt", "index", baseline),
+        },
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old first");
+    (workbench, state, frame)
+}
+
+#[test]
+fn single_file_split_keeps_both_sides_of_a_hunk_visible_after_a_long_deletion() {
+    let context = "context\n".repeat(30);
+    let removed = "removed\n".repeat(12);
+    let (mut workbench, state, _) = open_file_diff(
+        &format!("old first\n{context}{removed}gap\nold target\n{context}"),
+        &format!("new first\n{context}gap\nnew target\n{context}"),
+    );
+    command(&mut workbench, &state, HunkMotion::Last.id());
+    for _ in 0..2 {
+        let frame = workbench.render(&state, 100, 13).unwrap();
+        assert_eq!(hit(&frame, "old target").1, 5);
+        assert_eq!(hit(&frame, "new target").1, 5);
+        assert_eq!(frame.cursor, Some(hit(&frame, "new target")));
+    }
+}
+
+#[test]
+fn single_file_unified_deletion_uses_the_old_side_without_scrolling_past_the_hunk() {
+    let context = "context\n".repeat(5);
+    let (mut workbench, state, _) = open_file_diff(
+        &format!("header\nold first\n{context}removed one\nremoved two\ntail"),
+        &format!("header\nnew first\n{context}tail"),
+    );
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    let before = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(hit(&before, "removed two").1, 10);
+    command(&mut workbench, &state, HunkMotion::Last.id());
+    let frame = workbench.render(&state, 100, 13).unwrap();
+    assert_eq!(frame.cursor, Some(hit(&frame, "removed one")));
+    assert_eq!(hit(&frame, "removed two").1, 10);
+}
+
+#[test]
+fn single_file_stage_advances_to_a_deletion_unless_the_user_navigated() {
+    for interaction in [None, Some(MouseKind::Press), Some(MouseKind::ScrollDown)] {
+        let context = "context\n".repeat(20);
+        let current = format!("new first\n{context}tail");
+        let baseline = format!("old first\nold extra\n{context}removed\ntail");
+        let (mut workbench, state, before) = open_file_diff(&baseline, &current);
+        command(&mut workbench, &state, "git.diff.stage-hunk");
+        let [
+            DocumentRequest::Stage {
+                buffer_id,
+                sequence,
+                version,
+                ..
+            },
+        ] = workbench.documents.requests()[..]
+        else {
+            panic!("expected a document stage request");
+        };
+        if let Some(kind) = interaction {
+            mouse(&mut workbench, &state, &before, kind, "old first");
+        }
+        let written = index_snapshot(
+            "note.txt",
+            "written",
+            &format!("new first\n{context}removed\ntail"),
+        );
+        workbench
+            .apply_document(
+                DocumentEvent::Staged {
+                    buffer_id,
+                    sequence,
+                    version,
+                    index: written.index,
+                    text: written.text,
+                    git_worktree: Ok(git_stage_update(
+                        git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &["note.txt"]),
+                        None,
+                    )),
+                },
+                &state,
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let frame = loop {
+            workbench.poll_git_comparison();
+            let frame = workbench.render(&state, 100, 12).unwrap();
+            if !frame.rows.iter().any(|row| {
+                row.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+                    .contains("old extra")
+            }) {
+                break frame;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the updated Index should be available"
+            );
+            std::thread::yield_now();
+        };
+        match interaction {
+            None => assert_eq!(frame.cursor, Some(hit(&frame, "removed"))),
+            Some(MouseKind::Press) => assert_eq!(frame.cursor, Some(hit(&before, "old first"))),
+            Some(MouseKind::ScrollDown) => {
+                assert_eq!(hit(&frame, "context").1, 1);
+                assert!(workbench.active_git_baseline().is_none());
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[test]
 fn project_hunk_navigation_visits_deletions_and_insertions_on_their_source_lines() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
@@ -1472,35 +1614,118 @@ fn project_hunk_navigation_visits_deletions_and_insertions_on_their_source_lines
 }
 
 #[test]
-fn project_hunk_navigation_keeps_a_later_hunk_inside_the_viewport_margin() {
+fn project_hunk_navigation_reveals_the_full_deletion_only_when_needed() {
+    // The header, first change and six context lines leave two of ten rows visible.
+    for (deleted, expected_row) in [(2, 8), (4, 3), (11, 2)] {
+        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let context = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        let removed = "removed\n".repeat(deleted);
+        publish_project_file(
+            &mut workbench,
+            &state,
+            &read,
+            7,
+            &format!("old first\n{context}{removed}tail"),
+            &format!("new first\n{context}tail"),
+        );
+        let frame = project_frame_with_deletion(&mut workbench, &state, "old first");
+        assert_eq!(hit(&frame, "removed").1, 8);
+        command(&mut workbench, &state, "git.sidebar.focus-editor");
+
+        command(&mut workbench, &state, HunkMotion::Next.id());
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(frame.cursor, Some(hit(&frame, "removed")));
+        assert_eq!(
+            hit(&frame, "removed").1,
+            expected_row,
+            "{deleted} deletions"
+        );
+    }
+}
+
+#[test]
+fn project_hunk_navigation_centers_both_sides_of_a_wrapped_replacement() {
+    for layout in ["git.diff.layout.split", "git.diff.layout.unified"] {
+        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let context = "context\n".repeat(35);
+        let long_line = "x".repeat(100);
+        publish_project_file(
+            &mut workbench,
+            &state,
+            &read,
+            7,
+            &format!("old first\n{context}old target {long_line}\ntail"),
+            &format!("new first\n{context}new target\ntail"),
+        );
+        project_frame_with_deletion(&mut workbench, &state, "old first");
+        command(&mut workbench, &state, "git.sidebar.focus-editor");
+        command(&mut workbench, &state, layout);
+        command(&mut workbench, &state, HunkMotion::Next.id());
+        let frame = workbench.render(&state, 100, 12).unwrap();
+
+        assert_eq!(frame.cursor, Some(hit(&frame, "new target")));
+        let above = hit(&frame, "old target").1;
+        let after = hit(&frame, "tail").1;
+        assert!(
+            after > above + 1,
+            "the replacement should span multiple rows"
+        );
+        let below = 10 - after;
+        assert!(
+            above.abs_diff(below) <= 1,
+            "{layout}: {above} above, {below} below"
+        );
+    }
+}
+
+#[test]
+fn moving_before_render_cancels_the_hunk_reveal() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
-    let mut baseline = (0..60)
-        .map(|line| format!("context {line:02}"))
-        .collect::<Vec<_>>();
-    let mut current = baseline.clone();
-    baseline[1] = "old first".into();
-    current[1] = "new first".into();
-    baseline[35] = "old target".into();
-    current[35] = "new target".into();
+    let context = "one\ntwo\nthree\nfour\nfive\n";
     publish_project_file(
         &mut workbench,
         &state,
         &read,
         7,
-        &baseline.join("\n"),
-        &current.join("\n"),
+        &format!("old opening\n{context}old first\ngap\ntail"),
+        &format!("new opening\n{context}new first\ngap\nstart\nb\nc\nd\ntail"),
     );
-    project_frame_with_deletion(&mut workbench, &state, "old first");
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old first");
+    let start = hit(&frame, "start");
+    assert_eq!(start.1, 9);
     command(&mut workbench, &state, "git.sidebar.focus-editor");
 
-    command(&mut workbench, &state, HunkMotion::First.id());
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    command(&mut workbench, &state, "move-down");
+    command(&mut workbench, &state, "move-down");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(frame.cursor, Some(start));
+}
+
+#[test]
+fn unified_hunk_navigation_keeps_the_cursor_visible_after_a_screenful_of_deletions() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let removed = "removed\n".repeat(12);
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        &format!("header\n{removed}tail"),
+        "header\nreplacement\ntail",
+    );
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    project_frame_with_deletion(&mut workbench, &state, "removed");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+
     command(&mut workbench, &state, HunkMotion::Next.id());
     let frame = workbench.render(&state, 100, 12).unwrap();
-
-    let cursor_row = frame.cursor.unwrap().1;
-    assert_eq!(cursor_row, hit(&frame, "new target").1);
-    assert_eq!(cursor_row, 5);
+    assert_eq!(frame.cursor, Some(hit(&frame, "replacement")));
+    assert_eq!(hit(&frame, "removed").1, 0);
 }
 
 #[test]
@@ -1572,7 +1797,8 @@ fn counted_hunk_navigation_skips_an_unavailable_file_and_keeps_the_staged_compar
     let frame = workbench.render(&state, 100, 12).unwrap();
     let cursor_row = frame.cursor.unwrap().1;
     assert_eq!(cursor_row, hit(&frame, "new target").1);
-    assert_eq!(cursor_row, 5);
+    // A one-row hunk has four rows above and five below in the ten-row viewport.
+    assert_eq!(cursor_row, 4);
     assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 8);
     assert_eq!(workbench.documents.position(8, 1).unwrap().0, 1);
     assert!(workbench.documents.text(8).unwrap().readonly());

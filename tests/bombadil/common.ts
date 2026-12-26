@@ -54,6 +54,7 @@ export const fileStatus = (state: State, expected: string): boolean =>
 export type Step = {
   name: string;
   action: StepAction | StepAction[] | ((screen: string[]) => StepAction[]);
+  wait?: (screen: string[]) => StepAction | undefined;
   reached: (state: State, action: StepAction) => boolean;
 };
 
@@ -115,7 +116,7 @@ export function explore(steps: Step[]) {
     if (snapshot === null || snapshot.completed || snapshot.exited) return [];
     const step = steps.find((candidate) => candidate.name === snapshot.step)!;
     const pulse = resize(snapshot.columns, snapshot.rows);
-    if (snapshot.inFlight) return [pulse];
+    if (snapshot.inFlight) return [step.wait?.(snapshot.screen) ?? pulse];
     const branches: [number, Tree<StepAction>][] = alternatives(
       step,
       snapshot.screen,
@@ -125,6 +126,8 @@ export function explore(steps: Step[]) {
     // Replays may finish rendering before the original run's harmless wait pulses.
     // A zero-weight leaf accepts those pulses without generating extra waits.
     branches.push([0, { value: pulse }]);
+    const previousWait = steps[snapshot.checkpoints.length - 1]?.wait?.(snapshot.screen);
+    if (previousWait) branches.push([0, { value: previousWait }]);
     return { branches };
   });
   return { journey, drive };

@@ -777,7 +777,7 @@ impl Editor {
         self.index.text()
     }
 
-    fn comparison_matches_document(&self, documents: &Documents) -> bool {
+    pub(super) fn comparison_matches_document(&self, documents: &Documents) -> bool {
         documents
             .text(self.pane.buffer_id)
             .is_some_and(|document| self.compared_document == Some(ComparedDocument::new(document)))
@@ -972,6 +972,42 @@ impl Editor {
         };
         self.wrapping(layout)
             .map_or(line, |wrap| wrap.screen_row(line))
+    }
+
+    pub(crate) fn section_hunk_rows(
+        &self,
+        documents: &Documents,
+        layout: Layout,
+    ) -> Option<Range<usize>> {
+        let (source, line) = self.cursor_source_line(documents).ok()?;
+        let index = self
+            .changes
+            .partition_point(|change| source.comparison_ranges(&change.lines).0.end <= line);
+        let hunk = &self.changes.get(index)?.lines;
+        let (lines, other) = source.comparison_ranges(hunk);
+        if !lines.contains(&line) {
+            return None;
+        }
+
+        // Alignment can split a Git hunk into several edits. Project both
+        // sources so leading deletions and trailing padding count as well.
+        let changes = self.section_changes(documents, layout);
+        let project = |lines: &Range<usize>, baseline| {
+            let first = section_source_row(changes, layout, lines.start, baseline);
+            let last = section_source_row(changes, layout, lines.end - 1, baseline);
+            first..last + 1
+        };
+        let baseline = source == SectionSource::Baseline;
+        let mut rows = project(lines, baseline);
+        if !other.is_empty() {
+            let other = project(other, !baseline);
+            rows.start = rows.start.min(other.start);
+            rows.end = rows.end.max(other.end);
+        }
+
+        let start = self.section_display_row(documents, layout, rows.start);
+        let end = self.section_display_row(documents, layout, rows.end);
+        Some(start..end)
     }
 
     pub(crate) fn cursor_continuation(&self, documents: &Documents, layout: Layout) -> usize {

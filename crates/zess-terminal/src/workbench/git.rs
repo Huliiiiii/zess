@@ -1466,6 +1466,9 @@ impl Workbench {
             )
         {
             self.cancel_git_project_hunk_jump();
+            if let Some(editor) = self.git.as_mut().and_then(|git| git.comparison.as_mut()) {
+                editor.cancel_hunk_navigation();
+            }
         }
         if self.git_view_command(name, state, effects)? {
             return Ok(true);
@@ -1855,8 +1858,12 @@ impl Workbench {
             }
             "diff.apply-selection" if comparison.target().0 == DiffSide::Unstaged => {
                 comparison.stage(&mut self.documents)?;
+                comparison.prepare_patch_jump(&self.documents, DiffSide::Unstaged);
             }
-            "git.diff.stage-hunk" => comparison.stage_hunk(&mut self.documents)?,
+            "git.diff.stage-hunk" => {
+                comparison.stage_hunk(&mut self.documents)?;
+                comparison.prepare_patch_jump(&self.documents, DiffSide::Unstaged);
+            }
             "git.diff.restore-hunk" if comparison.is_worktree_deleted() => {
                 let (path, index) = comparison.deleted_file_hunk()?;
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
@@ -1874,6 +1881,7 @@ impl Workbench {
                     comparison.staged_patch(&self.documents)?
                 };
                 let subscription_id = subscription.context("Git sidebar is disconnected")?;
+                comparison.prepare_patch_jump(&self.documents, DiffSide::Staged);
                 effects.push(Effect::Command(CommandAction::ApplyPagePatch {
                     subscription_id,
                     request,

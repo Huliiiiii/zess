@@ -17,7 +17,7 @@ use super::*;
 use crate::{
     pages::live_diff::{
         CombinedSection, Layout, ProjectHunks, SectionSelection, SectionSource, SectionViewport,
-        header,
+        header, hunk_cursor_offset, hunk_source,
     },
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
@@ -43,7 +43,7 @@ enum ViewportCursor {
         cursor: SectionCursor,
         offset: isize,
     },
-    RevealWithMargin,
+    RevealHunk,
 }
 
 impl ViewportCursor {
@@ -51,7 +51,7 @@ impl ViewportCursor {
         match self {
             Self::Last(cursor) => cursor,
             Self::Restore { cursor, .. } => Some(cursor),
-            Self::RevealWithMargin => None,
+            Self::RevealHunk => None,
         }
     }
 }
@@ -863,7 +863,7 @@ impl ProjectDiff {
             );
         }
         self.invalidate_selection();
-        self.hunk_jump = None;
+        self.cancel_hunk_jump();
         self.explicit_comparison = explicit;
         Ok(())
     }
@@ -1614,7 +1614,7 @@ impl ProjectDiff {
     }
 
     fn jump(&mut self, file: usize) {
-        self.hunk_jump = None;
+        self.cancel_hunk_jump();
         self.text_selection = None;
         self.active = file;
         self.set_top(SectionPosition { file, row: 0 });
@@ -1856,7 +1856,7 @@ impl ProjectDiff {
         height: usize,
         documents: &Documents,
     ) {
-        self.hunk_jump = None;
+        self.cancel_hunk_jump();
         if self.files.is_empty() {
             return;
         }
@@ -2262,6 +2262,13 @@ impl ProjectDiff {
         (self.combined_path(file).is_some() && !self.fresh(&staged)).then_some(staged)
     }
 
+    fn cancel_hunk_jump(&mut self) {
+        self.hunk_jump = None;
+        if matches!(self.cursor, ViewportCursor::RevealHunk) {
+            self.cursor = ViewportCursor::Last(None);
+        }
+    }
+
     fn begin_hunk_jump(
         &mut self,
         motion: HunkMotion,
@@ -2410,8 +2417,8 @@ impl ProjectDiff {
         let Some(editor) = self.editor_mut(file) else {
             return false;
         };
-        let baseline = hunk.modified.is_empty() || jump.baseline && !hunk.original.is_empty();
-        let source = Self::hunk_source(baseline);
+        let source = hunk_source(&hunk, jump.baseline);
+        let baseline = source == SectionSource::Baseline;
         let (target, _) = source.comparison_ranges(&hunk);
         if !editor
             .project_hunks()
@@ -2436,7 +2443,7 @@ impl ProjectDiff {
             self.drag = None;
         }
         self.enter_row = None;
-        self.cursor = ViewportCursor::RevealWithMargin;
+        self.cursor = ViewportCursor::RevealHunk;
         true
     }
 
@@ -2787,6 +2794,33 @@ impl ProjectDiff {
         }
     }
 
+    fn reveal_hunk(
+        &mut self,
+        documents: &Documents,
+        height: usize,
+        cursor: SectionPosition,
+        rows: std::ops::Range<usize>,
+    ) {
+        // The file header precedes the section's display rows.
+        let first = SectionPosition {
+            file: self.active,
+            row: 1 + rows.start,
+        };
+        let last = SectionPosition {
+            file: self.active,
+            row: rows.end,
+        };
+        let bottom = isize::try_from(height.saturating_sub(1))
+            .expect("the viewport fits the terminal height");
+        if self.top <= first && last <= self.shifted(self.top, bottom, documents) {
+            return;
+        }
+
+        let offset = hunk_cursor_offset(height, rows.len(), cursor.row - first.row);
+        let offset = isize::try_from(offset).expect("the cursor offset fits the terminal height");
+        self.set_top(self.shifted(cursor, -offset, documents));
+    }
+
     fn reveal_cursor_in_viewport(&mut self, documents: &Documents, layout: Layout, height: usize) {
         if let ViewportCursor::Restore { cursor, offset } = self.cursor
             && self
@@ -2806,17 +2840,18 @@ impl ProjectDiff {
             .min(self.rows(self.top.file, documents).saturating_sub(1));
         let cursor = self.source_cursor(documents);
         if cursor != self.cursor.last()
-            && let Some(cursor) = self.cursor_position(documents)
+            && let Some(position) = self.cursor_position(documents)
         {
-            let margin = match self.cursor {
-                ViewportCursor::Last(_) | ViewportCursor::Restore { .. } => 0,
-                ViewportCursor::RevealWithMargin => zess_ui::scroll_margin(height, 5),
-            };
-            let first = isize::try_from(margin).expect("the margin fits the terminal height");
-            let last = isize::try_from(height.saturating_sub(1) - margin).unwrap_or(isize::MAX);
-            let earliest = self.shifted(cursor, -last, documents);
-            let latest = self.shifted(cursor, -first, documents);
-            self.set_top(self.top.clamp(earliest, latest));
+            if let ViewportCursor::RevealHunk = self.cursor
+                && let Some(editor) = self.active_editor()
+                && let Some(rows) = editor.section_hunk_rows(documents, layout)
+            {
+                self.reveal_hunk(documents, height, position, rows);
+            } else {
+                let last = isize::try_from(height.saturating_sub(1)).unwrap_or(isize::MAX);
+                let earliest = self.shifted(position, -last, documents);
+                self.set_top(self.top.clamp(earliest, position));
+            }
         }
         self.cursor = ViewportCursor::Last(cursor);
         if self.top_line.is_none()
@@ -3089,7 +3124,7 @@ impl ProjectDiff {
                 self.scroll(ScrollDirection::Down, scroll_lines, height, documents);
             }
             MouseKind::Press | MouseKind::DoubleClick if !self.files.is_empty() => {
-                self.hunk_jump = None;
+                self.cancel_hunk_jump();
                 self.clear_text_selection(documents)?;
                 self.drag = None;
                 if let Some(position) = self.section_at_screen_row(area, event.row, documents) {
@@ -3339,7 +3374,7 @@ impl Workbench {
 
     pub(in crate::workbench) fn cancel_git_project_hunk_jump(&mut self) {
         if let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut) {
-            project.hunk_jump = None;
+            project.cancel_hunk_jump();
         }
     }
 
@@ -3387,7 +3422,7 @@ impl Workbench {
             && matches!(jump.kind, HunkJumpKind::AwaitingPatch(owner) if owner == source)
         {
             if !applied {
-                project.hunk_jump = None;
+                project.cancel_hunk_jump();
                 return false;
             }
             jump.kind = HunkJumpKind::AppliedPatch;
@@ -3835,7 +3870,7 @@ impl Workbench {
         if advance {
             project.prepare_patch_jump(&self.documents);
         } else {
-            project.hunk_jump = None;
+            project.cancel_hunk_jump();
         }
         Ok(true)
     }

@@ -35,6 +35,7 @@ function secondLineBackground(state: State) {
   return JSON.stringify(state.grid.row(row)[column].style.backgroundColor);
 }
 
+let stagedRows: number[] = [];
 let stagedBackground: string | undefined;
 
 function historicalReplacementSplit(state: State) {
@@ -98,19 +99,22 @@ const exploration = explore([
   {
     name: "overlap-focused",
     action: text("\r}"),
-    reached: (state) => cursorOnLine(state, "WORKTREE_DELTA_05"),
+    reached: (state) => {
+      if (!cursorOnLine(state, "WORKTREE_DELTA_05")) return false;
+      const screen = rows(state);
+      stagedRows = ["STAGED_FAR_30", "STAGED_FAR_31"].map((marker) =>
+        screen.findIndex((row) => row.includes(marker)),
+      );
+      return stagedRows[0] >= 0 && stagedRows[1] === stagedRows[0] + 1;
+    },
   },
   {
-    name: "overlap-staged-and-next-hunk-focused-with-margin",
+    name: "overlap-staged-and-visible-hunk-kept-in-place",
     action: text(" ga"),
-    reached: (state) => {
-      const row = state.cursor.position.row;
-      return (
-        row >= 5 &&
-        row <= state.grid.size.rows - 6 &&
-        cursorOnLine(state, "STAGED_FAR_30")
-      );
-    },
+    reached: (state) =>
+      cursorOnLine(state, "STAGED_FAR_30") &&
+      state.cursor.position.row === stagedRows[0] &&
+      line(state, stagedRows[1]).includes("STAGED_FAR_31"),
   },
   {
     name: "one-line-selected",
@@ -125,8 +129,18 @@ const exploration = explore([
     },
   },
   {
+    name: "staged-selection-ready",
+    action: text(" g"),
+    // A prefix keeps its original bindings. Once its menu appears, cancel
+    // with an unbound Ctrl-G and reopen it to observe the published Index.
+    wait: (screen) => screen.some((row) => row.includes("Unstage hunk"))
+      ? text("\x07 g")
+      : undefined,
+    reached: (state) => has(state, "Stage or unstage lines"),
+  },
+  {
     name: "selected-hunk-unstaged-in-place",
-    action: text(" gu"),
+    action: text("u"),
     reached: (state) => {
       const background = secondLineBackground(state);
       return cursorOnLine(state, "STAGED_FAR_30") &&

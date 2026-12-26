@@ -200,7 +200,17 @@ impl Fixture {
         prepare_git_fixture(&workspace, case)?;
         let config = root.path().join("init.w");
         let settings = match case {
-            "alignment" | "git-flow" => "configure\n  editor\n    theme \"zed-one-dark\"\n",
+            // The project-wide "u" remains bound while the Index is being
+            // refreshed. Expose selection readiness on a separate hint.
+            "git-flow" => {
+                r#"configure
+  editor
+    theme "zed-one-dark"
+  keys git-selection-staged (normal select)
+    ("space" "g" "?") "diff.apply-selection"
+"#
+            }
+            "alignment" => "configure\n  editor\n    theme \"zed-one-dark\"\n",
             "pages" => {
                 r#"configure
   files
@@ -575,8 +585,9 @@ fn git_project_diff_stages_an_overlap_and_unstages_the_selected_hunk() -> Result
         &[
             "project-diff-opened",
             "overlap-focused",
-            "overlap-staged-and-next-hunk-focused-with-margin",
+            "overlap-staged-and-visible-hunk-kept-in-place",
             "one-line-selected",
+            "staged-selection-ready",
             "selected-hunk-unstaged-in-place",
             "last-hunk-focused",
             "git-sidebar-refocused",
