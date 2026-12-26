@@ -16,8 +16,8 @@ use zess_ui::{FrameRow, ScrollDirection, Span, fit};
 use super::*;
 use crate::{
     pages::live_diff::{
-        CombinedSection, Layout, ProjectHunks, SectionSelection, SectionSource, SectionViewport,
-        header, hunk_cursor_offset, hunk_source,
+        CombinedSection, Layout, ProjectHunks, PublishedDiff, SectionSelection, SectionSource,
+        SectionViewport, header, hunk_cursor_offset, hunk_source,
     },
     statusline::{LOADING_DELAY, Statuslines, Target},
     workbench::presentation::add_rows,
@@ -450,6 +450,7 @@ pub(super) struct ProjectDiff {
     layout: Layout,
     folds_open: bool,
     area: Option<PreviewArea>,
+    published: Option<(SectionPosition, PublishedDiff)>,
     // The cursor can stay away from the viewport while reading with the mouse wheel.
     cursor: ViewportCursor,
     enter_row: Option<SectionEntry>,
@@ -495,6 +496,7 @@ impl ProjectDiff {
             layout: Layout::default(),
             folds_open: false,
             area: None,
+            published: None,
             cursor: ViewportCursor::Last(None),
             enter_row: None,
             pending_symbol: None,
@@ -1707,10 +1709,10 @@ impl ProjectDiff {
                 && next.unstaged.is_some()
                 && (previous.staged.is_none() || previous.unstaged.is_none());
             if (!included || combining)
-                && self
-                    .editors
-                    .get(&key)
-                    .is_some_and(|editor| editor.section_geometry_available(documents))
+                && self.editors.get(&key).is_some_and(|editor| {
+                    editor.section_geometry_available(documents)
+                        || editor.awaiting_geometry(documents)
+                })
                 && let Some(editor) = self.editors.remove(&key)
             {
                 self.retained.insert(previous.path.clone(), editor);
@@ -2007,7 +2009,15 @@ impl ProjectDiff {
         self.cursor = ViewportCursor::Last(None);
     }
 
+    fn awaiting_geometry(&self, documents: &Documents) -> bool {
+        self.active_editor()
+            .is_some_and(|editor| editor.awaiting_geometry(documents))
+    }
+
     fn cursor_offset(&self, documents: &Documents) -> Option<isize> {
+        if self.awaiting_geometry(documents) {
+            return None;
+        }
         if let ViewportCursor::Restore { cursor, offset } = self.cursor
             && self.source_cursor(documents) == Some(cursor)
         {
@@ -2917,11 +2927,53 @@ impl ProjectDiff {
         }
     }
 
+    fn render(
+        &mut self,
+        frame: &mut Frame,
+        area: PreviewArea,
+        documents: &mut Documents,
+        focused: bool,
+        pages: &Pages,
+        (state, config, statuslines): (
+            &SessionSnapshot,
+            Option<&zess_plugin::StatusConfig>,
+            &mut Statuslines,
+        ),
+    ) {
+        let body = PreviewArea {
+            height: area.height.saturating_sub(1),
+            ..area
+        };
+        let previous = self.published.take().filter(|(top, _)| *top == self.top);
+        let viewport = self
+            .active_editor()
+            .and_then(|editor| editor.diff_viewport(body, self.layout));
+        let published = PublishedDiff::render(
+            previous.map(|(_, diff)| diff),
+            frame,
+            viewport,
+            focused,
+            self.awaiting_geometry(documents),
+            |frame| {
+                self.layout_sections(documents, area, state);
+                self.render_sections(
+                    frame,
+                    area,
+                    documents,
+                    focused,
+                    pages,
+                    (config, statuslines),
+                );
+            },
+        );
+        self.published = published.map(|diff| (self.top, diff));
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "The project walks visible sections in screen order so file headers, comparison content, and loading rows use the same remaining viewport."
     )]
-    fn render(
+    fn render_sections(
         &mut self,
         frame: &mut Frame,
         area: PreviewArea,
@@ -3092,6 +3144,9 @@ impl ProjectDiff {
         let area = self
             .area
             .filter(|area| area.contains(event.column.into(), event.row.into()));
+        if area.is_some() && event.kind != MouseKind::Release && self.awaiting_geometry(documents) {
+            return Ok(true);
+        }
         if matches!(event.kind, MouseKind::Drag | MouseKind::Release)
             && let Some(anchor) = self.drag
         {
@@ -4236,14 +4291,13 @@ impl Workbench {
             .get_mut(&layer.filter(|_| git.diff_layer.is_some()))
             .expect("the pane displays a live project diff");
         let config = self.editor.catalog().map(|catalog| &catalog.status);
-        project.layout_sections(&self.documents, area, state);
         project.render(
             frame,
             area,
             &mut self.documents,
             focused,
             &git.pages,
-            (config, &mut self.statuslines),
+            (state, config, &mut self.statuslines),
         );
         if area.height > 0
             && let Some(target) = project.files.get(project.active)

@@ -755,6 +755,76 @@ enum HunkNavigation {
     Reveal(SectionSource, usize),
 }
 
+#[derive(PartialEq)]
+pub(crate) struct DiffViewport {
+    area: PreviewArea,
+    pane: DocumentPane,
+    focus: DiffFocus,
+    layout: Layout,
+    combined: bool,
+}
+
+// Keep only the spans belonging to this pane. Other panes, prompts and the
+// status line continue to render while a changed line count invalidates the diff.
+pub(crate) struct PublishedDiff {
+    viewport: DiffViewport,
+    rows: Vec<FrameRow>,
+    cursor: Option<(u16, u16)>,
+    shape: CursorShape,
+}
+
+impl PublishedDiff {
+    pub(crate) fn render(
+        previous: Option<Self>,
+        frame: &mut Frame,
+        viewport: Option<DiffViewport>,
+        focused: bool,
+        awaiting_geometry: bool,
+        draw: impl FnOnce(&mut Frame),
+    ) -> Option<Self> {
+        let Some(viewport) = viewport else {
+            draw(frame);
+            return None;
+        };
+        let area = viewport.area;
+        if awaiting_geometry {
+            let Some(old) = previous.filter(|old| old.viewport == viewport) else {
+                draw(frame);
+                return None;
+            };
+            put_rows(frame, area, old.rows.clone());
+            if focused {
+                frame.cursor = old.cursor;
+                frame.cursor_shape = old.shape.clone();
+            }
+            return Some(old);
+        }
+
+        let rows = area.y.min(frame.rows.len())..(area.y + area.height).min(frame.rows.len());
+        // put_row inserts a separator if the pane on the left ends before x.
+        let starts: Vec<_> = frame.rows[rows.clone()]
+            .iter()
+            .map(|row| row.spans.len() + usize::from(zess_ui::spans_width(&row.spans) < area.x))
+            .collect();
+        draw(frame);
+        let mut saved = previous.map_or_else(Vec::new, |old| old.rows);
+        saved.resize_with(rows.len(), FrameRow::default);
+        for ((row, start), saved) in frame.rows[rows].iter().zip(starts).zip(&mut saved) {
+            let spans = row.spans.get(start..).unwrap_or_default();
+            if saved.spans != spans {
+                saved.spans.clear();
+                saved.spans.extend_from_slice(spans);
+            }
+        }
+        Some(Self {
+            viewport,
+            rows: saved,
+            cursor: frame.cursor.filter(|_| focused),
+            shape: frame.cursor_shape.clone(),
+        })
+    }
+}
+
 pub(crate) struct Editor {
     pub(crate) pane: DocumentPane,
     target: DiffTarget,
@@ -773,6 +843,7 @@ pub(crate) struct Editor {
     section_folds: project::SectionFolds,
     section_diff: Option<Rc<section_diff::SectionDiff>>,
     compared_document: Option<ComparedDocument>,
+    published: Option<PublishedDiff>,
     comparison_lines: ComparisonLines,
     pending_baseline: Option<(Arc<String>, ComparisonLines)>,
     pub(super) awaiting_baseline: bool,
@@ -937,6 +1008,7 @@ impl Editor {
             section_folds: project::SectionFolds::default(),
             section_diff: None,
             compared_document: None,
+            published: None,
             comparison_lines: ComparisonLines::default(),
             pending_baseline: None,
             awaiting_baseline: false,
@@ -1816,6 +1888,25 @@ impl Editor {
         }
     }
 
+    pub(crate) fn diff_viewport(&self, area: PreviewArea, layout: Layout) -> Option<DiffViewport> {
+        self.compared_document?;
+        Some(DiffViewport {
+            area,
+            pane: self.pane,
+            focus: self.focus,
+            layout: layout.at_width(area.width),
+            combined: self.unstaged_changes.is_some(),
+        })
+    }
+
+    pub(crate) fn awaiting_geometry(&self, documents: &Documents) -> bool {
+        self.worktree.area.is_some_and(|area| area.height > 0)
+            && self.compared_document.is_some()
+            && documents
+                .line_count(self.pane.buffer_id)
+                .is_some_and(|lines| !self.can_render_comparison(lines))
+    }
+
     fn can_render_comparison(&self, lines: usize) -> bool {
         self.compared_document
             .is_some_and(|compared| compared.lines == lines)
@@ -2166,31 +2257,40 @@ impl Editor {
         documents: &mut Documents,
         loading: &str,
     ) {
-        self.worktree.area = None;
-        self.baseline_hit.area = None;
         if area.width == 0 || area.height == 0 {
+            self.clear_section_hit();
             return;
-        }
-        if let Some(HunkNavigation::AppliedStage(ref target)) = self.navigation
-            && !self.awaiting_baseline
-            && self.section_layout_ready(documents)
-        {
-            let target = target.clone();
-            self.navigation = None;
-            self.jump_to_patch_target(documents, SectionSource::Current, &target);
         }
         let mut body = area;
         if area.height >= 3 {
             body.height -= 1;
         }
+        self.published = PublishedDiff::render(
+            self.published.take(),
+            frame,
+            self.diff_viewport(body, self.layout),
+            focused,
+            self.awaiting_geometry(documents),
+            |frame| {
+                self.clear_section_hit();
+                if let Some(HunkNavigation::AppliedStage(ref target)) = self.navigation
+                    && !self.awaiting_baseline
+                    && self.section_layout_ready(documents)
+                {
+                    let target = target.clone();
+                    self.navigation = None;
+                    self.jump_to_patch_target(documents, SectionSource::Current, &target);
+                }
+                if self.layout.at_width(body.width) == Layout::Unified {
+                    self.render_unified(frame, body, focused, documents, loading);
+                } else {
+                    self.unified = None;
+                    self.reveal_split_hunk(documents, body.height.saturating_sub(1));
+                    self.render_split(frame, body, focused, documents, loading);
+                }
+            },
+        );
         let DocumentPane { buffer_id, view_id } = self.pane;
-        if self.layout.at_width(body.width) == Layout::Unified {
-            self.render_unified(frame, body, focused, documents, loading);
-        } else {
-            self.unified = None;
-            self.reveal_split_hunk(documents, body.height.saturating_sub(1));
-            self.render_split(frame, body, focused, documents, loading);
-        }
         if body.height < area.height {
             let (mode, (row, column)) = if self.focus.is_baseline() {
                 let view = self.index.view(BASELINE_VIEW);
@@ -2226,6 +2326,9 @@ impl Editor {
                 | std::mem::take(&mut self.worktree.dragging));
         }
         if self.worktree.contains(event) || self.baseline_hit.contains(event) {
+            if self.awaiting_geometry(documents) {
+                return Ok(true);
+            }
             self.cancel_hunk_navigation();
         }
         let extend = event.kind == MouseKind::Drag;

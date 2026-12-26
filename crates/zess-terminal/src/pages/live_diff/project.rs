@@ -129,28 +129,40 @@ pub(super) struct SectionFolds {
     folds: Vec<SectionFold>,
     wrapping: Option<Rc<wrap::Wrapping>>,
     default_open: bool,
+    // Only a cursor shown on a source line can anchor context across an edit.
+    visible_cursor_version: Option<u64>,
     // Navigation and closing a fold may put the caret on its marker.
     cursor_on_closed_fold: Option<(bool, usize)>,
 }
 
+struct EditCursors {
+    source: SectionSource,
+    lines: Vec<usize>,
+}
+
 impl SectionFolds {
-    pub(super) fn rebuild(
+    fn rebuild(
         &mut self,
         changes: &[AlignedChange],
         projected: &[AlignedChange],
         old_lines: usize,
         current_lines: usize,
+        edit: Option<&EditCursors>,
     ) {
         const CONTEXT: usize = 3;
         const MINIMUM_FOLD: usize = 3;
 
         self.wrapping = None;
         let previous = std::mem::take(&mut self.folds);
-        let Some(last) = changes.last() else {
+        let old_end = if let Some(last) = changes.last() {
+            old_lines.min(
+                last.lines.original.end + current_lines.saturating_sub(last.lines.modified.end),
+            )
+        } else if edit.is_none() {
             return;
+        } else {
+            old_lines.min(current_lines)
         };
-        let old_end = old_lines
-            .min(last.lines.original.end + current_lines.saturating_sub(last.lines.modified.end));
         let mut hidden_before = 0;
         let mut previous_original_end = 0;
         let mut previous_modified_end = 0;
@@ -163,7 +175,10 @@ impl SectionFolds {
         {
             let original = previous_original_end + preceding_context
                 ..next_start.saturating_sub(following_context);
-            if original.len() >= MINIMUM_FOLD {
+            let mut push_fold = |original: Range<usize>| {
+                if original.len() < MINIMUM_FOLD {
+                    return;
+                }
                 let first = previous.partition_point(|fold| fold.original.end <= original.start);
                 let overridden = previous[first..]
                     .iter()
@@ -185,7 +200,33 @@ impl SectionFolds {
                 };
                 hidden_before += fold.hidden_rows();
                 self.folds.push(fold);
+            };
+
+            // A vanished hunk can join two closed folds around the edit. Preserve
+            // the cursor's context without opening the entire unchanged interval.
+            let mut start = original.start;
+            if let Some(edit) = edit {
+                let first_line = match edit.source {
+                    SectionSource::Baseline => original.start,
+                    SectionSource::Current => previous_modified_end + preceding_context,
+                };
+                let end = first_line + original.len();
+                let first = edit
+                    .lines
+                    .partition_point(|&line| line + CONTEXT < first_line);
+                for &line in &edit.lines[first..] {
+                    let from = line.saturating_sub(CONTEXT).max(first_line);
+                    if from >= end {
+                        break;
+                    }
+                    let to = (line + CONTEXT + 1).min(end);
+                    let before = from - first_line;
+                    let after = to - first_line;
+                    push_fold(start..original.start + before);
+                    start = original.start + after;
+                }
             }
+            push_fold(start..original.end);
             if let Some(change) = changes.get(index) {
                 previous_original_end = change.lines.original.end;
                 previous_modified_end = change.lines.modified.end;
@@ -730,7 +771,35 @@ impl Editor {
                 .map_or(&self.changes, |diff| &diff.split),
             self.index.line_count(),
             document.line_count(),
+            self.visible_edit_cursors(document).as_ref(),
         );
+    }
+
+    fn visible_edit_cursors(&self, document: &TextBuffer) -> Option<EditCursors> {
+        if self.section_folds.visible_cursor_version? == document.version() {
+            return None;
+        }
+        let (source, text, view) = if self.focus.is_baseline() {
+            (SectionSource::Baseline, &self.index, BASELINE_VIEW)
+        } else {
+            (SectionSource::Current, document, self.pane.view_id)
+        };
+        let view = text.view(view);
+        let slice = text.rope().slice(..);
+        let inserting = view.text_mode() == zess_text::TextMode::Insert;
+        let lines = view
+            .selection()
+            .iter()
+            .map(|range| {
+                let cursor = if inserting {
+                    range.head
+                } else {
+                    range.cursor(slice)
+                };
+                slice.char_to_line(cursor)
+            })
+            .collect();
+        Some(EditCursors { source, lines })
     }
 
     pub(crate) fn poll_section(&mut self, documents: &Documents) -> bool {
@@ -1909,6 +1978,7 @@ impl Editor {
     }
 
     pub(crate) const fn clear_section_hit(&mut self) {
+        self.section_folds.visible_cursor_version = None;
         self.worktree.area = None;
         self.baseline_hit.area = None;
     }
@@ -2082,6 +2152,10 @@ impl Editor {
             });
             frame.cursor_shape = CursorShape::for_mode(text.view(view_id).mode());
             frame.prompt = text.pending_input(view_id);
+            if frame.cursor.is_some() && self.section_folds.cursor_on_closed_fold.is_none() {
+                self.section_folds.visible_cursor_version =
+                    self.compared_document.map(|document| document.version);
+            }
         }
         self.baseline_hit.area = Some(old_area);
         self.baseline_hit.gutter = old_gutter;

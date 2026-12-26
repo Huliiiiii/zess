@@ -1003,3 +1003,38 @@ fn unified_git_comparison_routes_removed_and_current_rows_to_their_source() {
         "intro\n+after\nontext\nlast\n"
     );
 }
+
+#[test]
+fn a_combined_diff_keeps_the_head_comparison_until_both_comparisons_include_the_edit() {
+    let (mut workbench, state, _) = open_combined_project_diff();
+    let [unstaged] = comparison_reads(&workbench).try_into().unwrap();
+    let head = "original\ncontext\nlast\n";
+    let index = "indexed\ncontext\nlast\n";
+    let live = "working\ncontext\nchanged\n";
+    publish_project_file(&mut workbench, &state, &unstaged, 7, index, live);
+    workbench.render(&state, 100, 12).unwrap();
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    publish_staged_first_line(&mut workbench, &state, &staged, head, index);
+    command(&mut workbench, &state, "git.diff.layout.unified");
+    let before = project_frame_with_deletion(&mut workbench, &state, "original");
+    mouse(&mut workbench, &state, &before, MouseKind::Press, "working");
+    command(&mut workbench, &state, "select-lines");
+    command(&mut workbench, &state, "delete");
+    assert_eq!(
+        workbench.documents.text(7).unwrap().text(),
+        "context\nchanged\n"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let frame = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(hit(&frame, "original"), hit(&before, "original"));
+        if hit(&frame, "context").1 < hit(&before, "context").1 {
+            break;
+        }
+        hit(&frame, "working");
+        assert!(std::time::Instant::now() < deadline);
+        workbench.poll_git_comparison();
+        std::thread::yield_now();
+    }
+}

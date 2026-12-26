@@ -550,3 +550,243 @@ fn staging_the_first_line_externally_preserves_the_cursor_and_vertical_column() 
     workbench.key("j", &state, 100).unwrap();
     assert_eq!(workbench.documents.position(10, 1), Some((1, 5)));
 }
+
+#[test]
+fn deleting_a_project_diff_line_keeps_the_folded_view_until_the_new_comparison_arrives() {
+    for layout in ["git.diff.layout.unified", "git.diff.layout.split"] {
+        let (mut workbench, state) = show_folded_project_diff();
+        command(&mut workbench, &state, layout);
+        let before = workbench.render(&state, 100, 12).unwrap();
+        hit(&before, "new opening");
+        let fold = assert_fold_marker(&workbench, &before);
+
+        command(&mut workbench, &state, "select-lines");
+        command(&mut workbench, &state, "delete");
+        let text = workbench.documents.text(7).unwrap();
+        assert!(text.text().starts_with("new line\n"));
+
+        let waiting = workbench.render(&state, 100, 12).unwrap();
+        assert_eq!(hit(&waiting, "old opening"), hit(&before, "old opening"));
+        assert_eq!(assert_fold_marker(&workbench, &waiting), fold);
+        assert_eq!(waiting.cursor, before.cursor);
+        mouse(
+            &mut workbench,
+            &state,
+            &waiting,
+            MouseKind::Press,
+            "context 03",
+        );
+        assert_eq!(workbench.documents.position(7, 1), Some((0, 0)));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            workbench.poll_git_comparison();
+            let frame = workbench.render(&state, 100, 12).unwrap();
+            if hit(&frame, "new line").1 == hit(&before, "new opening").1 {
+                assert_eq!(assert_fold_marker(&workbench, &frame) + 1, fold);
+                break;
+            }
+            assert_eq!(hit(&frame, "old opening"), hit(&before, "old opening"));
+            assert_eq!(assert_fold_marker(&workbench, &frame), fold);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[test]
+fn staging_on_disk_during_a_line_deletion_retains_the_visible_worktree_comparison() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let index = "old opening\ncontext\n";
+    let current = "new opening\ncontext\n";
+    publish_project_file(&mut workbench, &state, &read, 7, index, current);
+    let before = project_frame_with_deletion(&mut workbench, &state, "old opening");
+    mouse(
+        &mut workbench,
+        &state,
+        &before,
+        MouseKind::Press,
+        "new opening",
+    );
+    command(&mut workbench, &state, "select-lines");
+    command(&mut workbench, &state, "delete");
+    let generation = sidebar_generation(&workbench);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        read.0,
+        generation,
+        DiffSide::Staged,
+        &["note.txt"],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !workbench.poll_git_comparison() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let waiting = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(hit(&waiting, "old opening"), hit(&before, "old opening"));
+    assert_eq!(hit(&waiting, "new opening"), hit(&before, "new opening"));
+
+    let [staged] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(staged.2, DiffSide::Staged);
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &staged,
+        9,
+        "head opening\ncontext\n",
+        index,
+    );
+    let updated = project_frame_with_deletion(&mut workbench, &state, "head opening");
+    hit(&updated, "context");
+}
+
+fn wait_for_diff_text(
+    workbench: &mut Workbench,
+    state: &SessionSnapshot,
+    marker: &str,
+    visible: bool,
+) -> Frame {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        workbench.poll_syntax();
+        let frame = workbench.render(state, 100, 60).unwrap();
+        let found = frame.rows.iter().any(|row| {
+            row.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+                .contains(marker)
+        });
+        if found == visible {
+            return frame;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{marker} visible = {visible}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn removing_an_entire_hunk_keeps_the_edit_in_context_and_distant_changes_in_view() {
+    for (layout, last_context) in [
+        ("git.diff.layout.split", 58),
+        ("git.diff.layout.unified", 58),
+        ("git.diff.layout.split", 22),
+    ] {
+        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        let first = numbered_lines("line", 1..=20);
+        let middle = numbered_lines("line", 21..=last_context);
+        let index = format!("{first}{middle}old end");
+        let current = format!("{first}inserted\n{middle}new end");
+        publish_project_file(&mut workbench, &state, &read, 7, &index, &current);
+        command(&mut workbench, &state, layout);
+        let before = project_frame_with_deletion_at_height(&mut workbench, &state, "old end", 60);
+        mouse(
+            &mut workbench,
+            &state,
+            &before,
+            MouseKind::Press,
+            "inserted",
+        );
+        let selected = workbench.render(&state, 100, 60).unwrap();
+        assert_eq!(selected.cursor.unwrap().1, hit(&before, "inserted").1);
+        command(&mut workbench, &state, "select-lines");
+        command(&mut workbench, &state, "delete");
+        assert_eq!(
+            workbench.documents.text(7).unwrap().text(),
+            format!("{first}{middle}new end")
+        );
+
+        let frame = wait_for_diff_text(&mut workbench, &state, "inserted", false);
+        assert_eq!(hit(&frame, "line 21").1, hit(&before, "inserted").1);
+        assert_eq!(frame.cursor.unwrap().1, hit(&frame, "line 21").1);
+        hit(&frame, "line 18");
+        if last_context == 58 {
+            hit(&frame, "line 24");
+            assert_eq!(hit(&frame, "line 56").1, hit(&frame, "line 24").1 + 2);
+        }
+        hit(&frame, "old end");
+
+        command(&mut workbench, &state, "select-lines");
+        let effects = command(&mut workbench, &state, "yank-to-clipboard");
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::ClipboardWrite {primary: false, text} if text == "line 21\n"
+        )));
+    }
+}
+
+#[test]
+fn deleting_the_last_two_additions_keeps_the_context_of_each_cursor_separate() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    let first = numbered_lines("line", 1..=20);
+    let middle = numbered_lines("line", 21..=58);
+    let last = numbered_lines("line", 59..=85);
+    let index = format!("{first}{middle}{last}");
+    let current = format!("{first}added one\n{middle}added two\n{last}");
+    publish_project_file(&mut workbench, &state, &read, 7, &index, &current);
+    let before = wait_for_diff_text(&mut workbench, &state, "added two", true);
+    hit(&before, "added one");
+    command(&mut workbench, &state, "focus-right");
+    let cursors = [20, 59].map(|row| zess_text::Cursor {
+        row,
+        anchor_row: row,
+        column: 0,
+        anchor_column: 0,
+    });
+    workbench
+        .documents
+        .text_mut(7)
+        .unwrap()
+        .set_selections(1, &cursors, 0);
+
+    let selected = workbench.render(&state, 100, 60).unwrap();
+    assert_eq!(selected.cursor.unwrap().1, hit(&before, "added one").1);
+    command(&mut workbench, &state, "select-lines");
+    command(&mut workbench, &state, "delete");
+    assert_eq!(workbench.documents.text(7).unwrap().text(), index);
+
+    let frame = wait_for_diff_text(&mut workbench, &state, "added one", false);
+    assert_eq!(hit(&frame, "line 56").1, hit(&frame, "line 24").1 + 2);
+    hit(&frame, "line 21");
+    hit(&frame, "line 59");
+}
+
+#[test]
+fn jumping_to_another_file_while_a_deletion_is_pending_updates_the_visible_stage_target() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    command(&mut workbench, &state, "git.diff.layout.split");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let before = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(before.cursor, Some(hit(&before, "alpha live")));
+    hit(&before, "beta live");
+    command(&mut workbench, &state, "select-lines");
+    command(&mut workbench, &state, "delete");
+    assert_eq!(workbench.documents.text(7).unwrap().text(), "");
+    workbench.render(&state, 100, 12).unwrap();
+
+    command(&mut workbench, &state, HunkMotion::Last.id());
+    assert_eq!(project_pane(&workbench).buffer_id, 8);
+    let after = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(after.cursor, Some(hit(&after, "beta live")));
+    command(&mut workbench, &state, "git.diff.stage-hunk");
+    let staged: Vec<_> = workbench
+        .documents
+        .requests()
+        .into_iter()
+        .filter_map(|request| {
+            if let DocumentRequest::Stage { buffer_id, .. } = request {
+                Some(buffer_id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(staged, [8]);
+}

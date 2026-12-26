@@ -1169,3 +1169,39 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
         "prefix\nextra\nsep\nnew one\nbridge\nnew two\nend\ntail\n"
     );
 }
+
+#[test]
+fn a_single_file_diff_keeps_the_last_complete_view_while_a_line_is_removed() {
+    for layout in [Layout::Unified, Layout::Split] {
+        let (mut editor, mut documents) = unstaged_diff_with_matching_context();
+        editor.layout = layout;
+        let pane = editor.pane;
+        let render = |editor: &mut Editor, documents: &mut Documents| {
+            let area = PreviewArea {
+                x: 0,
+                y: 0,
+                width: 82,
+                height: 12,
+            };
+            let mut frame = Frame {
+                width: 82,
+                height: 12,
+                rows: vec![FrameRow::default(); area.height],
+                ..Frame::default()
+            };
+            editor.render(&mut frame, area, true, documents, "");
+            frame
+        };
+        let before = render(&mut editor, &mut documents);
+        documents
+            .edit(pane.buffer_id, pane.view_id, |text| {
+                text.replace_line_range(pane.view_id, 27..28, String::new())
+            })
+            .unwrap();
+        let waiting = render(&mut editor, &mut documents);
+        assert_eq!(waiting.rows[..11], before.rows[..11]);
+        assert_eq!(waiting.cursor, before.cursor);
+        assert!(editor.move_hunk(HunkMotion::First, &mut documents).is_err());
+        assert!(editor.stage_hunk(&mut documents).is_err());
+    }
+}
