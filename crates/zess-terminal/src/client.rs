@@ -154,9 +154,12 @@ impl<C: Clipboard> ClientSession<C> {
         if let (Some(active), Some(remote)) = (connection.synchronized_mut(), &self.remote) {
             self.commands
                 .synchronize_stack_documents(&mut self.workbench, active)?;
-            ui.dirty |= self
+            if self
                 .commands
-                .queue_workspace_action(&remote.state, &mut self.workbench);
+                .queue_workspace_action(&remote.state, &mut self.workbench, ui)
+            {
+                ui.dirty = true;
+            }
             self.commands.resume_page_commands(
                 &remote.server_instance,
                 active,

@@ -270,6 +270,16 @@ fn register_editor_options(engine: &mut Engine, id: usize) {
             for (name, value) in fields {
                 match name.as_str() {
                     "theme" => theme = Some(name_string(value)?),
+                    "directory-page" => {
+                        configured.directory_page = match value.as_string().map(|page| page.as_str()) {
+                            Some("files") => zess_plugin::DirectoryPage::Files,
+                            Some("git") => zess_plugin::DirectoryPage::Git,
+                            _ => return Err(SteelErr::new(
+                                ErrorKind::TypeMismatch,
+                                "directory-page must be \"files\" or \"git\"".into(),
+                            )),
+                        };
+                    }
                     "mouse" => {
                         configured.mouse = bool::from_steelval(&value).map_err(|_| {
                             SteelErr::new(ErrorKind::TypeMismatch, "mouse must be a boolean".into())

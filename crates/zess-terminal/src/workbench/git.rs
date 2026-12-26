@@ -1693,7 +1693,7 @@ impl Workbench {
         Ok(())
     }
 
-    fn open_git_sidebar(&mut self, state: &SessionSnapshot) -> Result<()> {
+    pub(crate) fn open_git_sidebar(&mut self, state: &SessionSnapshot) -> Result<()> {
         if let Some(id) = self.git.as_ref().and_then(|git| git.sidebar_layer) {
             self.reveal_stack_layer(id)?;
             self.focus_git_sidebar(true);

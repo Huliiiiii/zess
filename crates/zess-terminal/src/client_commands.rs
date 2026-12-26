@@ -345,6 +345,7 @@ impl ClientCommands {
         &mut self,
         state: &zess_protocol::SessionSnapshot,
         workbench: &mut workbench::Workbench,
+        ui: &mut ClientUiState,
     ) -> bool {
         if self.operations.values().any(|operation| {
             matches!(
@@ -358,8 +359,15 @@ impl ClientCommands {
             if self.submitted_actions.contains(&pending.id) {
                 continue;
             }
+            // Directory discovery starts at attachment, before the first workbench input.
+            let superseded = self.interaction != 0
+                && matches!(pending.kind, ClientActionKind::OpenDirectoryPage { .. });
             let action = match &pending.kind {
-                ClientActionKind::OpenPage { .. } if !workbench.workspace_available() => continue,
+                ClientActionKind::OpenDirectoryPage { .. } | ClientActionKind::OpenPage { .. }
+                    if !superseded && !workbench.workspace_available() =>
+                {
+                    continue;
+                }
                 ClientActionKind::Close { buffer_id, force } => {
                     let Some(buffer) = state.buffers.iter().find(|buffer| buffer.id == *buffer_id)
                     else {
@@ -412,29 +420,57 @@ impl ClientCommands {
                     acknowledged_change,
                 },
             );
-            return match &pending.kind {
-                ClientActionKind::OpenPage { source } => {
-                    workbench
-                        .pages
-                        .open(source.kind.as_str(), source.argument.clone());
-                    true
-                }
-                ClientActionKind::OpenFileLayer { buffer_id } => {
-                    if !workbench.open_file_layer(*buffer_id, state) {
-                        self.enqueue(
-                            CommandAction::ClosePageDocument {
-                                buffer_id: *buffer_id,
-                                force: true,
-                            },
-                            OperationCompletion::FinishFileLayer,
-                        );
-                    }
-                    true
-                }
-                _ => false,
-            };
+            if superseded {
+                return false;
+            }
+            return self.apply_workspace_action(&pending.kind, state, workbench, ui);
         }
         false
+    }
+
+    fn apply_workspace_action(
+        &mut self,
+        action: &ClientActionKind,
+        state: &zess_protocol::SessionSnapshot,
+        workbench: &mut workbench::Workbench,
+        ui: &mut ClientUiState,
+    ) -> bool {
+        match action {
+            ClientActionKind::OpenDirectoryPage { page } => {
+                match page {
+                    zess_plugin::DirectoryPage::Git => {
+                        if let Err(error) = workbench.open_git_sidebar(state) {
+                            ui.show_error(zess_error::ErrorReport::capture(&error));
+                        }
+                    }
+                    zess_plugin::DirectoryPage::Files => {
+                        workbench
+                            .pages
+                            .open("files", serde_json::json!({"path": ""}));
+                    }
+                }
+                true
+            }
+            ClientActionKind::OpenPage { source } => {
+                workbench
+                    .pages
+                    .open(source.kind.as_str(), source.argument.clone());
+                true
+            }
+            ClientActionKind::OpenFileLayer { buffer_id } => {
+                if !workbench.open_file_layer(*buffer_id, state) {
+                    self.enqueue(
+                        CommandAction::ClosePageDocument {
+                            buffer_id: *buffer_id,
+                            force: true,
+                        },
+                        OperationCompletion::FinishFileLayer,
+                    );
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn synchronize_stack_documents(

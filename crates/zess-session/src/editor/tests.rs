@@ -2,7 +2,10 @@ use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use zess_protocol::{SemanticRow, SurfaceSnapshot, ViewContent, ViewSnapshot, VisibleTextLine};
+use zess_protocol::{
+    ClientAction, ClientActionKind, SemanticRow, SurfaceSnapshot, ViewContent, ViewSnapshot,
+    VisibleTextLine,
+};
 
 use super::*;
 
@@ -837,6 +840,111 @@ fn starting_with_a_directory_requests_its_file_tree() {
     );
 }
 
+fn git_directory_session(fixture: &Fixture, paths: &[PathBuf]) -> Session {
+    let config = fixture.write(
+        "init.w",
+        "configure\n  editor\n    directory-page \"git\"\n",
+    );
+    let session = Session::new(fixture.0.clone(), paths, Some(config)).unwrap();
+    assert!(session.generation > 0, "{}", session.client_state.status);
+    session
+}
+
+#[test]
+fn git_directory_page_loads_accompanying_files() {
+    let fixture = Fixture::new();
+    git(&fixture, &["init"]);
+    let file = fixture.write("note.txt", "note");
+    let mut session = git_directory_session(&fixture, &[".".into(), file.clone()]);
+    wait_until(&mut session, |session| {
+        !session.client_state.client_actions.is_empty()
+    });
+    let snapshot = session.snapshot();
+    assert!(matches!(
+        snapshot.client_actions.as_slice(),
+        [ClientAction {
+            kind: ClientActionKind::OpenDirectoryPage {
+                page: zess_plugin::DirectoryPage::Git
+            },
+            ..
+        }]
+    ));
+    let Buffer::Text(text) = &session.buffers[&snapshot.workspace.current.unwrap()] else {
+        panic!("expected the accompanying document")
+    };
+    assert_eq!(text.path(), Some(file.as_path()));
+}
+
+#[test]
+fn git_directory_page_keeps_the_file_tree_outside_git() {
+    let fixture = Fixture::new();
+    let mut session = git_directory_session(&fixture, &[".".into()]);
+    wait_until(&mut session, |session| {
+        !session.client_state.client_actions.is_empty()
+    });
+    assert!(matches!(
+        session.snapshot().client_actions.as_slice(),
+        [ClientAction {
+            kind: ClientActionKind::OpenDirectoryPage {
+                page: zess_plugin::DirectoryPage::Files
+            },
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn git_directory_page_reports_a_broken_worktree_link() {
+    let fixture = Fixture::new();
+    fixture.write(".git", "gitdir: missing\n");
+    let mut session = git_directory_session(&fixture, &[".".into()]);
+    wait_until(&mut session, |session| {
+        !session.client_state.status.errors.is_empty()
+    });
+    assert!(session.snapshot().client_actions.is_empty());
+}
+
+#[test]
+fn directory_page_reload_only_affects_future_directory_requests() {
+    let fixture = Fixture::new();
+    git(&fixture, &["init"]);
+    let mut session = git_directory_session(&fixture, &[]);
+    assert!(session.snapshot().client_actions.is_empty());
+
+    for invalid in ["\"status\"", "#f"] {
+        fixture.write(
+            "init.w",
+            &format!("configure\n  editor\n    directory-page {invalid}\n"),
+        );
+        assert!(session.reload().is_err());
+    }
+    session.open_paths(&[".".into()]);
+    fixture.write(
+        "init.w",
+        "configure\n  editor\n    directory-page \"files\"\n",
+    );
+    session.reload().unwrap();
+    wait_until(&mut session, |session| {
+        !session.client_state.client_actions.is_empty()
+    });
+    assert!(matches!(
+        session.snapshot().client_actions.as_slice(),
+        [ClientAction {
+            kind: ClientActionKind::OpenDirectoryPage {
+                page: zess_plugin::DirectoryPage::Git
+            },
+            ..
+        }]
+    ));
+
+    session.open_paths(&[".".into()]);
+    assert!(matches!(session.snapshot().client_actions.as_slice(),
+        [ClientAction { kind: ClientActionKind::OpenDirectoryPage { page: zess_plugin::DirectoryPage::Git }, .. },
+         ClientAction { kind: ClientActionKind::OpenPage { source }, .. }]
+            if source.kind.as_str() == "files" && source.argument == json!({"path": ""})
+    ));
+}
+
 #[test]
 fn attaching_with_a_directory_requests_its_tree_and_keeps_the_open_document() {
     let fixture = Fixture::new();
@@ -844,7 +952,8 @@ fn attaching_with_a_directory_requests_its_tree_and_keeps_the_open_document() {
     fs::write(&path, "source\n").unwrap();
     let directory = fixture.0.join("folder");
     fs::create_dir(&directory).unwrap();
-    let mut session = fixture.session(std::slice::from_ref(&path));
+    git(&fixture, &["init"]);
+    let mut session = git_directory_session(&fixture, std::slice::from_ref(&path));
 
     session.open_paths(&[directory.to_string_lossy().into_owned()]);
     assert!(

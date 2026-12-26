@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn directory_page_requests_reveal_the_existing_git_sidebar_and_project_diff() {
+    let mut terminal = fixtures::Terminal::document("note");
+    let mut commands = crate::client_commands::ClientCommands::new();
+    let mut ui = crate::ClientUiState {
+        notice: None,
+        session_errors_dismissed: false,
+        dirty: false,
+    };
+    let workbench = &mut terminal.workbench;
+    let state = &mut terminal.state;
+    let document = workbench.active_pane().unwrap();
+
+    for id in [1, 2] {
+        state.client_actions.push(zess_protocol::ClientAction {
+            id,
+            kind: zess_protocol::ClientActionKind::OpenDirectoryPage {
+                page: zess_plugin::DirectoryPage::Git,
+            },
+        });
+        assert!(commands.queue_workspace_action(state, workbench, &mut ui));
+        assert!(workbench.git_sidebar_focused());
+        assert!(workbench.git_sidebar_pane(workbench.active_pane().unwrap().view_id));
+        assert!(matches!(
+            workbench.pane_surface(document.view_id),
+            PaneSurface::ProjectDiff
+        ));
+        assert_eq!(workbench.pane_rectangles(140, 20).len(), 2);
+        workbench.focus_pane(document.view_id);
+    }
+}
+
+#[test]
 fn a_pending_comparison_survives_closing_the_diff_that_requested_it() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();

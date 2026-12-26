@@ -978,6 +978,7 @@ fn editor_options_validate_types_before_replacing_settings() {
     assert_eq!(
         runtime.editor_options(),
         EditorOptions {
+            directory_page: zess_plugin::DirectoryPage::Files,
             mouse: true,
             scroll_lines: 3,
             preview_debounce: Duration::from_millis(150),
@@ -986,12 +987,13 @@ fn editor_options_validate_types_before_replacing_settings() {
     runtime
         .load(&directory.write(
             "options.w",
-            "configure\n  editor\n    mouse #f\n    scroll-lines 5\n    preview-debounce-ms 0\n",
+            "configure\n  editor\n    directory-page \"git\"\n    mouse #f\n    scroll-lines 5\n    preview-debounce-ms 0\n",
         ))
         .unwrap();
     assert_eq!(
         runtime.editor_options(),
         EditorOptions {
+            directory_page: zess_plugin::DirectoryPage::Git,
             mouse: false,
             scroll_lines: 5,
             preview_debounce: Duration::ZERO,
@@ -1044,6 +1046,7 @@ fn editor_options_validate_types_before_replacing_settings() {
         assert_eq!(
             runtime.editor_options(),
             EditorOptions {
+                directory_page: zess_plugin::DirectoryPage::Git,
                 mouse: false,
                 scroll_lines: 5,
                 preview_debounce: Duration::from_millis(275),

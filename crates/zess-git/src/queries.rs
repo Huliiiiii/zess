@@ -17,6 +17,7 @@ pub struct RepositoryLocation {
 
 /// Queries that read Git metadata or objects independently of the process runner.
 pub trait GitQueries: Send + Sync {
+    /// Finds the worktree containing the canonical workspace directory, excluding Git metadata.
     fn discover(&self, root: &Path) -> Result<Option<RepositoryLocation>>;
     fn ignore_files(&self, _directory: &Path) -> IgnoreFiles {
         IgnoreFiles::default()
@@ -171,11 +172,16 @@ impl GitQueries for NativeGitQueries {
         else {
             return Ok(None);
         };
+        let Some(worktree) = repository.workdir() else {
+            return Ok(None);
+        };
+        let worktree = self.file_system.canonicalize(worktree)?;
+        let git_dir = self.file_system.canonicalize(repository.path())?;
+        if !root.starts_with(&worktree) || root.starts_with(&git_dir) {
+            return Ok(None);
+        }
         Ok(Some(RepositoryLocation {
-            worktree: repository
-                .workdir()
-                .context("Git repository has no working directory")?
-                .to_owned(),
+            worktree,
             common_dir: repository.commondir().to_owned(),
         }))
     }

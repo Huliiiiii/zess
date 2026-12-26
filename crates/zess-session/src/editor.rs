@@ -608,6 +608,7 @@ struct ClientState {
     client_workspace: zess_protocol::ClientWorkspace,
     stack_documents: HashSet<BufferId>,
     client_actions: Vec<zess_protocol::ClientAction>,
+    directory_discovery: Option<zess_services::GitDiscoveryTask>,
     views: pages::Store,
     layout: Option<Layout>,
     focus: ViewId,
@@ -1107,6 +1108,7 @@ impl Session {
         {
             self.client_state.status = SessionStatus::from_error(&error.context("context plugin"));
         }
+        let directory_changed = self.poll_directory_page();
         let patch_changed = self.poll_git_patch();
         let git_command_changed = self.poll_git_command();
         let source_changed = self.poll_diff_source();
@@ -1153,6 +1155,7 @@ impl Session {
         std::mem::take(&mut self.client_state.resources.workspace_changed)
             || config_changed
             || geometry_changed
+            || directory_changed
             || patch_changed
             || git_command_changed
             || source_changed
@@ -1226,7 +1229,7 @@ impl Session {
             }
             _ => (None, paths),
         };
-        // Keep the tree focused after loading any accompanying files.
+        // Keep the directory page focused after loading any accompanying files.
         for path in paths.iter().chain(directory) {
             let result = (|| -> Result<()> {
                 let path = Path::new(path);
@@ -1391,18 +1394,59 @@ impl Session {
         let path = path
             .strip_prefix(&self.workspace)
             .context("directory must remain within the session workspace")?;
-        let source = zess_protocol::resource::PageSource {
-            kind: "files".into(),
-            argument: json!({"path": zess_platform::slash_separated_path(&path.to_string_lossy())}),
+        self.client_state.directory_discovery = None;
+        if path.as_os_str().is_empty()
+            && self.scripts.as_ref().is_some_and(|runtime| {
+                runtime.editor_options().directory_page == zess_plugin::DirectoryPage::Git
+            })
+        {
+            self.client_state.directory_discovery =
+                Some(self.services.borrow_mut().start_git_discovery()?);
+        } else {
+            let source = zess_protocol::resource::PageSource {
+                kind: "files".into(),
+                argument: json!({"path": zess_platform::slash_separated_path(&path.to_string_lossy())}),
+            };
+            self.request_directory_page(zess_protocol::ClientActionKind::OpenPage { source });
+        }
+        Ok(())
+    }
+
+    fn poll_directory_page(&mut self) -> bool {
+        let Some(result) = self
+            .client_state
+            .directory_discovery
+            .as_ref()
+            .and_then(zess_services::GitDiscoveryTask::poll)
+        else {
+            return false;
         };
+        self.client_state.directory_discovery = None;
+        match result {
+            Ok(in_worktree) => {
+                let page = if in_worktree {
+                    zess_plugin::DirectoryPage::Git
+                } else {
+                    zess_plugin::DirectoryPage::Files
+                };
+                self.request_directory_page(zess_protocol::ClientActionKind::OpenDirectoryPage {
+                    page,
+                });
+            }
+            Err(error) => self
+                .client_state
+                .status
+                .errors
+                .push(zess_error::ErrorReport::capture(&error)),
+        }
+        true
+    }
+
+    fn request_directory_page(&mut self, kind: zess_protocol::ClientActionKind) {
         let id = self.id();
         self.client_state
             .client_actions
-            .push(zess_protocol::ClientAction {
-                id,
-                kind: zess_protocol::ClientActionKind::OpenPage { source },
-            });
-        Ok(())
+            .push(zess_protocol::ClientAction { id, kind });
     }
 
     fn switch_buffer(&mut self, buffer: BufferId) -> Result<()> {

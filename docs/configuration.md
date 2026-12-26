@@ -35,6 +35,7 @@ configure
   editor
     theme "zed-one-dark"
     scroll-lines 5
+    directory-page "git"
   text
     wrap-indicator "↪ "
   git
@@ -44,6 +45,10 @@ configure
   statusline files
     left '(mode " " title)
 ```
+
+用 `zess .` 或 `zess DIR` 打开目录时，`directory-page` 默认为 `"files"`，显示文件树。设为 `"git"` 后，如果指定的目录是工作区根目录且位于 Git 工作树内，Zess 会打开 Git 侧栏和 Project Diff，并将焦点移到侧栏。即使仓库没有改动，也会打开这两个视图。目录不在 Git 工作树内，或指定的是当前工作区下的子目录时，Zess 仍显示该目录的文件树。
+
+这个选项使用会话的配置，重载后从下次打开目录起生效。仅指定 `--workspace`、打开文件或恢复会话时，Zess 不会根据这个选项切换页面。按 `Space e` 或执行 `:files` 仍可打开文件树。
 
 文本缓冲区默认开启软换行，并用 `↪ ` 标记续行。长行会随窗口宽度折行显示，文件内容保持不变。`wrap-indicator` 可设为其他可打印文本，空字符串 `""` 会隐藏标记但保留软换行。设置 `soft-wrap #f` 可关闭软换行。
 

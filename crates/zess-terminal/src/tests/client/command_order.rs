@@ -8,6 +8,76 @@ use zess_ui::{Display, DisplayRow};
 use super::*;
 
 #[test]
+fn a_late_directory_page_does_not_interrupt_document_edits() {
+    for page in [
+        zess_plugin::DirectoryPage::Git,
+        zess_plugin::DirectoryPage::Files,
+    ] {
+        let phase = Arc::new(Phase::default());
+        let mut discovered = document_snapshot(2);
+        let ServerMessage::Snapshot { state, .. } = &mut discovered else {
+            unreachable!()
+        };
+        state.client_actions.push(zess_protocol::ClientAction {
+            id: 42,
+            kind: zess_protocol::ClientActionKind::OpenDirectoryPage { page },
+        });
+        let stream = ScriptedStream::new(
+            phase.clone(),
+            vec![
+                (
+                    0,
+                    vec![attached(), document_snapshot(1), document_contents()],
+                ),
+                (1, vec![discovered]),
+                (5, vec![ServerMessage::Exited]),
+            ],
+            None,
+        );
+        let output = stream.output.clone();
+        let mut terminal = ScriptedTerminal {
+            phase,
+            events: VecDeque::from([
+                Some(Event::Paste("before".into())),
+                None,
+                None,
+                Some(Event::Paste("after".into())),
+                None,
+            ]),
+            wait_at: None,
+            output: Vec::new(),
+            mouse: false,
+        };
+        run_connection_with_devices(
+            ScriptedFactory(VecDeque::from([stream])),
+            &[".".into(), "note.txt".into()],
+            &mut terminal,
+            &mut UnusedClipboard,
+        )
+        .unwrap();
+        let sent = messages(&output);
+        assert!(sent.iter().any(|message| matches!(
+            message,
+            ClientMessage::Command {
+                action: CommandAction::AcknowledgeClientAction { action_id: 42 },
+                ..
+            }
+        )));
+        let display = zess_ui::AnsiText::parse(&String::from_utf8_lossy(&terminal.output));
+        assert!(
+            display.rows.iter().any(|row| {
+                row.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+                    .contains("beforeafter")
+            }),
+            "{page:?}"
+        );
+    }
+}
+
+#[test]
 fn the_manager_keeps_files_until_all_edits_finish() {
     use crate::client_commands::OperationCompletion;
 

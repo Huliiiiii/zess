@@ -41,8 +41,17 @@ pub enum OnClientExit {
     StopIfUnused,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DirectoryPage {
+    #[default]
+    Files,
+    Git,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditorOptions {
+    pub directory_page: DirectoryPage,
     pub mouse: bool,
     pub scroll_lines: usize,
     pub preview_debounce: Duration,
@@ -51,6 +60,7 @@ pub struct EditorOptions {
 impl Default for EditorOptions {
     fn default() -> Self {
         Self {
+            directory_page: DirectoryPage::default(),
             mouse: true,
             scroll_lines: 3,
             preview_debounce: DEFAULT_PREVIEW_DEBOUNCE,

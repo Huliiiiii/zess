@@ -61,6 +61,32 @@ fn decorations_are_empty_outside_a_repository_but_status_reports_the_error() {
 }
 
 #[test]
+fn discovery_only_returns_a_worktree_for_its_own_directories() {
+    use crate::{GitQueries, NativeGitQueries};
+
+    let repo = Repository::new();
+    repo.commit("source");
+    repo.git(&["clone", "--bare", ".", "bare"]);
+    repo.git(&["-C", "bare", "worktree", "add", "--detach", "checkout"]);
+    fs::create_dir(repo.0.join("src")).unwrap();
+    let queries = NativeGitQueries::new(std::sync::Arc::new(zess_platform::NativeFileSystem));
+    for (path, inside) in [
+        ("src", true),
+        (".git", false),
+        (".git/objects", false),
+        ("bare", false),
+        ("bare/checkout", true),
+    ] {
+        let directory = repo.0.join(path).canonicalize().unwrap();
+        assert_eq!(
+            queries.discover(&directory).unwrap().is_some(),
+            inside,
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn decorations_report_corrupt_repository_metadata() {
     let repo = Repository::new();
     fs::write(repo.0.join(".git/config"), "[invalid\n").unwrap();

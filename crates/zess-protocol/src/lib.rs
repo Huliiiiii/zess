@@ -20,7 +20,7 @@ pub use connection_error::{ConnectionError, Retriable};
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 26;
+pub const PROTOCOL_VERSION: u32 = 27;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -321,6 +321,7 @@ pub struct ClientAction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientActionKind {
+    OpenDirectoryPage { page: zess_plugin::DirectoryPage },
     OpenPage { source: resource::PageSource },
     OpenFileLayer { buffer_id: u64 },
     Open { buffer_id: u64 },
@@ -344,7 +345,8 @@ impl ClientWorkspace {
                     self.current = None;
                 }
             }
-            ClientActionKind::OpenPage { .. }
+            ClientActionKind::OpenDirectoryPage { .. }
+            | ClientActionKind::OpenPage { .. }
             | ClientActionKind::OpenFileLayer { .. }
             | ClientActionKind::Close { .. } => {}
         }

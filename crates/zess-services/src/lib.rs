@@ -70,6 +70,26 @@ impl Drop for QueryTask {
     }
 }
 
+pub struct GitDiscoveryTask(Job<Result<bool>>);
+
+impl GitDiscoveryTask {
+    pub fn poll(&self) -> Option<Result<bool>> {
+        match self.0.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err(anyhow::anyhow!("Git repository discovery stopped")))
+            }
+        }
+    }
+}
+
+impl Drop for GitDiscoveryTask {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub struct NativeServices {
     workspace: Workspace,
     git_worktree: Option<Arc<zess_git::GitWorktreeSnapshot>>,
@@ -155,6 +175,21 @@ impl NativeServices {
 
     pub fn process_runner(&self) -> Arc<dyn ProcessRunner> {
         self.workspace.processes.clone()
+    }
+
+    pub fn start_git_discovery(&mut self) -> Result<GitDiscoveryTask> {
+        if self.scheduler.is_none() {
+            self.scheduler = Some(JobScheduler::new(&self.workspace)?);
+        }
+        let task = self
+            .scheduler
+            .as_ref()
+            .unwrap()
+            .start_task(|workspace, _| {
+                Ok(workspace.git_queries.discover(&workspace.root)?.is_some())
+            })?
+            .context("background workers are busy")?;
+        Ok(GitDiscoveryTask(task))
     }
 
     pub fn git_styles(&self) -> HashMap<String, zess_ui::TextStyle> {
