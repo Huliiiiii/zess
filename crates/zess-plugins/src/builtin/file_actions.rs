@@ -38,7 +38,12 @@ pub(super) fn register(registry: &mut dyn PluginRegistrar, kind: &str) {
         ("yank-content", "Yank file contents", "f"),
         ("yank-diff", "Yank file diffs", "d"),
     ] {
-        super::browser::bind_event(registry, kind, event, description, &["y", key]);
+        let command = super::browser::register_buffer_command(registry, kind, event, description);
+        for mode in ["normal", "select"] {
+            for prefix in ["y", "C-y"] {
+                registry.binding(kind, mode, &[prefix, key], &command);
+            }
+        }
     }
 }
 

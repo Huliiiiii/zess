@@ -12,6 +12,26 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     "\"                    Choose the register for the next command"
   ],
   [
+    "C-y a, y a",
+    "C-y a, y a           Yank absolute paths"
+  ],
+  [
+    "C-y d, y d",
+    "C-y d, y d           Yank file diffs"
+  ],
+  [
+    "C-y f, y f",
+    "C-y f, y f           Yank file contents"
+  ],
+  [
+    "C-y n, y n",
+    "C-y n, y n           Yank file names"
+  ],
+  [
+    "C-y p, y p",
+    "C-y p, y p           Yank relative paths"
+  ],
+  [
     "Enter",
     "Enter                Open selected file"
   ],
@@ -70,26 +90,6 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
   [
     "u",
     "u                    Undo pending operations"
-  ],
-  [
-    "y a",
-    "y a                  Yank absolute paths"
-  ],
-  [
-    "y d",
-    "y d                  Yank file diffs"
-  ],
-  [
-    "y f",
-    "y f                  Yank file contents"
-  ],
-  [
-    "y n",
-    "y n                  Yank file names"
-  ],
-  [
-    "y p",
-    "y p                  Yank relative paths"
   ],
   [
     "",

@@ -14,8 +14,8 @@ fn select(session: &mut Session, id: &str) {
     settle(session);
 }
 
-fn yank(session: &mut Session, key: &str) -> Vec<String> {
-    session.input("y");
+fn yank(session: &mut Session, prefix: &str, key: &str) -> Vec<String> {
+    session.input(prefix);
     session.input(key);
     settle(session);
     let mut clipboard = Vec::new();
@@ -128,7 +128,9 @@ fn file_actions_follow_the_selected_worktree_or_commit() {
                 .to_owned(),
             ),
         ] {
-            assert_eq!(yank(&mut session, key), [expected]);
+            for prefix in ["y", "C-y"] {
+                assert_eq!(yank(&mut session, prefix, key), [expected.as_str()]);
+            }
         }
         let expected = if historical {
             git(
@@ -156,7 +158,9 @@ fn file_actions_follow_the_selected_worktree_or_commit() {
                 ],
             )
         };
-        assert_eq!(yank(&mut session, "d"), [format!("{expected}\n")]);
+        for prefix in ["y", "C-y"] {
+            assert_eq!(yank(&mut session, prefix, "d"), [format!("{expected}\n")]);
+        }
     }
 }
 
@@ -180,7 +184,7 @@ fn file_actions_honor_the_configured_register_and_explicit_override() {
                 },
             )
             .unwrap();
-        assert_eq!(yank(&mut session, "p"), [] as [std::string::String; 0]);
+        assert_eq!(yank(&mut session, "y", "p"), [] as [std::string::String; 0]);
         let mut primary = Vec::new();
         session.flush_primary_clipboard_writes(|text| {
             primary.push(text);
@@ -189,7 +193,7 @@ fn file_actions_honor_the_configured_register_and_explicit_override() {
         assert_eq!(primary, ["note.txt"]);
         session.input("\"");
         session.input("+");
-        assert_eq!(yank(&mut session, "p"), ["note.txt"]);
+        assert_eq!(yank(&mut session, "C-y", "p"), ["note.txt"]);
     }
 }
 

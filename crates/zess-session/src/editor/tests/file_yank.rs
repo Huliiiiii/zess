@@ -291,9 +291,8 @@ fn content_yanks_copy_all_selected_files_to_the_system_clipboard() {
         selected: vec!["b.txt".into(), "a.txt".into()],
         anchor: Some("a.txt".into()),
     };
-    session
-        .execute_command("files.yank-content", &json!({}))
-        .unwrap();
+    session.input("C-y");
+    session.input("f");
     settle(&mut session);
     let mut clipboard = Vec::new();
     session.flush_clipboard_writes(|text| {

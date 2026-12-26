@@ -125,24 +125,23 @@ fn file_yank_bindings_are_exported_in_both_modes() {
         ..Default::default()
     };
     for mode in ["normal", "select"] {
-        let bindings =
-            keymap.effective_bindings_ids(context.scopes, keymap.identities().intern_mode(mode));
-        let entries = zess_plugin::command_menu::binding_entries(
-            &catalog.commands,
-            bindings,
-            context,
-            &["y".into()],
-        );
-        for description in [
-            "Yank relative paths",
-            "Yank absolute paths",
-            "Yank file names",
-            "Yank file contents",
-            "Yank file diffs",
-        ] {
-            assert!(
-                entries.iter().any(|(_, label)| label == description),
-                "{mode}: {description}"
+        let mode = keymap.identities().intern_mode(mode);
+        for prefix in ["y", "C-y"] {
+            let entries = zess_plugin::command_menu::binding_entries(
+                &catalog.commands,
+                keymap.effective_bindings_ids(context.scopes, mode),
+                context,
+                &[prefix.into()],
+            );
+            assert_eq!(
+                entries,
+                [
+                    ("a".into(), "Yank absolute paths".into()),
+                    ("d".into(), "Yank file diffs".into()),
+                    ("f".into(), "Yank file contents".into()),
+                    ("n".into(), "Yank file names".into()),
+                    ("p".into(), "Yank relative paths".into()),
+                ]
             );
         }
     }
@@ -802,6 +801,7 @@ configure
   keys files normal
     "r" #f
     "b" "files.rename"
+    ("C-y" "n") #f
 "#,
     )
     .unwrap();
@@ -822,6 +822,10 @@ configure
         "b                    Rename selection"
     );
     assert!(!rows.iter().any(|row| ["r", "z"].contains(&row.id.as_str())));
+    assert_eq!(
+        rows.iter().find(|row| row.id == "y n").unwrap().text,
+        "y n                  Yank file names"
+    );
 }
 
 #[test]
