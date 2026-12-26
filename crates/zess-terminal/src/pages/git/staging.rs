@@ -74,20 +74,12 @@ fn file_status(status: WorktreeEntryStatus, side: DiffSide) -> WorktreeEntryStat
     }
 }
 
-fn selected(entry: &GitEntry, selection: &ItemSelection, sidebar: bool) -> bool {
-    let ids = if selection.selected.is_empty() {
-        selection.primary.as_slice()
-    } else {
-        &selection.selected
-    };
-    ids.iter().any(|id| match ItemPath::parse(id) {
-        Some(ItemPath::File(path)) => entry.path == path,
-        Some(ItemPath::Directory(path)) if !sidebar => entry
-            .path
-            .strip_prefix(path)
-            .is_some_and(|suffix| suffix.starts_with('/')),
-        _ => false,
-    })
+fn selected(path: &str, selection: &ItemSelection, files_only: bool) -> bool {
+    selection
+        .selected_or_primary()
+        .iter()
+        .filter_map(|id| ItemPath::parse(id))
+        .any(|item| (!files_only || matches!(item, ItemPath::File(_))) && item.contains_file(path))
 }
 
 impl GitWorktree {
@@ -158,13 +150,16 @@ impl GitWorktree {
             "discard" => FileMutation::Discard,
             _ => return Ok(false),
         };
+        let files_only = sidebar
+            && !(operation == FileMutation::Stage
+                && ItemPath::sidebar_stage_directory(&input.selection).is_some());
         let Some(snapshot) = &self.snapshot else {
             return Ok(false);
         };
         let entries = snapshot
             .entries
             .iter()
-            .filter(|entry| selected(entry, &input.selection, sidebar));
+            .filter(|entry| selected(&entry.path, &input.selection, files_only));
         ensure!(
             !entries
                 .clone()
@@ -285,6 +280,27 @@ impl Pages {
             return None;
         }
         page.previews.covers_patch_changes(patch)
+    }
+
+    pub(crate) fn git_sidebar_directory_has_changes(&self) -> bool {
+        let Some(directory) = self
+            .stack
+            .last()
+            .and_then(|page| ItemPath::sidebar_stage_directory(&page.position.selection))
+        else {
+            return false;
+        };
+        let worktree = self.transport.git_worktree.borrow();
+        let Some(snapshot) = &worktree.snapshot else {
+            return false;
+        };
+        !worktree
+            .pending
+            .keys()
+            .any(|path| directory.contains_file(path))
+            && snapshot.entries.iter().any(|entry| {
+                entry.has_changes(DiffSide::Unstaged) && directory.contains_file(&entry.path)
+            })
     }
 
     pub(crate) fn begin_git_command(

@@ -632,11 +632,7 @@ impl Pages {
             return false;
         };
         let selection = &page.position.selection;
-        let ids = if selection.selected.is_empty() {
-            selection.primary.as_slice()
-        } else {
-            &selection.selected
-        };
+        let ids = selection.selected_or_primary();
         let mut paths = ids.iter().filter_map(|id| id.strip_prefix("file:"));
         !paths
             .clone()

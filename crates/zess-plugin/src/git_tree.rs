@@ -7,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use zess_filter::Query;
 
-use crate::PathFilter;
+use crate::{ItemSelection, PathFilter};
 use zess_git::{
     CommitFile, DiffSide, DiffTarget, GitEntry, GitPath, LineStats, WorktreeEntryStatus,
 };
@@ -125,6 +125,23 @@ impl<'a> ItemPath<'a> {
             || id.strip_prefix(DIRECTORY_ID_PREFIX).map(Self::Directory),
             |path| Some(Self::File(path)),
         )
+    }
+
+    // A range can cross a directory row without selecting all its children.
+    pub fn sidebar_stage_directory(selection: &'a ItemSelection) -> Option<Self> {
+        let [id] = selection.selected_or_primary() else {
+            return None;
+        };
+        Self::parse(id).filter(|item| matches!(item, Self::Directory(_)))
+    }
+
+    pub fn contains_file(&self, file: &str) -> bool {
+        match self {
+            Self::File(path) => file == *path,
+            Self::Directory(path) => file
+                .strip_prefix(*path)
+                .is_some_and(|suffix| suffix.starts_with('/')),
+        }
     }
 
     fn id(&self) -> String {

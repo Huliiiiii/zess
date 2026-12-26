@@ -240,6 +240,7 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
         (&["global", "data", "multi-buffer", "git-sidebar"][..], None),
         (sidebar_scopes, None),
         (sidebar_scopes, Some("git-sidebar-unstaged")),
+        (sidebar_scopes, Some("git-sidebar-discard")),
         (sidebar_scopes, Some("git-sidebar-staged")),
         (diff_scopes, None),
         (diff_scopes, Some("git-hunk-unstaged")),
@@ -277,7 +278,7 @@ fn git_command_candidates_follow_the_focused_sidebar_or_diff() {
             ),
             (
                 "git.sidebar.discard",
-                operation == Some("git-sidebar-unstaged"),
+                operation == Some("git-sidebar-discard"),
             ),
             ("git.diff.layout.toggle", layout),
             ("git.diff.layout.split", layout),
@@ -452,12 +453,11 @@ fn staging_keys_follow_the_focused_git_scope() {
             ),
             (
                 "git-sidebar-unstaged",
-                [
-                    Some("git.sidebar.stage"),
-                    None,
-                    Some("git.sidebar.discard"),
-                    None,
-                ],
+                [Some("git.sidebar.stage"), None, None, None],
+            ),
+            (
+                "git-sidebar-discard",
+                [None, None, Some("git.sidebar.discard"), None],
             ),
             (
                 "git-sidebar-staged",

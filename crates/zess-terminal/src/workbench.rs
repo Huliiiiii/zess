@@ -556,13 +556,20 @@ impl Workbench {
             .as_ref()
             .filter(|_| scopes.contains(&scope_id("git-sidebar")))
         {
-            for (side, scope) in [
-                (DiffSide::Unstaged, "git-sidebar-unstaged"),
-                (DiffSide::Staged, "git-sidebar-staged"),
-            ] {
-                if git.pages.git_sidebar_selection_has_changes(side) {
-                    scopes.push(scope_id(scope));
-                }
+            let unstaged_files = git
+                .pages
+                .git_sidebar_selection_has_changes(DiffSide::Unstaged);
+            if unstaged_files || git.pages.git_sidebar_directory_has_changes() {
+                scopes.push(scope_id("git-sidebar-unstaged"));
+            }
+            if unstaged_files {
+                scopes.push(scope_id("git-sidebar-discard"));
+            }
+            if git
+                .pages
+                .git_sidebar_selection_has_changes(DiffSide::Staged)
+            {
+                scopes.push(scope_id("git-sidebar-staged"));
             }
             return;
         }

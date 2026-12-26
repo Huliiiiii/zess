@@ -17,6 +17,14 @@ pub struct ItemSelection {
 }
 
 impl ItemSelection {
+    pub fn selected_or_primary(&self) -> &[String] {
+        if self.selected.is_empty() {
+            self.primary.as_slice()
+        } else {
+            &self.selected
+        }
+    }
+
     pub fn reconcile(&mut self, rows: &[zess_ui::DisplayRow]) {
         let visible = rows
             .iter()

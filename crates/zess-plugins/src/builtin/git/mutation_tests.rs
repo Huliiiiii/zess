@@ -244,6 +244,32 @@ fn commit_files_with_non_utf8_paths_keep_other_files_and_counts() {
 }
 
 #[test]
+fn a_sidebar_range_crossing_a_directory_only_stages_the_selected_files() {
+    let workspace = Workspace::new();
+    for path in ["a", "b"] {
+        fs::create_dir(workspace.0.join(path)).unwrap();
+    }
+    for path in ["a/x", "b/y", "b/z"] {
+        fs::write(workspace.0.join(path), path).unwrap();
+    }
+    let mut git = workspace.plugin();
+    git.page = Page::Sidebar;
+    let mut input = initialize(&mut git);
+    input.selection = zess_plugin::ItemSelection {
+        anchor: Some("file:a/x".into()),
+        primary: Some("file:b/y".into()),
+        selected: vec!["file:a/x".into(), "directory:b".into(), "file:b/y".into()],
+    };
+    input.event = "stage".into();
+    git.update(&input).unwrap();
+    ready(&mut git, &mut input);
+    assert_eq!(
+        workspace.git(&["diff", "--cached", "--name-only"]),
+        "a/x\nb/y\n"
+    );
+}
+
+#[test]
 fn directory_operations_include_changes_hidden_by_the_filter() {
     let workspace = Workspace::new();
     fs::create_dir(workspace.0.join("dir")).unwrap();
@@ -1014,12 +1040,19 @@ impl Drop for QueryWorkerGate {
 
 #[test]
 fn staging_a_directory_waiting_for_status_stages_only_the_files_in_the_original_selection() {
+    for page in [Page::Changes, Page::Sidebar] {
+        stage_directory_during_refresh(page);
+    }
+}
+
+fn stage_directory_during_refresh(page: Page) {
     let workspace = Workspace::new();
     fs::create_dir(workspace.0.join("dir")).unwrap();
     for path in ["a", "dir/selected", "other"] {
         fs::write(workspace.0.join(path), path).unwrap();
     }
     let mut git = workspace.plugin();
+    git.page = page;
     let mut input = initialize(&mut git);
     let gate = QueryWorkerGate::occupy(&git.services);
     input.event = "refresh".into();

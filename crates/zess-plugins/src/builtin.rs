@@ -322,7 +322,7 @@ impl BuiltinPlugins {
         for (event, description, scope) in [
             ("stage", "Stage files", "git-sidebar-unstaged"),
             ("unstage", "Unstage files", "git-sidebar-staged"),
-            ("discard", "Discard file changes", "git-sidebar-unstaged"),
+            ("discard", "Discard file changes", "git-sidebar-discard"),
         ] {
             let command = format!("git.sidebar.{event}");
             registry.scoped_buffer_command(
@@ -648,7 +648,12 @@ impl BuiltinPlugins {
             (
                 "git-sidebar-unstaged",
                 "Unstaged files",
-                &[("a", "git.sidebar.stage"), ("r", "git.sidebar.discard")][..],
+                &[("a", "git.sidebar.stage")][..],
+            ),
+            (
+                "git-sidebar-discard",
+                "Discard file changes",
+                &[("r", "git.sidebar.discard")],
             ),
             (
                 "git-sidebar-staged",

@@ -18,13 +18,8 @@ use super::{
 };
 
 fn selected_paths(selection: &ItemSelection, files_only: bool) -> Result<Vec<SelectedPath>> {
-    let ids = if selection.selected.is_empty() {
-        selection.primary.as_slice()
-    } else {
-        selection.selected.as_slice()
-    };
     let mut paths = Vec::new();
-    for id in ids {
+    for id in selection.selected_or_primary() {
         let (path, directory) = match ItemPath::parse(id) {
             Some(ItemPath::File(path)) => (path, false),
             Some(ItemPath::Directory(_)) if files_only => continue,
@@ -43,14 +38,12 @@ fn selected_paths(selection: &ItemSelection, files_only: bool) -> Result<Vec<Sel
 }
 
 fn entry_matches_path(entry: &GitEntry, path: &SelectedPath) -> bool {
-    if path.directory {
-        entry
-            .path
-            .strip_prefix(&path.path)
-            .is_some_and(|suffix| suffix.starts_with('/'))
+    let item = if path.directory {
+        ItemPath::Directory(&path.path)
     } else {
-        entry.path == path.path
-    }
+        ItemPath::File(&path.path)
+    };
+    item.contains_file(&entry.path)
 }
 
 fn ensure_paths_available(paths: &[SelectedPath], entries: &[GitEntry]) -> Result<()> {
@@ -310,7 +303,10 @@ impl MutationAction {
             matches!(model.result, LoadResult::Ready | LoadResult::Partial),
             "Cannot change files while Git status is unavailable"
         );
-        let paths = selected_paths(&input.selection, page == Page::Sidebar)?;
+        let files_only = page == Page::Sidebar
+            && !(matches!(self, Self::Files(FileMutation::Stage))
+                && ItemPath::sidebar_stage_directory(&input.selection).is_some());
+        let paths = selected_paths(&input.selection, files_only)?;
         ensure_paths_available(&paths, model.entries())?;
         let operation = match self {
             Self::Files(operation) => operation,

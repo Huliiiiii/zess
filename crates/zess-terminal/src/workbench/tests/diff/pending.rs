@@ -111,6 +111,57 @@ fn an_edit_conflict_releases_the_queued_document_stage() {
 }
 
 #[test]
+fn staging_a_collapsed_directory_predicts_only_its_files() {
+    let (mut workbench, state) = open_project_diff_for(&["dir/a", "dir/nested/b", "dir2/c", "z"]);
+    let mut registry = Registry::<()>::default();
+    registry.buffer_command("git.sidebar.stage", "Stage", "git-sidebar", "stage");
+    registry.binding(
+        "git-sidebar-unstaged",
+        "normal",
+        &["space", "g", "a"],
+        "git.sidebar.stage",
+    );
+    workbench.set_catalog(registry.binding_catalog());
+    let pages = &mut workbench.git.as_mut().unwrap().pages;
+    pages.select_git_sidebar_item("directory:dir");
+    assert!(pages.git_tree_command("git.sidebar.left"));
+    assert!(!pages.git_sidebar_selection_has_changes(DiffSide::Unstaged));
+
+    for key in ["space", "g"] {
+        workbench.key(key, &state, 100).unwrap();
+    }
+    let effects = workbench.key("a", &state, 100).unwrap();
+    let [Effect::Command(action)] = effects.as_slice() else {
+        panic!("the directory stage binding should submit one command");
+    };
+    workbench.begin_git_command(RequestId(1), action).unwrap();
+    for path in ["dir/a", "dir/nested/b"] {
+        assert_eq!(
+            workbench.pages.pending_git_file_side(path),
+            Some(DiffSide::Staged)
+        );
+    }
+    assert!(!workbench.pages.git_path_pending("dir2/c"));
+    let pages = &workbench.git.as_ref().unwrap().pages;
+    assert_eq!(pages.primary_item(), Some("directory:dir"));
+    assert!(!pages.git_sidebar_directory_has_changes());
+}
+
+#[test]
+fn staging_across_a_directory_row_stops_at_the_last_selected_file() {
+    let (mut workbench, state) = open_project_diff_for(&["a/x", "b/y", "b/z"]);
+    register_file_commands(&mut workbench);
+    for _ in 0..2 {
+        command(&mut workbench, &state, "data.extend-lines");
+    }
+    let action = file_command(&workbench, "git.sidebar.stage");
+    workbench.begin_git_command(RequestId(1), &action).unwrap();
+    assert!(workbench.pages.git_path_pending("a/x"));
+    assert!(workbench.pages.git_path_pending("b/y"));
+    assert!(!workbench.pages.git_path_pending("b/z"));
+}
+
+#[test]
 fn whole_file_staging_keeps_its_markers_until_the_inventory_catches_up() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let [read] = comparison_reads(&workbench).try_into().unwrap();
