@@ -142,6 +142,18 @@ impl RegisterSelection {
     }
 }
 
+#[derive(Default)]
+enum ItemGesture {
+    #[default]
+    Idle,
+    Selecting,
+    DirectoryPress {
+        id: String,
+        column: u16,
+        row: u16,
+    },
+}
+
 struct Page {
     position: PagePosition<ModeId>,
     transport: Rc<PageTransport>,
@@ -167,7 +179,7 @@ struct Page {
     document_scoped: bool,
     jump: Option<zess_ui::ItemJump>,
     register: RegisterSelection,
-    dragging: bool,
+    gesture: ItemGesture,
 }
 
 impl Page {
@@ -223,7 +235,7 @@ impl Page {
             document_scoped: true,
             jump: None,
             register: RegisterSelection::default(),
-            dragging: false,
+            gesture: ItemGesture::Idle,
         }
     }
 
@@ -363,6 +375,28 @@ impl Page {
 
     fn choose(&mut self, row: usize, extend: bool, height: usize) -> bool {
         self.items(height).choose(row, extend)
+    }
+
+    fn press_item(&mut self, event: &MouseEvent) -> PageMouseHit {
+        if self.position.mode == ModeId::NORMAL
+            && let Some(id) = self.selected_git_directory()
+        {
+            self.gesture = ItemGesture::DirectoryPress {
+                id: id.to_owned(),
+                column: event.column,
+                row: event.row,
+            };
+        } else if event.kind == MouseKind::DoubleClick
+            && let Some(name) = self
+                .options
+                .get("double-click-command")
+                .and_then(Value::as_str)
+        {
+            return PageMouseHit::Command(name.into());
+        } else {
+            self.gesture = ItemGesture::Selecting;
+        }
+        PageMouseHit::Handled
     }
 
     fn items(&mut self, height: usize) -> crate::items::Items<'_> {
@@ -817,7 +851,7 @@ impl Pages {
             } else {
                 page.previews.leave();
             }
-            page.dragging = false;
+            page.gesture = ItemGesture::Idle;
             page.jump = None;
             let register_cleared = page.register.cancel();
             if page.previews.focused_slot() != before.as_deref() {
@@ -2254,14 +2288,20 @@ impl Pages {
         let height = item_rows.len();
         let register_cleared = if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {
             page.jump = None;
+            page.gesture = ItemGesture::Idle;
             page.register.cancel()
         } else {
             false
         };
+        if event.kind == MouseKind::Drag
+            && matches!(page.gesture, ItemGesture::DirectoryPress { .. })
+        {
+            page.gesture = ItemGesture::Selecting;
+        }
         let previous_focus = page.previews.focused_slot().map(str::to_owned);
         if page.previews.mouse(event, scroll_lines) {
             if event.kind != MouseKind::Drag {
-                page.dragging = false;
+                page.gesture = ItemGesture::Idle;
             }
             let focus_changed = page.previews.focused_slot() != previous_focus.as_deref();
             if register_cleared {
@@ -2275,13 +2315,13 @@ impl Pages {
         let mut hit = PageMouseHit::Handled;
         match event.kind {
             MouseKind::ScrollDown | MouseKind::ScrollUp => {
-                page.dragging = false;
+                page.gesture = ItemGesture::Idle;
                 page.position.scroll =
                     page.scroll_items(page.position.scroll, height, event.kind, scroll_lines);
             }
             MouseKind::Press | MouseKind::DoubleClick | MouseKind::Drag => {
                 let extend = event.kind == MouseKind::Drag;
-                if extend && !page.dragging {
+                if extend && matches!(page.gesture, ItemGesture::Idle) {
                     return Some(hit);
                 }
                 page.previews.leave();
@@ -2294,16 +2334,9 @@ impl Pages {
                     false
                 };
                 if chosen {
-                    page.dragging = true;
                     page.jump = None;
-                    if matches!(event.kind, MouseKind::DoubleClick)
-                        && let Some(name) = page
-                            .options
-                            .get("double-click-command")
-                            .and_then(Value::as_str)
-                    {
-                        page.dragging = false;
-                        hit = PageMouseHit::Command(name.into());
+                    if !extend {
+                        hit = page.press_item(event);
                     }
                     self.update(ResourceEvent::Select {
                         navigation: ItemNavigation::Jump,
@@ -2315,7 +2348,15 @@ impl Pages {
                     self.focus_changed();
                 }
             }
-            MouseKind::Release => page.dragging = false,
+            MouseKind::Release => {
+                if let ItemGesture::DirectoryPress { id, column, row } =
+                    std::mem::take(&mut page.gesture)
+                    && (event.column, event.row) == (column, row)
+                    && page.selected_git_directory() == Some(&id)
+                {
+                    hit = page.click_git_directory(&id, self.height);
+                }
+            }
         }
         Some(hit)
     }

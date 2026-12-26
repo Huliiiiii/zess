@@ -18,7 +18,7 @@ use zess_protocol::{CommandAction, CommandTarget};
 use zess_ui::DisplayRow;
 
 use super::{
-    Page, PageRows, Pages, PendingFileEdit,
+    ItemGesture, Page, PageRows, Pages, PendingFileEdit,
     cache::{self, Cache},
     filter::filter_query,
 };
@@ -385,7 +385,7 @@ impl Page {
             }));
             self.display.loading = true;
             self.jump = None;
-            self.dragging = false;
+            self.gesture = ItemGesture::Idle;
         }
         let PageRows::Plugin(FileRows::Verifying(pending)) = &mut self.rows else {
             unreachable!()

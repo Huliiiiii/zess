@@ -454,11 +454,10 @@ impl<H> Registry<H> {
                 ));
             }
         }
-        if options
-            .get("double-click-command")
-            .is_some_and(|command| !command.is_string())
-        {
-            return Err(anyhow!("double-click-command must be a string"));
+        for key in ["double-click-command", "git-directory-click-command"] {
+            if options.get(key).is_some_and(|command| !command.is_string()) {
+                return Err(anyhow!("{key} must be a string"));
+            }
         }
         if let Some(register) = options.get("default-yank-register") {
             let register = register

@@ -14,6 +14,10 @@ pub(super) fn navigate(
     let event = match event {
         Event::Left => TreeNavigation::Left,
         Event::Right => TreeNavigation::Right,
+        Event::Toggle => {
+            tree.toggle_directory(primary?);
+            return None;
+        }
         _ => return None,
     };
     let target = tree.navigate(event, primary)?;

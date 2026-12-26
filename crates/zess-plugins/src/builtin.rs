@@ -244,6 +244,15 @@ impl BuiltinPlugins {
                 defaults.insert("stats-alignment".into(), serde_json::json!("all"));
                 defaults.insert("default-yank-register".into(), serde_json::json!("+"));
             }
+            if kind == "git-commit-files" {
+                let command = browser::register_buffer_command(
+                    registry,
+                    kind,
+                    "toggle",
+                    "Expand or collapse a directory",
+                );
+                defaults.insert("git-directory-click-command".into(), command.into());
+            }
             registry.view_defaults(kind, defaults);
         }
         for (scope, label) in [

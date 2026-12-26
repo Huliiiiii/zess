@@ -119,6 +119,43 @@ fn wide_file_labels_do_not_expand_the_git_sidebar_beyond_a_quarter_of_the_availa
 }
 
 #[test]
+fn clicking_a_git_directory_toggles_its_children_but_dragging_selects_rows() {
+    let state = SessionSnapshot::default();
+    let mut workbench = Workbench::default();
+    let (subscription, generation) = open_git_sidebar(&mut workbench, &state);
+    publish_sidebar(
+        &mut workbench,
+        &state,
+        subscription,
+        generation,
+        DiffSide::Unstaged,
+        &["src/main.rs", "root.rs"],
+    );
+    let frame = workbench.render(&state, 120, 12).unwrap();
+    for kind in [MouseKind::Press, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "src");
+    }
+    let frame = workbench.render(&state, 120, 12).unwrap();
+    assert_eq!(hit(&frame, "root.rs").1, hit(&frame, "▸ src").1 + 1);
+    assert!(workbench.git_sidebar_focused());
+
+    for kind in [MouseKind::DoubleClick, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "▸ src");
+    }
+    let frame = workbench.render(&state, 120, 12).unwrap();
+    assert_eq!(hit(&frame, "main.rs").1, hit(&frame, "▾ src").1 + 1);
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "src");
+    for kind in [MouseKind::Drag, MouseKind::Release] {
+        mouse(&mut workbench, &state, &frame, kind, "main.rs");
+    }
+    let pages = &workbench.git.as_ref().unwrap().pages;
+    assert_eq!(
+        pages.git_sidebar_position().unwrap().selection.selected,
+        ["directory:src", "file:src/main.rs"]
+    );
+}
+
+#[test]
 fn git_sidebar_keeps_directory_and_file_colors_across_selection_and_filter_matches() {
     let mut state = SessionSnapshot::default();
     let panel = Some(StyleColor::Indexed(17));

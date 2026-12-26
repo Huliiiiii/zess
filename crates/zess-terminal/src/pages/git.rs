@@ -340,6 +340,31 @@ impl Page {
         matches!(self.rows, PageRows::Git(_))
     }
 
+    pub(super) fn selected_git_directory(&self) -> Option<&str> {
+        if !self.has_local_git_files() && self.options.get("git-directory-click-command").is_none()
+        {
+            return None;
+        }
+        let primary = self.position.selection.primary.as_deref()?;
+        matches!(ItemPath::parse(primary), Some(ItemPath::Directory(_))).then_some(primary)
+    }
+
+    pub(super) fn click_git_directory(&mut self, id: &str, height: u16) -> PageMouseHit {
+        if let Some(command) = self
+            .options
+            .get("git-directory-click-command")
+            .and_then(Value::as_str)
+        {
+            return PageMouseHit::Command(command.into());
+        }
+        let anchors = self.item_anchors();
+        if let PageRows::Git(files) = &mut self.rows {
+            files.tree.toggle_directory(id);
+            self.set_git_file_rows(anchors, height);
+        }
+        PageMouseHit::Handled
+    }
+
     pub(super) const fn local_git_filter(&self) -> Option<&PathFilter> {
         match &self.rows {
             PageRows::Git(files) => Some(&files.filter),

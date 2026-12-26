@@ -466,6 +466,22 @@ impl GitTree {
         }
     }
 
+    pub fn toggle_directory(&mut self, primary: &str) {
+        let Some(ItemPath::Directory(path)) = ItemPath::parse(primary) else {
+            return;
+        };
+        // A filter always reveals the parents of its matches.
+        if !self.query.text.is_empty() {
+            return;
+        }
+        let direction = if self.collapsed.contains(path) {
+            TreeNavigation::Right
+        } else {
+            TreeNavigation::Left
+        };
+        self.navigate(direction, Some(primary));
+    }
+
     pub fn navigate(&mut self, event: TreeNavigation, primary: Option<&str>) -> Option<String> {
         let target = match (ItemPath::parse(primary?)?, event) {
             (ItemPath::Directory(path), TreeNavigation::Left) => {
