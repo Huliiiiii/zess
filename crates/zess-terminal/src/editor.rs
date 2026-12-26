@@ -445,7 +445,7 @@ pub(super) struct KeyContext<'a> {
 }
 
 impl KeyContext<'_> {
-    // A refresh can change the hunk under a pending prefix. Continue matching the
+    // A refresh can change the file or hunk under a pending prefix. Continue matching the
     // original sequence, but only offer and execute bindings still in effect.
     fn previous_scopes<'a>(
         &self,

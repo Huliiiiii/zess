@@ -87,7 +87,7 @@ fn an_edit_conflict_releases_the_queued_document_stage() {
             &state,
         )
         .unwrap();
-    workbench
+    let effects = workbench
         .apply_document(
             DocumentEvent::Applied {
                 buffer_id: 7,
@@ -98,6 +98,11 @@ fn an_edit_conflict_releases_the_queued_document_stage() {
             &state,
         )
         .unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::IndexWriteFailed))
+    );
     workbench.documents.resolve(7, false).unwrap();
     check_sidebar(&workbench.render(&state, 100, 18).unwrap(), " M");
     assert!(
@@ -423,6 +428,35 @@ fn staging_a_recreated_path_keeps_its_deletion_and_untracked_status() {
     check_sidebar(&workbench.render(&state, 100, 18).unwrap(), "D?");
     assert!(workbench.pages.pending_git_file_side("alpha.txt").is_none());
     assert!(workbench.begin_git_command(RequestId(2), &action).is_err());
+}
+
+#[test]
+fn a_pending_commit_rejects_later_document_stages_until_it_finishes() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 7, "old\n", "new\n");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    let mut effects = Vec::new();
+    workbench
+        .native(
+            "git",
+            serde_json::json!({"argument": "commit"}),
+            &state,
+            &mut effects,
+        )
+        .unwrap();
+    let [Effect::Command(action)] = effects.as_slice() else {
+        panic!("git commit should submit a command");
+    };
+    let pending = crate::client_commands::OperationCompletion::for_action(action, &workbench);
+    let rejected = workbench
+        .native("diff.apply-selection", Value::Null, &state, &mut Vec::new())
+        .unwrap_err();
+    assert!(rejected.to_string().contains("pending commit"));
+    assert!(!workbench.documents.is_staging(7));
+    drop(pending);
+    command(&mut workbench, &state, "diff.apply-selection");
+    assert!(workbench.documents.is_staging(7));
 }
 
 #[test]

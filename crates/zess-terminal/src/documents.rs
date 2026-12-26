@@ -386,8 +386,15 @@ struct ClosedEdits {
     text: String,
 }
 
+// The queued command keeps this reservation until completion or cancellation.
+// Document stages bypass the command queue, so they check the same reservation.
+pub(super) struct CommitReservation {
+    _index: Rc<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct Documents {
+    index: Rc<()>,
     copies: BTreeMap<u64, Replica>,
     closed: BTreeMap<u64, ClosedEdits>,
     // Open documents remain subscribed until their workspace buffer closes.
@@ -1110,7 +1117,22 @@ impl Documents {
         })
     }
 
+    pub(super) fn reserve_index_for_commit(&self) -> CommitReservation {
+        CommitReservation {
+            _index: self.index.clone(),
+        }
+    }
+
+    pub(super) fn check_index_write(&self) -> Result<()> {
+        ensure!(
+            Rc::strong_count(&self.index) == 1,
+            "wait for the pending commit to finish before updating the Git index"
+        );
+        Ok(())
+    }
+
     pub(super) fn check_stage(&self, buffer_id: u64) -> Result<()> {
+        self.check_index_write()?;
         let doc = self
             .copies
             .get(&buffer_id)

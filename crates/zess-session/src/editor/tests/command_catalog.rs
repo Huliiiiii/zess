@@ -1,6 +1,71 @@
 use super::*;
 
 #[test]
+fn git_repository_keys_and_hints_are_local_to_the_sidebar_and_project_diff() {
+    use zess_plugin::{BindingCommand, command_menu::binding_entries};
+
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let mut catalog = session.binding_catalog();
+    let keymap = catalog.bind_keymap(&session.identities);
+    let prefix = ["space".into(), "g".into()];
+    for (scope, kind) in [
+        ("git-sidebar", Some("git-sidebar")),
+        ("git-project-diff", None),
+        ("git-history", Some("git-history")),
+        ("git-commit-files", Some("git-commit-files")),
+    ] {
+        let scopes = ["global", scope];
+        let context = CommandContext {
+            scopes: &scopes.map(|name| session.identities.intern_scope(name)),
+            buffer_kind: kind,
+            ..Default::default()
+        };
+        for mode in ["normal", "select"] {
+            let hints = binding_entries(
+                &catalog.commands,
+                keymap.effective_bindings(&scopes, mode),
+                context,
+                &prefix,
+            );
+            let historical = matches!(scope, "git-history" | "git-commit-files");
+            if !historical {
+                assert!(matches!(
+                    keymap.resolve(&scopes, mode, &["space".into(), "g".into(), "h".into()]),
+                    KeyResolution::Command("git.sidebar.history")
+                ));
+            }
+            for (key, label, argument) in [
+                ("c", "Commit", "commit"),
+                ("A", "Amend last commit", "commit --amend"),
+                ("f", "Fetch", "fetch"),
+                ("p", "Pull", "pull"),
+                ("P", "Push", "push"),
+            ] {
+                let keys = ["space".into(), "g".into(), key.into()];
+                let binding = keymap.resolve(&scopes, mode, &keys);
+                if historical {
+                    assert!(matches!(binding, KeyResolution::Unbound));
+                    continue;
+                }
+                assert!(
+                    hints.contains(&(key.into(), label.into())),
+                    "{scope} {mode} {key}"
+                );
+                let KeyResolution::Command(command) = binding else {
+                    panic!("expected a Git command for {scope} {mode} {key}");
+                };
+                assert!(matches!(
+                    catalog.implementation(command),
+                    Some(BindingCommand::Request(HostRequest::Action { name, argument: payload }))
+                        if name == "git" && *payload == json!({"argument": argument})
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn the_published_git_catalog_completes_only_options_for_the_current_argument() {
     use zess_plugin::command_menu::{CompletionDirection, complete_command};
     use zess_protocol::ServerMessage;

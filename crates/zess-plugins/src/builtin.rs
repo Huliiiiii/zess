@@ -209,6 +209,7 @@ impl BuiltinPlugins {
         self.register_project_diff(registry);
         Self::register_browser_commands(registry);
         Self::register_git_pages(registry);
+        Self::register_git_repository_actions(registry);
         Self::register_git_diff(registry);
         Self::register_git_mutation_keys(registry);
         Self::register_diff_navigation(registry);
@@ -346,16 +347,6 @@ impl BuiltinPlugins {
             .into_iter()
             .collect(),
         );
-        registry.command(
-            "git.sidebar.history",
-            "Browse Git history",
-            CommandScope::focused(&["git-sidebar"]),
-            HostRequest::OpenBuffer {
-                focus: true,
-                kind: "git-history".into(),
-                argument: serde_json::json!({}),
-            },
-        );
         register_action_command(
             registry,
             "git.sidebar.open",
@@ -368,6 +359,49 @@ impl BuiltinPlugins {
             "Focus editor",
             CommandScope::focused(&["git-sidebar"]),
         );
+    }
+
+    fn register_git_repository_actions(registry: &mut dyn PluginRegistrar) {
+        let scopes = ["git-sidebar", "git-project-diff"];
+        for (key, id, description, argument) in [
+            ("c", "git.commit", "Commit", "commit"),
+            ("A", "git.amend", "Amend last commit", "commit --amend"),
+            ("f", "git.fetch", "Fetch", "fetch"),
+            ("p", "git.pull", "Pull", "pull"),
+            ("P", "git.push", "Push", "push"),
+        ] {
+            registry.register_action(
+                id,
+                description,
+                CommandScope::focused(&scopes),
+                HostRequest::Action {
+                    name: "git".into(),
+                    argument: serde_json::json!({ "argument": argument }),
+                },
+            );
+            for scope in scopes {
+                for mode in ["normal", "select"] {
+                    registry.binding(scope, mode, &["space", "g", key], id);
+                }
+            }
+        }
+
+        registry.command(
+            "git.sidebar.history",
+            "Browse Git history",
+            CommandScope::focused(&scopes),
+            HostRequest::OpenBuffer {
+                focus: true,
+                kind: git::Page::History.kind().into(),
+                argument: serde_json::json!({}),
+            },
+        );
+        for mode in ["normal", "select"] {
+            registry.binding("git-sidebar", mode, &["H"], "git.sidebar.history");
+            for scope in scopes {
+                registry.binding(scope, mode, &["space", "g", "h"], "git.sidebar.history");
+            }
+        }
     }
 
     fn register_project_diff(&self, registry: &mut dyn PluginRegistrar) {
@@ -408,7 +442,6 @@ impl BuiltinPlugins {
                 &["Esc"],
                 "git.project-diff.symbols.close",
             );
-            registry.binding("git-sidebar", mode, &["H"], "git.sidebar.history");
             for scope in [
                 "git-gutter",
                 "diff",

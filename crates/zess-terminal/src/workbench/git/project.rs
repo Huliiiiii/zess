@@ -3821,6 +3821,7 @@ impl Workbench {
         let command = if changes.is_empty() {
             None
         } else {
+            self.documents.check_index_write()?;
             let subscription_id = git
                 .pages
                 .subscription()

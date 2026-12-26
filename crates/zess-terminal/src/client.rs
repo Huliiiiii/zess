@@ -163,8 +163,13 @@ impl<C: Clipboard> ClientSession<C> {
                 &self.workbench,
                 self.detach.requested(),
             )?;
-            self.commands
-                .submit_ready(&remote.server_instance, active, &mut self.workbench, ui)?;
+            self.commands.submit_ready(
+                &remote.server_instance,
+                active,
+                &mut self.workbench,
+                ui,
+                &mut self.effects,
+            )?;
         }
         Ok(())
     }
@@ -210,7 +215,24 @@ impl<C: Clipboard> ClientSession<C> {
         }
         while let Some(effect) = self.effects.pop_front() {
             match effect {
+                workbench::Effect::IndexWriteFailed => {
+                    if self.commands.cancel_queued_commits() {
+                        let status = ui.notice.get_or_insert_default();
+                        status.errors.push(ErrorReport::message(
+                            "Commit cancelled because an earlier Git index update failed",
+                        ));
+                        ui.dirty = true;
+                    }
+                }
                 workbench::Effect::Command(action) => {
+                    if crate::pages::Pages::writes_git_index(
+                        &action,
+                        self.workbench.editor.catalog(),
+                    ) && let Err(error) = self.workbench.documents.check_index_write()
+                    {
+                        ui.show_error(ErrorReport::capture(&error));
+                        continue;
+                    }
                     let completion = OperationCompletion::for_action(&action, &self.workbench);
                     if synchronized {
                         if let CommandAction::SetTheme { name, .. } = &action {

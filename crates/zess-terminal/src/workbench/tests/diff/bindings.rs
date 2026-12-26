@@ -1,6 +1,61 @@
 use super::*;
 
 #[test]
+fn a_repository_key_still_runs_when_the_last_changed_file_disappears_during_the_prefix() {
+    let mut terminal = fixtures::Terminal::document("");
+    let workbench = &mut terminal.workbench;
+    let state = &terminal.state;
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "git.fetch",
+        "Fetch",
+        zess_plugin::CommandScope::focused(&["git-sidebar", "git-project-diff"]),
+        CommandImplementation::Request(HostRequest::Action {
+            name: "git".into(),
+            argument: json!({"argument": "fetch"}),
+        }),
+    );
+    for scope in ["git-sidebar", "git-project-diff"] {
+        registry.binding(scope, "normal", &["space", "g", "f"], "git.fetch");
+    }
+    workbench.set_catalog(registry.binding_catalog());
+    let (subscription, generation) = open_git_sidebar(workbench, state);
+    let publish = |workbench: &mut Workbench, files: &[&str]| {
+        publish_sidebar(
+            workbench,
+            state,
+            subscription,
+            generation,
+            DiffSide::Unstaged,
+            files,
+        );
+    };
+    publish(workbench, &["file"]);
+    for key in ["space", "g"] {
+        workbench.key(key, state, 100).unwrap();
+    }
+    publish(workbench, &[]);
+
+    let fetch = |workbench: &mut Workbench| {
+        let effects = workbench.key("f", state, 100).unwrap();
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Command(CommandAction::Request {
+                request: HostRequest::Action { name, argument },
+                ..
+            }) if name == "git" && argument["argument"] == "fetch"
+        )));
+    };
+    fetch(workbench);
+    command(workbench, state, "git.sidebar.focus-editor");
+    assert!(workbench.active_git_project());
+    for key in ["space", "g"] {
+        workbench.key(key, state, 100).unwrap();
+    }
+    fetch(workbench);
+}
+
+#[test]
 fn remapped_git_operations_follow_the_effective_prefix() {
     let (mut workbench, state) = open_project_diff_for(&["alpha.txt"]);
     let mut registry = Registry::<()>::default();

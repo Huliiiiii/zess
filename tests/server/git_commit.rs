@@ -49,6 +49,7 @@ fn server_in_linked_worktree() -> Server {
         );
         fs::write(workspace.join("note.txt"), "content\n").unwrap();
         git(workspace, &["add", "note.txt"]);
+        fs::write(workspace.join("note.txt"), "unstaged\n").unwrap();
         None
     })
 }
@@ -176,9 +177,21 @@ fn edit_commit_message(argument: &str, exit: Exit) -> Server {
     }
 }
 
+fn assert_only_staged_content_was_committed(server: &Server) {
+    assert_eq!(
+        git(&server.workspace, &["show", "HEAD:note.txt"]),
+        "content"
+    );
+    assert_eq!(
+        fs::read_to_string(server.workspace.join("note.txt")).unwrap(),
+        "unstaged\n"
+    );
+}
+
 #[test]
 fn closing_the_message_creates_a_commit_with_the_saved_text() {
     let server = edit_commit_message("commit", Exit::Close);
+    assert_only_staged_content_was_committed(&server);
     assert_eq!(
         git(&server.workspace, &["log", "-1", "--format=%B"]),
         "Add a note"
@@ -188,13 +201,10 @@ fn closing_the_message_creates_a_commit_with_the_saved_text() {
 #[test]
 fn amending_opens_the_previous_message_and_replaces_the_tip_with_the_saved_text() {
     let server = edit_commit_message("commit --amend", Exit::Close);
+    assert_only_staged_content_was_committed(&server);
     assert_eq!(
         git(&server.workspace, &["log", "--format=%B"]),
         "Add a note\ninitial"
-    );
-    assert_eq!(
-        git(&server.workspace, &["show", "HEAD:note.txt"]),
-        "content"
     );
 }
 

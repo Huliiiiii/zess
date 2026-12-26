@@ -9,6 +9,7 @@ use crate::{
     client_commands::ReplayAfter,
     client_connection::{AttachMetadata, ClientSnapshot, SnapshotSource, StateUpdate},
     terminal_frame::sanitize,
+    workbench,
 };
 
 use super::{ClientScreen, ClientSession};
@@ -272,6 +273,15 @@ impl<C: Clipboard> ClientSession<C> {
 
     fn synchronize_snapshot(&mut self, next_state: RemoteStateCache, ui: &mut ClientUiState) {
         ui.observe_session_errors(self.remote.as_ref(), &next_state.state.status);
+        if self.workbench.documents.pending_stages().any(|(id, ..)| {
+            !next_state
+                .state
+                .buffers
+                .iter()
+                .any(|buffer| buffer.id == id)
+        }) {
+            self.effects.push_back(workbench::Effect::IndexWriteFailed);
+        }
         self.workbench.synchronize(&next_state.state);
         self.remote = Some(next_state);
     }

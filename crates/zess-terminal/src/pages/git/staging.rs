@@ -251,6 +251,19 @@ impl GitWorktree {
 }
 
 impl Pages {
+    pub(crate) fn writes_git_index(
+        action: &CommandAction,
+        catalog: Option<&BindingCatalog>,
+    ) -> bool {
+        match action {
+            CommandAction::ApplyPagePatch { .. }
+            | CommandAction::ApplyProjectChanges { .. }
+            | CommandAction::StageWorktreeDeletion { .. } => true,
+            _ => FileCommand::from_action(action, catalog)
+                .is_some_and(|command| command.operation != FileMutation::Discard),
+        }
+    }
+
     pub(crate) fn project_document_stages(&self, documents: &Documents) {
         use TrackedChange::{Modified, Unmodified};
         let mut worktree = self.transport.git_worktree.borrow_mut();

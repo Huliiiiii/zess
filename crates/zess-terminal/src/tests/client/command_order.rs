@@ -629,12 +629,14 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
     assert_eq!(subsequent_actions, ["ack", "select", "release", "exit"]);
 }
 
-#[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "Both connections share the stage request ID so the test can check that exit follows the replayed completion and its acknowledgment."
+    reason = "Both connections share the stage request ID so the tests can check command order after the replayed completion and its acknowledgment."
 )]
-fn exit_waits_for_git_staging_to_complete_across_reconnect() {
+fn resume_after_staging(
+    command: &str,
+    outcome: CommandOutcome,
+) -> (Vec<ClientMessage>, Vec<ClientMessage>, RequestId) {
     let phase = Arc::new(Phase::default());
     let state = view_state(
         BufferKind::Data {
@@ -644,22 +646,18 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
         &["global", "data", "review"],
     );
     let mut registry = Registry::<()>::default();
-    registry.register_action(
-        "git",
+    registry.register_command(
+        "git.sidebar",
         "",
         zess_plugin::CommandScope::Workspace,
-        CommandImplementation::Request(HostRequest::OpenBuffer {
-            focus: false,
-            kind: "git".into(),
-            argument: serde_json::json!({}),
-        }),
+        CommandImplementation::Native,
     );
     registry.register_action(
-        "git.stage",
+        "git.sidebar.stage",
         "",
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::BufferEvent {
-            kind: "git".into(),
+            kind: "git-sidebar".into(),
             event: "stage".into(),
         },
     );
@@ -670,14 +668,15 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
         CommandImplementation::Native,
     );
     for (scope, mode, key, command) in [
-        ("global", "normal", "g", "git"),
-        ("git", "normal", "s", "git.stage"),
+        ("global", "normal", "g", "git.sidebar"),
+        ("git-sidebar", "normal", "s", "git.sidebar.stage"),
+        ("git-sidebar", "normal", "j", "data.move-down"),
         ("global", "normal", ":", "command-prompt"),
         ("global", "prompt", "Enter", "prompt.submit"),
     ] {
         registry.binding(scope, mode, &[key], command);
     }
-    for command in ["command-prompt", "prompt.submit"] {
+    for command in ["command-prompt", "prompt.submit", "data.move-down"] {
         registry.register_action(
             command,
             "",
@@ -690,14 +689,24 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
     let mut events = VecDeque::from([
         key(KeyCode::Char('g')),
         None,
+        None,
         key(KeyCode::Char('s')),
         None,
         key(KeyCode::Char(':')),
-        Some(Event::Paste("exit".into())),
+        Some(Event::Paste(command.into())),
         key(KeyCode::Enter),
         None,
         None,
     ]);
+    if command != "exit" {
+        events.extend([
+            key(KeyCode::Char('j')),
+            None,
+            key(KeyCode::Char('s')),
+            None,
+            None,
+        ]);
+    }
     let disconnect_at = events.len();
     events.extend([None, None, None, None, None]);
     let mut first = ScriptedStream::new(
@@ -711,6 +720,22 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
         )],
         Some(disconnect_at),
     );
+    let snapshot = zess_git::GitWorktreeSnapshot {
+        workspace: state.workspace_root.clone().into(),
+        worktree: state.workspace_root.clone().into(),
+        scan: zess_git::GitStatusRevision::next(),
+        entries: ["main.rs", "next.rs"]
+            .map(|path| zess_git::GitEntry {
+                path: path.into(),
+                original_path: None,
+                status: zess_git::WorktreeEntryStatus::Untracked,
+                line_stats: None,
+            })
+            .into(),
+        path_warning: None,
+        line_counts: zess_git::GitLineCountPhase::Complete,
+    };
+    let mut sidebar = None;
     let stage_request = Arc::new(Mutex::new(None));
     let first_request = stage_request.clone();
     first.reply = Box::new(move |message| match message {
@@ -718,11 +743,21 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
             request:
                 ResourceRequest::Subscribe {
                     subscription_id,
-                    input,
                     source,
                     ..
                 },
-        } if source.kind.as_str() == "git" => Some(ServerMessage::Resource {
+        } if source.kind.as_str() == "git-sidebar" => {
+            sidebar = Some(subscription_id);
+            None
+        }
+        ClientMessage::Resource {
+            request:
+                ResourceRequest::Update {
+                    subscription_id,
+                    input,
+                    event: ResourceEvent::Resize,
+                },
+        } if sidebar == Some(subscription_id) => Some(ServerMessage::Resource {
             update: ResourceUpdate {
                 cache: zess_protocol::resource::ResourceCacheUpdate::default(),
                 kind: zess_protocol::resource::ResourceUpdateKind::default(),
@@ -730,26 +765,17 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
                 generation: input.generation,
                 document_scoped: false,
                 output: PluginOutput {
-                    display: Some(Display {
-                        rows: vec![DisplayRow {
-                            id: "file:main.rs".into(),
-                            text: "main.rs".into(),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    selection: Some(ItemSelection {
-                        primary: Some("file:main.rs".into()),
-                        selected: vec!["file:main.rs".into()],
-                        anchor: Some("file:main.rs".into()),
-                    }),
+                    display: Some(Display::default()),
+                    git_worktree: Some(zess_git::GitWorktreeUpdate::Snapshot(snapshot.clone())),
                     ..Default::default()
                 },
                 document: None,
                 patch_revision: None,
                 metadata: Some(PageMetadata {
-                    item_filter_domain: zess_plugin::ItemFilterDomain::default(),
-                    cache_policy: zess_plugin::PageCachePolicy::Rows,
+                    item_filter_domain: zess_plugin::ItemFilterDomain::WorkspacePath,
+                    cache_policy: zess_plugin::PageCachePolicy::GitFiles(
+                        zess_plugin::GitFilePage::Sidebar,
+                    ),
                     view_id: 20,
                     buffer_id: 21,
                     options: serde_json::json!({}),
@@ -765,7 +791,7 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
                     name,
                     ..
                 },
-        } if name == "git.stage" => {
+        } if name == "git.sidebar.stage" => {
             assert_eq!(input.selection.selected, ["file:main.rs"]);
             assert!(first_request.lock().unwrap().replace(request_id).is_none());
             Some(ServerMessage::CommandResult {
@@ -799,7 +825,7 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
                 request_id,
                 server_instance,
                 result: OperationResult::Completed {
-                    outcome: CommandOutcome::Applied,
+                    outcome: outcome.clone(),
                     state_revision: 2,
                 },
             })
@@ -826,12 +852,13 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
         .lock()
         .unwrap()
         .expect("the Git page did not submit staging");
-    assert!(
-        messages(&first_output)
-            .iter()
-            .all(|message| exit_target(message).is_none())
-    );
-    let resumed = messages(&second_output);
+    (messages(&first_output), messages(&second_output), request)
+}
+
+#[test]
+fn exit_waits_for_git_staging_to_complete_across_reconnect() {
+    let (first, resumed, request) = resume_after_staging("exit", CommandOutcome::Applied);
+    assert!(first.iter().all(|message| exit_target(message).is_none()));
     let actions = resumed
         .iter()
         .filter_map(|message| match message {
@@ -842,7 +869,7 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
             ClientMessage::Command {
                 action: CommandAction::Invoke { name, .. },
                 ..
-            } if name == "git.stage" => Some("stage"),
+            } if name == "git.sidebar.stage" => Some("stage"),
             message => exit_target(message).map(|target| {
                 assert_eq!(
                     *target,
@@ -856,4 +883,68 @@ fn exit_waits_for_git_staging_to_complete_across_reconnect() {
         })
         .collect::<Vec<_>>();
     assert_eq!(actions, ["query", "ack", "exit"]);
+}
+
+#[test]
+fn commits_wait_for_staging_across_reconnect_and_are_cancelled_if_it_fails() {
+    for (command, outcome, expected) in [
+        ("git commit", CommandOutcome::Applied, Some("commit")),
+        (
+            "git commit --amend",
+            CommandOutcome::Failed {
+                error: zess_error::ErrorReport::message("staging failed"),
+            },
+            None,
+        ),
+    ] {
+        let (first, resumed, stage) = resume_after_staging(command, outcome);
+        assert!(first.iter().any(|message| matches!(
+            message,
+            ClientMessage::Resource {
+                request: ResourceRequest::Update { input, .. }
+            } if input.selection.primary.as_deref() == Some("file:next.rs")
+        )));
+        let staged = first
+            .iter()
+            .chain(&resumed)
+            .filter_map(|message| match message {
+                ClientMessage::Command {
+                    action:
+                        CommandAction::Invoke {
+                            name,
+                            target: CommandTarget::Page { input, .. },
+                            ..
+                        },
+                    ..
+                } if name == "git.sidebar.stage" => input.selection.primary.as_deref(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(staged, ["file:main.rs"]);
+        let submitted = |messages: &[ClientMessage]| {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    ClientMessage::Command {
+                        action:
+                            CommandAction::Request {
+                                request: HostRequest::Action { name, argument },
+                                ..
+                            },
+                        ..
+                    } if name == "git" => Some(argument["argument"].as_str().unwrap().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(submitted(&first).is_empty());
+        let ack = resumed.iter().position(|message| {
+            matches!(message, ClientMessage::ResultAck { request_id, .. } if *request_id == stage)
+        }).unwrap();
+        assert!(submitted(&resumed[..ack]).is_empty());
+        assert_eq!(
+            submitted(&resumed[ack + 1..]),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
 }

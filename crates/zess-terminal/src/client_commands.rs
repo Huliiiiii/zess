@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result};
+use zess_git::mutation::GitCommand;
 use zess_ipc::framing;
 use zess_plugin::HostRequest;
 use zess_protocol::{
@@ -15,6 +16,9 @@ use super::{
 
 pub(super) enum OperationCompletion {
     None,
+    GitCommit {
+        _reservation: crate::documents::CommitReservation,
+    },
     FinishFileLayer,
     Theme,
     GitSidebarStage {
@@ -58,6 +62,18 @@ pub(super) enum OperationCompletion {
 impl OperationCompletion {
     pub(super) fn for_action(action: &CommandAction, workbench: &workbench::Workbench) -> Self {
         match action {
+            CommandAction::Request {
+                request: HostRequest::Action { name, argument },
+                ..
+            } if name == "git"
+                && argument["argument"].as_str().is_some_and(|args| {
+                    matches!(args.parse::<GitCommand>(), Ok(GitCommand::Commit(_)))
+                }) =>
+            {
+                Self::GitCommit {
+                    _reservation: workbench.documents.reserve_index_for_commit(),
+                }
+            }
             CommandAction::SetTheme { .. } => Self::Theme,
             CommandAction::ClosePageDocument { buffer_id, .. }
                 if workbench.file_layer() == Some(*buffer_id) =>
@@ -147,6 +163,7 @@ impl OperationCompletion {
             Self::DiscardScratch { buffer_id } => workbench.scratch_discard_result(*buffer_id),
             Self::Reload { buffer_id } => workbench.documents.cancel_queued_reload(*buffer_id),
             Self::None
+            | Self::GitCommit { .. }
             | Self::FinishFileLayer
             | Self::GitPatch { .. }
             | Self::GitSidebarStage { .. }
@@ -161,6 +178,7 @@ impl OperationCompletion {
 
 struct QueuedCommand {
     interaction: u64,
+    scope: CommandScope,
     action: QueuedAction,
 }
 
@@ -175,16 +193,16 @@ enum QueuedAction {
 
 enum CommandScope {
     Workspace,
+    Commit,
     Document(u64),
     Independent,
 }
 
-impl QueuedCommand {
-    fn scope(&self) -> CommandScope {
-        let action = match &self.action {
-            QueuedAction::Command(action, _) => action,
-            QueuedAction::Reload(buffer_id) => return CommandScope::Document(*buffer_id),
-        };
+impl CommandScope {
+    fn for_action(action: &CommandAction, completion: &OperationCompletion) -> Self {
+        if matches!(completion, OperationCompletion::GitCommit { .. }) {
+            return Self::Commit;
+        }
         match action {
             CommandAction::ClientExit { .. }
             | CommandAction::ForceClientExit { .. }
@@ -192,7 +210,11 @@ impl QueuedCommand {
             CommandAction::Request {
                 request: HostRequest::Action { name, .. },
                 ..
-            } if matches!(name.as_str(), "open" | "new" | "config-reload" | "buffers") => {
+            } if matches!(
+                name.as_str(),
+                "open" | "new" | "config-reload" | "buffers" | "git"
+            ) =>
+            {
                 CommandScope::Independent
             }
             CommandAction::Invoke { target, .. }
@@ -246,6 +268,7 @@ enum ExitNotice {
 
 struct PendingOperation {
     completion: OperationCompletion,
+    writes_index: bool,
     interaction: u64,
     exit_notice: ExitNotice,
     waiting_for_page: Option<zess_protocol::resource::PageId>,
@@ -303,6 +326,7 @@ impl ClientCommands {
     pub(super) fn enqueue(&mut self, action: CommandAction, completion: OperationCompletion) {
         self.queued.push_back(QueuedCommand {
             interaction: self.interaction,
+            scope: CommandScope::for_action(&action, &completion),
             action: QueuedAction::Command(action, completion),
         });
     }
@@ -310,6 +334,7 @@ impl ClientCommands {
     pub(super) fn enqueue_reload(&mut self, buffer_id: u64) {
         self.queued.push_back(QueuedCommand {
             interaction: self.interaction,
+            scope: CommandScope::Document(buffer_id),
             action: QueuedAction::Reload(buffer_id),
         });
     }
@@ -433,10 +458,28 @@ impl ClientCommands {
         workbench.documents.update_stack_documents(buffers)
     }
 
+    pub(super) fn cancel_queued_commits(&mut self) -> bool {
+        let before = self.queued.len();
+        self.queued
+            .retain(|command| !matches!(command.scope, CommandScope::Commit));
+        self.queued.len() != before
+    }
+
     fn ready_command(&mut self, workbench: &workbench::Workbench) -> Option<QueuedCommand> {
         let mut waiting_for_workspace = false;
         for (index, command) in self.queued.iter().enumerate() {
-            match command.scope() {
+            match command.scope {
+                // Only pending index changes must finish. An active Git editor
+                // still needs to be able to save and close its message buffer.
+                CommandScope::Commit
+                    if self
+                        .operations
+                        .values()
+                        .any(|operation| operation.writes_index)
+                        || workbench.documents.pending_stages().next().is_some() =>
+                {
+                    continue;
+                }
                 CommandScope::Workspace
                     if !self.operations.is_empty()
                         || !workbench.documents.workspace_command_ready() =>
@@ -474,7 +517,7 @@ impl ClientCommands {
             || self
                 .queued
                 .iter()
-                .any(|command| matches!(command.scope(), CommandScope::Workspace));
+                .any(|command| matches!(command.scope, CommandScope::Workspace));
         let mut ready = self
             .operations
             .iter()
@@ -508,6 +551,7 @@ impl ClientCommands {
         active: &mut Connection,
         workbench: &mut workbench::Workbench,
         ui: &mut ClientUiState,
+        effects: &mut VecDeque<workbench::Effect>,
     ) -> Result<()> {
         while let Some(command) = self.ready_command(workbench) {
             let (action, completion) = match command.action {
@@ -541,10 +585,16 @@ impl ClientCommands {
                 }
                 _ => ExitNotice::None,
             };
+            let writes_index =
+                crate::pages::Pages::writes_git_index(&action, workbench.editor.catalog());
             match workbench.begin_git_command(request_id, &action) {
                 Ok(changed) => ui.dirty |= changed,
                 Err(error) => {
                     ui.show_error(zess_error::ErrorReport::capture(&error));
+                    if writes_index {
+                        effects.push_back(workbench::Effect::IndexWriteFailed);
+                        break;
+                    }
                     continue;
                 }
             }
@@ -558,6 +608,10 @@ impl ClientCommands {
                 let reason = "Command exceeds the input byte limit";
                 completion.not_submitted(workbench, command.interaction, reason);
                 ui.show_notice(reason);
+                if writes_index {
+                    effects.push_back(workbench::Effect::IndexWriteFailed);
+                    break;
+                }
                 continue;
             }
             if let OperationCompletion::Reload { buffer_id } = &completion {
@@ -567,6 +621,7 @@ impl ClientCommands {
                 request_id,
                 PendingOperation {
                     completion,
+                    writes_index,
                     interaction: command.interaction,
                     exit_notice,
                     waiting_for_page: None,
@@ -593,6 +648,7 @@ impl ClientCommands {
                 || matches!(
                     operation.completion,
                     OperationCompletion::OpenDocument { .. }
+                        | OperationCompletion::GitCommit { .. }
                         | OperationCompletion::DocumentLocationOpened { .. }
                         | OperationCompletion::DiscardScratch { .. }
                         | OperationCompletion::SavePage { .. }
@@ -734,6 +790,7 @@ impl ClientCommands {
                 }
             }
             OperationCompletion::None
+            | OperationCompletion::GitCommit { .. }
             | OperationCompletion::FinishFileLayer
             | OperationCompletion::PageCommand { .. }
             | OperationCompletion::Definition
@@ -869,6 +926,7 @@ impl ClientCommands {
                 );
             }
             OperationCompletion::None
+            | OperationCompletion::GitCommit { .. }
             | OperationCompletion::FinishFileLayer
             | OperationCompletion::GitPatch { .. }
             | OperationCompletion::GitSidebarStage { .. }
@@ -927,6 +985,14 @@ impl ClientCommands {
                     return Ok(effects);
                 }
                 if let Some(operation) = self.take_operation(request_id) {
+                    if operation.writes_index
+                        && !matches!(
+                            outcome,
+                            CommandOutcome::Applied | CommandOutcome::GitUpdated { .. }
+                        )
+                    {
+                        effects.push(workbench::Effect::IndexWriteFailed);
+                    }
                     ui.dirty |= workbench.finish_git_command(request_id, Some(&outcome));
                     if !matches!(operation.exit_notice, ExitNotice::None)
                         && matches!(outcome, CommandOutcome::Applied)
@@ -960,6 +1026,9 @@ impl ClientCommands {
             }
             OperationResult::Unknown => {
                 if let Some(operation) = self.take_unknown_operation(request_id) {
+                    if operation.writes_index {
+                        effects.push(workbench::Effect::IndexWriteFailed);
+                    }
                     ui.dirty |= workbench.finish_git_command(request_id, None);
                     Self::apply_unknown(operation, workbench, ui);
                 }

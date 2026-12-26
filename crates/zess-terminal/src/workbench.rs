@@ -64,6 +64,7 @@ mod tests;
 )]
 pub(super) enum Effect {
     Command(CommandAction),
+    IndexWriteFailed,
     ReloadDocument {
         buffer_id: u64,
     },
@@ -222,7 +223,7 @@ struct WorkbenchKeys {
     scopes: Vec<KeyScopeId>,
     mode: ModeId,
     git_operations: std::ops::Range<usize>,
-    project_scope: Option<KeyScopeId>,
+    page_scope: Option<KeyScopeId>,
 }
 
 impl WorkbenchKeys {
@@ -233,7 +234,7 @@ impl WorkbenchKeys {
             mode: self.mode,
             command_buffer_kind,
             focused_scope: self.focused_scope,
-            page_scope: self.project_scope,
+            page_scope: self.page_scope,
             hint_group: (!operations.is_empty()).then_some(("Git operations", operations)),
         }
     }
@@ -545,7 +546,8 @@ impl Workbench {
             scopes,
             mode,
             git_operations,
-            project_scope,
+            page_scope: project_scope
+                .or_else(|| focused_scope.filter(|id| *id == scope_id("git-sidebar"))),
         }
     }
 
@@ -1361,6 +1363,7 @@ impl Workbench {
             self.refresh_open_git_project(state);
         }
         if let Some(buffer) = stage_failed {
+            effects.push(Effect::IndexWriteFailed);
             if self.pages.finish_document_stage(buffer, None) {
                 self.refresh_git_file_views();
             }
@@ -2278,7 +2281,7 @@ impl Workbench {
                 self.pages.open("git", json!({}));
             } else {
                 effects.push(Effect::Command(CommandAction::Request {
-                    target: self.target(state, None)?,
+                    target: self.view_target(state)?,
                     request: HostRequest::Action {
                         name: name.into(),
                         argument: payload(),
