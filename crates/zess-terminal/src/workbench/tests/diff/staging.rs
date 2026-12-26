@@ -1261,7 +1261,7 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
     let mut registry = Registry::<()>::default();
     registry.scoped_buffer_command(
         "git.sidebar.discard",
-        "Discard working changes in selected files",
+        "Discard file changes",
         zess_plugin::CommandScope::focused(&["git-sidebar-unstaged"]),
         "git-sidebar",
         "discard",
@@ -1280,7 +1280,8 @@ fn the_git_sidebar_receives_the_discard_decision_for_the_selected_file() {
         .pages
         .subscription()
         .unwrap();
-    let purpose = "Restore working tree from index: \"alpha.txt\" · Enter confirm · Esc cancel";
+    let purpose =
+        "Discard file changes (restore from index): \"alpha.txt\" · Enter confirm · Esc cancel";
     for (key, cancelled, token) in [("Esc", true, "client:1"), ("Enter", false, "client:2")] {
         for key in ["space", "g"] {
             workbench.key(key, &state, 100).unwrap();

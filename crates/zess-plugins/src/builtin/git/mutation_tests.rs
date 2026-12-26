@@ -324,7 +324,7 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
         .unwrap();
     assert_eq!(
         purpose,
-        "Restore working tree from index: \"file\" · Enter confirm · Esc cancel"
+        "Discard file changes (restore from index): \"file\" · Enter confirm · Esc cancel"
     );
     input.event = "layer_result".into();
     input.argument = json!({"purpose":purpose, "confirmation":token, "text":"", "cancelled":true});

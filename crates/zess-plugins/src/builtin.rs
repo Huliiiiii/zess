@@ -611,7 +611,7 @@ impl BuiltinPlugins {
             ),
             (
                 "git.diff.restore-hunk",
-                "Restore hunk",
+                "Discard hunk changes",
                 &["git-hunk-unstaged"],
             ),
         ] {

@@ -168,8 +168,9 @@ fn reconnecting_clears_the_minibuffer_for_a_cancelled_discard() {
     let origin = workbench.pages.subscription().unwrap();
     let mut update = publication(origin, 0, &["note.txt"]);
     update.output.requests.push(HostRequest::MiniBuffer {
-        purpose: "Restore working tree from index: \"note.txt\" · Enter confirm · Esc cancel"
-            .into(),
+        purpose:
+            "Discard file changes (restore from index): \"note.txt\" · Enter confirm · Esc cancel"
+                .into(),
         text: String::new(),
         mode: zess_plugin::MiniBufferMode::Text,
         key_scope: None,
@@ -381,7 +382,8 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
         .apply_resource(publication(origin, 0, &["current file"]), &state)
         .unwrap();
 
-    let purpose = "Restore working tree from index: \"current file\" · Enter confirm · Esc cancel";
+    let purpose =
+        "Discard file changes (restore from index): \"current file\" · Enter confirm · Esc cancel";
     let mut confirmation = publication(origin, 0, &["old file"]);
     confirmation.output.requests = vec![
         HostRequest::Preview {

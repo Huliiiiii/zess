@@ -403,7 +403,7 @@ impl DiscardConfirmation {
         let mut actions = Vec::new();
         if !tracked.is_empty() {
             actions.push(format!(
-                "Restore working tree from index: {}",
+                "Discard file changes (restore from index): {}",
                 tracked.join(", ")
             ));
         }

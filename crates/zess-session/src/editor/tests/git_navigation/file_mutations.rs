@@ -128,7 +128,8 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
     settle(&mut session);
     let source = session.client_state.focus;
     session.dispatch(source, "discard", Value::Null).unwrap();
-    let prompt = "Restore working tree from index: \"note.txt\" · Enter confirm · Esc cancel";
+    let prompt =
+        "Discard file changes (restore from index): \"note.txt\" · Enter confirm · Esc cancel";
     assert_eq!(prompt_text(&mut session), prompt);
     session.input("x");
     assert_eq!(prompt_text(&mut session), prompt);
