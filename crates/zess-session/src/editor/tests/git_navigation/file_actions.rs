@@ -41,7 +41,7 @@ fn yank_operation(session: &mut Session, command: &str) -> Vec<String> {
 fn yank_candidates_follow_the_focused_file_list() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
 
     let candidates = |session: &Session| {
@@ -51,10 +51,9 @@ fn yank_candidates_follow_the_focused_file_list() {
             .map(|candidate| candidate.name)
             .collect::<Vec<_>>()
     };
-    assert_eq!(candidates(&session), ["git.yank-absolute-path"]);
+    assert_eq!(candidates(&session), ["git.sidebar.yank-absolute-path"]);
 
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     assert_eq!(candidates(&session), [] as [std::string::String; 0]);
 
     session.input("Enter");
@@ -73,12 +72,11 @@ fn yank_candidates_follow_the_focused_file_list() {
 fn file_actions_follow_the_selected_worktree_or_commit() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
     for historical in [false, true] {
         if historical {
-            session.command("git.page-history").unwrap();
-            settle(&mut session);
+            open_history(&mut session);
             session.input("y");
             assert_eq!(session.client_state.key_sequence.keys(), [] as [String; 0]);
             session.input("Enter");
@@ -166,12 +164,11 @@ fn file_actions_follow_the_selected_worktree_or_commit() {
 fn file_actions_honor_the_configured_register_and_explicit_override() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
     for historical in [false, true] {
         if historical {
-            session.command("git.page-history").unwrap();
-            settle(&mut session);
+            open_history(&mut session);
             session.input("Enter");
             settle(&mut session);
         }
@@ -200,20 +197,23 @@ fn file_actions_honor_the_configured_register_and_explicit_override() {
 fn directories_and_deleted_files_keep_their_paths_without_fabricating_contents() {
     let fixture = nested_changes();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
     select(&mut session, "directory:dir");
-    assert_eq!(yank_operation(&mut session, "git.yank-path"), ["dir"]);
-    for command in ["git.yank-content", "git.yank-diff"] {
+    assert_eq!(
+        yank_operation(&mut session, "git.sidebar.yank-path"),
+        ["dir"]
+    );
+    for command in ["git.sidebar.yank-content", "git.sidebar.yank-diff"] {
         assert!(session.execute_command(command, &json!({})).is_err());
     }
     select(&mut session, "file:dir/nested/deleted.txt");
     assert_eq!(
-        yank_operation(&mut session, "git.yank-path"),
+        yank_operation(&mut session, "git.sidebar.yank-path"),
         ["dir/nested/deleted.txt"]
     );
     assert_eq!(
-        yank_operation(&mut session, "git.yank-content"),
+        yank_operation(&mut session, "git.sidebar.yank-content"),
         [] as [std::string::String; 0]
     );
     assert!(
@@ -230,11 +230,7 @@ fn historical_yanks_do_not_read_a_worktree_replacement_for_a_deleted_file() {
     git(&fixture, &["commit", "--quiet", "-m", "delete"]);
     fs::write(fixture.0.join("note.txt"), "replacement\n").unwrap();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
-    session.input("Enter");
-    settle(&mut session);
+    open_commit_files(&mut session);
     assert_eq!(
         yank_operation(&mut session, "git.commit-files.yank-path"),
         ["note.txt"]
@@ -260,11 +256,7 @@ fn historical_renames_keep_their_destination_path_and_commit_contents() {
     git(&fixture, &["commit", "--quiet", "-m", "rename"]);
     fs::write(fixture.0.join("renamed.txt"), "replacement\n").unwrap();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
-    session.input("Enter");
-    settle(&mut session);
+    open_commit_files(&mut session);
     assert_eq!(
         yank_operation(&mut session, "git.commit-files.yank-path"),
         ["renamed.txt"]

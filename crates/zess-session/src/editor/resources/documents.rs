@@ -97,20 +97,18 @@ impl Session {
             buffer_id,
             line,
             fullscreen,
-            live_diff: None,
         }
     }
 
     fn start_worktree_source(
         &self,
-        path: &str,
-        source: WorktreeSource,
+        target: DiffTarget,
+        request: ComparisonRequest,
         generation: u64,
-        line: usize,
     ) -> Result<PendingSource> {
         use std::path::Component;
 
-        let path = Path::new(path);
+        let path = Path::new(&target.path);
         anyhow::ensure!(
             path.components()
                 .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
@@ -124,22 +122,13 @@ impl Session {
         Ok(PendingSource {
             task,
             generation,
-            line,
             target: PendingSourceTarget::Worktree {
                 path,
-                source,
+                target,
+                request,
                 read: WorktreeRead::Index,
             },
         })
-    }
-
-    pub(super) fn start_page_live_diff(
-        &self,
-        path: &str,
-        line: usize,
-        generation: u64,
-    ) -> Result<PendingSource> {
-        self.start_worktree_source(path, WorktreeSource::LiveDiff, generation, line)
     }
 
     pub(super) fn start_git_comparison(
@@ -150,13 +139,7 @@ impl Session {
         request: ComparisonRequest,
     ) -> Result<PendingSource> {
         if side == DiffSide::Unstaged {
-            let path = target.path.clone();
-            return self.start_worktree_source(
-                &path,
-                WorktreeSource::GitComparison { target, request },
-                generation,
-                0,
-            );
+            return self.start_worktree_source(target, request, generation);
         }
         let task = self
             .services
@@ -167,7 +150,6 @@ impl Session {
         Ok(PendingSource {
             task,
             generation,
-            line: 0,
             target: PendingSourceTarget::StagedComparison { target, request },
         })
     }
@@ -374,7 +356,6 @@ impl Session {
                     .text_source
                     .is_some(),
                 document,
-                patch_revision: None,
                 metadata: None,
                 output,
             }));
@@ -432,7 +413,6 @@ impl Session {
                     .text_source
                     .is_some(),
                 document: None,
-                patch_revision: None,
                 metadata: None,
                 output: PluginOutput::default(),
             }));
@@ -523,49 +503,28 @@ impl Session {
         &mut self,
         id: u64,
         generation: u64,
-        line: usize,
-        source: WorktreeSource,
+        target: DiffTarget,
+        request: ComparisonRequest,
         result: Result<WorktreeSourceOutcome>,
     ) {
         if matches!(result, Ok(WorktreeSourceOutcome::Document { .. })) {
             self.client_state.resources.workspace_changed = true;
         }
-        match source {
-            WorktreeSource::LiveDiff => {
-                let document = result.and_then(|outcome| match outcome {
-                    WorktreeSourceOutcome::Document {
-                        buffer_id,
-                        baseline,
-                    } => Ok(PageDocument {
-                        buffer_id,
-                        line,
-                        fullscreen: false,
-                        live_diff: Some(baseline),
-                    }),
-                    WorktreeSourceOutcome::Deleted(_) => bail!("Git source file no longer exists"),
-                    WorktreeSourceOutcome::Binary => bail!("Git comparison file is binary"),
-                    WorktreeSourceOutcome::Reading { .. } => unreachable!(),
-                });
-                self.publish_source_navigation(id, generation, document);
+        let comparison = result.map(|outcome| match outcome {
+            WorktreeSourceOutcome::Document {
+                buffer_id,
+                baseline,
+            } => ComparisonContent::Text(GitComparisonDocument {
+                buffer_id,
+                comparison: GitComparison::Unstaged { target, baseline },
+            }),
+            WorktreeSourceOutcome::Deleted(baseline) => {
+                self.deleted_worktree_comparison(target, baseline)
             }
-            WorktreeSource::GitComparison { target, request } => {
-                let comparison = result.and_then(|outcome| match outcome {
-                    WorktreeSourceOutcome::Document {
-                        buffer_id,
-                        baseline,
-                    } => Ok(ComparisonContent::Text(GitComparisonDocument {
-                        buffer_id,
-                        comparison: GitComparison::Unstaged { target, baseline },
-                    })),
-                    WorktreeSourceOutcome::Deleted(baseline) => {
-                        Ok(self.deleted_worktree_comparison(target, baseline))
-                    }
-                    WorktreeSourceOutcome::Binary => Ok(ComparisonContent::Binary),
-                    WorktreeSourceOutcome::Reading { .. } => unreachable!(),
-                });
-                self.publish_git_comparison(id, generation, request, comparison);
-            }
-        }
+            WorktreeSourceOutcome::Binary => ComparisonContent::Binary,
+            WorktreeSourceOutcome::Reading { .. } => unreachable!(),
+        });
+        self.publish_git_comparison(id, generation, request, comparison);
     }
 
     pub(super) fn poll_page_sources(&mut self) {
@@ -593,32 +552,36 @@ impl Session {
         }
         for (id, pending, result) in completed {
             let PendingSource {
-                target,
-                generation,
-                line,
-                ..
+                target, generation, ..
             } = pending;
             match target {
-                PendingSourceTarget::Worktree { path, source, read } => {
-                    match self.worktree_source_outcome(&path, read, result) {
-                        Ok(WorktreeSourceOutcome::Reading { task, read }) => {
-                            self.client_state
-                                .resources
-                                .active
-                                .get_mut(&id)
-                                .unwrap()
-                                .queue_source_read(PendingSource {
-                                    task,
-                                    generation,
-                                    line,
-                                    target: PendingSourceTarget::Worktree { path, source, read },
-                                });
-                        }
-                        result => {
-                            self.publish_worktree_source(id, generation, line, source, result);
-                        }
+                PendingSourceTarget::Worktree {
+                    path,
+                    target,
+                    request,
+                    read,
+                } => match self.worktree_source_outcome(&path, read, result) {
+                    Ok(WorktreeSourceOutcome::Reading { task, read }) => {
+                        self.client_state
+                            .resources
+                            .active
+                            .get_mut(&id)
+                            .unwrap()
+                            .queue_source_read(PendingSource {
+                                task,
+                                generation,
+                                target: PendingSourceTarget::Worktree {
+                                    path,
+                                    target,
+                                    request,
+                                    read,
+                                },
+                            });
                     }
-                }
+                    result => {
+                        self.publish_worktree_source(id, generation, target, request, result);
+                    }
+                },
                 PendingSourceTarget::StagedComparison { target, request } => {
                     let comparison = result.and_then(|result| match result {
                         QueryResult::StagedDocument(ComparisonContent::Text(snapshot)) => self
@@ -631,7 +594,7 @@ impl Session {
                     });
                     self.publish_git_comparison(id, generation, request, comparison);
                 }
-                PendingSourceTarget::Commit { fullscreen } => {
+                PendingSourceTarget::Commit { line, fullscreen } => {
                     let document = result.and_then(|result| match result {
                         QueryResult::Snapshot { snapshot } => {
                             let presentation = if fullscreen {

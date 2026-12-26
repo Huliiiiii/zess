@@ -196,7 +196,7 @@ impl CachePublications {
         update: &mut ResourceUpdate,
     ) -> Option<CachedPreview> {
         let primary = page.input.selection.primary.as_ref()?;
-        let path = if matches!(page.source.kind.as_str(), "git" | "git-commit-files") {
+        let path = if page.source.kind.as_str() == "git-commit-files" {
             primary
                 .strip_prefix("file:")
                 .or_else(|| primary.strip_prefix("directory:"))
@@ -299,8 +299,6 @@ impl CachePublications {
             ),
             _ => unreachable!(),
         };
-        let git_changes_directory =
-            page.source.kind.as_str() == "git" && primary.starts_with("directory:");
         let watches = page
             .watches
             .iter()
@@ -311,9 +309,7 @@ impl CachePublications {
                         | QueryWatch::GitDiffFiles { .. }
                         | QueryWatch::GitCommitFiles { .. }
                 );
-                let observes_directory_members =
-                    git_changes_directory && *query == QueryWatch::GitStatus;
-                (observes_content || observes_directory_members).then(|| observation.clone())
+                observes_content.then(|| observation.clone())
             })
             .collect();
         let (entry, data) = self.publish(

@@ -22,10 +22,6 @@ impl PendingPatch {
         matches!(self.target, PatchTarget::Subscription { buffer: target } if target == buffer)
     }
 
-    pub(super) const fn targets_view(&self, view: ViewId, buffer: BufferId) -> bool {
-        matches!(self.target, PatchTarget::View { source, buffer: target } if source == view && target == buffer)
-    }
-
     pub(super) fn publish_command(&self, status: &mut Value) {
         if let Some(command) = &self.command
             && status["git"]["write_command"].is_null()

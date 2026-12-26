@@ -18,12 +18,18 @@ const help = (state: State, title: string) => exactRow(state, `Help: ${title}`);
 const files = (state: State) =>
   rows(state).some((row) => /^ NOR  Files(?:\s|$)/.test(row)) &&
   rows(state).some((row) => /^\s*diff\.txt(?:\s|$)/.test(row.split("│")[0]));
-const changes = (state: State) =>
-  line(state, 0).split("│")[0].trimEnd() === "[Changes]  History";
+const sidebarAndProjectDiff = (state: State) =>
+  /^ *M +diff\.txt +│ *diff\.txt/.test(line(state, 0)) &&
+  rows(state).some((row) => row.includes("WORKTREE_BETA_00"));
+const projectDiff = (state: State) =>
+  line(state, 0).trimStart().startsWith("diff.txt") &&
+  rows(state).some((row) => row.includes("WORKTREE_BETA_00"));
 const history = (state: State) =>
-  line(state, 0).split("│")[0].trimEnd() === "Changes  [History]";
+  rows(state).some((row) =>
+    /^[a-f0-9]{8} Terminal fixture baseline\s*│/.test(row),
+  );
 const commitFiles = (state: State) =>
-  /^Changes  \[History\]  Commit › [a-f0-9]{8}$/.test(
+  /^Commit › [a-f0-9]{8}$/.test(
     line(state, 0).split("│")[0].trimEnd(),
   ) &&
   /^A\s+diff\.txt\s+\+40\s+-0$/.test(
@@ -52,7 +58,7 @@ function previewPaneShows(pane: string | undefined, expected: string): boolean {
   const visible = cells.trimEnd();
   if (source === undefined) return visible === "";
   return (
-    visible.length >= source.lastIndexOf("_") &&
+    visible.length >= source.indexOf("_") + 1 &&
     source.includes(visible) &&
     (visible.length === cells.length || source.endsWith(visible))
   );
@@ -81,8 +87,6 @@ function currentPreviewCursorPane(state: State): string | undefined {
 }
 const currentPreviewCursorOn = (state: State, expected: string) =>
   previewPaneShows(currentPreviewCursorPane(state), expected);
-const changesListFocused = (state: State) =>
-  changes(state) && !cursorVisible(state);
 const worktreeEndVisible = (state: State) =>
   currentPreviewCursorOn(state, "41") &&
   currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 40)) &&
@@ -210,58 +214,18 @@ const exploration = explore([
   },
   { name: "files-help-closed", action: text(escape), reached: files },
   {
-    name: "changes-opened",
-    action: text(":git\r"),
-    reached: (state) => changes(state) && unstagedLineVisible(state, 1),
+    name: "git-sidebar-and-project-diff-opened",
+    action: text(" gg"),
+    reached: sidebarAndProjectDiff,
   },
   {
-    name: "changes-preview-focused",
-    action: text(":git.preview\r"),
-    reached: (state) =>
-      unstagedLineVisible(state, 1) &&
-      currentPreviewCursorOn(state, fixtureLine("WORKTREE_BETA", 1)),
+    name: "closing-sidebar-keeps-project-diff",
+    action: text(":q\r"),
+    reached: projectDiff,
   },
   {
-    name: "diff-line-selection",
-    action: text("x"),
-    reached: (state) => {
-      const { row } = state.cursor.position;
-      return (
-        currentPreviewCursorOn(state, fixtureLine("WORKTREE_BETA", 1)) &&
-        worktreeLineHighlighted(state, row, row + 1)
-      );
-    },
-  },
-  {
-    name: "changes-preview-scrolled",
-    action: text("ge"),
-    reached: worktreeEndVisible,
-  },
-  {
-    name: "changes-preview-resized",
-    action: [resize(90, 26), resize(124, 40)],
-    reached: (state) =>
-      worktreeEndVisible(state) &&
-      [90, 124].includes(state.grid.size.columns),
-  },
-  {
-    name: "diff-help-opened",
-    action: text(":help\r"),
-    reached: (state) => help(state, "Git Diff Editor"),
-  },
-  {
-    name: "diff-help-closed",
-    action: text(escape),
-    reached: worktreeEndVisible,
-  },
-  {
-    name: "closing-live-preview-returns-to-changes",
-    action: text(":quit\r"),
-    reached: changesListFocused,
-  },
-  {
-    name: "closing-changes-returns-to-files",
-    action: text(":quit\r"),
+    name: "closing-project-diff-returns-to-files",
+    action: text(":q\r"),
     reached: files,
   },
   {
@@ -274,39 +238,20 @@ const exploration = explore([
     action: text("r@"),
     reached: (state) => original(state, "UN@AVED_abcdef", "@"),
   },
-  { name: "changes-reopened", action: text(":git\r"), reached: changes },
   {
-    name: "history-opened",
-    action: text(":git.page-history\r"),
-    reached: (state) =>
-      history(state) &&
-      rows(state).some((row) =>
-        /^[a-f0-9]{8} Terminal fixture baseline\s*│/.test(row),
-      ),
+    name: "git-reopened-from-origin",
+    action: text(" gg"),
+    reached: sidebarAndProjectDiff,
   },
+  {
+    name: "project-diff-focused-for-history",
+    action: text(":q\r"),
+    reached: projectDiff,
+  },
+  { name: "history-opened", action: text(" gh"), reached: history },
   {
     name: "commit-files-opened",
     action: text("\r"),
-    reached: commitFiles,
-  },
-  {
-    name: "active-history-tab-keeps-commit-files",
-    action: text("\x172"),
-    reached: commitFiles,
-  },
-  {
-    name: "changes-from-commit-files",
-    action: text(":git.commit-files.page-changes\r"),
-    reached: changes,
-  },
-  {
-    name: "history-restores-commit-files",
-    action: text(":git.page-history\r"),
-    reached: commitFiles,
-  },
-  {
-    name: "active-history-command-keeps-commit-files",
-    action: text(":git.commit-files.page-history\r"),
     reached: commitFiles,
   },
   {
@@ -369,6 +314,11 @@ const exploration = explore([
     reached: history,
   },
   {
+    name: "closing-history-restores-project-diff",
+    action: text(":q\r"),
+    reached: projectDiff,
+  },
+  {
     name: "second-return-preserves-selection",
     action: text(":quit\r"),
     reached: (state) => original(state, "UN@AVED_abcdef", "@"),
@@ -379,22 +329,49 @@ const exploration = explore([
     reached: (state) => original(state, "UN#AVED_abcdef", "#"),
   },
   {
-    name: "changes-reopened-for-staging",
-    action: text(":git\r"),
-    reached: (state) => changesListFocused(state) && unstagedLineVisible(state, 1),
+    name: "worktree-file-opened",
+    action: text(":open diff.txt\r"),
+    reached: (state) => line(state, 0).endsWith("WORKTREE_BETA_00"),
   },
   {
-    name: "staging-preview-focused",
-    action: text(":git.preview\r"),
-    reached: (state) => changes(state) && currentPreviewCursorPane(state) !== undefined,
+    name: "file-diff-focused",
+    action: text(":git.diff\r"),
+    reached: (state) =>
+      unstagedLineVisible(state, 1) &&
+      currentPreviewCursorOn(state, fixtureLine("WORKTREE_BETA", 1)),
   },
   {
-    name: "unstaged-replacements-visible",
+    name: "diff-line-selection",
+    action: text("x"),
+    reached: (state) => {
+      const { row } = state.cursor.position;
+      return (
+        currentPreviewCursorOn(state, fixtureLine("WORKTREE_BETA", 1)) &&
+        worktreeLineHighlighted(state, row, row + 1)
+      );
+    },
+  },
+  {
+    name: "file-diff-scrolled",
     action: text("ge"),
+    reached: worktreeEndVisible,
+  },
+  {
+    name: "file-diff-resized",
+    action: [resize(90, 26), resize(124, 40)],
     reached: (state) =>
       worktreeEndVisible(state) &&
-      currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 36)) &&
-      currentPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 37)),
+      [90, 124].includes(state.grid.size.columns),
+  },
+  {
+    name: "diff-help-opened",
+    action: text(":help\r"),
+    reached: (state) => help(state, "Git Diff Editor"),
+  },
+  {
+    name: "diff-help-closed",
+    action: text(escape),
+    reached: worktreeEndVisible,
   },
   {
     name: "mouse-selected-replacements",
@@ -415,12 +392,14 @@ const exploration = explore([
       indexPreviewLineVisible(state, fixtureLine("WORKTREE_BETA", 37)),
   },
   {
-    name: "closing-staged-preview-returns-to-changes",
+    name: "closing-file-diff-restores-worktree",
     action: text(":quit\r"),
-    reached: changesListFocused,
+    reached: (state) =>
+      !line(state, 0).includes("│") &&
+      rows(state).some((row) => row.includes("WORKTREE_BETA_36")),
   },
   {
-    name: "closing-changes-restores-the-edited-file",
+    name: "closing-worktree-restores-the-edited-file",
     action: text(":quit\r"),
     reached: (state) => original(state, "UN#AVED_abcdef", "#"),
   },

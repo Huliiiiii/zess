@@ -12,9 +12,7 @@ enum TargetedCommand<'a> {
 fn session_handles_command_request(request: &HostRequest) -> bool {
     match request {
         HostRequest::BufferEvent { .. } | HostRequest::Message { .. } => true,
-        HostRequest::Action { name, argument } if name == "git" => argument["argument"]
-            .as_str()
-            .is_some_and(|arg| !arg.trim().is_empty()),
+        HostRequest::Action { name, .. } => name == "git",
         _ => false,
     }
 }

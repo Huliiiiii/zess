@@ -96,7 +96,7 @@ impl HistorySummary {
             summary_rows.push(DisplayRow {
                 id: file.path().to_owned(),
                 text: path,
-                prefix: file.status_prefix(false),
+                prefix: file.status_prefix(),
                 cells,
                 style: file.style().into(),
                 ..DisplayRow::default()

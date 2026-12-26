@@ -58,7 +58,6 @@ enum StagePrediction {
 pub(super) enum CloseTarget {
     Layer(u64),
     Fullscreen(u64),
-    Preview(u64),
 }
 
 enum Action {
@@ -348,7 +347,7 @@ impl Replica {
         }
         for pending in &mut self.pending {
             if let Action::Save { close, .. } = &mut pending.action
-                && let Some(CloseTarget::Fullscreen(id) | CloseTarget::Preview(id)) = *close
+                && let Some(CloseTarget::Fullscreen(id)) = *close
                 && id == view
             {
                 *close = None;

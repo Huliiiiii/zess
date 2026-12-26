@@ -130,7 +130,6 @@ fn publish_page(
                     options: Value::Null,
                 }),
                 document: None,
-                patch_revision: None,
                 output: PluginOutput {
                     display: Some(Display {
                         rows: vec![DisplayRow {
@@ -358,7 +357,7 @@ fn a_failed_status_formatter_keeps_the_last_line_with_the_current_pane_backgroun
 fn git_status_counts_and_padding_follow_the_pane_background() {
     let (mut workbench, state) = document();
     set_status_config(&mut workbench, status_config());
-    workbench.pages.open("git", json!({}));
+    workbench.pages.open("git-commit-files", json!({}));
     let display = Display {
         status: json!({"git": {"additions": 123456, "deletions": 4}}),
         right_inset: 1,
@@ -373,7 +372,7 @@ fn git_status_counts_and_padding_follow_the_pane_background() {
         .iter()
         .map(|span| span.text.as_str())
         .collect::<String>();
-    assert!(title.starts_with(" NOR  git"), "{title:?}");
+    assert!(title.starts_with(" NOR  git-commit-files"), "{title:?}");
     assert!(
         active
             .iter()
@@ -458,7 +457,7 @@ fn split_panes_keep_the_active_mode_label_whole() {
     for (kind, select, escape) in [
         ("text", "select-mode", "escape"),
         ("files", "data.select-mode", "data.escape"),
-        ("git", "data.select-mode", "data.escape"),
+        ("git-commit-files", "data.select-mode", "data.escape"),
     ] {
         let (mut workbench, state) = document();
         set_status_config(&mut workbench, status_config());
@@ -682,13 +681,18 @@ fn a_file_page_prompts_for_the_register_until_a_name_or_cancellation() {
 #[test]
 fn a_git_yank_submitted_through_the_command_prompt_uses_the_selected_register_once() {
     let (mut workbench, state) = document();
-    workbench.pages.open("git", json!({}));
+    workbench.pages.open("git-commit-files", json!({}));
     publish_page(&mut workbench, &state, Display::default(), None);
 
     let mut registry = zess_plugin::Registry::<()>::default();
-    registry.buffer_command("git.yank-absolute-path", "", "git", "yank-absolute-path");
+    registry.buffer_command(
+        "git.commit-files.yank-absolute-path",
+        "",
+        "git-commit-files",
+        "yank-absolute-path",
+    );
     for (scope, mode, key, command) in [
-        ("git", "normal", "\"", "data.select-register"),
+        ("git-commit-files", "normal", "\"", "data.select-register"),
         ("global", "normal", ":", "command-prompt"),
         ("global", "prompt", "Enter", "prompt.submit"),
         ("global", "prompt", "Esc", "prompt.cancel"),
@@ -713,7 +717,9 @@ fn a_git_yank_submitted_through_the_command_prompt_uses_the_selected_register_on
             workbench.key(key, &state, 80).unwrap();
         }
         workbench.key(":", &state, 80).unwrap();
-        workbench.paste("git.yank-absolute-path", &state).unwrap();
+        workbench
+            .paste("git.commit-files.yank-absolute-path", &state)
+            .unwrap();
         let effects = workbench.key("Enter", &state, 80).unwrap();
         let [
             Effect::Command(CommandAction::Invoke {
@@ -725,7 +731,7 @@ fn a_git_yank_submitted_through_the_command_prompt_uses_the_selected_register_on
         else {
             panic!("yank did not invoke the Git command");
         };
-        assert_eq!(name, "git.yank-absolute-path");
+        assert_eq!(name, "git.commit-files.yank-absolute-path");
         assert_eq!(input.register, expected, "{keys:?}");
     }
 }

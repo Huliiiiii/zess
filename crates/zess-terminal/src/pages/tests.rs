@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 
 use super::*;
-use hegel::{TestCase, generators as gs};
 use zess_git::{DiffSide, DiffSource, DiffTarget, FileDiff, GitDiff};
 use zess_plugin::{
     FileSnapshot, PluginOutput, PreviewContent, PreviewLayout, PreviewPane, SnapshotId,
@@ -10,12 +9,12 @@ use zess_ui::DisplayRow;
 
 mod preview_cache;
 
-fn git_file_metadata(file_page: zess_plugin::GitFilePage) -> zess_protocol::resource::PageMetadata {
+fn sidebar_metadata() -> zess_protocol::resource::PageMetadata {
     zess_protocol::resource::PageMetadata {
         view_id: 12,
         buffer_id: 7,
         options: json!({}),
-        cache_policy: PageCachePolicy::GitFiles(file_page),
+        cache_policy: PageCachePolicy::GitSidebar,
         item_filter_domain: ItemFilterDomain::WorkspacePath,
     }
 }
@@ -29,7 +28,6 @@ fn rows(id: u64, generation: u64, names: &[&str]) -> ResourceUpdate {
         generation,
         metadata: None,
         document: None,
-        patch_revision: None,
         output: PluginOutput {
             display: Some(Display {
                 rows: names
@@ -70,7 +68,7 @@ fn rearranging_hidden_pages_preserves_the_visible_subscription() {
     let mut pages = Pages::default();
     pages.open("files", Value::Null);
     pages.open("outline", Value::Null);
-    pages.open("git", Value::Null);
+    pages.open("git-history", Value::Null);
     let subscription = pages.subscription().unwrap();
     pages.take_requests();
 
@@ -214,7 +212,7 @@ fn a_late_edit_updates_the_hidden_model_after_moving_to_another_pane() {
     let mut pages = Pages::default();
     pages.open("files", Value::Null);
     let origin = pages.subscription().unwrap();
-    pages.open("git", Value::Null);
+    pages.open("git-history", Value::Null);
     let mut positions = pages.stack_positions();
     let covered = positions.remove(0);
     let mut resources = PageResources::default();
@@ -227,7 +225,7 @@ fn a_late_edit_updates_the_hidden_model_after_moving_to_another_pane() {
     update.output.modified = Some(true);
     pages.apply(update);
     assert!(sibling.stack_page_info(&covered).2);
-    assert_eq!(pages.scope(), Some("git"));
+    assert_eq!(pages.scope(), Some("git-history"));
 }
 
 #[test]
@@ -330,7 +328,6 @@ fn git_recovery_does_not_make_a_document_scoped_outline_reusable_for_another_buf
         document_scoped: false,
         metadata: None,
         cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-        patch_revision: None,
         document: None,
         output: PluginOutput {
             git_worktree: Some(GitWorktreeUpdate::Snapshot(GitWorktreeSnapshot {
@@ -407,7 +404,7 @@ fn commands_carry_the_git_status_revision_of_the_displayed_rows() {
     use zess_protocol::resource::CachedRows;
 
     let mut pages = Pages::default();
-    pages.open("git", Value::Null);
+    pages.open("git-sidebar", Value::Null);
     let subscription = pages.subscription().unwrap();
     let row = "directory:src";
     let cached_entry = PageCacheEntry {
@@ -612,68 +609,6 @@ fn a_rejected_subscription_returns_to_the_origin_and_can_be_retried() {
 }
 
 #[test]
-fn git_count_publications_keep_each_files_cells_after_a_delta_or_reordered_snapshot() {
-    use zess_git::{
-        GitEntry, GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate,
-        LineStats, WorktreeEntryStatus,
-    };
-
-    for send_delta in [true, false] {
-        let mut pages = Pages::default();
-        pages.command("git", 1);
-        let id = pages.subscription().unwrap();
-        let pending = GitWorktreeSnapshot {
-            worktree: std::path::PathBuf::default(),
-            workspace: std::path::PathBuf::default(),
-            scan: GitStatusRevision::next(),
-            line_counts: GitLineCountPhase::Pending,
-            entries: ["z.txt", "a.txt"]
-                .map(|path| GitEntry {
-                    path: path.into(),
-                    original_path: None,
-                    status: WorktreeEntryStatus::Untracked,
-                    line_stats: None,
-                })
-                .into(),
-            path_warning: None,
-        };
-        let publish = |pages: &mut Pages, worktree| {
-            let mut update = rows(id, 0, &[]);
-            update.metadata = Some(git_file_metadata(zess_plugin::GitFilePage::Changes));
-            update.output.git_worktree = Some(worktree);
-            pages.apply(update);
-        };
-        publish(&mut pages, GitWorktreeUpdate::Snapshot(pending.clone()));
-
-        let mut counted = pending.clone();
-        counted.line_counts = GitLineCountPhase::Complete;
-        for (entry, additions) in counted.entries.iter_mut().zip([2, 7]) {
-            entry.line_stats = Some(LineStats {
-                additions,
-                deletions: 0,
-            });
-        }
-        let update = if send_delta {
-            GitWorktreeUpdate::Delta(counted.delta_from(&pending).unwrap())
-        } else {
-            counted.entries.reverse();
-            GitWorktreeUpdate::Snapshot(counted)
-        };
-        publish(&mut pages, update);
-
-        let display = &pages.stack.last().unwrap().display;
-        assert_eq!(
-            display
-                .rows
-                .iter()
-                .map(|row| (row.id.as_str(), row.cells[0].spans[0].text.as_str()))
-                .collect::<Vec<_>>(),
-            [("file:a.txt", "+7"), ("file:z.txt", "+2")],
-        );
-    }
-}
-
-#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "The render sequence keeps one page across initial load, refresh, and staging to compare when each indicator appears and what remains visible."
@@ -688,7 +623,7 @@ fn git_status_delays_queries_and_shows_writes_immediately() {
 
     let mut pages = Pages::default();
     pages.resize(100, 12);
-    pages.command("git", 1);
+    pages.open("git-sidebar", Value::Null);
     let id = pages.subscription().unwrap();
     let config = StatusConfig {
         builtin_statuslines: ["default".into()].into(),
@@ -737,24 +672,8 @@ fn git_status_delays_queries_and_shows_writes_immediately() {
     };
     update.output.git_worktree = Some(zess_git::GitWorktreeUpdate::Snapshot(snapshot.clone()));
     update.metadata = Some(PageMetadata {
-        item_filter_domain: ItemFilterDomain::default(),
-        cache_policy: PageCachePolicy::GitFiles(zess_plugin::GitFilePage::Changes),
-        view_id: 12,
-        buffer_id: 7,
         options: json!({"status-formats": {"loading": "GENERIC", "git-refreshing": "WAIT "}}),
-    });
-    update.output.requests.push(HostRequest::PreviewGroup {
-        panes: vec![PreviewPane::Surface {
-            id: "unstaged".into(),
-            path: "note.txt".into(),
-            header: "Unstaged".into(),
-            loading: false,
-            content: PreviewContent::Text {
-                text: "selected diff".into(),
-            },
-        }],
-        layout: PreviewLayout::Rows,
-        focus: false,
+        ..sidebar_metadata()
     });
     pages.apply(update);
     let loaded = render(&mut pages, now + delay);
@@ -801,8 +720,6 @@ fn git_status_delays_queries_and_shows_writes_immediately() {
     let writing = render(&mut pages, refresh_started + delay);
     assert_eq!(writing.matches("git … add -A").count(), 1);
     assert!(writing.contains("note.txt"));
-    assert!(writing.contains("│Unstaged"));
-    assert!(writing.contains("selected diff"));
     assert!(!writing.contains("WAIT"));
     assert!(!writing.contains("GENERIC"));
 
@@ -875,7 +792,7 @@ fn browser_rows_and_status_share_the_right_inset_beside_a_preview() {
 
     let mut pages = Pages::default();
     pages.resize(81, 8);
-    pages.command("git", 1);
+    pages.open("git-commit-files", json!({"commit": "abc"}));
     let mut update = rows(pages.subscription().unwrap(), 0, &["note.txt"]);
     update.metadata = Some(PageMetadata {
         item_filter_domain: ItemFilterDomain::default(),
@@ -963,7 +880,7 @@ fn browser_rows_and_status_share_the_right_inset_beside_a_preview() {
 fn moving_to_another_item_keeps_an_earlier_preview_from_taking_focus() {
     let mut pages = Pages::default();
     pages.resize(80, 24);
-    pages.command("git", 1);
+    pages.open("git-commit-files", json!({"commit": "abc"}));
     let id = pages.subscription().unwrap();
     pages.apply(rows(id, 0, &["first", "second"]));
     pages.command("data.move-down", 1);
@@ -976,7 +893,7 @@ fn moving_to_another_item_keeps_an_earlier_preview_from_taking_focus() {
         focus: true,
     });
     pages.apply(old);
-    assert_eq!(pages.scope(), Some("git"));
+    assert_eq!(pages.scope(), Some("git-commit-files"));
     assert_eq!(
         pages.snapshot().stack[0].selection.primary.as_deref(),
         Some("second")
@@ -1023,10 +940,10 @@ fn moving_and_copying_a_page_preserve_its_inactive_tabs_and_their_selection() {
     let origin = pages.subscription().unwrap();
     pages.apply(rows(origin, 0, &["commit"]));
     pages.switch_page(
-        "git",
+        "repository",
         "history",
-        "changes",
-        "git",
+        "branches",
+        "branch-list",
         &Value::Null,
         Some(&PageNavigationSource {
             kind: "git-history".into(),
@@ -1071,7 +988,7 @@ fn returning_to_a_restored_tab_recovers_its_child_page_and_return_point() {
     let switch = |current: &str, tab_kind: &str, source: &str, target: &str, kind: &str| {
         HostRequest::Navigate {
             navigation: Navigation::Page {
-                group: "git".into(),
+                group: "repository".into(),
                 current: current.into(),
                 page: target.into(),
                 kind: kind.into(),
@@ -1088,19 +1005,25 @@ fn returning_to_a_restored_tab_recovers_its_child_page_and_return_point() {
             "history",
             "git-history",
             "git-commit-files",
-            "changes",
-            "git"
+            "branches",
+            "branch-list"
         ),
         1
     ));
-    assert_eq!(pages.scope(), Some("git"));
+    assert_eq!(pages.scope(), Some("branch-list"));
     let saved = serde_json::to_value(pages.snapshot()).unwrap();
     let mut restored = Pages::default();
     restored.restore(serde_json::from_value(saved).unwrap());
     restored.take_requests();
 
     assert!(restored.request(
-        &switch("changes", "git", "git", "history", "git-history"),
+        &switch(
+            "branches",
+            "branch-list",
+            "branch-list",
+            "history",
+            "git-history"
+        ),
         1
     ));
     assert!(restored.take_requests().into_iter().any(|message| matches!(
@@ -1209,7 +1132,7 @@ fn assert_filter_projection(
 
 #[test]
 fn a_list_keeps_its_previous_rows_with_filtering_visible_until_the_current_filter_settles() {
-    for kind in ["files", "git", "git-sidebar"] {
+    for kind in ["files", "git-commit-files", "git-sidebar"] {
         let original = ["original.txt", "older.txt", "current.txt"];
         let mut pages = filterable_page(kind, &original);
         let id = pages.subscription().unwrap();
@@ -1284,7 +1207,7 @@ fn a_list_keeps_its_previous_rows_with_filtering_visible_until_the_current_filte
 
 #[test]
 fn a_settled_empty_filter_clears_the_previous_rows_and_selection() {
-    for kind in ["files", "git", "git-sidebar"] {
+    for kind in ["files", "git-commit-files", "git-sidebar"] {
         let mut pages = filterable_page(kind, &["current.txt"]);
         let id = pages.subscription().unwrap();
         let empty = request_filter(&mut pages, Some("missing"));
@@ -1295,7 +1218,7 @@ fn a_settled_empty_filter_clears_the_previous_rows_and_selection() {
 
 #[test]
 fn cancelling_the_filter_ignores_a_late_draft_result() {
-    for kind in ["files", "git", "git-sidebar"] {
+    for kind in ["files", "git-commit-files", "git-sidebar"] {
         let mut pages = filterable_page(kind, &["original.txt", "old.txt"]);
         let id = pages.subscription().unwrap();
         let draft = request_filter(&mut pages, Some("draft"));
@@ -1314,7 +1237,7 @@ fn cancelling_the_filter_ignores_a_late_draft_result() {
 
 #[test]
 fn a_failed_filter_keeps_the_previous_rows_and_reports_an_error() {
-    for kind in ["files", "git", "git-sidebar"] {
+    for kind in ["files", "git-commit-files", "git-sidebar"] {
         let mut pages = filterable_page(kind, &["original.txt", "new.txt"]);
         let id = pages.subscription().unwrap();
         let failing = request_filter(&mut pages, Some("failure"));
@@ -1594,9 +1517,12 @@ fn opening_a_snapshot_preview_uses_its_cursor_line() {
     ));
 }
 
-fn git_preview(id: u64, revision: Option<u64>) -> ResourceUpdate {
-    let mut update = rows(id, 0, &["file"]);
-    update.patch_revision = revision;
+#[test]
+fn the_diff_source_preview_uses_the_configured_gutter() {
+    let mut pages = Pages::default();
+    pages.resize(60, 8);
+    pages.open("review", Value::Null);
+    let mut update = rows(pages.subscription().unwrap(), 0, &["file"]);
     update.output.requests.push(HostRequest::PreviewGroup {
         panes: vec![PreviewPane::View {
             id: "unstaged".into(),
@@ -1624,15 +1550,7 @@ fn git_preview(id: u64, revision: Option<u64>) -> ResourceUpdate {
         layout: PreviewLayout::Columns,
         focus: true,
     });
-    update
-}
-
-#[test]
-fn the_diff_source_preview_uses_the_configured_gutter() {
-    let mut pages = Pages::default();
-    pages.resize(60, 8);
-    pages.command("git", 1);
-    pages.apply(git_preview(pages.subscription().unwrap(), None));
+    pages.apply(update);
 
     for (options, expected) in [
         (json!({"gutter": false}), "  before"),
@@ -1668,119 +1586,6 @@ fn the_diff_source_preview_uses_the_configured_gutter() {
                 .trim_end(),
             expected
         );
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum GitPreviewEvent {
-    Reconnect,
-    Reopen,
-    Split,
-    CurrentPreview,
-    RetiredPreview,
-    PendingPreview,
-    PreviewWithoutPatch,
-    Message,
-}
-
-#[hegel::test(derandomize = true)]
-fn staging_requires_a_preview_published_by_the_live_subscription(tc: TestCase) {
-    use GitPreviewEvent::*;
-
-    let events = tc.draw(
-        gs::vecs(gs::sampled_from(vec![
-            Reconnect,
-            Reopen,
-            Split,
-            CurrentPreview,
-            RetiredPreview,
-            PendingPreview,
-            PreviewWithoutPatch,
-            Message,
-        ]))
-        .max_size(24),
-    );
-    let mut pages = Pages::default();
-    pages.resize(80, 24);
-    pages.command("git", 1);
-    let mut id = pages.subscription().unwrap();
-    pages.apply(git_preview(id, Some(1)));
-
-    let mut retired = None;
-    let mut patch_available = true;
-    for event in events {
-        tc.note(&format!("{event:?}"));
-        match event {
-            Reconnect | Reopen | Split => {
-                match event {
-                    Reconnect => pages.reconnect(),
-                    Reopen => {
-                        if matches!(pages.kind(), Some("diff" | "diff-text")) {
-                            assert!(pages.command("quit", 1));
-                            assert_eq!(pages.scope(), Some("git"));
-                            assert_eq!(pages.subscription(), Some(id));
-                            if !patch_available {
-                                assert!(pages.command("diff.apply-selection", 1));
-                                assert!(pages.take_actions().is_empty());
-                            }
-                        }
-                        assert!(pages.command("quit", 1));
-                        assert!(pages.subscription().is_none());
-                        assert!(pages.command("git", 1));
-                    }
-                    Split => pages = pages.split().unwrap(),
-                    _ => unreachable!(),
-                }
-                retired = Some(id);
-                id = pages.subscription().unwrap();
-                assert_ne!(Some(id), retired);
-                patch_available = false;
-                assert!(
-                    render_preview(&mut pages)
-                        .rows
-                        .iter()
-                        .any(|row| { row.spans.iter().any(|span| span.text.contains("after")) })
-                );
-            }
-            CurrentPreview => {
-                pages.apply(git_preview(id, Some(1)));
-                patch_available = true;
-            }
-            RetiredPreview => {
-                if let Some(retired) = retired {
-                    pages.apply(git_preview(retired, Some(1)));
-                }
-            }
-            PendingPreview | Message => {
-                let mut update = rows(id, 0, &["file"]);
-                update.output.requests.push(match event {
-                    PendingPreview => {
-                        patch_available = false;
-                        HostRequest::PreviewPending
-                    }
-                    _ => HostRequest::Message {
-                        text: "Done".into(),
-                    },
-                });
-                pages.apply(update);
-            }
-            PreviewWithoutPatch => {
-                pages.apply(git_preview(id, None));
-                patch_available = false;
-            }
-        }
-        assert!(pages.command("diff.apply-selection", 1));
-        let actions = pages.take_actions();
-        if patch_available {
-            assert!(matches!(
-                actions.as_slice(),
-                [CommandAction::ApplyPagePatch {
-                    subscription_id, request,
-                }] if *subscription_id == id && request.revision == 1
-            ));
-        } else {
-            assert!(actions.is_empty(), "emitted a patch from an old preview");
-        }
     }
 }
 
@@ -1849,7 +1654,6 @@ fn late_results_for_a_closed_page_release_its_fullscreen_document() {
         buffer_id: 8,
         line: 0,
         fullscreen: true,
-        live_diff: None,
     });
     let publication = pages.apply(update);
 
@@ -1869,7 +1673,7 @@ fn late_results_for_a_closed_page_release_its_fullscreen_document() {
 fn source_navigation_tracks_its_target_across_local_interaction() {
     let mut pages = Pages::default();
     pages.resize(80, 24);
-    pages.command("git", 1);
+    pages.open("review", Value::Null);
     let mut update = rows(pages.subscription().unwrap(), 0, &["file", "second"]);
     update.output.requests.push(HostRequest::Preview {
         path: "file".into(),
@@ -1921,9 +1725,7 @@ fn source_navigation_tracks_its_target_across_local_interaction() {
                 buffer_id,
                 line: 0,
                 fullscreen,
-                live_diff: None,
             }),
-            patch_revision: None,
             output: PluginOutput::default(),
         }
     };
@@ -1931,7 +1733,7 @@ fn source_navigation_tracks_its_target_across_local_interaction() {
     let response = request_source(&mut pages, 8, true);
     assert!(pages.command("preview.return", 1));
     assert!(pages.apply(response).document.is_none());
-    assert_eq!(pages.scope(), Some("git"));
+    assert_eq!(pages.scope(), Some("review"));
     assert!(matches!(
         pages.take_actions().as_slice(),
         [CommandAction::ClosePageDocument {
@@ -1960,7 +1762,6 @@ fn a_sibling_git_publication_discards_source_navigation_for_the_removed_item() {
         GitEntry, GitLineCountPhase, GitStatusRevision, GitWorktreeSnapshot, GitWorktreeUpdate,
         WorktreeEntryStatus,
     };
-    use zess_plugin::GitFilePage;
 
     let mut pages = Pages::default();
     pages.set_workspace("/repo".into());
@@ -1986,7 +1787,7 @@ fn a_sibling_git_publication_discards_source_navigation_for_the_removed_item() {
         })
     };
     let mut initial = rows(sidebar, 0, &["file:a", "file:b"]);
-    initial.metadata = Some(git_file_metadata(GitFilePage::Sidebar));
+    initial.metadata = Some(sidebar_metadata());
     initial.output.git_worktree = Some(snapshot(&["a", "b"]));
     initial.output.requests.push(HostRequest::Preview {
         path: "a".into(),
@@ -2036,9 +1837,7 @@ fn a_sibling_git_publication_discards_source_navigation_for_the_removed_item() {
             buffer_id: 57,
             line: 0,
             fullscreen: true,
-            live_diff: None,
         }),
-        patch_revision: None,
         output: PluginOutput::default(),
     });
     assert!(reply.document.is_none());
@@ -2060,7 +1859,7 @@ fn a_plugin_named_git_keeps_its_rows_when_the_worktree_replica_is_loaded() {
     pages.set_workspace("/repo".into());
     pages.open("git", Value::Null);
     let mut update = rows(pages.subscription().unwrap(), 0, &["custom-row"]);
-    let mut metadata = git_file_metadata(zess_plugin::GitFilePage::Changes);
+    let mut metadata = sidebar_metadata();
     metadata.cache_policy = PageCachePolicy::Rows;
     metadata.item_filter_domain = ItemFilterDomain::Text;
     update.metadata = Some(metadata);

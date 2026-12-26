@@ -9,8 +9,6 @@ mod grid;
 mod history;
 mod multi_file_diff;
 mod page_return;
-mod patch_revision;
-mod preview_loading;
 mod project_comparisons;
 mod project_symbols;
 mod remote;
@@ -18,6 +16,12 @@ mod staging;
 mod temporary_navigation;
 mod totals;
 mod tree;
+
+fn open_commit_files(session: &mut Session) {
+    open_history(session);
+    session.input("Enter");
+    settle(session);
+}
 
 fn sidebar_input(generation: u64) -> PageInput {
     PageInput {
@@ -50,19 +54,6 @@ fn subscribe_sidebar(session: &mut Session) {
     });
 }
 
-fn trailing_text(row: &DisplayRow) -> String {
-    row.cells
-        .iter()
-        .map(|cell| {
-            cell.spans
-                .iter()
-                .map(|span| span.text.as_str())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn nested_changes() -> Fixture {
     let fixture = Fixture::new();
     git(&fixture, &["init", "--quiet"]);
@@ -85,167 +76,6 @@ fn nested_changes() -> Fixture {
 }
 
 #[test]
-fn directory_diffs_include_all_changed_descendants_of_collapsed_directories() {
-    let fixture = nested_changes();
-    let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
-    let source = session.client_state.focus;
-    for key in ["g", "e", "h", "h"] {
-        session.input(key);
-    }
-    settle(&mut session);
-    assert_eq!(selected_row(&session, source).id, "directory:dir");
-    let group = session
-        .client_state
-        .views
-        .page(source)
-        .previews
-        .as_ref()
-        .unwrap();
-    assert_eq!(group.members.len(), 2);
-    for (slot, side, expected) in [
-        (
-            "unstaged",
-            zess_git::DiffSide::Unstaged,
-            vec![
-                "dir/nested/deeper/new.txt",
-                "dir/nested/deleted.txt",
-                "dir/modified.txt",
-            ],
-        ),
-        (
-            "staged",
-            zess_git::DiffSide::Staged,
-            vec!["dir/modified.txt"],
-        ),
-    ] {
-        let member = group
-            .members
-            .iter()
-            .find(|member| member.id == slot)
-            .unwrap();
-        let Buffer::PreviewDiff { path, diff } = &session.buffers[&member.buffer()] else {
-            panic!("expected directory diff");
-        };
-        assert_eq!(path, "dir");
-        assert_eq!(diff.source, Some(zess_git::DiffSource::Changes { side }));
-        assert_eq!(
-            diff.files
-                .iter()
-                .map(|file| file.target.path.as_str())
-                .collect::<Vec<_>>(),
-            expected
-        );
-        let bodies = diff
-            .index
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.kind == Some(zess_git::patch::LineKind::Addition))
-            .map(|(index, _)| diff.line(index))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            bodies,
-            if slot == "unstaged" {
-                vec!["+untracked", "+worktree"]
-            } else {
-                vec!["+staged"]
-            }
-        );
-    }
-    assert_eq!(session.client_state.focus, source);
-}
-
-#[test]
-fn returning_from_a_directory_diff_restores_the_single_file_preview_in_the_same_views() {
-    let fixture = nested_changes();
-    let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
-    let source = session.client_state.focus;
-    for key in ["g", "e"] {
-        session.input(key);
-    }
-    settle(&mut session);
-    let previous = session
-        .client_state
-        .views
-        .page(source)
-        .previews
-        .as_ref()
-        .unwrap()
-        .members
-        .iter()
-        .map(|member| {
-            (
-                member.id.clone(),
-                member.view().unwrap().id,
-                member.buffer(),
-            )
-        })
-        .collect::<Vec<_>>();
-    session.input("h");
-    settle(&mut session);
-    for key in ["g", "e"] {
-        session.input(key);
-    }
-    settle(&mut session);
-    let group = session
-        .client_state
-        .views
-        .page(source)
-        .previews
-        .as_ref()
-        .unwrap();
-    assert_eq!(group.members.len(), 2);
-    for (slot, view, buffer) in previous {
-        let member = group
-            .members
-            .iter()
-            .find(|member| member.id == slot)
-            .unwrap();
-        assert_eq!(member.view().unwrap().id, view);
-        assert_eq!(member.buffer(), buffer);
-        let Buffer::PreviewDiff { path, diff } = &session.buffers[&buffer] else {
-            panic!("expected file diff");
-        };
-        assert_eq!(path, "dir/modified.txt");
-        assert_eq!(diff.files.len(), 1);
-        assert_eq!(diff.files[0].target.path, "dir/modified.txt");
-    }
-    assert_eq!(session.client_state.focus, source);
-}
-
-#[test]
-fn quitting_a_directory_diff_returns_to_changes_before_closing_the_page() {
-    let fixture = nested_changes();
-    let mut session = fixture.session(&[]);
-    let buffer = session.client_state.views[&session.client_state.focus]
-        .location
-        .buffer;
-    session.command("git").unwrap();
-    settle(&mut session);
-    let source = session.client_state.focus;
-    let changes = session.client_state.views[&source].location.buffer;
-    for key in ["g", "e", "h"] {
-        session.input(key);
-    }
-    session.command("git.preview").unwrap();
-    settle(&mut session);
-    assert_ne!(session.client_state.focus, source);
-    session.command("quit").unwrap();
-    assert_eq!(session.client_state.focus, source);
-    assert_eq!(session.client_state.views[&source].location.buffer, changes);
-    session.command("quit").unwrap();
-    settle(&mut session);
-    assert_eq!(session.client_state.views[&source].location.buffer, buffer);
-    assert!(preview_groups(&session).next().is_none());
-    assert_eq!(session.client_state.views.values().count(), 1);
-    assert!(!session.exiting());
-}
-
-#[test]
 fn historical_directory_diffs_use_commit_files_after_the_directory_is_deleted() {
     let fixture = Fixture::new();
     git(&fixture, &["init", "--quiet"]);
@@ -256,13 +86,8 @@ fn historical_directory_diffs_use_commit_files_after_the_directory_is_deleted() 
     git(&fixture, &["commit", "--quiet", "-m", "historical files"]);
     fs::remove_dir_all(fixture.0.join("archive")).unwrap();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
-    for key in ["C-w", "2", "Enter"] {
-        session.input(key);
-        settle(&mut session);
-    }
     for key in ["g", "e", "h"] {
         session.input(key);
     }
@@ -302,17 +127,16 @@ fn historical_directory_diffs_use_commit_files_after_the_directory_is_deleted() 
 }
 
 #[test]
-fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
+fn reading_a_diff_and_returning_to_commit_files_follow_configured_bindings() {
     let scripts = Fixture::new();
     let (fixture, _) = repository();
     for (read, custom) in [("Enter", false), ("o", true)] {
         let config = custom.then(|| scripts.write(
             "custom-key.w",
-            "configure\n  keys git (normal select)\n    \"o\" \"git.open\"\n  keys git-diff normal\n    \"q\" \"preview.return\"",
+            "configure\n  keys git-commit-files (normal select)\n    \"o\" \"git.commit-files.open\"\n  keys diff normal\n    \"q\" \"preview.return\"",
         ));
         let mut session = Session::new(fixture.0.clone(), &[], config).unwrap();
-        session.command("git").unwrap();
-        settle(&mut session);
+        open_commit_files(&mut session);
         let source = session.client_state.focus;
         let source_buffer = session.client_state.views[&source].location.buffer;
         let preview = session.preview_target(source).unwrap();
@@ -329,8 +153,8 @@ fn reading_a_diff_and_returning_to_changes_follow_configured_bindings() {
             panic!("{}", session.client_state.status)
         };
         assert_eq!(
-            diff.raw.lines().skip(4).collect::<Vec<_>>(),
-            ["@@ -1 +1 @@", "-historical", "+working"]
+            diff.raw.lines().skip(5).collect::<Vec<_>>(),
+            ["@@ -0,0 +1 @@", "+historical"]
         );
         session
             .execute_command("diff.range-selection", &serde_json::json!({}))
@@ -368,10 +192,12 @@ fn enter_can_be_rebound_to_an_edit_layer_that_stays_open_after_write() {
     let (fixture, path) = repository();
     let config = scripts.write(
         "custom-key.w",
-        "configure\n  keys git (normal select)\n    \"Enter\" \"git.edit-layer\"",
+        "configure\n  keys files (normal select)\n    \"Enter\" \"files.edit-layer\"",
     );
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    session.command("git").unwrap();
+    session.command("files").unwrap();
+    settle(&mut session);
+    session.input("j");
     settle(&mut session);
     let source = session.client_state.focus;
     session.input("Enter");
@@ -395,12 +221,8 @@ fn enter_can_be_rebound_to_an_edit_layer_that_stays_open_after_write() {
 fn enter_reads_historical_diffs_and_escape_returns_through_the_history() {
     let (fixture, path) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
-    session.input("C-w");
-    session.input("]");
-    settle(&mut session);
     let history = session.client_state.views[&source].location.buffer;
     session.input("Enter");
     settle(&mut session);
@@ -429,57 +251,6 @@ fn enter_reads_historical_diffs_and_escape_returns_through_the_history() {
     session.input("Esc");
     settle(&mut session);
     assert_eq!(session.client_state.views[&source].location.buffer, history);
-}
-
-#[test]
-fn numbered_pages_select_changes_and_history_without_toggling_the_current_page() {
-    let (fixture, _) = repository();
-    let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
-    let source = session.client_state.focus;
-    let changes = session.client_state.views[&source].location.buffer;
-    for key in ["C-w", "1"] {
-        session.input(key);
-    }
-    assert_eq!(session.client_state.views[&source].location.buffer, changes);
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
-    settle(&mut session);
-    let history = session.client_state.views[&source].location.buffer;
-    assert_ne!(history, changes);
-    assert_eq!(
-        view_snapshot(&mut session, source)
-            .tabs
-            .iter()
-            .map(|tab| (tab.label.as_str(), tab.command.as_str(), tab.active))
-            .collect::<Vec<_>>(),
-        [
-            ("Changes", "git.history.page-changes", false),
-            ("History", "git.history.page-history", true),
-        ]
-    );
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
-    assert_eq!(session.client_state.views[&source].location.buffer, history);
-    for key in ["C-w", "1"] {
-        session.input(key);
-    }
-    settle(&mut session);
-    assert_eq!(session.client_state.views[&source].location.buffer, changes);
-    assert_eq!(
-        view_snapshot(&mut session, source)
-            .tabs
-            .iter()
-            .map(|tab| (tab.label.as_str(), tab.command.as_str(), tab.active))
-            .collect::<Vec<_>>(),
-        [
-            ("Changes", "git.page-changes", true),
-            ("History", "git.page-history", false),
-        ]
-    );
 }
 
 fn group_request(text: &str, loading: bool) -> HostRequest {
@@ -553,139 +324,11 @@ fn loading_updates_preserve_preview_group_members_and_geometry() {
     }
 }
 
-fn diff_preview_buffers(session: &Session, source: ViewId) -> Vec<(ViewId, BufferId)> {
-    let members = session
-        .client_state
-        .views
-        .page(source)
-        .previews
-        .as_ref()
-        .unwrap()
-        .members
-        .iter()
-        .map(|member| {
-            (
-                member.view().unwrap().id,
-                session.client_state.views[&member.view().unwrap().id]
-                    .location
-                    .buffer,
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(members.len(), 2);
-    members
-}
-
-fn assert_diff_previews_released(
-    session: &Session,
-    members: &[(ViewId, BufferId)],
-    file_queries: usize,
-) {
-    assert!(preview_groups(session).next().is_none());
-    assert!(members.iter().all(
-        |(view, buffer)| !session.client_state.views.contains_key(view)
-            && !session.buffers.contains_key(buffer)
-    ));
-    let stats = session.services.borrow_mut().call_script(
-        &mut zess_services::ScriptJobs::default(),
-        "service.stats",
-        &json!({}),
-    );
-    assert_eq!(stats["jobs"], 0);
-    assert_eq!(stats["observed_queries"], file_queries);
-}
-
-#[test]
-fn closing_changes_after_leaving_either_diff_pane_releases_its_previews() {
-    let (fixture, path) = repository();
-    git(&fixture, &["add", "note.txt"]);
-    fs::write(&path, "another worktree change\n").unwrap();
-    for slot in ["unstaged", "staged"] {
-        let mut session = fixture.session(&[]);
-        let buffer = session.client_state.views[&session.client_state.focus]
-            .location
-            .buffer;
-        session.command("git").unwrap();
-        let source = session.client_state.focus;
-        settle(&mut session);
-        let members = diff_preview_buffers(&session, source);
-        let target = session
-            .client_state
-            .views
-            .page(source)
-            .previews
-            .as_ref()
-            .unwrap()
-            .members
-            .iter()
-            .find(|member| member.id == slot)
-            .unwrap()
-            .view()
-            .unwrap()
-            .id;
-        session.focus_view(target).unwrap();
-        session
-            .execute_command("diff.range-selection", &serde_json::json!({}))
-            .unwrap();
-        assert!(matches!(
-            session.client_state.views[&target].location.diff_selection,
-            diff::Selection::Range { .. }
-        ));
-        session.command("quit").unwrap();
-        assert_eq!(session.client_state.focus, source);
-        assert!(
-            members
-                .iter()
-                .all(|(view, _)| session.client_state.views.contains_key(view))
-        );
-        session.command("quit").unwrap();
-        settle(&mut session);
-        assert_eq!(session.client_state.focus, source);
-        assert_eq!(session.client_state.views[&source].location.buffer, buffer);
-        assert!(!session.exiting());
-        assert_eq!(panes(&session).len(), 1);
-        assert_diff_previews_released(&session, &members, 0);
-        session.command("git").unwrap();
-        settle(&mut session);
-        assert_eq!(
-            session
-                .client_state
-                .views
-                .page(source)
-                .previews
-                .as_ref()
-                .unwrap()
-                .members
-                .len(),
-            2
-        );
-        assert_eq!(session.client_state.focus, source);
-    }
-}
-
-#[test]
-fn leaving_changes_releases_both_diff_previews_and_their_observations() {
-    let (fixture, path) = repository();
-    git(&fixture, &["add", "note.txt"]);
-    fs::write(&path, "another worktree change\n").unwrap();
-    for (command, file_queries) in [("edit note.txt", 1), ("quit", 0)] {
-        let mut session = fixture.session(&[]);
-        session.command("git").unwrap();
-        settle(&mut session);
-        let source = session.client_state.focus;
-        let members = diff_preview_buffers(&session, source);
-        session.command(command).unwrap();
-        assert_diff_previews_released(&session, &members, file_queries);
-        assert!(!session.exiting());
-    }
-}
-
 #[test]
 fn owned_preview_and_layer_buffers_cannot_be_selected_as_editor_buffers() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
     let owned = session
         .client_state
@@ -718,6 +361,7 @@ fn owned_preview_and_layer_buffers_cannot_be_selected_as_editor_buffers() {
         assert_eq!(panes(&session), layout);
     }
     session.input("e");
+    settle(&mut session);
     let layer = session.client_state.focus;
     let temporary = session.client_state.views[&layer].location.buffer;
     session.command("buffers").unwrap();
@@ -977,8 +621,7 @@ fn opening_files_from_help_pinned_beside_a_diff_keeps_its_previews_visible() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
     session.resize(180, 40);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let git_source = session.client_state.focus;
     session.input("Enter");
     for key in ["space", "?", "p"] {
@@ -1020,44 +663,30 @@ fn opening_files_from_help_pinned_beside_a_diff_keeps_its_previews_visible() {
 }
 
 #[test]
-fn help_pinned_beside_staged_diff_survives_page_changes_and_closing_its_source() {
-    let (fixture, path) = repository();
-    git(&fixture, &["add", "note.txt"]);
-    fs::write(&path, "another worktree change\n").unwrap();
+fn help_pinned_beside_a_commit_diff_survives_returning_to_history_and_closing_its_source() {
+    let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
-    let staged = session
-        .client_state
-        .views
-        .page(source)
-        .previews
-        .as_ref()
-        .unwrap()
-        .members
-        .iter()
-        .find(|member| member.id == "staged")
-        .unwrap()
-        .view()
-        .unwrap()
-        .id;
-    session.focus_view(staged).unwrap();
+    let preview = session.preview_target(source).unwrap();
+    session.focus_view(preview).unwrap();
     for key in ["space", "?", "p"] {
         session.input(key);
     }
     let help = session.client_state.focus;
     assert!(session.client_state.help.is_none());
     session.focus_view(source).unwrap();
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
+    session.input("Esc");
     settle(&mut session);
+    assert_eq!(
+        selected_row(&session, source).id,
+        git(&fixture, &["rev-parse", "HEAD"])
+    );
     assert!(panes(&session).iter().any(|(id, ..)| *id == help));
     session.input("Enter");
     settle(&mut session);
+    assert_eq!(selected_row(&session, source).id, "file:note.txt");
     assert!(panes(&session).iter().any(|(id, ..)| *id == help));
-    assert!(!session.client_state.views.contains_key(&staged));
     session.focus_view(help).unwrap();
     assert_eq!(session.client_state.focus, help);
     assert_eq!(view_snapshot(&mut session, help).header, "Help: Diff");
@@ -1065,6 +694,7 @@ fn help_pinned_beside_staged_diff_survives_page_changes_and_closing_its_source()
     session.command("quit").unwrap();
     assert!(!session.exiting());
     assert_eq!(session.client_state.focus, source);
+    assert!(!session.client_state.views.contains_key(&preview));
     assert!(preview_groups(&session).next().is_none());
     session.command("quit").unwrap();
     assert!(
@@ -1098,7 +728,7 @@ register-command "custom-key" 'workspace
   lambda : argument
     request-message "USER KEY"
 configure
-  git
+  git-sidebar
     header-style "keyword"
   keys user/git (normal select)
     "z" "custom-key"
@@ -1107,7 +737,7 @@ configure
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert!(session.generation > 0, "{}", session.client_state.status);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     let source = session.client_state.focus;
     session.command("customize-git").unwrap();
     let options = json!({"key-scope":"user/git", "statusline":"custom"});
@@ -1134,15 +764,17 @@ configure
     }
     settle(&mut session);
     assert_eq!(selected_row(&session, source).id, "file:note.txt");
-    assert_eq!(trailing_text(selected_row(&session, source)), "+1 -1");
+    let additions = session.client_state.views[&source].location.display.status["git"]["additions"]
+        .as_u64()
+        .unwrap();
     assert_eq!(
         session.client_state.views[&source].location.options,
         options
     );
-    fs::write(&path, "refreshed worktree\n").unwrap();
+    fs::write(&path, "refreshed\nworktree\n").unwrap();
     wait_until(&mut session, |session| {
-        let target = session.preview_target(source).unwrap();
-        matches!(&session.buffers[&session.client_state.views[&target].location.buffer], Buffer::PreviewDiff { diff, .. } if diff.raw.lines().skip(4).collect::<Vec<_>>() == ["@@ -1 +1 @@", "-historical", "+refreshed worktree"])
+        session.client_state.views[&source].location.display.status["git"]["additions"]
+            == additions + 1
     });
     assert_eq!(
         session.client_state.views[&source].location.options,
@@ -1160,8 +792,7 @@ configure
 fn a_split_diff_window_can_browse_files_without_replacing_the_original_diff() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
     session.input("Enter");
     let original = session.client_state.focus;
@@ -1189,9 +820,7 @@ fn a_split_diff_window_can_browse_files_without_replacing_the_original_diff() {
     };
     assert_eq!(diff.raw, patch);
     session.focus_view(source).unwrap();
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
+    session.input("Esc");
     settle(&mut session);
     assert_eq!(session.active_preview(independent), Some(file_preview));
     assert!(

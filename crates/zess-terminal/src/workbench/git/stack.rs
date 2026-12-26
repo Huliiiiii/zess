@@ -111,7 +111,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn reveal_git_target(
+    pub(in crate::workbench) fn reveal_git_target(
         &mut self,
         focus: bool,
         state: &SessionSnapshot,

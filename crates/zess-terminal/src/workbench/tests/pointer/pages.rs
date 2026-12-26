@@ -159,14 +159,14 @@ fn file_list() -> Terminal {
 }
 
 #[test]
-fn scrolling_the_git_file_tree_leaves_the_preview_untouched() {
+fn scrolling_the_commit_file_list_leaves_the_preview_untouched() {
     let mut terminal = Terminal::document("source\n");
     terminal
         .workbench
         .apply_request(
             HostRequest::OpenBuffer {
                 focus: false,
-                kind: "git".into(),
+                kind: "git-commit-files".into(),
                 argument: json!({}),
             },
             &terminal.state,

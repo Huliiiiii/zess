@@ -163,14 +163,7 @@ pub enum PageCachePolicy {
     /// The page can publish directory listings and can also publish plain rows, such as filter matches.
     FileTree,
     WorkspaceFiles,
-    GitFiles(GitFilePage),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GitFilePage {
-    Changes,
-    Sidebar,
+    GitSidebar,
 }
 
 impl PageCachePolicy {

@@ -756,7 +756,7 @@ fn find_uses_configured_bindings_and_appears_in_help() {
 }
 
 #[test]
-fn filtering_shows_the_query_once_and_preserves_git_page_headers() {
+fn filtering_shows_the_query_once_and_cancel_restores_the_applied_filter() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("needle.txt"), "content\n").unwrap();
     let status = std::process::Command::new("git")
@@ -765,9 +765,11 @@ fn filtering_shows_the_query_once_and_preserves_git_page_headers() {
         .status()
         .unwrap();
     assert!(status.success());
-    for kind in ["files", "git"] {
+    for (kind, matching_id) in [("files", "needle.txt"), ("git-sidebar", "file:needle.txt")] {
         let mut session = fixture.session(&[]);
-        session.command(kind).unwrap();
+        session
+            .open_plugin(session.client_state.focus, kind, json!({}))
+            .unwrap();
         settle(&mut session);
         let source = session.client_state.focus;
         session.input("/");
@@ -775,25 +777,9 @@ fn filtering_shows_the_query_once_and_preserves_git_page_headers() {
         assert_eq!(prompt_text(&mut session), "filter:needle");
         let before = view_snapshot(&mut session, source);
         assert_eq!(before.header, "");
-        if kind == "git" {
-            assert_eq!(
-                before
-                    .tabs
-                    .iter()
-                    .map(|tab| (tab.label.as_str(), tab.active))
-                    .collect::<Vec<_>>(),
-                [("Changes", true), ("History", false)]
-            );
-        }
         session.input("Enter");
         let filtered = view_snapshot(&mut session, source);
         assert_eq!(filtered.header.trim(), "/needle");
-        assert_eq!(filtered.tabs, before.tabs);
-        let matching_id = if kind == "git" {
-            "file:needle.txt"
-        } else {
-            "needle.txt"
-        };
         assert_eq!(
             session.client_state.views[&source].item_ids(),
             [matching_id]
@@ -803,7 +789,6 @@ fn filtering_shows_the_query_once_and_preserves_git_page_headers() {
         session.input("Esc");
         let updated = view_snapshot(&mut session, source);
         assert_eq!(updated.header, filtered.header);
-        assert_eq!(updated.tabs, before.tabs);
         assert_eq!(
             session.client_state.views[&source].item_ids(),
             [matching_id]

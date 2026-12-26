@@ -13,8 +13,8 @@ use zess_plugin::{
 };
 
 use super::{
-    Event, GitView, ItemPath, LoadResult, Model, Page, Services, cancelled_operation,
-    complete_operation, operation_failed,
+    Event, GitView, ItemPath, LoadResult, Model, Services, cancelled_operation, complete_operation,
+    operation_failed,
 };
 
 fn selected_paths(selection: &ItemSelection, files_only: bool) -> Result<Vec<SelectedPath>> {
@@ -277,22 +277,18 @@ enum MutationAction {
 }
 
 impl MutationAction {
-    const fn for_event(page: Page, event: Event) -> Option<Self> {
-        match (page, event) {
-            (Page::Changes | Page::Sidebar, Event::Stage) => Some(Self::Files(FileMutation::Stage)),
-            (Page::Changes | Page::Sidebar, Event::Unstage) => {
-                Some(Self::Files(FileMutation::Unstage))
-            }
-            (Page::Changes | Page::Sidebar, Event::Discard) => {
-                Some(Self::Files(FileMutation::Discard))
-            }
-            (Page::Changes, Event::Ignore) => Some(Self::Ignore(IgnoreDestination::Repository)),
-            (Page::Changes, Event::Exclude) => Some(Self::Ignore(IgnoreDestination::Local)),
+    const fn for_event(event: Event) -> Option<Self> {
+        match event {
+            Event::Stage => Some(Self::Files(FileMutation::Stage)),
+            Event::Unstage => Some(Self::Files(FileMutation::Unstage)),
+            Event::Discard => Some(Self::Files(FileMutation::Discard)),
+            Event::Ignore => Some(Self::Ignore(IgnoreDestination::Repository)),
+            Event::Exclude => Some(Self::Ignore(IgnoreDestination::Local)),
             _ => None,
         }
     }
 
-    fn select(self, page: Page, model: &Model, input: &PluginInput) -> Result<SelectedMutation> {
+    fn select(self, model: &Model, input: &PluginInput) -> Result<SelectedMutation> {
         if let ItemSelectionSource::PageCommand(revision) = input.item_selection_source {
             ensure!(
                 revision.is_some() && revision == model.item_source_revision(),
@@ -303,9 +299,12 @@ impl MutationAction {
             matches!(model.result, LoadResult::Ready | LoadResult::Partial),
             "Cannot change files while Git status is unavailable"
         );
-        let files_only = page == Page::Sidebar
-            && !(matches!(self, Self::Files(FileMutation::Stage))
-                && ItemPath::sidebar_stage_directory(&input.selection).is_some());
+        let files_only = match self {
+            Self::Files(FileMutation::Stage) | Self::Ignore(_) => {
+                ItemPath::sidebar_stage_directory(&input.selection).is_none()
+            }
+            Self::Files(FileMutation::Unstage | FileMutation::Discard) => true,
+        };
         let paths = selected_paths(&input.selection, files_only)?;
         ensure_paths_available(&paths, model.entries())?;
         let operation = match self {
@@ -457,15 +456,14 @@ impl MutationIntent {
 
     pub(super) fn capture<'a>(
         &self,
-        page: Page,
         event: Event,
         input: &'a PluginInput,
         model: &Model,
     ) -> Option<MutationCommand<'a>> {
-        if event == Event::LayerResult && matches!(page, Page::Changes | Page::Sidebar) {
+        if event == Event::LayerResult {
             return Some(MutationCommand::Confirm(&input.argument));
         }
-        let action = MutationAction::for_event(page, event)?;
+        let action = MutationAction::for_event(event)?;
         let selection = if matches!(model.mutation, MutationState::Writing { .. })
             || !matches!(self, Self::Idle)
         {
@@ -474,7 +472,7 @@ impl MutationIntent {
                 MutationAction::Files(_) => "Git file operation is running",
             }))
         } else {
-            action.select(page, model, input)
+            action.select(model, input)
         };
         Some(MutationCommand::Select {
             selection,

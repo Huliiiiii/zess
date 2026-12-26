@@ -271,17 +271,13 @@ impl Workbench {
         state: &SessionSnapshot,
         destination: impl FnOnce(&mut Self) -> Result<u64>,
     ) -> Result<()> {
-        let previews = if self.stack.layers[&source].len() == ids.len() {
-            self.check_stack_move(state, |view, _| view == source)?
-        } else {
-            Vec::new()
-        };
+        if self.stack.layers[&source].len() == ids.len() {
+            self.check_stack_move(state, |view, _| view == source)?;
+        }
         let focus = self.active_pane().unwrap().view_id;
         let target = destination(self)?;
         let index = self.stack.layers[&target].len();
-        self.move_layers(source, ids, target, index, focus)?;
-        self.release_preview_views(previews);
-        Ok(())
+        self.move_layers(source, ids, target, index, focus)
     }
 
     pub(super) fn move_layers(
@@ -334,7 +330,7 @@ impl Workbench {
             return Ok(());
         }
         let cache_page = matches!(removal, Removal::CachePage);
-        let previews = self.check_removal(ids, state, removal)?;
+        self.check_removal(ids, state, removal)?;
         let mut removed = self.stack.remove(ids);
         if cache_page {
             // The cached view may already be open again when the removal is undone.
@@ -354,7 +350,6 @@ impl Workbench {
         if !cache_page {
             self.release_removed_pages(&removed);
         }
-        self.release_preview_views(previews);
         self.stack.history.record(Edit {
             change: Change::Remove(origins.into_iter().zip(removed).collect()),
             focus: (self.active_pane().unwrap().view_id != previous_focus)
@@ -416,13 +411,12 @@ impl Workbench {
             _ => unreachable!("only history commands replay stack edits"),
         };
         let previous_focus = self.active_pane().context("no active pane")?;
-        let previews = match &edit.change {
+        match &edit.change {
             Change::Remove(entries) => {
                 self.check_restore(entries.iter().map(|(_, layer)| &layer.content))?;
-                Vec::new()
             }
             Change::Insert(ids) => {
-                let previews = self.check_removal(ids, state, Removal::Close)?;
+                self.check_removal(ids, state, Removal::Close)?;
                 if self
                     .stack
                     .layers
@@ -433,14 +427,13 @@ impl Workbench {
                     self.request_stack_exit(previous_focus, false, state, effects);
                     return Ok(());
                 }
-                previews
             }
             Change::Move(entries) => self.check_stack_move(state, |view, id| {
                 entries
                     .iter()
                     .any(|(origin, moved)| *moved == id && origin.view != view)
             })?,
-        };
+        }
 
         let history = &mut self.stack.history;
         let edit = if command == StackCommand::Undo {
@@ -469,7 +462,6 @@ impl Workbench {
         if let Change::Remove(entries) = &change {
             self.release_removed_pages(entries.iter().map(|(_, layer)| layer));
         }
-        self.release_preview_views(previews);
 
         let inverse = Edit {
             change,
@@ -490,8 +482,8 @@ impl Workbench {
                 let model = page.model_id();
                 let last = !std::iter::once(&self.pages)
                     .chain(self.other_pages.values())
-                    .flat_map(Pages::pane_editors)
-                    .any(|(other, _)| other.model_id() == model);
+                    .flat_map(Pages::pane_positions)
+                    .any(|other| other.model_id() == model);
                 let subscribed_copy = self.stack.layers.iter().any(|(&view, layers)| {
                     let Some(LayerContent::Page(visible)) =
                         layers.last().map(|layer| &layer.content)

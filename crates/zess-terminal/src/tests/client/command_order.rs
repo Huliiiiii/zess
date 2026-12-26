@@ -426,7 +426,6 @@ fn a_page_prompt_completes_while_exit_waits_for_conflict_resolution() {
             metadata,
             output,
             document: None,
-            patch_revision: None,
         },
     };
     let completed = |request_id, server_instance| ServerMessage::CommandResult {
@@ -647,8 +646,14 @@ fn resume_after_staging(
     );
     let mut registry = Registry::<()>::default();
     registry.register_command(
-        "git.sidebar",
+        "git",
         "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Native,
+    );
+    registry.register_action(
+        "git.sidebar",
+        "Toggle Git sidebar",
         zess_plugin::CommandScope::Workspace,
         CommandImplementation::Native,
     );
@@ -770,12 +775,9 @@ fn resume_after_staging(
                     ..Default::default()
                 },
                 document: None,
-                patch_revision: None,
                 metadata: Some(PageMetadata {
                     item_filter_domain: zess_plugin::ItemFilterDomain::WorkspacePath,
-                    cache_policy: zess_plugin::PageCachePolicy::GitFiles(
-                        zess_plugin::GitFilePage::Sidebar,
-                    ),
+                    cache_policy: zess_plugin::PageCachePolicy::GitSidebar,
                     view_id: 20,
                     buffer_id: 21,
                     options: serde_json::json!({}),

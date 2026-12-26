@@ -5,7 +5,6 @@ use std::{cell::RefCell, fs, process::Command, rc::Rc, time::Duration};
 use zess_git::{
     DiffRenderOptions, DiffSide, DiffSource, DiffTarget, TrackedChange, WorktreeEntryStatus,
 };
-use zess_plugin::{PreviewContent, PreviewPane};
 use zess_services::NativeServices;
 
 struct Workspace(std::path::PathBuf);
@@ -48,7 +47,7 @@ impl Workspace {
     fn plugin(&self) -> Git {
         Git::new(
             Rc::new(RefCell::new(NativeServices::new(&self.0).unwrap())),
-            Page::Changes,
+            Page::Sidebar,
         )
     }
 }
@@ -86,7 +85,6 @@ fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_com
     fs::write(workspace.0.join("second.txt"), "already staged\n").unwrap();
     workspace.git(&["add", "second.txt"]);
     let mut git = workspace.plugin();
-    git.page = Page::Sidebar;
     let mut input = initialize(&mut git);
     input.selection = browser::single(Some("file:first.txt".into()));
     input.selection.selected.push("file:second.txt".into());
@@ -128,7 +126,7 @@ fn staging_in_the_sidebar_preserves_selection_and_refreshes_only_the_changed_com
 
 #[cfg(target_os = "linux")]
 #[test]
-fn changes_with_non_utf8_paths_keep_other_files_actionable() {
+fn sidebar_entries_with_non_utf8_paths_keep_other_files_actionable() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     let workspace = Workspace::new();
@@ -176,13 +174,6 @@ fn changes_with_non_utf8_paths_keep_other_files_actionable() {
         ["file:good-target", "file:modified", "file:note-\u{fffd}"]
     );
     assert!(display.rows[0].text.contains("good-source"));
-    assert!(
-        display.rows[1]
-            .cells
-            .iter()
-            .any(|cell| { cell.spans.iter().any(|span| span.text == "+1") })
-    );
-
     input.selection = browser::single(Some("file:note-\u{fffd}".into()));
     input.event = "stage".into();
     git.update(&input).unwrap();
@@ -253,7 +244,6 @@ fn a_sidebar_range_crossing_a_directory_only_stages_the_selected_files() {
         fs::write(workspace.0.join(path), path).unwrap();
     }
     let mut git = workspace.plugin();
-    git.page = Page::Sidebar;
     let mut input = initialize(&mut git);
     input.selection = zess_plugin::ItemSelection {
         anchor: Some("file:a/x".into()),
@@ -270,7 +260,7 @@ fn a_sidebar_range_crossing_a_directory_only_stages_the_selected_files() {
 }
 
 #[test]
-fn directory_operations_include_changes_hidden_by_the_filter() {
+fn staging_a_directory_includes_changes_hidden_by_the_filter() {
     let workspace = Workspace::new();
     fs::create_dir(workspace.0.join("dir")).unwrap();
     for path in ["dir/visible.txt", "dir/hidden.txt", "outside.txt"] {
@@ -292,10 +282,6 @@ fn directory_operations_include_changes_hidden_by_the_filter() {
         workspace.git(&["diff", "--cached", "--name-only"]),
         "dir/hidden.txt\ndir/visible.txt\n"
     );
-    input.event = "unstage".into();
-    git.update(&input).unwrap();
-    ready(&mut git, &mut input);
-    assert_eq!(workspace.git(&["diff", "--cached", "--name-only"]), "");
     assert_eq!(
         fs::read_to_string(workspace.0.join("dir/hidden.txt")).unwrap(),
         "dir/hidden.txt"
@@ -390,20 +376,13 @@ fn discard_requires_its_own_confirmation_and_restores_the_original_selection_fro
 }
 
 #[test]
-fn directory_selection_includes_collapsed_children_once_and_warns_before_deleting_untracked_files()
-{
+fn discard_warns_before_deleting_an_untracked_file() {
     let workspace = Workspace::new();
     fs::create_dir_all(workspace.0.join("dir/nested")).unwrap();
     fs::write(workspace.0.join("dir/nested/new"), "new\n").unwrap();
     let mut git = workspace.plugin();
     let mut input = initialize(&mut git);
-    input.selection = browser::single(Some("directory:dir".into()));
-    input.event = "left".into();
-    let collapsed = git.update(&input).unwrap().display.unwrap();
-    assert_eq!(collapsed.rows.len(), 1);
-    assert_eq!(collapsed.rows[0].id, "directory:dir");
-
-    input.selection.selected = vec!["directory:dir".into(), "file:dir/nested/new".into()];
+    input.selection = browser::single(Some("file:dir/nested/new".into()));
     input.event = "discard".into();
     let output = git.update(&input).unwrap();
     let HostRequest::MiniBuffer {
@@ -457,6 +436,28 @@ fn stage_without_delivering_completion(git: &mut Git, input: &mut PluginInput) {
 }
 
 #[test]
+fn ignoring_a_sidebar_directory_writes_a_directory_rule_to_gitignore() {
+    let workspace = Workspace::new();
+    fs::create_dir(workspace.0.join("build")).unwrap();
+    fs::write(workspace.0.join("build/output"), "generated").unwrap();
+    let mut git = workspace.plugin();
+    let mut input = initialize(&mut git);
+    input.selection = browser::single(Some("directory:build".into()));
+    input.event = "ignore".into();
+    git.update(&input).unwrap();
+    ready(&mut git, &mut input);
+
+    assert_eq!(
+        fs::read_to_string(workspace.0.join(".gitignore")).unwrap(),
+        "/build/\n"
+    );
+    assert_eq!(
+        workspace.git(&["check-ignore", "build/output"]),
+        "build/output\n"
+    );
+}
+
+#[test]
 fn ignoring_after_staging_waits_for_the_status_refresh() {
     let workspace = Workspace::new();
     fs::write(workspace.0.join("file"), "head\n").unwrap();
@@ -497,243 +498,6 @@ fn unstaging_after_staging_completes_uses_the_refreshed_index_status() {
         fs::read_to_string(workspace.0.join("file")).unwrap(),
         "worktree\n"
     );
-}
-
-#[test]
-fn switching_pages_is_handled_when_the_same_update_receives_a_mutation_result() {
-    let workspace = Workspace::new();
-    fs::write(workspace.0.join("file"), "new\n").unwrap();
-    let mut git = workspace.plugin();
-    let mut input = initialize(&mut git);
-    stage_without_delivering_completion(&mut git, &mut input);
-    input.event = "page-history".into();
-    let output = git.update(&input).unwrap();
-    let navigations = output
-        .requests
-        .iter()
-        .filter_map(|request| match request {
-            HostRequest::Navigate {
-                navigation:
-                    Navigation::Page {
-                        group,
-                        current,
-                        page,
-                        kind,
-                        ..
-                    },
-            } => Some((
-                group.as_str(),
-                current.as_str(),
-                page.as_str(),
-                kind.as_str(),
-            )),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(navigations, [("git", "changes", "history", "git-history")]);
-}
-
-#[test]
-fn opening_after_staging_completes_focuses_the_refreshed_staged_diff() {
-    let workspace = Workspace::new();
-    fs::write(workspace.0.join("file"), "new\n").unwrap();
-    let mut git = workspace.plugin();
-    let mut input = initialize(&mut git);
-    stage_without_delivering_completion(&mut git, &mut input);
-    input.event = "open".into();
-    let mut output = git.update(&input).unwrap();
-    input.event = "tick".into();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        for request in output.requests {
-            if let HostRequest::PreviewGroup {
-                panes, focus: true, ..
-            } = request
-            {
-                assert_eq!(panes.len(), 1);
-                let PreviewPane::View {
-                    id,
-                    content: PreviewContent::GitDiff { diff },
-                    loading,
-                    ..
-                } = &panes[0]
-                else {
-                    panic!("expected the refreshed Git diff");
-                };
-                assert_eq!(id, "staged");
-                assert!(!loading);
-                assert_eq!(
-                    diff.source,
-                    DiffSource::Changes {
-                        side: DiffSide::Staged
-                    }
-                );
-                assert_eq!(diff.files.len(), 1);
-                assert_eq!(diff.files[0].target.path, "file");
-                let additions = diff.files[0]
-                    .raw
-                    .lines()
-                    .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
-                    .collect::<Vec<_>>();
-                assert_eq!(additions, ["+new"]);
-                return;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the refreshed diff did not receive focus"
-        );
-        std::thread::yield_now();
-        output = git.update(&input).unwrap();
-    }
-}
-
-#[test]
-fn navigating_changes_requests_the_selected_files_panes_before_its_diff_is_ready() {
-    let workspace = Workspace::new();
-    fs::write(workspace.0.join("first"), "initial\n").unwrap();
-    fs::write(workspace.0.join("partial"), "index\n").unwrap();
-    fs::write(workspace.0.join("staged"), "index\n").unwrap();
-    workspace.git(&["add", "."]);
-    fs::write(workspace.0.join("partial"), "worktree\n").unwrap();
-    let mut git = workspace.plugin();
-    let mut input = input();
-    input.selection = browser::single(Some("file:first".into()));
-    input.event = "init".into();
-    git.update(&input).unwrap();
-    ready(&mut git, &mut input);
-    input.event = "select".into();
-    input.argument = json!({"navigation": "step"});
-    git.update(&input).unwrap();
-    for (path, slots) in [
-        ("partial", &["unstaged", "staged"][..]),
-        ("staged", &["staged"][..]),
-        ("partial", &["unstaged", "staged"][..]),
-    ] {
-        input.selection = browser::single(Some(format!("file:{path}")));
-        let output = git.update(&input).unwrap();
-        let panes = output
-            .requests
-            .iter()
-            .find_map(|request| match request {
-                HostRequest::PreviewGroup { panes, .. } => Some(panes),
-                _ => None,
-            })
-            .expect("the selected file's preview panes should be known during debounce");
-        assert_eq!(panes.iter().map(PreviewPane::id).collect::<Vec<_>>(), slots);
-        assert!(panes.iter().all(|pane| matches!(pane,
-            PreviewPane::Surface { path: target, loading: true, .. } if target == path
-        )));
-    }
-}
-
-#[test]
-fn navigation_during_a_mutation_refresh_keeps_the_previous_diff_until_settled() {
-    let workspace = Workspace::new();
-    fs::write(workspace.0.join("file"), "new\n").unwrap();
-    let mut git = workspace.plugin();
-    let mut input = initialize(&mut git);
-    input.selection = browser::single(Some("file:file".into()));
-    input.event = "preview".into();
-    let mut output = git.update(&input).unwrap();
-    input.event = "tick".into();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(panes) = output.requests.iter().find_map(|request| match request {
-            HostRequest::PreviewGroup { panes, .. } if panes.iter().all(|pane| !pane.loading()) => {
-                Some(panes)
-            }
-            _ => None,
-        }) {
-            assert!(
-                matches!(&panes[..], [PreviewPane::View { id, path, content: PreviewContent::GitDiff { diff }, .. }]
-                if id == "unstaged" && path == "file" && diff.files.len() == 1 && diff.files[0].target.path == "file")
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "initial diff did not finish");
-        std::thread::yield_now();
-        output = git.update(&input).unwrap();
-    }
-    input.event = "select".into();
-    let navigation_started = Instant::now();
-    git.update(&input).unwrap();
-    stage_without_delivering_completion(&mut git, &mut input);
-    input.event = "select".into();
-    let output = git.update(&input).unwrap();
-    assert!(
-        !output
-            .requests
-            .iter()
-            .any(|request| matches!(request, HostRequest::PreviewGroup { panes, .. } if panes.iter().all(|pane| !pane.loading())))
-    );
-    input.event = "fs_changed".into();
-    let mut output = git.update(&input).unwrap();
-    input.event = "tick".into();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(
-            !output
-                .requests
-                .iter()
-                .any(|request| matches!(request, HostRequest::PreviewGroup { panes, .. } if panes.iter().all(|pane| !pane.loading())))
-        );
-        assert!(
-            output
-                .requests
-                .iter()
-                .any(|request| matches!(request, HostRequest::PreviewPending)
-                    || matches!(request, HostRequest::PreviewGroup { panes, .. } if panes.iter().any(PreviewPane::loading)))
-        );
-        if git.views[&(1, 1)].load.is_none() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "Git status did not refresh");
-        std::thread::yield_now();
-        output = git.update(&input).unwrap();
-    }
-    let minimum_delay = u64::try_from(
-        (navigation_started + input.preview_debounce)
-            .saturating_duration_since(Instant::now())
-            .as_millis(),
-    )
-    .expect("the test debounce should fit in u64 milliseconds");
-    assert!(minimum_delay > 0);
-    assert!(output.requests.iter().any(|request| matches!(request,
-        HostRequest::Schedule { after_ms } if *after_ms >= minimum_delay
-    )));
-    assert_eq!(workspace.git(&["show", ":file"]), "new\n");
-}
-
-#[test]
-fn leaving_during_a_status_refresh_preserves_the_pending_diff_refresh() {
-    let workspace = Workspace::new();
-    fs::write(workspace.0.join("file"), "new\n").unwrap();
-    let mut git = workspace.plugin();
-    let mut input = initialize(&mut git);
-    assert!(matches!(git.models[&1].result, LoadResult::Ready));
-    let view = git.views.get_mut(&(1, 1)).unwrap();
-    view.diff_refresh = DiffRefresh::WaitingForStatus {
-        epoch: 0,
-        focus: None,
-    };
-    view.load = Some(GitLoad {
-        epoch: 0,
-        task: Task::start(&git.services, QueryRequest::Status {}).unwrap(),
-        generation: git.models[&1].load_generation,
-        published_revision: git.models[&1].revision,
-        comparison_paths: None,
-        comparison_scan: None,
-    });
-
-    input.event = "view_leaving".into();
-    git.update(&input).unwrap();
-
-    assert!(git.views[&(1, 1)].load.is_none());
-    assert!(matches!(
-        git.views[&(1, 1)].diff_refresh,
-        DiffRefresh::WaitingForStatus { .. }
-    ));
 }
 
 #[test]
@@ -1040,19 +804,12 @@ impl Drop for QueryWorkerGate {
 
 #[test]
 fn staging_a_directory_waiting_for_status_stages_only_the_files_in_the_original_selection() {
-    for page in [Page::Changes, Page::Sidebar] {
-        stage_directory_during_refresh(page);
-    }
-}
-
-fn stage_directory_during_refresh(page: Page) {
     let workspace = Workspace::new();
     fs::create_dir(workspace.0.join("dir")).unwrap();
     for path in ["a", "dir/selected", "other"] {
         fs::write(workspace.0.join(path), path).unwrap();
     }
     let mut git = workspace.plugin();
-    git.page = page;
     let mut input = initialize(&mut git);
     let gate = QueryWorkerGate::occupy(&git.services);
     input.event = "refresh".into();
@@ -1369,7 +1126,7 @@ fn another_view_uses_the_confirmed_worktree_before_unstaging() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, "file:file");
     assert_eq!(rows[0].prefix[0].text, " ");
-    assert_eq!(rows[0].prefix[1].text, " ");
+    assert_eq!(rows[0].prefix[1].text, "M");
     assert_eq!(rows[0].style, "modified");
 }
 
@@ -1578,70 +1335,66 @@ fn opening_a_historical_file_reports_completion_with_the_loaded_snapshot() {
 #[test]
 fn pending_writes_and_yanks_keep_their_own_results() {
     let workspace = Workspace::new();
-    fs::write(workspace.0.join("file"), "worktree\n").unwrap();
+    fs::write(workspace.0.join("file"), "staged\n").unwrap();
     let mut git = workspace.plugin();
     let mut input = initialize(&mut git);
     input.context.operation_id = Some("stage-operation".into());
     stage_without_delivering_completion(&mut git, &mut input);
-    input.context.operation_id = None;
-    input.event = "tick".into();
-    let update = git.update(&input).unwrap();
-    assert!(update.completed_operations.is_empty());
+
+    fs::write(workspace.0.join("file"), "worktree\n").unwrap();
     input.context.operation_id = Some("yank-operation".into());
-    let mut queued = PluginOutput::default();
-    git.views
-        .get_mut(&(1, 1))
-        .unwrap()
-        .yanks
-        .queue(
-            &git.services,
-            Event::YankPath,
-            &input,
-            vec![Target {
-                path: "file".into(),
-                name: "file".into(),
-                kind: TargetKind::File {
-                    source: Source::Worktree,
-                    original_path: None,
-                },
-            }],
-            &mut queued,
-        )
-        .unwrap();
+    input.event = "yank-content".into();
+    let queued = git.update(&input).unwrap();
     assert_eq!(queued.pending_operations, ["yank-operation"]);
-    let outputs = git.poll_operations();
-    assert_eq!(outputs.len(), 2);
-    let write = outputs
-        .iter()
-        .find(|output| {
-            output
-                .completed_operations
-                .iter()
-                .any(|completion| completion.operation_id == "stage-operation")
-        })
-        .unwrap();
-    assert!(write.requests.is_empty());
-    assert_eq!(write.completed_operations.len(), 1);
-    assert!(matches!(
-        write.completed_operations[0].result,
-        OperationResult::GitUpdated { .. }
-    ));
-    let yank = outputs
-        .iter()
-        .find(|output| {
-            output
-                .completed_operations
-                .iter()
-                .any(|completion| completion.operation_id == "yank-operation")
-        })
-        .unwrap();
-    assert!(matches!(
-        yank.completed_operations.as_slice(),
-        [OperationCompletion { result: OperationResult::Yanked { values, register: '+' }, .. }]
-            if values == &["file"]
-    ));
-    assert!(yank.requests.is_empty());
+
+    let mut completions = queued.completed_operations;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while completions.len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the write and yank should both finish"
+        );
+        for output in git.poll_operations() {
+            assert!(output.requests.is_empty());
+            completions.extend(output.completed_operations);
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(completions.len(), 2);
+    assert!(completions.iter().any(|completion| {
+        completion.operation_id == "stage-operation"
+            && matches!(completion.result, OperationResult::GitUpdated { .. })
+    }));
+    assert!(completions.iter().any(|completion| {
+        completion.operation_id == "yank-operation"
+            && matches!(&completion.result, OperationResult::Yanked { values, register: '+' }
+                if values == &["worktree\n"])
+    }));
+    assert_eq!(workspace.git(&["show", ":file"]), "staged\n");
     assert!(git.poll_operations().is_empty());
+}
+
+#[test]
+fn sidebar_file_commands_open_the_selected_worktree_source() {
+    let workspace = Workspace::new();
+    fs::write(workspace.0.join("first"), "first\n").unwrap();
+    fs::write(workspace.0.join("selected"), "selected\n").unwrap();
+    let mut git = workspace.plugin();
+    let mut input = initialize(&mut git);
+    input.selection = browser::single(Some("file:selected".into()));
+
+    for (event, expected) in [
+        ("edit", SnapshotPresentation::Editor),
+        ("edit-layer", SnapshotPresentation::Fullscreen),
+    ] {
+        input.event = event.into();
+        let output = git.update(&input).unwrap();
+        assert!(output.requests.iter().any(|request| matches!(
+            request,
+            HostRequest::OpenWorktreeSource { path, line: 0, presentation }
+                if path == "selected" && *presentation == expected
+        )));
+    }
 }
 
 #[test]

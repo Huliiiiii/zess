@@ -306,17 +306,14 @@ impl FilterTarget for Pages {
             return;
         };
         if matches!(exit, FilterExit::Accept) {
-            let select = (page.has_local_file_rows()
-                || (page.has_local_git_files()
-                    && page.cache_policy
-                        == PageCachePolicy::GitFiles(zess_plugin::GitFilePage::Changes)))
+            let select = page.has_local_file_rows()
                 && page.position.selection.primary != edit.anchors.selection.primary;
             let has_selection = page.position.selection.primary.is_some();
             if select && !has_selection {
                 page.previews = Previews::default();
                 page.visible_preview = None;
                 page.preview_primary = None;
-                page.preview_pending();
+                page.previews.pending();
             }
             self.set_mode(edit.mode);
             if select && has_selection {

@@ -1,7 +1,7 @@
 use super::*;
 use zess_git::{
-    DiffSide, MergeConflict,
-    TrackedChange::{self, Added, Deleted, Modified, Renamed, TypeChanged, Unmodified},
+    CommitFileStatus, MergeConflict,
+    TrackedChange::{self, Added, Deleted, Modified, Unmodified},
     WorktreeEntryStatus::{self, Unmerged, Untracked},
 };
 
@@ -25,12 +25,7 @@ fn sidebar_displays_index_and_worktree_statuses_in_one_row_per_file() {
         line_stats: None,
     });
     let mut tree = GitTree::default();
-    tree.update(
-        TreeFiles::Sidebar(&entries),
-        1,
-        &PathFilter::default(),
-        LineCountState::Ready,
-    );
+    tree.update(TreeFiles::Sidebar(&entries), 1, &PathFilter::default());
     let rows = tree.rows();
     let files = rows
         .iter()
@@ -78,12 +73,7 @@ fn sidebar_orders_files_naturally_with_directories_first() {
         line_stats: None,
     })
     .collect::<Vec<_>>();
-    tree.update(
-        TreeFiles::Sidebar(&files),
-        1,
-        &PathFilter::default(),
-        LineCountState::Ready,
-    );
+    tree.update(TreeFiles::Sidebar(&files), 1, &PathFilter::default());
     assert_eq!(
         tree.rows()
             .iter()
@@ -189,142 +179,26 @@ fn the_sidebar_reveals_selected_files_in_collapsed_directories() {
 }
 
 #[test]
-fn pending_line_counts_are_distinct_from_completed_unknown_counts() {
-    let mut tree = GitTree::default();
-    let entry = GitEntry {
-        path: "binary.bin".into(),
-        original_path: None,
-        status: tracked(Unmodified, Modified),
-        line_stats: None,
-    };
-    tree.update(
-        TreeFiles::Changes(std::slice::from_ref(&entry)),
-        1,
-        &PathFilter::default(),
-        LineCountState::Loading,
-    );
-    let row = &tree.rows()[0];
-    assert!(row.cells[0].spans[0].text.trim().is_empty());
-    assert!(row.cells[1].spans[0].text.trim().is_empty());
-    tree.update(
-        TreeFiles::Changes(&[entry]),
-        2,
-        &PathFilter::default(),
-        LineCountState::Ready,
-    );
-    assert_eq!(tree.rows()[0].cells[0].spans[0].text, "uncounted");
-}
-
-#[test]
-fn index_and_worktree_status_precede_the_filename_in_a_narrow_tree() {
-    for (status, index_marker, worktree_marker, style) in [
-        (tracked(Modified, Unmodified), "✓", " ", "modified"),
-        (tracked(Unmodified, Modified), " ", " ", "modified"),
-        (tracked(Modified, Modified), "M", "M", "modified"),
-        (tracked(Added, Modified), "A", "M", "git.added"),
-        (tracked(Unmodified, Deleted), " ", "D", "git.deleted"),
-        (tracked(Unmodified, TypeChanged), " ", "T", "modified"),
-        (Unmerged(MergeConflict::BothModified), "U", "U", "error"),
-    ] {
-        let mut tree = GitTree::default();
-        tree.update(
-            TreeFiles::Changes(&[GitEntry {
-                path: "folder/note.txt".into(),
-                original_path: None,
-                status,
-                line_stats: Some(LineStats {
-                    additions: 3,
-                    deletions: 2,
-                }),
-            }]),
-            1,
-            &PathFilter::default(),
-            LineCountState::Ready,
-        );
-        let row = &tree.rows()[1];
-        assert_eq!(row.text, "note.txt");
-        assert_eq!(row.depth, 1);
-        assert_eq!(row.style, style);
-        assert_eq!(row.cells.len(), 2);
-        assert_eq!(row.prefix[0].text, index_marker);
-        assert_eq!(row.prefix[1].text, worktree_marker);
-        assert_eq!(
-            row.prefix[0].style,
-            if style == "error" {
-                "error"
-            } else {
-                "git.added"
-            }
-        );
-        assert_eq!(
-            row.prefix[1].style,
-            if style == "error" {
-                "error"
-            } else {
-                "git.deleted"
-            }
-        );
-        assert_eq!(row.cells[0].spans[0].text, "+3");
-        assert_eq!(row.cells[1].spans[0].text, "-2");
-        let columns = zess_ui::RowColumns::measure(std::slice::from_ref(row), ColumnAlignment::All);
-        let style = zess_ui::RowStyle::named(style);
-        let spans = zess_ui::align_row(
-            zess_ui::item_label(row, &style, None),
-            &row.cells,
-            &style,
-            &columns.layout(0, 8),
-        );
-        let visible: String = spans.into_iter().map(|span| span.text).collect();
-        assert_eq!(visible, format!("  {index_marker}{worktree_marker} not"));
-    }
-}
-
-#[test]
-fn untracked_files_keep_their_names_and_counts_without_question_marks() {
-    let mut tree = GitTree::default();
-    tree.update(
-        TreeFiles::Changes(&[GitEntry {
-            path: "new.txt".into(),
-            original_path: None,
-            status: Untracked,
-            line_stats: Some(LineStats {
-                additions: 3,
-                deletions: 0,
-            }),
-        }]),
-        1,
-        &PathFilter::default(),
-        LineCountState::Ready,
-    );
-    let row = &tree.rows()[0];
-    assert_eq!(row.text, "new.txt");
-    assert_eq!(row.style, "git.added");
-    assert!(row.prefix.iter().all(|span| span.text.trim().is_empty()));
-    assert_eq!(row.cells[0].spans[0].text, "+3");
-}
-
-#[test]
 fn directory_targets_follow_the_filtered_tree_beyond_collapsed_children() {
     let mut tree = GitTree::default();
     let files = [
-        ("dir/nested/keep.txt", tracked(Unmodified, Modified), None),
+        ("dir/nested/keep.txt", CommitFileStatus::Added, None),
         (
             "dir/keep.txt",
-            tracked(Renamed, Modified),
+            CommitFileStatus::Renamed { similarity: 100 },
             Some("dir/old\tname\n.txt"),
         ),
-        ("dir/skip.txt", tracked(Modified, Unmodified), None),
+        ("dir/skip.txt", CommitFileStatus::Added, None),
     ]
-    .into_iter()
-    .map(|(path, status, original)| GitEntry {
+    .map(|(path, status, original)| CommitFile {
         path: path.into(),
         original_path: original.map(str::to_owned),
         status,
-        line_stats: None,
-    })
-    .collect::<Vec<_>>();
+        additions: None,
+        deletions: None,
+    });
     tree.update(
-        TreeFiles::Changes(&files),
+        TreeFiles::Commit(&files, LineCountState::Ready),
         1,
         &PathFilter::compile(
             &zess_filter::Query {
@@ -334,13 +208,12 @@ fn directory_targets_follow_the_filtered_tree_beyond_collapsed_children() {
             Case::Sensitive,
         )
         .unwrap(),
-        LineCountState::Ready,
     );
     tree.navigate(
         zess_plugin::git_tree::TreeNavigation::Left,
         Some("directory:dir/nested"),
     );
-    let targets = tree.file_targets("directory:dir", Some(DiffSide::Unstaged));
+    let targets = tree.file_targets("directory:dir");
     assert_eq!(
         targets
             .iter()
@@ -352,7 +225,4 @@ fn directory_targets_follow_the_filtered_tree_beyond_collapsed_children() {
         targets[1].original_path.as_deref(),
         Some("dir/old\tname\n.txt")
     );
-    let staged = tree.file_targets("directory:dir", Some(DiffSide::Staged));
-    assert_eq!(staged.len(), 1);
-    assert_eq!(staged[0].path, "dir/keep.txt");
 }

@@ -107,7 +107,6 @@ impl Session {
                     output: PluginOutput::default(),
                     cache: zess_protocol::resource::ResourceCacheUpdate::default(),
                     document: None,
-                    patch_revision: None,
                     metadata: None,
                 }));
         }

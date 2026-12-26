@@ -184,8 +184,7 @@ impl Page {
         } else {
             let sidebar_rows_changed = !rows_unchanged
                 && output.display.is_some()
-                && self.cache_policy
-                    == PageCachePolicy::GitFiles(zess_plugin::GitFilePage::Sidebar);
+                && self.cache_policy == PageCachePolicy::GitSidebar;
             let previous_sidebar_row = if sidebar_rows_changed
                 && let Some(id) = self.position.selection.primary.as_ref()
             {
@@ -269,7 +268,6 @@ impl Page {
         width: u16,
         height: u16,
         generation: u64,
-        patch_revision: Option<u64>,
     ) -> Option<HostRequest> {
         match request {
             HostRequest::PreviewGroup {
@@ -296,23 +294,13 @@ impl Page {
                     focus && self.can_focus_preview(generation)
                 };
                 let has_selected_preview = self.has_selected_preview(width, height);
-                if loading && self.position.source.kind.as_str() == "git" {
-                    if self.previews.retains_stale_content() {
-                        self.previews.set_pending_layout(panes, layout);
-                    } else if self.preview_primary != self.position.selection.primary {
-                        self.previews.replace(panes, layout, false);
-                    }
-                    self.preview_pending();
-                    return None;
-                }
                 if loading && (has_selected_preview || self.previews.retains_stale_content()) {
                     if focus && has_selected_preview {
                         self.previews.focus();
                     }
-                    self.preview_pending();
+                    self.previews.pending();
                     return None;
                 }
-                self.subscription.as_mut().unwrap().patch_revision = patch_revision;
                 self.visible_preview = None;
                 self.previews.replace(panes, layout, focus);
                 if !loading {
@@ -324,14 +312,13 @@ impl Page {
                 content,
                 focus,
             } => {
-                self.subscription.as_mut().unwrap().patch_revision = None;
                 let focus = focus && self.can_focus_preview(generation);
                 self.visible_preview = None;
                 self.previews.single(path, content, focus);
                 self.own_preview();
             }
             HostRequest::PreviewPending => {
-                self.preview_pending();
+                self.previews.pending();
                 if self.is_git() && self.position.selection.primary.is_some() {
                     self.previews.ensure_loading_pane();
                 }
@@ -367,7 +354,7 @@ impl PageTransport {
                 .metadata
                 .as_ref()
                 .map_or(cache_policy, |metadata| metadata.cache_policy);
-            let git_rows = matches!(policy, PageCachePolicy::GitFiles(_));
+            let git_rows = matches!(policy, PageCachePolicy::GitSidebar);
             let mut worktree = self.git_worktree.borrow_mut();
             if matches!(inventory, zess_git::GitWorktreeUpdate::Snapshot(_)) {
                 worktree.release_recovery(update.subscription_id);
@@ -424,7 +411,7 @@ impl Pages {
             });
         }
         let requests = std::mem::take(&mut update.output.requests);
-        let last_preview = requests.iter().rposition(|request| {
+        let has_preview = requests.iter().any(|request| {
             matches!(
                 request,
                 HostRequest::PreviewGroup { .. }
@@ -433,7 +420,7 @@ impl Pages {
             )
         });
         let mut preview = show_preview.then(|| update.cache.preview.take()).flatten();
-        if settled_empty_file_rows && last_preview.is_none() && preview.is_none() {
+        if settled_empty_file_rows && !has_preview && preview.is_none() {
             let page = self
                 .stack
                 .last_mut()
@@ -464,24 +451,17 @@ impl Pages {
                     self.height,
                     update.generation,
                 );
-                if confirmed && last_preview.is_none_or(|last| last < index) {
-                    page.subscription.as_mut().unwrap().patch_revision = update.patch_revision;
-                } else if !confirmed {
-                    page.preview_pending();
+                if !confirmed {
+                    page.previews.pending();
                     retry_preview = true;
                 }
             }
             let Some(request) = request else {
                 break;
             };
-            let last = last_preview == Some(index) && preview_index.is_none_or(|at| at <= index);
-            let Some(request) = page.apply_preview_request(
-                request,
-                self.width,
-                self.height,
-                update.generation,
-                last.then_some(update.patch_revision).flatten(),
-            ) else {
+            let Some(request) =
+                page.apply_preview_request(request, self.width, self.height, update.generation)
+            else {
                 continue;
             };
             match request {
@@ -589,16 +569,13 @@ impl Pages {
             if self
                 .stack
                 .last()
-                .is_some_and(|page| matches!(page.cache_policy, PageCachePolicy::GitFiles(_)))
+                .is_some_and(|page| matches!(page.cache_policy, PageCachePolicy::GitSidebar))
             {
                 self.refresh_git_files();
             }
             match (next_event, retry_preview) {
                 (Some(ResourceEvent::Resize) | None, true) => self.update(ResourceEvent::Refresh),
                 (Some(event), _) => self.update(event),
-                (None, false) if show_preview => {
-                    self.request_live_diff(false);
-                }
                 (None, false) => {}
             }
         }

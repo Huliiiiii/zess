@@ -144,29 +144,6 @@ impl Browser {
         self.focus_on_ready = false;
     }
 
-    pub(super) fn defer(&mut self, event: Event, input: &PluginInput) -> Result<()> {
-        if event == Event::ViewLeaving {
-            self.leave();
-            return Ok(());
-        }
-        let now = Instant::now();
-        if self.navigation.update(event, input, now)?.is_some() && event != Event::Preview {
-            self.focus_on_ready = false;
-        }
-        self.state.defer(self.navigation.quiet_until(now));
-        Ok(())
-    }
-
-    pub(super) fn invalidate(&mut self, query: Option<PreviewQuery>) {
-        self.state = match query {
-            Some(query) => QueryState::Waiting {
-                query,
-                ready_at: self.navigation.quiet_until(Instant::now()),
-            },
-            None => QueryState::default(),
-        };
-    }
-
     pub(super) const fn pending(&self) -> bool {
         !matches!(self.state, QueryState::Idle { .. })
     }
@@ -601,8 +578,7 @@ pub(super) fn register_file_actions(
     bind_event(registry, kind, "edit-layer", layer_description, &["e"]);
 }
 
-pub(super) fn register(registry: &mut dyn PluginRegistrar, kind: &str) {
-    bind_event(registry, kind, "refresh", "Refresh browser", &["R"]);
+pub(super) fn register_preview(registry: &mut dyn PluginRegistrar, kind: &str) {
     register_buffer_command(registry, kind, "preview", "Read preview");
     for (key, command) in [
         ("H", "preview.move-left"),

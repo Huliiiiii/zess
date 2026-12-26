@@ -36,7 +36,6 @@ fn registered_hooks_report_the_key_and_resulting_preview_selection() {
             ..Default::default()
         },
         metadata: None,
-        patch_revision: None,
         document: None,
     });
 

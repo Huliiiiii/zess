@@ -139,13 +139,15 @@ const exploration = explore([
     reached: (state) => cursorOnLine(state, "WORKTREE_LAST_50"),
   },
   {
-    name: "changes-returned",
-    action: text(":git\r"),
-    reached: (state) => has(state, "Changes") && has(state, "diff.txt"),
+    name: "git-sidebar-refocused",
+    action: text(":git.sidebar.focus\r"),
+    reached: (state) =>
+      panes(state)[0].includes("diff.txt") &&
+      !cursorOnLine(state, "WORKTREE_LAST_50"),
   },
   {
     name: "history-opened",
-    action: text(":git.page-history\r"),
+    action: text("H"),
     reached: (state) => has(state, "Replace historical lines"),
   },
   {

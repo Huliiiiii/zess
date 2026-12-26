@@ -13,7 +13,7 @@ use zess_protocol::{
     document::{DocumentRequest, DocumentSnapshot},
     resource::{
         GitComparison, GitComparisonDocument, GitComparisonOutcome, GitComparisonUnavailable,
-        PagePatch, ProjectSymbol, ResourceEvent, ResourceRequest, ResourceUpdateKind, StagedHunk,
+        ProjectSymbol, ResourceEvent, ResourceRequest, ResourceUpdateKind, StagedHunk,
     },
 };
 use zess_ui::{Display, DisplayRow, Frame, MouseKind, Span, StyleColor, TextStyle};
@@ -58,7 +58,7 @@ fn browser() -> (Workbench, SessionSnapshot) {
         .apply_request(
             HostRequest::OpenBuffer {
                 focus: false,
-                kind: "git".into(),
+                kind: "review".into(),
                 argument: Value::Null,
             },
             &state,
@@ -84,27 +84,7 @@ fn publish(
     content: PreviewContent,
     focus: bool,
 ) {
-    publish_file(workbench, state, content, focus, "file");
-}
-
-fn publish_file(
-    workbench: &mut Workbench,
-    state: &SessionSnapshot,
-    content: PreviewContent,
-    focus: bool,
-    id: &str,
-) {
-    let (side, path, header) = match &content {
-        PreviewContent::GitDiff { diff }
-            if diff.source
-                == (DiffSource::Changes {
-                    side: DiffSide::Staged,
-                }) =>
-        {
-            (DiffSide::Staged, "index", "Staged")
-        }
-        _ => (DiffSide::Unstaged, "working tree", "Unstaged"),
-    };
+    let id = "file";
     let subscription_id = workbench.pages.subscription().unwrap();
     let generation = workbench
         .pages
@@ -138,7 +118,6 @@ fn publish_file(
                 generation,
                 metadata: None,
                 document: None,
-                patch_revision: Some(7),
                 output: PluginOutput {
                     display: Some(Display {
                         rows: vec![DisplayRow {
@@ -155,10 +134,10 @@ fn publish_file(
                     }),
                     requests: vec![HostRequest::PreviewGroup {
                         panes: vec![PreviewPane::View {
-                            id: side.as_str().into(),
-                            path: path.into(),
+                            id: "unstaged".into(),
+                            path: "working tree".into(),
                             content,
-                            header: header.into(),
+                            header: "Unstaged".into(),
                             loading: false,
                             key_scope: Some("git-diff".into()),
                         }],
@@ -376,28 +355,6 @@ fn selected(frame: &Frame) -> Vec<String> {
         .collect()
 }
 
-fn patch(workbench: &mut Workbench, state: &SessionSnapshot) -> PagePatch {
-    let effects = command(workbench, state, "diff.apply-selection");
-    let [
-        Effect::Command(CommandAction::ApplyPagePatch {
-            subscription_id,
-            request,
-        }),
-    ] = effects.as_slice()
-    else {
-        for effect in &effects {
-            if let Effect::Notice(message) = effect {
-                panic!("{message}");
-            }
-        }
-        panic!("expected exactly one patch command");
-    };
-    assert_eq!(Some(*subscription_id), workbench.pages.subscription());
-    assert_eq!(request.revision, 7);
-    assert_eq!(request.side, DiffSide::Unstaged);
-    request.clone()
-}
-
 const REPLACEMENT: &str = concat!(
     "diff --git a/note.txt b/note.txt\n",
     "index 1111111..2222222 100644\n",
@@ -479,18 +436,11 @@ fn project_diff_bindings(registry: &mut Registry<()>) {
 
 fn text_bindings(workbench: &mut Workbench) {
     let mut registry = Registry::<()>::default();
-    for (key, command, scopes) in [
-        (
-            "a",
-            "git.diff.stage-hunk",
-            &["git-project-diff", "git-preview-unstaged"][..],
-        ),
-        ("u", "git.diff.unstage-hunk", &["git-project-diff"]),
-    ] {
+    for (key, command) in [("a", "git.diff.stage-hunk"), ("u", "git.diff.unstage-hunk")] {
         registry.command(
             command,
             command,
-            zess_plugin::CommandScope::focused(scopes),
+            zess_plugin::CommandScope::focused(&["git-project-diff"]),
             HostRequest::Action {
                 name: command.into(),
                 argument: Value::Null,
@@ -500,12 +450,6 @@ fn text_bindings(workbench: &mut Workbench) {
             registry.binding("git-project-diff", mode, &["space", "g", key], command);
         }
     }
-    registry.binding(
-        "git-preview-unstaged",
-        "normal",
-        &["space", "g", "a"],
-        "git.diff.stage-hunk",
-    );
     registry.register_builtin_outline(());
     registry.buffer_command("outline.open", "Open symbol", "outline", "open");
     registry.buffer_command("outline.toggle", "Toggle children", "outline", "toggle");
@@ -667,7 +611,6 @@ fn publish_git_update(
                 generation,
                 metadata: None,
                 document,
-                patch_revision: None,
                 output: PluginOutput {
                     requests,
                     ..Default::default()
@@ -796,26 +739,14 @@ fn publish_sidebar(
     );
 }
 
-fn git_file_metadata(
-    workbench: &Workbench,
-    subscription_id: u64,
-) -> zess_protocol::resource::PageMetadata {
-    use zess_plugin::{GitFilePage, ItemFilterDomain, PageCachePolicy};
+fn git_sidebar_metadata() -> zess_protocol::resource::PageMetadata {
+    use zess_plugin::{ItemFilterDomain, PageCachePolicy};
 
-    let git_sidebar = workbench
-        .git
-        .as_ref()
-        .is_some_and(|git| git.pages.subscription() == Some(subscription_id));
-    let file_page = if git_sidebar {
-        GitFilePage::Sidebar
-    } else {
-        GitFilePage::Changes
-    };
     zess_protocol::resource::PageMetadata {
         view_id: 1,
         buffer_id: 1,
         options: json!({}),
-        cache_policy: PageCachePolicy::GitFiles(file_page),
+        cache_policy: PageCachePolicy::GitSidebar,
         item_filter_domain: ItemFilterDomain::WorkspacePath,
     }
 }
@@ -838,7 +769,7 @@ fn publish_project_sidebar(
         })
         .collect();
     let primary = rows.first().map(|row| row.id.clone());
-    let metadata = git_file_metadata(workbench, subscription_id);
+    let metadata = git_sidebar_metadata();
     workbench
         .apply_resource(
             ResourceUpdate {
@@ -848,7 +779,6 @@ fn publish_project_sidebar(
                 document_scoped: false,
                 cache: zess_protocol::resource::ResourceCacheUpdate::default(),
                 metadata: Some(metadata),
-                patch_revision: None,
                 document: None,
                 output: PluginOutput {
                     git_worktree: Some(zess_git::GitWorktreeUpdate::Snapshot(snapshot)),
@@ -1214,7 +1144,7 @@ fn project_diff_with_collapsed_sidebar_directory() -> (Workbench, SessionSnapsho
     let (subscription_id, generation) = open_git_sidebar(&mut workbench, &state);
     let metadata = zess_protocol::resource::PageMetadata {
         item_filter_domain: zess_plugin::ItemFilterDomain::default(),
-        ..git_file_metadata(&workbench, subscription_id)
+        ..git_sidebar_metadata()
     };
     workbench
         .apply_resource(
@@ -1225,7 +1155,6 @@ fn project_diff_with_collapsed_sidebar_directory() -> (Workbench, SessionSnapsho
                 document_scoped: false,
                 cache: zess_protocol::resource::ResourceCacheUpdate::default(),
                 metadata: Some(metadata),
-                patch_revision: None,
                 document: None,
                 output: PluginOutput {
                     display: Some(Display::default()),

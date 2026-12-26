@@ -141,7 +141,7 @@ configure
 }
 
 #[test]
-fn a_script_invoked_from_changes_completes_the_fetch_under_the_original_operation_id() {
+fn a_script_invoked_from_the_sidebar_completes_the_fetch_under_the_original_operation_id() {
     let (local, remote) = clone_repository();
     local.write("note.txt", "local edit\n");
     git(&remote, &["commit", "-am", "remote edit"]);
@@ -171,8 +171,8 @@ register-command "run-git" 'workspace "Run Git"
         argument,
     };
     assert!(matches!(
-        session.begin_operation("open", &invoke(json!({}))),
-        Some(CommandOutcome::ClientRequest { request: HostRequest::Action { name, .. } }) if name == "git"
+        session.begin_operation("missing-subcommand", &invoke(json!({}))),
+        Some(CommandOutcome::Failed { .. })
     ));
 
     let fetch = invoke(json!({"argument": "fetch origin"}));

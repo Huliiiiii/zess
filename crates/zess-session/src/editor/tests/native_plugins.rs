@@ -118,12 +118,6 @@ register-event "selection-changed"
     }
 }
 
-fn page(session: &mut Session) {
-    session.input("C-w");
-    session.input("]");
-    settle(session);
-}
-
 fn preview_text(session: &Session, source: ViewId) -> String {
     let buffer = preview_buffer(session, source);
     match &session.buffers[&buffer] {
@@ -159,20 +153,18 @@ fn commit_diff(session: &Session, source: ViewId) -> &str {
 
 #[test]
 fn git_help_opens_from_browser_keys_and_restores_the_source_view() {
-    let fixture = Fixture::new();
-    git(&fixture, &["init", "--quiet"]);
-    fs::write(fixture.0.join("note.txt"), "working\n").unwrap();
-    git(&fixture, &["add", "note.txt"]);
-    git(&fixture, &["commit", "--quiet", "-m", "initial"]);
-    fs::write(fixture.0.join("note.txt"), "changed\n").unwrap();
+    let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     let source = session.client_state.focus;
-    for (title, key, description) in [
-        ("Git changes", "g f", "Open source file"),
-        ("Git history", "Enter", "Browse commit files"),
-        ("Git commit files", "g f", "Open historical file"),
+    for (open, key, description) in [
+        (None, "i g", "Ignore in .gitignore"),
+        (Some("H"), "Enter", "Browse commit files"),
+        (Some("Enter"), "g f", "Open historical file"),
     ] {
+        if let Some(open) = open {
+            session.input(open);
+        }
         for keys in [
             vec!["?"],
             vec!["space", "?"],
@@ -187,63 +179,17 @@ fn git_help_opens_from_browser_keys_and_restores_the_source_view() {
             let help = session.client_state.help.as_ref().unwrap().view;
             assert_eq!(session.client_state.focus, help);
             let display = &session.client_state.views[&help].location.display;
-            assert_eq!(display.header, "Help: Git", "{title}");
+            assert_eq!(display.header, "Help: Git", "{description}");
             assert_eq!(
                 display.rows.iter().find(|row| row.id == key).unwrap().text,
                 format!("{key:<20} {description}")
             );
-            for key in ["C-w [", "C-w ]"] {
-                assert_eq!(
-                    display.rows.iter().find(|row| row.id == key).unwrap().text,
-                    format!("{key:<20} Switch Git page")
-                );
-            }
             session.input("q");
             assert!(session.client_state.help.is_none());
             assert_eq!(session.client_state.focus, source);
             assert_eq!(panes(&session), layout);
         }
-        if title == "Git changes" {
-            page(&mut session);
-        } else if title == "Git history" {
-            session.input("Enter");
-        }
     }
-}
-
-#[test]
-fn git_file_layers_stay_open_after_saving_until_explicitly_closed() {
-    let fixture = Fixture::new();
-    git(&fixture, &["init", "--quiet"]);
-    let path = fixture.0.join("note.txt");
-    fs::write(&path, "original\n").unwrap();
-    let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
-    let source = session.client_state.focus;
-    let layout = panes(&session);
-    session.input("e");
-    let layer = session.client_state.focus;
-    let buffer = session.client_state.views[&layer].location.buffer;
-    for key in ["i", "!", "Esc"] {
-        session.input(key);
-    }
-    session.command("write").unwrap();
-    settle(&mut session);
-    assert_eq!(fs::read_to_string(&path).unwrap(), "!original\n");
-    assert_eq!(session.client_state.focus, layer);
-    assert_eq!(session.client_state.views[&layer].location.buffer, buffer);
-    assert_eq!(session.client_state.views.child(source), Some(layer));
-    assert_eq!(panes(&session), layout);
-    for key in ["i", "?", "Esc"] {
-        session.input(key);
-    }
-    session.command("write-quit").unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "?!original\n");
-    assert_eq!(session.client_state.focus, source);
-    assert!(!session.client_state.views.contains_key(&layer));
-    assert!(!session.buffers.contains_key(&buffer));
-    assert_eq!(panes(&session), layout);
 }
 
 #[cfg(unix)]
@@ -790,284 +736,6 @@ fn history_yanks_the_full_id_and_opens_every_file_in_the_selected_commit() {
 }
 
 #[test]
-fn changes_show_only_the_diff_sides_present_in_the_selected_file() {
-    for (staged, unstaged, expected) in [
-        (false, true, vec!["unstaged"]),
-        (true, false, vec!["staged"]),
-        (true, true, vec!["unstaged", "staged"]),
-    ] {
-        let fixture = Fixture::new();
-        git(&fixture, &["init", "--quiet"]);
-        let path = fixture.0.join("note.txt");
-        fs::write(&path, "baseline\n").unwrap();
-        git(&fixture, &["add", "note.txt"]);
-        git(&fixture, &["commit", "--quiet", "-m", "baseline"]);
-        if staged {
-            fs::write(&path, "staged\n").unwrap();
-            git(&fixture, &["add", "note.txt"]);
-        }
-        if unstaged {
-            fs::write(&path, "worktree\n").unwrap();
-        }
-        let mut session = fixture.session(&[]);
-        session.command("git").unwrap();
-        settle(&mut session);
-        let source = session.client_state.focus;
-        let members = &session
-            .client_state
-            .views
-            .page(source)
-            .previews
-            .as_ref()
-            .unwrap()
-            .members;
-        assert_eq!(
-            members
-                .iter()
-                .map(|member| member.id.as_str())
-                .collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(panes(&session).len(), expected.len() + 1);
-        for member in members {
-            let Buffer::PreviewDiff { diff, .. } = &session.buffers[&session.client_state.views
-                [&member.view().unwrap().id]
-                .location
-                .buffer]
-            else {
-                panic!("expected a diff preview")
-            };
-            let expected = if member.id == "staged" {
-                git(
-                    &fixture,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--cached",
-                        "--",
-                        "note.txt",
-                    ],
-                )
-            } else {
-                git(
-                    &fixture,
-                    &["diff", "--no-ext-diff", "--no-textconv", "--", "note.txt"],
-                )
-            };
-            assert_eq!(diff.raw, format!("{expected}\n"));
-        }
-        let target = members[0].view().unwrap().id;
-        session.input("Enter");
-        assert_eq!(session.client_state.focus, target);
-        input_command(&mut session, "q");
-        assert_eq!(session.client_state.focus, source);
-    }
-}
-
-#[test]
-fn removing_the_focused_diff_returns_focus_to_changes() {
-    for removed in ["staged", "unstaged"] {
-        let fixture = Fixture::new();
-        git(&fixture, &["init", "--quiet"]);
-        let path = fixture.0.join("note.txt");
-        fs::write(&path, "baseline\n").unwrap();
-        git(&fixture, &["add", "note.txt"]);
-        git(&fixture, &["commit", "--quiet", "-m", "baseline"]);
-        fs::write(&path, "staged\n").unwrap();
-        git(&fixture, &["add", "note.txt"]);
-        fs::write(&path, "worktree\n").unwrap();
-        let mut session = fixture.session(&[]);
-        session.command("git").unwrap();
-        settle(&mut session);
-        let source = session.client_state.focus;
-        let members = &session
-            .client_state
-            .views
-            .page(source)
-            .previews
-            .as_ref()
-            .unwrap()
-            .members;
-        let discarded = members
-            .iter()
-            .find(|member| member.id == removed)
-            .unwrap()
-            .view()
-            .unwrap()
-            .id;
-        let retained = members
-            .iter()
-            .find(|member| member.id != removed)
-            .unwrap()
-            .view()
-            .unwrap()
-            .id;
-        let discarded_buffer = session.client_state.views[&discarded].location.buffer;
-        let retained_buffer = session.client_state.views[&retained].location.buffer;
-        session.focus_view(discarded).unwrap();
-        session.input("/");
-        session.input("b");
-        assert!(session.client_state.prompt.is_some());
-        if removed == "staged" {
-            git(&fixture, &["reset", "--quiet", "HEAD", "--", "note.txt"]);
-        } else {
-            git(&fixture, &["add", "note.txt"]);
-        }
-        wait_until(&mut session, |session| {
-            session
-                .client_state
-                .views
-                .page(source)
-                .previews
-                .as_ref()
-                .unwrap()
-                .members
-                .len()
-                == 1
-        });
-        settle(&mut session);
-        assert_eq!(session.client_state.focus, source);
-        assert!(session.client_state.prompt.is_none());
-        assert!(!session.client_state.views.contains_key(&discarded));
-        assert!(!session.buffers.contains_key(&discarded_buffer));
-        assert_eq!(
-            session
-                .client_state
-                .views
-                .page(source)
-                .previews
-                .as_ref()
-                .unwrap()
-                .members[0]
-                .view()
-                .unwrap()
-                .id,
-            retained
-        );
-        assert_eq!(
-            session.client_state.views[&retained].location.buffer,
-            retained_buffer
-        );
-        assert_eq!(panes(&session).len(), 2);
-        let stats = session.services.borrow_mut().call_script(
-            &mut zess_services::ScriptJobs::default(),
-            "service.stats",
-            &json!({}),
-        );
-        assert_eq!(stats["observed_queries"], 2);
-        session.input("Enter");
-        assert_eq!(session.client_state.focus, retained);
-        input_command(&mut session, "q");
-        assert_eq!(session.client_state.focus, source);
-    }
-}
-
-#[test]
-fn staged_and_unstaged_diffs_are_visible_together_and_keep_the_focused_pane() {
-    let fixture = Fixture::new();
-    git(&fixture, &["init", "--quiet"]);
-    let path = fixture.0.join("note.txt");
-    fs::write(&path, "baseline\n").unwrap();
-    git(&fixture, &["add", "note.txt"]);
-    git(&fixture, &["commit", "--quiet", "-m", "baseline"]);
-    fs::write(&path, "staged\n").unwrap();
-    git(&fixture, &["add", "note.txt"]);
-    fs::write(&path, "worktree\n").unwrap();
-    let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
-    let source = session.client_state.focus;
-    assert_eq!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows
-            .len(),
-        1
-    );
-    let group = &session
-        .client_state
-        .views
-        .page(source)
-        .previews
-        .as_ref()
-        .unwrap();
-    assert_eq!(group.members.len(), 2);
-    let unstaged = group
-        .members
-        .iter()
-        .find(|member| member.id == "unstaged")
-        .unwrap()
-        .view()
-        .unwrap()
-        .id;
-    let staged = group
-        .members
-        .iter()
-        .find(|member| member.id == "staged")
-        .unwrap()
-        .view()
-        .unwrap()
-        .id;
-    for (view, args) in [
-        (
-            unstaged,
-            vec!["diff", "--no-ext-diff", "--no-textconv", "--", "note.txt"],
-        ),
-        (
-            staged,
-            vec![
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--cached",
-                "--",
-                "note.txt",
-            ],
-        ),
-    ] {
-        let Buffer::PreviewDiff { diff, .. } =
-            &session.buffers[&session.client_state.views[&view].location.buffer]
-        else {
-            panic!("{}", session.client_state.status)
-        };
-        assert_eq!(diff.raw, format!("{}\n", git(&fixture, &args)));
-    }
-    session.focus_view(staged).unwrap();
-    for (width, columns) in [(241, false), (242, true), (80, false), (300, true)] {
-        session.resize(width, 24);
-        session.snapshot();
-        let layout = panes(&session);
-        let (_, ax, ay, aw, ah) = layout
-            .iter()
-            .copied()
-            .find(|(id, ..)| *id == unstaged)
-            .unwrap();
-        let (_, bx, by, bw, bh) = layout
-            .iter()
-            .copied()
-            .find(|(id, ..)| *id == staged)
-            .unwrap();
-        if columns {
-            assert_eq!(ay, by);
-            assert_eq!(ah, bh);
-            assert_eq!(ax + aw + 1, bx);
-        } else {
-            assert_eq!(ax, bx);
-            assert_eq!(aw, bw);
-            assert_eq!(ay + ah, by);
-        }
-        assert_eq!(session.client_state.focus, staged);
-        assert!(aw > 0 && bw > 0);
-    }
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "The navigation round trip records the history position before opening commit files and checks it alongside the commit identity used for the diff."
-)]
 fn commit_navigation_preserves_the_history_location_and_selected_commit_diff() {
     let fixture = Fixture::new();
     git(&fixture, &["init", "--quiet"]);
@@ -1081,10 +749,8 @@ fn commit_navigation_preserves_the_history_location_and_selected_commit_diff() {
     git(&fixture, &["commit", "--quiet", "-m", "newer commit"]);
     fs::write(&path, "working copy\n").unwrap();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
-    page(&mut session);
     let history = session.client_state.views[&source].location.buffer;
     assert!(matches!(&session.buffers[&history],Buffer::Data{kind,..} if kind=="git-history"));
     for key in ["/", "o", "l", "d", "e", "r", "Enter"] {
@@ -1109,18 +775,6 @@ fn commit_navigation_preserves_the_history_location_and_selected_commit_diff() {
     let files = session.client_state.views[&source].location.buffer;
     assert_ne!(files, history);
     assert!(matches!(&session.buffers[&files],Buffer::Data{kind,..} if kind=="git-commit-files"));
-    assert_eq!(
-        commit_diff(&session, source),
-        format!(
-            "{}\n",
-            git(&fixture, &["show", "--format=", &old, "--", "note.txt"])
-        )
-    );
-    let layout = panes(&session);
-    page(&mut session);
-    page(&mut session);
-    assert_eq!(session.client_state.views[&source].location.buffer, files);
-    assert_eq!(panes(&session), layout);
     assert_eq!(
         commit_diff(&session, source),
         format!(
@@ -1196,10 +850,8 @@ fn historical_file_layers_are_readonly_and_release_their_state_on_close() {
     git(&fixture, &["commit", "--quiet", "-m", "initial"]);
     fs::write(&path, "working\n").unwrap();
     let mut session = fixture.session(std::slice::from_ref(&path));
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
-    page(&mut session);
     session.input("Enter");
     settle(&mut session);
     session.input("e");
@@ -1238,10 +890,8 @@ fn returning_to_history_refreshes_commits_created_while_its_watches_were_paused(
     git(&fixture, &["add", "note.txt"]);
     git(&fixture, &["commit", "--quiet", "-m", "first commit"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
-    page(&mut session);
     assert_eq!(
         session.client_state.views[&source]
             .location
@@ -1250,11 +900,17 @@ fn returning_to_history_refreshes_commits_created_while_its_watches_were_paused(
             .len(),
         1
     );
-    page(&mut session);
+    session.input("Enter");
+    settle(&mut session);
+    assert_eq!(
+        session.command_buffer_kind(source),
+        Some("git-commit-files")
+    );
     fs::write(&path, "second\n").unwrap();
     git(&fixture, &["add", "note.txt"]);
     git(&fixture, &["commit", "--quiet", "-m", "second commit"]);
-    page(&mut session);
+    session.input("Esc");
+    settle(&mut session);
     assert_eq!(
         session.client_state.views[&source]
             .location
@@ -1427,24 +1083,6 @@ fn directory_preview_keeps_the_first_entry_when_the_contents_fit_after_resize() 
     assert_eq!(session.client_state.views[&target].location.scroll, 0);
     let view = view_snapshot(&mut session, target);
     assert_eq!(item_rows(&view.content)[view.scroll].text, "child-0");
-}
-
-#[test]
-fn git_page_commands_require_their_browser_context() {
-    let fixture = Fixture::new();
-    let mut session = fixture.session(&[]);
-    let source = session.client_state.views[&session.client_state.focus]
-        .location
-        .buffer;
-    let buffers = session.buffers.len();
-    assert!(session.command("git.page-next").is_err());
-    assert_eq!(
-        session.client_state.views[&session.client_state.focus]
-            .location
-            .buffer,
-        source
-    );
-    assert_eq!(session.buffers.len(), buffers);
 }
 
 #[test]

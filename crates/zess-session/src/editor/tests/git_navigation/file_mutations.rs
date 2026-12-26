@@ -7,7 +7,7 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
     git(&fixture, &["add", "note.txt"]);
     fs::write(&path, "worktree\n").unwrap();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
     let source = session.client_state.focus;
     assert_eq!(
@@ -18,7 +18,7 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
                     view_id: source,
                     buffer_id: session.client_state.views[&source].location.buffer,
                 },
-                name: "git.unstage".into(),
+                name: "git.sidebar.unstage".into(),
                 argument: json!({}),
             }
         ),
@@ -32,7 +32,7 @@ fn file_operations_stage_and_unstage_without_replacing_the_working_copy() {
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "historical");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
     assert_eq!(session.client_state.focus, source);
-    session.execute_command("git.stage", &json!({})).unwrap();
+    session.dispatch(source, "stage", Value::Null).unwrap();
     settle(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "worktree");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
@@ -44,7 +44,7 @@ fn the_selected_file_can_be_staged_when_line_counts_fail() {
     let (fixture, _) = repository();
     git(&fixture, &["update-index", "--split-index"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
 
     let source = session.client_state.focus;
@@ -61,7 +61,7 @@ fn the_selected_file_can_be_staged_when_line_counts_fail() {
     );
     assert_eq!(selected_row(&session, source).id, "file:note.txt");
 
-    session.execute_command("git.stage", &json!({})).unwrap();
+    session.dispatch(source, "stage", Value::Null).unwrap();
     settle(&mut session);
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "working");
 }
@@ -82,7 +82,7 @@ fn ignore_keys_apply_to_the_selected_directory_and_refresh_the_tree() {
         fs::write(fixture.0.join("keep.txt"), "keep\n").unwrap();
         let before = fs::read(fixture.0.join(destination)).unwrap_or_default();
         let mut session = fixture.session(&[]);
-        session.command("git").unwrap();
+        open_git_sidebar(&mut session);
         settle(&mut session);
         session.input("g");
         session.input("g");
@@ -124,9 +124,10 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
     git(&fixture, &["add", "note.txt"]);
     fs::write(&path, "worktree\n").unwrap();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
-    session.execute_command("git.discard", &json!({})).unwrap();
+    let source = session.client_state.focus;
+    session.dispatch(source, "discard", Value::Null).unwrap();
     let prompt = "Restore working tree from index: \"note.txt\" · Enter confirm · Esc cancel";
     assert_eq!(prompt_text(&mut session), prompt);
     session.input("x");
@@ -134,7 +135,7 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
     session.input("Esc");
     assert_eq!(fs::read_to_string(&path).unwrap(), "worktree\n");
     assert_eq!(git(&fixture, &["show", ":note.txt"]), "index");
-    session.execute_command("git.discard", &json!({})).unwrap();
+    session.dispatch(source, "discard", Value::Null).unwrap();
     session.input("Enter");
     settle(&mut session);
     assert_eq!(fs::read_to_string(&path).unwrap(), "index\n");
@@ -145,12 +146,7 @@ fn discard_confirmation_can_be_cancelled_before_restoring_the_staged_copy() {
 fn history_has_no_file_mutation_bindings() {
     let (fixture, path) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
-    settle(&mut session);
+    open_history(&mut session);
     for key in ["s", "u", "d", "i", "g", "i", "l"] {
         session.input(key);
     }

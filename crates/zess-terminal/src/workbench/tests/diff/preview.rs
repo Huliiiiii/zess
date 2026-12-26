@@ -8,7 +8,8 @@ use super::*;
 fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     use zess_git::{GitLineCountPhase, GitWorktreeUpdate, LineStats};
 
-    let (mut workbench, state) = browser();
+    let mut workbench = Workbench::default();
+    let state = SessionSnapshot::default();
     let (sidebar, sidebar_generation) = open_git_sidebar(&mut workbench, &state);
     let mut untracked = git_worktree_snapshot(
         &state,
@@ -18,18 +19,16 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     );
     untracked.entries[0].status = zess_git::WorktreeEntryStatus::Untracked;
     untracked.line_counts = GitLineCountPhase::Pending;
-    let publish = |workbench: &mut Workbench, subscription_id, generation, snapshot| {
-        let metadata = git_file_metadata(workbench, subscription_id);
+    let publish = |workbench: &mut Workbench, snapshot| {
         workbench
             .apply_resource(
                 ResourceUpdate {
-                    subscription_id,
-                    generation,
+                    subscription_id: sidebar,
+                    generation: sidebar_generation,
                     kind: ResourceUpdateKind::Page,
                     document_scoped: false,
                     cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                    metadata: Some(metadata),
-                    patch_revision: None,
+                    metadata: Some(git_sidebar_metadata()),
                     document: None,
                     output: PluginOutput {
                         display: Some(Display::default()),
@@ -43,8 +42,6 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     };
     publish(
         &mut workbench,
-        sidebar,
-        sidebar_generation,
         GitWorktreeUpdate::Snapshot(untracked.clone()),
     );
 
@@ -59,21 +56,9 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
         worktree: zess_git::TrackedChange::Unmodified,
     };
     added.line_counts = GitLineCountPhase::Pending;
-    let changes = workbench.pages.subscription().unwrap();
     let stage_delta = added.delta_from(&untracked).unwrap();
     assert_eq!(stage_delta.upserted.len(), 1);
-    publish(
-        &mut workbench,
-        changes,
-        0,
-        GitWorktreeUpdate::Delta(stage_delta.clone()),
-    );
-    publish(
-        &mut workbench,
-        sidebar,
-        sidebar_generation,
-        GitWorktreeUpdate::Delta(stage_delta),
-    );
+    publish(&mut workbench, GitWorktreeUpdate::Delta(stage_delta));
 
     let mut old_counts = untracked.clone();
     old_counts.line_counts = GitLineCountPhase::Complete;
@@ -83,8 +68,6 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     });
     publish(
         &mut workbench,
-        sidebar,
-        sidebar_generation,
         GitWorktreeUpdate::Delta(old_counts.delta_from(&untracked).unwrap()),
     );
     let git = workbench.git.as_ref().unwrap();
@@ -134,8 +117,6 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     });
     publish(
         &mut workbench,
-        changes,
-        0,
         GitWorktreeUpdate::Delta(counted.delta_from(&added).unwrap()),
     );
 
@@ -145,32 +126,17 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     let mut rewritten = same_status.delta_from(&counted).unwrap();
     assert!(rewritten.upserted.is_empty());
     rewritten.changed_comparisons.push("new.txt".into());
-    publish(
-        &mut workbench,
-        changes,
-        0,
-        GitWorktreeUpdate::Delta(rewritten.clone()),
-    );
+    publish(&mut workbench, GitWorktreeUpdate::Delta(rewritten.clone()));
     let [read] = comparison_reads(&workbench).try_into().unwrap();
     assert_eq!(read.3.path, "new.txt");
-    publish(
-        &mut workbench,
-        sidebar,
-        sidebar_generation,
-        GitWorktreeUpdate::Delta(rewritten),
-    );
+    publish(&mut workbench, GitWorktreeUpdate::Delta(rewritten));
     assert!(comparison_reads(&workbench).is_empty());
 
     let predecessor = git_worktree_snapshot(&state, &["other.txt"], &[], &["other.txt"]);
     let latest = git_worktree_snapshot(&state, &["other.txt"], &["other.txt"], &[]);
     let gap = latest.delta_from(&predecessor).unwrap();
     for _ in 0..2 {
-        publish(
-            &mut workbench,
-            sidebar,
-            sidebar_generation,
-            GitWorktreeUpdate::Delta(gap.clone()),
-        );
+        publish(&mut workbench, GitWorktreeUpdate::Delta(gap.clone()));
     }
     assert_eq!(recoveries(&workbench), [sidebar]);
     assert_eq!(
@@ -179,12 +145,7 @@ fn git_deltas_preserve_remote_paths_and_request_a_snapshot_only_after_a_gap() {
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
     hit(&frame, "new.txt");
-    publish(
-        &mut workbench,
-        sidebar,
-        sidebar_generation,
-        GitWorktreeUpdate::Snapshot(latest),
-    );
+    publish(&mut workbench, GitWorktreeUpdate::Snapshot(latest));
     assert_eq!(
         workbench.git.as_ref().unwrap().pages.primary_item(),
         Some("file:other.txt")
@@ -690,37 +651,6 @@ fn split_patch_fills_only_the_missing_side_of_an_added_blank_line() {
     assert_eq!(left, "╱".repeat(left.width()));
     assert!(right.contains('2'));
     assert!(!right.contains('╱'));
-}
-
-#[test]
-fn selecting_a_native_diff_row_preserves_patch_identity() {
-    let (mut workbench, state) = browser();
-    text_bindings(&mut workbench);
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![file("note.txt", REPLACEMENT)]),
-        true,
-    );
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    command(&mut workbench, &state, "diff.toggle-selection");
-    mouse(
-        &mut workbench,
-        &state,
-        &frame,
-        MouseKind::Press,
-        "second addition",
-    );
-    for key in ["m", "i", "w", "y"] {
-        workbench.key(key, &state, 100).unwrap();
-    }
-    let mut document = workbench.documents.draft("");
-    document.execute(1, TextCommand::PasteBefore).unwrap();
-    assert_eq!(document.text(), "second");
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(8)..=PatchRow(8)]
-    );
 }
 
 #[test]

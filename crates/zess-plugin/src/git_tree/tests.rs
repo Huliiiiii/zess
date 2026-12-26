@@ -90,22 +90,13 @@ fn a_recreated_path_is_one_file_with_both_comparison_targets() {
             assert_eq!(targets.as_slice(), std::slice::from_ref(&target));
         }
         let mut tree = GitTree::default();
-        tree.update(
-            TreeFiles::Changes(entries),
-            1,
-            &filter,
-            LineCountState::Ready,
-        );
+        tree.update(TreeFiles::Sidebar(entries), 1, &filter);
         let rows = tree.rows();
         let mut files = rows.iter().filter(|row| row.id == "file:src/recreated");
         let file = files.next().unwrap();
         assert!(files.next().is_none());
         assert_eq!(file.prefix[0].text, "D");
         assert_eq!(file.prefix[1].text, "?");
-        for side in [DiffSide::Staged, DiffSide::Unstaged] {
-            let targets = tree.file_targets(&file.id, Some(side));
-            assert_eq!(targets.as_slice(), std::slice::from_ref(&target));
-        }
     };
     check(&entries);
     entries.reverse();
@@ -134,12 +125,7 @@ fn filtering_scoped_git_renames_matches_the_old_name_only_inside_the_destination
     };
     let filter = PathFilter::compile(&query, Case::Sensitive).unwrap();
     let mut tree = GitTree::default();
-    tree.update(
-        TreeFiles::Sidebar(&entries),
-        1,
-        &filter,
-        LineCountState::Ready,
-    );
+    tree.update(TreeFiles::Sidebar(&entries), 1, &filter);
 
     let rows = tree.rows();
     let [directory, renamed] = rows.as_slice() else {
@@ -172,12 +158,7 @@ fn rename_filter_highlights_the_source_path_and_destination_name() {
     )
     .unwrap();
     let mut tree = GitTree::default();
-    tree.update(
-        TreeFiles::Sidebar(&entries),
-        1,
-        &filter,
-        LineCountState::Ready,
-    );
+    tree.update(TreeFiles::Sidebar(&entries), 1, &filter);
     let rows = tree.rows();
     let row = rows.last().unwrap();
     assert_eq!(row.id, "file:src/école.rs");
@@ -191,41 +172,6 @@ fn rename_filter_highlights_the_source_path_and_destination_name() {
     );
     assert_eq!(row.prefix[0].style, zess_ui::MATCH_STYLE);
     assert_eq!(row.prefix[1].style, zess_ui::MATCH_STYLE);
-}
-
-#[test]
-fn changing_the_git_line_count_phase_updates_cells_and_preserves_collapsed_directories() {
-    let entries = ["src/nested.rs", "root.rs"].map(|path| GitEntry {
-        path: path.into(),
-        original_path: None,
-        status: WorktreeEntryStatus::Untracked,
-        line_stats: None,
-    });
-    let mut tree = GitTree::default();
-    let filter = PathFilter::default();
-    tree.update(
-        TreeFiles::Changes(&entries),
-        1,
-        &filter,
-        LineCountState::Loading,
-    );
-    tree.navigate(TreeNavigation::Left, Some("directory:src"));
-    let rows = tree.rows();
-    assert_eq!(rows[1].cells[0].spans[0].text, "  ");
-    let revision = tree.rows_revision();
-
-    tree.update(
-        TreeFiles::Changes(&entries),
-        1,
-        &filter,
-        LineCountState::Failed,
-    );
-    let rows = tree.rows();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].id, "directory:src");
-    assert_eq!(rows[1].id, "file:root.rs");
-    assert_eq!(rows[1].cells[0].spans[0].text, "count failed");
-    assert_ne!(tree.rows_revision(), revision);
 }
 
 #[test]

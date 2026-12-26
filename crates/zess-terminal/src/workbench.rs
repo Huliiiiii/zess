@@ -267,7 +267,7 @@ impl Workbench {
         }
         match self.active_surface() {
             PaneSurface::Fullscreen(pane) => Some(pane),
-            PaneSurface::Page => self.pages.live_document(),
+            PaneSurface::Page => None,
             PaneSurface::ProjectDiff => self.git_project_document(self.active_pane()?),
             PaneSurface::Document { .. }
             | PaneSurface::Comparison
@@ -435,19 +435,6 @@ impl Workbench {
                 .unwrap_or_else(|| text.view(BASELINE_VIEW).mode());
             return (scopes, mode_id(mode));
         }
-        if let Some(pane) = self.pages.live_document() {
-            let scopes = vec![
-                scope_id("global"),
-                scope_id("text"),
-                scope_id("git-diff-editor"),
-            ];
-            return (
-                scopes,
-                self.documents
-                    .mode(pane.buffer_id, pane.view_id)
-                    .map_or(ModeId::NORMAL, mode_id),
-            );
-        }
         if let Some(context) = self
             .pages
             .key_context(self.editor.catalog(), !self.editor.help_focused())
@@ -578,11 +565,6 @@ impl Workbench {
         if !scopes.contains(&scope_id("git-diff-editor"))
             && !scopes.contains(&scope_id("git-gutter"))
         {
-            if scopes.contains(&scope_id("preview"))
-                && let Some(scope) = self.pages.preview_patch_scope()
-            {
-                scopes.push(scope_id(scope));
-            }
             return;
         }
         if self.git_has_selection(state) {
@@ -619,9 +601,7 @@ impl Workbench {
             !self.pages.verifying_file_rows(),
             "wait for Files to finish loading"
         );
-        if self.pages.live_document().is_none()
-            && let Some(target) = self.pages.command_target(register)
-        {
+        if let Some(target) = self.pages.command_target(register) {
             return Ok(target);
         }
         ensure!(
@@ -1281,12 +1261,9 @@ impl Workbench {
         let mut changed = stages
             | self.documents.poll_syntax()
             | self.pages.poll_syntax()
-            | self.pages.poll_outline(&mut self.documents)
-            | self.pages.poll_live_diff(&self.documents);
+            | self.pages.poll_outline(&mut self.documents);
         for pages in self.other_pages.values_mut() {
-            changed |= pages.poll_syntax()
-                | pages.poll_outline(&mut self.documents)
-                | pages.poll_live_diff(&self.documents);
+            changed |= pages.poll_syntax() | pages.poll_outline(&mut self.documents);
         }
         changed |= self.poll_git_comparison();
         changed |= self.poll_git_gutter();
@@ -1961,40 +1938,16 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Result<bool> {
         let owner = self.background_page(subscription_id);
-        if (owner.is_none() && self.pages.subscription() != Some(subscription_id))
+        let sidebar = self.git_sidebar_subscription(subscription_id);
+        if (!sidebar && owner.is_none() && self.pages.subscription() != Some(subscription_id))
             || (document.fullscreen
                 && (self.fullscreen.is_some() || (owner.is_some() && self.modal_input_active())))
         {
             return Ok(false);
         }
-        if let Some(baseline) = &document.live_diff {
-            let comparison_lines = git_gutter::file_path(state, document.buffer_id).map(|path| {
-                self.publish_git_worktree(
-                    &state.workspace_root,
-                    document.buffer_id,
-                    &path,
-                    baseline,
-                )
-            });
-            let pages = owner
-                .and_then(|id| self.other_pages.get_mut(&id))
-                .unwrap_or(&mut self.pages);
-            let Some((pane, new)) =
-                pages.bind_live_diff(document.buffer_id, baseline.clone(), comparison_lines)
-            else {
-                return Ok(false);
-            };
-            self.documents.open(pane.buffer_id);
-            if new && self.documents.contains(pane.buffer_id) {
-                self.documents.edit(pane.buffer_id, pane.view_id, |text| {
-                    text.goto_line(pane.view_id, document.line);
-                    Ok(TextEffect::default())
-                })?;
-            } else if new {
-                self.initial_lines
-                    .insert((pane.buffer_id, pane.view_id), document.line);
-            }
-            return Ok(true);
+        if sidebar && !document.fullscreen {
+            self.reveal_git_target(true, state)?;
+            self.focus_git_project_editor();
         }
         let view = host_view(state).map_or(1, |view| view.view_id);
         let panes = self
@@ -2048,6 +2001,7 @@ impl Workbench {
             .other_pages
             .values()
             .chain([&self.pages])
+            .chain(self.git.as_ref().map(|git| &git.pages))
             .find_map(|pages| pages.command_result_subscription(page_id, origin))
         else {
             return Ok(None);
@@ -2102,12 +2056,6 @@ impl Workbench {
         }
     }
 
-    pub(super) fn invalidate_page_patch_revisions(&mut self) {
-        for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
-            pages.invalidate_patch_revision();
-        }
-    }
-
     fn apply_git_sidebar_update(
         &mut self,
         update: ResourceUpdate,
@@ -2132,6 +2080,15 @@ impl Workbench {
             _ => {
                 let publication = self.git.as_mut().unwrap().pages.apply(update);
                 self.apply_git_worktree_changes(&publication.git_worktree_changes);
+                if let Some(document) = publication.document
+                    && !self.page_document_opened(subscription_id, &document, state)?
+                    && document.fullscreen
+                {
+                    effects.push(Effect::Command(CommandAction::ClosePageDocument {
+                        buffer_id: document.buffer_id,
+                        force: false,
+                    }));
+                }
                 for request in publication.requests {
                     match request {
                         HostRequest::Action { name, argument } if name == "git.open-comparison" => {
@@ -2274,22 +2231,17 @@ impl Workbench {
         if self.stack_command(name, arg, state, effects)? {
             return Ok(());
         }
-        let arg = arg.unwrap_or_default();
         if name == "git" {
-            if arg.trim().is_empty() {
-                self.require_workspace()?;
-                self.pages.open("git", json!({}));
-            } else {
-                effects.push(Effect::Command(CommandAction::Request {
-                    target: self.view_target(state)?,
-                    request: HostRequest::Action {
-                        name: name.into(),
-                        argument: payload(),
-                    },
-                }));
-            }
+            effects.push(Effect::Command(CommandAction::Request {
+                target: self.view_target(state)?,
+                request: HostRequest::Action {
+                    name: name.into(),
+                    argument: payload(),
+                },
+            }));
             return Ok(());
         }
+        let arg = arg.unwrap_or_default();
         if self.layer_command(name, effects)? {
             return Ok(());
         }
@@ -2342,9 +2294,6 @@ impl Workbench {
             return Ok(());
         }
         let doc = self.active_document(state);
-        if self.pages.live_diff_command(name, &mut self.documents)? {
-            return Ok(());
-        }
         if let Some(direction) = DiagnosticDirection::from_command(name) {
             self.goto_diagnostic(direction, doc, state)?;
             return Ok(());
@@ -2858,11 +2807,10 @@ impl Workbench {
             self.text_effect(pane, effect, effects);
             return Ok(true);
         }
-        if self.pages.live_document().is_none()
-            && self
-                .pages
-                .preview_text()
-                .is_some_and(|(text, id)| text.has_pending_input(id))
+        if self
+            .pages
+            .preview_text()
+            .is_some_and(|(text, id)| text.has_pending_input(id))
             && let Some(effect) = self.pages.text_input(key)
         {
             self.text_effect(
@@ -3029,7 +2977,7 @@ impl Workbench {
             let hit = if hit.is_some() {
                 hit
             } else {
-                self.page_mouse(event, state)?
+                self.page_mouse(event, state)
             };
             if let Some(hit) = hit {
                 if matches!(event.kind, MouseKind::Press | MouseKind::DoubleClick) {

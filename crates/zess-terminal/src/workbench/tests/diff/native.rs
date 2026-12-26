@@ -58,7 +58,10 @@ fn switching_columns_cannot_jump_from_a_deleted_file_to_an_added_file() {
     command(&mut workbench, &state, "focus-right");
     let frame = workbench.render(&state, 160, 16).unwrap();
     assert_eq!(selected(&frame), ["a-only-line"]);
-    assert_eq!(patch(&mut workbench, &state).target.path, "a.txt");
+    assert_eq!(
+        workbench.pages.file_references().unwrap().0.as_deref(),
+        Some("a.txt")
+    );
 }
 
 #[test]
@@ -84,26 +87,13 @@ fn changing_layout_keeps_an_opposite_side_deletion_out_of_the_selection() {
     for kind in [MouseKind::Drag, MouseKind::Release] {
         mouse(&mut workbench, &state, &frame, kind, "new b");
     }
+    let other = file("before.txt", "@@ -0,0 +1 @@\n+unrelated\n");
+    publish(&mut workbench, &state, git_diff(vec![other, note]), false);
+    workbench.render(&state, 160, 16).unwrap();
     let copied = command(&mut workbench, &state, "yank-to-clipboard");
     assert!(copied.iter().any(|effect| matches!(effect,
         Effect::ClipboardWrite { text, .. } if text == "new top\ncommon\nretained\nn"
     )));
-    for width in [48, 160] {
-        if width == 160 {
-            let other = file("before.txt", "@@ -0,0 +1 @@\n+unrelated\n");
-            publish(
-                &mut workbench,
-                &state,
-                git_diff(vec![other, note.clone()]),
-                false,
-            );
-        }
-        workbench.render(&state, width, 16).unwrap();
-        assert_eq!(
-            patch(&mut workbench, &state).rows,
-            [PatchRow(4)..=PatchRow(5), PatchRow(7)..=PatchRow(8)],
-        );
-    }
 }
 
 #[test]
@@ -147,10 +137,10 @@ fn refreshing_a_drag_on_the_right_excludes_a_new_deletion_on_the_left() {
     );
     let frame = workbench.render(&state, 150, 16).unwrap();
     hit(&frame, "old");
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(4)..=PatchRow(4), PatchRow(6)..=PatchRow(6)]
-    );
+    let copied = command(&mut workbench, &state, "yank-to-clipboard");
+    assert!(copied.iter().any(|effect| matches!(effect,
+        Effect::ClipboardWrite { text, .. } if text == "ctx\nn"
+    )));
 }
 
 #[test]

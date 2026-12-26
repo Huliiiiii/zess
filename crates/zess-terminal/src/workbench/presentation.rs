@@ -442,13 +442,10 @@ impl Workbench {
         let sidebar_visible = editor_area.x > 0;
         if rectangles.is_empty() && !sidebar_visible {
             let config = self.editor.catalog().map(|catalog| &catalog.status);
-            if !self.pages.render_with_documents(
-                &mut frame,
-                config,
-                &mut self.statuslines,
-                true,
-                Some(&mut self.documents),
-            ) {
+            if !self
+                .pages
+                .render(&mut frame, config, &mut self.statuslines, true)
+            {
                 frame = super::host::render(
                     state,
                     width,
@@ -482,12 +479,11 @@ impl Workbench {
                     styles: std::mem::take(&mut frame.styles),
                     ..Frame::default()
                 };
-                if !self.pages.render_with_documents(
+                if !self.pages.render(
                     &mut part,
                     self.editor.catalog().map(|catalog| &catalog.status),
                     &mut self.statuslines,
                     focused,
-                    Some(&mut self.documents),
                 ) {
                     part = super::host::render(
                         state,
@@ -541,13 +537,7 @@ impl Workbench {
                             ..Frame::default()
                         };
                         let config = self.editor.catalog().map(|catalog| &catalog.status);
-                        pages.render_with_documents(
-                            &mut pane_frame,
-                            config,
-                            &mut self.statuslines,
-                            focused,
-                            Some(&mut self.documents),
-                        );
+                        pages.render(&mut pane_frame, config, &mut self.statuslines, focused);
                         add_subframe(&mut frame, area, pane_frame, focused);
                     }
                 }

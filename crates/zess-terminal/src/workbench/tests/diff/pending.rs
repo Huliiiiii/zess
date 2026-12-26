@@ -309,7 +309,6 @@ fn a_comparison_update_before_the_write_cannot_confirm_it() {
                 document_scoped: false,
                 cache: zess_protocol::resource::ResourceCacheUpdate::default(),
                 metadata: None,
-                patch_revision: None,
                 document: None,
                 output: PluginOutput {
                     git_worktree: Some(zess_git::GitWorktreeUpdate::Delta(delta)),

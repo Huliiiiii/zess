@@ -10,7 +10,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use zess_git::{DiffSide, patch::LineKind};
 use zess_plugin::{
     DiffSelectionCommand, PreviewArea, PreviewContent, PreviewLayout, PreviewPane, StatusConfig,
     StatusContent, StatusContext,
@@ -29,7 +28,6 @@ use super::{
     Page,
     live_diff::{Layout, SectionSource},
 };
-use crate::documents::Documents;
 use crate::presentation::{gutter_width, header_style, line_number_text};
 use crate::statusline::{LoadingScope, Statuslines, Target, loading_text};
 
@@ -636,39 +634,22 @@ impl Pane {
 }
 
 #[derive(Clone)]
-struct PendingPreviewLayout {
-    layout: PreviewLayout,
-    slots: Vec<(String, String)>,
-}
-
-#[derive(Clone)]
 enum PreviewPublication {
     Ready,
     Pending,
-    Stale {
-        expires_at: Instant,
-        pending_layout: Option<PendingPreviewLayout>,
-    },
+    Stale { expires_at: Instant },
 }
 
 impl PreviewPublication {
-    fn stale_layout_for_frame(
-        &self,
-        statuslines: &mut Statuslines,
-    ) -> (bool, Option<&PendingPreviewLayout>) {
-        match self {
-            Self::Stale {
-                expires_at,
-                pending_layout,
-            } => {
-                let now = statuslines.frame_time();
-                if now < *expires_at {
-                    statuslines.wake_at(*expires_at);
-                }
-                (now >= *expires_at, pending_layout.as_ref())
-            }
-            _ => (false, None),
+    fn expired(&self, statuslines: &mut Statuslines) -> bool {
+        let Self::Stale { expires_at } = self else {
+            return false;
+        };
+        if statuslines.frame_time() >= *expires_at {
+            return true;
         }
+        statuslines.wake_at(*expires_at);
+        false
     }
 }
 
@@ -761,60 +742,6 @@ impl Previews {
 
     pub(super) fn interaction_slot(&self) -> Option<&str> {
         self.focused_slot().filter(|_| self.has_interactive_focus())
-    }
-
-    pub(super) fn live_diff_candidate(&self) -> Option<(&str, usize)> {
-        if !matches!(self.publication, PreviewPublication::Ready) {
-            return None;
-        }
-        let pane = self
-            .panes
-            .iter()
-            .find(|pane| pane.id == DiffSide::Unstaged.as_str() && !pane.loading)?;
-        let Content::Diff(preview) = &pane.content else {
-            return None;
-        };
-        let [file] = preview.diff.files.as_slice() else {
-            return None;
-        };
-        if preview.diff.source
-            != Some(zess_git::DiffSource::Changes {
-                side: DiffSide::Unstaged,
-            })
-        {
-            return None;
-        }
-        let rows = &preview.diff.index.rows;
-        if !rows.iter().any(|row| row.new_line.is_some()) {
-            return None;
-        }
-        let line = preview
-            .diff
-            .index
-            .rows
-            .iter()
-            .filter(|row| matches!(row.kind, Some(LineKind::Addition | LineKind::Deletion)))
-            .find_map(|row| row.source_line)?;
-        Some((&file.target.path, line))
-    }
-
-    pub(super) fn focus_live_diff(&mut self) {
-        if let Some(index) = self
-            .panes
-            .iter()
-            .position(|pane| pane.id == DiffSide::Unstaged.as_str())
-            && (!self.focused || self.active != index)
-        {
-            self.leave();
-            self.active = index;
-            self.focus();
-        }
-    }
-
-    pub(super) fn has_live_diff_slot(&self) -> bool {
-        self.panes
-            .iter()
-            .any(|pane| pane.id == DiffSide::Unstaged.as_str())
     }
 
     pub(super) fn diff_search_kind(&self) -> Option<TextPromptKind> {
@@ -1217,32 +1144,14 @@ impl Previews {
     }
 
     pub(super) fn await_selection(&mut self, same_item: bool, now: Instant) {
-        if let PreviewPublication::Stale { pending_layout, .. } = &mut self.publication {
-            *pending_layout = None;
-        } else if !same_item
+        if !same_item
             && !self.panes.is_empty()
             && matches!(self.publication, PreviewPublication::Pending)
         {
             self.publication = PreviewPublication::Stale {
                 expires_at: now + STALE_GIT_PREVIEW_GRACE,
-                pending_layout: None,
             };
         }
-    }
-
-    pub(super) fn set_pending_layout(&mut self, panes: Vec<PreviewPane>, layout: PreviewLayout) {
-        let PreviewPublication::Stale { pending_layout, .. } = &mut self.publication else {
-            unreachable!("pending layout is shown in place of stale preview geometry");
-        };
-        let slots = panes
-            .into_iter()
-            .map(|pane| match pane {
-                PreviewPane::Surface { id, header, .. } | PreviewPane::View { id, header, .. } => {
-                    (id, header)
-                }
-            })
-            .collect();
-        *pending_layout = Some(PendingPreviewLayout { layout, slots });
     }
 
     pub(super) const fn retains_stale_content(&self) -> bool {
@@ -1360,15 +1269,14 @@ pub(super) fn tab_label(tab: &zess_ui::DisplayTab) -> String {
 fn render_pending_preview(
     frame: &mut Frame,
     area: PreviewArea,
-    header: &str,
-    kind: &str,
+    preview: &Pane,
     config: Option<&StatusConfig>,
     loading: bool,
 ) {
     let mut rows = Vec::new();
-    let options = config.and_then(|config| config.view_options.get(kind));
-    if !header.is_empty() {
-        rows.push(row(fit(header, area.width), header_style(options)));
+    let options = config.and_then(|config| config.view_options.get(preview.content.view_kind()));
+    if !preview.header.is_empty() {
+        rows.push(row(fit(&preview.header, area.width), header_style(options)));
     }
     if loading {
         let text = loading_text(config, options);
@@ -1378,30 +1286,6 @@ fn render_pending_preview(
     }
     rows.resize_with(area.height, FrameRow::default);
     put_rows(frame, area, rows);
-}
-
-impl super::live_diff::Editor {
-    fn render_preview(
-        &mut self,
-        frame: &mut Frame,
-        area: PreviewArea,
-        focused: bool,
-        documents: &mut Documents,
-        config: Option<&StatusConfig>,
-        statuslines: &mut Statuslines,
-    ) {
-        let loading = statuslines.show_document_loading(
-            self.pane,
-            documents.is_waiting_for_document(self.pane.buffer_id),
-        );
-        let loading = if loading {
-            let options = config.and_then(|config| config.view_options.get("diff"));
-            loading_text(config, options)
-        } else {
-            ""
-        };
-        self.render(frame, area, focused, documents, loading);
-    }
 }
 
 impl Page {
@@ -1615,14 +1499,12 @@ impl Page {
         config: Option<&StatusConfig>,
         statuslines: &mut Statuslines,
         focused: bool,
-        mut documents: Option<&mut Documents>,
     ) {
         self.previews.area = preview_area;
         let (Some(area), Some(subscription)) = (preview_area, self.subscription_id()) else {
             return;
         };
         let git_preview = self.is_git();
-        let live_diff_visible = self.live_diff_visible();
         let generation = self.generation();
         let wrap = self.position.source.kind.as_str() == "files"
             && self
@@ -1631,59 +1513,18 @@ impl Page {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
         let previews = &mut self.previews;
-        let live_diff = &mut self.live_diff;
-        let (expired, pending_layout) = previews.publication.stale_layout_for_frame(statuslines);
+        let expired = previews.publication.expired(statuslines);
         let group_loading =
             git_preview.then(|| previews.show_group_loading(statuslines, subscription));
-        let (layout, count) = pending_layout
-            .map_or((previews.layout, previews.panes.len()), |pending| {
-                (pending.layout, pending.slots.len())
-            });
-        let areas = layout.rectangles(area, count);
-        for (index, area) in areas.into_iter().enumerate() {
+        let areas = previews.layout.rectangles(area, previews.panes.len());
+        for (index, (preview, area)) in previews.panes.iter_mut().zip(areas).enumerate() {
             let loading = group_loading.map(|loading| loading && index == 0);
-            let (preview, target_header) = if let Some(pending) = pending_layout {
-                let (id, header) = &pending.slots[index];
-                let preview = previews
-                    .panes
-                    .iter_mut()
-                    .enumerate()
-                    .find(|(_, preview)| &preview.id == id);
-                (preview, Some(header.as_str()))
-            } else {
-                (Some((index, &mut previews.panes[index])), None)
-            };
-            if expired || preview.is_none() {
-                let header = target_header
-                    .or_else(|| preview.as_ref().map(|(_, preview)| preview.header.as_str()))
-                    .unwrap_or_default();
-                let kind = preview
-                    .as_ref()
-                    .map_or("diff", |(_, preview)| preview.content.view_kind());
-                render_pending_preview(frame, area, header, kind, config, loading == Some(true));
+            if expired {
+                render_pending_preview(frame, area, preview, config, loading == Some(true));
                 continue;
             }
-            let (pane_index, preview) = preview.unwrap();
-            if live_diff_visible
-                && preview.id == DiffSide::Unstaged.as_str()
-                && let (Some(editor), Some(documents)) =
-                    (live_diff.as_mut(), documents.as_deref_mut())
-            {
-                preview.area = Some(area);
-                editor.change_layout(Some(previews.diff_layout));
-                editor.render_preview(
-                    frame,
-                    area,
-                    focused && previews.focused && previews.active == pane_index,
-                    documents,
-                    config,
-                    statuslines,
-                );
-                continue;
-            }
-            let scroll = preview.viewport.scroll;
-            let horizontal_scroll = preview.viewport.horizontal_scroll;
-            let focused = focused && previews.focused && previews.active == pane_index;
+
+            let focused = focused && previews.focused && previews.active == index;
             let status_target = Target::Preview {
                 subscription,
                 slot: preview.id.clone(),
@@ -1706,10 +1547,6 @@ impl Page {
                     spans: statuslines.render(status_target, config, name, context, None),
                 });
             }
-            if pending_layout.is_some() {
-                preview.viewport.scroll = scroll;
-                preview.viewport.horizontal_scroll = horizontal_scroll;
-            }
             if focused && preview.cursor.is_some() {
                 frame.cursor = preview.cursor;
             }
@@ -1724,7 +1561,6 @@ pub(super) fn render(
     config: Option<&StatusConfig>,
     statuslines: &mut Statuslines,
     focused: bool,
-    documents: Option<&mut Documents>,
 ) {
     let available = PreviewArea {
         x: 0,
@@ -1741,5 +1577,5 @@ pub(super) fn render(
         (main, Some(preview))
     };
     page.render_items(frame, main, config, statuslines, focused);
-    page.render_previews(frame, preview, config, statuslines, focused, documents);
+    page.render_previews(frame, preview, config, statuslines, focused);
 }

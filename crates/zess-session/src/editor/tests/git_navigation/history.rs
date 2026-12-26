@@ -53,9 +53,7 @@ fn history_file_selection_survives_republication_and_tracks_the_focused_row() {
     git(&fixture, &["add", "."]);
     git(&fixture, &["commit", "--quiet", "-m", "files"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
     let target = session
         .client_state
@@ -122,9 +120,7 @@ fn changing_commits_starts_the_file_selection_at_the_first_file() {
     git(&fixture, &["add", "."]);
     git(&fixture, &["commit", "--quiet", "-m", "second"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
     let target = session
         .client_state
@@ -190,12 +186,8 @@ fn history_preview_fixture() -> Fixture {
 
 fn open_history_preview(fixture: &Fixture) -> (Session, ViewId) {
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
+    open_history(&mut session);
     let source = session.client_state.focus;
-    settle(&mut session);
     (session, source)
 }
 
@@ -324,11 +316,7 @@ fn rapid_history_selection_keeps_the_latest_summary_without_stealing_help_focus(
     }
     let first = git(&fixture, &["rev-parse", "HEAD~2"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
     for key in ["j", "j", "space", "?"] {
         session.input(key);
@@ -376,11 +364,7 @@ fn historical_diff_source_opens_the_complete_readonly_blob_from_that_commit() {
     let (fixture, path) = repository();
     let oid = git(&fixture, &["rev-parse", "HEAD"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
     session.input("Enter");
     settle(&mut session);
@@ -536,16 +520,17 @@ fn resizing_a_resource_page_preserves_the_pending_historical_source_request() {
         },
         clone_from: None,
         source: PageSource {
-            kind: "git".into(),
-            argument: Value::Null,
+            kind: "git-commit-files".into(),
+            argument: json!({"commit": commit}),
         },
         input: input.clone(),
     });
     wait_until(&mut session, |session| {
-        session
-            .take_resource_updates()
-            .iter()
-            .any(|update| update.patch_revision.is_some())
+        session.take_resource_updates().iter().any(|update| {
+            update.output.display.as_ref().is_some_and(|display| {
+                !display.loading && display.rows.iter().any(|row| row.id == "file:note.txt")
+            })
+        })
     });
 
     input.generation = 1;
@@ -596,9 +581,7 @@ fn quitting_either_history_pane_returns_to_the_original_editor() {
         let source = session.client_state.focus;
         let buffer = session.client_state.views[&source].location.buffer;
         let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
-        session.command("git").unwrap();
-        session.command("git.page-history").unwrap();
-        settle(&mut session);
+        open_history(&mut session);
         let preview = session
             .client_state
             .views
@@ -639,12 +622,8 @@ fn empty_history_finishes_loading_both_preview_panes() {
     let fixture = Fixture::new();
     git(&fixture, &["init", "--quiet"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
+    open_history(&mut session);
     let source = session.client_state.focus;
-    settle(&mut session);
     assert_eq!(
         session.client_state.views[&source].location.display.rows,
         [] as [zess_ui::DisplayRow; 0]

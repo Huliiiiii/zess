@@ -600,7 +600,6 @@ impl CombinedSection {
         }
         let mut replacement = Editor::new_comparison(
             unstaged.pane,
-            String::new(),
             unstaged.target.clone(),
             Source::Worktree(identity.clone()),
             &unstaged.index.text(),
@@ -698,13 +697,7 @@ impl CombinedSection {
             }
             editor
         } else {
-            Editor::new_comparison(
-                unstaged.pane,
-                String::new(),
-                unstaged.target.clone(),
-                source,
-                baseline,
-            )
+            Editor::new_comparison(unstaged.pane, unstaged.target.clone(), source, baseline)
         };
         editor.pane = unstaged.pane;
         editor.compared_document = unstaged.compared_document;

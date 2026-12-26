@@ -19,7 +19,6 @@ enum LayerDisposition {
 struct PaneContents {
     documents: BTreeSet<u64>,
     models: BTreeSet<PageId>,
-    preview_views: Vec<u64>,
 }
 
 impl Workbench {
@@ -64,9 +63,9 @@ impl Workbench {
         ids: &[u64],
         state: &SessionSnapshot,
         removal: Removal<'_>,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<()> {
         if matches!(removal, Removal::CachePage) && !self.pages.has_multi_buffer_outline() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let closing = self.closing_contents(|_, id| {
             if ids.contains(&id) {
@@ -93,7 +92,7 @@ impl Workbench {
                     }));
                 }
             }
-            Ok(closing.preview_views)
+            Ok(())
         } else {
             self.check_unsaved(closing, state)
         }
@@ -103,7 +102,7 @@ impl Workbench {
         &self,
         state: &SessionSnapshot,
         moving: impl Fn(u64, u64) -> bool,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<()> {
         let closing = self.closing_contents(|view, id| {
             if moving(view, id) {
                 LayerDisposition::Move
@@ -135,7 +134,7 @@ impl Workbench {
 
             // Child tabs follow their layer. Cached pages and root tabs follow the pane.
             if let Some(pages) = self.pane_pages(view) {
-                for (page, preview) in pages.pane_editors() {
+                for page in pages.pane_positions() {
                     let contents = if pages_to_close
                         .get(&page.page_id)
                         .copied()
@@ -146,10 +145,6 @@ impl Workbench {
                         &mut retained
                     };
                     contents.models.insert(page.model_id());
-                    if let Some(pane) = preview {
-                        contents.documents.insert(pane.buffer_id);
-                        contents.preview_views.push(pane.view_id);
-                    }
                 }
             }
         }
@@ -160,7 +155,7 @@ impl Workbench {
         closing
     }
 
-    fn check_unsaved(&self, closing: PaneContents, state: &SessionSnapshot) -> Result<Vec<u64>> {
+    fn check_unsaved(&self, closing: PaneContents, state: &SessionSnapshot) -> Result<()> {
         let unsaved = closing
             .documents
             .iter()
@@ -168,13 +163,6 @@ impl Workbench {
             || closing.models.iter().any(|&id| self.pages.modified(id));
         ensure!(!unsaved, "Save unsaved changes before closing these views.");
 
-        Ok(closing.preview_views)
-    }
-
-    pub(super) fn release_preview_views(&mut self, previews: Vec<u64>) {
-        for view in previews {
-            self.documents.remove_view(view);
-            self.initial_lines.retain(|(_, key), _| *key != view);
-        }
+        Ok(())
     }
 }

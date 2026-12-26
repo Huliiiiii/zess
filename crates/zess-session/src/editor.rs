@@ -3189,21 +3189,6 @@ impl Session {
     )]
     fn request(&mut self, view: ViewId, request: HostRequest) -> Result<()> {
         let page = self.client_state.views.page_id(view);
-        let request = match request {
-            HostRequest::PreviewGroup { ref panes, .. }
-                if !panes.is_empty()
-                    && panes
-                        .iter()
-                        .all(|pane| matches!(pane, PreviewPane::Surface { loading: true, .. }))
-                    && self.buffers[&self.client_state.views[&view].location.buffer]
-                        .plugin_kind()
-                        == Some("git") =>
-            {
-                // The terminal uses these placeholders to lay out the pending resource preview.
-                HostRequest::PreviewPending
-            }
-            request => request,
-        };
         match request {
             HostRequest::Navigate { navigation } => self.navigate(view, navigation)?,
             HostRequest::OpenSnapshot {

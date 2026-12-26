@@ -377,7 +377,13 @@ fn files_and_git_yanks_deliver_the_copied_values_to_the_requesting_client() {
     let mut completed = Vec::new();
     for (id, kind, command, path, register) in [
         (1, "files", "files.yank-content", "note.txt", '+'),
-        (2, "git", "git.yank-diff", "file:note.txt", 'a'),
+        (
+            2,
+            "git-sidebar",
+            "git.sidebar.yank-diff",
+            "file:note.txt",
+            'a',
+        ),
     ] {
         let mut input = PageInput {
             generation: 1,

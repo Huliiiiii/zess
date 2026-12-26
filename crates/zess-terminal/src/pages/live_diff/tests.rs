@@ -10,7 +10,7 @@ use zess_protocol::{
 
 use super::*;
 
-fn legacy_preview_with_matching_context() -> (Editor, Documents) {
+fn unstaged_diff_with_matching_context() -> (Editor, Documents) {
     let pane = DocumentPane {
         buffer_id: 7,
         view_id: 1,
@@ -20,17 +20,22 @@ fn legacy_preview_with_matching_context() -> (Editor, Documents) {
         writeln!(context, "context {line:02}")
             .expect("writing a line number to a String should succeed");
     }
-    let mut editor = Editor::new(
+    let mut editor = Editor::comparison(
         pane,
-        "note.txt".into(),
-        IndexSnapshot {
-            index: serde_json::from_value(serde_json::json!({
-                "index": "/repo/.git/index",
-                "path": "note.txt",
-                "entry": null,
-            }))
-            .unwrap(),
-            text: format!("old opening\n{context}"),
+        GitComparison::Unstaged {
+            target: DiffTarget {
+                path: "note.txt".into(),
+                original_path: None,
+            },
+            baseline: IndexSnapshot {
+                index: serde_json::from_value(serde_json::json!({
+                    "index": "/repo/.git/index",
+                    "path": "note.txt",
+                    "entry": null,
+                }))
+                .unwrap(),
+                text: format!("old opening\n{context}"),
+            },
         },
     );
     let mut documents = Documents::default();
@@ -64,12 +69,12 @@ fn legacy_preview_with_matching_context() -> (Editor, Documents) {
 
 #[test]
 fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_diff_is_ready() {
-    let (mut editor, mut documents) = legacy_preview_with_matching_context();
+    let (mut editor, mut documents) = unstaged_diff_with_matching_context();
     let original = editor.index.text();
     let previous_rows = editor.section_len(&documents, Layout::Unified);
     let current = documents.text(editor.pane.buffer_id).unwrap().text();
     let Source::Worktree(index) = &editor.source else {
-        panic!("the preview should compare the worktree to the index");
+        panic!("the unstaged diff should compare the worktree to the index");
     };
     editor.set_baseline(IndexSnapshot {
         index: index.clone(),
@@ -113,7 +118,7 @@ fn replacing_the_index_keeps_the_previous_layout_but_blocks_restore_until_the_di
 
 #[test]
 fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_changes() {
-    let (mut editor, mut documents) = legacy_preview_with_matching_context();
+    let (mut editor, mut documents) = unstaged_diff_with_matching_context();
     let pane = editor.pane;
     documents
         .edit(pane.buffer_id, pane.view_id, |text| {
@@ -165,7 +170,7 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
     }
 
     let Source::Worktree(index) = &editor.source else {
-        panic!("the preview should compare the worktree to the index");
+        panic!("the unstaged diff should compare the worktree to the index");
     };
     editor.set_baseline(IndexSnapshot {
         index: index.clone(),
@@ -217,9 +222,9 @@ fn project_diff_keeps_highlights_during_an_index_refresh_until_the_worktree_chan
 }
 
 #[test]
-fn resizing_the_git_preview_keeps_both_sides_at_the_same_comparison_line() {
-    let (mut editor, mut documents) = legacy_preview_with_matching_context();
-    for (width, height) in [(82, 24), (124, 40)] {
+fn resizing_the_unstaged_diff_keeps_both_sides_at_the_same_comparison_line() {
+    let (mut editor, mut documents) = unstaged_diff_with_matching_context();
+    for (width, height) in [(82, 25), (124, 40)] {
         let area = PreviewArea {
             x: 0,
             y: 0,
@@ -350,13 +355,13 @@ fn scroll_over_split_pane(editor: &mut Editor, documents: &mut Documents, pane: 
 }
 
 #[test]
-fn scrolling_over_either_side_of_the_git_preview_moves_both_sides() {
-    let (mut editor, mut documents) = legacy_preview_with_matching_context();
+fn scrolling_over_either_side_of_the_unstaged_diff_moves_both_sides() {
+    let (mut editor, mut documents) = unstaged_diff_with_matching_context();
     let area = PreviewArea {
         x: 0,
         y: 0,
         width: 82,
-        height: 24,
+        height: 25,
     };
     let (left, right) = area.split_preview();
     assert_split_origin_and_focus(
@@ -991,17 +996,22 @@ fn project_with_intervening_insertion(
         buffer_id: 9,
         view_id: 2,
     };
-    let mut unstaged = Editor::new(
+    let mut unstaged = Editor::comparison(
         pane,
-        "note.txt".into(),
-        IndexSnapshot {
-            index: serde_json::from_value(serde_json::json!({
-                "index": "/repo/.git/index",
-                "path": "note.txt",
-                "entry": { "mode": "100644", "oid": "abcd" },
-            }))
-            .unwrap(),
-            text: index.into(),
+        GitComparison::Unstaged {
+            target: DiffTarget {
+                path: "note.txt".into(),
+                original_path: None,
+            },
+            baseline: IndexSnapshot {
+                index: serde_json::from_value(serde_json::json!({
+                    "index": "/repo/.git/index",
+                    "path": "note.txt",
+                    "entry": { "mode": "100644", "oid": "abcd" },
+                }))
+                .unwrap(),
+                text: index.into(),
+            },
         },
     );
     documents.open(pane.buffer_id);

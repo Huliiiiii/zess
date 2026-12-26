@@ -3645,10 +3645,7 @@ impl Workbench {
             && git.comparison_layer.is_none()
             && let Some(comparison) = git.comparison.take()
         {
-            if comparison
-                .target()
-                .is_some_and(|(side, _)| side == DiffSide::Staged)
-            {
+            if comparison.target().0 == DiffSide::Staged {
                 previous = git.previous.take().or(previous);
             }
             git.query = ComparisonQuery::Idle;

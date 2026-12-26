@@ -157,10 +157,7 @@ impl ProjectHunks {
             anyhow::bail!("open a staged comparison to unstage a hunk");
         };
         let revision = patch_revision.context("No staged text hunks to unstage")?;
-        let target = staged
-            .target
-            .clone()
-            .context("Git comparison has no source file")?;
+        let target = staged.target.clone();
         let mut rows = Vec::new();
         for change in &self.unstage {
             let Some(covered) = covered_hunks(change, hunks) else {

@@ -1,62 +1,37 @@
 use super::*;
 
 #[test]
-fn the_bound_git_command_determines_which_buffer_opens() {
-    for supported in [false, true] {
-        let mut registry = Registry::<()>::default();
-        registry.register_action(
-            "git",
-            "Open Git",
-            zess_plugin::CommandScope::Workspace,
-            CommandImplementation::Request(HostRequest::OpenBuffer {
-                focus: false,
-                kind: "git".into(),
-                argument: json!({}),
+fn opening_a_worktree_file_from_the_sidebar_keeps_the_sidebar_beside_the_source() {
+    let mut terminal = fixtures::Terminal::document("worktree");
+    let workbench = &mut terminal.workbench;
+    let state = &terminal.state;
+    let editor = workbench.active_pane().unwrap();
+    let (subscription, _) = open_git_sidebar(workbench, state);
+    let page_id = workbench
+        .git
+        .as_ref()
+        .unwrap()
+        .pages
+        .active_page_id()
+        .unwrap();
+    let sidebar = workbench.active_pane().unwrap();
+
+    workbench
+        .apply_page_result(
+            page_id,
+            subscription,
+            Vec::new(),
+            Some(PageDocument {
+                buffer_id: editor.buffer_id,
+                line: 0,
+                fullscreen: false,
             }),
-        );
-        registry.binding(
-            "global",
-            "normal",
-            &["space", "g", "g"],
-            if supported { "git.sidebar" } else { "git" },
-        );
-        if supported {
-            registry.register_action(
-                "git.sidebar",
-                "Toggle Git sidebar",
-                zess_plugin::CommandScope::Workspace,
-                CommandImplementation::Native,
-            );
-            registry.binding("global", "normal", &["F5"], "git");
-        }
-        let mut workbench = Workbench::default();
-        workbench.set_catalog(registry.binding_catalog());
-        let state = SessionSnapshot::default();
-        for key in ["space", "g", "g"] {
-            workbench.key(key, &state, 100).unwrap();
-        }
-        let kind = if supported { "git-sidebar" } else { "git" };
-        assert!(
-            workbench
-                .pages
-                .take_requests()
-                .into_iter()
-                .any(|message| matches!(
-                    message,
-                    ClientMessage::Resource { request: ResourceRequest::Subscribe { source, .. } }
-                        if source.kind.as_str() == kind
-                ))
-        );
-        if supported {
-            assert!(workbench.git_sidebar_focused());
-            for key in ["space", "g", "g"] {
-                workbench.key(key, &state, 100).unwrap();
-            }
-            assert_eq!(workbench.editor_area(100, 18).x, 0);
-            workbench.key("F5", &state, 100).unwrap();
-            assert_eq!(workbench.pages.kind(), Some("git"));
-        }
-    }
+            state,
+        )
+        .unwrap();
+
+    assert_eq!(workbench.active_document(state), Some(editor));
+    assert!(workbench.git_sidebar_pane(sidebar.view_id));
 }
 
 #[test]
@@ -1281,7 +1256,7 @@ fn escape_ends_a_raw_diff_range_and_quit_returns_to_the_browser() {
     for key in [":", "q", "Enter"] {
         workbench.key(key, &state, 100).unwrap();
     }
-    assert_eq!(workbench.pages.kind(), Some("git"));
+    assert_eq!(workbench.pages.kind(), Some("review"));
 }
 
 #[test]

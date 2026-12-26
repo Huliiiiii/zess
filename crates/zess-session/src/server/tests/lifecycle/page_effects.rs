@@ -82,8 +82,7 @@ impl Client {
         let item_source_revision = loop {
             if let ServerMessage::Resource { update } = receive(&mut self.reader)
                 && update.subscription_id == subscription_id
-                && (!matches!(kind, "git" | "git-sidebar")
-                    || update.output.item_source_revision.is_some())
+                && (kind != "git-sidebar" || update.output.item_source_revision.is_some())
                 && (if kind == "files" {
                     workspace_files_contains(&update, path)
                 } else {
@@ -423,7 +422,9 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
     use cache::{git, page_input};
     use zess_protocol::{
         document::{DocumentChange, DocumentEvent, DocumentRequest},
-        resource::{DocumentStage, ResourceEvent, ResourceUpdateKind},
+        resource::{
+            DocumentStage, GitComparison, GitComparisonOutcome, ResourceEvent, ResourceUpdateKind,
+        },
     };
 
     let server = Server::start("keep");
@@ -439,28 +440,38 @@ fn staging_from_the_git_comparison_uses_the_selected_document_revision() {
         context_epoch: client.epoch,
         sequence: 1,
     };
-    client.subscribe(1, page_id, "git", "file:note.txt");
+    client.subscribe(1, page_id, "git-sidebar", "file:note.txt");
     client.send(&ClientMessage::Resource {
         request: ResourceRequest::Update {
             subscription_id: 1,
             input: page_input(1, "file:note.txt"),
-            event: ResourceEvent::OpenLiveDiff {
-                path: "note.txt".into(),
-                line: 0,
+            event: ResourceEvent::OpenGitComparison {
+                side: zess_git::DiffSide::Unstaged,
+                target: zess_git::DiffTarget {
+                    path: "note.txt".into(),
+                    original_path: None,
+                },
             },
         },
     });
     let comparison = loop {
         if let ServerMessage::Resource { update } = receive(&mut client.reader)
-            && matches!(update.kind, ResourceUpdateKind::SourceNavigation)
+            && let ResourceUpdateKind::GitComparison(outcome) = update.kind
         {
-            break update.document.expect("open Git comparison");
+            let GitComparisonOutcome::Document(document) = outcome else {
+                panic!("expected a Git comparison document");
+            };
+            break document;
         }
     };
     let buffer_id = comparison.buffer_id;
-    let index = comparison.live_diff.expect("comparison Index snapshot");
+    let GitComparison::Unstaged {
+        baseline: index, ..
+    } = comparison.comparison
+    else {
+        panic!("expected the worktree comparison against the Index");
+    };
     assert_eq!(index.text, "one\ntwo\nthree\n");
-    assert!(!comparison.fullscreen);
 
     client.send(&ClientMessage::Document(DocumentRequest::Read {
         buffer_id,
@@ -1404,13 +1415,13 @@ fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
         context_epoch: first.epoch,
         sequence: 1,
     };
-    let input = first.subscribe(1, page_id, "git", "file:note.txt");
+    let input = first.subscribe(1, page_id, "git-sidebar", "file:note.txt");
     let discard = |subscription_id, input| CommandAction::Invoke {
         target: CommandTarget::Page {
             subscription_id,
             input,
         },
-        name: "git.discard".into(),
+        name: "git.sidebar.discard".into(),
         argument: json!({}),
     };
     let confirmation = |client: &mut Client, subscription_id| loop {
@@ -1445,7 +1456,7 @@ fn a_disconnected_discard_confirmation_cannot_confirm_the_reconnected_page() {
             ..
         }
     ));
-    let input = client.subscribe(2, page_id, "git", "file:note.txt");
+    let input = client.subscribe(2, page_id, "git-sidebar", "file:note.txt");
     let submit = |token| CommandAction::PagePrompt {
         subscription_id: 2,
         input: input.clone(),

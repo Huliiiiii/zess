@@ -66,7 +66,6 @@ fn page_yank_uses_the_register_only_for_the_next_command() {
                     ..Default::default()
                 },
                 document: None,
-                patch_revision: None,
                 metadata: None,
             },
             &state,
@@ -227,7 +226,6 @@ fn a_completed_page_yank_reaches_the_register_after_focus_changes_and_applies_on
                     ..Default::default()
                 },
                 document: None,
-                patch_revision: None,
                 metadata: Some(PageMetadata {
                     item_filter_domain: zess_plugin::ItemFilterDomain::default(),
                     cache_policy: zess_plugin::PageCachePolicy::FileTree,

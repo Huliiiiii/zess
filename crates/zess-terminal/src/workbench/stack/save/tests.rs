@@ -193,7 +193,6 @@ fn stack_with_script_page() -> (Workbench, SessionSnapshot, u64, PageId) {
         document_scoped: false,
         metadata: None,
         document: None,
-        patch_revision: None,
         output: zess_plugin::PluginOutput {
             modified: Some(true),
             ..Default::default()

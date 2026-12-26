@@ -23,10 +23,8 @@ mod tests;
 use self::filter::FileMatches;
 pub use self::presentation::line_stats_cells;
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum LineCountState {
-    #[default]
-    Loading,
     Ready,
     Failed,
 }
@@ -174,38 +172,29 @@ struct Directory {
 struct File {
     original_path: Option<String>,
     parent: Option<DirectoryId>,
-    staged: bool,
     unstaged: bool,
     match_index: usize,
 }
 
 impl File {
-    fn append_target(&self, path: &str, side: Option<DiffSide>, targets: &mut Vec<DiffTarget>) {
-        if match side {
-            Some(DiffSide::Staged) => self.staged,
-            Some(DiffSide::Unstaged) => self.unstaged,
-            None => true,
-        } {
-            targets.push(DiffTarget {
-                path: path.to_owned(),
-                original_path: self.original_path.clone(),
-            });
+    fn target(&self, path: &str) -> DiffTarget {
+        DiffTarget {
+            path: path.to_owned(),
+            original_path: self.original_path.clone(),
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub enum TreeFiles<'a> {
-    Changes(&'a [GitEntry]),
     Sidebar(&'a [GitEntry]),
-    Commit(&'a [CommitFile]),
+    Commit(&'a [CommitFile], LineCountState),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum TreeKind {
-    Changes,
     Sidebar,
-    Commit,
+    Commit(LineCountState),
 }
 
 #[derive(Clone, Copy)]
@@ -217,29 +206,28 @@ struct FileIndex {
 impl<'a> TreeFiles<'a> {
     const fn kind(&self) -> TreeKind {
         match self {
-            Self::Changes(_) => TreeKind::Changes,
             Self::Sidebar(_) => TreeKind::Sidebar,
-            Self::Commit(_) => TreeKind::Commit,
+            Self::Commit(_, counts) => TreeKind::Commit(*counts),
         }
     }
 
     const fn file(&self, index: FileIndex) -> TreeFile<'a> {
         match self {
-            Self::Changes(entries) | Self::Sidebar(entries) => match index.untracked {
+            Self::Sidebar(entries) => match index.untracked {
                 Some(other) => TreeFile::Recreated {
                     staged: &entries[index.primary],
                     untracked: &entries[other],
                 },
                 None => TreeFile::Changed(&entries[index.primary]),
             },
-            Self::Commit(files) => TreeFile::Committed(&files[index.primary]),
+            Self::Commit(files, _) => TreeFile::Committed(&files[index.primary]),
         }
     }
 
     fn sorted_indices(&self) -> Vec<FileIndex> {
         let len = match self {
-            Self::Changes(entries) | Self::Sidebar(entries) => entries.len(),
-            Self::Commit(files) => files.len(),
+            Self::Sidebar(entries) => entries.len(),
+            Self::Commit(files, _) => files.len(),
         };
         let mut order = (0..len)
             .map(|primary| FileIndex {
@@ -253,7 +241,7 @@ impl<'a> TreeFiles<'a> {
                 GitPath::new(self.file(right).path()),
             )
         });
-        if let Self::Changes(entries) | Self::Sidebar(entries) = self {
+        if let Self::Sidebar(entries) = self {
             // Git reports a staged deletion and an untracked replacement separately.
             // Both records belong to one selectable path.
             order.dedup_by(|next, first| {
@@ -321,7 +309,6 @@ pub struct GitTree {
     source: Option<TreeSource>,
     query: Query,
     matches: Vec<(FileIndex, FileMatches)>,
-    counts: LineCountState,
     tree: Tree,
     file_rows: Vec<DisplayRow>,
     collapsed: BTreeSet<DirectoryId>,
@@ -337,13 +324,7 @@ impl GitTree {
         }
     }
 
-    pub fn update(
-        &mut self,
-        files: TreeFiles<'_>,
-        revision: u64,
-        filter: &PathFilter,
-        counts: LineCountState,
-    ) {
+    pub fn update(&mut self, files: TreeFiles<'_>, revision: u64, filter: &PathFilter) {
         let kind = files.kind();
         let source_changed = self
             .source
@@ -356,7 +337,6 @@ impl GitTree {
                 order: files.sorted_indices(),
             });
         }
-        let sidebar = kind == TreeKind::Sidebar;
         if source_changed || &self.query != filter.query() {
             let source = self
                 .source
@@ -374,23 +354,10 @@ impl GitTree {
             self.file_rows = self
                 .matches
                 .iter()
-                .map(|(index, matches)| {
-                    presentation::file_row(&files.file(*index), matches, sidebar, counts)
-                })
+                .map(|(index, matches)| presentation::file_row(&files.file(*index), matches, kind))
                 .collect();
             self.rows_revision += 1;
-        } else if self.counts != counts && !sidebar {
-            let mut cells_changed = false;
-            for ((index, _), row) in self.matches.iter().zip(&mut self.file_rows) {
-                let cells = presentation::line_count_cells(&files.file(*index), counts);
-                if cells != row.cells {
-                    row.cells = cells;
-                    cells_changed = true;
-                }
-            }
-            self.rows_revision += u64::from(cells_changed);
         }
-        self.counts = counts;
     }
 
     pub const fn rows_revision(&self) -> u64 {
@@ -432,15 +399,15 @@ impl GitTree {
         self.tree.files.get(path)?.original_path.as_deref()
     }
 
-    pub fn file_targets(&self, id: &str, side: Option<DiffSide>) -> Vec<DiffTarget> {
+    pub fn file_targets(&self, id: &str) -> Vec<DiffTarget> {
         let mut targets = Vec::new();
         match ItemPath::parse(id) {
             Some(ItemPath::Directory(path)) => {
                 self.tree
-                    .collect_targets(&self.tree.directories[path], side, &mut targets);
+                    .collect_targets(&self.tree.directories[path], &mut targets);
             }
             Some(ItemPath::File(path)) => {
-                self.tree.files[path].append_target(path, side, &mut targets);
+                targets.push(self.tree.files[path].target(path));
             }
             None => {}
         }
@@ -577,12 +544,10 @@ impl Tree {
                 .parent_and_name()
                 .0
                 .map(|path| tree.directory(path));
-            let (staged, unstaged) = match file {
-                TreeFile::Changed(entry) => (
-                    entry.has_changes(DiffSide::Staged),
-                    entry.has_changes(DiffSide::Unstaged),
-                ),
-                TreeFile::Recreated { .. } | TreeFile::Committed(_) => (true, true),
+            let unstaged = match file {
+                TreeFile::Changed(entry) => entry.has_changes(DiffSide::Unstaged),
+                TreeFile::Recreated { .. } => true,
+                TreeFile::Committed(_) => false,
             };
             tree.append(parent.as_ref(), NodeId::File(path.to_owned()));
             tree.files.insert(
@@ -590,7 +555,6 @@ impl Tree {
                 File {
                     original_path: file.original_path().map(str::to_owned),
                     parent,
-                    staged,
                     unstaged,
                     match_index,
                 },
@@ -628,16 +592,11 @@ impl Tree {
         id
     }
 
-    fn collect_targets(
-        &self,
-        directory: &Directory,
-        side: Option<DiffSide>,
-        targets: &mut Vec<DiffTarget>,
-    ) {
+    fn collect_targets(&self, directory: &Directory, targets: &mut Vec<DiffTarget>) {
         for child in &directory.children {
             match child {
-                NodeId::Directory(id) => self.collect_targets(&self.directories[id], side, targets),
-                NodeId::File(path) => self.files[path].append_target(path, side, targets),
+                NodeId::Directory(id) => self.collect_targets(&self.directories[id], targets),
+                NodeId::File(path) => targets.push(self.files[path].target(path)),
             }
         }
     }

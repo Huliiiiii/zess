@@ -79,7 +79,7 @@ fn undoing_a_pane_close_restores_the_inactive_history_tab_and_its_selected_file(
     let switch = |current: &str, source: &str, tab_kind: &str, target: &str, kind: &str| {
         HostRequest::Navigate {
             navigation: Navigation::Page {
-                group: "git".into(),
+                group: "review".into(),
                 current: current.into(),
                 page: target.into(),
                 kind: kind.into(),
@@ -91,22 +91,22 @@ fn undoing_a_pane_close_restores_the_inactive_history_tab_and_its_selected_file(
             },
         }
     };
-    let changes = switch(
+    let files = switch(
         "history",
         "git-commit-files",
         "git-history",
-        "changes",
-        "git",
+        "files",
+        "files",
     );
-    assert!(workbench.pages.request(&changes, 1));
+    assert!(workbench.pages.request(&files, 1));
     workbench.sync_stack_pages().unwrap();
     workbench.close_active_pane(&state).unwrap();
     workbench
         .native("stack.undo", Value::Null, &state, &mut Vec::new())
         .unwrap();
 
-    assert_eq!(workbench.pages.scope(), Some("git"));
-    let back = switch("changes", "git", "git", "history", "git-history");
+    assert_eq!(workbench.pages.scope(), Some("files"));
+    let back = switch("files", "files", "files", "history", "git-history");
     assert!(workbench.pages.request(&back, 1));
     assert_eq!(workbench.pages.stack_positions(), history.stack);
 }

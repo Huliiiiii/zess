@@ -409,7 +409,6 @@ fn a_large_resource_update_arrives_in_bounded_frames() {
             ..Default::default()
         },
         metadata: None,
-        patch_revision: None,
         document: None,
     };
     let ServerMessage::Resource { update: received } =

@@ -501,22 +501,6 @@ fn built_in_diff_yanks_source_text_with_ordinary_selections() {
         effect,
         Effect::ClipboardWrite { primary: false, text } if text == "\tlet"
     )));
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(4)..=PatchRow(4)]
-    );
-
-    let refreshed = raw.replace("+next", "+updated");
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![file("note.txt", &refreshed)]),
-        false,
-    );
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(4)..=PatchRow(4)]
-    );
 }
 
 #[test]
@@ -557,7 +541,7 @@ fn clicking_a_change_in_the_source_preview_keeps_its_whole_block_selected() {
     );
     let frame = workbench.render(&state, 100, 18).unwrap();
     assert!(selected(&frame).is_empty());
-    assert_eq!(workbench.pages.scope(), Some("git"));
+    assert_eq!(workbench.pages.scope(), Some("review"));
 
     mouse(
         &mut workbench,
@@ -588,10 +572,6 @@ fn clicking_a_change_in_the_source_preview_keeps_its_whole_block_selected() {
         span.text.contains('\x1b')
             || span.text.contains("selected file") && span.style.starts_with("selection")
     }));
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(6)..=PatchRow(9)]
-    );
 
     command(&mut workbench, &state, "preview.return");
     let frame = workbench.render(&state, 100, 18).unwrap();
@@ -643,10 +623,6 @@ fn dragging_diff_rows_selects_a_range_that_survives_refresh() {
         Some(&position)
     );
     assert!(frame.cursor.is_some());
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(8)..=PatchRow(8)]
-    );
 }
 
 #[test]
@@ -677,7 +653,7 @@ fn clicking_a_scrolled_diff_with_a_range_selects_the_line_under_the_pointer() {
             .unwrap();
     }
     let frame = workbench.render(&state, 100, 10).unwrap();
-    assert_eq!(workbench.pages.scope(), Some("git"));
+    assert_eq!(workbench.pages.scope(), Some("review"));
     assert!(selected(&frame).is_empty());
     let clicked = hit(&frame, " line 12");
     mouse(&mut workbench, &state, &frame, MouseKind::Press, " line 12");
@@ -693,10 +669,6 @@ fn clicking_a_scrolled_diff_with_a_range_selects_the_line_under_the_pointer() {
     assert_eq!(workbench.pages.scope(), Some("git-diff"));
     assert_eq!(hit(&frame, " line 12"), clicked);
     assert_eq!(selected(&frame), ["line 12"]);
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(16)..=PatchRow(16)]
-    );
 }
 
 #[test]
@@ -802,7 +774,7 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
         (line, frame.prompt)
     };
     assert_eq!(match_line(&mut workbench), (None, String::new()));
-    let block = patch(&mut workbench, &state).rows;
+    let block = selected(&workbench.render(&state, 100, 18).unwrap());
 
     for key in ["/", "a", "d", "d", "i", "t", "i", "o", "n"] {
         workbench.key(key, &state, 100).unwrap();
@@ -823,7 +795,7 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
         match_line(&mut workbench),
         (Some("second addition".into()), String::new())
     );
-    assert_eq!(patch(&mut workbench, &state).rows, block);
+    assert_eq!(selected(&workbench.render(&state, 100, 18).unwrap()), block);
 
     for key in ["?", "a", "d", "d", "i", "t", "i", "o", "n"] {
         workbench.key(key, &state, 100).unwrap();
@@ -843,7 +815,7 @@ fn diff_search_marks_the_matching_row_within_a_selected_change_block() {
 }
 
 #[test]
-fn a_native_change_selects_its_original_patch_rows_in_block_and_line_modes() {
+fn a_native_change_can_be_selected_as_a_block_or_an_individual_line() {
     let (mut workbench, state) = browser();
     let raw = concat!(
         "diff --git a/note.txt b/note.txt\n",
@@ -867,20 +839,14 @@ fn a_native_change_selects_its_original_patch_rows_in_block_and_line_modes() {
     let frame = workbench.render(&state, 100, 18).unwrap();
     assert_eq!(selected(&frame), ["old-b", "new-b"]);
     command(&mut workbench, &state, "diff.move-previous");
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(5)..=PatchRow(8)]
-    );
+    let frame = workbench.render(&state, 100, 18).unwrap();
+    assert_eq!(selected(&frame), ["old-a1", "new-a1", "old-a2", "new-a2"]);
 
     command(&mut workbench, &state, "diff.toggle-selection");
     let frame = workbench.render(&state, 100, 18).unwrap();
     mouse(&mut workbench, &state, &frame, MouseKind::Press, "new-a2");
     let frame = workbench.render(&state, 100, 18).unwrap();
     assert_eq!(selected(&frame), ["new-a2"]);
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(8)..=PatchRow(8)]
-    );
 }
 
 #[test]
@@ -911,8 +877,4 @@ fn changing_a_native_diff_cancels_search_and_retains_the_presearch_selection() {
     let frame = workbench.render(&state, 110, 13).unwrap();
     assert!(frame.prompt.is_empty());
     assert_eq!(selected(&frame), ["fourth addition"]);
-    assert_eq!(
-        patch(&mut workbench, &state).rows,
-        [PatchRow(9)..=PatchRow(9)]
-    );
 }

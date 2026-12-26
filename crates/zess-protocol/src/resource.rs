@@ -169,10 +169,6 @@ pub enum ResourceEvent {
         line: usize,
         fullscreen: bool,
     },
-    OpenLiveDiff {
-        path: String,
-        line: usize,
-    },
     OpenGitComparison {
         side: zess_git::DiffSide,
         target: zess_git::DiffTarget,
@@ -206,7 +202,6 @@ impl ResourceEvent {
                 | Self::FilterChanged
                 | Self::MiniBufferChanged { .. }
                 | Self::OpenSource { .. }
-                | Self::OpenLiveDiff { .. }
                 | Self::OpenGitComparison { .. }
                 | Self::OpenGitSymbol { .. }
                 | Self::CommitSource { .. }
@@ -352,8 +347,6 @@ pub struct PageDocument {
     pub buffer_id: u64,
     pub line: usize,
     pub fullscreen: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_diff: Option<zess_git::IndexSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -432,7 +425,6 @@ pub struct ResourceUpdate {
     #[serde(default, skip_serializing_if = "ResourceCacheUpdate::is_empty")]
     pub cache: ResourceCacheUpdate,
     pub document: Option<PageDocument>,
-    pub patch_revision: Option<u64>,
     pub metadata: Option<PageMetadata>,
 }
 

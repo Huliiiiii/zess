@@ -102,7 +102,6 @@ fn publication(subscription_id: u64, generation: u64, labels: &[&str]) -> Resour
         document_scoped: false,
         metadata: None,
         document: None,
-        patch_revision: None,
         output: zess_plugin::PluginOutput {
             display: Some(Display {
                 rows: labels
@@ -153,7 +152,6 @@ fn reopening_a_cached_page_does_not_apply_an_open_from_its_previous_activation()
                 buffer_id: 8,
                 line: 0,
                 fullscreen: true,
-                live_diff: None,
             }),
             &state,
         )
@@ -166,7 +164,7 @@ fn reopening_a_cached_page_does_not_apply_an_open_from_its_previous_activation()
 fn reconnecting_clears_the_minibuffer_for_a_cancelled_discard() {
     let state = state();
     let mut workbench = Workbench::default();
-    workbench.pages.open("git", json!({}));
+    workbench.pages.open("review", json!({}));
     let origin = workbench.pages.subscription().unwrap();
     let mut update = publication(origin, 0, &["note.txt"]);
     update.output.requests.push(HostRequest::MiniBuffer {
@@ -183,7 +181,7 @@ fn reconnecting_clears_the_minibuffer_for_a_cancelled_discard() {
     workbench.reconnect();
 
     assert!(!workbench.editor.prompt_active());
-    assert_eq!(workbench.pages.scope(), Some("git"));
+    assert_eq!(workbench.pages.scope(), Some("review"));
     assert_ne!(workbench.pages.subscription(), Some(origin));
 }
 
@@ -289,7 +287,7 @@ fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current
     let state = state();
     let mut workbench = Workbench::default();
     let mut registry = Registry::<()>::default();
-    registry.buffer_command("git.preview", "Preview", "git", "preview");
+    registry.buffer_command("review.preview", "Preview", "review", "preview");
     for (command, mode, key) in [
         ("command-prompt", "normal", ":"),
         ("prompt.submit", "prompt", "Enter"),
@@ -306,7 +304,7 @@ fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current
             .map("global", mode, vec![key.into()], Some(command.into()));
     }
     workbench.set_catalog(registry.binding_catalog());
-    workbench.pages.open("git", json!({}));
+    workbench.pages.open("review", json!({}));
     let subscription_id = workbench.pages.subscription().unwrap();
     let preview = |focus, item| {
         let mut update = publication(subscription_id, 0, &[item]);
@@ -324,7 +322,7 @@ fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current
         .unwrap();
     let request_preview = |workbench: &mut Workbench| {
         workbench.key(":", &state, 80).unwrap();
-        workbench.paste("git.preview", &state).unwrap();
+        workbench.paste("review.preview", &state).unwrap();
         let effects = workbench.key("Enter", &state, 80).unwrap();
         assert!(matches!(
             effects.as_slice(),
@@ -332,7 +330,7 @@ fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current
                 target: CommandTarget::Page { subscription_id: id, .. },
                 name,
                 ..
-            })] if *id == subscription_id && name == "git.preview"
+            })] if *id == subscription_id && name == "review.preview"
         ));
     };
 
@@ -348,14 +346,14 @@ fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current
     workbench
         .apply_resource(preview(true, "file"), &state)
         .unwrap();
-    assert_eq!(workbench.pages.scope(), Some("git"));
+    assert_eq!(workbench.pages.scope(), Some("review"));
 
     workbench.key("Esc", &state, 80).unwrap();
     request_preview(&mut workbench);
     workbench
         .apply_resource(preview(true, "other"), &state)
         .unwrap();
-    assert_eq!(workbench.pages.scope(), Some("git"));
+    assert_eq!(workbench.pages.scope(), Some("review"));
 }
 
 #[test]
@@ -377,7 +375,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
     );
     workbench.set_catalog(registry.binding_catalog());
     workbench.resize_pages(80, 24);
-    workbench.pages.open("git", json!({}));
+    workbench.pages.open("review", json!({}));
     let origin = workbench.pages.subscription().unwrap();
     workbench
         .apply_resource(publication(origin, 0, &["current file"]), &state)
@@ -408,7 +406,7 @@ fn a_page_confirmation_survives_resize_without_restoring_the_old_display() {
     assert!(output(&frame).contains("current file"));
     assert!(!output(&frame).contains("old file"));
     assert!(!output(&frame).contains("old preview"));
-    assert_eq!(workbench.pages.scope(), Some("git"));
+    assert_eq!(workbench.pages.scope(), Some("review"));
     assert_eq!(frame.prompt, purpose);
     assert!(frame.cursor.is_none());
     assert!(workbench.paste("no", &state).unwrap().is_empty());
@@ -429,7 +427,7 @@ fn cancelling_a_page_minibuffer_preserves_the_filter() {
 
     let state = state();
     let mut registry = Registry::<()>::default();
-    registry.mode("git", "filter");
+    registry.mode("review", "filter");
     registry.mode("files", "filter");
     registry.mode("custom", "filter");
     for (command, key) in [("prompt.cancel", "Esc"), ("prompt.toggle-regex", "C-r")] {
@@ -445,7 +443,13 @@ fn cancelling_a_page_minibuffer_preserves_the_filter() {
     }
 
     for (kind, purpose, draft, mode, query_kind) in [
-        ("git", "Type yes to confirm", "no", Text, FilterKind::Plain),
+        (
+            "review",
+            "Type yes to confirm",
+            "no",
+            Text,
+            FilterKind::Plain,
+        ),
         ("files", "rename", "new-name", Text, FilterKind::Plain),
         ("custom", "find", "^new-name$", Text, FilterKind::Plain),
         ("files", "find", "^new-name$", Query, FilterKind::Regex),
@@ -528,7 +532,7 @@ fn a_late_confirmation_preserves_an_open_command_prompt() {
     );
     workbench.set_catalog(registry.binding_catalog());
     workbench.resize_pages(80, 24);
-    workbench.pages.open("git", json!({}));
+    workbench.pages.open("review", json!({}));
     let origin = workbench.pages.subscription().unwrap();
     workbench.resize_pages(100, 24);
     workbench.key(":", &state, 100).unwrap();
@@ -744,7 +748,6 @@ fn a_document_opened_from_an_unfocused_page_uses_its_own_pane() {
         buffer_id: 8,
         line: 0,
         fullscreen: false,
-        live_diff: None,
     });
     workbench.apply_resource(update, &state).unwrap();
     workbench

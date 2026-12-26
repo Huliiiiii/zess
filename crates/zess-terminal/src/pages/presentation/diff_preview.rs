@@ -110,51 +110,6 @@ impl DiffPreview {
         self.selection.clone()
     }
 
-    pub(super) fn advance_patch_selection(&mut self, side: zess_git::DiffSide) {
-        let index = &self.diff.index;
-        let forward = side == zess_git::DiffSide::Unstaged;
-        let edge = if let Some(text) = &self.text
-            && !text.patch_selected()
-        {
-            let rows = text
-                .buffer()
-                .selections(PREVIEW_VIEW)
-                .into_iter()
-                .flat_map(|cursor| [cursor.row, cursor.anchor_row])
-                .filter_map(|row| text.raw_row(row));
-            if forward { rows.max() } else { rows.min() }
-        } else {
-            self.selection.rows(index).map(|range| {
-                if forward {
-                    *range.end()
-                } else {
-                    *range.start()
-                }
-            })
-        };
-        let Some(edge) = edge else {
-            return;
-        };
-        let mut selection = Selection::Line { head: None };
-        if !selection.select_at(index, edge, false) {
-            return;
-        }
-        selection.move_by(index, forward, true);
-        if selection.row() == Some(edge) {
-            return;
-        }
-        selection.select_block(index);
-        self.selection = selection;
-        self.follow_selection = true;
-        self.show_search_match = false;
-        if let Some(text) = &mut self.text {
-            text.buffer_mut()
-                .set_text_mode(PREVIEW_VIEW, zess_text::TextMode::Normal)
-                .expect("read-only previews support normal mode");
-            text.goto_raw(self.selection.row());
-        }
-    }
-
     pub(super) fn restore_from(&mut self, previous: &Self, viewport: &PreviewViewport) {
         self.selection = previous.patch_selection_at_cursor();
         self.selection.reconcile(&previous.diff, &self.diff);

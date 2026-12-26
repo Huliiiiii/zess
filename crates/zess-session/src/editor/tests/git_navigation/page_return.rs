@@ -1,23 +1,13 @@
 use super::*;
 
 #[test]
-fn reopening_git_preserves_the_current_page_and_preview_focus() {
+fn reopening_history_preserves_the_current_page_and_preview_focus() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_history(&mut session);
     let source = session.client_state.focus;
-    let buffer = session.client_state.views[&source].location.buffer;
-    let wake_at = session.client_state.views[&source].wake_at;
-    session.input("space");
-    session.input("g");
-    assert_eq!(session.client_state.views[&source].location.buffer, buffer);
-    assert_eq!(session.client_state.views[&source].wake_at, wake_at);
-    settle(&mut session);
-    for page in 0..3 {
-        if page == 1 {
-            session.command("git.page-history").unwrap();
-            settle(&mut session);
-        } else if page == 2 {
+    for commit_files in [false, true] {
+        if commit_files {
             session.input("Enter");
             settle(&mut session);
         }
@@ -33,7 +23,7 @@ fn reopening_git_preserves_the_current_page_and_preview_focus() {
                 session.focus_preview(session.client_state.focus).unwrap();
             }
             let focus = session.client_state.focus;
-            session.command("git").unwrap();
+            open_history(&mut session);
             assert_eq!(session.client_state.focus, focus);
             assert_eq!(session.client_state.views[&source].location.buffer, buffer);
             assert_eq!(
@@ -56,7 +46,7 @@ fn reopening_git_preserves_the_current_page_and_preview_focus() {
     let buffer = session.client_state.views[&split].location.buffer;
     session.focus_preview(session.client_state.focus).unwrap();
     let focus = session.client_state.focus;
-    session.command("git").unwrap();
+    open_history(&mut session);
     assert_eq!(session.client_state.focus, focus);
     assert_eq!(session.client_state.views[&split].location.buffer, buffer);
     assert!(
@@ -73,7 +63,7 @@ fn reopening_git_preserves_the_current_page_and_preview_focus() {
     session.command("q").unwrap();
     settle(&mut session);
     assert_eq!(session.client_state.views[&split].location.buffer, buffer);
-    session.command("git").unwrap();
+    open_history(&mut session);
     assert_eq!(session.client_state.views[&split].location.buffer, buffer);
 }
 
@@ -110,17 +100,21 @@ register-command "pair" 'workspace "Show paired previews"
 #[test]
 fn preview_commands_update_the_containing_page_and_release_retired_slots() {
     let scripts = Fixture::new();
-    for browser in ["files", "git"] {
+    for browser in ["files", "git-commit-files"] {
         for focus in [false, true] {
             let (fixture, _) = repository();
             let mut session = fixture.session(&[]);
             let source = session.client_state.focus;
             let origin = session.client_state.views[&source].location.buffer;
             let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
-            session.command(browser).unwrap();
-            settle(&mut session);
+            if browser == "files" {
+                session.command("files").unwrap();
+                settle(&mut session);
+            } else {
+                open_commit_files(&mut session);
+            }
             session.focus_preview(session.client_state.focus).unwrap();
-            if browser == "git" {
+            if browser == "git-commit-files" {
                 assert_ne!(session.client_state.focus, source);
             } else {
                 assert_eq!(session.client_state.focus, source);
@@ -200,56 +194,6 @@ fn preview_commands_update_the_containing_page_and_release_retired_slots() {
 }
 
 #[test]
-fn help_returns_to_the_page_when_its_original_diff_pane_is_retired() {
-    for pinned in [false, true] {
-        let (fixture, path) = repository();
-        git(&fixture, &["add", "note.txt"]);
-        fs::write(&path, "another worktree change\n").unwrap();
-        let mut session = fixture.session(&[]);
-        let source = session.client_state.focus;
-        let origin = session.client_state.views[&source].location.buffer;
-        session.command("git").unwrap();
-        settle(&mut session);
-        let staged = session
-            .client_state
-            .views
-            .page(source)
-            .previews
-            .as_ref()
-            .unwrap()
-            .members
-            .iter()
-            .find(|slot| slot.id == "staged")
-            .unwrap()
-            .view()
-            .unwrap()
-            .id;
-        session.focus_view(staged).unwrap();
-        session.command("help").unwrap();
-        let help = session.client_state.focus;
-        if pinned {
-            session.input("p");
-            assert!(session.client_state.help.is_none());
-        }
-        git(&fixture, &["reset", "--quiet", "HEAD", "--", "note.txt"]);
-        wait_until(&mut session, |session| {
-            !session.client_state.views.contains_key(&staged)
-        });
-
-        assert_eq!(session.client_state.focus, help);
-        session.snapshot();
-        session.input("Esc");
-        assert_eq!(session.client_state.focus, source);
-        assert!(!session.client_state.views.contains_key(&help));
-        assert_eq!(selected_row(&session, source).id, "file:note.txt");
-        session.snapshot();
-        session.command("q").unwrap();
-        assert_eq!(session.client_state.views[&source].location.buffer, origin);
-        assert!(!session.exiting());
-    }
-}
-
-#[test]
 fn closing_git_returns_to_the_editor_that_opened_it() {
     for source in ["default", "new", "file"] {
         let (fixture, path) = repository();
@@ -264,7 +208,7 @@ fn closing_git_returns_to_the_editor_that_opened_it() {
         let editor = session.client_state.focus;
         let buffer = session.client_state.views[&editor].location.buffer;
         let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
-        input_command(&mut session, "git");
+        open_git_sidebar(&mut session);
         settle(&mut session);
         assert_ne!(session.client_state.views[&editor].location.buffer, buffer);
 
@@ -301,13 +245,12 @@ fn closing_git_preserves_unsaved_scratch_text_and_selection() {
             .selections(editor),
     )
     .unwrap();
-    input_command(&mut session, "git");
-    settle(&mut session);
-    let changes = session.client_state.views[&editor].location.buffer;
+    open_commit_files(&mut session);
+    let files = session.client_state.views[&editor].location.buffer;
     session.focus_preview(session.client_state.focus).unwrap();
     input_command(&mut session, "q");
     assert_eq!(session.client_state.focus, editor);
-    assert_eq!(session.client_state.views[&editor].location.buffer, changes);
+    assert_eq!(session.client_state.views[&editor].location.buffer, files);
     input_command(&mut session, "q");
     assert!(!session.exiting());
     assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
@@ -321,19 +264,18 @@ fn closing_git_preserves_unsaved_scratch_text_and_selection() {
 }
 
 #[test]
-fn quitting_the_diff_then_changes_returns_to_the_original_editor() {
+fn quitting_the_diff_then_commit_files_returns_to_the_original_editor() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
     let editor = session.client_state.focus;
     let buffer = session.client_state.views[&editor].location.buffer;
-    input_command(&mut session, "git");
-    settle(&mut session);
-    let changes = session.client_state.views[&editor].location.buffer;
+    open_commit_files(&mut session);
+    let files = session.client_state.views[&editor].location.buffer;
     session.focus_preview(session.client_state.focus).unwrap();
     assert_ne!(session.client_state.focus, editor);
     input_command(&mut session, "q");
     assert_eq!(session.client_state.focus, editor);
-    assert_eq!(session.client_state.views[&editor].location.buffer, changes);
+    assert_eq!(session.client_state.views[&editor].location.buffer, files);
     assert!(preview_groups(&session).next().is_some());
     input_command(&mut session, "q");
     assert!(!session.exiting());
@@ -352,12 +294,7 @@ fn switching_git_pages_and_browsers_preserves_the_editor_return_point() {
     let editor = session.client_state.focus;
     let buffer = session.client_state.views[&editor].location.buffer;
     let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
-    input_command(&mut session, "git");
-    settle(&mut session);
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
-    session.input("Enter");
-    settle(&mut session);
+    open_commit_files(&mut session);
     assert_eq!(selected_row(&session, editor).id, "file:note.txt");
     session.focus_preview(session.client_state.focus).unwrap();
     input_command(&mut session, "files");
@@ -392,7 +329,7 @@ fn closing_navigation_pages_returns_to_the_same_file_editor() {
 }
 
 #[test]
-fn opening_the_source_from_git_reuses_its_existing_file_buffer() {
+fn opening_the_source_from_files_reuses_its_existing_file_buffer() {
     let (fixture, path) = repository();
     let mut session = fixture.session(std::slice::from_ref(&path));
     let editor = session.client_state.focus;
@@ -400,9 +337,11 @@ fn opening_the_source_from_git_reuses_its_existing_file_buffer() {
     for key in ["i", "!", "Esc"] {
         session.input(key);
     }
-    input_command(&mut session, "git");
+    input_command(&mut session, "files");
     settle(&mut session);
-    session.command("git.edit").unwrap();
+    session.input("j");
+    settle(&mut session);
+    session.command("files.edit").unwrap();
     assert_eq!(session.client_state.focus, editor);
     assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
     let text = session.buffers.get_mut(&buffer).unwrap().text().unwrap();
@@ -417,7 +356,7 @@ fn closing_git_keeps_a_split_browser_available() {
     let mut session = fixture.session(&[]);
     let editor = session.client_state.focus;
     let buffer = session.client_state.views[&editor].location.buffer;
-    input_command(&mut session, "git");
+    open_git_sidebar(&mut session);
     settle(&mut session);
     session.command("vsplit").unwrap();
     settle(&mut session);
@@ -430,8 +369,7 @@ fn closing_git_keeps_a_split_browser_available() {
     assert_eq!(session.client_state.views[&split].location.buffer, git);
     session.focus_view(split).unwrap();
     assert_eq!(selected_row(&session, split).id, "file:note.txt");
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     assert_eq!(
         selected_row(&session, split).id,
         super::git(&fixture, &["rev-parse", "HEAD"])
@@ -439,12 +377,11 @@ fn closing_git_keeps_a_split_browser_available() {
 }
 
 #[test]
-fn quitting_the_cloned_diff_then_changes_closes_only_its_split() {
+fn quitting_the_cloned_diff_then_commit_files_closes_only_its_split() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
     let source = session.client_state.focus;
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let buffer = session.client_state.views[&source].location.buffer;
     let original = session
         .client_state
@@ -568,7 +505,7 @@ fn closing_git_in_a_split_preserves_its_files_browser_state() {
         .iter()
         .map(|row| (row.id.clone(), row.text.clone(), row.depth))
         .collect::<Vec<_>>();
-    input_command(&mut session, "git");
+    open_git_sidebar(&mut session);
     settle(&mut session);
     let git = session.client_state.views[&split].location.buffer;
     assert_ne!(git, buffer);
@@ -650,8 +587,7 @@ fn cycling_buffers_from_git_uses_the_original_editor_buffer() {
         session.command("new").unwrap();
         let second = session.client_state.views[&editor].location.buffer;
         assert_ne!(first, second);
-        input_command(&mut session, "git");
-        settle(&mut session);
+        open_commit_files(&mut session);
         session.focus_preview(session.client_state.focus).unwrap();
         session.command(command).unwrap();
         assert_eq!(session.client_state.focus, editor);
@@ -673,7 +609,7 @@ fn cycling_buffers_from_a_split_keeps_the_original_git_page_open() {
         }
         input_command(&mut session, "new");
         let second = session.client_state.views[&editor].location.buffer;
-        input_command(&mut session, "git");
+        open_git_sidebar(&mut session);
         settle(&mut session);
         let git = session.client_state.views[&editor].location.buffer;
         input_command(&mut session, "vsplit");

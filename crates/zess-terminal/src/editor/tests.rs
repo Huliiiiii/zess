@@ -228,7 +228,7 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
     let mut registry = commands();
     for (kind, command) in [
         ("files", "files.yank-absolute-path"),
-        ("git", "git.yank-absolute-path"),
+        ("git-sidebar", "git.sidebar.yank-absolute-path"),
         ("git-commit-files", "git.commit-files.yank-absolute-path"),
     ] {
         registry.buffer_command(command, "Yank absolute paths", kind, "yank-absolute-path");
@@ -240,10 +240,10 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
             .handle_key(
                 key,
                 KeyContext {
-                    scopes: &["global", "data", "git"]
+                    scopes: &["global", "data", "git-sidebar"]
                         .map(|name| editor.identities.intern_scope(name)),
                     mode: ModeId::NORMAL,
-                    command_buffer_kind: Some("git"),
+                    command_buffer_kind: Some("git-sidebar"),
                     focused_scope: None,
                     page_scope: None,
                     hint_group: None,
@@ -269,7 +269,7 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
         .collect::<Vec<_>>();
     assert!(
         rows.iter()
-            .any(|row| row.contains("git.yank-absolute-path"))
+            .any(|row| row.contains("git.sidebar.yank-absolute-path"))
     );
     assert!(
         !rows
@@ -279,7 +279,7 @@ fn the_command_prompt_completes_only_commands_for_its_buffer() {
 
     assert!(matches!(
         key(&mut editor, "Enter"),
-        ClientInput::Command(CommandInvocation { name, .. }) if name == "git.yank-absolute-path"
+        ClientInput::Command(CommandInvocation { name, .. }) if name == "git.sidebar.yank-absolute-path"
     ));
 }
 

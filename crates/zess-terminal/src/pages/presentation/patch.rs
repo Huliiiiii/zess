@@ -367,18 +367,15 @@ impl DiffText {
         }
     }
 
-    pub(super) fn selected_rows(&self, cursor: &zess_text::Cursor) -> Option<&[usize]> {
+    fn selected_rows(&self, cursor: &zess_text::Cursor) -> Option<&[usize]> {
         let start = cursor.row.min(cursor.anchor_row);
         let end = cursor.row.max(cursor.anchor_row);
         self.source().raw.get(start..=end)
     }
 
-    pub(super) fn raw_row(&self, line: usize) -> Option<usize> {
-        self.source().raw.get(line).copied()
-    }
-
     pub(super) fn cursor_raw_row(&self) -> Option<usize> {
-        self.raw_row(self.buffer().view(PREVIEW_VIEW).cursor().0)
+        let line = self.buffer().view(PREVIEW_VIEW).cursor().0;
+        self.source().raw.get(line).copied()
     }
 
     pub(super) fn visible_target(&self, diff: &Diff, visible: Range<usize>) -> Option<usize> {

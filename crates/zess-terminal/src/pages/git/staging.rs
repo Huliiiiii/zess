@@ -77,7 +77,6 @@ fn file_status(status: WorktreeEntryStatus, side: DiffSide) -> WorktreeEntryStat
 struct FileCommand<'a> {
     subscription_id: u64,
     input: &'a PageCommandInput,
-    page: GitFilePage,
     operation: FileMutation,
 }
 
@@ -104,11 +103,9 @@ impl<'a> FileCommand<'a> {
         else {
             return None;
         };
-        let page = match kind.as_str() {
-            "git-sidebar" => GitFilePage::Sidebar,
-            "git" => GitFilePage::Changes,
-            _ => return None,
-        };
+        if kind.as_str() != "git-sidebar" {
+            return None;
+        }
         let operation = match event.as_str() {
             "stage" => FileMutation::Stage,
             "unstage" => FileMutation::Unstage,
@@ -118,7 +115,6 @@ impl<'a> FileCommand<'a> {
         Some(Self {
             subscription_id: *subscription_id,
             input,
-            page,
             operation,
         })
     }
@@ -190,9 +186,8 @@ impl GitWorktree {
     fn stage_files(&mut self, id: RequestId, command: &FileCommand<'_>) -> Result<bool> {
         let input = command.input;
         let operation = command.operation;
-        let files_only = command.page == GitFilePage::Sidebar
-            && !(operation == FileMutation::Stage
-                && ItemPath::sidebar_stage_directory(&input.selection).is_some());
+        let files_only = !(operation == FileMutation::Stage
+            && ItemPath::sidebar_stage_directory(&input.selection).is_some());
         let Some(snapshot) = &self.snapshot else {
             return Ok(false);
         };
@@ -324,17 +319,6 @@ impl Pages {
             .file_side
     }
 
-    pub(crate) fn preview_patch_covers_file(
-        &self,
-        patch: &zess_protocol::resource::PagePatch,
-    ) -> Option<bool> {
-        let page = self.stack.last()?;
-        if page.subscription.as_ref()?.patch_revision != Some(patch.revision) {
-            return None;
-        }
-        page.previews.covers_patch_changes(patch)
-    }
-
     pub(crate) fn git_sidebar_directory_has_changes(&self) -> bool {
         let Some(directory) = self
             .stack
@@ -362,8 +346,7 @@ impl Pages {
         catalog: Option<&BindingCatalog>,
     ) -> Option<(u64, String)> {
         let command = FileCommand::from_action(action, catalog)?;
-        if command.page != GitFilePage::Sidebar
-            || command.operation != FileMutation::Stage
+        if command.operation != FileMutation::Stage
             || self.subscription() != Some(command.subscription_id)
         {
             return None;

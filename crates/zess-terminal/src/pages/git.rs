@@ -4,10 +4,8 @@ use zess_git::{
     GitLineCountPhase, GitStageUpdate, GitStatusRevision, GitWorktreeDelta, GitWorktreeSnapshot,
     GitWorktreeUpdate,
 };
-use zess_plugin::git_tree::{
-    GitTree, ItemPath, LineCountState, SidebarItems, TreeFiles, TreeNavigation,
-};
-use zess_plugin::{FileBadges, GitFilePage, PathFilter};
+use zess_plugin::git_tree::{GitTree, ItemPath, SidebarItems, TreeFiles, TreeNavigation};
+use zess_plugin::{FileBadges, PathFilter};
 
 use super::{filter::filter_query, *};
 
@@ -373,7 +371,7 @@ impl Page {
     }
 
     pub(super) fn prepare_git_files(&mut self) -> bool {
-        if !matches!(self.cache_policy, PageCachePolicy::GitFiles(_)) {
+        if self.cache_policy != PageCachePolicy::GitSidebar {
             return false;
         }
         if !self.has_local_git_files() {
@@ -397,29 +395,19 @@ impl Page {
         let Some(snapshot) = worktree.snapshot.as_ref() else {
             return;
         };
-        let PageCachePolicy::GitFiles(page) = self.cache_policy else {
-            return;
-        };
-        let entries = worktree.projected_entries(&snapshot.entries);
-        let files = match page {
-            GitFilePage::Sidebar => TreeFiles::Sidebar(&entries),
-            GitFilePage::Changes => TreeFiles::Changes(&entries),
-        };
         if !self.prepare_git_files() {
             return;
         }
-        let counts = match snapshot.line_counts {
-            GitLineCountPhase::Pending => LineCountState::Loading,
-            GitLineCountPhase::Complete => LineCountState::Ready,
-            GitLineCountPhase::Failed => LineCountState::Failed,
-        };
+        let entries = worktree.projected_entries(&snapshot.entries);
         let anchors = self.item_anchors();
         let PageRows::Git(projection) = &mut self.rows else {
             unreachable!("a Git file page owns its projection");
         };
-        projection
-            .tree
-            .update(files, worktree.items_revision, &projection.filter, counts);
+        projection.tree.update(
+            TreeFiles::Sidebar(&entries),
+            worktree.items_revision,
+            &projection.filter,
+        );
         self.set_git_file_rows(anchors, height);
         let status = &mut self.display.status["git"];
         for field in ["additions", "deletions", "unknown_files"] {
@@ -654,8 +642,8 @@ impl Pages {
             return false;
         };
         let direction = match name {
-            "git.sidebar.left" | "git.left" => TreeNavigation::Left,
-            "git.sidebar.right" | "git.right" => TreeNavigation::Right,
+            "git.sidebar.left" => TreeNavigation::Left,
+            "git.sidebar.right" => TreeNavigation::Right,
             _ => return false,
         };
         let anchors = page.item_anchors();

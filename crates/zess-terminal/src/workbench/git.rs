@@ -213,18 +213,14 @@ impl Workbench {
         else {
             return None;
         };
-        if self.git_sidebar_subscription(*subscription_id) {
-            let git = self.git.as_ref()?;
-            if let Some(project) = git.project() {
-                return project.covers_staged_hunks(request);
-            }
-            return git.comparison.as_ref()?.covers_staged_hunks(request);
+        let git = self.git.as_ref()?;
+        if git.pages.subscription() != Some(*subscription_id) {
+            return None;
         }
-        self.other_pages
-            .values()
-            .chain([&self.pages])
-            .find(|pages| pages.subscription() == Some(*subscription_id))?
-            .preview_patch_covers_file(request)
+        if let Some(project) = git.project() {
+            return project.covers_staged_hunks(request);
+        }
+        git.comparison.as_ref()?.covers_staged_hunks(request)
     }
 
     pub(super) fn request_git_worktree_recovery(&self) {
@@ -622,7 +618,7 @@ impl Workbench {
             return None;
         }
         let editor = self.git.as_ref()?.active_editor(self.active_pane()?)?;
-        let (_, target) = editor.target()?;
+        let (_, target) = editor.target();
         if editor.active_baseline().is_some() {
             return Some(target.original_path.as_deref().unwrap_or(&target.path));
         }
@@ -852,7 +848,7 @@ impl Workbench {
         let Some(comparison) = &git.comparison else {
             return;
         };
-        let (side, target) = comparison.target().unwrap();
+        let (side, target) = comparison.target();
         if paths.is_some_and(|paths| !paths.contains(&target.path)) {
             return;
         }
@@ -904,7 +900,7 @@ impl Workbench {
                     .as_ref()
                     .filter(|editor| retired.contains(&editor.pane.buffer_id))
                 {
-                    let (side, target) = editor.target().unwrap();
+                    let (side, target) = editor.target();
                     let request = ComparisonRequest {
                         view_id: Some(editor.pane.view_id),
                         side,
@@ -936,9 +932,6 @@ impl Workbench {
         baseline: &IndexSnapshot,
         lines: Option<&ComparisonLines>,
     ) {
-        for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
-            pages.update_live_diff(buffer, Some(baseline), lines);
-        }
         if let Some(git) = &mut self.git {
             git.changes
                 .borrow_mut()
@@ -1022,10 +1015,6 @@ impl Workbench {
         buffer: u64,
         state: &SessionSnapshot,
     ) {
-        for pages in self.other_pages.values_mut().chain([&mut self.pages]) {
-            pages.poll_live_diff(&self.documents);
-            pages.update_live_diff(buffer, None, None);
-        }
         self.poll_git_comparison();
         if let Some(editor) = self.git.as_mut().and_then(|git| git.comparison.as_mut())
             && editor.pane.buffer_id == buffer
@@ -1113,24 +1102,18 @@ impl Workbench {
         let mut previous_position = None;
         if let Some(editor) = &mut git.comparison {
             if editor.pane.view_id != pane.view_id {
-                if editor
-                    .target()
-                    .is_some_and(|(side, _)| side == DiffSide::Staged)
+                if editor.target().0 == DiffSide::Staged
                     && let Some(previous) = git.previous
                 {
                     panes.set_buffer(previous.view_id, previous.buffer_id);
                 }
                 git.previous = Some(previous);
-            } else if staged
-                && editor
-                    .target()
-                    .is_some_and(|(side, _)| side == DiffSide::Unstaged)
-            {
+            } else if staged && editor.target().0 == DiffSide::Unstaged {
                 git.previous = Some(previous);
             } else if !focus
                 && staged
                 && pane.buffer_id != editor.pane.buffer_id
-                && editor.target() == Some((request.side, &request.target))
+                && editor.target() == (request.side, &request.target)
             {
                 previous_position = self
                     .documents
@@ -1238,9 +1221,7 @@ impl Workbench {
             return true;
         }
         let comparison = git.comparison.take().unwrap();
-        if comparison
-            .target()
-            .is_some_and(|(side, _)| side == DiffSide::Staged)
+        if comparison.target().0 == DiffSide::Staged
             && let Some(previous) = git.previous
             && let Some(panes) = &mut self.panes
         {
@@ -1252,7 +1233,7 @@ impl Workbench {
         true
     }
 
-    fn focus_git_project_editor(&mut self) {
+    pub(super) fn focus_git_project_editor(&mut self) {
         self.focus_git_sidebar(false);
         if let Some(view_id) = self
             .git
@@ -1331,9 +1312,6 @@ impl Workbench {
                     .active_editor(self.active_pane().unwrap())
                     .is_some_and(|editor| editor.has_selection(&self.documents));
         }
-        if let Some(editor) = self.pages.live_editor() {
-            return editor.has_selection(&self.documents);
-        }
         self.active_document(state).is_some_and(|pane| {
             self.documents
                 .text(pane.buffer_id)
@@ -1349,12 +1327,9 @@ impl Workbench {
                 .project()?
                 .selection_side(&self.documents);
         }
-        let editor = if self.active_git_comparison() {
-            self.git.as_ref()?.active_editor(self.active_pane()?)
-        } else {
-            self.pages.live_editor()
-        };
-        if let Some(editor) = editor {
+        if self.active_git_comparison()
+            && let Some(editor) = self.git.as_ref()?.active_editor(self.active_pane()?)
+        {
             if self.pages.git_path_pending(editor.worktree_path()) {
                 return None;
             }
@@ -1374,12 +1349,9 @@ impl Workbench {
             let project = self.git.as_ref()?.project()?;
             return project.cursor_hunk(&self.documents);
         }
-        let editor = if self.active_git_comparison() {
-            self.git.as_ref()?.active_editor(self.active_pane()?)
-        } else {
-            self.pages.live_editor()
-        };
-        if let Some(editor) = editor {
+        if self.active_git_comparison()
+            && let Some(editor) = self.git.as_ref()?.active_editor(self.active_pane()?)
+        {
             if self.pages.git_path_pending(editor.worktree_path()) {
                 return None;
             }
@@ -1435,9 +1407,6 @@ impl Workbench {
     pub(crate) fn advance_git_patch(&mut self, subscription_id: u64, side: DiffSide) {
         if self.active_git_comparison() && self.git_sidebar_subscription(subscription_id) {
             self.advance_git_comparison(side);
-        } else if !self.git_sidebar_focused() && self.pages.subscription() == Some(subscription_id)
-        {
-            self.pages.advance_patch_selection(side);
         }
     }
 
@@ -1461,8 +1430,6 @@ impl Workbench {
         }
         if self.active_git_comparison() {
             self.advance_git_comparison(DiffSide::Unstaged);
-        } else if self.pages.live_document() == Some(pane) {
-            self.pages.advance_live_diff(&mut self.documents);
         } else if let Some(lines) = self.git_gutter_lines(pane, state).cloned() {
             lines.advance_worktree_hunk(pane, &mut self.documents);
         }
@@ -1672,44 +1639,40 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
         self.require_workspace()?;
-        if let Some(id) = self.git.as_ref().and_then(|git| git.sidebar_layer) {
-            if self
-                .stack_layer_view(id)
-                .is_some_and(|view| self.stack_top(view) == Some(id))
-            {
-                self.remove_layers(&[id], false, state, effects)?;
-            } else {
-                self.reveal_stack_layer(id)?;
-                self.focus_git_sidebar(true);
-                self.reveal_git_target(false, state)?;
-            }
+        let Some(git) = self.git.as_mut().filter(|git| git.visible) else {
+            return self.open_git_sidebar(state);
+        };
+        if let Some(id) = git.sidebar_layer {
+            self.remove_layers(&[id], false, state, effects)?;
             return Ok(());
         }
-        if let Some(pane) = self.active_pane()
-            && !self.git.as_ref().is_some_and(|git| git.visible)
-        {
-            return self.open_stack_git(pane, state);
+        git.visible = false;
+        if matches!(
+            &git.query,
+            ComparisonQuery::Reading(request) | ComparisonQuery::Invalidated(request)
+                if matches!(request.intent, ComparisonIntent::Open)
+        ) {
+            git.query = ComparisonQuery::Idle;
         }
-        if let Some(git) = &mut self.git {
-            git.visible = !git.visible;
-            let visible = git.visible;
-            if !visible
-                && matches!(
-                    &git.query,
-                    ComparisonQuery::Reading(request)
-                        | ComparisonQuery::Invalidated(request)
-                        if matches!(request.intent, ComparisonIntent::Open)
-                )
-            {
-                git.query = ComparisonQuery::Idle;
-            }
-            if visible {
-                git.project_requested = true;
-            }
-            self.focus_git_sidebar(visible);
+        self.focus_git_sidebar(false);
+        self.update_git_project(state);
+        Ok(())
+    }
+
+    fn open_git_sidebar(&mut self, state: &SessionSnapshot) -> Result<()> {
+        if let Some(id) = self.git.as_ref().and_then(|git| git.sidebar_layer) {
+            self.reveal_stack_layer(id)?;
+            self.focus_git_sidebar(true);
+            self.reveal_git_target(false, state)?;
+        } else if let Some(pane) = self.active_pane() {
+            return self.open_stack_git(pane, state);
+        } else if let Some(git) = &mut self.git {
+            git.visible = true;
+            self.focus_git_sidebar(true);
         } else {
             self.git = Some(GitWorkspace::new(self.pages.sibling(), true));
         }
+        self.git.as_mut().unwrap().project_requested = true;
         self.update_git_project(state);
         Ok(())
     }
@@ -1852,9 +1815,7 @@ impl Workbench {
             let editor = git
                 .active_editor(pane)
                 .context("wait for the Git comparison to finish")?;
-            let (_, target) = editor
-                .target()
-                .context("Git comparison has no source file")?;
+            let (_, target) = editor.target();
             effects.push(Effect::OpenComparisonSource {
                 source: editor.pane,
                 path: target.path.clone(),
@@ -1871,8 +1832,8 @@ impl Workbench {
                 | "git.diff.stage-hunk"
                 | "git.diff.unstage-hunk"
                 | "git.diff.restore-hunk"
-        ) && let Some((_, target)) = comparison.target()
-        {
+        ) {
+            let (_, target) = comparison.target();
             ensure!(
                 !self.pages.git_path_pending(&target.path),
                 "wait for Git to finish updating this file"
@@ -1892,9 +1853,7 @@ impl Workbench {
                     index: index.clone(),
                 }));
             }
-            "diff.apply-selection"
-                if !matches!(comparison.target(), Some((DiffSide::Staged, _))) =>
-            {
+            "diff.apply-selection" if comparison.target().0 == DiffSide::Unstaged => {
                 comparison.stage(&mut self.documents)?;
             }
             "git.diff.stage-hunk" => comparison.stage_hunk(&mut self.documents)?,

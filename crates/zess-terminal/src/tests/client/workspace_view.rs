@@ -380,7 +380,6 @@ fn a_replayed_page_open_waits_for_the_covered_page_and_its_saved_layer() {
                     buffer_id: 8,
                     line: 1,
                     fullscreen: true,
-                    live_diff: None,
                 }),
             },
             state_revision: 2,

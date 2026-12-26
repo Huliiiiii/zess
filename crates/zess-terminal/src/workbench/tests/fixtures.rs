@@ -273,7 +273,6 @@ impl Terminal {
                     generation,
                     document_scoped: false,
                     document: None,
-                    patch_revision: None,
                     metadata: Some(PageMetadata {
                         item_filter_domain: zess_plugin::ItemFilterDomain::default(),
                         cache_policy: zess_plugin::PageCachePolicy::FileTree,

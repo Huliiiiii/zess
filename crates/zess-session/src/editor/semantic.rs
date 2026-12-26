@@ -389,13 +389,6 @@ impl Session {
             right_inset: body.right_inset,
             ..StatusContext::default()
         };
-        if kind == "git"
-            && let Some(patch) = &self.client_state.git_patch
-            && patch.targets_view(id, buffer_id)
-        {
-            context.loading = true;
-            patch.publish_command(&mut context.plugin_status);
-        }
         let mut metrics = None;
         let mut mode = self.identities.mode_name(view.location.mode).to_string();
         let mut version = display.rows_revision;

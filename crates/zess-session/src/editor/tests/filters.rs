@@ -177,12 +177,12 @@ fn invalid_filter_submission_keeps_the_last_results_and_view_position_until_corr
         .status()
         .unwrap();
     assert!(status.success());
-    for kind in ["files", "git", "help"] {
+    for kind in ["files", "git-sidebar", "help"] {
         let mut session = fixture.session(&[]);
         session.command("files").unwrap();
         settle(&mut session);
-        if kind == "git" {
-            session.command("git").unwrap();
+        if kind == "git-sidebar" {
+            open_git_sidebar(&mut session);
             settle(&mut session);
         } else if kind == "help" {
             session.input("?");
@@ -534,7 +534,7 @@ fn git_filters_keep_status_paths_and_commit_rows_as_their_matching_fields() {
     fs::create_dir(fixture.0.join("src2")).unwrap();
     fs::write(fixture.0.join("src2/École.rs"), "untracked\n").unwrap();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
     session.input("/");
     for (kind, value) in [
@@ -561,7 +561,9 @@ fn git_filters_keep_status_paths_and_commit_rows_as_their_matching_fields() {
         [] as [std::string::String; 0]
     );
     session.input("Enter");
-    session.command("git.page-history").unwrap();
+    session.input("space");
+    session.input("g");
+    session.input("h");
     settle(&mut session);
     session.input("/");
     for (kind, value) in [

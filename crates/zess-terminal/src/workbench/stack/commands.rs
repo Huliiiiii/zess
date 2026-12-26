@@ -244,9 +244,6 @@ impl Workbench {
             self.replay_stack(command, state, effects)?;
             return Ok(true);
         }
-        if self.pages.live_document().is_some() {
-            return Ok(false);
-        }
         self.page_count.clear();
         if command == StackCommand::OpenManager {
             self.capture_stacks();

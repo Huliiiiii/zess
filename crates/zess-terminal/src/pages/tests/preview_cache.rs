@@ -19,8 +19,7 @@ fn publish(
     subscription_id: u64,
     generation: u64,
     entry: &PageCacheEntry,
-    data: Option<PreviewProjection>,
-    patch_revision: Option<u64>,
+    data: PreviewProjection,
     focus: bool,
 ) {
     let mut update = rows(subscription_id, generation, &["file:a", "file:b"]);
@@ -34,43 +33,42 @@ fn publish(
     });
     update.cache.preview = Some(CachedPreview {
         entry: entry.clone(),
-        data,
+        data: Some(data),
         focus,
         request_index: 0,
     });
-    update.patch_revision = patch_revision;
     pages.apply(update);
 }
 
-fn diff(path: &str, label: &str) -> PreviewProjection {
-    let panes = [(DiffSide::Staged, "STAGED"), (DiffSide::Unstaged, "WORKTREE")]
-        .map(|(side, title)| PreviewPane::View {
-            id: title.into(),
-            path: path.into(),
-            header: title.into(),
-            loading: false,
-            key_scope: None,
-            content: PreviewContent::GitDiff {
-                diff: GitDiff {
-                    commit_parent: None,
-                    source: DiffSource::Changes { side },
-                    files: vec![FileDiff {
-                        target: DiffTarget {
-                            path: path.into(),
-                            original_path: None,
-                        },
-                        raw: format!(
-                            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-before\n+{label}-{title}\n"
-                        ),
-                        rendered: None,
-                    }],
+fn diff(commit: &str, path: &str, label: &str) -> PreviewProjection {
+    let pane = PreviewPane::View {
+        id: "main".into(),
+        path: path.into(),
+        header: String::new(),
+        loading: false,
+        key_scope: None,
+        content: PreviewContent::GitDiff {
+            diff: GitDiff {
+                commit_parent: None,
+                source: DiffSource::Commit {
+                    commit: commit.into(),
                 },
+                files: vec![FileDiff {
+                    target: DiffTarget {
+                        path: path.into(),
+                        original_path: None,
+                    },
+                    raw: format!(
+                        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-before\n+{label}\n"
+                    ),
+                    rendered: None,
+                }],
             },
-        })
-        .into();
+        },
+    };
     PreviewProjection {
-        panes,
-        layout: PreviewLayout::Columns,
+        panes: vec![pane],
+        layout: PreviewLayout::Rows,
     }
 }
 
@@ -110,15 +108,15 @@ fn rendered(pages: &mut Pages) -> String {
 }
 
 #[test]
-fn revisiting_a_git_item_displays_both_previews_before_confirmation() {
+fn revisiting_a_commit_file_displays_its_cached_diff_before_confirmation() {
     let mut pages = Pages::default();
     pages.resize(100, 24);
-    pages.command("git", 1);
+    pages.open("git-commit-files", json!({"commit": "abc"}));
     pages.take_requests();
     let id = pages.subscription().unwrap();
     let a = preview_entry(&pages, "file:a", 1);
     let b = preview_entry(&pages, "file:b", 2);
-    publish(&mut pages, id, 0, &a, Some(diff("a", "A")), Some(10), true);
+    publish(&mut pages, id, 0, &a, diff("abc", "a", "A-CONTENT"), true);
     assert!(pages.command("preview.return", 1));
     let (_, b_generation) = select(&mut pages, "data.move-down", "file:b");
     publish(
@@ -126,13 +124,12 @@ fn revisiting_a_git_item_displays_both_previews_before_confirmation() {
         id,
         b_generation,
         &b,
-        Some(diff("b", "B")),
-        Some(20),
+        diff("abc", "b", "B-CONTENT"),
         false,
     );
-    assert!(rendered(&mut pages).contains("B-WORKTREE"));
+    assert!(rendered(&mut pages).contains("B-CONTENT"));
 
-    let (_, a_generation) = select(&mut pages, "data.move-up", "file:a");
+    select(&mut pages, "data.move-up", "file:a");
     let interest = pages.cache_interest();
     assert!(matches!(
         interest,
@@ -145,26 +142,13 @@ fn revisiting_a_git_item_displays_both_previews_before_confirmation() {
         id,
         b_generation,
         &b,
-        Some(diff("b", "LATE")),
-        Some(21),
+        diff("abc", "b", "LATE-CONTENT"),
         true,
     );
     let text = rendered(&mut pages);
-    assert!(text.contains("A-STAGED") && text.contains("A-WORKTREE"));
-    assert!(!text.contains("LATE-WORKTREE"));
-    assert_eq!(pages.scope(), Some("git"));
-
-    assert!(pages.command("diff.apply-selection", 1));
-    assert!(pages.command("diff.edit-source", 1));
-    assert!(pages.take_actions().is_empty());
-    assert!(pages.take_requests().is_empty());
-
-    publish(&mut pages, id, a_generation, &a, None, Some(30), false);
-    assert!(pages.command("diff.apply-selection", 1));
-    assert!(matches!(
-        pages.take_actions().as_slice(),
-        [CommandAction::ApplyPagePatch { request, .. }] if request.revision == 30
-    ));
+    assert!(text.contains("A-CONTENT"));
+    assert!(!text.contains("LATE-CONTENT"));
+    assert_eq!(pages.scope(), Some("git-commit-files"));
 }
 
 #[test]
@@ -178,13 +162,13 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
 
     let mut pages = Pages::default();
     pages.resize(100, 24);
-    pages.command("git", 1);
+    pages.open("git-commit-files", json!({"commit": "abc"}));
     pages.take_requests();
     let id = pages.subscription().unwrap();
     let a = preview_entry(&pages, "file:a", 1);
     let b = preview_entry(&pages, "file:b", 2);
     let c = preview_entry(&pages, "file:c", 3);
-    publish(&mut pages, id, 0, &a, Some(diff("a", "A")), Some(10), false);
+    publish(&mut pages, id, 0, &a, diff("abc", "a", "A-CONTENT"), false);
     let mut initial = rows(id, 0, &["file:a", "file:b", "file:c"]);
     initial.metadata = Some(PageMetadata {
         item_filter_domain: zess_plugin::ItemFilterDomain::default(),
@@ -229,7 +213,7 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
             .collect::<String>()
     };
     let before = render(&mut pages, &mut statuslines, &config, first_frame);
-    assert!(visible(&before).contains("A-WORKTREE"));
+    assert!(visible(&before).contains("A-CONTENT"));
     assert!(!visible(&before).contains("DIFFWAIT"));
     pages.mouse(
         &MouseEvent {
@@ -239,8 +223,7 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
         },
         1,
     );
-    assert_eq!(pages.scope(), Some("git"));
-    assert!(pages.command("diff.apply-selection", 1));
+    assert_eq!(pages.scope(), Some("git-commit-files"));
     assert!(pages.command("diff.edit-source", 1));
     assert!(pages.take_actions().is_empty());
     assert!(pages.take_requests().is_empty());
@@ -249,7 +232,7 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
     std::thread::sleep(Duration::from_millis(5));
     let (_, c_generation) = select(&mut pages, "data.move-down", "file:c");
     let still_grace = render(&mut pages, &mut statuslines, &config, first_frame);
-    assert!(visible(&still_grace).contains("A-WORKTREE"));
+    assert!(visible(&still_grace).contains("A-CONTENT"));
     assert!(
         still_grace.rows[2].spans.iter().any(|span| {
             span.text.starts_with("file:c") && span.style.starts_with("selection.")
@@ -258,11 +241,9 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
     let after_expiry = first_move + Duration::from_millis(200);
     let expired = render(&mut pages, &mut statuslines, &config, after_expiry);
     let expired_text = visible(&expired);
-    assert!(!expired_text.contains("A-STAGED"));
-    assert!(!expired_text.contains("A-WORKTREE"));
+    assert!(!expired_text.contains("A-CONTENT"));
     assert!(!expired_text.contains("DIFFWAIT"));
-    assert!(expired_text.contains("STAGED") && expired_text.contains("WORKTREE"));
-    assert_eq!(pages.scope(), Some("git"));
+    assert_eq!(pages.scope(), Some("git-commit-files"));
     for (before, after) in still_grace.rows.iter().zip(&expired.rows) {
         let left = |row: &zess_ui::FrameRow| {
             row.spans
@@ -301,8 +282,7 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
         id,
         b_generation,
         &b,
-        Some(diff("b", "LATE")),
-        Some(20),
+        diff("abc", "b", "LATE-CONTENT"),
         true,
     );
     let after_old = render(&mut pages, &mut statuslines, &config, indicator_ready);
@@ -312,7 +292,7 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
     current.output.display = None;
     current.cache.preview = Some(CachedPreview {
         entry: c,
-        data: Some(diff("c", "CURRENT")),
+        data: Some(diff("abc", "c", "CURRENT-CONTENT")),
         focus: false,
         request_index: 0,
     });
@@ -323,112 +303,9 @@ fn stale_git_preview_expires_on_its_own_deadline_during_navigation() {
         &config,
         indicator_ready,
     ));
-    assert!(text.contains("CURRENT-STAGED") && text.contains("CURRENT-WORKTREE"));
+    assert!(text.contains("CURRENT-CONTENT"));
     assert!(!text.contains("DIFFWAIT"));
-    assert_eq!(pages.scope(), Some("git"));
-}
-
-#[test]
-fn navigating_git_changes_uses_the_target_panes_while_the_diff_loads() {
-    let mut pages = Pages::default();
-    pages.resize(260, 12);
-    pages.command("git", 1);
-    pages.take_requests();
-    let id = pages.subscription().unwrap();
-    let layout = PreviewLayout::Responsive { min_pane_width: 60 };
-    let publish_group = |pages: &mut Pages, generation, files, panes| {
-        let mut update = rows(id, generation, files);
-        update.output.requests.push(HostRequest::PreviewGroup {
-            panes,
-            layout,
-            focus: false,
-        });
-        pages.apply(update);
-    };
-    let pending = |path: &str, titles: &[&str]| {
-        titles
-            .iter()
-            .map(|&title| PreviewPane::Surface {
-                id: title.into(),
-                path: path.into(),
-                header: title.into(),
-                loading: true,
-                content: PreviewContent::Diff {
-                    text: String::new(),
-                },
-            })
-            .collect()
-    };
-    let mut statuslines = Statuslines::default();
-    let config = StatusConfig {
-        status_formats: [("loading".into(), " PREVIEWWAIT".into())].into(),
-        ..Default::default()
-    };
-    let mut render = |pages: &mut Pages, at| {
-        statuslines.begin_frame(at);
-        let mut frame = Frame {
-            width: 260,
-            height: 12,
-            ..Frame::default()
-        };
-        assert!(pages.render(&mut frame, Some(&config), &mut statuslines, true));
-        statuslines.finish_frame();
-        frame
-            .rows
-            .into_iter()
-            .map(|row| {
-                row.spans
-                    .into_iter()
-                    .map(|span| span.text)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-    };
-    let files = ["file:a", "file:b"];
-    let mut both = diff("a", "A").panes;
-    both.reverse();
-    publish_group(&mut pages, 0, &files, both);
-    let frame = render(&mut pages, Instant::now());
-    assert!(frame[0].contains("WORKTREE") && frame[0].contains("STAGED"));
-    let staged_split_column = frame[0].find("STAGED").unwrap();
-
-    let before_select = Instant::now();
-    let (_, generation) = select(&mut pages, "data.move-down", "file:b");
-    publish_group(
-        &mut pages,
-        generation,
-        &["file:b", "file:a"],
-        pending("b", &["STAGED"]),
-    );
-    let frame = render(&mut pages, before_select);
-    let staged_full_column = frame[0].find("STAGED").unwrap();
-    assert!(staged_full_column < staged_split_column);
-    assert!(frame.iter().any(|row| row.contains("A-STAGED")));
-    assert!(frame.iter().all(|row| !row.contains("WORKTREE")));
-    let frame = render(
-        &mut pages,
-        Instant::now() + std::time::Duration::from_millis(200),
-    );
-    assert_eq!(frame[0].find("STAGED"), Some(staged_full_column));
-    assert!(frame.iter().any(|row| row.contains("PREVIEWWAIT")));
-    assert!(frame.iter().all(|row| !row.contains("A-STAGED")));
-
-    let mut staged = diff("b", "B").panes;
-    staged.retain(|pane| pane.id() == "STAGED");
-    publish_group(&mut pages, generation, &["file:b", "file:a"], staged);
-    let before_select = Instant::now();
-    let (_, generation) = select(&mut pages, "data.move-down", "file:a");
-    publish_group(
-        &mut pages,
-        generation,
-        &files,
-        pending("a", &["WORKTREE", "STAGED"]),
-    );
-    let frame = render(&mut pages, before_select);
-    assert_eq!(frame[0].find("STAGED"), Some(staged_split_column));
-    assert!(frame[0].contains("WORKTREE"));
-    assert!(frame.iter().any(|row| row.contains("B-STAGED")));
-    assert!(frame.iter().all(|row| !row.contains("B-WORKTREE")));
+    assert_eq!(pages.scope(), Some("git-commit-files"));
 }
 
 #[test]
@@ -574,8 +451,7 @@ fn previews_of_the_same_path_in_different_pages_do_not_replace_each_other() {
         left_id,
         0,
         &a,
-        Some(diff("a", "LEFT")),
-        None,
+        diff("one", "a", "LEFT-CONTENT"),
         false,
     );
     publish(
@@ -583,14 +459,13 @@ fn previews_of_the_same_path_in_different_pages_do_not_replace_each_other() {
         right_id,
         0,
         &b,
-        Some(diff("b", "RIGHT")),
-        None,
+        diff("two", "b", "RIGHT-CONTENT"),
         false,
     );
     select(&mut right, "data.move-up", "file:a");
     let text = rendered(&mut right);
-    assert!(text.contains("RIGHT-WORKTREE"));
-    assert!(!text.contains("LEFT-WORKTREE"));
+    assert!(text.contains("RIGHT-CONTENT"));
+    assert!(!text.contains("LEFT-CONTENT"));
 }
 
 #[test]
@@ -602,27 +477,17 @@ fn revisiting_a_file_displays_its_previous_preview_until_the_read_completes() {
     let id = pages.subscription().unwrap();
     let a = preview_entry(&pages, "file:a", 1);
     let b = preview_entry(&pages, "file:b", 2);
-    let text = |path: &str, text: &str| {
-        Some(PreviewProjection {
-            panes: vec![PreviewPane::Surface {
-                id: "main".into(),
-                path: path.into(),
-                header: String::new(),
-                loading: false,
-                content: PreviewContent::Text { text: text.into() },
-            }],
-            layout: PreviewLayout::Rows,
-        })
+    let text = |path: &str, text: &str| PreviewProjection {
+        panes: vec![PreviewPane::Surface {
+            id: "main".into(),
+            path: path.into(),
+            header: String::new(),
+            loading: false,
+            content: PreviewContent::Text { text: text.into() },
+        }],
+        layout: PreviewLayout::Rows,
     };
-    publish(
-        &mut pages,
-        id,
-        0,
-        &a,
-        text("file:a", "FIRST FILE"),
-        None,
-        false,
-    );
+    publish(&mut pages, id, 0, &a, text("file:a", "FIRST FILE"), false);
     let (_, middle) = select(&mut pages, "data.move-down", "file:b");
     publish(
         &mut pages,
@@ -630,7 +495,6 @@ fn revisiting_a_file_displays_its_previous_preview_until_the_read_completes() {
         middle,
         &b,
         text("file:b", "SECOND FILE"),
-        None,
         false,
     );
     assert!(rendered(&mut pages).contains("SECOND FILE"));
@@ -644,46 +508,7 @@ fn revisiting_a_file_displays_its_previous_preview_until_the_read_completes() {
         returned,
         &fresh,
         text("file:a", "FRESH CONTENT"),
-        None,
         false,
     );
     assert!(rendered(&mut pages).contains("FRESH CONTENT"));
-}
-
-#[test]
-fn invalidating_the_displayed_revision_revokes_its_patch() {
-    let mut pages = Pages::default();
-    pages.resize(100, 24);
-    pages.command("git", 1);
-    let id = pages.subscription().unwrap();
-    let before = preview_entry(&pages, "file:a", 1);
-    let after = preview_entry(&pages, "file:a", 2);
-    publish(
-        &mut pages,
-        id,
-        0,
-        &before,
-        Some(diff("a", "OLD")),
-        Some(10),
-        false,
-    );
-    publish(
-        &mut pages,
-        id,
-        0,
-        &after,
-        Some(diff("a", "NEW")),
-        Some(11),
-        false,
-    );
-    pages.invalidate_cache(&[before], ResourceCacheInvalidation::Changed);
-    assert!(pages.command("diff.apply-selection", 1));
-    assert!(matches!(
-        pages.take_actions().as_slice(),
-        [CommandAction::ApplyPagePatch { request, .. }] if request.revision == 11
-    ));
-    pages.invalidate_cache(&[after], ResourceCacheInvalidation::Changed);
-    assert!(pages.command("diff.apply-selection", 1));
-    assert!(pages.take_actions().is_empty());
-    assert!(rendered(&mut pages).contains("NEW-WORKTREE"));
 }

@@ -129,7 +129,7 @@ fn native_plugins_publish_directory_cache_entries_by_policy() {
                 let rows = update.cache.rows.unwrap().data.unwrap();
                 assert_eq!(rows[0].id, "note.txt");
             }
-            PageCachePolicy::WorkspaceFiles | PageCachePolicy::GitFiles(_) => {
+            PageCachePolicy::WorkspaceFiles | PageCachePolicy::GitSidebar => {
                 unreachable!("only fixture-declared policies are tested")
             }
         }

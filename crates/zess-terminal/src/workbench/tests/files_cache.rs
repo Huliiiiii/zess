@@ -112,7 +112,6 @@ fn publish_tree(
                 generation,
                 document_scoped: false,
                 document: None,
-                patch_revision: None,
                 metadata: Some(PageMetadata {
                     item_filter_domain: ItemFilterDomain::default(),
                     cache_policy: zess_plugin::PageCachePolicy::FileTree,
@@ -230,7 +229,6 @@ fn publish_workspace_tree(
                 generation,
                 document_scoped: false,
                 document: None,
-                patch_revision: None,
                 metadata: Some(PageMetadata {
                     item_filter_domain: ItemFilterDomain::WorkspacePath,
                     cache_policy: PageCachePolicy::WorkspaceFiles,
@@ -358,15 +356,32 @@ fn git_sidebar_stage_delta_repaints_the_files_badge_without_requesting_directori
         panic!("the Git sidebar has its own page subscription");
     };
     let publish = |terminal: &mut Terminal, update| {
-        terminal.publish(
-            sidebar,
-            input.generation,
-            PluginOutput {
-                display: Some(Display::default()),
-                git_worktree: Some(update),
-                ..Default::default()
-            },
-        );
+        terminal
+            .workbench
+            .apply_resource(
+                ResourceUpdate {
+                    cache: ResourceCacheUpdate::default(),
+                    kind: zess_protocol::resource::ResourceUpdateKind::Page,
+                    subscription_id: sidebar,
+                    generation: input.generation,
+                    document_scoped: false,
+                    document: None,
+                    metadata: Some(PageMetadata {
+                        item_filter_domain: ItemFilterDomain::WorkspacePath,
+                        cache_policy: PageCachePolicy::GitSidebar,
+                        view_id: 3,
+                        buffer_id: 9,
+                        options: json!({}),
+                    }),
+                    output: PluginOutput {
+                        display: Some(Display::default()),
+                        git_worktree: Some(update),
+                        ..Default::default()
+                    },
+                },
+                &terminal.state,
+            )
+            .unwrap();
     };
     let untracked = GitWorktreeSnapshot {
         workspace: terminal.state.workspace_root.clone().into(),
@@ -404,7 +419,9 @@ fn git_sidebar_stage_delta_repaints_the_files_badge_without_requesting_directori
     );
     let has_added_badge = |terminal: &mut Terminal| {
         terminal.render().rows.iter().any(|row| {
-            row_text(row).contains("cached-child") && row.spans.iter().any(|span| span.text == "A")
+            row_text(row).split_once('│').is_some_and(|(_, files)| {
+                files.contains("cached-child") && files.split_whitespace().any(|word| word == "A")
+            })
         })
     };
     assert!(!has_added_badge(&mut terminal));

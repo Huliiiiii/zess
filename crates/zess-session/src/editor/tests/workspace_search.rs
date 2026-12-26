@@ -206,10 +206,10 @@ fn workspace_search_pages_through_matches_without_skipping_or_repeating_lines() 
 }
 
 #[test]
-fn closing_workspace_search_returns_to_the_git_page() {
+fn closing_workspace_search_returns_to_the_git_sidebar() {
     let fixture = Fixture::new();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     let origin = session.client_state.views[&session.client_state.focus]
         .location
         .buffer;

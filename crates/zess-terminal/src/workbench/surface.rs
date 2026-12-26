@@ -179,17 +179,13 @@ impl Workbench {
         ) {
             return Ok(true);
         }
-        let document = match self.active_surface() {
-            PaneSurface::Fullscreen(pane) => Some((pane, CloseTarget::Fullscreen(pane.view_id))),
+        let fullscreen = match self.active_surface() {
+            PaneSurface::Fullscreen(pane) => Some(pane),
             PaneSurface::Page
                 if matches!(command, WriteOrQuit::Quit { .. }) && self.pages.quit_preview() =>
             {
                 return Ok(true);
             }
-            PaneSurface::Page => self
-                .pages
-                .live_document()
-                .map(|pane| (pane, CloseTarget::Preview(pane.view_id))),
             PaneSurface::Comparison | PaneSurface::PendingComparison => {
                 if matches!(command, WriteOrQuit::Quit { .. }) {
                     let pane = self
@@ -201,18 +197,20 @@ impl Workbench {
                 None
             }
             PaneSurface::Hidden => return Ok(false),
-            PaneSurface::Manager(_)
+            PaneSurface::Page
+            | PaneSurface::Manager(_)
             | PaneSurface::GitSidebar
             | PaneSurface::ProjectDiff
             | PaneSurface::Document { .. } => None,
         };
-        let Some((pane, target)) = document else {
+        let Some(pane) = fullscreen else {
             let Some(pane) = self.active_pane() else {
                 return Ok(false);
             };
             self.capture_stacks();
             return self.write_or_close_layer(pane.view_id, command, state, effects);
         };
+        let target = CloseTarget::Fullscreen(pane.view_id);
         match command {
             WriteOrQuit::Quit { force } => {
                 self.close_document(pane.buffer_id, target, force, state, effects)?;
@@ -240,11 +238,6 @@ impl Workbench {
     ) -> Result<()> {
         match target {
             CloseTarget::Layer(id) => self.close_saved_layer(buffer_id, id, state, effects)?,
-            CloseTarget::Preview(view_id) => {
-                if self.pages.live_document() == Some(DocumentPane { buffer_id, view_id }) {
-                    self.pages.command("preview.return", 1);
-                }
-            }
             CloseTarget::Fullscreen(view_id) => {
                 if self.fullscreen.map(Fullscreen::pane)
                     != Some(DocumentPane { buffer_id, view_id })

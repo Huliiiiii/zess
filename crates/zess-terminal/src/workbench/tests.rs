@@ -8,7 +8,7 @@ mod rendering;
 mod stack;
 
 #[test]
-fn submitting_a_git_subcommand_forwards_its_arguments_instead_of_opening_changes() {
+fn git_arguments_are_forwarded_to_the_session_even_when_the_subcommand_is_missing() {
     use zess_plugin::{CommandImplementation, CommandScope, PluginRegistrar, Registry};
 
     let mut registry = Registry::<()>::default();
@@ -26,7 +26,7 @@ fn submitting_a_git_subcommand_forwards_its_arguments_instead_of_opening_changes
     }
     registry.register_command(
         "git",
-        "Open Git changes",
+        "Run a Git subcommand",
         CommandScope::Workspace,
         CommandImplementation::Native,
     );
@@ -47,21 +47,26 @@ fn submitting_a_git_subcommand_forwards_its_arguments_instead_of_opening_changes
         ..Default::default()
     };
 
-    for key in ":git push -u origin main".chars() {
-        workbench.key(&key.to_string(), &state, 80).unwrap();
+    for (input, expected) in [
+        (":git", ""),
+        (":git push -u origin main", "push -u origin main"),
+    ] {
+        for key in input.chars() {
+            workbench.key(&key.to_string(), &state, 80).unwrap();
+        }
+        let effects = workbench.key("Enter", &state, 80).unwrap();
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::Command(CommandAction::Request {
+                request: HostRequest::Action { name, argument },
+                ..
+            }) if name == "git" && argument["argument"] == expected
+        )));
+        assert!(workbench.git.is_none());
     }
-    let effects = workbench.key("Enter", &state, 80).unwrap();
-    assert!(effects.iter().any(|effect| matches!(effect,
-        Effect::Command(CommandAction::Request {
-            request: HostRequest::Action { name, argument },
-            ..
-        }) if name == "git" && argument["argument"] == "push -u origin main"
-    )));
-    assert!(workbench.pages.kind().is_none());
 }
 
 #[test]
-fn workspace_search_from_git_sends_the_submitted_pattern_to_the_server() {
+fn workspace_search_from_git_history_sends_the_submitted_pattern_to_the_server() {
     use zess_plugin::{CommandImplementation, Registry};
     use zess_protocol::{ClientMessage, resource::ResourceRequest};
 
@@ -92,7 +97,7 @@ fn workspace_search_from_git_sends_the_submitted_pattern_to_the_server() {
     let state = SessionSnapshot::default();
     let mut workbench = Workbench::default();
     workbench.set_catalog(bindings.binding_catalog());
-    workbench.pages.open("git", json!({}));
+    workbench.pages.open("git-history", json!({}));
     workbench.pages.take_requests();
 
     for key in ["space", "/", "^", "$", "Left", "x", "Enter"] {
@@ -112,7 +117,7 @@ fn restoring_a_closed_document_layer_returns_to_its_page() {
         panes: Some(DocumentPanes::new(1, 7)),
         ..Workbench::default()
     };
-    workbench.pages.open("git", json!({}));
+    workbench.pages.open("git-history", json!({}));
     workbench.show_fullscreen(Fullscreen::Page(DocumentPane {
         buffer_id: 8,
         view_id: 1,
@@ -140,7 +145,7 @@ fn restoring_a_closed_document_layer_returns_to_its_page() {
             buffer_id: 7,
         })
     );
-    assert_eq!(reattached.pages.scope(), Some("git"));
+    assert_eq!(reattached.pages.scope(), Some("git-history"));
     assert!(reattached.workspace_view(&state).page_document.is_none());
 }
 

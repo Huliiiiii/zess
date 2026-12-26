@@ -240,29 +240,20 @@ fn cached_file_browser_renders_item_cells_and_wrapped_preview_text() {
 #[test]
 fn scrolled_diffs_retain_the_source_line_and_its_number() {
     let fixture = Fixture::new();
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(&fixture.0)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fixture.write("note.txt", "original\n");
-    assert!(
-        std::process::Command::new("git")
-            .args(["add", "note.txt"])
-            .current_dir(&fixture.0)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fixture.write("note.txt", &format!("{}界\n", "changed ".repeat(100)));
     let mut session = fixture.session(&[]);
     session.resize(100, 12);
-    session.command("git").unwrap();
-    settle(&mut session);
-    session.focus_preview(session.client_state.focus).unwrap();
+    let source = session.client_state.focus;
+    let expected = format!("+{}界", "changed ".repeat(100));
+    session
+        .show_preview(
+            session.client_state.views.page_id(source),
+            "note.txt".into(),
+            PreviewContent::Diff {
+                text: format!("@@ -1 +1 @@\n-original\n{expected}\n"),
+            },
+            true,
+        )
+        .unwrap();
     session.snapshot();
     session
         .execute_command("preview.move-right", &json!({}))
@@ -276,7 +267,6 @@ fn scrolled_diffs_retain_the_source_line_and_its_number() {
     let ViewContent::Items { rows } = &view.content else {
         panic!("expected diff rows")
     };
-    let expected = format!("+{}界", "changed ".repeat(100));
     assert!(
         rows.iter()
             .any(|row| row.text == expected && row.line_number == Some(1))

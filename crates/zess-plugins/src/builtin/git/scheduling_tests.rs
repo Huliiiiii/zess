@@ -60,9 +60,9 @@ pub(super) fn worktree_snapshot(entries: Vec<GitEntry>) -> Arc<GitWorktreeSnapsh
 }
 
 #[test]
-fn publishing_git_line_counts_refreshes_display_cells_under_the_same_selection_revision() {
+fn publishing_git_line_counts_updates_sidebar_totals_under_the_same_selection_revision() {
     let services = services();
-    let mut git = Git::new(services.clone(), Page::Changes);
+    let mut git = Git::new(services.clone(), Page::Sidebar);
     let mut input = input();
     input.event = "render".into();
     let mut snapshot = Arc::unwrap_or_clone(worktree_snapshot(vec![GitEntry {
@@ -77,8 +77,7 @@ fn publishing_git_line_counts_refreshes_display_cells_under_the_same_selection_r
     snapshot.line_counts = GitLineCountPhase::Pending;
     services.borrow_mut().observe_git_worktree(&snapshot);
     let pending = git.update(&input).unwrap();
-    let pending_display = pending.display.unwrap();
-    assert_eq!(pending_display.rows[1].cells[0].spans[0].text, "  ");
+    assert!(pending.display.unwrap().loading);
 
     snapshot.line_counts = GitLineCountPhase::Complete;
     snapshot.entries[0].line_stats = Some(LineStats {
@@ -89,16 +88,14 @@ fn publishing_git_line_counts_refreshes_display_cells_under_the_same_selection_r
     let counted = git.update(&input).unwrap();
     let counted_display = counted.display.unwrap();
     assert_eq!(counted.item_source_revision, pending.item_source_revision);
-    assert_ne!(counted_display.rows_revision, pending_display.rows_revision);
-    let row = &counted_display.rows[1];
-    assert_eq!(row.id, "file:src/file.rs");
-    assert_eq!(row.cells[0].spans[0].text, "+7");
-    assert_eq!(row.cells[1].spans[0].text, "-3");
+    assert!(!counted_display.loading);
+    assert_eq!(counted_display.status["git"]["additions"], 7);
+    assert_eq!(counted_display.status["git"]["deletions"], 3);
 }
 
 #[test]
 fn changing_filter_syntax_rebuilds_rows_for_the_same_query_text() {
-    let mut git = Git::new(services(), Page::Changes);
+    let mut git = Git::new(services(), Page::Sidebar);
     git.models.insert(
         1,
         Model {
@@ -213,7 +210,7 @@ fn filtering_the_sidebar_preserves_the_complete_comparison_inventory() {
 #[test]
 fn filesystem_notifications_reuse_the_running_file_list_query() {
     let services = services();
-    let mut git = Git::new(services.clone(), Page::Changes);
+    let mut git = Git::new(services.clone(), Page::Sidebar);
     git.models.insert(
         1,
         Model {

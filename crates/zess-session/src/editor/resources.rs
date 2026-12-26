@@ -33,14 +33,6 @@ enum ComparisonRequest {
     Project { request_id: u64 },
 }
 
-enum WorktreeSource {
-    LiveDiff,
-    GitComparison {
-        target: zess_git::DiffTarget,
-        request: ComparisonRequest,
-    },
-}
-
 #[expect(
     clippy::large_enum_variant,
     reason = "The pending file read owns the index baseline and file watch until they can be passed directly to the document-opening path."
@@ -59,11 +51,13 @@ enum WorktreeRead {
 )]
 enum PendingSourceTarget {
     Commit {
+        line: usize,
         fullscreen: bool,
     },
     Worktree {
         path: PathBuf,
-        source: WorktreeSource,
+        target: zess_git::DiffTarget,
+        request: ComparisonRequest,
         read: WorktreeRead,
     },
     StagedComparison {
@@ -75,7 +69,6 @@ enum PendingSourceTarget {
 struct PendingSource {
     task: QueryTask,
     generation: u64,
-    line: usize,
     target: PendingSourceTarget,
 }
 
@@ -98,11 +91,8 @@ impl PendingSource {
                 request: ComparisonRequest::Project { .. },
             } => Some((zess_git::DiffSide::Staged, target)),
             PendingSourceTarget::Worktree {
-                source:
-                    WorktreeSource::GitComparison {
-                        target,
-                        request: ComparisonRequest::Project { .. },
-                    },
+                target,
+                request: ComparisonRequest::Project { .. },
                 ..
             } => Some((zess_git::DiffSide::Unstaged, target)),
             _ => None,
@@ -260,7 +250,6 @@ impl ResourcePublication {
             document_scoped: false,
             cache: zess_protocol::resource::ResourceCacheUpdate::default(),
             metadata: None,
-            patch_revision: None,
             document: None,
             output: PluginOutput {
                 git_worktree: Some(update),
@@ -329,7 +318,6 @@ impl Subscriptions {
                 subscription_id,
                 generation,
                 document_scoped: page.is_some_and(|page| page.text_source.is_some()),
-                patch_revision: None,
                 metadata: None,
                 document: None,
                 cache: zess_protocol::resource::ResourceCacheUpdate::default(),
@@ -867,12 +855,7 @@ impl Session {
                 }
             }
         }
-        let page = self.client_state.resources.active.get_mut(&id).unwrap();
-        let patch_revision = if page.source.kind.as_str() == "git" {
-            page.patches.update(&output.requests)
-        } else {
-            None
-        };
+        let page = &self.client_state.resources.active[&id];
         if let Some(patch) = self
             .client_state
             .git_patch
@@ -891,7 +874,6 @@ impl Session {
             output,
             cache: zess_protocol::resource::ResourceCacheUpdate::default(),
             metadata: Some(metadata),
-            patch_revision,
             document,
         })
     }
@@ -1225,23 +1207,11 @@ impl Session {
                             }
                         }
                     };
-                let page = self
-                    .client_state
-                    .resources
-                    .active
-                    .get_mut(&subscription_id)
-                    .unwrap();
-                let patch_revision = if page.source.kind.as_str() == "git" {
-                    page.patches.update(&requests)
-                } else {
-                    None
-                };
                 let mut update = ResourceUpdate {
                     kind: ResourceUpdateKind::Page,
                     subscription_id,
                     generation,
                     document_scoped,
-                    patch_revision,
                     metadata,
                     document,
                     cache: zess_protocol::resource::ResourceCacheUpdate::default(),
@@ -1376,14 +1346,8 @@ impl Session {
                     .map(|task| PendingSource {
                         task,
                         generation,
-                        line,
-                        target: PendingSourceTarget::Commit { fullscreen },
+                        target: PendingSourceTarget::Commit { line, fullscreen },
                     });
-                self.queue_page_source_read(subscription_id, generation, result);
-                return;
-            }
-            ResourceEvent::OpenLiveDiff { path, line } => {
-                let result = self.start_page_live_diff(&path, line, generation);
                 self.queue_page_source_read(subscription_id, generation, result);
                 return;
             }

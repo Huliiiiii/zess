@@ -45,7 +45,6 @@ fn publish(pages: &mut Pages, generation: u64, result: SearchPage) {
         },
         cache: zess_protocol::resource::ResourceCacheUpdate::default(),
         document: None,
-        patch_revision: None,
         metadata: None,
     });
 }

@@ -1,31 +1,8 @@
 use super::*;
 
-fn git(fixture: &Fixture, arguments: &[&str]) {
-    let output = std::process::Command::new("git")
-        .args([
-            "-c",
-            "user.name=Zess Tests",
-            "-c",
-            "user.email=zess@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(arguments)
-        .current_dir(&fixture.0)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 #[test]
 fn non_text_views_cannot_use_another_buffers_outline() {
-    for kind in ["files", "git", "diff", "items", "help"] {
+    for kind in ["files", "git-history", "diff", "items", "help"] {
         let fixture = Fixture::new();
         let path = fixture.0.join("example.rs");
         fs::write(&path, "fn original() {}\n").unwrap();
@@ -35,15 +12,16 @@ fn non_text_views_cannot_use_another_buffers_outline() {
                 session.command("files").unwrap();
                 settle(&mut session);
             }
-            "git" | "diff" => {
+            "git-history" | "diff" => {
                 git(&fixture, &["init", "--quiet"]);
                 git(&fixture, &["add", "example.rs"]);
                 git(&fixture, &["commit", "--quiet", "-m", "initial"]);
-                fs::write(&path, "fn changed() {}\n").unwrap();
-                session.command("git").unwrap();
-                settle(&mut session);
+                open_history(&mut session);
                 if kind == "diff" {
-                    session.focus_preview(session.client_state.focus).unwrap();
+                    for key in ["space", "g", "d"] {
+                        session.input(key);
+                    }
+                    settle(&mut session);
                     assert!(matches!(
                         session.buffers[&session.client_state.views[&session.client_state.focus]
                             .location

@@ -135,6 +135,12 @@ fn settle(session: &mut Session) {
     }
 }
 
+fn open_git_sidebar(session: &mut Session) {
+    session
+        .open_plugin(session.client_state.focus, "git-sidebar", json!({}))
+        .unwrap();
+}
+
 fn open_history(session: &mut Session) {
     session
         .open_plugin(session.client_state.focus, "git-history", json!({}))
@@ -578,7 +584,7 @@ fn draft_layers_reject_plugin_buffer_switches() {
         .unwrap();
     let layer = session.client_state.focus;
     let buffers = session.snapshot().buffers;
-    for command in ["files", "git", "outline"] {
+    for command in ["files", "outline"] {
         assert!(session.command(command).is_err());
         assert_eq!(session.client_state.focus, layer);
         assert_eq!(session.snapshot().buffers, buffers);
@@ -1307,7 +1313,7 @@ fn git_publishes_file_status_styles_alongside_the_selection() {
     git(&["mv", "rename-before.txt", "renamed.txt"]);
     let mut session = fixture.session(&[]);
     session.resize(160, 24);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
     session.input("%");
     let source = session.client_state.focus;
@@ -1515,112 +1521,6 @@ fn saving_a_draft_layer_still_returns_its_text_to_parent_memory() {
 }
 
 #[test]
-fn git_uses_the_shared_file_layer_action_and_closes_its_diff_with_the_browser() {
-    let fixture = Fixture::new();
-    let status = std::process::Command::new("git")
-        .args(["init", "--quiet"])
-        .current_dir(&fixture.0)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    fs::write(fixture.0.join("note.txt"), "source").unwrap();
-    let mut session = fixture.session(&[]);
-    session.command("vsplit").unwrap();
-    session.command("git").unwrap();
-    settle(&mut session);
-    let source = session.client_state.focus;
-    assert_eq!(selected_row(&session, source).id, "file:note.txt");
-    session.input("e");
-    assert_ne!(
-        session.client_state.focus, source,
-        "{}",
-        session.client_state.status
-    );
-    let buffer = session.client_state.views[&session.client_state.focus]
-        .location
-        .buffer;
-    assert_eq!(
-        session
-            .buffers
-            .get_mut(&buffer)
-            .unwrap()
-            .text()
-            .unwrap()
-            .text(),
-        "source"
-    );
-    session.command("quit").unwrap();
-    assert_eq!(session.client_state.focus, source);
-    assert!(
-        session
-            .client_state
-            .views
-            .page(source)
-            .previews
-            .as_ref()
-            .is_some()
-    );
-    session.command("quit").unwrap();
-    assert!(preview_groups(&session).next().is_none());
-    assert!(
-        session
-            .client_state
-            .views
-            .values()
-            .all(|view| !session.buffers[&view.location.buffer].is_preview())
-    );
-}
-
-#[test]
-fn opening_git_source_finishes_browsing_even_when_the_file_already_has_a_view() {
-    let fixture = Fixture::new();
-    let status = std::process::Command::new("git")
-        .args(["init", "--quiet"])
-        .current_dir(&fixture.0)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let path = fixture.0.join("note.txt");
-    fs::write(&path, "source").unwrap();
-    for (read_diff, keys) in [
-        (false, vec!["g", "f"]),
-        (true, vec!["g", "space"]),
-        (false, vec!["g", "f"]),
-    ] {
-        let mut session = fixture.session(std::slice::from_ref(&path));
-        let editor = session.client_state.focus;
-        let buffer = session.client_state.views[&editor].location.buffer;
-        session.command("vsplit").unwrap();
-        session.command("git").unwrap();
-        settle(&mut session);
-        let browser = session.client_state.focus;
-        if read_diff {
-            session.command("git.preview").unwrap();
-            assert_ne!(session.client_state.focus, browser);
-        }
-        for key in keys {
-            session.input(key);
-        }
-        assert_eq!(
-            session.client_state.focus, browser,
-            "{}",
-            session.client_state.status
-        );
-        assert_eq!(session.client_state.views[&editor].location.buffer, buffer);
-        assert_eq!(session.client_state.views[&browser].location.buffer, buffer);
-        assert_eq!(session.client_state.views.values().count(), 2);
-        assert!(preview_groups(&session).next().is_none());
-        assert!(
-            session
-                .client_state
-                .views
-                .values()
-                .all(|view| !session.buffers[&view.location.buffer].is_preview())
-        );
-    }
-}
-
-#[test]
 fn external_file_changes_refresh_browsing_without_disrupting_selection_or_layout() {
     let fixture = Fixture::new();
     fs::create_dir(fixture.0.join("folder")).unwrap();
@@ -1670,7 +1570,7 @@ fn external_file_changes_refresh_browsing_without_disrupting_selection_or_layout
 }
 
 #[test]
-fn an_external_commit_removes_committed_changes_and_clears_the_diff() {
+fn an_external_commit_clears_the_git_sidebar_and_its_selection() {
     let fixture = Fixture::new();
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
@@ -1698,34 +1598,19 @@ fn an_external_commit_removes_committed_changes_and_clears_the_diff() {
     fs::write(&path, "after commit\n").unwrap();
     git(&["add", "note.txt"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
     let source = session.client_state.focus;
-    let target = session.preview_target(source).unwrap();
-    let buffer = session.client_state.views[&target].location.buffer;
-    let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
-        panic!("expected staged diff")
-    };
-    assert_eq!(
-        diff.raw.lines().skip(4).collect::<Vec<_>>(),
-        ["@@ -1 +1 @@", "-before baseline", "+after commit"]
-    );
-    let target = session.preview_target(source).unwrap();
     let rectangles = panes(&session);
     assert_eq!(selected_row(&session, source).id, "file:note.txt");
 
     git(&["commit", "--quiet", "-m", "external commit"]);
     wait_until(&mut session, |session| {
-        let target = session.preview_target(source).unwrap();
-        let buffer = session.client_state.views[&target].location.buffer;
         session.client_state.views[&source]
             .location
             .display
             .rows
             .is_empty()
-            && matches!(&session.buffers[&buffer], Buffer::PreviewRows {
-                kind: PreviewRowKind::Directory, path, display,
-            } if path.is_empty() && display.rows.is_empty())
     });
 
     assert_eq!(fs::read_to_string(&path).unwrap(), "after commit\n");
@@ -1744,7 +1629,6 @@ fn an_external_commit_removes_committed_changes_and_clears_the_diff() {
         [] as [std::string::String; 0]
     );
     assert_eq!(session.client_state.focus, source);
-    assert_eq!(session.preview_target(source).unwrap(), target);
     assert_eq!(panes(&session), rectangles);
 }
 
@@ -1860,28 +1744,24 @@ fn closing_one_git_view_keeps_the_other_views_requests_and_observations_alive() 
         .status()
         .unwrap();
     assert!(init.success());
-    fs::write(fixture.0.join("note.txt"), "git preview").unwrap();
+    fixture.write("note.txt", "untracked");
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     let source = session.client_state.focus;
     session.command("vsplit").unwrap();
     session.command("quit").unwrap();
     session.focus_view(source).unwrap();
     settle(&mut session);
-    let target = session.preview_target(source).unwrap();
-    let buffer = session.client_state.views[&target].location.buffer;
-    let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
-        panic!("expected untracked diff")
-    };
-    assert_eq!(
-        diff.raw.lines().skip(5).collect::<Vec<_>>(),
-        [
-            "@@ -0,0 +1 @@",
-            "+git preview",
-            "\\ No newline at end of file"
-        ]
-    );
     assert_eq!(selected_row(&session, source).id, "file:note.txt");
+    fixture.write("other.txt", "another change");
+    wait_until(&mut session, |session| {
+        session.client_state.views[&source]
+            .location
+            .display
+            .rows
+            .iter()
+            .any(|row| row.id == "file:other.txt")
+    });
     session.command("new").unwrap();
     let stats = session.services.borrow_mut().call_script(
         &mut zess_services::ScriptJobs::default(),

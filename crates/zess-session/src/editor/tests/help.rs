@@ -312,16 +312,16 @@ fn git_keeps_a_global_leader_binding_unless_unmapped() {
         r#"configure
   keys global (normal select)
     ("space" "/") "help"
-  keys git normal
-    ("space" "x") "git.refresh"
-  keys git select
+  keys git-sidebar normal
+    ("space" "x") "git.sidebar.refresh"
+  keys git-sidebar select
     ("space" "/") #f
 "#,
     );
     let session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
     assert!(session.generation > 0, "{}", session.client_state.status);
     let keymap = session.binding_catalog().bind_keymap(&session.identities);
-    let scopes = &["global", "data", "git"];
+    let scopes = &["global", "data", "git-sidebar"];
     let keys = vec!["space".into(), "/".into()];
     assert!(matches!(
         keymap.resolve(scopes, "normal", &keys),
@@ -329,7 +329,7 @@ fn git_keeps_a_global_leader_binding_unless_unmapped() {
     ));
     assert!(matches!(
         keymap.resolve(scopes, "normal", &["space".into(), "x".into()]),
-        KeyResolution::Command("git.refresh")
+        KeyResolution::Command("git.sidebar.refresh")
     ));
     assert!(matches!(
         keymap.resolve(&["global"], "select", &keys),
@@ -462,14 +462,6 @@ fn staging_keys_follow_the_focused_git_scope() {
             (
                 "git-sidebar-staged",
                 [None, Some("git.sidebar.unstage"), None, None],
-            ),
-            (
-                "git-preview-unstaged",
-                [Some("git.diff.stage-hunk"), None, None, None],
-            ),
-            (
-                "git-preview-staged",
-                [None, Some("git.diff.unstage-hunk"), None, None],
             ),
             (
                 "git-selection-unstaged",

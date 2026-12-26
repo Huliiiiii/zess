@@ -718,8 +718,7 @@ struct SplitScroll {
 
 pub(crate) struct Editor {
     pub(crate) pane: DocumentPane,
-    pub(super) primary: String,
-    target: Option<DiffTarget>,
+    target: DiffTarget,
     source: Source,
     layout: Layout,
     index: TextBuffer,
@@ -866,39 +865,22 @@ fn projected_cursor(
 }
 
 impl Editor {
-    pub(crate) fn new(pane: DocumentPane, primary: String, baseline: IndexSnapshot) -> Self {
-        Self::new_comparison(
-            pane,
-            primary,
-            None,
-            Source::Worktree(baseline.index),
-            &baseline.text,
-        )
-    }
-
     fn new_comparison(
         pane: DocumentPane,
-        primary: String,
-        target: Option<DiffTarget>,
+        target: DiffTarget,
         source: Source,
         baseline: &str,
     ) -> Self {
-        let mut index = target.as_ref().map_or_else(
-            || TextBuffer::new(baseline),
-            |target| {
-                let path = match source {
-                    Source::Worktree(_) | Source::WorktreeDeletion(_) => &target.path,
-                    Source::Staged { .. } => target.original_path.as_ref().unwrap_or(&target.path),
-                };
-                TextBuffer::new_remote_preview(baseline, Path::new(path))
-            },
-        );
+        let path = match source {
+            Source::Worktree(_) | Source::WorktreeDeletion(_) => &target.path,
+            Source::Staged { .. } => target.original_path.as_ref().unwrap_or(&target.path),
+        };
+        let mut index = TextBuffer::new_remote_preview(baseline, Path::new(path));
         index.set_readonly(true);
         index.ensure_view(BASELINE_VIEW);
         let baseline_focused = matches!(source, Source::WorktreeDeletion(_));
         Self {
             pane,
-            primary,
             target,
             source,
             layout: Layout::default(),
@@ -945,15 +927,15 @@ impl Editor {
                 baseline,
             ),
         };
-        Self::new_comparison(pane, String::new(), Some(target), source, &baseline)
+        Self::new_comparison(pane, target, source, &baseline)
     }
 
-    pub(crate) fn target(&self) -> Option<(DiffSide, &DiffTarget)> {
+    pub(crate) const fn target(&self) -> (DiffSide, &DiffTarget) {
         let side = match self.source {
             Source::Worktree(_) | Source::WorktreeDeletion(_) => DiffSide::Unstaged,
             Source::Staged { .. } => DiffSide::Staged,
         };
-        Some((side, self.target.as_ref()?))
+        (side, &self.target)
     }
 
     fn staged_marker(&self) -> Option<HunkMarker> {
@@ -963,7 +945,7 @@ impl Editor {
     pub(crate) fn update_comparison(&mut self, pane: DocumentPane, comparison: GitComparison) {
         let comparison = match comparison {
             GitComparison::Unstaged { target, baseline }
-                if self.pane == pane && self.target() == Some((DiffSide::Unstaged, &target)) =>
+                if self.pane == pane && self.target() == (DiffSide::Unstaged, &target) =>
             {
                 self.set_baseline(baseline);
                 return;
@@ -974,7 +956,7 @@ impl Editor {
                 patch_revision,
                 hunks,
             } if self.pane == pane
-                && self.target() == Some((DiffSide::Staged, &target))
+                && self.target() == (DiffSide::Staged, &target)
                 && self.index.text() == baseline =>
             {
                 if !matches!(&self.source, Source::Staged { hunks: previous, .. } if *previous == hunks)
@@ -1279,10 +1261,7 @@ impl Editor {
     }
 
     pub(crate) fn worktree_path(&self) -> &str {
-        self.target.as_ref().map_or_else(
-            || self.primary.strip_prefix("file:").unwrap_or(&self.primary),
-            |target| &target.path,
-        )
+        &self.target.path
     }
 
     pub(crate) fn stage_selected_worktree_lines(
@@ -1400,11 +1379,7 @@ impl Editor {
                 < self.index.rope().len_chars(),
             "move the cursor onto the deleted file"
         );
-        let target = self
-            .target
-            .as_ref()
-            .context("Git comparison has no source file")?;
-        Ok((&target.path, index))
+        Ok((&self.target.path, index))
     }
 
     pub(crate) fn stage_worktree_deletion(&self) -> Result<(&str, &IndexIdentity)> {
@@ -1427,7 +1402,7 @@ impl Editor {
                 "select the entire deletion or clear the selection"
             );
         }
-        Ok((&self.target.as_ref().unwrap().path, index))
+        Ok((&self.target.path, index))
     }
 
     pub(crate) fn covers_staged_hunks(&self, patch: &PagePatch) -> Option<bool> {
@@ -1438,7 +1413,7 @@ impl Editor {
         else {
             return None;
         };
-        if *patch_revision != Some(patch.revision) || self.target.as_ref() != Some(&patch.target) {
+        if *patch_revision != Some(patch.revision) || self.target != patch.target {
             return None;
         }
         Some(hunks.iter().all(|hunk| patch.rows.contains(&hunk.rows)))
@@ -1485,7 +1460,7 @@ impl Editor {
         Ok(PagePatch {
             revision,
             side: DiffSide::Staged,
-            target: self.target.clone().unwrap(),
+            target: self.target.clone(),
             rows,
         })
     }
@@ -1495,7 +1470,7 @@ impl Editor {
         source: SectionSource,
         line: usize,
         documents: &Documents,
-    ) -> Result<(u64, &DiffTarget, &StagedHunk), &'static str> {
+    ) -> Result<(u64, &StagedHunk), &'static str> {
         let Source::Staged {
             patch_revision,
             hunks,
@@ -1515,11 +1490,7 @@ impl Editor {
                 SectionSource::Current => hunk.change.modified_rows(last).contains(&line),
             })
             .ok_or("move the cursor onto a staged hunk")?;
-        let target = self
-            .target
-            .as_ref()
-            .ok_or("Git comparison has no source file")?;
-        Ok((revision, target, hunk))
+        Ok((revision, hunk))
     }
 
     pub(crate) fn has_staged_hunk_at(
@@ -1537,13 +1508,13 @@ impl Editor {
         line: usize,
         documents: &Documents,
     ) -> Result<PagePatch> {
-        let (revision, target, hunk) = self
+        let (revision, hunk) = self
             .staged_hunk_at(source, line, documents)
             .map_err(anyhow::Error::msg)?;
         Ok(PagePatch {
             revision,
             side: DiffSide::Staged,
-            target: target.clone(),
+            target: self.target.clone(),
             rows: vec![hunk.rows.clone()],
         })
     }
@@ -1738,10 +1709,10 @@ impl Editor {
         area: PreviewArea,
         focused: bool,
         documents: &mut Documents,
-        heading: FrameRow,
         loading: &str,
     ) {
         let pane = self.pane;
+        let heading = header(&self.target.path, area.width);
         let Some(document) = documents.text(pane.buffer_id) else {
             let mut rows = vec![heading];
             if !loading.is_empty() {
@@ -1907,7 +1878,6 @@ impl Editor {
         body: PreviewArea,
         focused: bool,
         documents: &mut Documents,
-        (before, after): (&str, &str),
         loading: &str,
     ) {
         let (index_area, worktree_area) = if body.width >= 24 {
@@ -1956,7 +1926,7 @@ impl Editor {
                 None,
             )
         };
-        let mut rows = vec![header(after, worktree_area.width)];
+        let mut rows = vec![header(&self.target.path, worktree_area.width)];
         let scroll = worktree.as_ref().map_or(0, |render| render.scroll);
         if let Some(render) = worktree {
             for (offset, mut row) in render.rows.into_iter().enumerate() {
@@ -2015,26 +1985,23 @@ impl Editor {
         if index_area.width > 0 {
             self.baseline_hit.area = Some(index_area);
             self.baseline_hit.header_rows = 1;
-            let mut index_rows = vec![header(before, index_area.width)];
+            let mut index_rows = vec![header("", index_area.width)];
             let render = baseline.unwrap_or_else(|| {
                 let first = corresponding_line(changes, SectionSource::Current, scroll);
                 self.index
                     .render_at(BASELINE_VIEW, index_width, height, first, false)
             });
-            if self.target.is_some() {
-                self.baseline_hit.gutter = index_gutter;
-                self.baseline_hit.positions = render.hit_positions.into_iter().map(Some).collect();
-                if baseline_focused {
-                    frame.cursor = render.cursor.and_then(|(x, y)| {
-                        Some((
-                            u16::try_from(index_area.x + index_gutter + usize::from(x)).ok()?,
-                            u16::try_from(index_area.y + 1 + usize::from(y)).ok()?,
-                        ))
-                    });
-                    frame.cursor_shape =
-                        CursorShape::for_mode(self.index.view(BASELINE_VIEW).mode());
-                    frame.prompt = self.index.pending_input(BASELINE_VIEW);
-                }
+            self.baseline_hit.gutter = index_gutter;
+            self.baseline_hit.positions = render.hit_positions.into_iter().map(Some).collect();
+            if baseline_focused {
+                frame.cursor = render.cursor.and_then(|(x, y)| {
+                    Some((
+                        u16::try_from(index_area.x + index_gutter + usize::from(x)).ok()?,
+                        u16::try_from(index_area.y + 1 + usize::from(y)).ok()?,
+                    ))
+                });
+                frame.cursor_shape = CursorShape::for_mode(self.index.view(BASELINE_VIEW).mode());
+                frame.prompt = self.index.pending_input(BASELINE_VIEW);
             }
             self.split_scroll.baseline = render.scroll;
             for (offset, mut row) in render.rows.into_iter().enumerate() {
@@ -2075,30 +2042,17 @@ impl Editor {
             return;
         }
         let mut body = area;
-        if self.target.is_some() && area.height >= 3 {
+        if area.height >= 3 {
             body.height -= 1;
         }
         let DocumentPane { buffer_id, view_id } = self.pane;
-        let modified = documents.modified(buffer_id).unwrap_or(false);
-        let path = self.target.as_ref().map(|target| target.path.clone());
-        let worktree = if modified {
-            "Working Tree [+]"
-        } else {
-            "Working Tree"
-        };
-        let (before, after) = path
-            .as_deref()
-            .map_or(("Index", worktree), |path| ("", path));
-        if matches!(self.layout.at_width(body.width), Layout::Unified) {
-            let heading = header(after, body.width);
-            self.render_unified(frame, body, focused, documents, heading, loading);
+        if self.layout.at_width(body.width) == Layout::Unified {
+            self.render_unified(frame, body, focused, documents, loading);
         } else {
             self.unified = None;
-            self.render_split(frame, body, focused, documents, (before, after), loading);
+            self.render_split(frame, body, focused, documents, loading);
         }
-        if body.height < area.height
-            && let Some(target) = &self.target
-        {
+        if body.height < area.height {
             let (mode, (row, column)) = if self.focus.is_baseline() {
                 let view = self.index.view(BASELINE_VIEW);
                 (view.mode(), view.cursor())
@@ -2108,7 +2062,7 @@ impl Editor {
                     documents.position(buffer_id, view_id).unwrap_or_default(),
                 )
             };
-            let status = format!("{mode}  {}  {}:{}", target.path, row + 1, column + 1);
+            let status = format!("{mode}  {}  {}:{}", self.target.path, row + 1, column + 1);
             let status_area = PreviewArea {
                 y: area.y + body.height,
                 height: 1,
@@ -2167,9 +2121,7 @@ impl Editor {
         } else {
             None
         };
-        let baseline = unified_baseline.unwrap_or_else(|| {
-            (scrolling || self.target.is_some()) && self.baseline_hit.contains(event)
-        });
+        let baseline = unified_baseline.unwrap_or_else(|| self.baseline_hit.contains(event));
         let worktree = self.worktree.contains(event);
         let to_baseline = if scrolling {
             self.focus.is_baseline() && (baseline || worktree)

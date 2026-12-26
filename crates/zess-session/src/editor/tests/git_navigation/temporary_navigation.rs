@@ -2,24 +2,30 @@ use super::*;
 
 #[test]
 fn temporary_file_previews_reject_buffer_switches_and_window_splits() {
-    for browser in ["files", "git"] {
+    for browser in ["files", "git-commit-files"] {
         let (fixture, path) = repository();
         let mut session = fixture.session(&[path]);
         let editor = session.client_state.views[&session.client_state.focus]
             .location
             .buffer;
-        session.command("git").unwrap();
+        session.command("files").unwrap();
+        settle(&mut session);
+        session.input("j");
         settle(&mut session);
         let root = session.client_state.focus;
         session.input("e");
         let layer = session.client_state.focus;
         let temporary = session.client_state.views[&layer].location.buffer;
-        session.command(browser).unwrap();
-        settle(&mut session);
+        if browser == "files" {
+            session.command("files").unwrap();
+            settle(&mut session);
+        } else {
+            open_commit_files(&mut session);
+        }
         let browser_buffer = session.client_state.views[&layer].location.buffer;
         session.focus_preview(session.client_state.focus).unwrap();
         let preview = session.client_state.focus;
-        if browser == "git" {
+        if browser == "git-commit-files" {
             assert_ne!(preview, layer);
         } else {
             assert_eq!(preview, layer);
@@ -61,7 +67,7 @@ fn temporary_file_previews_reject_buffer_switches_and_window_splits() {
             );
         }
         session.command("q").unwrap();
-        if browser == "git" {
+        if browser == "git-commit-files" {
             assert_eq!(session.client_state.focus, layer);
             assert_eq!(
                 session.client_state.views[&layer].location.buffer,
@@ -86,7 +92,7 @@ fn temporary_file_previews_reject_buffer_switches_and_window_splits() {
     reason = "The scenario follows one unsaved buffer through a browser round trip and verifies its text, selection, save, and eventual release."
 )]
 fn closing_a_browser_returns_to_the_unsaved_temporary_file() {
-    for command in ["files", "git"] {
+    for command in ["files", "git-commit-files"] {
         let (fixture, path) = repository();
         let mut session = fixture.session(&[]);
         session.resize(160, 24);
@@ -114,8 +120,12 @@ fn closing_a_browser_returns_to_the_unsaved_temporary_file() {
         .unwrap();
         let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
 
-        session.command(command).unwrap();
-        settle(&mut session);
+        if command == "files" {
+            session.command("files").unwrap();
+            settle(&mut session);
+        } else {
+            open_commit_files(&mut session);
+        }
         assert_eq!(
             session.client_state.focus, layer,
             "{}",
@@ -165,7 +175,7 @@ fn closing_a_browser_returns_to_the_unsaved_temporary_file() {
 
         session.focus_preview(session.client_state.focus).unwrap();
         session.command("q").unwrap();
-        if command == "git" {
+        if command == "git-commit-files" {
             assert_eq!(session.client_state.focus, layer);
             assert_eq!(session.client_state.views[&layer].location.buffer, browser);
             session.command("q").unwrap();
@@ -215,10 +225,7 @@ fn git_page_and_commit_navigation_preserve_the_temporary_file_return_point() {
     let layer = session.client_state.focus;
     let temporary = session.client_state.views[&layer].location.buffer;
     let buffers = session.buffers.keys().copied().collect::<HashSet<_>>();
-    session.command("git").unwrap();
-    settle(&mut session);
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
+    open_history(&mut session);
     assert_eq!(
         selected_row(&session, layer).id,
         git(&fixture, &["rev-parse", "HEAD"])
@@ -233,11 +240,6 @@ fn git_page_and_commit_navigation_preserve_the_temporary_file_return_point() {
     session.input("Enter");
     settle(&mut session);
     let commit = session.client_state.views[&layer].location.buffer;
-    session.command("git.commit-files.page-changes").unwrap();
-    settle(&mut session);
-    session.command("git.page-history").unwrap();
-    settle(&mut session);
-    assert_eq!(session.client_state.views[&layer].location.buffer, commit);
     assert_eq!(selected_row(&session, layer).id, "file:note.txt");
 
     session.focus_preview(session.client_state.focus).unwrap();
@@ -274,8 +276,7 @@ fn reopening_a_browser_from_its_preview_keeps_the_temporary_file_return_point() 
     session.input("e");
     let layer = session.client_state.focus;
     let temporary = session.client_state.views[&layer].location.buffer;
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     session.focus_preview(session.client_state.focus).unwrap();
     let preview = session.client_state.focus;
     assert_ne!(preview, layer, "{}", session.client_state.status);
@@ -297,7 +298,15 @@ fn reopening_a_browser_from_its_preview_keeps_the_temporary_file_return_point() 
             "{}\n",
             git(
                 &fixture,
-                &["diff", "--no-ext-diff", "--no-textconv", "--", "note.txt"]
+                &[
+                    "show",
+                    "--format=",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "HEAD",
+                    "--",
+                    "note.txt"
+                ]
             )
         )
     );

@@ -1,12 +1,11 @@
 use zess_git::{
-    CommitFileStatus, FileStatus, GitPath, LineStats, StagingStatus, TrackedChange,
-    WorktreeEntryStatus,
+    CommitFileStatus, FileStatus, GitPath, LineStats, StagingStatus, WorktreeEntryStatus,
 };
 use zess_ui::{DisplayCell, DisplayRow, MATCH_STYLE, Span, tree_disclosure};
 
 use crate::project_match_ranges;
 
-use super::{DirectoryId, FileMatches, ItemPath, LineCountState, NodeId, Tree, TreeFile};
+use super::{DirectoryId, FileMatches, ItemPath, LineCountState, NodeId, Tree, TreeFile, TreeKind};
 
 pub fn line_stats_cells(stats: LineStats) -> Vec<DisplayCell> {
     [
@@ -25,35 +24,12 @@ pub fn line_stats_cells(stats: LineStats) -> Vec<DisplayCell> {
 }
 
 impl TreeFile<'_> {
-    pub fn status_prefix(&self, sidebar: bool) -> Vec<Span> {
-        use TrackedChange::{Modified, Unmodified};
-
+    pub fn status_prefix(&self) -> Vec<Span> {
         let mut spans = match self {
-            Self::Changed(entry) if entry.status == WorktreeEntryStatus::Untracked && !sidebar => {
-                vec![Span {
-                    base_style: None,
-                    text: "  ".into(),
-                    style: String::new(),
-                }]
-            }
             Self::Changed(entry) | Self::Recreated { staged: entry, .. } => {
                 let conflict = matches!(entry.status, WorktreeEntryStatus::Unmerged(_));
-                let (index, worktree) = match (sidebar, entry.status) {
-                    (true, WorktreeEntryStatus::Untracked) => (" ", "?"),
-                    (
-                        false,
-                        WorktreeEntryStatus::Tracked {
-                            index: Modified,
-                            worktree: Unmodified,
-                        },
-                    ) => ("✓", " "),
-                    (
-                        false,
-                        WorktreeEntryStatus::Tracked {
-                            index: Unmodified,
-                            worktree: Modified,
-                        },
-                    ) => (" ", " "),
+                let (index, worktree) = match entry.status {
+                    WorktreeEntryStatus::Untracked => (" ", "?"),
                     _ => self
                         .status_codes()
                         .expect("a worktree file has Git status codes"),
@@ -139,12 +115,7 @@ fn append_rows(
     }
 }
 
-pub(super) fn file_row(
-    file: &TreeFile<'_>,
-    matches: &FileMatches,
-    sidebar: bool,
-    counts: LineCountState,
-) -> DisplayRow {
+pub(super) fn file_row(file: &TreeFile<'_>, matches: &FileMatches, kind: TreeKind) -> DisplayRow {
     let path = file.path();
     let git_path = GitPath::new(path);
     let name = git_path.parent_and_name().1;
@@ -153,7 +124,7 @@ pub(super) fn file_row(
     let rename_end = text.len();
     text.push_str(name);
 
-    let mut prefix = file.status_prefix(sidebar);
+    let mut prefix = file.status_prefix();
     let mut start = 0;
     for span in &mut prefix {
         let end = start + span.text.chars().count();
@@ -167,10 +138,9 @@ pub(super) fn file_row(
         }
         start = end;
     }
-    let cells = if sidebar {
-        Vec::new()
-    } else {
-        line_count_cells(file, counts)
+    let cells = match kind {
+        TreeKind::Sidebar => Vec::new(),
+        TreeKind::Commit(counts) => line_count_cells(file, counts),
     };
     let basename_start = path.len() - name.len();
     let matches = matches
@@ -194,23 +164,19 @@ pub(super) fn file_row(
     }
 }
 
-pub(super) fn line_count_cells(file: &TreeFile<'_>, counts: LineCountState) -> Vec<DisplayCell> {
+fn line_count_cells(file: &TreeFile<'_>, counts: LineCountState) -> Vec<DisplayCell> {
     if let Some(stats) = file.line_stats() {
         return line_stats_cells(stats);
     }
-    let (count, text) = match counts {
-        LineCountState::Loading => (2, "  "),
-        LineCountState::Ready => (1, "uncounted"),
-        LineCountState::Failed => (1, "count failed"),
+    let text = match counts {
+        LineCountState::Ready => "uncounted",
+        LineCountState::Failed => "count failed",
     };
-    vec![
-        DisplayCell {
-            spans: vec![Span {
-                base_style: None,
-                text: text.into(),
-                style: "comment".into(),
-            }],
-        };
-        count
-    ]
+    vec![DisplayCell {
+        spans: vec![Span {
+            base_style: None,
+            text: text.into(),
+            style: "comment".into(),
+        }],
+    }]
 }

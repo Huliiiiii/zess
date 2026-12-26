@@ -12,7 +12,7 @@ fn totals_count_files_once_and_survive_tree_and_filter_changes() {
     fs::write(fixture.0.join("src/a.rs"), "new\nextra\n").unwrap();
     fs::write(fixture.0.join("src/b.rs"), "new\n").unwrap();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
     let source = session.client_state.focus;
     let expected =
@@ -21,20 +21,9 @@ fn totals_count_files_once_and_survive_tree_and_filter_changes() {
         session.client_state.views[&source].location.display.status,
         expected
     );
-    let revision = session.client_state.views[&source]
-        .location
-        .display
-        .rows_revision;
 
     session.input("j");
     settle(&mut session);
-    assert_eq!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows_revision,
-        revision
-    );
     assert_eq!(
         session.client_state.views[&source].location.display.status,
         expected
@@ -55,13 +44,6 @@ fn totals_count_files_once_and_survive_tree_and_filter_changes() {
     assert_eq!(
         session.client_state.views[&source].location.display.status,
         expected
-    );
-    assert_ne!(
-        session.client_state.views[&source]
-            .location
-            .display
-            .rows_revision,
-        revision
     );
 
     for key in ["/", "a", ".", "r", "s", "Enter"] {
@@ -89,7 +71,7 @@ fn totals_keep_known_counts_and_identify_files_without_line_statistics() {
     fs::write(fixture.0.join("new.txt"), "first\nsecond").unwrap();
     git(&fixture, &["add", "binary.dat"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
+    open_git_sidebar(&mut session);
     settle(&mut session);
 
     assert_eq!(
@@ -132,11 +114,7 @@ fn history_totals_follow_the_selected_commit_after_returning_from_a_preview() {
     git(&fixture, &["add", "."]);
     git(&fixture, &["commit", "--quiet", "-m", "second"]);
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    for key in ["C-w", "2"] {
-        session.input(key);
-    }
-    settle(&mut session);
+    open_history(&mut session);
     let source = session.client_state.focus;
     assert_eq!(
         session.client_state.views[&source].location.display.status,

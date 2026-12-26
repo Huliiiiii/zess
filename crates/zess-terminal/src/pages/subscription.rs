@@ -14,7 +14,6 @@ struct PendingSourceNavigation {
 pub(super) struct PageSubscription {
     pub(super) id: u64,
     pub(super) item_source_revision: Option<ItemSourceRevision>,
-    pub(super) patch_revision: Option<u64>,
     generation: u64,
     source_navigation: Option<PendingSourceNavigation>,
     pub(super) filter_pending: bool,
@@ -31,7 +30,6 @@ impl PageSubscription {
         Self {
             id,
             item_source_revision: None,
-            patch_revision: None,
             generation: 0,
             source_navigation: None,
             filter_pending: false,
@@ -59,7 +57,6 @@ impl PageSubscription {
         let (fullscreen, target) = match event {
             ResourceEvent::OpenSource { fullscreen, .. }
             | ResourceEvent::CommitSource { fullscreen, .. } => (*fullscreen, selected_item()),
-            ResourceEvent::OpenLiveDiff { .. } => (false, selected_item()),
             ResourceEvent::OpenGitComparison { .. } | ResourceEvent::OpenGitSymbol { .. } => {
                 (false, SourceNavigationTarget::ExplicitComparison)
             }
@@ -250,7 +247,6 @@ impl Pages {
         if page.has_document_outline() || matches!(page.rows, PageRows::LocalItems) {
             return;
         }
-        page.live_diff_request = None;
         page.forget_cached_projections(&mut self.transport.render_cache.borrow_mut());
         let subscription_id = allocate_id(&self.transport.subscription);
         if let Some(previous) = &page.subscription {
@@ -264,7 +260,7 @@ impl Pages {
         page.preview_focus = PreviewFocus::Automatic;
         page.identity = None;
         page.revalidate_file_rows();
-        page.preview_pending();
+        page.previews.pending();
         if let PageRows::WorkspaceSearch(search) = &mut page.rows {
             search.resubscribe();
         }
@@ -309,7 +305,7 @@ impl Pages {
         };
         let track_changes = matches!(page.rows, PageRows::Plugin(_) | PageRows::WorkspaceFiles(_))
             && !page.is_git()
-            && !matches!(page.cache_policy, PageCachePolicy::GitFiles(_))
+            && !matches!(page.cache_policy, PageCachePolicy::GitSidebar)
             && page.position.source.kind.as_str() != zess_plugin::OUTLINE;
         if !track_changes {
             self.release(false);

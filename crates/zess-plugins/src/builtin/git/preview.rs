@@ -1,15 +1,11 @@
 use anyhow::Result;
 use serde_json::json;
-use zess_git::{DiffSide, DiffSource, DiffTarget};
-use zess_plugin::{
-    HostRequest, Navigation, PluginInput, PluginOutput, PreviewContent, PreviewLayout, PreviewPane,
-};
+use zess_git::{DiffSource, DiffTarget};
+use zess_plugin::{HostRequest, Navigation, PluginInput, PluginOutput, PreviewContent};
 use zess_services::QueryRequest;
 use zess_ui::ColumnAlignment;
 
-use super::{
-    DiffRefresh, Event, GitOptions, GitView, LoadResult, Model, MutationState, Page, Services,
-};
+use super::{Event, GitOptions, GitView, LoadResult, Model, Page, Services};
 use crate::builtin::browser::PreviewQuery;
 
 impl PreviewQuery {
@@ -35,7 +31,6 @@ pub(super) struct PreviewUpdate<'a> {
     pub(super) model: &'a Model,
     pub(super) options: &'a GitOptions,
     pub(super) event: Event,
-    pub(super) epoch: u64,
 }
 
 impl PreviewUpdate<'_> {
@@ -54,7 +49,6 @@ impl PreviewUpdate<'_> {
             view,
             model,
             options,
-            ..
         } = self;
         let event = *event;
         let commit = model
@@ -101,148 +95,6 @@ impl PreviewUpdate<'_> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The staged and unstaged panes share their layout calculation and are published together once both sides are ready."
-    )]
-    fn changes(
-        &mut self,
-        primary: Option<&str>,
-        preview_event: Event,
-        refresh_diffs: bool,
-    ) -> Result<()> {
-        let Self {
-            services,
-            input,
-            output,
-            view,
-            event,
-            ..
-        } = self;
-        let event = *event;
-        let Some((item_id, item)) =
-            primary.and_then(|id| view.tree.item_path(id).map(|item| (id, item)))
-        else {
-            if matches!(view.diff_refresh, DiffRefresh::WaitingForStatus { .. }) {
-                for browser in &mut view.diffs {
-                    browser.defer(preview_event, input)?;
-                }
-                output.requests.push(HostRequest::PreviewPending);
-                return Ok(());
-            }
-            return self.empty();
-        };
-        let path = item.path();
-        view.browser.idle(services, event, input, output)?;
-        let sides = [
-            (DiffSide::Unstaged, "Unstaged"),
-            (DiffSide::Staged, "Staged"),
-        ]
-        .map(|(side, header)| (side, header, view.tree.file_targets(item_id, Some(side))));
-        let layout = PreviewLayout::Responsive { min_pane_width: 60 };
-        let mut panes = Vec::new();
-        for (browser, (side, header, files)) in view.diffs.iter_mut().zip(sides) {
-            if matches!(view.diff_refresh, DiffRefresh::WaitingForStatus { .. }) {
-                browser.defer(preview_event, input)?;
-                continue;
-            }
-            let visible = !files.is_empty();
-            let written_paths = match &output.git_worktree {
-                Some(zess_git::GitWorktreeUpdate::Delta(delta))
-                    if !delta.changed_comparisons.is_empty() =>
-                {
-                    Some(delta.changed_comparisons.as_slice())
-                }
-                _ => None,
-            };
-            let touched = written_paths.is_some_and(|paths| {
-                files.iter().any(|file| {
-                    paths.contains(&file.path)
-                        || file
-                            .original_path
-                            .as_ref()
-                            .is_some_and(|original| paths.contains(original))
-                })
-            });
-            let query = visible.then(|| PreviewQuery {
-                request: QueryRequest::DiffFiles {
-                    source: DiffSource::Changes { side },
-                    files,
-                    render: None,
-                },
-                path: path.into(),
-            });
-            if touched || (refresh_diffs && written_paths.is_none()) {
-                browser.invalidate(query.clone());
-            }
-            if let Some(pane) = browser.pane(
-                services,
-                preview_event,
-                input,
-                output,
-                query,
-                PreviewPane::View {
-                    id: side.as_str().into(),
-                    path: String::new(),
-                    header: header.into(),
-                    key_scope: Some("git-diff".into()),
-                    loading: false,
-                    content: PreviewContent::Diff {
-                        text: String::new(),
-                    },
-                },
-            )? && visible
-            {
-                panes.push(pane);
-            }
-        }
-        if !panes.is_empty() && panes.iter().all(|pane| !pane.loading()) {
-            let mut focus = false;
-            for browser in &mut view.diffs {
-                focus |= browser.take_focus_request();
-            }
-            if let DiffRefresh::LoadingDiffs {
-                epoch,
-                focus: requested_focus,
-            } = &mut view.diff_refresh
-            {
-                focus |= requested_focus.take().is_some();
-                view.diff_refresh = DiffRefresh::Current { epoch: *epoch };
-            }
-            output.requests.push(HostRequest::PreviewGroup {
-                panes,
-                layout,
-                focus,
-            });
-        } else if !panes.is_empty() {
-            let panes = panes
-                .into_iter()
-                .map(|pane| {
-                    let PreviewPane::View { id, header, .. } = pane else {
-                        unreachable!("Git diff browser produces view panes");
-                    };
-                    PreviewPane::Surface {
-                        id,
-                        path: path.into(),
-                        header,
-                        loading: true,
-                        content: PreviewContent::Diff {
-                            text: String::new(),
-                        },
-                    }
-                })
-                .collect();
-            output.requests.push(HostRequest::PreviewGroup {
-                panes,
-                layout,
-                focus: false,
-            });
-        } else {
-            output.requests.push(HostRequest::PreviewPending);
-        }
-        Ok(())
-    }
-
     fn commit_files(&mut self, primary: Option<&str>, preview_event: Event) -> Result<()> {
         let Self {
             services,
@@ -260,7 +112,7 @@ impl PreviewUpdate<'_> {
         let query = Some(PreviewQuery::commit_diff(
             &model.commit,
             item.path(),
-            view.tree.file_targets(id, None),
+            view.tree.file_targets(id),
         ));
         view.browser
             .update(services, preview_event, input, output, query)?;
@@ -278,16 +130,9 @@ impl PreviewUpdate<'_> {
             view,
             model,
             event,
-            epoch,
             ..
         } = self;
         let event = *event;
-        if matches!(view.diff_refresh, DiffRefresh::LoadingDiffs { .. }) {
-            view.diff_refresh = DiffRefresh::Current { epoch: *epoch };
-        }
-        for browser in &mut view.diffs {
-            browser.idle(services, event, input, output)?;
-        }
         if matches!(model.result, LoadResult::Failed(_)) {
             view.browser.idle(services, event, input, output)?;
         } else {
@@ -309,8 +154,6 @@ impl PreviewUpdate<'_> {
         command_primary: Option<&str>,
     ) -> Result<()> {
         let event = self.event;
-        let view = &mut *self.view;
-        let model = self.model;
         let primary = match event {
             Event::Open | Event::Preview | Event::ShowCommitDiff => {
                 command_primary.or(view_primary)
@@ -324,35 +167,9 @@ impl PreviewUpdate<'_> {
             Event::Open if page != Page::History => Event::Preview,
             _ => event,
         };
-        match &mut view.diff_refresh {
-            DiffRefresh::WaitingForStatus { focus, .. }
-            | DiffRefresh::LoadingDiffs { focus, .. } => {
-                if preview_event == Event::Preview {
-                    *focus = primary.map(str::to_owned);
-                }
-                if focus.as_deref() != primary || event == Event::ViewLeaving {
-                    *focus = None;
-                }
-            }
-            DiffRefresh::Current { .. } => {}
-        }
-        let refresh_diffs = matches!(view.diff_refresh, DiffRefresh::WaitingForStatus { .. })
-            && event != Event::ViewLeaving
-            && view.load.is_none()
-            && matches!(model.mutation, MutationState::Idle { .. })
-            && matches!(model.result, LoadResult::Ready | LoadResult::Partial);
-        if refresh_diffs {
-            let DiffRefresh::WaitingForStatus { epoch, focus } =
-                std::mem::take(&mut view.diff_refresh)
-            else {
-                unreachable!();
-            };
-            view.diff_refresh = DiffRefresh::LoadingDiffs { epoch, focus };
-        }
         match page {
             Page::Sidebar => unreachable!(),
             Page::History => self.history(preview_event, primary, view_primary, command_primary),
-            Page::Changes => self.changes(primary, preview_event, refresh_diffs),
             Page::CommitFiles => self.commit_files(primary, preview_event),
         }
     }

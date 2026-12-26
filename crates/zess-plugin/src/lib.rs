@@ -20,10 +20,10 @@ pub use registry::{BufferBackend, ModeRegistration, Registry, merge_options};
 
 mod buffer;
 pub use buffer::{
-    GitFilePage, ItemFilterDomain, ItemNavigation, ItemSelection, ItemSelectionSource,
-    ItemSourceRevision, OperationCompletion, OperationResult, OutlineSymbol, PageCachePolicy,
-    PluginContext, PluginInput, PluginOutput, QueryChanges, QueryWatch, ResourceArgument,
-    SelectionChange, SymbolSourceFingerprint, TextContext,
+    ItemFilterDomain, ItemNavigation, ItemSelection, ItemSelectionSource, ItemSourceRevision,
+    OperationCompletion, OperationResult, OutlineSymbol, PageCachePolicy, PluginContext,
+    PluginInput, PluginOutput, QueryChanges, QueryWatch, ResourceArgument, SelectionChange,
+    SymbolSourceFingerprint, TextContext,
 };
 
 mod multi_buffer;

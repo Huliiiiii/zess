@@ -1069,141 +1069,35 @@ fn refreshing_a_staged_comparison_restores_the_current_document_view() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "The stage receipt refers to the revision captured between two edits so the test can compare the staged content with the later live text."
-)]
-fn live_diff_stages_the_selected_document_version_before_later_edits() {
-    let (mut workbench, state) = browser();
-    let mut registry = Registry::<()>::default();
-    for (scope, mode, keys, name) in [
-        ("text", "normal", &["i"][..], "insert"),
-        ("text", "insert", &["Esc"][..], "escape"),
-        (
-            "git-diff-editor",
-            "normal",
-            &["space", "a"][..],
-            "diff.apply-selection",
-        ),
-    ] {
-        registry.register_action(
-            name,
-            name,
-            zess_plugin::CommandScope::Workspace,
-            CommandImplementation::Native,
-        );
-        registry.binding(scope, mode, keys, name);
+fn project_diff_stages_the_selected_document_version_before_later_edits() {
+    let (mut workbench, state, stage_base) = open_unstaged_project(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    show_project_file(&mut workbench, &state, &read, 7, "baseline\n", "working\n");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, "insert");
+    workbench.key("X", &state, 100).unwrap();
+    command(&mut workbench, &state, "escape");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while workbench.git_cursor_hunk(&state).is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        workbench.poll_git_comparison();
+        std::thread::yield_now();
     }
-    workbench.set_catalog(registry.binding_catalog());
-    let raw = concat!(
-        "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n",
-        "@@ -1 +1 @@\n-baseline\n+working\n",
-    );
-    publish_file(
-        &mut workbench,
-        &state,
-        git_diff(vec![file("note.txt", raw)]),
-        false,
-        "file:note.txt",
-    );
-    let requests = workbench.pages.take_requests();
-    let [
-        ClientMessage::Resource {
-            request:
-                ResourceRequest::Update {
-                    subscription_id,
-                    input,
-                    event: ResourceEvent::OpenLiveDiff { path, line },
-                },
-        },
-    ] = requests.as_slice()
-    else {
-        panic!("expected the selected worktree comparison to open");
-    };
-    assert_eq!((path.as_str(), *line), ("note.txt", 0));
-    let index: zess_git::IndexIdentity = serde_json::from_value(json!({
-        "index": "/repo/.git/index",
-        "path": "note.txt",
-        "entry": null,
-    }))
-    .unwrap();
-    workbench
-        .apply_resource(
-            ResourceUpdate {
-                cache: zess_protocol::resource::ResourceCacheUpdate::default(),
-                kind: zess_protocol::resource::ResourceUpdateKind::SourceNavigation,
-                document_scoped: false,
-                subscription_id: *subscription_id,
-                generation: input.generation,
-                metadata: None,
-                document: Some(PageDocument {
-                    buffer_id: 7,
-                    line: 0,
-                    fullscreen: false,
-                    live_diff: Some(zess_git::IndexSnapshot {
-                        index: index.clone(),
-                        text: "baseline\n".into(),
-                    }),
-                }),
-                patch_revision: None,
-                output: PluginOutput::default(),
-            },
-            &state,
-        )
-        .unwrap();
-    assert_eq!(
-        workbench.documents.requests(),
-        [DocumentRequest::Read { buffer_id: 7 }]
-    );
-    workbench
-        .apply_document(
-            DocumentEvent::Snapshot(DocumentSnapshot {
-                buffer_id: 7,
-                version: 18,
-                modified: false,
-                readonly: false,
-                language: None,
-                path: Some("/repo/note.txt".into()),
-                text: "working\n".into(),
-                history: zess_protocol::document::DocumentHistory::default(),
-            }),
-            &state,
-        )
-        .unwrap();
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    hit(&frame, "selected file");
-    assert!(hit(&frame, "baseline").0 < hit(&frame, "working").0);
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "baseline");
-    assert!(workbench.active_document(&state).is_none());
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "working");
-    assert_eq!(workbench.active_document(&state).unwrap().buffer_id, 7);
-    assert_eq!(workbench.pages.subscription(), Some(*subscription_id));
-    assert!(workbench.workspace_view(&state).page_document.is_none());
-    let layout = workbench.pages.identities().intern_scope("git-diff-layout");
-    assert!(workbench.key_context(&state).scopes.contains(&layout));
-    for key in ["i", "X", "Esc", "space", "a", "i", "Y"] {
-        assert!(workbench.key(key, &state, 100).unwrap().is_empty());
-    }
-    let requests = workbench.documents.requests();
-    let [
-        DocumentRequest::Edit {
-            buffer_id: 7,
-            sequence: 1,
-            changes,
-            ..
-        },
-    ] = requests.as_slice()
-    else {
-        panic!("expected the edit made before staging");
-    };
-    assert_eq!(changes[0].insert, "X");
+    command(&mut workbench, &state, "diff.apply-selection");
+    command(&mut workbench, &state, "insert");
+    workbench.key("Y", &state, 100).unwrap();
+
+    assert!(matches!(
+        workbench.documents.requests().as_slice(),
+        [DocumentRequest::Edit { buffer_id: 7, sequence: 1, changes, .. }] if changes[0].insert == "X"
+    ));
     for sequence in [1, 2] {
         workbench
             .apply_document(
                 DocumentEvent::Applied {
                     buffer_id: 7,
                     sequence,
-                    version: 18 + sequence,
+                    version: 1 + sequence,
                     modified: true,
                 },
                 &state,
@@ -1220,39 +1114,42 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
             ));
         }
     }
-    assert!(matches!(
-        workbench.documents.requests().as_slice(),
-        [DocumentRequest::Stage { buffer_id: 7, sequence: 3, version: 20, request }]
-            if request.index == index && request.lines == std::slice::from_ref(&(0..=0))
-    ));
+    let requests = workbench.documents.requests();
+    let [
+        DocumentRequest::Stage {
+            buffer_id: 7,
+            sequence: 3,
+            version: 3,
+            request,
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("the stage request should follow the first edit and its history update");
+    };
+    assert_eq!(
+        request.index,
+        index_snapshot("note.txt", &"a".repeat(40), "").index
+    );
+    assert_eq!(request.lines, std::slice::from_ref(&(0..=0)));
     assert!(workbench.documents.requests().is_empty());
     assert!(workbench.documents.text(7).unwrap().text().contains('Y'));
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while workbench
-        .pages
-        .live_editor()
-        .unwrap()
-        .optimistic_index()
-        .is_none()
-    {
+    let prediction = loop {
+        if let Some(prediction) = workbench.documents.optimistic_index(7) {
+            break prediction;
+        }
         assert!(std::time::Instant::now() < deadline);
         workbench.poll_syntax();
         std::thread::yield_now();
-    }
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert!(hit(&frame, "Xworking").0 < hit(&frame, "Y").0);
-    let stage_base = git_worktree_snapshot(&state, &["note.txt"], &[], &["note.txt"]);
-    assert!(
-        workbench
-            .pages
-            .publish_git_worktree(stage_base.clone())
-            .is_some()
-    );
+    };
+    assert_eq!(prediction.text.as_str(), "Xworking\n");
+
     let receipt = DocumentEvent::Staged {
         buffer_id: 7,
         sequence: 3,
-        version: 20,
-        index,
+        version: 3,
+        index: request.index.clone(),
         text: "Xworking\n".into(),
         git_worktree: Ok(git_stage_update(
             git_worktree_snapshot(&state, &["note.txt"], &["note.txt"], &[]),
@@ -1268,111 +1165,10 @@ fn live_diff_stages_the_selected_document_version_before_later_edits() {
     );
     assert!(matches!(
         workbench.documents.requests().as_slice(),
-        [DocumentRequest::Edit { buffer_id: 7, sequence: 4, base_version: 20, changes, .. }]
+        [DocumentRequest::Edit { buffer_id: 7, sequence: 4, base_version: 3, changes, .. }]
             if changes[0].insert == "Y"
     ));
     assert_eq!(workbench.documents.modified(7), Some(true));
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert!(hit(&frame, "Xworking").0 < hit(&frame, "Y").0);
-    hit(&frame, "Working Tree [+]");
-}
-
-#[test]
-fn selecting_a_native_preview_line_stages_only_that_patch_row() {
-    let (mut workbench, state) = browser();
-    text_bindings(&mut workbench);
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![file("note.txt", REPLACEMENT)]),
-        true,
-    );
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    mouse(
-        &mut workbench,
-        &state,
-        &frame,
-        MouseKind::Press,
-        "second addition",
-    );
-    command(&mut workbench, &state, "diff.toggle-selection");
-    let effects = command(&mut workbench, &state, "diff.apply-selection");
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::Command(CommandAction::ApplyPagePatch { request, .. })]
-            if request.rows == [PatchRow(8)..=PatchRow(8)]
-    ));
-}
-
-#[test]
-fn staging_at_the_preview_cursor_requires_a_change_and_includes_its_whole_hunk() {
-    let (mut workbench, state) = browser();
-    text_bindings(&mut workbench);
-    publish(
-        &mut workbench,
-        &state,
-        git_diff(vec![file("note.txt", REPLACEMENT)]),
-        true,
-    );
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    mouse(&mut workbench, &state, &frame, MouseKind::Press, "context");
-    assert_eq!(workbench.pages.preview_patch_scope(), None);
-    for key in ["j", "space", "g"] {
-        workbench.key(key, &state, 100).unwrap();
-    }
-    let effects = workbench.key("a", &state, 100).unwrap();
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::Command(CommandAction::ApplyPagePatch { request, .. })]
-            if request.rows == [PatchRow(6)..=PatchRow(9)]
-    ));
-}
-
-#[test]
-fn unstaging_a_preview_selection_moves_to_the_previous_hunk_after_success() {
-    let (mut workbench, state) = browser();
-    text_bindings(&mut workbench);
-    let raw = concat!(
-        "diff --git a/note.txt b/note.txt\n",
-        "--- a/note.txt\n+++ b/note.txt\n",
-        "@@ -1 +1,4 @@\n+one\n context\n+two\n+three\n",
-    );
-    publish(
-        &mut workbench,
-        &state,
-        PreviewContent::GitDiff {
-            diff: GitDiff {
-                commit_parent: None,
-                source: DiffSource::Changes {
-                    side: DiffSide::Staged,
-                },
-                files: vec![file("note.txt", raw)],
-            },
-        },
-        true,
-    );
-    for key in ["j", "j", "v", "k", "space", "g"] {
-        workbench.key(key, &state, 100).unwrap();
-    }
-    let effects = workbench.key("u", &state, 100).unwrap();
-    let [
-        Effect::Command(CommandAction::ApplyPagePatch {
-            subscription_id,
-            request,
-        }),
-    ] = effects.as_slice()
-    else {
-        panic!("expected the selected staged lines to be unstaged");
-    };
-    assert_eq!(request.side, DiffSide::Staged);
-    assert_eq!(request.rows, [PatchRow(5)..=PatchRow(6)]);
-    assert_eq!(workbench.pages.mode(), Some(zess_plugin::ModeId::SELECT));
-    workbench.advance_git_patch(*subscription_id, request.side);
-    assert_eq!(workbench.pages.mode(), Some(zess_plugin::ModeId::NORMAL));
-    let frame = workbench.render(&state, 100, 18).unwrap();
-    assert_eq!(selected(&frame), ["one"]);
-    let (x, y) = hit(&frame, "one");
-    assert_eq!(span_at(&frame, x + 1, y).style, "diff.added.staged");
 }
 
 #[test]

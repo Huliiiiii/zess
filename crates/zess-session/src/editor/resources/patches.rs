@@ -1,15 +1,13 @@
 use std::collections::HashMap;
 
 use super::*;
-use zess_git::{DiffSide, DiffSource, DiffTarget, PatchRequest};
+use zess_git::{DiffSide, DiffTarget, PatchRequest};
 use zess_protocol::resource::{PagePatch, ProjectChange};
 
 #[derive(Default)]
 pub(super) struct PublishedPatches {
-    files: Vec<(DiffSide, DiffTarget, String)>,
     staged: HashMap<DiffTarget, (u64, String)>,
     revision: u64,
-    ready: bool,
 }
 
 impl PublishedPatches {
@@ -22,59 +20,6 @@ impl PublishedPatches {
         self.revision += 1;
         self.staged.insert(target, (self.revision, raw));
         self.revision
-    }
-
-    pub(super) fn update(&mut self, requests: &[HostRequest]) -> Option<u64> {
-        for request in requests.iter().rev() {
-            match request {
-                HostRequest::PreviewGroup { panes, .. } => return self.publish(panes),
-                HostRequest::Preview { .. } | HostRequest::PreviewPending => {
-                    self.ready = false;
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    fn publish(&mut self, panes: &[PreviewPane]) -> Option<u64> {
-        if panes.iter().any(PreviewPane::loading) {
-            self.ready = false;
-            return None;
-        }
-        let files = panes
-            .iter()
-            .filter_map(|pane| {
-                let PreviewPane::View {
-                    content: PreviewContent::GitDiff { diff },
-                    ..
-                } = pane
-                else {
-                    return None;
-                };
-                let DiffSource::Changes { side } = diff.source else {
-                    return None;
-                };
-                Some(
-                    diff.files
-                        .iter()
-                        .map(move |file| (side, &file.target, &file.raw)),
-                )
-            })
-            .flatten();
-        if !files.clone().eq(self
-            .files
-            .iter()
-            .map(|(side, target, raw)| (*side, target, raw)))
-        {
-            self.files = files
-                .map(|(side, target, raw)| (side, target.clone(), raw.clone()))
-                .collect();
-            self.revision += 1;
-        }
-        self.ready = !self.files.is_empty();
-        self.ready.then_some(self.revision)
     }
 
     fn resolve_project_change(&self, change: &ProjectChange) -> Result<zess_git::ProjectEdit> {
@@ -107,20 +52,13 @@ impl PublishedPatches {
 
     fn resolve(&self, selection: &PagePatch) -> Result<PatchRequest> {
         let target = &selection.target;
-        let raw = if selection.side == DiffSide::Staged && !self.staged.is_empty() {
-            self.staged
-                .get(target)
-                .filter(|(revision, _)| *revision == selection.revision)
-                .map(|(_, raw)| raw)
-        } else if self.ready && self.revision == selection.revision {
-            self.files
-                .iter()
-                .find(|(side, file, _)| *side == selection.side && file == target)
-                .map(|(_, _, raw)| raw)
-        } else {
-            None
-        }
-        .context("Git preview changed; select the changes again")?;
+        let (_, raw) = self
+            .staged
+            .get(target)
+            .filter(|(revision, _)| {
+                selection.side == DiffSide::Staged && *revision == selection.revision
+            })
+            .context("Git preview changed; select the changes again")?;
         Ok(PatchRequest {
             side: selection.side,
             path: target.path.clone(),

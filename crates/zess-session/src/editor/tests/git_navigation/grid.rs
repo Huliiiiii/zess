@@ -6,8 +6,7 @@ use super::*;
 fn diff_selection_survives_changes_in_focus() {
     let (fixture, _) = repository();
     let mut session = fixture.session(&[]);
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
     let preview = session.preview_target(source).unwrap();
     let selection = session.client_state.views[&preview]
@@ -62,18 +61,19 @@ fn counted_files() -> Fixture {
 #[test]
 fn reloading_alignment_updates_the_tree_without_rebuilding_rows() {
     let fixture = counted_files();
+    git(&fixture, &["add", "."]);
+    git(&fixture, &["commit", "--quiet", "-m", "replace lines"]);
     let config = fixture.0.join(".git/grid-config.w");
     fs::write(&config, "").unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
     for key in ["g", "g"] {
         session.input(key);
     }
     settle(&mut session);
     assert_eq!(selected_row(&session, source).text, "▾ dir");
-    let target = session.preview_target(source).unwrap();
+    let preview = session.preview_target(source).unwrap();
     let revision = session.client_state.views[&source]
         .location
         .display
@@ -86,7 +86,7 @@ fn reloading_alignment_updates_the_tree_without_rebuilding_rows() {
     ] {
         fs::write(
             &config,
-            format!("configure\n  git\n    stats-alignment \"{alignment}\"\n"),
+            format!("configure\n  git-commit-files\n    stats-alignment \"{alignment}\"\n"),
         )
         .unwrap();
         session.command("config-reload").unwrap();
@@ -97,7 +97,7 @@ fn reloading_alignment_updates_the_tree_without_rebuilding_rows() {
                 .rows_revision,
             revision
         );
-        assert_eq!(session.preview_target(source), Some(target));
+        assert_eq!(session.preview_target(source), Some(preview));
         assert_eq!(
             view_snapshot(&mut session, source).column_alignment,
             expected
@@ -110,14 +110,14 @@ fn reloading_alignment_updates_the_tree_without_rebuilding_rows() {
 fn invalid_alignment_keeps_the_builtin_configuration_at_startup() {
     let fixture = counted_files();
     let config = fixture.0.join(".git/grid-config.w");
-    fs::write(&config, "configure\n  git\n    stats-alignment #f\n").unwrap();
+    fs::write(
+        &config,
+        "configure\n  git-commit-files\n    stats-alignment #f\n",
+    )
+    .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    assert_eq!(
-        session.client_state.status.to_string(),
-        "reload failed: view options for git: stats-alignment must be \"none\", \"consecutive\", or \"all\""
-    );
-    session.command("git").unwrap();
-    settle(&mut session);
+    assert_eq!(session.generation, 0);
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
     assert_eq!(
         view_snapshot(&mut session, source).column_alignment,
@@ -131,12 +131,11 @@ fn invalid_reload_preserves_the_open_views_and_their_alignment() {
     let config = fixture.0.join(".git/grid-config.w");
     fs::write(
         &config,
-        "configure\n  git\n    stats-alignment \"consecutive\"\n",
+        "configure\n  git-commit-files\n    stats-alignment \"consecutive\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
-    session.command("git").unwrap();
-    settle(&mut session);
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
     session.command("vsplit").unwrap();
     let split = session.client_state.focus;
@@ -148,27 +147,26 @@ fn invalid_reload_preserves_the_open_views_and_their_alignment() {
             },
         )
         .unwrap();
-    session.command("git.refresh").unwrap();
+    session.command("git.commit-files.refresh").unwrap();
     settle(&mut session);
     let selection = session.client_state.views[&split]
         .location
         .selection
         .clone();
-    let preview = session.preview_target(split).unwrap();
 
-    fs::write(config, "configure\n  git\n    stats-alignment #f\n").unwrap();
-    let error = session.command("config-reload").unwrap_err();
-    let error = format!("{error:#}");
-    assert!(error.contains("reload failed: view options for git"));
-    assert!(error.contains("stats-alignment must be"));
+    fs::write(
+        config,
+        "configure\n  git-commit-files\n    stats-alignment #f\n",
+    )
+    .unwrap();
+    assert!(session.command("config-reload").is_err());
     assert_eq!(session.client_state.focus, split);
-    assert_eq!(session.preview_target(split), Some(preview));
     assert_eq!(
         session.client_state.views[&split].location.selection,
         selection
     );
 
-    session.command("git.refresh").unwrap();
+    session.command("git.commit-files.refresh").unwrap();
     settle(&mut session);
     assert_eq!(
         session.client_state.views[&source]
@@ -194,15 +192,11 @@ fn commit_files_use_their_own_alignment() {
     let config = fixture.0.join(".git/grid-config.w");
     fs::write(
         &config,
-        "configure\n  git\n    stats-alignment \"none\"\n  git-commit-files\n    stats-alignment \"consecutive\"\n",
+        "configure\n  git-history\n    stats-alignment \"none\"\n  git-commit-files\n    stats-alignment \"consecutive\"\n",
     )
     .unwrap();
     let mut session = Session::new(fixture.0.clone(), &[], Some(config.clone())).unwrap();
-    session.command("git").unwrap();
-    for key in ["C-w", "2", "Enter"] {
-        session.input(key);
-        settle(&mut session);
-    }
+    open_commit_files(&mut session);
     let source = session.client_state.focus;
     assert_eq!(
         view_snapshot(&mut session, source).column_alignment,
@@ -223,29 +217,6 @@ fn commit_files_use_their_own_alignment() {
         view_snapshot(&mut session, source).column_alignment,
         ColumnAlignment::None
     );
-}
-
-#[test]
-fn unaligned_counts_are_republished_after_file_changes() {
-    let fixture = counted_files();
-    let config = fixture.0.join(".git/grid-config.w");
-    fs::write(&config, "configure\n  git\n    stats-alignment \"none\"\n").unwrap();
-    let mut session = Session::new(fixture.0.clone(), &[], Some(config)).unwrap();
-    session.command("git").unwrap();
-    settle(&mut session);
-    let source = session.client_state.focus;
-    let before = view_snapshot(&mut session, source);
-    fs::write(fixture.0.join("dir/beta/d.txt"), "new\n".repeat(1000)).unwrap();
-    session.command("git.refresh").unwrap();
-    settle(&mut session);
-    let after = view_snapshot(&mut session, source);
-    assert_eq!(after.column_alignment, ColumnAlignment::None);
-    assert_ne!(after.version, before.version);
-    let row = item_rows(&after.content)
-        .iter()
-        .find(|row| row.id == "file:dir/beta/d.txt")
-        .unwrap();
-    assert!(row.cells.iter().flatten().any(|span| span.text == "+1000"));
 }
 
 #[test]

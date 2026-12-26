@@ -109,9 +109,6 @@ enum Event {
     Discard,
     Ignore,
     Exclude,
-    Page,
-    PageChanges,
-    PageHistory,
     NextPage,
     PreviousPage,
     Back,
@@ -160,9 +157,6 @@ impl Event {
             "discard" => Self::Discard,
             "ignore" => Self::Ignore,
             "exclude" => Self::Exclude,
-            "page" => Self::Page,
-            "page-changes" => Self::PageChanges,
-            "page-history" => Self::PageHistory,
             "next-page" => Self::NextPage,
             "previous-page" => Self::PreviousPage,
             "back" => Self::Back,
@@ -173,7 +167,6 @@ impl Event {
 
 pub struct BuiltinPlugins {
     files: BufferPluginHandle,
-    changes: BufferPluginHandle,
     git_sidebar: BufferPluginHandle,
     git_gutter: BufferPluginHandle,
     history: BufferPluginHandle,
@@ -185,10 +178,6 @@ impl BuiltinPlugins {
     pub fn new(services: Services) -> Self {
         Self {
             files: Rc::new(RefCell::new(files::Files::new(services.clone()))),
-            changes: Rc::new(RefCell::new(git::Git::new(
-                services.clone(),
-                git::Page::Changes,
-            ))),
             git_sidebar: Rc::new(RefCell::new(git::Git::new(
                 services.clone(),
                 git::Page::Sidebar,
@@ -235,7 +224,6 @@ impl BuiltinPlugins {
             .collect(),
         );
         for kind in [
-            "git",
             "git-history",
             "git-commit-files",
             "diff",
@@ -245,11 +233,11 @@ impl BuiltinPlugins {
             let mut defaults = [("header-style".into(), serde_json::json!(""))]
                 .into_iter()
                 .collect::<serde_json::Map<_, _>>();
-            if matches!(kind, "git" | "git-commit-files") {
-                defaults.insert("stats-alignment".into(), serde_json::json!("all"));
+            if matches!(kind, "git-history" | "git-commit-files") {
                 defaults.insert("default-yank-register".into(), serde_json::json!("+"));
             }
             if kind == "git-commit-files" {
+                defaults.insert("stats-alignment".into(), serde_json::json!("all"));
                 let command = browser::register_buffer_command(
                     registry,
                     kind,
@@ -263,7 +251,6 @@ impl BuiltinPlugins {
         for (scope, label) in [
             ("files", "Files"),
             ("files.find", "Find files"),
-            ("git", "Git changes"),
             ("git-sidebar", "Git sidebar"),
             ("git-history", "Git history"),
             ("git-commit-files", "Git commit files"),
@@ -279,16 +266,18 @@ impl BuiltinPlugins {
         }
         for (kind, backend) in [
             ("files", &self.files),
-            ("git", &self.changes),
             ("git-sidebar", &self.git_sidebar),
             ("git-history", &self.history),
             ("git-commit-files", &self.commit_files),
         ] {
             registry.buffer(kind, backend.clone());
             registry.mode_id(kind, ModeId::FILTER);
-            browser::register(registry, kind);
+            browser::bind_event(registry, kind, "refresh", "Refresh browser", &["R"]);
         }
-        for kind in ["files", "git"] {
+        for kind in ["files", "git-history", "git-commit-files"] {
+            browser::register_preview(registry, kind);
+        }
+        for kind in ["files", "git-sidebar"] {
             browser::register_file_actions(registry, kind, "Open source file", "Edit file");
         }
         browser::register_file_actions(
@@ -324,6 +313,12 @@ impl BuiltinPlugins {
         ] {
             browser::bind_event(registry, "git-sidebar", event, description, &[key]);
         }
+        for (event, description, key) in [
+            ("ignore", "Ignore in .gitignore", "g"),
+            ("exclude", "Ignore in info/exclude", "l"),
+        ] {
+            browser::bind_event(registry, "git-sidebar", event, description, &["i", key]);
+        }
         for (event, description, scope) in [
             (
                 "stage",
@@ -344,10 +339,13 @@ impl BuiltinPlugins {
         }
         registry.view_defaults(
             "git-sidebar",
-            [(
-                "double-click-command".into(),
-                serde_json::json!("git.sidebar.open"),
-            )]
+            [
+                (
+                    "double-click-command".into(),
+                    serde_json::json!("git.sidebar.open"),
+                ),
+                ("default-yank-register".into(), serde_json::json!("+")),
+            ]
             .into_iter()
             .collect(),
         );
@@ -514,49 +512,11 @@ impl BuiltinPlugins {
 
     fn register_git_pages(registry: &mut dyn PluginRegistrar) {
         for (source, description) in [
-            (git::Page::Changes, "Read diff"),
             (git::Page::History, "Browse commit files"),
             (git::Page::CommitFiles, "Read historical diff"),
         ] {
             let kind = source.kind();
-            for (direction, key) in [("previous", "["), ("next", "]")] {
-                let action = format!("page-{direction}");
-                let command = format!("{}.{action}", command_namespace(kind));
-                registry.command(
-                    &command,
-                    "Switch Git page",
-                    CommandScope::buffer(kind),
-                    source.tab_request(source.other_tab()),
-                );
-                for mode in ["normal", "select"] {
-                    registry.binding(kind, mode, &["C-w", key], &command);
-                }
-            }
-            for (page, key, description) in [
-                (git::Page::Changes, "1", "Browse changes"),
-                (git::Page::History, "2", "Browse history"),
-            ] {
-                let command = source.tab_command(page);
-                registry.command(
-                    &command,
-                    description,
-                    CommandScope::buffer(kind),
-                    source.tab_request(page),
-                );
-                for mode in ["normal", "select"] {
-                    registry.binding(kind, mode, &["C-w", key], &command);
-                }
-            }
             browser::bind_event(registry, kind, "open", description, &["Enter"]);
-        }
-        for (event, description, keys) in [
-            ("stage", "Stage changes", &["s"][..]),
-            ("unstage", "Unstage changes", &["u"][..]),
-            ("discard", "Discard changes", &["d"][..]),
-            ("ignore", "Ignore in .gitignore", &["i", "g"][..]),
-            ("exclude", "Ignore in info/exclude", &["i", "l"][..]),
-        ] {
-            browser::bind_event(registry, "git", event, description, keys);
         }
         for (event, description, key) in [
             ("show-commit-diff", "Show all changes in this commit", "d"),
@@ -577,21 +537,11 @@ impl BuiltinPlugins {
             "Return to commits",
         );
         registry.binding("git-commit-files", "normal", &["Esc"], &back);
-        for kind in ["git", "git-commit-files"] {
-            browser::bind_event(
-                registry,
-                kind,
-                "left",
-                "Collapse or go to parent directory",
-                &["h"],
-            );
-            browser::bind_event(
-                registry,
-                kind,
-                "right",
-                "Expand or go to child directory",
-                &["l"],
-            );
+        for (event, description, key) in [
+            ("left", "Collapse or go to parent directory", "h"),
+            ("right", "Expand or go to child directory", "l"),
+        ] {
+            browser::bind_event(registry, "git-commit-files", event, description, &[key]);
         }
     }
 
@@ -652,13 +602,12 @@ impl BuiltinPlugins {
                     "git-project-diff",
                     "git-hunk-unstaged",
                     "git-hunk-deleted-file",
-                    "git-preview-unstaged",
                 ][..],
             ),
             (
                 "git.diff.unstage-hunk",
                 "Unstage hunk",
-                &["git-project-diff", "git-hunk-staged", "git-preview-staged"],
+                &["git-project-diff", "git-hunk-staged"],
             ),
             (
                 "git.diff.restore-hunk",
@@ -722,16 +671,6 @@ impl BuiltinPlugins {
                 "git-selection-staged",
                 "Selected staged changes",
                 &[("u", "diff.apply-selection")],
-            ),
-            (
-                "git-preview-unstaged",
-                "Unstaged preview hunk",
-                &[("a", "git.diff.stage-hunk")],
-            ),
-            (
-                "git-preview-staged",
-                "Staged preview hunk",
-                &[("u", "git.diff.unstage-hunk")],
             ),
             (
                 "git-hunk-unstaged",

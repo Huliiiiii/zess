@@ -222,8 +222,7 @@ impl ClientScreen {
         };
         if let Some(focused) = observed_focus {
             ui.dirty |= session.workbench.set_terminal_focused(focused);
-            self.focus
-                .observe(focused, &mut session.workbench, connection)?;
+            self.focus.observe(focused, connection)?;
         }
         if matches!(event, Event::FocusGained | Event::FocusLost) {
             return Ok(InputOutcome::Continue);
@@ -432,12 +431,7 @@ impl TerminalFocus {
         })
     }
 
-    fn observe(
-        &mut self,
-        focused: bool,
-        workbench: &mut workbench::Workbench,
-        connection: &mut ClientConnection,
-    ) -> Result<()> {
+    fn observe(&mut self, focused: bool, connection: &mut ClientConnection) -> Result<()> {
         let Self::Remote {
             generation,
             focused: previous,
@@ -450,9 +444,6 @@ impl TerminalFocus {
         }
         *generation += 1;
         *previous = focused;
-        if !focused {
-            workbench.invalidate_page_patch_revisions();
-        }
         if let Some(active) = connection.attached_mut()
             && let Some(message) = self.message()
         {
@@ -466,21 +457,13 @@ impl TerminalFocus {
             ServerMessage::ResourceForFocusGeneration {
                 focus_generation,
                 replaceable,
-                mut update,
+                update,
             } => {
                 let current = matches!(self, Self::Remote { generation, focused: true }
                     if *generation == focus_generation);
-                if !current {
-                    if replaceable {
-                        return None;
-                    }
-                    update.patch_revision = None;
+                if !current && replaceable {
+                    return None;
                 }
-                Some(ServerMessage::Resource { update })
-            }
-            ServerMessage::Resource { mut update } if matches!(self, Self::Remote { generation, .. } if *generation != 0) =>
-            {
-                update.patch_revision = None;
                 Some(ServerMessage::Resource { update })
             }
             message => Some(message),
