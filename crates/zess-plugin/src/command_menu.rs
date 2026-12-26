@@ -304,7 +304,7 @@ pub fn render_key_hints(
     if entries.is_empty() || rows.len() < 3 || width < 8 {
         return false;
     }
-    let count = entries.len().min(rows.len() - 2).min(12);
+    let count = entries.len().min(rows.len() - 2);
     let key_width = entries
         .iter()
         .map(|(key, _)| UnicodeWidthStr::width(key.as_ref()))
