@@ -301,7 +301,7 @@ impl TextBuffer {
         indicator: &str,
     ) -> RenderResult {
         let tab_width = self.tab_width();
-        let view = &self.views[&id];
+        let view = self.views.get_mut(&id).unwrap();
         let slice = self.rope.slice(..);
         let indicator_width = wrap_indicator_width(indicator, width);
         let source_lines: Vec<_> = ranges
@@ -340,11 +340,13 @@ impl TextBuffer {
         let jump_labels = view.jump_labels(slice);
         let mut rows = Vec::new();
         let mut hit_positions = Vec::new();
+        view.highlights.begin_frame(self.language.as_ref());
         // Keep syntax queries within each visible run, skipping folded text.
         for run in ranges.chunk_by(|a, b| a.end == b.start) {
             let (painted, hits) = paint_text(
                 &self.rope,
                 &mut self.language,
+                Some(&mut view.highlights),
                 self.readonly,
                 tab_width,
                 TextPaint {

@@ -10,8 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use helix_core::{
-    ChangeSet, Language, Rope, RopeSlice, Selection, indent::IndentStyle, movement::Direction,
-    syntax::Syntax,
+    ChangeSet, Language, Operation, Rope, RopeSlice, Selection, indent::IndentStyle,
+    movement::Direction, syntax::Syntax,
 };
 use zess_error::SharedError;
 use zess_plugin::OutlineSymbol;
@@ -161,6 +161,80 @@ fn parser() -> Result<&'static SyncSender<ParseRequest>, SharedError> {
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+/// Ordered byte ranges and scope IDs for the last frame with a ready syntax tree.
+/// These are only used for painting, never for syntax-dependent commands.
+#[derive(Clone, Default)]
+pub(super) struct VisibleHighlights {
+    spans: Vec<(Range<usize>, usize)>,
+}
+
+impl VisibleHighlights {
+    pub(super) fn clear(&mut self) {
+        self.spans.clear();
+    }
+
+    pub(super) fn begin_frame(&mut self, language: Option<&LanguageAttachment>) {
+        if language.is_none_or(LanguageAttachment::finished) {
+            self.clear();
+        }
+    }
+
+    pub(super) fn overlapping(&self, bytes: Range<usize>) -> &[(Range<usize>, usize)] {
+        overlapping_spans(&self.spans, bytes)
+    }
+
+    pub(super) fn record(&mut self, highlights: &[(Range<usize>, usize)], bytes: Range<usize>) {
+        for (span, scope) in overlapping_spans(highlights, bytes.clone()) {
+            let start = span.start.max(bytes.start);
+            let end = span.end.min(bytes.end);
+            self.spans.push((start..end, *scope));
+        }
+    }
+
+    pub(super) fn map(&mut self, old: &Rope, changes: &ChangeSet) {
+        if self.spans.is_empty() {
+            return;
+        }
+
+        let mut mapped = Vec::with_capacity(self.spans.len());
+        let mut old_char = 0;
+        let mut old_byte = 0;
+        let mut new_byte = 0;
+        for operation in changes.changes() {
+            match operation {
+                Operation::Retain(count) => {
+                    old_char += count;
+                    let end = old.char_to_byte(old_char);
+                    // Splitting at retain boundaries leaves inserted bytes unstyled.
+                    for (span, scope) in self.overlapping(old_byte..end) {
+                        let from = span.start.max(old_byte) - old_byte;
+                        let to = span.end.min(end) - old_byte;
+                        mapped.push((new_byte + from..new_byte + to, *scope));
+                    }
+                    new_byte += end - old_byte;
+                    old_byte = end;
+                }
+                Operation::Delete(count) => {
+                    old_char += count;
+                    old_byte = old.char_to_byte(old_char);
+                }
+                Operation::Insert(text) => new_byte += text.len(),
+            }
+        }
+        self.spans = mapped;
+    }
+}
+
+fn overlapping_spans(
+    spans: &[(Range<usize>, usize)],
+    bytes: Range<usize>,
+) -> &[(Range<usize>, usize)] {
+    let first = spans.partition_point(|(span, _)| span.end <= bytes.start);
+    let spans = &spans[first..];
+    let count = spans.partition_point(|(span, _)| span.start < bytes.end);
+    &spans[..count]
 }
 
 pub(crate) struct LanguageAttachment {

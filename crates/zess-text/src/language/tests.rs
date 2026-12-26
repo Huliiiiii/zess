@@ -214,12 +214,115 @@ fn rendering_and_editing_continue_while_syntax_catches_up() {
     assert_eq!(wait_for_request(&mut buffer), "\nfn example() {} // ink");
     let frame = buffer.render(1, 40, 2, false);
     assert_eq!(rendered_text(&frame), "\nfn example() {} // ink");
+    assert_eq!(styled_text(&frame, "keyword.function"), "fn");
     assert_eq!(styled_text(&frame, "comment.line"), "");
 
     resume.send(()).unwrap();
     wait_for_highlight_refresh(&mut buffer);
     let frame = buffer.render(1, 40, 2, false);
     assert_eq!(styled_text(&frame, "comment.line"), "// ink");
+}
+
+#[test]
+fn line_deletion_undo_and_redo_preserve_highlights_on_the_following_line() {
+    let original = "// 甲\n  fn example() {}";
+    let mut buffer = TextBuffer::new_with_path(original, Path::new("example.rs"));
+    wait_for_highlight_refresh(&mut buffer);
+    buffer.render_at(1, 40, 2, 0, false);
+    buffer.execute_command(1, "select-lines").unwrap();
+    for (command, expected) in [
+        ("delete", "  fn example() {}"),
+        ("undo", original),
+        ("redo", "  fn example() {}"),
+    ] {
+        buffer.execute_command(1, command).unwrap();
+        let frame = buffer.render_at(1, 40, 2, 0, false);
+        assert_eq!(rendered_text(&frame), expected);
+        assert_eq!(styled_text(&frame, "keyword.function"), "fn");
+    }
+
+    buffer.set_language(Some("python")).unwrap();
+    let frame = buffer.render_at(1, 40, 2, 0, false);
+    assert_eq!(styled_text(&frame, "keyword.function"), "");
+}
+
+#[test]
+fn pending_highlights_stop_at_the_previous_horizontal_viewport() {
+    use zess_protocol::document::DocumentChange;
+
+    for (text, offset, expected) in [("//  fn main() {}", 0, "  "), ("//甲乙丙丁", 4, "乙")] {
+        let mut buffer = TextBuffer::new_with_path(text, Path::new("example.rs"));
+        wait_for_highlight_refresh(&mut buffer);
+        buffer.scroll_view(1, offset, 0);
+        buffer.render_at(1, 4, 1, 0, false);
+
+        buffer
+            .apply_document_changes(
+                &[DocumentChange {
+                    start: 0,
+                    end: 2,
+                    insert: String::new(),
+                }],
+                None,
+                None,
+            )
+            .unwrap();
+        buffer.scroll_view(1, -offset, 0);
+        let lines = std::iter::once(0..1).collect();
+        let frame = buffer.render_projected(1, 4, lines, false, Some(&[]));
+        assert_eq!(styled_text(&frame, "comment.line"), expected);
+    }
+}
+
+#[test]
+fn projected_highlights_follow_retained_text_until_reparsed() {
+    use zess_protocol::document::DocumentChange;
+
+    let mut buffer = TextBuffer::new_with_path("// 甲乙\nhidden\n// 末", Path::new("example.rs"));
+    wait_for_highlight_refresh(&mut buffer);
+    let render = |buffer: &mut TextBuffer| {
+        let rope = buffer.rope();
+        let rows = vec![
+            0..3,
+            3..rope.line_to_char(1),
+            rope.line_to_char(2)..rope.len_chars(),
+        ];
+        let wrapped = buffer.render_wrapped_projected(2, 8, rows, false, Some(&[]), "");
+        let plain = buffer.render_projected(1, 40, vec![0..1, 2..3], false, Some(&[]));
+        [plain, wrapped]
+    };
+    for frame in render(&mut buffer) {
+        assert_eq!(styled_text(&frame, "comment.line"), "// 甲乙// 末");
+    }
+
+    // No poll between changes: both views must follow the same pending edits.
+    let edit = |buffer: &mut TextBuffer, start, end, insert: &str| {
+        buffer
+            .apply_document_changes(
+                &[DocumentChange {
+                    start,
+                    end,
+                    insert: insert.into(),
+                }],
+                None,
+                None,
+            )
+            .unwrap();
+    };
+    edit(&mut buffer, 3, 4, "");
+    for frame in render(&mut buffer) {
+        assert_eq!(styled_text(&frame, "comment.line"), "// 乙// 末");
+    }
+
+    edit(&mut buffer, 1, 1, "界");
+    for frame in render(&mut buffer) {
+        assert_eq!(styled_text(&frame, "comment.line"), "// 乙// 末");
+    }
+
+    wait_for_highlight_refresh(&mut buffer);
+    for frame in render(&mut buffer) {
+        assert_eq!(styled_text(&frame, "comment.line"), "// 末");
+    }
 }
 
 #[test]

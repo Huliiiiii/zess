@@ -45,8 +45,8 @@ pub use document::DocumentStep;
 mod language;
 pub mod runtime;
 
-use language::LanguageAttachment;
 pub use language::{HelixSyntaxProvider, SyntaxProvider};
+use language::{LanguageAttachment, VisibleHighlights};
 
 #[cfg(test)]
 mod tests;
@@ -393,6 +393,7 @@ pub struct TextView {
     viewport_width: usize,
     viewport_height: usize,
     projection: Option<Projection>,
+    highlights: VisibleHighlights,
     viewport_version: u64,
     count: CommandCount,
     pending: PendingInput,
@@ -415,6 +416,7 @@ impl Default for TextView {
             viewport_width: 0,
             viewport_height: 1,
             projection: None,
+            highlights: VisibleHighlights::default(),
             viewport_version: 0,
             count: CommandCount::default(),
             pending: PendingInput::None,
@@ -1006,7 +1008,7 @@ impl TextBuffer {
             let detected = self.detect_language(&path);
             if detected.as_ref().map(LanguageAttachment::id) != self.language_id() {
                 self.language = detected;
-                self.invalidate_viewport_widths();
+                self.invalidate_language_layout();
             }
         }
         self.path = Some(path);
@@ -1275,6 +1277,7 @@ impl TextBuffer {
         };
         for view in self.views.values_mut() {
             view.cancel_pending_input();
+            view.highlights.clear();
             view.selection = remap(&view.selection);
             view.scroll = view.scroll.min(new_slice.len_lines().saturating_sub(1));
         }
@@ -1841,17 +1844,24 @@ impl TextBuffer {
         if !changes.is_empty() {
             self.version += 1;
             self.document_version += 1;
-            if let (Some(language), Some(old_rope)) = (&mut self.language, old_rope) {
-                language.update(&old_rope, changes);
-            }
 
             Self::map_tracked_selections(&mut self.tracked, |selection| {
                 selection.clone().map(changes)
             });
 
+            let syntax_failed = self.syntax_error().is_some();
             for view in self.views.values_mut() {
                 view.cancel_pending_input();
                 view.selection = view.selection.clone().map(changes);
+                if syntax_failed {
+                    view.highlights.clear();
+                } else if let Some(old) = &old_rope {
+                    view.highlights.map(old, changes);
+                }
+            }
+
+            if let (Some(language), Some(old_rope)) = (&mut self.language, old_rope) {
+                language.update(&old_rope, changes);
             }
         }
 
@@ -2472,12 +2482,13 @@ impl TextBuffer {
             .transpose()?;
         self.language = language;
         self.language_detection = LanguageDetection::Explicit;
-        self.invalidate_viewport_widths();
+        self.invalidate_language_layout();
         Ok(())
     }
 
-    fn invalidate_viewport_widths(&mut self) {
+    fn invalidate_language_layout(&mut self) {
         for view in self.views.values_mut() {
+            view.highlights.clear();
             view.viewport_version = self.version.wrapping_sub(1);
         }
     }
@@ -2861,6 +2872,7 @@ impl TextBuffer {
         let (rows, hit_positions) = paint_text(
             &self.rope,
             &mut self.language,
+            None,
             self.readonly,
             tab_width,
             TextPaint {
@@ -3145,6 +3157,7 @@ impl TextBuffer {
         let mut rows = Vec::new();
         let mut hit_positions = Vec::new();
         let mut cursor = None;
+        view.highlights.begin_frame(self.language.as_ref());
         for lines in lines {
             if focused
                 && lines.contains(&row)
@@ -3160,6 +3173,7 @@ impl TextBuffer {
             let (painted, hits) = paint_text(
                 &self.rope,
                 &mut self.language,
+                Some(&mut view.highlights),
                 self.readonly,
                 tab_width,
                 TextPaint {
@@ -3343,6 +3357,7 @@ struct TextPaint<'a> {
 fn paint_text(
     rope: &Rope,
     language: &mut Option<LanguageAttachment>,
+    visible: Option<&mut VisibleHighlights>,
     readonly: bool,
     tab_width: usize,
     TextPaint {
@@ -3370,9 +3385,16 @@ fn paint_text(
     let highlights = language.as_mut().map_or_else(Vec::new, |language| {
         language.highlights(rope, start_byte..end_byte)
     });
+    let pending = language
+        .as_ref()
+        .is_some_and(|language| !language.finished());
+    let (ranges, mut recording) = match visible {
+        Some(previous) if pending => (previous.overlapping(start_byte..end_byte), None),
+        _ => (highlights.as_slice(), visible),
+    };
     let scopes = language.as_ref().map(LanguageAttachment::scopes);
     let mut syntax_styles = SyntaxStyles {
-        ranges: &highlights,
+        ranges,
         scopes: scopes.as_deref().map_or(&[], Vec::as_slice),
     };
 
@@ -3437,6 +3459,7 @@ fn paint_text(
         let mut column = 0;
         let mut spans: Vec<Span> = Vec::new();
         let mut hits = Vec::with_capacity(width);
+        let mut painted = None;
 
         if let Some(rows) = &wrapped
             && rows.indicator_width > 0
@@ -3468,22 +3491,24 @@ fn paint_text(
                     overlay_style = overlay_styles[highlight.idx()];
                 }
             }
-            let label = jump_labels.get(&pos);
-            let (style, base_style) = if label.is_some() {
-                (JUMP_LABEL_STYLE, None)
-            } else {
-                let position = start_byte + byte;
-                let syntax = syntax_styles.style_at(position);
-                if overlay_style.is_empty() {
-                    (syntax, None)
-                } else {
-                    (overlay_style, (!syntax.is_empty()).then_some(syntax))
-                }
-            };
             let visible_start = column.max(viewport.horizontal_scroll);
             let visible_end = (column + grapheme_width).min(viewport.horizontal_scroll + width);
 
             if visible_start < visible_end {
+                let position = start_byte + byte;
+                painted.get_or_insert(position..position).end = position + grapheme.len();
+                let label = jump_labels.get(&pos);
+                let (style, base_style) = if label.is_some() {
+                    (JUMP_LABEL_STYLE, None)
+                } else {
+                    let syntax = syntax_styles.style_at(position);
+                    if overlay_style.is_empty() {
+                        (syntax, None)
+                    } else {
+                        (overlay_style, (!syntax.is_empty()).then_some(syntax))
+                    }
+                };
+
                 hits.extend(std::iter::repeat_n(pos, visible_end - visible_start));
                 let value = if let Some(label) = label {
                     format!("{label}{}", " ".repeat(visible_end - visible_start - 1))
@@ -3520,6 +3545,10 @@ fn paint_text(
             if column >= viewport.horizontal_scroll + width {
                 break;
             }
+        }
+
+        if let (Some(visible), Some(bytes)) = (&mut recording, painted) {
+            visible.record(&highlights, bytes);
         }
 
         let end_char = start_char + text.chars().count();
