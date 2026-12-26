@@ -93,24 +93,50 @@ fn a_large_page_subscription_arrives_in_bounded_frames() {
 
 #[test]
 fn a_frame_is_presented_after_all_rows_are_written() {
+    #[derive(Default)]
+    struct Output {
+        writes: usize,
+        flushes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
     let frame = Frame {
-        width: 20,
-        height: 3,
+        width: 200,
+        height: 80,
         cursor: Some((3, 1)),
         cursor_shape: CursorShape::Bar,
         status: "ready".into(),
-        rows: vec![FrameRow {
-            spans: vec![zess_ui::Span {
-                base_style: None,
-                text: "commit history".into(),
-                style: String::new(),
-            }],
-        }],
+        rows: vec![
+            FrameRow {
+                spans: vec![zess_ui::Span {
+                    base_style: None,
+                    text: "commit history".repeat(14),
+                    style: String::new(),
+                }],
+            };
+            79
+        ],
         ..Default::default()
     };
-    let mut output = Vec::new();
-    render(&mut output, &frame, 20, 3, None, &mut None).unwrap();
-    let output = String::from_utf8(output).unwrap();
+    let mut writer = std::io::BufWriter::with_capacity(4096, Output::default());
+    render(&mut writer, &frame, 200, 80, None, &mut None).unwrap();
+    let output = writer.into_parts().0;
+    assert_eq!(output.writes, 1);
+    assert_eq!(output.flushes, 1);
+    let output = String::from_utf8(output.bytes).unwrap();
     let begin = output.find("\u{1b}[?2026h").unwrap();
     let hide = output.find("\x1b[?25l").unwrap();
     let first_move = output.find("\x1b[1;1H").unwrap();
@@ -443,8 +469,8 @@ fn narrow_rows_keep_joined_emoji_and_following_cells_visible() {
         }],
     };
     for (width, expected) in [
-        (3, "\x1b[0m\x1b[39m\x1b[49ma👩‍👩‍👧‍👦\x1b[0m\x1b[0m"),
-        (7, "\x1b[0m\x1b[39m\x1b[49ma👩‍👩‍👧‍👦bcde\x1b[0m\x1b[0m"),
+        (3, "\x1b[0m\x1b[39m\x1b[49ma👩‍👩‍👧‍👦\x1b[0m"),
+        (7, "\x1b[0m\x1b[39m\x1b[49ma👩‍👩‍👧‍👦bcde\x1b[0m"),
     ] {
         let mut output = Vec::new();
         let styles = HashMap::default();

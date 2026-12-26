@@ -221,6 +221,17 @@ impl Workbench {
         add_rows(frame, area, rows);
     }
 
+    pub(crate) fn pending_fullscreen_document(
+        &self,
+        state: &SessionSnapshot,
+    ) -> Option<DocumentPane> {
+        let pane = self.fullscreen?.pane();
+        (self.statuslines.document_loading_deferred(pane)
+            && !self.modal_input_active()
+            && state.prompt.is_none())
+        .then_some(pane)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "The document pane derives its gutter, pointer region, cursor, and statusline from the same rendered viewport and focus state."

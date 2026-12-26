@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use zess_error::ErrorReport;
 use zess_ipc::WakeSignal;
-use zess_protocol::{ClientMessage, ServerMessage, SessionStatus};
+use zess_protocol::{ClientMessage, ServerMessage, SessionStatus, workspace_view::DocumentPane};
 use zess_ui::{Frame, MouseEvent};
 
 use crate::{
@@ -18,12 +18,29 @@ use crate::{
 
 use super::{ClientSession, InputOutcome};
 
+enum WorkspaceFrame {
+    Hidden,
+    Visible,
+    Retained(DocumentPane),
+}
+
+impl WorkspaceFrame {
+    fn can_retain(&self, pane: DocumentPane) -> bool {
+        match self {
+            Self::Hidden => false,
+            Self::Visible => true,
+            Self::Retained(waiting) => *waiting == pane,
+        }
+    }
+}
+
 pub(super) struct ClientScreen {
     pub(super) page: ConnectionPage,
     pub(super) focus: TerminalFocus,
     pub(super) size: (u16, u16),
     frame: Frame,
     presented: Option<PresentedFrame>,
+    workspace_frame: WorkspaceFrame,
     menu: Option<EmbeddedSessionMenu>,
     clicks: ClickTracker,
     show_initial_progress: bool,
@@ -61,6 +78,7 @@ impl ClientScreen {
                 ..Frame::default()
             },
             presented,
+            workspace_frame: WorkspaceFrame::Hidden,
             menu: None,
             clicks: ClickTracker::default(),
             show_initial_progress,
@@ -120,6 +138,7 @@ impl ClientScreen {
             .workbench
             .set_terminal_background(terminal.background_color());
         if let (Some(manager), Some(remote)) = (&mut self.menu, &session.remote) {
+            self.workspace_frame = WorkspaceFrame::Hidden;
             manager.render(
                 terminal,
                 &remote.state,
@@ -131,11 +150,25 @@ impl ClientScreen {
             ui.dirty = false;
         } else if ui.dirty || !connection.attached() {
             if editing {
-                self.frame = session.workbench.render(
-                    &session.remote.as_ref().unwrap().state,
-                    width,
-                    height,
-                )?;
+                let state = &session.remote.as_ref().unwrap().state;
+                let frame = session.workbench.render(state, width, height)?;
+                let unobstructed =
+                    ui.notice(&state.status).is_none() && !session.detach.requested();
+                if unobstructed
+                    && let Some(pane) = session.workbench.pending_fullscreen_document(state)
+                    && self.workspace_frame.can_retain(pane)
+                {
+                    self.workspace_frame = WorkspaceFrame::Retained(pane);
+                    self.clicks = ClickTracker::default();
+                    ui.dirty = false;
+                    return Ok(());
+                }
+                self.workspace_frame = if unobstructed && session.workbench.workspace_available() {
+                    WorkspaceFrame::Visible
+                } else {
+                    WorkspaceFrame::Hidden
+                };
+                self.frame = frame;
                 if crate::style::uses_terminal_background(&self.frame.styles) {
                     terminal.request_background_color()?;
                 }
@@ -171,6 +204,7 @@ impl ClientScreen {
                 || session.remote.is_some()
                 || matches!(connection, ClientConnection::Failed { .. })
             {
+                self.workspace_frame = WorkspaceFrame::Hidden;
                 let failure;
                 let notice = match connection {
                     ClientConnection::Failed { error, .. } => {
@@ -248,6 +282,7 @@ impl ClientScreen {
         }
         if let Event::Resize(new_width, new_height) = event {
             self.presented = None;
+            self.workspace_frame = WorkspaceFrame::Hidden;
             self.size = (new_width, new_height);
             session.workbench.resize_pages(new_width, new_height);
             ui.dirty = true;
@@ -264,6 +299,18 @@ impl ClientScreen {
             || session.commands.blocks_input(connection.draining())
         {
             return Ok(InputOutcome::Continue);
+        }
+        if matches!(self.workspace_frame, WorkspaceFrame::Retained(_)) {
+            let pointer =
+                matches!(event, Event::Mouse(mouse) if crate::mouse_kind(mouse.kind).is_some());
+            if new_input || pointer {
+                self.workspace_frame = WorkspaceFrame::Hidden;
+                ui.dirty = true;
+            }
+            // A click on the old pixels cannot target the incoming document.
+            if pointer {
+                return Ok(InputOutcome::Continue);
+            }
         }
         self.dispatch_workbench(event, terminal, synchronized, session, ui)
     }

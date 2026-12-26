@@ -215,7 +215,7 @@ fn selected_rows_keep_semantic_foregrounds_and_attributes() {
         concat!(
             "\x1b[0m\x1b[38;5;12m\x1b[48;5;8m\x1b[1mdir",
             "\x1b[0m\x1b[38;5;6m\x1b[48;5;8m\x1b[1m\x1b[4mcell",
-            "\x1b[0m\x1b[38;5;9m\x1b[48;5;8m\x1b[1m\x1b[3mplain\x1b[0m\x1b[0m"
+            "\x1b[0m\x1b[38;5;9m\x1b[48;5;8m\x1b[1m\x1b[3mplain\x1b[0m"
         )
         .as_bytes()
     );
@@ -366,7 +366,7 @@ fn spans_inherit_the_status_background_until_their_role_overrides_it() {
                     "\x1b[0m\x1b[38;5;2m\x1b[48;2;{background}m+12",
                     "\x1b[0m\x1b[38;5;1m\x1b[49m-3",
                     "\x1b[0m\x1b[38;5;0m\x1b[48;5;14m\x1b[1m NOR ",
-                    "\x1b[0m\x1b[39m\x1b[49mnext\x1b[0m\x1b[0m",
+                    "\x1b[0m\x1b[39m\x1b[49mnext\x1b[0m",
                 ),
                 background = background
             )
@@ -433,7 +433,7 @@ fn diff_selection_markers_keep_their_style_separate_from_the_text() {
         concat!(
             "\x1b[0m\x1b[38;5;6m\x1b[49m▏",
             "\x1b[0m\x1b[38;5;2m\x1b[48;5;52m\x1b[1mchange",
-            "\x1b[0m\x1b[38;5;6m\x1b[49m▕\x1b[0m\x1b[0m",
+            "\x1b[0m\x1b[38;5;6m\x1b[49m▕\x1b[0m",
         )
         .as_bytes()
     );

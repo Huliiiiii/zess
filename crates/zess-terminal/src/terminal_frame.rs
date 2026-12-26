@@ -7,7 +7,7 @@ use crossterm::{
     SynchronizedUpdate,
     cursor::{Hide, MoveTo, SetCursorStyle, Show},
     queue,
-    style::{Attribute, Colored, Print, ResetColor, SetAttribute, SetBackgroundColor},
+    style::{Colored, Print, ResetColor, SetBackgroundColor},
     terminal::{Clear, ClearType},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -248,7 +248,7 @@ impl<'a> TerminalRow<'a> {
             }
             start = end;
         }
-        queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
+        queue!(stdout, ResetColor)?;
         Ok(())
     }
 }
@@ -260,9 +260,31 @@ pub struct TerminalRows {
     rows: Vec<FrameRow>,
     styles: HashMap<String, TextStyle>,
     contrast: style::DiffContrast,
+    encoded: Vec<u8>,
 }
 
 impl TerminalRows {
+    fn publish(
+        &mut self,
+        stdout: &mut impl Write,
+        draw: impl FnOnce(&mut Self, &mut dyn Write) -> Result<()>,
+    ) -> Result<()> {
+        // Legacy consoles execute cursor and style changes directly through WinAPI.
+        #[cfg(windows)]
+        if !crossterm::ansi_support::supports_ansi() {
+            return stdout.sync_update(|writer| draw(self, writer))?;
+        }
+
+        // Finish encoding before the terminal can see even the start of the update.
+        let mut encoded = std::mem::take(&mut self.encoded);
+        encoded.clear();
+        encoded.sync_update(|writer| draw(self, writer))??;
+        stdout.write_all(&encoded)?;
+        stdout.flush()?;
+        self.encoded = encoded;
+        Ok(())
+    }
+
     fn write(
         &mut self,
         stdout: &mut impl Write,
@@ -315,12 +337,7 @@ impl TerminalRows {
 
             queue!(stdout, MoveTo(column, row))?;
             if !same_size {
-                queue!(
-                    stdout,
-                    SetAttribute(Attribute::Reset),
-                    ResetColor,
-                    Clear(ClearType::CurrentLine)
-                )?;
+                queue!(stdout, ResetColor, Clear(ClearType::CurrentLine))?;
             }
             current.write(stdout, start..end)?;
             if repaint_tail && columns < usize::from(width) {
@@ -364,9 +381,11 @@ impl TerminalRows {
         }
 
         let mut previous = std::mem::take(self);
-        stdout
-            .sync_update(|stdout| previous.write(stdout, rows.to_vec(), styles, size))
-            .context("flush terminal rows")??;
+        previous
+            .publish(stdout, |body, mut writer| {
+                body.write(&mut writer, rows.to_vec(), styles, size)
+            })
+            .context("flush terminal rows")?;
         *self = previous;
         Ok(())
     }
@@ -499,7 +518,6 @@ impl TerminalFooter {
         queue!(
             stdout,
             MoveTo(0, row),
-            SetAttribute(Attribute::Reset),
             ResetColor,
             Clear(ClearType::CurrentLine)
         )?;
@@ -516,7 +534,7 @@ impl TerminalFooter {
             queue!(stdout, MoveTo(*column, row), Print(pending))?;
         }
         if self.style.is_some() {
-            queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
+            queue!(stdout, ResetColor)?;
         }
         Ok(())
     }
@@ -693,27 +711,27 @@ pub(super) fn render(
         Some((x, y, style))
     });
 
-    stdout
-        .sync_update(|stdout| {
-            queue!(stdout, Hide)?;
-            body.write(stdout, body_rows, &frame.styles, (width, body_height))?;
+    body.publish(stdout, |body, mut writer| {
+        let writer = &mut writer;
+        queue!(writer, Hide)?;
+        body.write(writer, body_rows, &frame.styles, (width, body_height))?;
 
-            if height > 0 && !same_footer {
-                footer.write(stdout, width, height - 1)?;
+        if height > 0 && !same_footer {
+            footer.write(writer, width, height - 1)?;
+        }
+
+        if let Some((x, y, style)) = cursor {
+            if let Some(style) = style {
+                queue!(writer, style, MoveTo(x, y), Show)?;
+            } else {
+                queue!(writer, MoveTo(x, y))?;
             }
+        }
 
-            if let Some((x, y, style)) = cursor {
-                if let Some(style) = style {
-                    queue!(stdout, style, MoveTo(x, y), Show)?;
-                } else {
-                    queue!(stdout, MoveTo(x, y))?;
-                }
-            }
-
-            queue!(stdout, SetAttribute(Attribute::Reset), ResetColor)?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .context("flush terminal frame")??;
+        queue!(writer, ResetColor)?;
+        Ok(())
+    })
+    .context("flush terminal frame")?;
 
     *presented = Some(PresentedFrame {
         size: (width, height),

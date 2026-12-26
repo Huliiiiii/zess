@@ -179,38 +179,61 @@ fn exit_target(message: &ClientMessage) -> Option<&CommandTarget> {
     }
 }
 
-fn run_commit_editor(keys: &[char], mut read_reply: Option<DocumentEvent>) -> Vec<ClientMessage> {
+fn editor_snapshot(buffer_id: u64, text: &str) -> DocumentEvent {
+    let ServerMessage::Document(DocumentEvent::Snapshot(mut snapshot)) = document_contents() else {
+        unreachable!()
+    };
+    snapshot.buffer_id = buffer_id;
+    snapshot.text = text.into();
+    DocumentEvent::Snapshot(snapshot)
+}
+
+fn commit_editor_bindings() -> zess_plugin::BindingCatalog {
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "commit",
+        "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Request(HostRequest::Action {
+            name: "git".into(),
+            argument: serde_json::json!({"argument": "commit"}),
+        }),
+    );
+    registry.binding("global", "normal", &["c"], "commit");
+    for (mode, keys, command) in [
+        ("normal", &["x"][..], "exit"),
+        ("normal", &["q"], "quit"),
+        ("normal", &["Q"], "quit!"),
+        ("normal", &[":"], "command-prompt"),
+        ("prompt", &["Esc"], "prompt.cancel"),
+        ("normal", &["g", "g"], "goto-file-start"),
+        ("normal", &["i"], "insert"),
+        ("normal", &["d"], "delete"),
+    ] {
+        registry.register_action(
+            command,
+            command,
+            zess_plugin::CommandScope::Workspace,
+            CommandImplementation::Native,
+        );
+        registry.binding("global", mode, keys, command);
+    }
+    registry.binding_catalog()
+}
+
+fn run_commit_editor(
+    keys: &[KeyCode],
+    mut read_reply: Option<DocumentEvent>,
+) -> (Vec<ClientMessage>, String) {
     let phase = Arc::new(Phase::default());
     let mut state = view_state(
         BufferKind::Text { path: None },
         ViewContent::Text { lines: Vec::new() },
         &["global", "text"],
     );
-    let mut registry = Registry::<()>::default();
-    for (key, command, implementation) in [
-        (
-            "g",
-            "commit",
-            CommandImplementation::Request(HostRequest::Action {
-                name: "git".into(),
-                argument: serde_json::json!({"argument": "commit"}),
-            }),
-        ),
-        ("x", "exit", CommandImplementation::Native),
-        ("q", "quit", CommandImplementation::Native),
-        ("Q", "quit!", CommandImplementation::Native),
-    ] {
-        registry.register_action(
-            command,
-            "",
-            zess_plugin::CommandScope::Workspace,
-            implementation,
-        );
-        registry.binding("global", "normal", &[key], command);
-    }
-    let bindings = registry.binding_catalog();
-    let mut events = VecDeque::from([key(KeyCode::Char('g')), None, None, None]);
-    events.extend(keys.iter().map(|&ch| key(KeyCode::Char(ch))));
+    let bindings = commit_editor_bindings();
+    let mut events = VecDeque::from([key(KeyCode::Char('c')), None, None, None]);
+    events.extend(keys.iter().copied().map(key));
     events.extend([None, None]);
     let mut stream = ScriptedStream::new(
         phase.clone(),
@@ -220,7 +243,7 @@ fn run_commit_editor(keys: &[char], mut read_reply: Option<DocumentEvent>) -> Ve
                 vec![
                     attached(),
                     snapshot_with_bindings(1, state.clone(), bindings.clone()),
-                    document_contents(),
+                    ServerMessage::Document(editor_snapshot(7, "\nsource text")),
                 ],
             ),
             (events.len(), vec![ServerMessage::Exited]),
@@ -271,7 +294,10 @@ fn run_commit_editor(keys: &[char], mut read_reply: Option<DocumentEvent>) -> Ve
     )
     .unwrap();
 
-    messages(&output)
+    (
+        messages(&output),
+        String::from_utf8(terminal.output).unwrap(),
+    )
 }
 
 fn assert_commit_cancelled(sent: &[ClientMessage]) {
@@ -293,15 +319,52 @@ fn assert_commit_cancelled(sent: &[ClientMessage]) {
 }
 
 #[test]
+fn a_commit_message_replaces_the_previous_document_without_clearing_it_first() {
+    let (_, output) = run_commit_editor(&[], Some(editor_snapshot(8, "\nmessage text")));
+    let mut frames = output.split("\x1b[?2026l");
+    frames.find(|frame| frame.contains("source text")).unwrap();
+    let next_row_update = frames.find(|frame| frame.contains("\x1b[2;")).unwrap();
+    assert!(
+        next_row_update.contains("message text"),
+        "{next_row_update:?}"
+    );
+}
+
+#[test]
+fn cancelling_the_command_prompt_clears_it_while_the_commit_message_is_loading() {
+    let (_, output) = run_commit_editor(&[KeyCode::Char(':'), KeyCode::Esc], None);
+    let (_, after_prompt) = output.split_once("\x1b[?25h").unwrap();
+    assert!(after_prompt.contains("\x1b[24;1H"), "{after_prompt:?}");
+}
+
+#[test]
+fn a_prefix_shows_its_bindings_while_the_commit_message_is_loading() {
+    let (_, output) = run_commit_editor(&[KeyCode::Char('g')], None);
+    assert!(output.contains("goto-file-start"));
+}
+
+#[test]
+fn editing_keys_do_not_modify_the_previous_document_while_the_commit_message_is_loading() {
+    let (sent, output) = run_commit_editor(&['i', 'd'].map(KeyCode::Char), None);
+    let (_, after_source) = output.split_once("source text").unwrap();
+    let (_, after_frame) = after_source.split_once("\x1b[?2026l").unwrap();
+    assert!(after_frame.contains("\x1b[2;1H"));
+    assert!(sent.iter().all(|message| !matches!(
+        message,
+        ClientMessage::Document(DocumentRequest::Edit { .. })
+    )));
+}
+
+#[test]
 fn a_queued_exit_allows_cancelling_a_commit_while_the_message_is_loading() {
-    let sent = run_commit_editor(&['x', 'q', 'Q'], None);
+    let (sent, _) = run_commit_editor(&['x', 'q', 'Q'].map(KeyCode::Char), None);
     assert!(sent.iter().all(|message| exit_target(message).is_none()));
     assert_commit_cancelled(&sent);
 }
 
 #[test]
 fn failing_to_load_the_commit_message_cancels_the_commit() {
-    let sent = run_commit_editor(
+    let (sent, _) = run_commit_editor(
         &[],
         Some(DocumentEvent::Failed {
             buffer_id: 8,

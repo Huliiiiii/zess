@@ -139,6 +139,15 @@ impl Statuslines {
         )
     }
 
+    pub(crate) fn document_loading_deferred(&self, pane: DocumentPane) -> bool {
+        self.loading
+            .get(&Target::Document(pane.view_id))
+            .is_some_and(|loading| {
+                loading.scope == LoadingScope::View(pane.buffer_id)
+                    && self.frame_time() < loading.deadline
+            })
+    }
+
     pub(crate) fn loading_due(&self, now: Instant) -> bool {
         self.redraw_deadline.is_some_and(|deadline| now >= deadline)
     }
