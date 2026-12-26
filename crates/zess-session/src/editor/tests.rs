@@ -135,6 +135,13 @@ fn settle(session: &mut Session) {
     }
 }
 
+fn open_history(session: &mut Session) {
+    session
+        .open_plugin(session.client_state.focus, "git-history", json!({}))
+        .unwrap();
+    settle(session);
+}
+
 fn wait_until(session: &mut Session, mut condition: impl FnMut(&mut Session) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

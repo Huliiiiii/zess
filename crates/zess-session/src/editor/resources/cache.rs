@@ -216,6 +216,22 @@ impl CachePublications {
                     | HostRequest::PreviewPending
             )
         })?;
+        // Returning to a commit should restore its summary, even after reading its diff.
+        if page.source.kind.as_str() == "git-history"
+            && let HostRequest::PreviewGroup { panes, .. } = &requests[request_index]
+            && panes.iter().any(|pane| {
+                matches!(
+                    pane,
+                    PreviewPane::View {
+                        content: PreviewContent::GitDiff { .. }
+                            | PreviewContent::Unsupported { .. },
+                        ..
+                    }
+                )
+            })
+        {
+            return None;
+        }
         if page.source.kind.as_str() == "git-history"
             && let HostRequest::PreviewGroup { panes, focus, .. } = &mut requests[request_index]
             && panes.iter().any(PreviewPane::loading)

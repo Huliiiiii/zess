@@ -64,6 +64,45 @@ fn next_handle(services: &Services) -> u64 {
 }
 
 #[test]
+fn opening_a_diff_with_only_skipped_paths_preserves_the_warning_and_summary() {
+    let selected = commit("1111111111111111111111111111111111111111");
+    let warning = "Skipped 1 Git entry with a non-UTF-8 path";
+    let mut preview = HistoryPreview {
+        state: QueryState::Idle {
+            query: Some(selected.oid.clone()),
+        },
+        published: Some(HistorySummary::from_files(
+            selected.oid.clone(),
+            Some(&selected),
+            CommitFileList {
+                files: Vec::new(),
+                path_warning: Some(warning.into()),
+                line_count_error: None,
+            },
+        )),
+        ..HistoryPreview::default()
+    };
+    let mut output = output();
+    preview
+        .update(
+            &mut Browser::default(),
+            &services(),
+            Event::ShowCommitDiff,
+            &input(),
+            Some(&selected),
+            &mut output,
+        )
+        .unwrap();
+    assert!(
+        output
+            .requests
+            .iter()
+            .any(|request| matches!(request, HostRequest::Message { text } if text == warning))
+    );
+    assert!(output.requests.iter().any(|request| matches!(request, HostRequest::PreviewGroup { focus: false, panes, .. } if panes.iter().any(|pane| pane.id() == "commit-summary"))));
+}
+
+#[test]
 fn opening_a_commit_reuses_only_its_own_published_files() {
     let services = services();
     let first = commit("1111111111111111111111111111111111111111");

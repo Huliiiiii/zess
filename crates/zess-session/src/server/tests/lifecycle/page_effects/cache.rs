@@ -407,6 +407,94 @@ fn commit_projections_reuse_the_previously_selected_preview() {
 }
 
 #[test]
+fn resizing_history_republishes_the_commit_diff_with_its_skipped_path_warning() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let server = Server::start("keep");
+    git(&server, &["init", "--quiet"]);
+    fs::write(server.root.join("visible.txt"), "visible\n").unwrap();
+    fs::write(
+        server.root.join(OsStr::from_bytes(b"omitted-\xff")),
+        "hidden\n",
+    )
+    .unwrap();
+    git(&server, &["add", "--", "visible.txt", "omitted-*"]);
+    git(&server, &["commit", "--quiet", "-m", "mixed paths"]);
+    let oid = git(&server, &["rev-parse", "HEAD"]);
+    let (mut client, _) = Client::attach(&server, "client");
+    let page_id = PageId {
+        context_epoch: client.epoch,
+        sequence: 1,
+    };
+    client.cache_interest(Vec::new());
+    client.open_cached_page("git-history", page_id, &oid, json!({}));
+    let summary = client
+        .cached_projection(0, settled_preview)
+        .cache
+        .preview
+        .unwrap();
+    let projection = summary.data.unwrap();
+    let warning = projection
+        .panes
+        .iter()
+        .find_map(|pane| {
+            let PreviewPane::View {
+                content: PreviewContent::Items { rows, .. },
+                ..
+            } = pane
+            else {
+                return None;
+            };
+            rows.iter().find(|row| row.style == "warning")
+        })
+        .unwrap();
+    client.cache_interest(vec![summary.entry]);
+    client.command(
+        1,
+        file_directory_command("git.history.show-commit-diff", 0, &oid),
+    );
+    let shows_diff = |update: &ResourceUpdate| {
+        update.output.requests.iter().any(|request| {
+            let HostRequest::PreviewGroup { panes, focus, .. } = request else {
+                return false;
+            };
+            let [
+                PreviewPane::View {
+                    path,
+                    header,
+                    content: PreviewContent::GitDiff { diff },
+                    key_scope,
+                    ..
+                },
+            ] = panes.as_slice()
+            else {
+                return false;
+            };
+            assert_eq!(path, &oid);
+            assert_eq!(*focus, update.generation == 0);
+            assert_eq!(header, &warning.text);
+            assert_eq!(key_scope.as_deref(), Some("git-commit-preview"));
+            assert_eq!(diff.files.len(), 1);
+            assert_eq!(diff.files[0].target.path, "visible.txt");
+            true
+        })
+    };
+    client.cached_projection(0, shows_diff);
+    client.send(&ClientMessage::Resource {
+        request: ResourceRequest::Update {
+            subscription_id: 1,
+            input: PageInput {
+                width: 100,
+                preview_width: 49,
+                ..page_input(1, &oid)
+            },
+            event: ResourceEvent::Resize,
+        },
+    });
+    client.cached_projection(1, shows_diff);
+}
+
+#[test]
 fn an_obsolete_selection_does_not_send_display_rows() {
     let server = Server::start("keep");
     fs::write(server.root.join("alpha.txt"), "alpha\n").unwrap();

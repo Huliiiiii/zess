@@ -1,7 +1,7 @@
 use std::{fmt::Write, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use zess_git::{Commit, CommitFileList, LineStats};
+use zess_git::{Commit, CommitFileList, DiffTarget, LineStats};
 use zess_plugin::{
     HostRequest, PluginInput, PluginOutput, PreviewContent, PreviewLayout, PreviewPane,
 };
@@ -12,7 +12,10 @@ use super::{
     ChangeTotals, Event, Services, Task,
     tree::{TreeFile, line_stats_cells},
 };
-use crate::builtin::schedule::{NavigationDebounce, QueryState};
+use crate::builtin::{
+    browser::{Browser, PreviewQuery},
+    schedule::{NavigationDebounce, QueryState},
+};
 
 #[cfg(test)]
 mod tests;
@@ -149,6 +152,15 @@ impl HistorySummary {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum Presentation {
+    #[default]
+    Summary,
+    FocusSummary,
+    OpenDiff,
+    Diff,
+}
+
 #[derive(Default)]
 pub(super) struct HistoryPreview {
     pub(super) column_alignment: ColumnAlignment,
@@ -157,7 +169,7 @@ pub(super) struct HistoryPreview {
     navigation: NavigationDebounce,
     published: Option<HistorySummary>,
     source_loading: bool,
-    focus_on_ready: bool,
+    presentation: Presentation,
 }
 
 impl HistoryPreview {
@@ -180,15 +192,73 @@ impl HistoryPreview {
             .and_then(|summary| summary.files.as_ref())
     }
 
+    fn diff_preview(&self, oid: &str, output: &mut PluginOutput) -> Option<(PreviewQuery, String)> {
+        let list = self.files(oid)?;
+        if list.files.is_empty() {
+            output.requests.push(HostRequest::Message {
+                text: list
+                    .path_warning
+                    .clone()
+                    .unwrap_or_else(|| "No file changes to display".into()),
+            });
+            return None;
+        }
+        let files = list
+            .files
+            .iter()
+            .map(|file| DiffTarget {
+                path: file.path.clone(),
+                original_path: file.original_path.clone(),
+            })
+            .collect();
+        Some((
+            PreviewQuery::commit_diff(oid, oid, files),
+            list.path_warning.clone().unwrap_or_default(),
+        ))
+    }
+
     pub(super) fn update(
         &mut self,
+        browser: &mut Browser,
         services: &Services,
         event: Event,
         input: &PluginInput,
         commit: Option<&Commit>,
         output: &mut PluginOutput,
     ) -> Result<()> {
-        self.advance(services, event, input, commit, output, Instant::now())
+        let Some((query, header)) =
+            self.advance(services, event, input, commit, output, Instant::now())?
+        else {
+            return browser.idle(services, event, input, output);
+        };
+        let event = if self.presentation == Presentation::OpenDiff {
+            self.presentation = Presentation::Diff;
+            Event::Preview
+        } else {
+            event
+        };
+        let pane = PreviewPane::View {
+            id: "commit-diff".into(),
+            path: String::new(),
+            header,
+            key_scope: Some("git-commit-preview".into()),
+            loading: false,
+            content: PreviewContent::Diff {
+                text: String::new(),
+            },
+        };
+        if let Some(pane) = browser.pane(services, event, input, output, Some(query), pane)?
+            && !pane.loading()
+        {
+            output.requests.push(HostRequest::PreviewGroup {
+                panes: vec![pane],
+                layout: PreviewLayout::Rows,
+                focus: browser.take_focus_request(),
+            });
+        } else {
+            output.requests.push(HostRequest::PreviewPending);
+        }
+        Ok(())
     }
 
     fn advance(
@@ -199,16 +269,18 @@ impl HistoryPreview {
         commit: Option<&Commit>,
         output: &mut PluginOutput,
         now: Instant,
-    ) -> Result<()> {
+    ) -> Result<Option<(PreviewQuery, String)>> {
         if event == Event::ViewLeaving {
             self.state = QueryState::default();
             self.navigation = NavigationDebounce::default();
-            self.focus_on_ready = false;
-            return Ok(());
+            self.presentation = Presentation::Summary;
+            return Ok(None);
         }
         let navigation_deadline = self.navigation.update(event, input, now)?;
         let preview_deadline = match event {
-            Event::Preview | Event::ViewEntered | Event::Refresh => Some(now),
+            Event::Preview | Event::ShowCommitDiff | Event::ViewEntered | Event::Refresh => {
+                Some(now)
+            }
             _ => navigation_deadline,
         };
         let selected = commit.map(|commit| commit.oid.as_str());
@@ -216,11 +288,17 @@ impl HistoryPreview {
             .display
             .as_ref()
             .is_some_and(|display| display.loading);
-        let mut changed = self.state.query().map(String::as_str) != selected;
-        if changed || (navigation_deadline.is_some() && event != Event::Preview) {
-            self.focus_on_ready = false;
+        let selection_changed = self.state.query().map(String::as_str) != selected;
+        let mut changed = selection_changed;
+        if event == Event::ShowCommitDiff && selected.is_some() {
+            self.presentation = Presentation::OpenDiff;
+        } else if event == Event::Preview {
+            self.presentation = Presentation::FocusSummary;
+        } else if changed || navigation_deadline.is_some() {
+            changed |= self.presentation != Presentation::Summary;
+            self.presentation = Presentation::Summary;
         }
-        if changed || event == Event::Refresh {
+        if selection_changed || event == Event::Refresh {
             self.state = if let Some(commit) = selected {
                 QueryState::Waiting {
                     query: commit.to_owned(),
@@ -250,6 +328,41 @@ impl HistoryPreview {
         }
         changed |= self.source_loading != loading;
         self.source_loading = loading;
+        changed |= self.poll(services, commit, now)?;
+        let loading = !matches!(self.state, QueryState::Idle { .. });
+        if matches!(
+            self.presentation,
+            Presentation::OpenDiff | Presentation::Diff
+        ) && !loading
+        {
+            if let Some(diff) = selected.and_then(|oid| self.diff_preview(oid, output)) {
+                return Ok(Some(diff));
+            }
+            self.presentation = Presentation::Summary;
+            changed = true;
+        }
+        if changed
+            || self.column_alignment != self.published_alignment
+            || matches!(
+                event,
+                Event::Init | Event::ViewEntered | Event::ViewCloned | Event::Preview
+            )
+        {
+            self.published_alignment = self.column_alignment;
+            let focus = self.presentation == Presentation::FocusSummary;
+            if focus && !loading {
+                self.presentation = Presentation::Summary;
+            }
+            self.publish(output, loading, focus);
+        }
+        if let Some(after_ms) = self.state.next_poll_delay(now) {
+            output.requests.push(HostRequest::Schedule { after_ms });
+        }
+        Ok(None)
+    }
+
+    fn poll(&mut self, services: &Services, commit: Option<&Commit>, now: Instant) -> Result<bool> {
+        let mut changed = false;
         if let QueryState::Waiting { query, ready_at } = &self.state
             && *ready_at <= now
         {
@@ -281,25 +394,7 @@ impl HistoryPreview {
                 changed = true;
             }
         }
-        if changed
-            || self.column_alignment != self.published_alignment
-            || matches!(
-                event,
-                Event::Init | Event::ViewEntered | Event::ViewCloned | Event::Preview
-            )
-        {
-            self.published_alignment = self.column_alignment;
-            let loading = !matches!(self.state, QueryState::Idle { .. });
-            if event == Event::Preview && loading {
-                self.focus_on_ready = true;
-            }
-            let focus_on_ready = !loading && std::mem::take(&mut self.focus_on_ready);
-            self.publish(output, loading, event == Event::Preview || focus_on_ready);
-        }
-        if let Some(after_ms) = self.state.next_poll_delay(now) {
-            output.requests.push(HostRequest::Schedule { after_ms });
-        }
-        Ok(())
+        Ok(changed)
     }
 
     fn publish(&self, output: &mut PluginOutput, loading: bool, focus: bool) {

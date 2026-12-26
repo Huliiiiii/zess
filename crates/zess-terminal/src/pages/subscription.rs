@@ -210,8 +210,9 @@ impl Page {
             self.position.source.kind.as_str() == "git-sidebar",
         );
         if matches!(event, ResourceEvent::Resize)
-            && let PreviewFocus::Local(generation) | PreviewFocus::Requested(generation) =
-                &mut self.preview_focus
+            && let PreviewFocus::Local(generation)
+            | PreviewFocus::Requested(generation)
+            | PreviewFocus::RequestedCommitDiff(generation) = &mut self.preview_focus
             && *generation + 1 == subscription.generation
         {
             *generation = subscription.generation;

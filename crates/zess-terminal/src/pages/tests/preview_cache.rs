@@ -507,6 +507,57 @@ fn requesting_a_commit_preview_focuses_the_cached_commit_while_confirmation_is_p
 }
 
 #[test]
+fn resizing_history_focuses_an_opening_commit_diff_but_respects_return_to_the_list() {
+    let mut pages = Pages::default();
+    pages.resize(100, 24);
+    pages.open("git-history", json!({}));
+    let id = pages.subscription().unwrap();
+    let commit = "abc123";
+    pages.apply(rows(id, 0, &[commit]));
+    let publication = |generation, focus| {
+        let mut update = rows(id, generation, &[commit]);
+        update.output.requests.push(HostRequest::PreviewGroup {
+            panes: vec![PreviewPane::View {
+                id: "commit-diff".into(),
+                path: commit.into(),
+                header: String::new(),
+                loading: false,
+                key_scope: Some("git-commit-preview".into()),
+                content: PreviewContent::GitDiff {
+                    diff: GitDiff {
+                        commit_parent: None,
+                        source: DiffSource::Commit { commit: commit.into() },
+                        files: vec![FileDiff {
+                            target: DiffTarget { path: "note".into(), original_path: None },
+                            raw: "diff --git a/note b/note\n--- /dev/null\n+++ b/note\n@@ -0,0 +1 @@\n+initial\n".into(),
+                            rendered: None,
+                        }],
+                    },
+                },
+            }],
+            layout: PreviewLayout::Rows,
+            focus,
+        });
+        update
+    };
+
+    pages.allow_preview_focus("git-history", "show-commit-diff");
+    pages.resize(110, 24);
+    pages.apply(publication(0, true));
+    assert_eq!(pages.scope(), Some("git-history"));
+    pages.apply(publication(1, false));
+    assert_eq!(pages.scope(), Some("git-commit-preview"));
+
+    assert!(pages.command("preview.return", 1));
+    assert!(pages.command("data.select-mode", 1));
+    pages.resize(100, 24);
+    pages.apply(publication(3, false));
+    assert_eq!(pages.scope(), Some("git-history"));
+    assert_eq!(pages.mode(), Some(ModeId::SELECT));
+    assert!(rendered(&mut pages).contains("initial"));
+}
+
+#[test]
 fn previews_of_the_same_path_in_different_pages_do_not_replace_each_other() {
     let mut left = Pages::default();
     left.resize(100, 24);

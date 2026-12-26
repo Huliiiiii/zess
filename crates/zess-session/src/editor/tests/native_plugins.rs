@@ -681,6 +681,115 @@ fn files_save_from_command_prompt_shows_the_filesystem_error_and_keeps_the_page_
 }
 
 #[test]
+fn opening_an_empty_commit_diff_shows_its_own_summary_and_keeps_history_focused() {
+    let (fixture, _) = repository();
+    git(
+        &fixture,
+        &["commit", "--allow-empty", "--quiet", "-m", "empty"],
+    );
+    let empty = git(&fixture, &["rev-parse", "HEAD"]);
+    git(&fixture, &["commit", "--quiet", "-am", "newest"]);
+    let mut session = fixture.session(&[]);
+    open_history(&mut session);
+    let history = session.client_state.focus;
+
+    for key in ["j", "space", "g", "d"] {
+        session.input(key);
+    }
+    settle(&mut session);
+    assert_eq!(session.client_state.focus, history);
+    let Buffer::PreviewRows { path, display, .. } =
+        &session.buffers[&preview_buffer(&session, history)]
+    else {
+        panic!("an empty commit should still have a summary");
+    };
+    assert_eq!(path, &empty);
+    assert!(!display.loading);
+
+    for key in ["j", "space", "g", "d"] {
+        session.input(key);
+    }
+    settle(&mut session);
+    assert_ne!(session.client_state.focus, history);
+    let expected = git(
+        &fixture,
+        &[
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=",
+            "HEAD~2",
+        ],
+    );
+    assert_eq!(preview_text(&session, history), format!("{expected}\n"));
+}
+
+#[test]
+fn history_yanks_the_full_id_and_opens_every_file_in_the_selected_commit() {
+    let (fixture, path) = repository();
+    fixture.write("added.txt", "second file\n");
+    git(&fixture, &["add", "."]);
+    git(&fixture, &["commit", "--quiet", "-m", "two changes"]);
+    let selected = git(&fixture, &["rev-parse", "HEAD"]);
+    fs::write(&path, "latest\n").unwrap();
+    git(&fixture, &["commit", "--quiet", "-am", "newest"]);
+    fs::write(&path, "uncommitted\n").unwrap();
+
+    let mut session = fixture.session(&[]);
+    open_history(&mut session);
+    let history = session.client_state.focus;
+    for key in ["j", "space", "g", "y", "space", "g", "d"] {
+        session.input(key);
+    }
+    settle(&mut session);
+
+    let mut clipboard = Vec::new();
+    session.flush_clipboard_writes(|text| {
+        clipboard.push(text);
+        Ok(())
+    });
+    assert_eq!(clipboard, [selected.clone()]);
+    assert_ne!(session.client_state.focus, history);
+    let buffer = session.client_state.views[&session.client_state.focus]
+        .location
+        .buffer;
+    let Buffer::PreviewDiff { diff, .. } = &session.buffers[&buffer] else {
+        panic!("the commit command should focus a native diff");
+    };
+    let expected = git(
+        &fixture,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            &format!("{selected}^"),
+            &selected,
+        ],
+    );
+    assert_eq!(diff.raw, format!("{expected}\n"));
+    assert_eq!(
+        diff.source,
+        Some(zess_git::DiffSource::Commit {
+            commit: selected.clone()
+        })
+    );
+    assert!(session.command_candidates("git.diff.stage-hunk").is_empty());
+
+    session
+        .execute_command("preview.return", &json!({}))
+        .unwrap();
+    assert_eq!(session.client_state.focus, history);
+    assert_eq!(
+        session.client_state.views[&history]
+            .location
+            .selection
+            .primary
+            .as_ref(),
+        Some(&selected)
+    );
+}
+
+#[test]
 fn changes_show_only_the_diff_sides_present_in_the_selected_file() {
     for (staged, unstaged, expected) in [
         (false, true, vec!["unstaged"]),

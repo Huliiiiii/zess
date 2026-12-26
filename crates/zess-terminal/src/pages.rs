@@ -69,6 +69,7 @@ enum PreviewFocus {
     Automatic,
     Local(u64),
     Requested(u64),
+    RequestedCommitDiff(u64),
 }
 
 #[expect(
@@ -1406,11 +1407,17 @@ impl Pages {
         }
         if let Some(page) = self.stack.last_mut()
             && page.position.source.kind.as_str() == kind
-            && (event == "preview"
-                || (event == "open" && matches!(kind, "git" | "git-commit-files")))
         {
-            // A preview reply for this generation refers to the current selection.
-            page.preview_focus = PreviewFocus::Requested(page.generation());
+            let generation = page.generation();
+            page.preview_focus = match (kind, event) {
+                ("git-history", "show-commit-diff") => {
+                    PreviewFocus::RequestedCommitDiff(generation)
+                }
+                (_, "preview") | ("git" | "git-commit-files", "open") => {
+                    PreviewFocus::Requested(generation)
+                }
+                _ => return,
+            };
         }
     }
 

@@ -95,6 +95,8 @@ enum Event {
     YankName,
     YankContent,
     YankDiff,
+    YankCommit,
+    ShowCommitDiff,
     ToggleIgnored,
     Create,
     Rename,
@@ -144,6 +146,8 @@ impl Event {
             "yank-name" => Self::YankName,
             "yank-content" => Self::YankContent,
             "yank-diff" => Self::YankDiff,
+            "yank-commit" => Self::YankCommit,
+            "show-commit-diff" => Self::ShowCommitDiff,
             "toggle_ignored" => Self::ToggleIgnored,
             "create" => Self::Create,
             "rename" => Self::Rename,
@@ -553,6 +557,18 @@ impl BuiltinPlugins {
             ("exclude", "Ignore in info/exclude", &["i", "l"][..]),
         ] {
             browser::bind_event(registry, "git", event, description, keys);
+        }
+        for (event, description, key) in [
+            ("show-commit-diff", "Show all changes in this commit", "d"),
+            ("yank-commit", "Yank full commit ID", "y"),
+        ] {
+            browser::bind_event(
+                registry,
+                "git-history",
+                event,
+                description,
+                &["space", "g", key],
+            );
         }
         let back = browser::register_buffer_command(
             registry,

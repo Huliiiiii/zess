@@ -1151,7 +1151,12 @@ impl BufferPlugin for Git {
         let mut command_primary = input.selection.primary.as_deref();
         if matches!(
             event,
-            Event::Open | Event::Preview | Event::Edit | Event::EditLayer
+            Event::Open
+                | Event::Preview
+                | Event::Edit
+                | Event::EditLayer
+                | Event::ShowCommitDiff
+                | Event::YankCommit
         ) && let Some(id) = command_primary
         {
             let available = match self.page {

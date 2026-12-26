@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde_json::json;
-use zess_git::{DiffSide, DiffSource};
+use zess_git::{DiffSide, DiffSource, DiffTarget};
 use zess_plugin::{
     HostRequest, Navigation, PluginInput, PluginOutput, PreviewContent, PreviewLayout, PreviewPane,
 };
@@ -11,6 +11,21 @@ use super::{
     DiffRefresh, Event, GitOptions, GitView, LoadResult, Model, MutationState, Page, Services,
 };
 use crate::builtin::browser::PreviewQuery;
+
+impl PreviewQuery {
+    pub(super) fn commit_diff(commit: &str, path: &str, files: Vec<DiffTarget>) -> Self {
+        Self {
+            request: QueryRequest::DiffFiles {
+                source: DiffSource::Commit {
+                    commit: commit.to_owned(),
+                },
+                files,
+                render: None,
+            },
+            path: path.to_owned(),
+        }
+    }
+}
 
 pub(super) struct PreviewUpdate<'a> {
     pub(super) services: &'a Services,
@@ -47,8 +62,19 @@ impl PreviewUpdate<'_> {
             .iter()
             .find(|commit| Some(commit.oid.as_str()) == primary);
         view.history.column_alignment = options.column_alignment;
-        view.history
-            .update(services, preview_event, input, commit, output)?;
+        view.history.update(
+            &mut view.browser,
+            services,
+            preview_event,
+            input,
+            commit,
+            output,
+        )?;
+        if event == Event::YankCommit
+            && let Some(oid) = command_primary
+        {
+            view.yanks.queue_value(input, oid.to_owned(), output)?;
+        }
         if !matches!(model.result, LoadResult::Failed(_)) {
             let display = output.display.as_mut().unwrap();
             display.status = view.history.status(view_primary, display.loading);
@@ -231,17 +257,11 @@ impl PreviewUpdate<'_> {
         else {
             return self.empty();
         };
-        let path = item.path();
-        let query = Some(PreviewQuery {
-            request: QueryRequest::DiffFiles {
-                source: DiffSource::Commit {
-                    commit: model.commit.clone(),
-                },
-                files: view.tree.file_targets(id, None),
-                render: None,
-            },
-            path: path.into(),
-        });
+        let query = Some(PreviewQuery::commit_diff(
+            &model.commit,
+            item.path(),
+            view.tree.file_targets(id, None),
+        ));
         view.browser
             .update(services, preview_event, input, output, query)?;
         if view.browser.pending() {
@@ -292,11 +312,15 @@ impl PreviewUpdate<'_> {
         let view = &mut *self.view;
         let model = self.model;
         let primary = match event {
-            Event::Open | Event::Preview => command_primary.or(view_primary),
+            Event::Open | Event::Preview | Event::ShowCommitDiff => {
+                command_primary.or(view_primary)
+            }
             _ => view_primary,
         };
         let preview_event = match event {
-            Event::Open | Event::Preview if command_primary.is_none() => Event::Unknown,
+            Event::Open | Event::Preview | Event::ShowCommitDiff if command_primary.is_none() => {
+                Event::Unknown
+            }
             Event::Open if page != Page::History => Event::Preview,
             _ => event,
         };

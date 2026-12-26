@@ -58,28 +58,32 @@ impl Yanks {
         targets: Vec<Target>,
         output: &mut PluginOutput,
     ) -> Result<()> {
-        let register = match input.register {
-            Some(register) => register,
-            None => input
-                .options
-                .get("default-yank-register")
-                .map(|register| {
-                    register
-                        .as_str()
-                        .context("default-yank-register must be a single character")?
-                        .parse::<char>()
-                        .context("default-yank-register must be a single character")
-                })
-                .transpose()?
-                .unwrap_or('+'),
+        let yank = Yank::new(services, event, targets, Yank::register(input)?)?;
+        self.push(yank, input, output);
+        Ok(())
+    }
+
+    pub(super) fn queue_value(
+        &mut self,
+        input: &PluginInput,
+        value: String,
+        output: &mut PluginOutput,
+    ) -> Result<()> {
+        let yank = Yank {
+            register: Yank::register(input)?,
+            operation_id: None,
+            state: YankState::Ready(vec![value]),
         };
-        let mut yank = Yank::new(services, event, targets, register)?;
+        self.push(yank, input, output);
+        Ok(())
+    }
+
+    fn push(&mut self, mut yank: Yank, input: &PluginInput, output: &mut PluginOutput) {
         yank.operation_id = input.context.operation_id.clone();
         if let Some(operation_id) = &yank.operation_id {
             output.pending_operations.push(operation_id.clone());
         }
         self.0.push_back(yank);
-        Ok(())
     }
 
     pub(super) fn advance(&mut self, services: &Services, event: Event, output: &mut PluginOutput) {
@@ -89,6 +93,7 @@ impl Yanks {
         }
         while self.0.front().is_some_and(|yank| {
             yank.operation_id.is_none()
+                || matches!(yank.state, YankState::Ready(_))
                 || matches!(&yank.state, YankState::Queued { requests, .. } if requests.is_empty())
         }) {
             let Some(mut publication) = self.poll_next(services) else {
@@ -181,6 +186,26 @@ enum YankState {
 }
 
 impl Yank {
+    fn register(input: &PluginInput) -> Result<char> {
+        let register = match input.register {
+            Some(register) => register,
+            None => input
+                .options
+                .get("default-yank-register")
+                .map(|register| {
+                    register
+                        .as_str()
+                        .context("default-yank-register must be a single character")?
+                        .parse::<char>()
+                        .context("default-yank-register must be a single character")
+                })
+                .transpose()?
+                .unwrap_or('+'),
+        };
+        zess_plugin::validate_register_write(register)?;
+        Ok(register)
+    }
+
     fn new(
         services: &Services,
         event: Event,
@@ -188,7 +213,6 @@ impl Yank {
         register: char,
     ) -> Result<Self> {
         ensure!(!targets.is_empty(), "Select a path to yank");
-        zess_plugin::validate_register_write(register)?;
         if matches!(event, Event::YankContent | Event::YankDiff) {
             ensure!(
                 targets

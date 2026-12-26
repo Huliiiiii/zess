@@ -239,7 +239,7 @@ impl Page {
                             self.position.selection.primary.as_deref(),
                         );
                     }
-                    if matches!(self.preview_focus, PreviewFocus::Requested(generation) if generation == update.generation)
+                    if matches!(self.preview_focus, PreviewFocus::Requested(generation) | PreviewFocus::RequestedCommitDiff(generation) if generation == update.generation)
                     {
                         self.preview_focus = PreviewFocus::Local(update.generation);
                     }
@@ -277,8 +277,24 @@ impl Page {
                 layout,
                 focus,
             } => {
-                let focus = focus && self.can_focus_preview(generation);
                 let loading = panes.iter().any(zess_plugin::PreviewPane::loading);
+                // Resize can supersede the first focused reply while the same diff is opening.
+                let focus = if !loading
+                    && matches!(self.preview_focus, PreviewFocus::RequestedCommitDiff(current) if current == generation)
+                    && let [
+                        zess_plugin::PreviewPane::View {
+                            content: zess_plugin::PreviewContent::GitDiff { diff },
+                            ..
+                        },
+                    ] = panes.as_slice()
+                    && let zess_git::DiffSource::Commit { commit } = &diff.source
+                    && Some(commit) == self.position.selection.primary.as_ref()
+                {
+                    self.preview_focus = PreviewFocus::Automatic;
+                    true
+                } else {
+                    focus && self.can_focus_preview(generation)
+                };
                 let has_selected_preview = self.has_selected_preview(width, height);
                 if loading && self.position.source.kind.as_str() == "git" {
                     if self.previews.retains_stale_content() {
