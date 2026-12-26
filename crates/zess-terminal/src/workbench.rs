@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use zess_filter::QueryKind;
 use zess_git::DiffSide;
 use zess_plugin::{
-    BindingCatalog, CommandCount, HostRequest, KeyScopeId, ModeId, Navigation, OUTLINE, PreviewArea,
+    BindingCatalog, CommandCount, HostRequest, KeyScopeId, ModeId, Navigation, OUTLINE,
+    PaneCommand, PreviewArea,
 };
 #[cfg(test)]
 use zess_protocol::resource::PageFilter;
@@ -136,6 +137,7 @@ pub(super) struct Workbench {
     other_pages: BTreeMap<u64, Pages>,
     page_drag: Option<u64>,
     panes: Option<DocumentPanes>,
+    pane_zoomed: bool,
     stack: stack::StackState,
     hits: DocumentHits,
     pub(crate) statuslines: crate::statusline::Statuslines,
@@ -825,6 +827,7 @@ impl Workbench {
     }
 
     pub(super) fn restore(&mut self, saved: &WorkspaceView, state: &SessionSnapshot) -> Result<()> {
+        self.pane_zoomed = false;
         self.pages = self.pages.sibling();
         self.pages.restore_page_watermarks(&saved.page_watermarks);
         self.pages.take_requests();
@@ -2250,6 +2253,13 @@ impl Workbench {
             && self.write_or_quit(command, state, effects)?
         {
             return Ok(());
+        }
+        if let Some(command) = PaneCommand::parse(name) {
+            ensure!(
+                arg.unwrap_or_default().is_empty(),
+                "{name} takes no argument"
+            );
+            return self.pane_command(command, state, effects);
         }
         if self.stack_command(name, arg, state, effects)? {
             return Ok(());

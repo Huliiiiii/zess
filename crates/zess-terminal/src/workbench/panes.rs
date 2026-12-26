@@ -34,22 +34,72 @@ impl Workbench {
         }
     }
 
+    pub(super) fn toggle_pane_zoom(&mut self) {
+        self.pane_zoomed = !self.pane_zoomed
+            && self
+                .panes
+                .as_ref()
+                .is_some_and(|panes| panes.panes().len() > 1);
+    }
+
+    pub(super) fn maximized_pane(&self) -> Option<DocumentPane> {
+        if self.fullscreen.is_some() || self.pane_zoomed {
+            self.active_pane()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn pane_rectangles(
         &self,
         width: u16,
         height: u16,
     ) -> Vec<(DocumentPane, PreviewArea)> {
         let area = self.editor_area(width, height);
-        if self.fullscreen.is_some() {
-            return self
-                .active_pane()
-                .map(|pane| (pane, area))
-                .into_iter()
-                .collect();
+        if let Some(pane) = self.maximized_pane() {
+            return vec![(pane, area)];
         }
         self.panes
             .as_ref()
             .map_or_default(|panes| panes.rectangles(area))
+    }
+
+    pub(super) fn pane_command(
+        &mut self,
+        command: PaneCommand,
+        state: &SessionSnapshot,
+        effects: &mut Vec<Effect>,
+    ) -> Result<()> {
+        self.require_workspace()?;
+        ensure!(
+            !self.modal_input_active(),
+            "return to a pane before changing the layout"
+        );
+        let count = self.command_count(state).value().unwrap_or(1);
+        self.cancel_active_command(state);
+
+        let area = self.editor_area(self.width, self.editor.source_height(self.height));
+        let panes = self.panes.as_mut().context("no split panes are open")?;
+        let cells = i32::try_from(count).unwrap_or(i32::MAX);
+        match command {
+            PaneCommand::Close => self.close_active_pane(state)?,
+            PaneCommand::Only => self.close_other_panes(state)?,
+            PaneCommand::Zoom => {
+                self.toggle_pane_zoom();
+                if self.pane_zoomed {
+                    effects.push(Effect::Notice("Pane zoomed".into()));
+                }
+                return Ok(());
+            }
+            PaneCommand::Swap(direction) => panes.swap_direction(direction, area),
+            PaneCommand::Equalize => panes.equalize(),
+            PaneCommand::Narrower => panes.resize(Axis::Vertical, -cells, area),
+            PaneCommand::Wider => panes.resize(Axis::Vertical, cells, area),
+            PaneCommand::Shorter => panes.resize(Axis::Horizontal, -cells, area),
+            PaneCommand::Taller => panes.resize(Axis::Horizontal, cells, area),
+        }
+        self.pane_zoomed = false;
+        Ok(())
     }
 
     pub(super) fn focus_pane_by_command(&mut self, name: &str) {
@@ -104,6 +154,7 @@ impl Workbench {
         previous.set_focused(false);
         self.other_pages.insert(source.view_id, previous);
         self.panes = Some(panes);
+        self.pane_zoomed = false;
         if initial_page {
             self.record_page_split(source.view_id);
         }
@@ -157,6 +208,7 @@ impl Workbench {
         if !panes.close(view_id) {
             return false;
         }
+        self.pane_zoomed = false;
         self.set_page_focus(previous);
         if let Some(pages) = self.other_pages.remove(&view_id) {
             pages.discard();

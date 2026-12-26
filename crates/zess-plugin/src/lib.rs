@@ -56,7 +56,7 @@ mod stack;
 pub use stack::{RowRange, StackCommand};
 
 mod layout;
-pub use layout::{Direction, GitLayoutOptions, Placement};
+pub use layout::{Direction, GitLayoutOptions, PaneCommand, Placement};
 
 mod options;
 pub use options::{

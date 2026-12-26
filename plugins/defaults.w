@@ -34,32 +34,34 @@ configure
   keys global (normal select)
     ("space" "g" "g") "git.sidebar"
     ("space" "m") "session.manager.open"
-for-each
-  lambda : binding
-    match binding
-      : list key command
-        begin
-          configure
-            keys global (normal select)
-              ("C-w" ,key) command
-              ("space" "w" ,key) command
-  list
-    list "v" "vs"
-    list "C-v" "vs"
-    list "s" "sp"
-    list "C-s" "sp"
-    list "w" "focus-next"
-    list "C-w" "focus-next"
-    list "q" "q"
-    list "h" "focus-left"
-    list "C-h" "focus-left"
-    list "j" "focus-down"
-    list "C-j" "focus-down"
-    list "k" "focus-up"
-    list "C-k" "focus-up"
-    list "l" "focus-right"
-    list "C-l" "focus-right"
-configure
+    ("C-w" "v") "vs"
+    ("C-w" "C-v") "vs"
+    ("C-w" "s") "sp"
+    ("C-w" "C-s") "sp"
+    ("C-w" "w") "focus-next"
+    ("C-w" "C-w") "focus-next"
+    ("C-w" "q") "pane-close"
+    ("C-w" "o") "pane-only"
+    ("C-w" "u") "stack.undo"
+    ("C-w" "U") "stack.redo"
+    ("C-w" "z") "pane-zoom"
+    ("C-w" "H") "swap-left"
+    ("C-w" "J") "swap-down"
+    ("C-w" "K") "swap-up"
+    ("C-w" "L") "swap-right"
+    ("C-w" "=") "pane-equalize"
+    ("C-w" "<") "resize-narrower"
+    ("C-w" ">") "resize-wider"
+    ("C-w" "-") "resize-shorter"
+    ("C-w" "+") "resize-taller"
+    ("C-w" "h") "focus-left"
+    ("C-w" "C-h") "focus-left"
+    ("C-w" "j") "focus-down"
+    ("C-w" "C-j") "focus-down"
+    ("C-w" "k") "focus-up"
+    ("C-w" "C-k") "focus-up"
+    ("C-w" "l") "focus-right"
+    ("C-w" "C-l") "focus-right"
   keys text (normal select)
     "h" "move-left"
     "Left" "move-left"

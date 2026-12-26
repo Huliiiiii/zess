@@ -621,19 +621,31 @@ fn the_git_sidebar_and_diff_editor_use_the_global_window_keys() {
                     KeyResolution::Command(actual) if actual == command
                 ));
             }
-            for (key, command) in [("h", "focus-left"), ("l", "focus-right")] {
-                for keys in [
-                    &["C-w".into(), key.into()][..],
-                    &["space".into(), "w".into(), key.into()],
-                ] {
-                    assert!(matches!(
-                        keymap.resolve(&scopes, mode, keys),
-                        KeyResolution::Command(actual) if actual == command
-                    ));
-                }
+            for (key, command) in [
+                ("h", "focus-left"),
+                ("l", "focus-right"),
+                ("q", "pane-close"),
+                ("o", "pane-only"),
+                ("u", "stack.undo"),
+                ("U", "stack.redo"),
+                ("z", "pane-zoom"),
+                ("H", "swap-left"),
+                ("J", "swap-down"),
+                ("K", "swap-up"),
+                ("L", "swap-right"),
+                ("=", "pane-equalize"),
+                ("<", "resize-narrower"),
+                (">", "resize-wider"),
+                ("-", "resize-shorter"),
+                ("+", "resize-taller"),
+            ] {
+                assert!(matches!(
+                    keymap.resolve(&scopes, mode, &["C-w".into(), key.into()]),
+                    KeyResolution::Command(actual) if actual == command
+                ));
             }
         }
-        for key in ["Tab", "v"] {
+        for key in ["Tab", "v", "w"] {
             assert!(matches!(
                 keymap.resolve(&diff, mode, &["space".into(), key.into()]),
                 KeyResolution::Unbound

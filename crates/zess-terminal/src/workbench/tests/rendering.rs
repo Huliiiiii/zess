@@ -417,6 +417,43 @@ fn git_status_counts_and_padding_follow_the_pane_background() {
 }
 
 #[test]
+fn a_counted_resize_moves_the_divider_once_and_swapping_keeps_it_in_place() {
+    let mut terminal = fixtures::Terminal::document("abc");
+    terminal.width = 81;
+    terminal.bindings(&[
+        ("global", "normal", &["C-w", ">"], "resize-wider"),
+        ("global", "normal", &["C-w", "H"], "swap-left"),
+    ]);
+    terminal.native("vsplit");
+    terminal.render();
+    let active = terminal.active_view();
+    let widths = |terminal: &fixtures::Terminal| {
+        terminal
+            .workbench
+            .pane_rectangles(81, 24)
+            .into_iter()
+            .map(|(pane, area)| (pane.view_id, area.width))
+            .collect::<Vec<_>>()
+    };
+
+    for key in ["3", "C-w", ">"] {
+        terminal.key(key);
+    }
+    assert_eq!(widths(&terminal), [(1, 37), (active, 43)]);
+
+    for key in ["C-w", ">"] {
+        terminal.key(key);
+    }
+    assert_eq!(widths(&terminal), [(1, 36), (active, 44)]);
+
+    for key in ["C-w", "H"] {
+        terminal.key(key);
+    }
+    assert_eq!(widths(&terminal), [(active, 36), (1, 44)]);
+    assert_eq!(terminal.active_view(), active);
+}
+
+#[test]
 fn split_panes_keep_the_active_mode_label_whole() {
     for (kind, select, escape) in [
         ("text", "select-mode", "escape"),

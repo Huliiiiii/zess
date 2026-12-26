@@ -714,7 +714,9 @@ impl Workbench {
         }
         if let Some(comparison) = self.git.as_mut().and_then(|git| git.comparison.as_mut()) {
             let pane = comparison.pane;
-            if matches!(self.pane_surface(pane.view_id), PaneSurface::Comparison) {
+            if self.maximized_pane().is_none_or(|active| active == pane)
+                && matches!(self.pane_surface(pane.view_id), PaneSurface::Comparison)
+            {
                 let comparison = self.git.as_mut().unwrap().comparison.as_mut().unwrap();
                 if comparison.mouse(event, scroll_lines, &mut self.documents)?
                     || comparison.index_hit(event)
@@ -1622,10 +1624,13 @@ impl Workbench {
             {
                 let at_left_edge = self.active_pane().is_none_or(|pane| {
                     let height = self.editor.source_height(self.height);
-                    let left = self.editor_area(self.width, height).x;
-                    self.pane_rectangles(self.width, height)
-                        .iter()
-                        .any(|(current, area)| *current == pane && area.x == left)
+                    let area = self.editor_area(self.width, height);
+                    self.panes.as_ref().is_none_or(|panes| {
+                        panes
+                            .rectangles(area)
+                            .iter()
+                            .any(|(current, rect)| *current == pane && rect.x == area.x)
+                    })
                 });
                 if name == "git.sidebar.focus" || at_left_edge {
                     self.focus_git_sidebar(true);

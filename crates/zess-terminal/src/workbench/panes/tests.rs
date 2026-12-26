@@ -232,6 +232,59 @@ fn split_page(state: &SessionSnapshot) -> (Workbench, u64, u64) {
 }
 
 #[test]
+fn pane_zoom_follows_focus_and_restores_the_split() {
+    let state = state();
+    let (mut workbench, left, right) = split_page(&state);
+    let original = workbench.pane_rectangles(80, 24);
+    let command = |workbench: &mut Workbench, name: &str| {
+        workbench
+            .native(name, Value::Null, &state, &mut Vec::new())
+            .unwrap();
+    };
+
+    command(&mut workbench, "pane-zoom");
+    let frame = workbench.render(&state, 80, 24).unwrap();
+    assert_eq!(output(&frame).matches("first item").count(), 1);
+    assert!(workbench.pane_rectangles(80, 24) == [(original[1].0, document_area(80, 24))]);
+    workbench
+        .mouse(
+            &MouseEvent {
+                kind: MouseKind::Press,
+                column: 5,
+                row: 1,
+            },
+            &state,
+            80,
+            24,
+        )
+        .unwrap();
+    assert_eq!(workbench.pages.subscription(), Some(right));
+
+    command(&mut workbench, "focus-left");
+    assert_eq!(workbench.pages.subscription(), Some(left));
+    assert!(workbench.pane_rectangles(100, 30) == [(original[0].0, document_area(100, 30))]);
+    command(&mut workbench, "pane-zoom");
+    assert!(workbench.pane_rectangles(80, 24) == original);
+    assert_eq!(workbench.pages.subscription(), Some(left));
+}
+
+#[test]
+fn splitting_and_closing_a_zoomed_pane_reveal_the_new_layout() {
+    let state = state();
+    let (mut workbench, _, _) = split_page(&state);
+    let original = workbench.pane_rectangles(80, 24);
+
+    workbench.toggle_pane_zoom();
+    workbench.split_pane(Axis::Horizontal, &state).unwrap();
+    assert_eq!(workbench.pane_rectangles(80, 24).len(), 3);
+
+    workbench.toggle_pane_zoom();
+    let split = workbench.active_pane().unwrap();
+    assert!(workbench.close_pane(split.view_id));
+    assert!(workbench.pane_rectangles(80, 24) == original);
+}
+
+#[test]
 fn an_explicit_preview_command_can_focus_its_page_while_the_target_stays_current() {
     let state = state();
     let mut workbench = Workbench::default();

@@ -75,6 +75,69 @@ impl FromStr for Direction {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum PaneCommand {
+    Close,
+    Only,
+    Zoom,
+    Swap(Direction),
+    Equalize,
+    Narrower,
+    Wider,
+    Shorter,
+    Taller,
+}
+
+impl PaneCommand {
+    const ACTIONS: &[(Self, &str, &str)] = &[
+        (
+            Self::Close,
+            "pane-close",
+            "Close the current pane and its pages",
+        ),
+        (Self::Only, "pane-only", "Close all other panes"),
+        (Self::Zoom, "pane-zoom", "Toggle pane zoom"),
+        (
+            Self::Swap(Direction::Left),
+            "swap-left",
+            "Swap with the pane on the left",
+        ),
+        (
+            Self::Swap(Direction::Down),
+            "swap-down",
+            "Swap with the pane below",
+        ),
+        (
+            Self::Swap(Direction::Up),
+            "swap-up",
+            "Swap with the pane above",
+        ),
+        (
+            Self::Swap(Direction::Right),
+            "swap-right",
+            "Swap with the pane on the right",
+        ),
+        (Self::Equalize, "pane-equalize", "Equalize pane sizes"),
+        (Self::Narrower, "resize-narrower", "Decrease pane width"),
+        (Self::Wider, "resize-wider", "Increase pane width"),
+        (Self::Shorter, "resize-shorter", "Decrease pane height"),
+        (Self::Taller, "resize-taller", "Increase pane height"),
+    ];
+
+    pub fn action_infos() -> impl Iterator<Item = (&'static str, &'static str)> {
+        Self::ACTIONS
+            .iter()
+            .map(|&(_, id, description)| (id, description))
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ACTIONS
+            .iter()
+            .find(|(_, id, _)| *id == name)
+            .map(|&(command, _, _)| command)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Placement {
     #[default]

@@ -1,5 +1,7 @@
 use super::*;
-use zess_plugin::{CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, StackCommand};
+use zess_plugin::{
+    CommandScope, CommandSurface, DiffSelectionCommand, HunkMotion, PaneCommand, StackCommand,
+};
 use zess_text::{DiagnosticDirection, SourceCopyCommand};
 
 macro_rules! native_commands {
@@ -147,6 +149,7 @@ pub(super) fn command_line_infos() -> impl Iterator<Item = (&'static str, &'stat
         .iter()
         .copied()
         .chain(StackCommand::action_infos())
+        .chain(PaneCommand::action_infos())
         .filter(|(id, _)| {
             !matches!(
                 *id,
@@ -178,6 +181,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
         .iter()
         .copied()
         .chain(StackCommand::action_infos())
+        .chain(PaneCommand::action_infos())
         .chain(
             DATA_COMMANDS
                 .iter()
@@ -204,6 +208,7 @@ pub(super) fn command_infos() -> impl Iterator<Item = (&'static str, &'static st
 pub(super) enum NativeAction {
     Text(TextCommand),
     Stack,
+    Pane,
     Prompt(PromptCommand),
     Data(DataCommand),
     Help(HelpCommand),
@@ -226,6 +231,9 @@ impl NativeAction {
         }
         if let Some(command) = PromptCommand::parse(name) {
             return Ok(Self::Prompt(command));
+        }
+        if PaneCommand::parse(name).is_some() {
+            return Ok(Self::Pane);
         }
         if StackCommand::action_infos().any(|(id, _)| id == name) {
             return Ok(Self::Stack);
@@ -317,7 +325,9 @@ pub(super) fn native_scope(id: &str) -> CommandScope {
             | EditorCommand::KeySequenceCancel,
         )
         | NativeAction::Prompt(_) => &["global"],
-        NativeAction::Stack | NativeAction::Editor(_) => return CommandScope::Workspace,
+        NativeAction::Stack | NativeAction::Pane | NativeAction::Editor(_) => {
+            return CommandScope::Workspace;
+        }
         NativeAction::Help(_) => &["help"],
         NativeAction::Data(DataCommand::Filter) => &[zess_protocol::FILTER_LIST_KEY_SCOPE],
         NativeAction::Data(DataCommand::MoveDown | DataCommand::MoveUp) => &["data", "files.find"],
@@ -384,6 +394,7 @@ impl Session {
         argument: &Value,
     ) -> Result<()> {
         match action {
+            NativeAction::Pane => bail!("pane commands require a terminal client"),
             NativeAction::Stack => bail!("stack commands require a terminal client"),
             NativeAction::Text(command) => self.text_command(origin, command),
             NativeAction::Prompt(command) => {

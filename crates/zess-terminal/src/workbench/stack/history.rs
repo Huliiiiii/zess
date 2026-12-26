@@ -455,6 +455,7 @@ impl Workbench {
             .collect::<Vec<_>>();
         for pane in closed.into_iter().rev() {
             let view = self.panes.as_mut().unwrap().restore_pane(pane.position);
+            self.pane_zoomed = false;
             let mut pages = self.pages.sibling();
             pages.set_focused(false);
             pages.restore_tabs(pane.inactive_tabs);

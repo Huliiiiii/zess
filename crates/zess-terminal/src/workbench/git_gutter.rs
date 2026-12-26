@@ -179,11 +179,13 @@ impl Workbench {
         if file.is_none() && self.git_gutter.is_none() {
             return;
         }
-        let visible = self
-            .panes
-            .as_ref()
+        let panes = if let Some(pane) = self.maximized_pane() {
+            vec![pane]
+        } else {
+            self.panes.as_ref().map_or_default(DocumentPanes::panes)
+        };
+        let visible = panes
             .into_iter()
-            .flat_map(DocumentPanes::panes)
             .filter(|pane| !self.git_comparison_pane(*pane))
             .filter_map(|pane| {
                 Some(File {

@@ -3869,6 +3869,7 @@ impl Workbench {
     pub(super) fn read_git_project(&mut self, scope: ProjectRead) {
         const MAX_PENDING: usize = 4;
 
+        let maximized = self.maximized_pane();
         let Some(git) = &mut self.git else {
             return;
         };
@@ -3895,7 +3896,12 @@ impl Workbench {
                         .filter(|jump| !matches!(jump.kind, HunkJumpKind::AwaitingPatch(_)))
                         .and_then(|jump| project.next_read(jump.file)),
                     ProjectRead::Selection => project.selection_read(),
-                    ProjectRead::Viewport => project.viewport_read(&self.documents),
+                    ProjectRead::Viewport => {
+                        if maximized.is_some_and(|pane| pane.view_id != project.view_id) {
+                            return None;
+                        }
+                        project.viewport_read(&self.documents)
+                    }
                 });
             let Some(key) = key else {
                 break;
@@ -4073,9 +4079,11 @@ impl Workbench {
         let Some(git) = &self.git else {
             return Ok(false);
         };
+        let maximized = self.maximized_pane();
         let layer = if matches!(event.kind, MouseKind::ScrollUp | MouseKind::ScrollDown) {
             let Some((&id, _)) = git.projects.iter().find(|(_, project)| {
                 project.visible
+                    && maximized.is_none_or(|pane| pane.view_id == project.view_id)
                     && project
                         .area
                         .is_some_and(|area| area.contains(event.column.into(), event.row.into()))
@@ -4092,7 +4100,8 @@ impl Workbench {
             return Ok(false);
         };
         let view_id = project.view_id;
-        if !self.project_diff_pane(view_id) {
+        if maximized.is_some_and(|pane| pane.view_id != view_id) || !self.project_diff_pane(view_id)
+        {
             return Ok(false);
         }
         let git = self.git.as_mut().unwrap();

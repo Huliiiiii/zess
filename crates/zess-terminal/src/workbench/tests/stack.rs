@@ -735,6 +735,64 @@ fn redo_reopens_the_destination_when_navigation_closed_it_after_undo() {
 }
 
 #[test]
+fn redo_keeps_a_dirty_document_until_another_view_can_retain_it() {
+    let (mut workbench, state) = documents(&[7, 8]);
+    native(&mut workbench, &state, "stack.split-right");
+    let right = workbench.active_pane().unwrap().view_id;
+    native(&mut workbench, &state, "pane-close");
+    native(&mut workbench, &state, "stack.undo");
+    workbench
+        .documents
+        .edit(8, right, |text| text.execute(right, TextCommand::Delete))
+        .unwrap();
+    let original = ids(&workbench, right);
+    assert!(
+        workbench
+            .native("stack.redo", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    assert_eq!(ids(&workbench, right), original);
+
+    workbench.document_opened(1, 8, &state);
+    native(&mut workbench, &state, "stack.redo");
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+    assert_eq!(buffers(&workbench, 1), [7, 8]);
+    assert_eq!(workbench.documents.modified(8), Some(true));
+}
+
+#[test]
+fn redo_of_pane_only_keeps_new_layers_and_a_new_split_clears_redo() {
+    let (mut workbench, state) = documents(&[7]);
+    workbench.split_pane(Axis::Vertical, &state).unwrap();
+    let middle = workbench.active_pane().unwrap().view_id;
+    workbench.split_pane(Axis::Horizontal, &state).unwrap();
+    let keep = workbench.active_pane().unwrap().view_id;
+    let original = workbench.panes.as_ref().unwrap().panes();
+    native(&mut workbench, &state, "pane-only");
+    native(&mut workbench, &state, "stack.undo");
+    assert_eq!(workbench.panes.as_ref().unwrap().panes(), original);
+
+    workbench.focus_pane(middle);
+    native(&mut workbench, &state, "stack.open-manager");
+    let manager = workbench.stack_top(middle).unwrap();
+    native(&mut workbench, &state, "redo");
+    assert_eq!(ids(&workbench, middle), [manager]);
+    assert_eq!(buffers(&workbench, keep), [7]);
+    assert!(workbench.panes.as_ref().unwrap().get(1).is_none());
+
+    native(&mut workbench, &state, "stack.undo");
+    assert_eq!(workbench.panes.as_ref().unwrap().panes(), original);
+    workbench.split_pane(Axis::Vertical, &state).unwrap();
+    let split = workbench.workspace_view(&state);
+    assert!(
+        workbench
+            .native("stack.redo", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    assert_eq!(workbench.workspace_view(&state), split);
+}
+
+#[test]
 fn undo_skips_a_split_when_navigation_has_already_closed_its_only_layer() {
     let (mut workbench, state) = documents(&[7, 8]);
     let original = ids(&workbench, 1);

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::num::NonZeroU8;
+use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Serialize};
 pub use zess_plugin::Direction;
@@ -15,29 +15,56 @@ pub enum Axis {
     Vertical,
 }
 
+impl Axis {
+    const fn gap(self) -> usize {
+        match self {
+            Self::Vertical => 1,
+            Self::Horizontal => 0,
+        }
+    }
+
+    const fn extent(self, area: Rect) -> usize {
+        match self {
+            Self::Vertical => area.width,
+            Self::Horizontal => area.height,
+        }
+    }
+}
+
 /// Relative sizes of the first (left or top) and second panes.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SplitRatio(NonZeroU8, NonZeroU8);
+pub struct SplitRatio(NonZeroUsize, NonZeroUsize);
 
 impl SplitRatio {
-    pub const EQUAL: Self = Self(NonZeroU8::MIN, NonZeroU8::MIN);
+    pub const EQUAL: Self = Self(NonZeroUsize::MIN, NonZeroUsize::MIN);
 
     pub const fn new(first: u8, second: u8) -> Self {
+        if first == second && first != 0 {
+            return Self::EQUAL;
+        }
+        Self::from_sizes(first as usize, second as usize)
+    }
+
+    const fn from_sizes(first: usize, second: usize) -> Self {
         Self(
-            NonZeroU8::new(first).expect("the first pane should have a positive weight"),
-            NonZeroU8::new(second).expect("the second pane should have a positive weight"),
+            NonZeroUsize::new(first).expect("the first pane should have a positive weight"),
+            NonZeroUsize::new(second).expect("the second pane should have a positive weight"),
         )
     }
 
-    const fn is_equal(self) -> bool {
-        self.0.get() == self.1.get()
+    // Only the default 1:1 ratio flattens adjacent splits. An explicit
+    // 30:30 divides two groups in half even if their pane counts differ.
+    fn is_automatic(self) -> bool {
+        self == Self::EQUAL
     }
 
     pub fn first_size(self, available: usize) -> usize {
-        let first = usize::from(self.0.get());
-        let second = usize::from(self.1.get());
-        let smaller =
-            (available * first.min(second) / (first + second)).max(usize::from(available >= 2));
+        let first = self.0.get() as u128;
+        let second = self.1.get() as u128;
+        let share = available as u128 * first.min(second) / (first + second);
+        let smaller = usize::try_from(share)
+            .expect("a pane's share cannot exceed the available space")
+            .max(usize::from(available >= 2));
         if first <= second {
             smaller
         } else {
@@ -63,6 +90,12 @@ pub enum Layout<T> {
         first: Box<Self>,
         second: Box<Self>,
     },
+}
+
+enum Resize {
+    NeedsDivider,
+    PreserveGroup,
+    Done,
 }
 
 impl<T: Copy + PartialEq> Layout<T> {
@@ -171,18 +204,146 @@ impl<T: Copy + PartialEq> Layout<T> {
         }
     }
 
-    fn children_on_axis<'a>(&'a self, axis: Axis, out: &mut Vec<&'a Self>) {
+    fn swap(&mut self, a: T, b: T) {
+        match self {
+            Self::Leaf(id) => {
+                if *id == a {
+                    *id = b;
+                } else if *id == b {
+                    *id = a;
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.swap(a, b);
+                second.swap(a, b);
+            }
+        }
+    }
+
+    fn equalize(&mut self) {
+        if let Self::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *ratio = SplitRatio::EQUAL;
+            first.equalize();
+            second.equalize();
+        }
+    }
+
+    fn minimum_size(&self, axis: Axis) -> usize {
+        let Self::Split {
+            axis: split,
+            first,
+            second,
+            ..
+        } = self
+        else {
+            return 1;
+        };
+        let a = first.minimum_size(axis);
+        let b = second.minimum_size(axis);
+        if *split == axis {
+            a + axis.gap() + b
+        } else {
+            a.max(b)
+        }
+    }
+
+    fn resize(
+        &mut self,
+        target: T,
+        axis: Axis,
+        delta: i32,
+        extent: usize,
+        origins: &BTreeMap<T, usize>,
+    ) -> Resize
+    where
+        T: Ord,
+    {
+        let Self::Split {
+            axis: split,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return Resize::NeedsDivider;
+        };
+        let in_first = first.any(&|id| id == target);
+        if *split != axis {
+            let child = if in_first { first } else { second };
+            return match child.resize(target, axis, delta, extent, origins) {
+                Resize::NeedsDivider => Resize::NeedsDivider,
+                Resize::PreserveGroup | Resize::Done => Resize::Done,
+            };
+        }
+
+        // The first leaf of each subtree starts at the subtree's origin,
+        // including when several automatic splits share one row or column.
+        let offset = origins[&second.first()] - origins[&first.first()];
+        let a = offset.saturating_sub(axis.gap());
+        let b = extent - offset;
+        if a == 0 || b == 0 {
+            return Resize::Done;
+        }
+
+        let (child, size) = if in_first {
+            (first.as_mut(), a)
+        } else {
+            (second.as_mut(), b)
+        };
+        let automatic = ratio.is_automatic();
+        match child.resize(target, axis, delta, size, origins) {
+            Resize::Done => return Resize::Done,
+            Resize::PreserveGroup => {
+                // Once a pair is weighted it counts as one group. Keep the
+                // surrounding panes at their previous sizes.
+                if automatic {
+                    *ratio = SplitRatio::from_sizes(a, b);
+                }
+            }
+            Resize::NeedsDivider => {
+                let min_a = first.minimum_size(axis);
+                let min_b = second.minimum_size(axis);
+                if a < min_a || b < min_b {
+                    return Resize::Done;
+                }
+                let cells = delta.unsigned_abs() as usize;
+                let size = if in_first == delta.is_positive() {
+                    a.saturating_add(cells).min(a + b - min_b)
+                } else {
+                    a.saturating_sub(cells).max(min_a)
+                };
+                if size == a {
+                    return Resize::Done;
+                }
+                *ratio = SplitRatio::from_sizes(size, a + b - size);
+            }
+        }
+
+        if automatic {
+            Resize::PreserveGroup
+        } else {
+            Resize::Done
+        }
+    }
+
+    fn children_on_axis<'a>(&'a self, axis: Axis, out: &mut Vec<(&'a Self, usize)>) {
         match self {
             Self::Split {
                 axis: child_axis,
                 ratio,
                 first,
                 second,
-            } if *child_axis == axis && ratio.is_equal() => {
+            } if *child_axis == axis && ratio.is_automatic() => {
                 first.children_on_axis(axis, out);
                 second.children_on_axis(axis, out);
             }
-            _ => out.push(self),
+            _ => out.push((self, self.minimum_size(axis))),
         }
     }
 
@@ -196,25 +357,33 @@ impl<T: Copy + PartialEq> Layout<T> {
                 second,
             } => {
                 let mut children = Vec::new();
-                if ratio.is_equal() {
+                if ratio.is_automatic() {
                     self.children_on_axis(*axis, &mut children);
                 } else {
-                    children.extend([first.as_ref(), second.as_ref()]);
+                    children.extend(
+                        [first.as_ref(), second.as_ref()]
+                            .map(|child| (child, child.minimum_size(*axis))),
+                    );
                 }
                 let count = children.len();
-                let gap = usize::from(*axis == Axis::Vertical);
-                let extent = match axis {
-                    Axis::Vertical => rect.width,
-                    Axis::Horizontal => rect.height,
-                };
+                let gap = axis.gap();
+                let extent = axis.extent(rect);
                 let mut available = extent.saturating_sub(gap * (count - 1));
+                let mut required: usize = children.iter().map(|(_, minimum)| minimum).sum();
                 let mut offset = 0;
-                for (index, child) in children.into_iter().enumerate() {
-                    let size = if index == 0 && !ratio.is_equal() {
+                for (index, (child, minimum)) in children.into_iter().enumerate() {
+                    let preferred = if index == 0 && !ratio.is_automatic() {
                         ratio.first_size(available)
                     } else {
                         available / (count - index)
                     };
+                    required -= minimum;
+                    let size = if available >= minimum + required {
+                        preferred.clamp(minimum, available - required)
+                    } else {
+                        preferred
+                    };
+
                     let area = match axis {
                         Axis::Vertical => Rect {
                             x: rect.x + offset.min(extent),
@@ -471,6 +640,38 @@ impl DocumentPanes {
         let mut rectangles = Vec::new();
         self.layout.page_rectangles(area, &mut rectangles);
         direction.adjacent(view_id, &rectangles)
+    }
+
+    pub fn swap_direction(&mut self, direction: Direction, area: Rect) {
+        let active = self.active().view_id;
+        if let Some(neighbor) = self.neighbor(active, direction, area) {
+            self.layout.swap(active, neighbor);
+        }
+    }
+
+    pub fn equalize(&mut self) {
+        self.layout.equalize();
+    }
+
+    /// Move the nearest divider on this axis by terminal cells. Positive
+    /// deltas give the focused side more space.
+    pub fn resize(&mut self, axis: Axis, delta: i32, area: Rect) {
+        let active = self.active().view_id;
+        let mut rectangles = Vec::new();
+        self.layout.page_rectangles(area, &mut rectangles);
+        let origins: BTreeMap<_, _> = rectangles
+            .into_iter()
+            .map(|(id, rect)| {
+                let origin = match axis {
+                    Axis::Vertical => rect.x,
+                    Axis::Horizontal => rect.y,
+                };
+                (id, origin)
+            })
+            .collect();
+
+        self.layout
+            .resize(active, axis, delta, axis.extent(area), &origins);
     }
 
     pub fn focus_direction(&mut self, direction: Direction, area: Rect) {

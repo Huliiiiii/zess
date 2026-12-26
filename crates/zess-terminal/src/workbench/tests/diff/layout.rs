@@ -256,6 +256,27 @@ fn window_focus_moves_through_both_diff_sides_between_the_sidebar_and_a_split() 
 }
 
 #[test]
+fn swapping_a_project_diff_with_its_sidebar_keeps_the_comparison_side_and_target() {
+    let (mut workbench, state) = open_two_file_project_diff();
+    let sidebar = workbench.active_pane().unwrap().view_id;
+    command(&mut workbench, &state, "focus-right");
+    let project = workbench.active_pane().unwrap();
+    assert!(workbench.active_git_baseline().is_none());
+
+    command(&mut workbench, &state, "swap-left");
+    let panes = workbench.pane_rectangles(161, 24);
+    assert_eq!(panes[0].0, project);
+    assert_eq!(panes[1].0.view_id, sidebar);
+    assert_eq!(workbench.active_document(&state), Some(project));
+    assert!(workbench.active_git_baseline().is_none());
+
+    command(&mut workbench, &state, "git.sidebar.focus");
+    command(&mut workbench, &state, "data.move-down");
+    let target = project_pane(&workbench);
+    assert_eq!((target.view_id, target.buffer_id), (project.view_id, 8));
+}
+
+#[test]
 fn moving_left_from_a_unified_diff_without_deletions_focuses_the_sidebar() {
     let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
     command(&mut workbench, &state, "git.diff.layout.unified");

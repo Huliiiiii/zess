@@ -450,6 +450,7 @@ impl Workbench {
         let panes = self.panes.as_mut().unwrap();
         let previous = panes.active().view_id;
         let (_, target) = panes.split_at_with_ratio(view, side, ratio);
+        self.pane_zoomed = false;
         self.set_page_focus(previous);
         self.stack.layers.insert(target.view_id, vec![]);
         target.view_id
