@@ -1,0 +1,231 @@
+use super::*;
+
+#[test]
+fn a_pending_hunk_jump_returns_to_the_original_file_and_baseline_column() {
+    let (mut workbench, state) = open_project_diff_for(&["alpha.txt", "beta.txt"]);
+    let [alpha] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &alpha,
+        7,
+        "header\nremoved text\nlast\n",
+        "header\nlast\n",
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "removed text");
+    mouse(&mut workbench, &state, &frame, MouseKind::Press, "text");
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    assert_eq!(workbench.active_pane().unwrap().buffer_id, 7);
+
+    let [beta] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &beta,
+        8,
+        "header\n",
+        "header\nadded\n",
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while workbench.active_pane().unwrap().buffer_id != 8 {
+        workbench.poll_git_comparison();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    command(&mut workbench, &state, "jump-backward");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(frame.cursor, Some(hit(&frame, "text")));
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:alpha.txt")
+    );
+    command(&mut workbench, &state, "jump-forward");
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    assert_eq!(frame.cursor, Some(hit(&frame, "added")));
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:beta.txt")
+    );
+}
+
+#[test]
+fn automatic_hunk_advance_and_a_motion_past_the_last_hunk_leave_no_jump() {
+    let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_project_file(
+        &mut workbench,
+        &state,
+        &read,
+        7,
+        "first\ncontext\nsecond\n",
+        "new first\ncontext\nnew second\n",
+    );
+    project_frame_with_deletion(&mut workbench, &state, "first");
+    command(&mut workbench, &state, "git.sidebar.focus-editor");
+    command(&mut workbench, &state, "git.diff.unstage-hunk");
+    assert_eq!(workbench.documents.position(7, 1), Some((2, 0)));
+    command(&mut workbench, &state, HunkMotion::Next.id());
+    command(&mut workbench, &state, "move-right");
+    command(&mut workbench, &state, "jump-backward");
+    assert_eq!(workbench.documents.position(7, 1), Some((2, 1)));
+}
+
+fn select_file_deletion(
+    workbench: &mut Workbench,
+    state: &mut SessionSnapshot,
+    pane: DocumentPane,
+) {
+    state.editor_options.mouse = true;
+    command(workbench, state, "git.diff");
+    let [read] = comparison_reads(workbench).try_into().unwrap();
+    publish_comparison(
+        workbench,
+        state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline: index_snapshot("note.txt", "index", "old text\n"),
+        },
+    );
+    let frame = project_frame_with_deletion(workbench, state, "old text");
+    mouse(workbench, state, &frame, MouseKind::Press, "text");
+}
+
+#[test]
+fn jumping_to_text_on_the_same_layer_leaves_the_file_diff_and_can_return() {
+    let (mut workbench, mut state, pane) = workbench_with_a_modified_document();
+    command(&mut workbench, &state, "goto-file-end");
+    select_file_deletion(&mut workbench, &mut state, pane);
+    command(&mut workbench, &state, "jump-backward");
+    assert!(!workbench.active_git_comparison());
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some((0, 0))
+    );
+    command(&mut workbench, &state, "jump-forward");
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline: index_snapshot("note.txt", "index", "old text\n"),
+        },
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old text");
+    assert_eq!(frame.cursor, Some(hit(&frame, "text")));
+}
+
+fn visit_source_from_file_diff() -> (Workbench, SessionSnapshot, DocumentPane) {
+    let (mut workbench, mut state, pane) = workbench_with_a_modified_document();
+    select_file_deletion(&mut workbench, &mut state, pane);
+    let effects = command(&mut workbench, &state, "preview.open-source");
+    let [Effect::OpenComparisonSource { source, .. }] = effects.as_slice() else {
+        panic!("opening a comparison source should request a document location");
+    };
+    workbench
+        .document_location_opened(*source, pane.buffer_id, Some(0), 1, &state)
+        .unwrap();
+    assert!(!workbench.active_git_comparison());
+    (workbench, state, pane)
+}
+
+#[test]
+fn returning_from_source_waits_for_the_original_file_comparison() {
+    let (mut workbench, state, pane) = visit_source_from_file_diff();
+    command(&mut workbench, &state, "jump-backward");
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    assert_eq!(read.2, DiffSide::Unstaged);
+    assert_eq!(read.3.path, "note.txt");
+    assert!(!workbench.active_git_comparison());
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: read.3.clone(),
+            baseline: index_snapshot("note.txt", "index", "old text\n"),
+        },
+    );
+    let frame = project_frame_with_deletion(&mut workbench, &state, "old text");
+    assert_eq!(frame.cursor, Some(hit(&frame, "text")));
+    command(&mut workbench, &state, "jump-forward");
+    assert!(!workbench.active_git_comparison());
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some((0, 0))
+    );
+}
+
+#[test]
+fn a_different_comparison_cannot_replace_the_source_on_jump_back() {
+    let (mut workbench, state, pane) = visit_source_from_file_diff();
+    let source = workbench.stack_top(pane.view_id);
+    command(&mut workbench, &state, "jump-backward");
+    let [read] = comparison_reads(&workbench).try_into().unwrap();
+    publish_comparison(
+        &mut workbench,
+        &state,
+        &read,
+        pane.buffer_id,
+        GitComparison::Unstaged {
+            target: DiffTarget {
+                path: "another.txt".into(),
+                original_path: None,
+            },
+            baseline: index_snapshot("another.txt", "index", "other\n"),
+        },
+    );
+    assert_eq!(workbench.stack_top(pane.view_id), source);
+    assert!(!workbench.active_git_comparison());
+    assert_eq!(
+        workbench.documents.position(pane.buffer_id, pane.view_id),
+        Some((0, 0))
+    );
+}
+
+#[test]
+fn opening_project_source_and_jumping_back_restores_the_deleted_line() {
+    let (mut workbench, mut state) = show_folded_project_diff();
+    state.buffers.push(zess_protocol::BufferSummary {
+        id: 7,
+        kind: BufferKind::Text {
+            path: Some("review.txt".into()),
+        },
+        modified: false,
+        deleted: false,
+        definition_supported: false,
+        diagnostics: None,
+    });
+    let frame = workbench.render(&state, 100, 12).unwrap();
+    mouse(
+        &mut workbench,
+        &state,
+        &frame,
+        MouseKind::Press,
+        "old opening",
+    );
+    let cursor = workbench.render(&state, 100, 12).unwrap().cursor;
+    assert!(workbench.active_git_baseline().is_some());
+    let effects = command(&mut workbench, &state, "preview.open-source");
+    let [Effect::OpenComparisonSource { source, .. }] = effects.as_slice() else {
+        panic!("the project diff should request a document location");
+    };
+    workbench
+        .document_location_opened(*source, 7, Some(0), 1, &state)
+        .unwrap();
+    assert!(!workbench.active_git_project());
+    command(&mut workbench, &state, "jump-backward");
+    assert!(workbench.active_git_baseline().is_some());
+    assert_eq!(workbench.render(&state, 100, 12).unwrap().cursor, cursor);
+    command(&mut workbench, &state, "jump-forward");
+    assert!(!workbench.active_git_project());
+    assert_eq!(
+        workbench.documents.position(7, source.view_id),
+        Some((0, 0))
+    );
+}

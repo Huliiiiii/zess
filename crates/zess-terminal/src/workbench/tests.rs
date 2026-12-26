@@ -8,6 +8,92 @@ mod rendering;
 mod stack;
 
 #[test]
+fn a_counted_jump_back_leaves_forward_jumps_one_step_apart() {
+    let mut terminal = fixtures::Terminal::document("one\ntwo\nthree\nfour");
+    terminal.bindings(&[
+        ("text", "normal", &["g", "e"], "goto-file-end"),
+        ("text", "normal", &["g", "g"], "goto-file-start"),
+        ("global", "normal", &["C-o"], "jump-backward"),
+        ("global", "normal", &["C-i"], "jump-forward"),
+        ("global", "normal", &["Tab"], "jump-forward"),
+    ]);
+    for (keys, line) in [
+        (&["g", "e"][..], 3),
+        (&["2", "g", "g"], 1),
+        (&["2", "C-o"], 0),
+        (&["C-i"], 3),
+        (&["Tab"], 1),
+    ] {
+        for key in keys {
+            terminal.key(key);
+        }
+        assert_eq!(
+            terminal
+                .workbench
+                .documents
+                .position(7, terminal.active_view()),
+            Some((line, 0)),
+            "{keys:?}"
+        );
+    }
+}
+
+#[test]
+fn search_jumps_restore_the_selection_before_preview_and_each_repeat() {
+    let mut terminal = fixtures::Terminal::document("red bat blue blue");
+    terminal.bindings(&[
+        ("text", "normal", &["/"], "search-forward"),
+        ("global", "prompt", &["Enter"], "prompt.submit"),
+        ("global", "prompt", &["Esc"], "prompt.cancel"),
+    ]);
+    terminal.native("move-right");
+    terminal.key("/");
+    terminal.key("b");
+    assert_eq!(terminal.selection(), (4, 4));
+    terminal.key("l");
+    terminal.key("Enter");
+    assert_eq!(terminal.selection(), (8, 9));
+    terminal.native("search-next");
+    assert_eq!(terminal.selection(), (13, 14));
+    terminal.native("search-previous");
+    assert_eq!(terminal.selection(), (8, 9));
+
+    for key in ["/", "r", "Esc", "/", "z", "Enter"] {
+        terminal.key(key);
+    }
+    for expected in [(13, 14), (8, 9), (1, 1)] {
+        terminal.native("jump-backward");
+        assert_eq!(terminal.selection(), expected);
+    }
+    terminal.native("move-right");
+    terminal.native("jump-backward");
+    assert_eq!(terminal.selection(), (2, 2));
+}
+
+#[test]
+fn jumping_back_from_a_diagnostic_restores_the_word_jump_selection() {
+    let mut terminal = fixtures::Terminal::document("alpha beta gamma");
+    terminal.state.buffers[0].diagnostics = Some(zess_protocol::DocumentDiagnostics {
+        version: 1,
+        ranges: vec![0..3, 11..16],
+    });
+    terminal.render();
+    terminal.native("goto-word");
+    terminal.key("a");
+    terminal.key("a");
+    assert_eq!(terminal.selection(), (6, 9));
+    terminal.native("goto-next-diagnostic");
+    assert_eq!(terminal.selection(), (11, 15));
+    terminal.native("goto-next-diagnostic");
+    terminal.native("move-left");
+
+    terminal.native("jump-backward");
+    assert_eq!(terminal.selection(), (6, 9));
+    terminal.native("jump-backward");
+    assert_eq!(terminal.selection(), (0, 0));
+}
+
+#[test]
 fn git_arguments_are_forwarded_to_the_session_even_when_the_subcommand_is_missing() {
     use zess_plugin::{CommandImplementation, CommandScope, PluginRegistrar, Registry};
 

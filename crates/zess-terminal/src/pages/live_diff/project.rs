@@ -1789,6 +1789,30 @@ impl Editor {
         self.focus_side(side, documents)
     }
 
+    pub(crate) fn restore_jump_selection(
+        &mut self,
+        documents: &mut Documents,
+        focus: DiffFocus,
+        selection: zess_text::Selection,
+    ) {
+        self.cancel_hunk_navigation();
+        let source = if focus.is_baseline() {
+            SectionSource::Baseline
+        } else {
+            SectionSource::Current
+        };
+        self.move_section_cursor(documents, source, |text, view| {
+            let length = text.rope().len_chars();
+            let selection = selection.transform(|mut range| {
+                range.head = range.head.min(length);
+                range.anchor = range.anchor.min(length);
+                range
+            });
+            text.restore_selection(view, selection);
+        });
+        self.focus = focus;
+    }
+
     pub(crate) fn goto_section_point(
         &mut self,
         documents: &mut Documents,

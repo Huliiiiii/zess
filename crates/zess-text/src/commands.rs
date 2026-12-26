@@ -183,7 +183,12 @@ impl TextBuffer {
         self.views.get_mut(&id).unwrap().mode = TextMode::Normal;
     }
 
-    fn goto_file_boundary(&mut self, id: u64, command: TextCommand, explicit_count: Option<usize>) {
+    fn goto_file_boundary(
+        &mut self,
+        id: u64,
+        command: TextCommand,
+        explicit_count: Option<usize>,
+    ) -> Selection {
         let line = match explicit_count {
             Some(count) => count.saturating_sub(1),
             None if command == TextCommand::GotoFileStart => 0,
@@ -197,7 +202,10 @@ impl TextBuffer {
             .clone()
             .transform(|range| range.put_cursor(slice, pos, extend));
 
-        self.views.get_mut(&id).unwrap().selection = selection.ensure_invariants(slice);
+        std::mem::replace(
+            &mut self.views.get_mut(&id).unwrap().selection,
+            selection.ensure_invariants(slice),
+        )
     }
 
     fn select_lines_above(&mut self, id: u64, count: usize) {
@@ -712,7 +720,7 @@ impl TextBuffer {
             | TextCommand::PageHalfUp
             | TextCommand::PageHalfDown => self.move_selection(id, command, count, source_distance),
             TextCommand::GotoFileStart | TextCommand::GotoFileEnd => {
-                self.goto_file_boundary(id, command, explicit_count);
+                effect.jump_origin = Some(self.goto_file_boundary(id, command, explicit_count));
             }
             TextCommand::SelectLines | TextCommand::ExtendLines => {
                 self.select_lines(id, count, command == TextCommand::ExtendLines);
@@ -805,6 +813,7 @@ impl TextBuffer {
                 effect.prompt = Some(self.start_regex_prompt(id, command, selected_register));
             }
             TextCommand::SearchNext | TextCommand::SearchPrevious => {
+                effect.jump_origin = Some(self.views[&id].selection.clone());
                 self.repeat_search(id, command, selected_register, count)?;
             }
             TextCommand::CollapseSelection => {
@@ -1283,8 +1292,9 @@ impl TextBuffer {
                     } else {
                         range.with_direction(Direction::Forward)
                     };
-                    view.selection = Selection::single(range.anchor, range.head)
+                    let selection = Selection::single(range.anchor, range.head)
                         .ensure_invariants(self.rope.slice(..));
+                    effect.jump_origin = Some(std::mem::replace(&mut view.selection, selection));
                     view.scroll_mode = ScrollMode::FollowSelection;
                 }
             } else if index * 26 < words.len() {

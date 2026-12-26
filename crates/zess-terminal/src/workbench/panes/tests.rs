@@ -153,6 +153,7 @@ fn reopening_a_cached_page_does_not_apply_an_open_from_its_previous_activation()
                 line: 0,
                 fullscreen: true,
             }),
+            None,
             &state,
         )
         .unwrap();
@@ -820,6 +821,7 @@ fn restoring_a_view_after_document_shrink_preserves_its_positions_within_the_doc
             1,
             vec![Layer {
                 id: 1,
+                temporary: false,
                 content: LayerContent::Document {
                     buffer_id: 7,
                     position: Some(DocumentViewState {

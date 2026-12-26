@@ -357,6 +357,7 @@ fn reattaching_includes_the_documents_of_a_saved_split() {
     panes.set_buffer(new.view_id, other);
     let stack = [covered, focused].map(|buffer_id| Layer {
         id: buffer_id,
+        temporary: false,
         content: LayerContent::Document {
             buffer_id,
             position: None,

@@ -5,6 +5,7 @@ use zess_protocol::{
 
 use super::*;
 
+mod jumps;
 mod manager;
 
 fn snapshot(buffer_id: u64) -> DocumentEvent {
@@ -326,7 +327,7 @@ fn undoing_a_close_after_reopening_a_cached_page_restores_an_independent_view() 
 }
 
 #[test]
-fn returning_from_a_second_visit_to_the_same_document_restores_the_first_cursor() {
+fn jumping_within_a_document_restores_the_first_cursor_without_adding_a_layer() {
     let (mut workbench, state) = documents(&[7]);
     let pane = workbench.active_document(&state).unwrap();
     workbench
@@ -340,9 +341,9 @@ fn returning_from_a_second_visit_to_the_same_document_restores_the_first_cursor(
         .document_location_opened(pane, 7, Some(6), 1, &state)
         .unwrap();
     assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 6)));
-    assert_eq!(buffers(&workbench, 1), [7, 7]);
+    assert_eq!(buffers(&workbench, 1), [7]);
 
-    native(&mut workbench, &state, "quit");
+    native(&mut workbench, &state, "jump-backward");
     assert_eq!(workbench.documents.position(7, pane.view_id), Some((0, 2)));
     assert_eq!(buffers(&workbench, 1), [7]);
 }
@@ -358,8 +359,13 @@ fn edits_after_reconnect_move_the_cursor_of_a_covered_visit_to_the_same_document
             Ok(TextEffect::default())
         })
         .unwrap();
+    workbench.document_opened(pane.view_id, 7, &state);
     workbench
-        .document_location_opened(pane, 7, Some(2), 1, &state)
+        .documents
+        .edit(7, pane.view_id, |text| {
+            text.select_at(pane.view_id, 2, false);
+            Ok(TextEffect::default())
+        })
         .unwrap();
     let saved = workbench.workspace_view(&state);
 
@@ -479,6 +485,28 @@ fn undoing_a_paste_keeps_the_manager_opened_after_it_and_skips_an_unchanged_move
         .unwrap();
     native(&mut workbench, &state, "undo");
     assert_eq!(ids(&workbench, 1), [original[0], original[1], latest]);
+}
+
+#[test]
+fn splitting_a_temporary_layer_keeps_it_across_stack_undo_and_redo() {
+    for command in ["stack.split-right", "vsplit"] {
+        let (mut workbench, state) = documents(&[7, 8]);
+        workbench.stack.layers.get_mut(&1).unwrap()[1].temporary = true;
+        let original = ids(&workbench, 1);
+
+        native(&mut workbench, &state, command);
+        let right = workbench.active_pane().unwrap().view_id;
+        assert_eq!(buffers(&workbench, right), [8]);
+        assert!(!workbench.stack.layers[&right][0].temporary);
+
+        native(&mut workbench, &state, "stack.undo");
+        assert_eq!(ids(&workbench, 1), original);
+        assert!(!workbench.stack.layers[&1][1].temporary);
+
+        native(&mut workbench, &state, "stack.redo");
+        assert_eq!(buffers(&workbench, right), [8]);
+        assert!(!workbench.stack.layers[&right][0].temporary);
+    }
 }
 
 #[test]

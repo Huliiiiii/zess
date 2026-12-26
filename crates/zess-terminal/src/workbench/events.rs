@@ -68,6 +68,7 @@ impl Workbench {
         key: Option<&str>,
         apply: impl FnOnce(&mut Self) -> Result<Vec<Effect>>,
     ) -> Result<Vec<Effect>> {
+        self.cancel_document_jump();
         let input = key.filter(|_| state.editor_hooks.input);
         if input.is_none() && !state.editor_hooks.selection_changed {
             return apply(self);

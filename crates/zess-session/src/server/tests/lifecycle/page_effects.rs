@@ -213,6 +213,7 @@ fn force_close_observes_live_entries_before_workspace_checkpoints() {
                 1,
                 vec![Layer {
                     id: 1,
+                    temporary: false,
                     content: LayerContent::Document {
                         buffer_id,
                         position: None,

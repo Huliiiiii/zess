@@ -77,6 +77,8 @@ impl FromStr for Direction {
 
 #[derive(Clone, Copy)]
 pub enum PaneCommand {
+    JumpBackward,
+    JumpForward,
     Close,
     Only,
     Zoom,
@@ -90,6 +92,8 @@ pub enum PaneCommand {
 
 impl PaneCommand {
     const ACTIONS: &[(Self, &str, &str)] = &[
+        (Self::JumpBackward, "jump-backward", "Go to an older jump"),
+        (Self::JumpForward, "jump-forward", "Go to a newer jump"),
         (
             Self::Close,
             "pane-close",

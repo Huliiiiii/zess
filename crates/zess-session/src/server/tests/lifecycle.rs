@@ -409,6 +409,7 @@ fn a_new_terminal_recovers_the_last_confirmed_workspace_view() {
             pane.view_id,
             vec![Layer {
                 id: 1,
+                temporary: false,
                 content: LayerContent::Document {
                     buffer_id,
                     position: Some(DocumentViewState {

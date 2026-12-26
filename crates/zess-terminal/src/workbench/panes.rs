@@ -73,7 +73,7 @@ impl Workbench {
         self.require_workspace()?;
         ensure!(
             !self.modal_input_active(),
-            "return to a pane before changing the layout"
+            "return to a pane before running a pane command"
         );
         let count = self.command_count(state).value().unwrap_or(1);
         self.cancel_active_command(state);
@@ -82,6 +82,8 @@ impl Workbench {
         let panes = self.panes.as_mut().context("no split panes are open")?;
         let cells = i32::try_from(count).unwrap_or(i32::MAX);
         match command {
+            PaneCommand::JumpBackward => return self.navigate_jumps(false, count, state),
+            PaneCommand::JumpForward => return self.navigate_jumps(true, count, state),
             PaneCommand::Close => self.close_active_pane(state)?,
             PaneCommand::Only => self.close_other_panes(state)?,
             PaneCommand::Zoom => {
@@ -167,6 +169,9 @@ impl Workbench {
             self.split_git_layer(source.view_id, target.view_id);
         }
         self.initialize_stack(target);
+        if let Some(id) = self.stack_top(source.view_id) {
+            self.keep_layer(id);
+        }
         let inserted = self.stack.layers[&target.view_id]
             .iter()
             .map(|layer| layer.id)

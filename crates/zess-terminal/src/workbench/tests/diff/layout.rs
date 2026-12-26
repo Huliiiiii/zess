@@ -26,6 +26,7 @@ fn opening_a_worktree_file_from_the_sidebar_keeps_the_sidebar_beside_the_source(
                 line: 0,
                 fullscreen: false,
             }),
+            None,
             state,
         )
         .unwrap();

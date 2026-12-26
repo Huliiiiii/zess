@@ -25,6 +25,9 @@ configure
 
   keys global (normal select)
     ":" "command-prompt"
+    "C-o" "jump-backward"
+    "C-i" "jump-forward"
+    "Tab" "jump-forward"
     ("space" "?") "help"
     ("space" "e") "files"
     ("space" "/") "workspace.search.open"

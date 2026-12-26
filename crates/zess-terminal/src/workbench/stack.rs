@@ -6,6 +6,8 @@ use zess_protocol::workspace_view::{Layer, LayerContent, layout::SplitRatio};
 mod close;
 mod commands;
 mod history;
+mod jumps;
+pub(super) use jumps::{JumpLocation, JumpRestore};
 pub(super) mod manager;
 mod placement;
 mod save;
@@ -25,6 +27,8 @@ pub(super) struct StackState {
     choosing_register: bool,
     register: Option<char>,
     history: History,
+    jumps: BTreeMap<u64, jumps::JumpHistory>,
+    replay: Option<jumps::Replay>,
     saving: Option<save::PendingSave>,
 }
 
@@ -33,6 +37,7 @@ impl StackState {
         self.next_id += 1;
         Layer {
             id: self.next_id,
+            temporary: false,
             content,
         }
     }
@@ -69,6 +74,7 @@ impl StackState {
             self.history
                 .forget_layers(&layers.iter().map(|l| l.id).collect::<Vec<_>>());
         }
+        self.jumps.remove(&view);
         self.mounted.remove(&view);
     }
 }
@@ -255,6 +261,7 @@ impl Workbench {
                 saved.layer_watermark += 1;
                 vec![Layer {
                     id: saved.layer_watermark,
+                    temporary: false,
                     content: LayerContent::Document {
                         buffer_id: pane.buffer_id,
                         position: None,
@@ -297,7 +304,7 @@ impl Workbench {
                     layer.content = LayerContent::Page(Box::new(page));
                 } else {
                     saved.layer_watermark += 1;
-                    layers.push(Layer { id: saved.layer_watermark, content: LayerContent::Page(Box::new(page)) });
+                    layers.push(Layer { id: saved.layer_watermark, temporary: false, content: LayerContent::Page(Box::new(page)) });
                 }
             }
         }
@@ -309,6 +316,7 @@ impl Workbench {
             self.documents.remove_view(key);
             self.positions.retain(|(_, view), _| *view != key);
         }
+        self.stack.jumps.clear();
         self.stack.history = History::default();
         self.stack.mounted.clear();
         self.stack.managers.clear();
@@ -427,6 +435,18 @@ impl Workbench {
         }
     }
 
+    pub(super) fn keep_edited_document(&mut self, pane: DocumentPane) {
+        if let Some(layer) = self
+            .stack
+            .layers
+            .get_mut(&pane.view_id)
+            .and_then(|layers| layers.last_mut())
+            && matches!(layer.content, LayerContent::Document {buffer_id,..} if buffer_id == pane.buffer_id)
+        {
+            layer.temporary = false;
+        }
+    }
+
     pub(super) fn visit_document(&mut self, view: u64, buffer_id: u64) {
         if let Some(pane) = self
             .panes
@@ -434,6 +454,14 @@ impl Workbench {
             .and_then(|p| p.panes().into_iter().find(|p| p.view_id == view))
         {
             self.capture_stack(pane);
+            if let Some(layer) = self.stack.layers[&view].iter().rev().find(|layer| {
+                layer.temporary && matches!(layer.content, LayerContent::Document { buffer_id: id, .. } if id == buffer_id)
+            }) {
+                let id = layer.id;
+                self.keep_layer(id);
+                self.reveal_stack_layer(id).expect("the temporary layer is live and has a valid view");
+                return;
+            }
             let id = self.push_layer(
                 view,
                 LayerContent::Document {
@@ -569,6 +597,7 @@ impl Workbench {
                 Some(Layer {
                     id,
                     content: LayerContent::Manager(position),
+                    ..
                 }) => {
                     self.stack
                         .managers
@@ -582,6 +611,7 @@ impl Workbench {
                             buffer_id,
                             position,
                         },
+                    ..
                 }) => {
                     if self.stack.mounted.insert(view, (id, buffer_id)).is_some() {
                         continue;

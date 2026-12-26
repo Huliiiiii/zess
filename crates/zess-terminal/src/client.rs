@@ -376,7 +376,6 @@ impl<C: Clipboard> ClientSession<C> {
         ui: &mut ClientUiState,
     ) -> Result<InputOutcome> {
         self.commands.next_interaction();
-        self.workbench.cancel_document_jump();
         match result {
             Ok(effects) => {
                 let state = &self

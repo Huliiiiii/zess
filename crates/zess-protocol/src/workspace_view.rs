@@ -164,6 +164,9 @@ impl LayerContent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: u64,
+    /// Jumping back to another layer may remove this layer from the stack.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
     pub content: LayerContent,
 }
 

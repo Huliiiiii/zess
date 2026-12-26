@@ -120,7 +120,10 @@ struct PendingSymbolJump {
 }
 
 enum HunkJumpKind {
-    Motion { sidebar: bool },
+    Motion {
+        sidebar: bool,
+        origin: Option<JumpLocation>,
+    },
     AwaitingPatch(PatchSource),
     AppliedPatch,
 }
@@ -1613,6 +1616,58 @@ impl ProjectDiff {
         self.top_line = None;
     }
 
+    pub(super) fn active_combined(&self) -> bool {
+        self.combined_path(self.active)
+            .is_some_and(|path| self.combined.contains_key(path))
+    }
+
+    pub(super) fn jump_file(
+        &self,
+        side: DiffSide,
+        target: &DiffTarget,
+        combined: bool,
+        source: SectionSource,
+        documents: &Documents,
+    ) -> Option<usize> {
+        let index = self.file(&target.path)?;
+        let file = &self.files[index];
+        if self.retained(index) || file.target(side) != Some(target) {
+            return None;
+        }
+        let editor = if combined {
+            &self.combined.get(&target.path)?.editor
+        } else {
+            file.editor(side, &self.editors)?
+        };
+        editor.section_source(documents, source)?;
+        Some(index)
+    }
+
+    pub(super) fn restore_jump(
+        &mut self,
+        file: usize,
+        side: DiffSide,
+        combined: bool,
+        point: &jumps::GitPoint,
+        documents: &mut Documents,
+    ) {
+        self.jump(file);
+        let entry = &self.files[file];
+        self.explicit_comparison = if combined || entry.staged.is_none() || entry.unstaged.is_none()
+        {
+            None
+        } else {
+            Some((entry.path.clone(), side))
+        };
+        self.enter_row = None;
+        let layout = self.effective_layout();
+        let editor = self
+            .active_editor_mut()
+            .expect("the selected comparison was loaded before the jump");
+        point.restore(editor, documents);
+        editor.reveal_section_cursor(documents, layout);
+    }
+
     fn jump(&mut self, file: usize) {
         self.cancel_hunk_jump();
         self.text_selection = None;
@@ -2273,6 +2328,7 @@ impl ProjectDiff {
         &mut self,
         motion: HunkMotion,
         sidebar_count: Option<usize>,
+        origin: Option<JumpLocation>,
         documents: &mut Documents,
     ) {
         if self.files.is_empty() {
@@ -2299,6 +2355,7 @@ impl ProjectDiff {
         self.hunk_jump = Some(HunkJump {
             kind: HunkJumpKind::Motion {
                 sidebar: sidebar_count.is_some(),
+                origin,
             },
             motion,
             file,
@@ -2394,29 +2451,27 @@ impl ProjectDiff {
         }
     }
 
-    fn advance_hunk_jump(&mut self, documents: &mut Documents, sidebar: bool) -> bool {
-        let Some(mut jump) = self.hunk_jump.take() else {
-            return false;
-        };
-        if sidebar != matches!(jump.kind, HunkJumpKind::Motion { sidebar: true }) {
-            return false;
+    fn advance_hunk_jump(
+        &mut self,
+        documents: &mut Documents,
+        sidebar: bool,
+    ) -> Option<HunkJumpKind> {
+        let mut jump = self.hunk_jump.take()?;
+        if sidebar != matches!(jump.kind, HunkJumpKind::Motion { sidebar: true, .. }) {
+            return None;
         }
         if matches!(jump.kind, HunkJumpKind::AwaitingPatch(_)) {
             self.hunk_jump = Some(jump);
-            return false;
+            return None;
         }
         self.find_hunk(&mut jump, documents);
         if jump.remaining > 0 || self.hunk_pending(jump.file, documents) {
             self.hunk_jump = Some(jump);
-            return false;
+            return None;
         }
-        let Some((file, hunk)) = jump.destination else {
-            return false;
-        };
+        let (file, hunk) = jump.destination?;
         let split = self.effective_layout() == Layout::Split;
-        let Some(editor) = self.editor_mut(file) else {
-            return false;
-        };
+        let editor = self.editor_mut(file)?;
         let source = hunk_source(&hunk, jump.baseline);
         let baseline = source == SectionSource::Baseline;
         let (target, _) = source.comparison_ranges(&hunk);
@@ -2424,7 +2479,7 @@ impl ProjectDiff {
             .project_hunks()
             .any(|change| source.comparison_ranges(change).0 == target)
         {
-            return false;
+            return None;
         }
         let line = target.start;
         if matches!(jump.kind, HunkJumpKind::AppliedPatch) {
@@ -2444,7 +2499,7 @@ impl ProjectDiff {
         }
         self.enter_row = None;
         self.cursor = ViewportCursor::RevealHunk;
-        true
+        Some(jump.kind)
     }
 
     fn viewport_read(&self, documents: &Documents) -> Option<ComparisonKey> {
@@ -3388,15 +3443,18 @@ impl Workbench {
             .git
             .as_mut()
             .and_then(GitWorkspace::project_mut)
-            .is_some_and(|project| project.advance_hunk_jump(&mut self.documents, sidebar));
-        if moved {
-            self.focus_git_project_editor();
-            self.sync_git_project_sidebar();
-            self.activate_git_project();
-        } else {
+            .and_then(|project| project.advance_hunk_jump(&mut self.documents, sidebar));
+        let Some(kind) = moved else {
             self.read_git_project(ProjectRead::Hunk);
+            return false;
+        };
+        self.focus_git_project_editor();
+        self.sync_git_project_sidebar();
+        self.activate_git_project();
+        if let HunkJumpKind::Motion { origin, .. } = kind {
+            self.record_jump(origin);
         }
-        moved
+        true
     }
 
     pub(in crate::workbench) fn submit_git_project_patch(&mut self, id: zess_protocol::RequestId) {
@@ -3431,12 +3489,16 @@ impl Workbench {
         false
     }
 
-    pub(in crate::workbench) fn begin_git_project_hunk_jump(&mut self, motion: HunkMotion) {
+    pub(super) fn begin_git_project_hunk_jump(
+        &mut self,
+        motion: HunkMotion,
+        origin: Option<JumpLocation>,
+    ) {
         let sidebar_count = self
             .git_sidebar_focused()
             .then(|| std::mem::take(&mut self.page_count).value().unwrap_or(1));
         if let Some(project) = self.git.as_mut().and_then(GitWorkspace::project_mut) {
-            project.begin_hunk_jump(motion, sidebar_count, &mut self.documents);
+            project.begin_hunk_jump(motion, sidebar_count, origin, &mut self.documents);
             self.poll_git_project_hunk_jump();
         }
     }
@@ -3841,7 +3903,7 @@ impl Workbench {
 
         if documents_to_stage.is_empty() && changes.is_empty() {
             if advance {
-                self.begin_git_project_hunk_jump(HunkMotion::Next);
+                self.begin_git_project_hunk_jump(HunkMotion::Next, None);
             } else {
                 ensure!(
                     matches!(action, HunkAction::Stage | HunkAction::Unstage),

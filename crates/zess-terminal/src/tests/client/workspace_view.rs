@@ -320,6 +320,7 @@ fn a_replayed_page_open_waits_for_the_covered_page_and_its_saved_layer() {
             vec![
                 Layer {
                     id: 1,
+                    temporary: false,
                     content: LayerContent::Document {
                         buffer_id: 7,
                         position: Some(DocumentViewState {
@@ -334,6 +335,7 @@ fn a_replayed_page_open_waits_for_the_covered_page_and_its_saved_layer() {
                 },
                 Layer {
                     id: 2,
+                    temporary: false,
                     content: LayerContent::Page(Box::new(PagePosition {
                         page_id,
                         clone_from: None,
@@ -394,6 +396,7 @@ fn a_replayed_page_open_waits_for_the_covered_page_and_its_saved_layer() {
     restored.layer_watermark = 3;
     restored.stacks.get_mut(&3).unwrap().push(Layer {
         id: 3,
+        temporary: false,
         content: LayerContent::Manager(zess_protocol::workspace_view::ManagerPosition {
             target: 3,
             selection: zess_plugin::ItemSelection::default(),
@@ -1014,6 +1017,7 @@ fn reconnect_preserves_the_latest_cursor_position_after_a_save_confirmation_is_l
             3,
             vec![Layer {
                 id: 1,
+                temporary: false,
                 content: LayerContent::Document {
                     buffer_id: 7,
                     position: Some(DocumentViewState {

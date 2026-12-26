@@ -393,6 +393,7 @@ fn an_unsubscribed_files_clone_retains_its_clients_model_until_discarded() {
             1,
             vec![Layer {
                 id: 1,
+                temporary: false,
                 content: LayerContent::Page(Box::new(page)),
             }],
         )]

@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use helix_core::{
-    Assoc, LineEnding, Range, Rope, RopeSlice, Selection, SmallVec, Transaction,
+    Assoc, LineEnding, Range, Rope, RopeSlice, SmallVec, Transaction,
     chars::char_is_word,
     doc_formatter::{DocumentFormatter, FormattedGrapheme, TextFormat},
     graphemes::{Grapheme, next_grapheme_boundary, prev_grapheme_boundary},
@@ -35,6 +35,7 @@ pub mod diff;
 mod source;
 mod wrap;
 pub use diagnostics::DiagnosticDirection;
+pub use helix_core::Selection;
 pub use source::{SourceCopyCommand, SourceLine};
 pub use wrap::wrap_indicator_width;
 pub use zess_protocol::editor_events::Cursor;
@@ -510,6 +511,8 @@ impl TextView {
 #[derive(Default, Debug)]
 pub struct TextEffect {
     pub changed: bool,
+    /// Selection before a completed jump, excluding intermediate search previews.
+    pub jump_origin: Option<Selection>,
     pub prompt: Option<TextPromptKind>,
     pub message: Option<String>,
     pub clipboard: Option<String>,
@@ -689,6 +692,25 @@ struct SavedFile {
     contents: Rope,
 }
 
+/// A selection that follows transactions without keeping the buffer or a view alive.
+#[derive(Clone)]
+pub struct TrackedSelection(Arc<Mutex<Selection>>);
+
+impl TrackedSelection {
+    pub fn selection(&self) -> Selection {
+        self.0
+            .lock()
+            .expect("only selection mapping locks this value")
+            .clone()
+    }
+}
+
+impl PartialEq for TrackedSelection {
+    fn eq(&self, other: &Self) -> bool {
+        self.selection() == other.selection()
+    }
+}
+
 pub struct TextBuffer {
     syntax_provider: Arc<dyn SyntaxProvider>,
     filesystem: Arc<dyn FileSystem>,
@@ -705,6 +727,7 @@ pub struct TextBuffer {
     saved_file: Option<SavedFile>,
     group: EditTransaction,
     views: HashMap<u64, TextView>,
+    tracked: Vec<std::sync::Weak<Mutex<Selection>>>,
     registers: Registers,
     insert_history: InsertHistory,
     insert_playback: InsertPlayback,
@@ -815,6 +838,7 @@ impl TextBuffer {
             saved_file: None,
             group: EditTransaction::Idle,
             views: HashMap::new(),
+            tracked: Vec::new(),
             registers: Registers::default(),
             insert_history: InsertHistory::default(),
             insert_playback: InsertPlayback::Idle,
@@ -1242,19 +1266,20 @@ impl TextBuffer {
             start + old_column.min(line_length)
         };
 
-        for view in self.views.values_mut() {
-            view.cancel_pending_input();
-            let ranges = view
-                .selection
+        let remap = |selection: &Selection| {
+            let ranges = selection
                 .iter()
                 .map(|range| Range::new(remap_position(range.anchor), remap_position(range.head)))
                 .collect();
-
-            view.selection =
-                Selection::new(ranges, view.selection.primary_index()).ensure_invariants(new_slice);
+            Selection::new(ranges, selection.primary_index()).ensure_invariants(new_slice)
+        };
+        for view in self.views.values_mut() {
+            view.cancel_pending_input();
+            view.selection = remap(&view.selection);
             view.scroll = view.scroll.min(new_slice.len_lines().saturating_sub(1));
         }
 
+        Self::map_tracked_selections(&mut self.tracked, remap);
         if let Some(language) = &mut self.language {
             let transaction = Transaction::change(
                 &self.rope,
@@ -1419,14 +1444,19 @@ impl TextBuffer {
         result?;
         let clipboard = self.write_register(register, vec![value.into()])?;
         let view = self.views.get_mut(&id).unwrap();
-        view.pending = PendingInput::None;
-        if matches!(
-            prompt,
-            TextPromptKind::SearchForward | TextPromptKind::SearchBackward
-        ) {
-            *self.registers.search_register.lock().unwrap() = register;
-        }
+        let jump_origin = match std::mem::take(&mut view.pending) {
+            PendingInput::Regex {
+                kind: TextPromptKind::SearchForward | TextPromptKind::SearchBackward,
+                selection,
+                ..
+            } => {
+                *self.registers.search_register.lock().unwrap() = register;
+                Some(selection)
+            }
+            _ => None,
+        };
         Ok(TextEffect {
+            jump_origin,
             clipboard: if register == '*' {
                 None
             } else {
@@ -1435,6 +1465,39 @@ impl TextBuffer {
             primary_clipboard: if register == '*' { clipboard } else { None },
             ..TextEffect::default()
         })
+    }
+
+    pub fn track_selection(&mut self, selection: Selection) -> TrackedSelection {
+        let tracked = TrackedSelection(Arc::new(Mutex::new(selection)));
+        self.tracked.retain(|entry| entry.strong_count() != 0);
+        self.tracked.push(Arc::downgrade(&tracked.0));
+        tracked
+    }
+
+    fn map_tracked_selections(
+        tracked: &mut Vec<std::sync::Weak<Mutex<Selection>>>,
+        map: impl Fn(&Selection) -> Selection,
+    ) {
+        tracked.retain(|entry| {
+            let Some(entry) = entry.upgrade() else {
+                return false;
+            };
+            let mut selection = entry
+                .lock()
+                .expect("only selection mapping locks this value");
+            *selection = map(&selection);
+            true
+        });
+    }
+
+    pub fn restore_selection(&mut self, id: u64, selection: Selection) {
+        self.ensure_view(id);
+        self.commit_group();
+        self.cancel_pending_command(id);
+        let view = self.views.get_mut(&id).unwrap();
+        view.selection = selection.ensure_invariants(self.rope.slice(..));
+        view.scroll_mode = ScrollMode::FollowSelection;
+        self.refresh_cursors();
     }
 
     pub fn ensure_view(&mut self, id: u64) {
@@ -1781,6 +1844,10 @@ impl TextBuffer {
             if let (Some(language), Some(old_rope)) = (&mut self.language, old_rope) {
                 language.update(&old_rope, changes);
             }
+
+            Self::map_tracked_selections(&mut self.tracked, |selection| {
+                selection.clone().map(changes)
+            });
 
             for view in self.views.values_mut() {
                 view.cancel_pending_input();

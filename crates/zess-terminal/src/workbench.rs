@@ -51,6 +51,7 @@ use layer::Draft;
 mod panes;
 mod presentation;
 mod stack;
+use stack::{JumpLocation, JumpRestore};
 mod surface;
 use presentation::DocumentHits;
 use surface::{Fullscreen, PaneSurface, WriteOrQuit};
@@ -122,8 +123,10 @@ enum PromptTarget {
 }
 
 struct DocumentJump {
-    pane: DocumentPane,
-    position: usize,
+    source: DocumentPane,
+    origin: Option<JumpLocation>,
+    buffer_id: u64,
+    position: Option<usize>,
     version: u64,
 }
 
@@ -1049,20 +1052,47 @@ impl Workbench {
         let Some(jump) = self.document_jump.take() else {
             return Ok(());
         };
-        if self.active_document(state) != Some(jump.pane) {
+        let DocumentJump {
+            source,
+            buffer_id,
+            position,
+            version,
+            ..
+        } = jump;
+        if !self.workspace_available()
+            || self.active_pane() != Some(source)
+            || !is_document(state, buffer_id)
+        {
             return Ok(());
         }
-        let DocumentPane { buffer_id, view_id } = jump.pane;
         match self.documents.synchronized_version(buffer_id) {
-            Some(version) if version == jump.version => {
-                self.documents.edit(buffer_id, view_id, |doc| {
-                    doc.select_at(view_id, jump.position, false);
-                    Ok(TextEffect::default())
-                })?;
+            Some(actual) if actual > version => return Ok(()),
+            Some(actual) if actual == version => {}
+            _ => {
+                if self.documents.contains(buffer_id)
+                    || self.documents.is_waiting_for_document(buffer_id)
+                {
+                    self.document_jump = Some(jump);
+                }
+                return Ok(());
             }
-            Some(version) if version > jump.version => {}
-            _ => self.document_jump = Some(jump),
         }
+        let view = source.view_id;
+        if jump
+            .origin
+            .as_ref()
+            .is_some_and(|origin| !self.jump_origin_is_current(origin))
+        {
+            return Ok(());
+        }
+        self.visit_jump_document(view, buffer_id)?;
+        if let Some(position) = position {
+            self.documents.edit(buffer_id, view, |doc| {
+                doc.select_at(view, position, false);
+                Ok(TextEffect::default())
+            })?;
+        }
+        self.record_jump(jump.origin);
         Ok(())
     }
 
@@ -1073,23 +1103,22 @@ impl Workbench {
         position: Option<usize>,
         version: u64,
         state: &SessionSnapshot,
-    ) -> Result<Option<Effect>> {
-        if self.active_pane() != Some(source) {
-            return Ok(None);
+    ) -> Result<()> {
+        if !self.workspace_available()
+            || self.active_pane() != Some(source)
+            || !is_document(state, buffer_id)
+        {
+            return Ok(());
         }
-        let effect = self.document_opened(source.view_id, buffer_id, state);
-        if let Some(position) = position {
-            self.document_jump = Some(DocumentJump {
-                pane: DocumentPane {
-                    buffer_id,
-                    view_id: source.view_id,
-                },
-                position,
-                version,
-            });
-            self.apply_document_jump(state)?;
-        }
-        Ok(effect)
+        self.documents.open(buffer_id);
+        self.document_jump = Some(DocumentJump {
+            source,
+            origin: self.jump_location(),
+            buffer_id,
+            position,
+            version,
+        });
+        self.apply_document_jump(state)
     }
 
     pub(super) fn definition_found(
@@ -1100,32 +1129,22 @@ impl Workbench {
         position: usize,
         version: u64,
         state: &SessionSnapshot,
-    ) -> Result<Option<Effect>> {
+    ) -> Result<()> {
         let Some(source) = self
             .active_document(state)
             .filter(|pane| pane.buffer_id == source_buffer_id)
         else {
-            return Ok(None);
+            return Ok(());
         };
         if self.documents.synchronized_version(source_buffer_id) != Some(source_version) {
-            return Ok(None);
+            return Ok(());
         }
-        let effect = self.document_opened(source.view_id, buffer_id, state);
-        let pane = DocumentPane {
-            buffer_id,
-            view_id: source.view_id,
-        };
-        self.document_jump = Some(DocumentJump {
-            pane,
-            position,
-            version,
-        });
-        self.apply_document_jump(state)?;
-        Ok(effect)
+        self.document_location_opened(source, buffer_id, Some(position), version, state)
     }
 
-    pub(super) const fn cancel_document_jump(&mut self) {
+    pub(super) fn cancel_document_jump(&mut self) {
         self.document_jump = None;
+        self.cancel_jump_replay();
     }
 
     pub(super) fn scratch_discard_result(&mut self, buffer_id: u64) {
@@ -1444,6 +1463,17 @@ impl Workbench {
         effects: &mut Vec<Effect>,
     ) {
         let target = target.into();
+        if effect.changed
+            && let TextTarget::Document(pane) = target
+        {
+            self.keep_edited_document(pane);
+        }
+        if let TextTarget::Document(pane) | TextTarget::GitBaseline(pane) = target
+            && effect.jump_origin.is_some()
+        {
+            let origin = self.pane_jump_location(pane, effect.jump_origin);
+            self.record_jump(origin);
+        }
         if !effect.changed {
             self.promote_git_project_selection(target);
         } else if self.active_git_project() {
@@ -1751,7 +1781,9 @@ impl Workbench {
             HostRequest::FocusText { buffer_id, line } if is_document(state, buffer_id) => {
                 self.require_workspace()?;
                 if let Some(pane) = self.active_pane() {
-                    self.visit_document(pane.view_id, buffer_id);
+                    let origin = self.jump_location();
+                    self.visit_jump_document(pane.view_id, buffer_id)?;
+                    self.record_jump(origin);
                     self.pages.set_source_buffer(Some(buffer_id));
                 }
                 if let Some(panes) = &mut self.panes {
@@ -1935,6 +1967,7 @@ impl Workbench {
         &mut self,
         subscription_id: u64,
         document: &PageDocument,
+        source_item: Option<String>,
         state: &SessionSnapshot,
     ) -> Result<bool> {
         let owner = self.background_page(subscription_id);
@@ -1962,7 +1995,21 @@ impl Workbench {
                 ..previous
             }));
         } else {
-            self.visit_document(previous.view_id, document.buffer_id);
+            let origin = if sidebar {
+                self.jump_location()
+            } else {
+                self.page_jump_location(previous, source_item)
+            };
+            if self
+                .pane_pages(previous.view_id)
+                .is_some_and(Pages::is_workspace_search)
+                || sidebar
+            {
+                self.visit_jump_document(previous.view_id, document.buffer_id)?;
+            } else {
+                self.visit_document(previous.view_id, document.buffer_id);
+            }
+            self.record_jump(origin);
             self.panes
                 .as_mut()
                 .unwrap()
@@ -1995,6 +2042,7 @@ impl Workbench {
         origin: u64,
         navigation: Vec<Navigation>,
         document: Option<PageDocument>,
+        source_item: Option<String>,
         state: &SessionSnapshot,
     ) -> Result<Option<Vec<Effect>>> {
         let Some(subscription_id) = self
@@ -2036,7 +2084,7 @@ impl Workbench {
         if let Some(document) = document
             && is_document(state, document.buffer_id)
         {
-            applied |= self.page_document_opened(subscription_id, &document, state)?;
+            applied |= self.page_document_opened(subscription_id, &document, source_item, state)?;
         }
         if !applied {
             return Ok(None);
@@ -2075,13 +2123,13 @@ impl Workbench {
                 let Some(outcome) = publication.git_comparison else {
                     return Ok(effects);
                 };
-                self.complete_git_comparison(outcome, state, &mut effects);
+                self.complete_git_comparison(outcome, state, &mut effects)?;
             }
             _ => {
                 let publication = self.git.as_mut().unwrap().pages.apply(update);
                 self.apply_git_worktree_changes(&publication.git_worktree_changes);
                 if let Some(document) = publication.document
-                    && !self.page_document_opened(subscription_id, &document, state)?
+                    && !self.page_document_opened(subscription_id, &document, None, state)?
                     && document.fullscreen
                 {
                     effects.push(Effect::Command(CommandAction::ClosePageDocument {
@@ -2170,7 +2218,7 @@ impl Workbench {
             self.update_git_project(state);
         }
         if let Some(document) = publication.document
-            && !self.page_document_opened(subscription_id, &document, state)?
+            && !self.page_document_opened(subscription_id, &document, None, state)?
         {
             if document.fullscreen {
                 effects.push(Effect::Command(CommandAction::ClosePageDocument {
@@ -2318,6 +2366,7 @@ impl Workbench {
         }
         match name {
             "goto-file" => {
+                self.require_workspace()?;
                 let source = self.active_pane().context("no active document pane")?;
                 let (source_path, references) = if let Some((text, _)) = self.active_git_baseline()
                 {
@@ -2348,6 +2397,7 @@ impl Workbench {
                 });
             }
             zess_protocol::GOTO_DEFINITION_COMMAND => {
+                self.require_workspace()?;
                 let pane = doc.context("definitions require an editable file buffer")?;
                 ensure!(
                     supports_definition(state, pane.buffer_id),
@@ -2523,10 +2573,12 @@ impl Workbench {
             (diagnostics.version == version).then_some((pane, &diagnostics.ranges))
         });
         if let Some((pane, ranges)) = diagnostics {
+            let origin = self.jump_location();
             self.documents.edit(pane.buffer_id, pane.view_id, |text| {
                 text.goto_diagnostic(pane.view_id, direction, ranges);
                 Ok(TextEffect::default())
             })?;
+            self.record_jump(origin);
         } else {
             self.cancel_active_command(state);
         }

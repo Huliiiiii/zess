@@ -341,6 +341,39 @@ fn git_keeps_a_global_leader_binding_unless_unmapped() {
 }
 
 #[test]
+fn jump_keys_preserve_local_tab_bindings() {
+    let fixture = Fixture::new();
+    let session = fixture.session(&[]);
+    let keymap = session.binding_catalog().bind_keymap(&session.identities);
+    for mode in ["normal", "select"] {
+        for (key, command) in [
+            ("C-o", "jump-backward"),
+            ("C-i", "jump-forward"),
+            ("Tab", "jump-forward"),
+        ] {
+            assert!(matches!(
+                keymap.resolve(&["global"], mode, &[key.into()]),
+                KeyResolution::Command(actual) if actual == command
+            ));
+        }
+        assert!(matches!(
+            keymap.resolve(&["global", "data", "outline"], mode, &["Tab".into()]),
+            KeyResolution::Command("outline.toggle")
+        ));
+    }
+    for (scope, mode, command) in [
+        ("text", "insert", "insert-tab"),
+        ("minibuffer", "prompt", "prompt.complete-next"),
+        ("files.find", "prompt", "data.move-down"),
+    ] {
+        assert!(matches!(
+            keymap.resolve(&["global", scope], mode, &["Tab".into()]),
+            KeyResolution::Command(actual) if actual == command
+        ));
+    }
+}
+
+#[test]
 fn symbol_keys_open_the_outline_for_the_focused_buffer() {
     let fixture = Fixture::new();
     let session = fixture.session(&[]);

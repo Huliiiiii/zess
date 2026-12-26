@@ -134,6 +134,31 @@ impl Page {
         self.project_workspace_search(height);
     }
 
+    pub(super) fn restore_search_match(&mut self, id: &str, height: u16) -> bool {
+        let PageRows::WorkspaceSearch(search) = &mut self.rows else {
+            return false;
+        };
+        let Some(index) = search.pages.iter().position(|page| {
+            page.data
+                .matches
+                .iter()
+                .any(|found| found.id() == id && found.row(&search.filter).is_some())
+        }) else {
+            return false;
+        };
+        search.pages[search.active]
+            .primary
+            .clone_from(&self.position.selection.primary);
+        search.active = index;
+        self.position.selection = ItemSelection {
+            primary: Some(id.to_owned()),
+            ..ItemSelection::default()
+        };
+        self.position.scroll = 0;
+        self.project_workspace_search(height);
+        true
+    }
+
     fn project_workspace_search(&mut self, height: u16) {
         let PageRows::WorkspaceSearch(search) = &self.rows else {
             unreachable!("a search projection owns its result pages");

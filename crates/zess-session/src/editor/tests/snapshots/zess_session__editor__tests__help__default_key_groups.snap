@@ -168,6 +168,14 @@ expression: "rows.iter().map(|row| (&row.id, &row.text)).collect::<Vec<_>>()"
     ":                    Enter a command"
   ],
   [
+    "C-i, Tab",
+    "C-i, Tab             Go to a newer jump"
+  ],
+  [
+    "C-o",
+    "C-o                  Go to an older jump"
+  ],
+  [
     "C-w +",
     "C-w +                Increase pane height"
   ],

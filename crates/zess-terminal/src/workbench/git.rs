@@ -10,10 +10,12 @@ use crate::pages::live_diff::{
 };
 use crate::statusline::loading_text;
 
+mod jumps;
 mod project;
 mod stack;
 
 use crate::pages::SymbolSelection;
+pub(super) use jumps::GitJump;
 use project::{GitChanges, ProjectDiff, ProjectRead};
 
 const fn sidebar_ratio(side: Direction) -> SplitRatio {
@@ -63,9 +65,13 @@ fn comparison_message(reason: &GitComparisonUnavailable) -> &str {
     }
 }
 
-#[derive(Clone, Copy)]
 enum ComparisonIntent {
     Open,
+    Jump {
+        layer: u64,
+        buffer: u64,
+        point: jumps::GitPoint,
+    },
     Reconnect,
     Refresh,
     Symbol {
@@ -529,7 +535,7 @@ impl Workbench {
             .collect()
     }
 
-    fn close_document_comparison(&mut self) {
+    pub(super) fn close_document_comparison(&mut self) {
         let git = self
             .git
             .as_mut()
@@ -1088,7 +1094,10 @@ impl Workbench {
             buffer_id,
             view_id: previous.view_id,
         };
-        let focus = matches!(request.intent, ComparisonIntent::Open);
+        let focus = matches!(
+            request.intent,
+            ComparisonIntent::Open | ComparisonIntent::Jump { .. }
+        );
         if !focus
             && !matches!(request.intent, ComparisonIntent::Reconnect)
             && !git
@@ -1132,6 +1141,9 @@ impl Workbench {
         }
         panes.set_buffer(pane.view_id, pane.buffer_id);
         self.documents.open(pane.buffer_id);
+        if let ComparisonIntent::Jump { point, .. } = &request.intent {
+            point.restore(git.comparison.as_mut().unwrap(), &mut self.documents);
+        }
         if let Some(position) = previous_position {
             self.positions
                 .insert((pane.buffer_id, pane.view_id), position);
@@ -1146,19 +1158,22 @@ impl Workbench {
         outcome: GitComparisonOutcome,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
-    ) {
+    ) -> Result<()> {
         self.sync_document_comparison();
         let Some(git) = self.git.as_mut() else {
-            return;
+            return Ok(());
         };
         let request = match std::mem::take(&mut git.query) {
-            ComparisonQuery::Idle => return,
+            ComparisonQuery::Idle => return Ok(()),
             ComparisonQuery::Reading(request) => request,
             ComparisonQuery::Invalidated(request) => {
                 git.read_comparison(request);
-                return;
+                return Ok(());
             }
         };
+        if let ComparisonIntent::Jump { layer, buffer, .. } = request.intent {
+            return self.complete_git_jump(&request, layer, buffer, outcome, state);
+        }
         if let ComparisonIntent::Symbol { revision, selected } = request.intent {
             self.receive_git_project_symbol(
                 request,
@@ -1168,7 +1183,7 @@ impl Workbench {
                 effects,
                 &state.workspace_root,
             );
-            return;
+            return Ok(());
         }
         if matches!(outcome, GitComparisonOutcome::Unavailable(_))
             && git.comparison_layer.is_some()
@@ -1188,17 +1203,16 @@ impl Workbench {
             }
             GitComparisonOutcome::Symbol { .. } => {}
         }
+        Ok(())
     }
 
     pub(super) fn close_git_comparison(&mut self, pane: DocumentPane) -> bool {
         let surface = self.pane_surface(pane.view_id);
         match surface {
             PaneSurface::PendingComparison | PaneSurface::Comparison
-                if self
-                    .git
-                    .as_ref()
-                    .is_some_and(|git| git.comparison_layer.is_some()) =>
+                if let Some(layer) = self.git.as_ref().and_then(|git| git.comparison_layer) =>
             {
+                self.forget_git_jumps(layer);
                 self.close_document_comparison();
                 return true;
             }
@@ -1441,15 +1455,32 @@ impl Workbench {
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<bool> {
-        if let Some(motion) = zess_plugin::HunkMotion::parse(name)
-            && (self.git_sidebar_focused() || self.active_git_project())
-        {
-            ensure!(
-                self.git_project_selection_mode().is_none(),
-                "press Escape to clear the cross-file selection before jumping to a hunk"
-            );
-            self.begin_git_project_hunk_jump(motion);
-            return Ok(true);
+        if let Some(motion) = zess_plugin::HunkMotion::parse(name) {
+            if self.git_sidebar_focused() || self.active_git_project() {
+                ensure!(
+                    self.git_project_selection_mode().is_none(),
+                    "press Escape to clear the cross-file selection before jumping to a hunk"
+                );
+                let origin = self
+                    .git
+                    .as_ref()
+                    .and_then(GitWorkspace::project)
+                    .and_then(|project| self.panes.as_ref()?.get(project.view_id))
+                    .and_then(|pane| self.pane_jump_location(pane, None));
+                self.begin_git_project_hunk_jump(motion, origin);
+                return Ok(true);
+            }
+            if self.active_git_comparison() {
+                let origin = self.jump_location();
+                let editor = self
+                    .git
+                    .as_mut()
+                    .and_then(|git| git.comparison.as_mut())
+                    .expect("the active single-file comparison has a loaded editor");
+                editor.move_hunk(motion, &mut self.documents)?;
+                self.record_jump(origin);
+                return Ok(true);
+            }
         }
         if self.active_git_project()
             && let Some(action) = project::HunkAction::parse(name)
@@ -1873,7 +1904,10 @@ impl Workbench {
                     index: index.clone(),
                 }));
             }
-            "git.diff.restore-hunk" => comparison.restore_hunk(&mut self.documents)?,
+            "git.diff.restore-hunk" => {
+                comparison.restore_hunk(&mut self.documents)?;
+                self.keep_edited_document(pane);
+            }
             "diff.apply-selection" | "git.diff.unstage-hunk" => {
                 let request = if name == "git.diff.unstage-hunk" {
                     comparison.staged_hunk_patch(&self.documents)?
@@ -1886,9 +1920,6 @@ impl Workbench {
                     subscription_id,
                     request,
                 }));
-            }
-            name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
-                comparison.move_hunk(motion, &mut self.documents)?;
             }
             "reload" if comparison.active_baseline().is_some() => {
                 anyhow::bail!("buffer is read-only");

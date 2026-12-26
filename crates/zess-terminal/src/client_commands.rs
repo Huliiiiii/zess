@@ -26,6 +26,7 @@ pub(super) enum OperationCompletion {
         next_file: String,
     },
     PageCommand {
+        source_item: Option<String>,
         _edit: Option<PendingFileEdit>,
     },
     SavePage {
@@ -106,11 +107,11 @@ impl OperationCompletion {
                 purpose: purpose.clone(),
             },
             CommandAction::Invoke {
-                target: CommandTarget::Page { .. },
+                target: CommandTarget::Page { input, .. },
                 ..
             }
             | CommandAction::Request {
-                target: CommandTarget::Page { .. },
+                target: CommandTarget::Page { input, .. },
                 ..
             } => {
                 if let Some((subscription_id, next_file)) = workbench.next_git_sidebar_file(action)
@@ -121,6 +122,7 @@ impl OperationCompletion {
                     }
                 } else {
                     Self::PageCommand {
+                        source_item: input.selection.primary.clone(),
                         _edit: workbench
                             .pages
                             .track_file_edit(action, workbench.editor.catalog()),
@@ -783,9 +785,8 @@ impl ClientCommands {
                         version,
                     } = outcome
                 {
-                    effects.extend(workbench.document_location_opened(
-                        source, *buffer_id, *position, *version, state,
-                    )?);
+                    workbench
+                        .document_location_opened(source, *buffer_id, *position, *version, state)?;
                     ui.dirty = true;
                 }
             }
@@ -801,13 +802,19 @@ impl ClientCommands {
 
     fn publish_outcome(
         &mut self,
-        interaction: u64,
+        mut operation: PendingOperation,
         outcome: CommandOutcome,
         state: &zess_protocol::SessionSnapshot,
         workbench: &mut workbench::Workbench,
         ui: &mut ClientUiState,
         effects: &mut Vec<workbench::Effect>,
     ) -> Result<bool> {
+        let interaction = operation.interaction;
+        let source_item = match &mut operation.completion {
+            OperationCompletion::PageCommand { source_item, .. } => source_item.take(),
+            _ => None,
+        };
+        self.complete_operation(operation, &outcome, state, workbench, ui, effects)?;
         match outcome {
             CommandOutcome::BufferClosed {
                 buffer_id,
@@ -834,6 +841,7 @@ impl ClientCommands {
                     subscription_id,
                     navigation,
                     document,
+                    source_item,
                     state,
                 )? {
                     effects.extend(applied);
@@ -873,14 +881,14 @@ impl ClientCommands {
                 position,
                 version,
             } if interaction == self.interaction => {
-                effects.extend(workbench.definition_found(
+                workbench.definition_found(
                     source_buffer_id,
                     source_version,
                     buffer_id,
                     position,
                     version,
                     state,
-                )?);
+                )?;
                 ui.dirty = true;
             }
             zess_protocol::CommandOutcome::ClientRequest { request }
@@ -1000,17 +1008,8 @@ impl ClientCommands {
                         connection.await_exit_notice();
                         ui.show_notice("Waiting for the server to confirm exit…");
                     }
-                    let interaction = operation.interaction;
-                    self.complete_operation(
-                        operation,
-                        &outcome,
-                        &remote.state,
-                        workbench,
-                        ui,
-                        &mut effects,
-                    )?;
                     if self.publish_outcome(
-                        interaction,
+                        operation,
                         outcome,
                         &remote.state,
                         workbench,

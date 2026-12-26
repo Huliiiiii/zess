@@ -104,7 +104,7 @@ impl Workbench {
         } else if layers.len() > 1
             && matches!(
                 (ids, layers.last()),
-                ([id], Some(Layer { id: top, content: LayerContent::Page(page) }))
+                ([id], Some(Layer { id: top, content: LayerContent::Page(page), .. }))
                     if id == top && !self.pages.modified(page.model_id())
             )
         {

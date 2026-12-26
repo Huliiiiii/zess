@@ -51,6 +51,18 @@ impl History {
         self.undo.is_empty() && self.redo.is_empty()
     }
 
+    fn removed_layers_mut(&mut self) -> impl Iterator<Item = &mut Layer> {
+        self.undo
+            .iter_mut()
+            .chain(&mut self.redo)
+            .filter_map(|edit| match &mut edit.change {
+                Change::Remove(entries) => Some(entries),
+                Change::Move(_) | Change::Insert(_) => None,
+            })
+            .flatten()
+            .map(|(_, layer)| layer)
+    }
+
     fn record(&mut self, edit: Edit) {
         self.undo.push(edit);
         if !self.redo.is_empty() {
@@ -122,13 +134,9 @@ impl StackState {
             !entries.is_empty()
         });
         let mut invalid = Vec::new();
-        for edit in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-            if let Change::Remove(entries) = &mut edit.change {
-                for (_, layer) in entries {
-                    if !valid(&mut layer.content) {
-                        invalid.push(layer.id);
-                    }
-                }
+        for layer in self.history.removed_layers_mut() {
+            if !valid(&mut layer.content) {
+                invalid.push(layer.id);
             }
         }
         self.history.forget_layers(&invalid);
@@ -169,7 +177,11 @@ impl StackState {
                 let origins = self.origins(&ids);
                 Change::Remove(origins.into_iter().zip(self.remove(&ids)).collect())
             }
-            Change::Remove(entries) => {
+            Change::Remove(mut entries) => {
+                // Restoring a layer explicitly keeps it available for the inverse layout edit.
+                for (_, layer) in &mut entries {
+                    layer.temporary = false;
+                }
                 let ids = entries.iter().map(|(_, layer)| layer.id).collect();
                 self.restore_layers(entries.into_iter());
                 Change::Insert(ids)
@@ -220,6 +232,20 @@ impl StackState {
 }
 
 impl Workbench {
+    pub(in crate::workbench) fn keep_layer(&mut self, id: u64) {
+        // A layer lives either in a pane or in the edit that can restore it.
+        if let Some(layer) = self
+            .stack
+            .layers
+            .values_mut()
+            .flatten()
+            .chain(self.stack.history.removed_layers_mut())
+            .find(|layer| layer.id == id)
+        {
+            layer.temporary = false;
+        }
+    }
+
     pub(in crate::workbench) fn record_insert(&mut self, ids: Vec<u64>, previous_focus: u64) {
         if !ids.is_empty() {
             self.stack.history.record(Edit {
@@ -296,7 +322,10 @@ impl Workbench {
             return Ok(());
         }
         let origins = self.stack.origins(ids);
-        let moved = self.stack.remove(ids);
+        let mut moved = self.stack.remove(ids);
+        for layer in &mut moved {
+            layer.temporary = false;
+        }
         let entries = origins
             .into_iter()
             .zip(moved.iter().map(|layer| layer.id))

@@ -10,6 +10,7 @@ fn pane_stacks_roundtrip_through_save_workspace_view_and_attached_messages() {
             vec![
                 Layer {
                     id: 3,
+                    temporary: true,
                     content: LayerContent::Document {
                         buffer_id: 42,
                         position: None,
@@ -17,6 +18,7 @@ fn pane_stacks_roundtrip_through_save_workspace_view_and_attached_messages() {
                 },
                 Layer {
                     id: 4,
+                    temporary: false,
                     content: LayerContent::ProjectDiff {
                         buffer_ids: vec![42],
                         position: ProjectPosition {

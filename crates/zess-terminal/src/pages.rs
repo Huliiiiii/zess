@@ -599,6 +599,43 @@ impl Pages {
         pages
     }
 
+    pub(crate) fn is_workspace_search(&self) -> bool {
+        self.stack
+            .last()
+            .is_some_and(|page| matches!(page.rows, PageRows::WorkspaceSearch(_)))
+    }
+
+    pub(crate) fn restore_jump_item(&mut self, page_id: PageId, id: &str) -> bool {
+        let Some(page) = self
+            .stack
+            .iter_mut()
+            .find(|page| page.position.page_id == page_id)
+        else {
+            return false;
+        };
+        if matches!(page.rows, PageRows::WorkspaceSearch(_)) {
+            return page.restore_search_match(id, self.height);
+        }
+        let height = page.item_rows(self.height).len();
+        let mut items = page.items(height);
+        let Some(row) = items.rows.position(Some(id)) else {
+            return false;
+        };
+        if items.selection.primary.as_deref() == Some(id) {
+            return true;
+        }
+        items.selecting = false;
+        if !items.choose(row, false) {
+            return false;
+        }
+        if page.subscription.is_some() {
+            self.update(ResourceEvent::Select {
+                navigation: ItemNavigation::Jump,
+            });
+        }
+        true
+    }
+
     pub(crate) fn primary_item(&self) -> Option<&str> {
         self.stack.last()?.position.selection.primary.as_deref()
     }

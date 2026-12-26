@@ -457,10 +457,13 @@ impl Workbench {
                     &comparison.baseline.text,
                     &mut self.documents,
                 )?;
+                self.keep_edited_document(pane);
             }
             name if let Some(motion) = zess_plugin::HunkMotion::parse(name) => {
                 let lines = self.git_gutter_lines(pane, state).unwrap().clone();
+                let origin = self.jump_location();
                 lines.move_worktree_hunk(pane, motion, &mut self.documents)?;
+                self.record_jump(origin);
             }
             _ => return Ok(false),
         }
