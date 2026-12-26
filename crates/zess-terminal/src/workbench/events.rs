@@ -104,6 +104,50 @@ impl Workbench {
         Ok(effects)
     }
 
+    pub(super) fn apply_file_edit(
+        &mut self,
+        pane: DocumentPane,
+        edit: FileEdit,
+        effects: &mut Vec<Effect>,
+    ) -> Result<()> {
+        let DocumentPane { buffer_id, view_id } = pane;
+        if self.file_layer() == Some(buffer_id) && self.documents.is_waiting_for_document(buffer_id)
+        {
+            effects.push(Effect::WaitForFile {
+                buffer: buffer_id,
+                edit,
+            });
+            return Ok(());
+        }
+        let effect = match edit {
+            FileEdit::Command(command) => self.documents.execute(buffer_id, view_id, command)?,
+            FileEdit::Count(digit) => {
+                self.documents.edit(buffer_id, view_id, |text| {
+                    text.push_command_count(view_id, digit);
+                    Ok(TextEffect::default())
+                })?;
+                return Ok(());
+            }
+            FileEdit::Paste(text) => self.documents.paste(buffer_id, view_id, &text)?,
+        };
+        self.text_effect(pane, effect, effects);
+        Ok(())
+    }
+
+    pub(crate) fn resume_file_edit(
+        &mut self,
+        edit: FileEdit,
+        state: &SessionSnapshot,
+    ) -> Result<Vec<Effect>> {
+        self.with_editor_events(state, None, |this| {
+            let mut effects = Vec::new();
+            if let Some(pane) = this.active_document(state) {
+                this.apply_file_edit(pane, edit, &mut effects)?;
+            }
+            Ok(effects)
+        })
+    }
+
     pub(crate) fn key(
         &mut self,
         key: &str,
@@ -125,8 +169,12 @@ impl Workbench {
         })
     }
 
-    pub(crate) fn paste(&mut self, text: &str, state: &SessionSnapshot) -> Result<Vec<Effect>> {
-        self.with_editor_events(state, None, |this| this.apply_paste(text, state))
+    pub(crate) fn paste(
+        &mut self,
+        text: impl Into<String>,
+        state: &SessionSnapshot,
+    ) -> Result<Vec<Effect>> {
+        self.with_editor_events(state, None, |this| this.apply_paste(text.into(), state))
     }
 
     pub(crate) fn paste_clipboard(

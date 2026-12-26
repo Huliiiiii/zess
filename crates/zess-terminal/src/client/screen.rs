@@ -300,6 +300,9 @@ impl ClientScreen {
         {
             return Ok(InputOutcome::Continue);
         }
+        let Some(event) = session.commands.defer_commit_input(event) else {
+            return Ok(InputOutcome::Continue);
+        };
         if matches!(self.workspace_frame, WorkspaceFrame::Retained(_)) {
             let pointer =
                 matches!(event, Event::Mouse(mouse) if crate::mouse_kind(mouse.kind).is_some());
@@ -422,7 +425,7 @@ impl ClientScreen {
                     session.workbench.key(&key, state, width)
                 }
             }
-            Event::Paste(text) => session.workbench.paste(&text, state),
+            Event::Paste(text) => session.workbench.paste(text, state),
             Event::Mouse(mouse) if terminal.mouse_capture() => {
                 let Some(kind) =
                     self.clicks

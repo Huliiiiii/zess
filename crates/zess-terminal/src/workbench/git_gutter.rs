@@ -162,20 +162,19 @@ impl Workbench {
     }
 
     pub(super) fn ensure_git_gutter(&mut self, state: &SessionSnapshot) {
+        let file_for = |pane: DocumentPane| {
+            if !self.git_gutter_enabled(pane) || self.git_comparison_pane(pane) {
+                return None;
+            }
+            Some(File {
+                buffer: pane.buffer_id,
+                path: file_path(state, pane.buffer_id)?.into_owned(),
+            })
+        };
         let file = self
             .active_pane()
-            .filter(|pane| self.pages.scope().is_none() && !self.git_comparison_pane(*pane))
-            .filter(|_| {
-                self.editor
-                    .catalog()
-                    .is_some_and(|catalog| catalog.implementation("git.sidebar").is_some())
-            })
-            .and_then(|pane| {
-                Some(File {
-                    buffer: pane.buffer_id,
-                    path: file_path(state, pane.buffer_id)?.into_owned(),
-                })
-            });
+            .filter(|_| self.pages.scope().is_none())
+            .and_then(file_for);
         if file.is_none() && self.git_gutter.is_none() {
             return;
         }
@@ -184,16 +183,7 @@ impl Workbench {
         } else {
             self.panes.as_ref().map_or_default(DocumentPanes::panes)
         };
-        let visible = panes
-            .into_iter()
-            .filter(|pane| !self.git_comparison_pane(*pane))
-            .filter_map(|pane| {
-                Some(File {
-                    buffer: pane.buffer_id,
-                    path: file_path(state, pane.buffer_id)?.into_owned(),
-                })
-            })
-            .collect();
+        let visible = panes.into_iter().filter_map(file_for).collect();
         let gutter = self.git_gutter_for(&state.workspace_root);
         gutter.active = file;
         gutter.visible = visible;
@@ -369,11 +359,16 @@ impl Workbench {
                 .is_some_and(|path| !self.pages.git_path_pending(&path))
     }
 
+    fn git_gutter_enabled(&self, pane: DocumentPane) -> bool {
+        self.file_layer() != Some(pane.buffer_id)
+            && self
+                .editor
+                .catalog()
+                .is_some_and(|catalog| catalog.implementation("git.sidebar").is_some())
+    }
+
     pub(super) fn git_gutter_reserved(&self, pane: DocumentPane, state: &SessionSnapshot) -> bool {
-        self.editor
-            .catalog()
-            .is_some_and(|catalog| catalog.implementation("git.sidebar").is_some())
-            && file_path(state, pane.buffer_id).is_some()
+        self.git_gutter_enabled(pane) && file_path(state, pane.buffer_id).is_some()
     }
 
     pub(super) fn git_gutter_lines(

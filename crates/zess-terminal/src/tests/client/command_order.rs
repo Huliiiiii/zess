@@ -78,6 +78,97 @@ fn a_late_directory_page_does_not_interrupt_document_edits() {
 }
 
 #[test]
+fn opening_a_page_subscribes_before_reporting_its_input_and_selection() {
+    use zess_protocol::editor_events::{EditorEvent, EditorHooks, EventSource};
+
+    let mut registry = Registry::<()>::default();
+    registry.register_action(
+        "files",
+        "",
+        zess_plugin::CommandScope::Workspace,
+        CommandImplementation::Request(HostRequest::OpenBuffer {
+            focus: false,
+            kind: "files".into(),
+            argument: serde_json::Value::Null,
+        }),
+    );
+    registry.binding("global", "normal", &["f"], "files");
+    let mut state = view_state(
+        BufferKind::Text { path: None },
+        ViewContent::Text { lines: Vec::new() },
+        &["global", "text"],
+    );
+    state.editor_hooks = EditorHooks {
+        input: true,
+        selection_changed: true,
+    };
+    let phase = Arc::new(Phase::default());
+    let stream = ScriptedStream::new(
+        phase.clone(),
+        vec![
+            (
+                0,
+                vec![
+                    attached(),
+                    snapshot_with_bindings(1, state, registry.binding_catalog()),
+                    document_contents(),
+                ],
+            ),
+            (2, vec![ServerMessage::Exited]),
+        ],
+        None,
+    );
+    let output = stream.output.clone();
+    let mut terminal = ScriptedTerminal {
+        phase,
+        events: VecDeque::from([key(KeyCode::Char('f')), None]),
+        wait_at: None,
+        output: Vec::new(),
+        mouse: false,
+    };
+    run_connection_with_devices(
+        ScriptedFactory(VecDeque::from([stream])),
+        &[],
+        &mut terminal,
+        &mut UnusedClipboard,
+    )
+    .unwrap();
+
+    let mut files = None;
+    let mut observed = Vec::new();
+    for message in messages(&output) {
+        match message {
+            ClientMessage::Resource {
+                request:
+                    ResourceRequest::Subscribe {
+                        subscription_id,
+                        source,
+                        ..
+                    },
+            } if source.kind.as_str() == "files" => files = Some(subscription_id),
+            ClientMessage::Command {
+                action:
+                    CommandAction::Observe {
+                        source:
+                            EventSource::Page {
+                                subscription_id, ..
+                            },
+                        event,
+                    },
+                ..
+            } => {
+                assert_eq!(files, Some(subscription_id));
+                observed.push(event);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        matches!(observed.as_slice(), [EditorEvent::Input { key }, EditorEvent::SelectionChanged { .. }] if key == "f")
+    );
+}
+
+#[test]
 fn the_manager_keeps_files_until_all_edits_finish() {
     use crate::client_commands::OperationCompletion;
 
@@ -278,6 +369,8 @@ fn commit_editor_bindings() -> zess_plugin::BindingCatalog {
         ("prompt", &["Esc"], "prompt.cancel"),
         ("normal", &["g", "g"], "goto-file-start"),
         ("normal", &["i"], "insert"),
+        ("normal", &["l"], "move-right"),
+        ("prompt", &["Enter"], "prompt.submit"),
         ("normal", &["d"], "delete"),
     ] {
         registry.register_action(
@@ -288,12 +381,27 @@ fn commit_editor_bindings() -> zess_plugin::BindingCatalog {
         );
         registry.binding("global", mode, keys, command);
     }
+    registry.register_command_line("quit!", "q!");
     registry.binding_catalog()
 }
 
 fn run_commit_editor(
     keys: &[KeyCode],
-    mut read_reply: Option<DocumentEvent>,
+    read_reply: Option<DocumentEvent>,
+) -> (Vec<ClientMessage>, String) {
+    let mut events = VecDeque::from([None, None, None]);
+    events.extend(keys.iter().copied().map(key));
+    run_commit_input(events, CommitReply::Open(read_reply))
+}
+
+enum CommitReply {
+    Open(Option<DocumentEvent>),
+    Abort(OperationResult),
+}
+
+fn run_commit_input(
+    mut events: VecDeque<Option<Event>>,
+    reply: CommitReply,
 ) -> (Vec<ClientMessage>, String) {
     let phase = Arc::new(Phase::default());
     let mut state = view_state(
@@ -302,24 +410,9 @@ fn run_commit_editor(
         &["global", "text"],
     );
     let bindings = commit_editor_bindings();
-    let mut events = VecDeque::from([key(KeyCode::Char('c')), None, None, None]);
-    events.extend(keys.iter().copied().map(key));
-    events.extend([None, None]);
-    let mut stream = ScriptedStream::new(
-        phase.clone(),
-        vec![
-            (
-                0,
-                vec![
-                    attached(),
-                    snapshot_with_bindings(1, state.clone(), bindings.clone()),
-                    ServerMessage::Document(editor_snapshot(7, "\nsource text")),
-                ],
-            ),
-            (events.len(), vec![ServerMessage::Exited]),
-        ],
-        None,
-    );
+    events.push_front(key(KeyCode::Char('c')));
+    events.extend([None, None, None, None, None]);
+    let initial = snapshot_with_bindings(1, state.clone(), bindings.clone());
     state.buffers.push(BufferSummary {
         id: 8,
         kind: BufferKind::Text {
@@ -334,18 +427,53 @@ fn run_commit_editor(
         id: 9,
         kind: zess_protocol::ClientActionKind::OpenFileLayer { buffer_id: 8 },
     });
-    stream.reply = Box::new(move |message| match message {
-        ClientMessage::Command {
-            action:
-                CommandAction::Request {
-                    request: HostRequest::Action { name, .. },
-                    ..
-                },
-            ..
-        } if name == "git" => Some(snapshot_with_bindings(2, state.clone(), bindings.clone())),
-        ClientMessage::Document(DocumentRequest::Read { buffer_id: 8 }) => {
-            read_reply.take().map(ServerMessage::Document)
+    let mut batches = vec![(
+        0,
+        vec![
+            attached(),
+            initial,
+            ServerMessage::Document(editor_snapshot(7, "\nsource text")),
+        ],
+    )];
+    // Two events reach the client after the commit key and before Git responds.
+    match reply {
+        CommitReply::Open(document) => {
+            batches.push((3, vec![snapshot_with_bindings(2, state, bindings)]));
+            if let Some(document) = document {
+                batches.push((events.len() - 3, vec![ServerMessage::Document(document)]));
+            }
         }
+        CommitReply::Abort(result) => batches.push((
+            3,
+            vec![ServerMessage::CommandResult {
+                request_id: RequestId(1),
+                server_instance: ServerInstanceId("server".into()),
+                result,
+            }],
+        )),
+    }
+    batches.push((events.len(), vec![ServerMessage::Exited]));
+    let mut stream = ScriptedStream::new(phase.clone(), batches, None);
+    stream.reply = Box::new(|message| match message {
+        ClientMessage::Document(
+            DocumentRequest::Edit {
+                buffer_id,
+                sequence,
+                base_version,
+                ..
+            }
+            | DocumentRequest::History {
+                buffer_id,
+                sequence,
+                base_version,
+                ..
+            },
+        ) => Some(ServerMessage::Document(DocumentEvent::Applied {
+            buffer_id,
+            sequence,
+            version: base_version + 1,
+            modified: true,
+        })),
         _ => None,
     });
     let output = stream.output.clone();
@@ -426,6 +554,84 @@ fn editing_keys_do_not_modify_the_previous_document_while_the_commit_message_is_
 }
 
 #[test]
+fn commit_input_keeps_its_target_and_order_until_the_message_arrives() {
+    for (keys, expected) in [
+        ("i:q!", ":q!Pastebase"),
+        ("ggiZ", "ZPastebase"),
+        ("2liZ", "baZPastese"),
+        ("", "bPastease"),
+    ] {
+        let mut events = keys
+            .chars()
+            .map(|c| key(KeyCode::Char(c)))
+            .collect::<VecDeque<_>>();
+        events.push_back(Some(Event::Paste("Paste".into())));
+        let (sent, _) =
+            run_commit_input(events, CommitReply::Open(Some(editor_snapshot(8, "base"))));
+        let mut text = String::from("base");
+        for message in sent {
+            if let ClientMessage::Document(DocumentRequest::Edit {
+                buffer_id, changes, ..
+            }) = message
+            {
+                assert_eq!(buffer_id, 8, "{keys}");
+                for change in changes.into_iter().rev() {
+                    text.replace_range(change.start..change.end, &change.insert);
+                }
+            }
+        }
+        assert_eq!(text, expected, "{keys}");
+    }
+}
+
+#[test]
+fn an_aborted_commit_drops_its_input_and_releases_the_previous_document() {
+    for result in [
+        OperationResult::Unknown,
+        OperationResult::Completed {
+            outcome: CommandOutcome::Failed {
+                error: zess_error::ErrorReport::message("commit failed"),
+            },
+            state_revision: 1,
+        },
+    ] {
+        let events = VecDeque::from([
+            key(KeyCode::Char('i')),
+            Some(Event::Paste("discard".into())),
+            key(KeyCode::Char('i')),
+            Some(Event::Paste("keep".into())),
+        ]);
+        let (sent, _) = run_commit_input(events, CommitReply::Abort(result));
+        let edits = sent
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Document(DocumentRequest::Edit {
+                    buffer_id, changes, ..
+                }) => Some((*buffer_id, changes.as_slice())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let expected = [DocumentChange {
+            start: 0,
+            end: 0,
+            insert: "keep".into(),
+        }];
+        assert_eq!(edits, [(7, expected.as_slice())]);
+    }
+}
+
+#[test]
+fn the_command_prompt_can_cancel_a_commit_before_the_message_arrives() {
+    let events = VecDeque::from([
+        key(KeyCode::Char(':')),
+        Some(Event::Paste("q!".into())),
+        key(KeyCode::Enter),
+    ]);
+    let (sent, _) = run_commit_input(events, CommitReply::Open(None));
+    assert_commit_cancelled(&sent);
+}
+
+#[test]
 fn a_queued_exit_allows_cancelling_a_commit_while_the_message_is_loading() {
     let (sent, _) = run_commit_editor(&['x', 'q', 'Q'].map(KeyCode::Char), None);
     assert!(sent.iter().all(|message| exit_target(message).is_none()));
@@ -435,7 +641,7 @@ fn a_queued_exit_allows_cancelling_a_commit_while_the_message_is_loading() {
 #[test]
 fn failing_to_load_the_commit_message_cancels_the_commit() {
     let (sent, _) = run_commit_editor(
-        &[],
+        &['i', 'Z'].map(KeyCode::Char),
         Some(DocumentEvent::Failed {
             buffer_id: 8,
             sequence: 0,
@@ -1025,6 +1231,11 @@ fn commits_wait_for_staging_across_reconnect_and_are_cancelled_if_it_fails() {
     for (command, outcome, expected) in [
         ("git commit", CommandOutcome::Applied, Some("commit")),
         (
+            "git commit --amend --no-edit",
+            CommandOutcome::Applied,
+            Some("commit --amend --no-edit"),
+        ),
+        (
             "git commit --amend",
             CommandOutcome::Failed {
                 error: zess_error::ErrorReport::message("staging failed"),
@@ -1033,12 +1244,15 @@ fn commits_wait_for_staging_across_reconnect_and_are_cancelled_if_it_fails() {
         ),
     ] {
         let (first, resumed, stage) = resume_after_staging(command, outcome);
-        assert!(first.iter().any(|message| matches!(
-            message,
-            ClientMessage::Resource {
-                request: ResourceRequest::Update { input, .. }
-            } if input.selection.primary.as_deref() == Some("file:next.rs")
-        )));
+        let moved_to_next = first.iter().any(|message| {
+            matches!(
+                message,
+                ClientMessage::Resource {
+                    request: ResourceRequest::Update { input, .. }
+                } if input.selection.primary.as_deref() == Some("file:next.rs")
+            )
+        });
+        assert_eq!(moved_to_next, command == "git commit --amend --no-edit");
         let staged = first
             .iter()
             .chain(&resumed)

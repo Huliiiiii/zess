@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result};
-use zess_git::mutation::GitCommand;
+use crossterm::event::Event;
+use zess_git::mutation::{CommitCommand, GitCommand};
 use zess_ipc::framing;
 use zess_plugin::HostRequest;
 use zess_protocol::{
@@ -14,10 +15,24 @@ use super::{
     workbench,
 };
 
+pub(super) enum CommitInput {
+    Event(Event),
+    Edit(workbench::FileEdit),
+}
+
+pub(super) enum CommitEditor {
+    Inactive,
+    Waiting {
+        buffer: Option<u64>,
+        input: VecDeque<CommitInput>,
+    },
+}
+
 pub(super) enum OperationCompletion {
     None,
     GitCommit {
         _reservation: crate::documents::CommitReservation,
+        editor: CommitEditor,
     },
     FinishFileLayer,
     Theme,
@@ -61,18 +76,34 @@ pub(super) enum OperationCompletion {
 }
 
 impl OperationCompletion {
+    const fn commit_editor(&mut self) -> Option<&mut CommitEditor> {
+        match self {
+            Self::GitCommit {
+                editor: editor @ CommitEditor::Waiting { .. },
+                ..
+            } => Some(editor),
+            _ => None,
+        }
+    }
+
     pub(super) fn for_action(action: &CommandAction, workbench: &workbench::Workbench) -> Self {
         match action {
             CommandAction::Request {
                 request: HostRequest::Action { name, argument },
                 ..
             } if name == "git"
-                && argument["argument"].as_str().is_some_and(|args| {
-                    matches!(args.parse::<GitCommand>(), Ok(GitCommand::Commit(_)))
-                }) =>
+                && let Some(args) = argument["argument"].as_str()
+                && let Ok(GitCommand::Commit(commit)) = args.parse::<GitCommand>() =>
             {
                 Self::GitCommit {
                     _reservation: workbench.documents.reserve_index_for_commit(),
+                    editor: match commit {
+                        CommitCommand::Edit { .. } => CommitEditor::Waiting {
+                            buffer: None,
+                            input: VecDeque::new(),
+                        },
+                        CommitCommand::AmendNoEdit => CommitEditor::Inactive,
+                    },
                 }
             }
             CommandAction::SetTheme { .. } => Self::Theme,
@@ -325,7 +356,81 @@ impl ClientCommands {
             })
     }
 
+    // The session allows one Git command per client. Only a submitted commit
+    // can own the file layer, even if another commit is queued.
+    fn submitted_commit_editor(&mut self) -> Option<&mut CommitEditor> {
+        self.operations
+            .values_mut()
+            .find_map(|operation| operation.completion.commit_editor())
+    }
+
+    pub(super) fn cancel_commit_editor(&mut self) {
+        if let Some(editor) = self.submitted_commit_editor() {
+            *editor = CommitEditor::Inactive;
+        }
+    }
+
+    pub(super) fn defer_commit_input(&mut self, event: Event) -> Option<Event> {
+        let submitted = self.operations.values_mut().map(|op| &mut op.completion);
+        let queued = self
+            .queued
+            .iter_mut()
+            .filter_map(|command| match &mut command.action {
+                QueuedAction::Command(_, completion) => Some(completion),
+                QueuedAction::Reload(_) => None,
+            });
+        let editor = submitted
+            .chain(queued)
+            .find_map(OperationCompletion::commit_editor);
+        if let Some(CommitEditor::Waiting { buffer, input }) = editor
+            && (buffer.is_none() || matches!(input.front(), Some(CommitInput::Edit(_))))
+        {
+            if matches!(event, Event::Key(_) | Event::Paste(_)) {
+                input.push_back(CommitInput::Event(event));
+            }
+            return None;
+        }
+        Some(event)
+    }
+
+    pub(super) fn wait_for_file(&mut self, buffer: u64, edit: workbench::FileEdit) {
+        if let Some(CommitEditor::Waiting {
+            buffer: Some(target),
+            input,
+        }) = self.submitted_commit_editor()
+            && *target == buffer
+        {
+            input.push_front(CommitInput::Edit(edit));
+        }
+    }
+
+    pub(super) fn next_commit_input(
+        &mut self,
+        workbench: &workbench::Workbench,
+    ) -> Option<CommitInput> {
+        let editor = self.submitted_commit_editor()?;
+        let CommitEditor::Waiting {
+            buffer: Some(buffer),
+            input,
+        } = editor
+        else {
+            return None;
+        };
+        let ready = workbench.documents.contains(*buffer);
+        if workbench.file_layer() != Some(*buffer) || (ready && input.is_empty()) {
+            *editor = CommitEditor::Inactive;
+            return None;
+        }
+        if !ready && matches!(input.front(), Some(CommitInput::Edit(_))) {
+            return None;
+        }
+        input.pop_front()
+    }
+
     pub(super) fn enqueue(&mut self, action: CommandAction, completion: OperationCompletion) {
+        if matches!(completion, OperationCompletion::FinishFileLayer) {
+            self.cancel_commit_editor();
+        }
         self.queued.push_back(QueuedCommand {
             interaction: self.interaction,
             scope: CommandScope::for_action(&action, &completion),
@@ -458,7 +563,13 @@ impl ClientCommands {
                 true
             }
             ClientActionKind::OpenFileLayer { buffer_id } => {
-                if !workbench.open_file_layer(*buffer_id, state) {
+                if workbench.open_file_layer(*buffer_id, state) {
+                    if let Some(CommitEditor::Waiting { buffer, .. }) =
+                        self.submitted_commit_editor()
+                    {
+                        *buffer = Some(*buffer_id);
+                    }
+                } else {
                     self.enqueue(
                         CommandAction::ClosePageDocument {
                             buffer_id: *buffer_id,
@@ -471,17 +582,6 @@ impl ClientCommands {
             }
             _ => false,
         }
-    }
-
-    pub(super) fn synchronize_stack_documents(
-        &mut self,
-        workbench: &mut workbench::Workbench,
-        active: &mut Connection,
-    ) -> Result<()> {
-        if let Some(message) = self.update_stack_documents(workbench) {
-            active.send(&message)?;
-        }
-        Ok(())
     }
 
     pub(super) fn update_stack_documents(

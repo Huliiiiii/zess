@@ -66,6 +66,10 @@ mod tests;
 pub(super) enum Effect {
     Command(CommandAction),
     IndexWriteFailed,
+    WaitForFile {
+        buffer: u64,
+        edit: FileEdit,
+    },
     ReloadDocument {
         buffer_id: u64,
     },
@@ -94,6 +98,12 @@ pub(super) enum Effect {
     Notice(String),
     Error(zess_error::ErrorReport),
     OpenSessionManager,
+}
+
+pub(super) enum FileEdit {
+    Command(TextCommand),
+    Count(u8),
+    Paste(String),
 }
 
 #[derive(Clone, Copy)]
@@ -2349,10 +2359,7 @@ impl Workbench {
         if let Some(pane) = doc
             && let Some(command) = TextCommand::parse(name)
         {
-            let effect = self
-                .documents
-                .execute(pane.buffer_id, pane.view_id, command)?;
-            self.text_effect(pane, effect, effects);
+            self.apply_file_edit(pane, FileEdit::Command(command), effects)?;
             return Ok(());
         }
         if let Some(pane) = doc
@@ -2910,10 +2917,7 @@ impl Workbench {
             if matches!(mode, ModeId::NORMAL | ModeId::SELECT)
                 && let Some(digit) = key.parse::<u8>().ok().filter(|n| *n < 10)
             {
-                self.documents.edit(pane.buffer_id, pane.view_id, |b| {
-                    b.push_command_count(pane.view_id, digit);
-                    Ok(TextEffect::default())
-                })?;
+                self.apply_file_edit(pane, FileEdit::Count(digit), effects)?;
             } else if mode == ModeId::INSERT {
                 let effect = self.documents.input(pane.buffer_id, pane.view_id, key)?;
                 self.text_effect(pane, effect, effects);
@@ -2939,29 +2943,28 @@ impl Workbench {
         Ok(ControlFlow::Continue(()))
     }
 
-    fn apply_paste(&mut self, text: &str, state: &SessionSnapshot) -> Result<Vec<Effect>> {
+    fn apply_paste(&mut self, text: String, state: &SessionSnapshot) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         self.clipboard = None;
         if self.submitted_prompt.is_some() || self.confirming_page_action() {
             return Ok(effects);
         }
-        if self.editor.paste(text) {
+        if self.editor.paste(&text) {
             if self.editor.external_prompt() {
                 self.notify_prompt(PromptEvent::Changed, state, &mut effects);
             }
-        } else if self.layer_paste(text, &mut effects)? {
+        } else if self.layer_paste(&text, &mut effects)? {
             return Ok(effects);
         } else if self.git_project_selection_mode().is_some() {
             anyhow::bail!(
                 "paste is unavailable with this Project Diff selection; press Escape to clear it"
             );
         } else if let Some((baseline, pane)) = self.active_git_baseline_mut() {
-            let effect = baseline.paste_text(BASELINE_VIEW, text)?;
+            let effect = baseline.paste_text(BASELINE_VIEW, &text)?;
             self.text_effect(TextTarget::GitBaseline(pane), effect, &mut effects);
         } else if let Some(pane) = self.active_document(state) {
-            let effect = self.documents.paste(pane.buffer_id, pane.view_id, text)?;
-            self.text_effect(pane, effect, &mut effects);
-        } else if let Some(result) = self.pages.paste(text) {
+            self.apply_file_edit(pane, FileEdit::Paste(text), &mut effects)?;
+        } else if let Some(result) = self.pages.paste(&text) {
             self.text_effect(
                 TextTarget::Preview(self.pages.subscription().unwrap()),
                 result?,

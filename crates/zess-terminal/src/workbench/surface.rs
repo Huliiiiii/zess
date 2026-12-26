@@ -153,6 +153,9 @@ impl Workbench {
         let Some(fullscreen) = self.fullscreen.filter(|layer| layer.pane().buffer_id == id) else {
             return;
         };
+        if matches!(fullscreen, Fullscreen::File(_)) {
+            self.editor.reset_input();
+        }
         self.fullscreen = None;
         let view = fullscreen.pane().view_id;
         self.focus_pane(view);

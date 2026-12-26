@@ -8,7 +8,7 @@ use zess_protocol::{ClientMessage, CommandAction};
 use crate::{
     ClientConnection, ClientUiState, Clipboard, ConnectionFactory, EVENT_POLL_INTERVAL,
     RemoteStateCache, SessionMenuLauncher, TerminalIo,
-    client_commands::{ClientCommands, OperationCompletion},
+    client_commands::{ClientCommands, CommitInput, OperationCompletion},
     client_connection::AttachRequest,
     client_detach::{ClientDetach, OfflineExit},
     clipboard_actions::ClipboardActions,
@@ -56,9 +56,6 @@ pub(super) fn run_client<C: Clipboard>(
         };
         connection = next;
 
-        if !connection.draining() {
-            session.submit_commands(&mut connection, &mut ui)?;
-        }
         match session.receive(connection, &screen, &mut ui, !files.is_empty())? {
             ControlFlow::Continue(next) => connection = next,
             ControlFlow::Break(factory) => return Ok(factory),
@@ -86,8 +83,29 @@ pub(super) fn run_client<C: Clipboard>(
             .workbench
             .statuslines
             .loading_poll_timeout(Instant::now(), EVENT_POLL_INTERVAL);
-        let Some(event) = terminal.poll_event(poll_timeout)? else {
-            continue;
+        let pending = if session.synchronized(&connection) {
+            session.commands.next_commit_input(&session.workbench)
+        } else {
+            None
+        };
+        let event = match pending {
+            Some(CommitInput::Edit(edit)) => {
+                let state = &session
+                    .remote
+                    .as_ref()
+                    .expect("a synchronized session has a snapshot")
+                    .state;
+                let result = session.workbench.resume_file_edit(edit, state);
+                session.accept_input(result, true, &mut ui)?;
+                continue;
+            }
+            Some(CommitInput::Event(event)) => event,
+            None => {
+                let Some(event) = terminal.poll_event(poll_timeout)? else {
+                    continue;
+                };
+                event
+            }
         };
         if connection.waiting_for_exit() {
             continue;
@@ -146,38 +164,10 @@ impl<C: Clipboard> ClientSession<C> {
         }
     }
 
-    fn submit_commands(
-        &mut self,
-        connection: &mut ClientConnection,
-        ui: &mut ClientUiState,
-    ) -> Result<()> {
-        if let (Some(active), Some(remote)) = (connection.synchronized_mut(), &self.remote) {
-            self.commands
-                .synchronize_stack_documents(&mut self.workbench, active)?;
-            if self
-                .commands
-                .queue_workspace_action(&remote.state, &mut self.workbench, ui)
-            {
-                ui.dirty = true;
-            }
-            self.commands.resume_page_commands(
-                &remote.server_instance,
-                active,
-                &self.workbench,
-                self.detach.requested(),
-            )?;
-            self.commands.submit_ready(
-                &remote.server_instance,
-                active,
-                &mut self.workbench,
-                ui,
-                &mut self.effects,
-            )?;
-        }
-        Ok(())
-    }
-
     fn update_page_availability(&mut self, connection: &ClientConnection) {
+        if !connection.attached() {
+            self.commands.cancel_commit_editor();
+        }
         let synchronized = self.synchronized(connection);
         if self.pages_available != synchronized {
             self.workbench.set_pages_available(synchronized);
@@ -218,6 +208,9 @@ impl<C: Clipboard> ClientSession<C> {
         }
         while let Some(effect) = self.effects.pop_front() {
             match effect {
+                workbench::Effect::WaitForFile { buffer, edit } => {
+                    self.commands.wait_for_file(buffer, edit);
+                }
                 workbench::Effect::IndexWriteFailed => {
                     if self.commands.cancel_queued_commits() {
                         let status = ui.notice.get_or_insert_default();
@@ -332,8 +325,16 @@ impl<C: Clipboard> ClientSession<C> {
         ui: &mut ClientUiState,
     ) -> Result<()> {
         if let (Some(active), Some(remote)) = (connection.synchronized_mut(), &self.remote) {
-            self.commands
-                .synchronize_stack_documents(&mut self.workbench, active)?;
+            if self
+                .commands
+                .queue_workspace_action(&remote.state, &mut self.workbench, ui)
+            {
+                ui.dirty = true;
+            }
+
+            if let Some(message) = self.commands.update_stack_documents(&mut self.workbench) {
+                active.send(&message)?;
+            }
             for request in self.workbench.documents.requests() {
                 active.send(&ClientMessage::Document(request))?;
             }
@@ -350,6 +351,22 @@ impl<C: Clipboard> ClientSession<C> {
             {
                 active.send(&message)?;
             }
+
+            // The key that opens a page can already emit events for its new subscription.
+            self.commands.resume_page_commands(
+                &remote.server_instance,
+                active,
+                &self.workbench,
+                self.detach.requested(),
+            )?;
+            self.commands.submit_ready(
+                &remote.server_instance,
+                active,
+                &mut self.workbench,
+                ui,
+                &mut self.effects,
+            )?;
+
             let saved = self.workbench.workspace_view_ready()
                 && self.workbench.detach_synchronized()
                 && self
