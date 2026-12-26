@@ -212,7 +212,8 @@ configure
     "y" "yank"
     "p" "paste-after"
     "P" "paste-before"
-    "u" "undo"
+    "u" "stack.undo"
+    "U" "stack.redo"
     "A-d" "delete-without-yank"
   keys stack-manager normal
     ("d" "d") "delete"

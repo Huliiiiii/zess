@@ -42,6 +42,7 @@ pub enum StackCommand {
     PasteBefore,
     PasteAfter,
     Undo,
+    Redo,
 }
 
 impl StackCommand {
@@ -51,6 +52,8 @@ impl StackCommand {
             "stack.open-manager",
             "Open Stack Manager",
         ),
+        (Self::Undo, "stack.undo", "Undo the last stack edit"),
+        (Self::Redo, "stack.redo", "Redo the last stack edit"),
         (
             Self::SaveAndRemove,
             "stack.save-and-remove",
@@ -125,6 +128,7 @@ impl StackCommand {
             "paste-before" => Self::PasteBefore,
             "paste-after" => Self::PasteAfter,
             "undo" => Self::Undo,
+            "redo" => Self::Redo,
             _ => {
                 let Some(&(command, _, _)) = Self::ACTIONS.iter().find(|(_, id, _)| *id == name)
                 else {

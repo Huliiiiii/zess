@@ -11,6 +11,15 @@ pub(super) struct PendingSave {
 }
 
 impl Workbench {
+    pub(super) fn document_modified(&self, id: u64, state: &SessionSnapshot) -> bool {
+        self.documents.modified(id).unwrap_or_else(|| {
+            state
+                .buffers
+                .iter()
+                .any(|buffer| buffer.id == id && buffer.modified)
+        })
+    }
+
     pub(in crate::workbench) fn save_targets<'a>(
         &self,
         layers: impl Iterator<Item = &'a Layer>,
@@ -26,54 +35,12 @@ impl Workbench {
                     .or_insert_with(|| self.pages.modified(model));
             }
             for &id in layer.content.document_ids() {
-                documents.entry(id).or_insert_with(|| {
-                    self.documents.modified(id).unwrap_or_else(|| {
-                        state
-                            .buffers
-                            .iter()
-                            .any(|buffer| buffer.id == id && buffer.modified)
-                    })
-                });
+                documents
+                    .entry(id)
+                    .or_insert_with(|| self.document_modified(id, state));
             }
         }
         (documents, pages)
-    }
-
-    pub(super) fn check_removal(
-        &self,
-        ids: &[u64],
-        force: bool,
-        state: &SessionSnapshot,
-        effects: &mut Vec<Effect>,
-    ) -> Result<()> {
-        let ids: BTreeSet<_> = ids.iter().copied().collect();
-        let layers = self.stack.layers.values().flatten();
-        let (documents, pages) = self.save_targets(
-            layers.clone().filter(|layer| ids.contains(&layer.id)),
-            state,
-        );
-        let (remaining_docs, remaining_pages) =
-            self.save_targets(layers.filter(|layer| !ids.contains(&layer.id)), state);
-        let mut dirty = documents.into_iter().filter_map(|(id, modified)| {
-            (modified && !remaining_docs.contains_key(&id)).then_some(id)
-        });
-        if force {
-            for buffer_id in dirty {
-                effects.push(Effect::Command(CommandAction::DiscardDocument {
-                    buffer_id,
-                }));
-            }
-        } else {
-            let unsaved = dirty.next().is_some()
-                || pages
-                    .into_iter()
-                    .any(|(id, modified)| modified && !remaining_pages.contains_key(&id));
-            ensure!(
-                !unsaved,
-                "Unsaved changes. Save or force close the selected layers."
-            );
-        }
-        Ok(())
     }
 
     pub(super) fn save_layer_as(&mut self, id: u64, path: Option<String>) -> Result<()> {

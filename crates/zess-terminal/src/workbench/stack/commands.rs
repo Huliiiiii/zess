@@ -29,20 +29,24 @@ impl Workbench {
         ids: &[u64],
         side: Direction,
         split: bool,
+        state: &SessionSnapshot,
     ) -> Result<()> {
-        let previous_focus = self.active_pane().unwrap().view_id;
-        let target = if split {
-            self.split_stack(source, side, SplitRatio::EQUAL)
-        } else {
-            let area = self.editor_area(self.width, self.editor.source_height(self.height));
-            self.panes
-                .as_ref()
-                .unwrap()
-                .neighbor(source, side, area)
-                .context("no adjacent pane in that direction")?
-        };
-        let index = self.stack.layers[&target].len();
-        self.move_layers(source, ids, target, index, previous_focus)
+        self.move_to_pane(source, ids, state, |workbench| {
+            if split {
+                Ok(workbench.split_stack(source, side, SplitRatio::EQUAL))
+            } else {
+                let area = workbench.editor_area(
+                    workbench.width,
+                    workbench.editor.source_height(workbench.height),
+                );
+                workbench
+                    .panes
+                    .as_ref()
+                    .unwrap()
+                    .neighbor(source, side, area)
+                    .context("no adjacent pane in that direction")
+            }
+        })
     }
 
     fn move_to_row(&mut self, view: u64, ids: &[u64], row: usize) -> Result<()> {
@@ -94,16 +98,21 @@ impl Workbench {
         if last_group {
             return Ok(self.request_stack_exit(active, false, state, effects));
         }
-        self.check_removal(ids, force, state, effects)?;
         let layers = &self.stack.layers[&active.view_id];
-        let cache_page = !force
-            && layers.len() > 1
+        let removal = if force {
+            Removal::Force(effects)
+        } else if layers.len() > 1
             && matches!(
                 (ids, layers.last()),
                 ([id], Some(Layer { id: top, content: LayerContent::Page(page) }))
                     if id == top && !self.pages.modified(page.model_id())
-            );
-        self.detach_layers(ids, cache_page)?;
+            )
+        {
+            Removal::CachePage
+        } else {
+            Removal::Close
+        };
+        self.detach_layers(ids, state, removal)?;
         Ok(true)
     }
 
@@ -219,24 +228,29 @@ impl Workbench {
             return Ok(false);
         }
         self.require_workspace()?;
-        if self.pages.live_document().is_some() {
-            return Ok(false);
-        }
         let Some(command) = StackCommand::parse(name, argument)? else {
             if manager.is_some() {
                 return self.navigate_manager(host, name);
             }
             return Ok(false);
         };
+        if matches!(command, StackCommand::Undo | StackCommand::Redo) {
+            ensure!(
+                !self.modal_input_active(),
+                "return to a pane before changing the layout"
+            );
+            self.cancel_active_command(state);
+            self.capture_stacks();
+            self.replay_stack(command, state, effects)?;
+            return Ok(true);
+        }
+        if self.pages.live_document().is_some() {
+            return Ok(false);
+        }
         self.page_count.clear();
         if command == StackCommand::OpenManager {
             self.capture_stacks();
             self.open_manager(host)?;
-            return Ok(true);
-        }
-        if command == StackCommand::Undo {
-            self.capture_stacks();
-            self.undo_stack(state, effects)?;
             return Ok(true);
         }
         let view = manager.unwrap_or(host);
@@ -285,7 +299,13 @@ impl Workbench {
         let register = self.stack.register.take().unwrap_or('"');
         match command {
             StackCommand::Move(side) | StackCommand::Split(side) => {
-                self.move_direction(view, &ids, side, matches!(command, StackCommand::Split(_)))?;
+                self.move_direction(
+                    view,
+                    &ids,
+                    side,
+                    matches!(command, StackCommand::Split(_)),
+                    state,
+                )?;
             }
             StackCommand::MoveTo(row) => self.move_to_row(view, &ids, row)?,
             StackCommand::SaveAndRemove => self.save_layers(ids, true, state, effects)?,
@@ -307,7 +327,10 @@ impl Workbench {
             StackCommand::PasteBefore | StackCommand::PasteAfter => {
                 self.paste_layers(view, &ids, register, command == StackCommand::PasteBefore)?;
             }
-            StackCommand::Select(_) | StackCommand::OpenManager | StackCommand::Undo => {
+            StackCommand::Select(_)
+            | StackCommand::OpenManager
+            | StackCommand::Undo
+            | StackCommand::Redo => {
                 unreachable!()
             }
         }

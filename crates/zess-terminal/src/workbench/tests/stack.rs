@@ -134,6 +134,8 @@ fn pasting_a_selection_inserts_fresh_layers_once_and_undo_preserves_the_original
 
     native(&mut workbench, &state, "undo");
     assert_eq!(ids(&workbench, 1), original);
+    native(&mut workbench, &state, "stack.redo");
+    assert_eq!(ids(&workbench, 1), pasted);
 }
 
 #[test]
@@ -525,6 +527,8 @@ fn undoing_a_move_restores_noncontiguous_layers_to_their_original_positions() {
     assert_eq!(buffers(&workbench, 1), [8, 10, 7, 9]);
     native(&mut workbench, &state, "undo");
     assert_eq!(ids(&workbench, 1), original);
+    native(&mut workbench, &state, "redo");
+    assert_eq!(buffers(&workbench, 1), [8, 10, 7, 9]);
 }
 
 #[test]
@@ -580,6 +584,154 @@ fn a_refused_exit_keeps_the_previous_yank_when_deleting_the_entire_stack() {
     assert_eq!(ids(&workbench, 1), original);
     native(&mut workbench, &state, "paste-after");
     assert_eq!(buffers(&workbench, 1), [7, 7, 8]);
+}
+
+fn switch_to_git_history(workbench: &mut Workbench) {
+    let request = HostRequest::Navigate {
+        navigation: Navigation::Page {
+            group: "git".into(),
+            current: "changes".into(),
+            page: "history".into(),
+            kind: "git-history".into(),
+            argument: json!({}),
+            source: Some(zess_plugin::PageNavigationSource {
+                kind: "git".into(),
+                tab_kind: "git".into(),
+            }),
+        },
+    };
+    assert!(workbench.pages.request(&request, 1));
+    workbench.sync_stack_pages().unwrap();
+    assert_eq!(workbench.pages.scope(), Some("git-history"));
+}
+
+fn git_page_with_dirty_preview() -> (Workbench, SessionSnapshot, DocumentPane) {
+    let (mut workbench, state) = documents(&[7, 8]);
+    native(&mut workbench, &state, "quit");
+    workbench.pages.open("git", json!({}));
+    workbench.sync_stack_pages().unwrap();
+    let mut pages = workbench.pages.snapshot();
+    pages.stack[0].selection = zess_plugin::ItemSelection {
+        primary: Some("file:8.rs".into()),
+        anchor: Some("file:8.rs".into()),
+        selected: vec!["file:8.rs".into()],
+    };
+    workbench.pages.restore(pages);
+    let baseline = zess_git::IndexSnapshot {
+        index: serde_json::from_value(json!({
+            "index": "/project/.git/index",
+            "path": "8.rs",
+            "entry": null,
+        }))
+        .unwrap(),
+        text: String::new(),
+    };
+    let (preview, _) = workbench.pages.bind_live_diff(8, baseline, None).unwrap();
+    workbench
+        .documents
+        .execute(8, preview.view_id, TextCommand::Delete)
+        .unwrap();
+    (workbench, state, preview)
+}
+
+#[test]
+fn a_cached_git_preview_survives_quit_but_manager_deletion_requires_another_dirty_view() {
+    let (mut workbench, state, preview) = git_page_with_dirty_preview();
+    native(&mut workbench, &state, "quit");
+    workbench.pages.open("git", json!({}));
+    workbench.sync_stack_pages().unwrap();
+    let git = workbench.stack_top(1).unwrap();
+    native(&mut workbench, &state, "stack.open-manager");
+    native(&mut workbench, &state, "data.move-down");
+    let before = ids(&workbench, 1);
+    assert!(
+        workbench
+            .native("delete", Value::Null, &state, &mut Vec::new())
+            .is_err()
+    );
+    assert_eq!(ids(&workbench, 1), before);
+    assert!(workbench.documents.view_state(8, preview.view_id).is_some());
+
+    workbench.document_opened(1, 8, &state);
+    native(&mut workbench, &state, "stack.open-manager");
+    workbench.stack.manager_rows(1).unwrap().0.select(&[git]);
+    native(&mut workbench, &state, "delete");
+    assert!(workbench.stack_layer_view(git).is_none());
+    assert!(workbench.documents.view_state(8, preview.view_id).is_none());
+    assert_eq!(workbench.documents.modified(8), Some(true));
+}
+
+#[test]
+fn moving_the_last_layer_checks_the_inactive_preview_before_splitting_or_collapsing() {
+    let (mut workbench, state, preview) = git_page_with_dirty_preview();
+    native(&mut workbench, &state, "stack.split-right");
+    switch_to_git_history(&mut workbench);
+    workbench.render(&state, 80, 24).unwrap();
+    let before = workbench.workspace_view(&state);
+    for command in ["stack.move-left", "stack.split-right"] {
+        assert!(
+            workbench
+                .native(command, Value::Null, &state, &mut Vec::new())
+                .is_err()
+        );
+        assert_eq!(workbench.workspace_view(&state), before);
+        assert!(workbench.documents.view_state(8, preview.view_id).is_some());
+    }
+
+    workbench.document_opened(1, 8, &state);
+    native(&mut workbench, &state, "stack.move-left");
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+    assert_eq!(workbench.pages.scope(), Some("git-history"));
+    assert!(workbench.documents.view_state(8, preview.view_id).is_none());
+    assert_eq!(workbench.documents.modified(8), Some(true));
+}
+
+#[test]
+fn replay_uses_the_nearest_surviving_layer_below_a_replaced_git_tab() {
+    for replay in ["stack.undo", "stack.redo"] {
+        let (mut workbench, state) = documents(&[7, 8]);
+        native(&mut workbench, &state, "quit");
+        let bottom = workbench.stack_top(1).unwrap();
+        workbench.pages.open("git", json!({}));
+        workbench.sync_stack_pages().unwrap();
+        workbench.document_opened(1, 8, &state);
+        let moved = workbench.stack_top(1).unwrap();
+        native(&mut workbench, &state, "stack.split-right");
+        if replay == "stack.redo" {
+            workbench.render(&state, 80, 24).unwrap();
+            native(&mut workbench, &state, "stack.move-left");
+            native(&mut workbench, &state, "stack.undo");
+        }
+        workbench.focus_pane(1);
+        switch_to_git_history(&mut workbench);
+        let history = workbench.stack_top(1).unwrap();
+        native(&mut workbench, &state, replay);
+        assert_eq!(ids(&workbench, 1), [bottom, moved, history]);
+    }
+}
+
+#[test]
+fn redo_reopens_the_destination_when_navigation_closed_it_after_undo() {
+    let (mut workbench, state) = documents(&[7, 8]);
+    let original = ids(&workbench, 1);
+    native(&mut workbench, &state, "stack.split-right");
+    let right = workbench.active_pane().unwrap().view_id;
+    workbench
+        .pages
+        .open("workspace-search", json!({"pattern": "abc"}));
+    workbench.sync_stack_pages().unwrap();
+
+    native(&mut workbench, &state, "stack.undo");
+    assert_eq!(ids(&workbench, 1), original);
+    workbench.focus_pane(right);
+    assert!(workbench.pages.close(false));
+    workbench.sync_stack_pages().unwrap();
+    assert_eq!(workbench.panes.as_ref().unwrap().panes().len(), 1);
+
+    native(&mut workbench, &state, "stack.redo");
+    assert_eq!(workbench.active_pane().unwrap().view_id, right);
+    assert_eq!(ids(&workbench, right), [original[1]]);
+    assert_eq!(ids(&workbench, 1), [original[0]]);
 }
 
 #[test]

@@ -1,7 +1,9 @@
 use super::*;
-use history::Edit;
+use close::Removal;
+use history::History;
 use manager::Manager;
 use zess_protocol::workspace_view::{Layer, LayerContent, layout::SplitRatio};
+mod close;
 mod commands;
 mod history;
 pub(super) mod manager;
@@ -22,7 +24,7 @@ pub(super) struct StackState {
     registers: BTreeMap<char, Vec<LayerContent>>,
     choosing_register: bool,
     register: Option<char>,
-    undo: Vec<Edit>,
+    history: History,
     saving: Option<save::PendingSave>,
 }
 
@@ -50,7 +52,7 @@ impl StackState {
     }
 
     pub(super) fn is_initial_document(&self, view: u64) -> bool {
-        self.undo.is_empty()
+        self.history.is_empty()
             && self.layers.get(&view).is_none_or(|layers| {
                 matches!(
                     layers.as_slice(),
@@ -64,7 +66,8 @@ impl StackState {
 
     pub(super) fn forget(&mut self, view: u64) {
         if let Some(layers) = self.layers.remove(&view) {
-            self.forget_layers(&layers.iter().map(|l| l.id).collect::<Vec<_>>());
+            self.history
+                .forget_layers(&layers.iter().map(|l| l.id).collect::<Vec<_>>());
         }
         self.mounted.remove(&view);
     }
@@ -104,13 +107,17 @@ impl Workbench {
                 continue;
             };
             for layer in layers {
-                documents.extend(layer.content.document_ids());
-                if matches!(layer.content, LayerContent::ProjectDiff { .. }) {
-                    documents.extend(self.git_save_targets());
-                }
+                self.collect_layer_documents(layer, &mut documents);
             }
         }
         documents
+    }
+
+    fn collect_layer_documents(&self, layer: &Layer, documents: &mut BTreeSet<u64>) {
+        documents.extend(layer.content.document_ids());
+        if matches!(layer.content, LayerContent::ProjectDiff { .. }) {
+            documents.extend(self.git_save_targets());
+        }
     }
 
     pub(super) fn initialize_stack(&mut self, pane: DocumentPane) {
@@ -141,13 +148,14 @@ impl Workbench {
             })
             .map(|layer| layer.id)
             .collect::<Vec<_>>();
-        self.stack.forget_layers(&removed);
+        self.stack.history.forget_layers(&removed);
         if pages.is_empty()
             && self.stack.layers[&view].is_empty()
             && let Some(layout) = &self.panes
             && layout.panes().len() > 1
         {
-            self.stack.remember_closed_pane(layout.pane_position(view));
+            let pane = self.closed_pane(layout.pane_position(view));
+            self.stack.history.remember_closed_pane(pane);
         }
         for page in pages {
             let layers = self.stack.layers.get_mut(&view).unwrap();
@@ -301,7 +309,7 @@ impl Workbench {
             self.documents.remove_view(key);
             self.positions.retain(|(_, view), _| *view != key);
         }
-        self.stack.undo.clear();
+        self.stack.history = History::default();
         self.stack.mounted.clear();
         self.stack.managers.clear();
         self.stack.next_id = self.stack.next_id.max(saved.layer_watermark);

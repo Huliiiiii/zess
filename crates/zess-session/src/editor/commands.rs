@@ -267,6 +267,7 @@ const fn stack_edit_command(command: TextCommand) -> bool {
             | TextCommand::Delete
             | TextCommand::DeleteWithoutYank
             | TextCommand::Undo
+            | TextCommand::Redo
     )
 }
 

@@ -56,6 +56,9 @@ fn stack_manager_help_distinguishes_delete_ranges_and_respects_mode_overrides() 
         "stack.split-left",
         "yank",
         "undo",
+        "redo",
+        "stack.undo",
+        "stack.redo",
         "data.select-all",
         "data.select",
     ] {
@@ -66,6 +69,15 @@ fn stack_manager_help_distinguishes_delete_ranges_and_respects_mode_overrides() 
                 .unwrap()
                 .available_in(context)
         );
+    }
+
+    for mode in ["normal", "select"] {
+        for (key, command) in [("u", "stack.undo"), ("U", "stack.redo")] {
+            assert!(matches!(
+                keymap.resolve(&scopes, mode, &[key.into()]),
+                KeyResolution::Command(actual) if actual == command
+            ));
+        }
     }
 
     let entries = zess_plugin::command_menu::binding_entries(

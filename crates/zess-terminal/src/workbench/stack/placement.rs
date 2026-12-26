@@ -84,9 +84,8 @@ impl Workbench {
         state: &SessionSnapshot,
     ) -> Result<()> {
         self.capture_stacks();
-        let focus = self.active_pane().unwrap().view_id;
-        let target = self.open_adjacent_stack(view, side, ratio, state);
-        let index = self.stack.layers[&target].len();
-        self.move_layers(view, &[id], target, index, focus)
+        self.move_to_pane(view, &[id], state, |workbench| {
+            Ok(workbench.open_adjacent_stack(view, side, ratio, state))
+        })
     }
 }

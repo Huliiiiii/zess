@@ -1392,10 +1392,14 @@ impl Pages {
 
     fn stack_position(&self, page: &Page) -> PagePosition {
         let mut position = page.snapshot();
-        position.inactive_tabs = self
-            .inactive_tabs
+        position.inactive_tabs = self.tab_positions(Some(position.page_id));
+        position
+    }
+
+    pub(crate) fn tab_positions(&self, parent: Option<PageId>) -> Vec<PageTabPosition> {
+        self.inactive_tabs
             .iter()
-            .filter(|((parent, _, _), _)| *parent == Some(position.page_id))
+            .filter(|((id, _, _), _)| *id == parent)
             .map(|((parent, group, tab), children)| PageTabPosition {
                 parent: *parent,
                 group: group.clone(),
@@ -1405,8 +1409,7 @@ impl Pages {
                     .map(|child| self.stack_position(child))
                     .collect(),
             })
-            .collect();
-        position
+            .collect()
     }
 
     pub(crate) fn stack_positions(&self) -> Vec<PagePosition> {
@@ -1441,11 +1444,11 @@ impl Pages {
     }
 
     fn restore_page(&mut self, mut position: PagePosition) -> Page {
-        self.restore_child_tabs(std::mem::take(&mut position.inactive_tabs));
+        self.restore_tabs(std::mem::take(&mut position.inactive_tabs));
         Page::restore(position, &self.transport)
     }
 
-    fn restore_child_tabs(&mut self, tabs: Vec<PageTabPosition>) {
+    pub(crate) fn restore_tabs(&mut self, tabs: Vec<PageTabPosition>) {
         for tab in tabs {
             if tab.stack.is_empty() {
                 continue;
@@ -1520,6 +1523,21 @@ impl Pages {
         self.transport.modified(model)
     }
 
+    pub(crate) fn pane_editors(
+        &self,
+    ) -> impl Iterator<Item = (&PagePosition<ModeId>, Option<DocumentPane>)> {
+        self.stack
+            .iter()
+            .chain(&self.cached)
+            .chain(self.inactive_tabs.values().flatten())
+            .map(|page| {
+                (
+                    &page.position,
+                    page.live_diff.as_ref().map(|editor| editor.pane),
+                )
+            })
+    }
+
     pub(crate) fn stack_page_info(&self, position: &PagePosition) -> (String, PageId, bool) {
         let kind = position.source.kind.as_str();
         let title = self
@@ -1544,7 +1562,7 @@ impl Pages {
         let mut position = self
             .clone_stack_position(&self.stack_position(source))
             .map_mode(|_| source.position.mode);
-        pages.restore_child_tabs(std::mem::take(&mut position.inactive_tabs));
+        pages.restore_tabs(std::mem::take(&mut position.inactive_tabs));
         let page_id = position.page_id;
         pages.stack.push(Page {
             position,
@@ -2348,17 +2366,7 @@ impl Pages {
                 .iter()
                 .map(|page| self.stack_position(page))
                 .collect(),
-            inactive_tabs: self
-                .inactive_tabs
-                .iter()
-                .filter(|((parent, _, _), _)| parent.is_none())
-                .map(|((parent, group, tab), pages)| PageTabPosition {
-                    parent: *parent,
-                    group: group.clone(),
-                    tab: tab.clone(),
-                    stack: pages.iter().map(|page| self.stack_position(page)).collect(),
-                })
-                .collect(),
+            inactive_tabs: self.tab_positions(None),
             suspended: self.suspended,
             modified_models: BTreeSet::new(),
         };
@@ -2395,7 +2403,7 @@ impl Pages {
             .into_iter()
             .map(|position| self.restore_page(position))
             .collect();
-        self.restore_child_tabs(workspace.inactive_tabs);
+        self.restore_tabs(workspace.inactive_tabs);
         self.subscribe();
     }
 

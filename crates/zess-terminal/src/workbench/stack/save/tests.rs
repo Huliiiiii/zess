@@ -266,11 +266,17 @@ fn undo_waits_for_an_in_flight_discard_before_restoring_the_layer() {
             .native("buffer", json!({"argument": "8"}), &state, &mut effects)
             .is_err()
     );
-    assert!(workbench.undo_stack(&state, &mut effects).is_err());
+    assert!(
+        workbench
+            .native("stack.undo", Value::Null, &state, &mut effects)
+            .is_err()
+    );
     assert!(workbench.stack_layer_view(ids[1]).is_none());
 
     workbench.scratch_discard_result(8);
-    workbench.undo_stack(&state, &mut effects).unwrap();
+    workbench
+        .native("stack.undo", Value::Null, &state, &mut effects)
+        .unwrap();
     assert!(!workbench.stack_documents().contains(&8));
 }
 
@@ -313,19 +319,19 @@ fn reopening_a_document_cancels_a_queued_discard_before_the_next_edit() {
 
 #[test]
 fn forced_removal_discards_only_documents_without_another_local_entry() {
-    let (workbench, state, ids) = mixed_stack();
+    let (mut workbench, state, ids) = mixed_stack();
     let mut effects = Vec::new();
     workbench
-        .check_removal(&ids[..1], false, &state, &mut effects)
+        .remove_layers(&ids[..1], false, &state, &mut effects)
         .unwrap();
     assert!(
         workbench
-            .check_removal(&ids, false, &state, &mut effects)
+            .remove_layers(&ids[1..], false, &state, &mut effects)
             .is_err()
     );
     assert!(effects.is_empty());
     workbench
-        .check_removal(&ids, true, &state, &mut effects)
+        .remove_layers(&ids[1..], true, &state, &mut effects)
         .unwrap();
     assert!(matches!(
         effects.as_slice(),

@@ -1,9 +1,13 @@
+use std::rc::Rc;
+
 use super::*;
-use zess_protocol::workspace_view::PanePosition;
+use zess_plugin::StackCommand;
+use zess_protocol::workspace_view::{PanePosition, pages::PageTabPosition};
 
 struct Origin {
     view: u64,
-    below: Option<u64>,
+    anchors: Rc<[u64]>,
+    below: usize,
 }
 
 enum Change {
@@ -22,10 +26,81 @@ impl Change {
     }
 }
 
-pub(super) struct Edit {
+pub(super) struct ClosedPane {
+    position: PanePosition,
+    // Tabs without a parent page are not part of any layer's snapshot.
+    inactive_tabs: Vec<PageTabPosition>,
+}
+
+struct Edit {
     change: Change,
-    closed: Vec<PanePosition>,
     focus: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    // Navigation can close a pane that either direction could reopen.
+    // Keep its position once, until the first edit that restores it.
+    closed: Vec<ClosedPane>,
+}
+
+impl History {
+    pub(super) fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.redo.is_empty()
+    }
+
+    fn record(&mut self, edit: Edit) {
+        self.undo.push(edit);
+        if !self.redo.is_empty() {
+            self.redo.clear();
+            self.prune_closed_panes();
+        }
+    }
+
+    fn prune_closed_panes(&mut self) {
+        self.closed.retain(|pane| {
+            self.undo
+                .iter()
+                .chain(&self.redo)
+                .any(|edit| edit.change.restores_pane(pane.position.view_id))
+        });
+    }
+
+    pub(super) fn remember_closed_pane(&mut self, pane: ClosedPane) {
+        if self
+            .undo
+            .iter()
+            .chain(&self.redo)
+            .any(|edit| edit.change.restores_pane(pane.position.view_id))
+        {
+            self.closed.push(pane);
+        }
+    }
+
+    pub(super) fn forget_layers(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        for edits in [&mut self.undo, &mut self.redo] {
+            edits.retain_mut(|edit| match &mut edit.change {
+                Change::Move(entries) => {
+                    entries.retain(|(_, id)| !ids.contains(id));
+                    !entries.is_empty()
+                }
+                Change::Insert(inserted) => {
+                    inserted.retain(|id| !ids.contains(id));
+                    !inserted.is_empty()
+                }
+                Change::Remove(entries) => {
+                    entries.retain(|(_, layer)| !ids.contains(&layer.id));
+                    !entries.is_empty()
+                }
+            });
+        }
+        self.prune_closed_panes();
+    }
 }
 
 impl StackState {
@@ -47,7 +122,7 @@ impl StackState {
             !entries.is_empty()
         });
         let mut invalid = Vec::new();
-        for edit in &mut self.undo {
+        for edit in self.history.undo.iter_mut().chain(&mut self.history.redo) {
             if let Change::Remove(entries) = &mut edit.change {
                 for (_, layer) in entries {
                     if !valid(&mut layer.content) {
@@ -56,73 +131,88 @@ impl StackState {
                 }
             }
         }
-        self.forget_layers(&invalid);
-    }
-
-    pub(in crate::workbench) fn forget_layers(&mut self, ids: &[u64]) {
-        if ids.is_empty() {
-            return;
-        }
-        let mut closed = Vec::new();
-        self.undo.retain_mut(|edit| {
-            let keep = match &mut edit.change {
-                Change::Move(entries) => {
-                    entries.retain(|(_, id)| !ids.contains(id));
-                    !entries.is_empty()
-                }
-                Change::Insert(inserted) => {
-                    inserted.retain(|id| !ids.contains(id));
-                    !inserted.is_empty()
-                }
-                Change::Remove(entries) => {
-                    entries.retain(|(_, layer)| !ids.contains(&layer.id));
-                    !entries.is_empty()
-                }
-            };
-            closed.extend(
-                edit.closed
-                    .extract_if(.., |pane| !edit.change.restores_pane(pane.view_id)),
-            );
-            keep
-        });
-        for pane in closed {
-            self.remember_closed_pane(pane);
-        }
-    }
-
-    pub(super) fn remember_closed_pane(&mut self, pane: PanePosition) {
-        // Navigation can close a pane that an earlier move left nonempty.
-        if let Some(edit) = self
-            .undo
-            .iter_mut()
-            .rev()
-            .find(|edit| edit.change.restores_pane(pane.view_id))
-        {
-            edit.closed.push(pane);
-        }
+        self.history.forget_layers(&invalid);
     }
 
     fn origins(&self, ids: &[u64]) -> Vec<Origin> {
         let mut origins = Vec::new();
         for (&view, layers) in &self.layers {
-            let mut below = None;
-            for layer in layers {
+            let Some(last) = layers.iter().rposition(|layer| ids.contains(&layer.id)) else {
+                continue;
+            };
+            // Navigation may replace the nearest page. Share the ordered fallback
+            // anchors across all layers leaving this pane in the same edit.
+            let anchors: Rc<[u64]> = layers[..last]
+                .iter()
+                .filter(|layer| !ids.contains(&layer.id))
+                .map(|layer| layer.id)
+                .collect();
+            let mut below = 0;
+            for layer in &layers[..=last] {
                 if ids.contains(&layer.id) {
-                    origins.push(Origin { view, below });
+                    origins.push(Origin {
+                        view,
+                        anchors: Rc::clone(&anchors),
+                        below,
+                    });
                 } else {
-                    below = Some(layer.id);
+                    below += 1;
                 }
             }
         }
         origins
     }
 
+    fn reverse_change(&mut self, change: Change) -> Change {
+        match change {
+            Change::Insert(ids) => {
+                let origins = self.origins(&ids);
+                Change::Remove(origins.into_iter().zip(self.remove(&ids)).collect())
+            }
+            Change::Remove(entries) => {
+                let ids = entries.iter().map(|(_, layer)| layer.id).collect();
+                self.restore_layers(entries.into_iter());
+                Change::Insert(ids)
+            }
+            Change::Move(entries) => {
+                let ids = entries.iter().map(|(_, id)| *id).collect::<Vec<_>>();
+                let origins = self.origins(&ids);
+                let moved = self.remove(&ids);
+                let inverse = origins
+                    .into_iter()
+                    .zip(moved.iter().map(|layer| layer.id))
+                    .collect();
+                let mut moved = moved
+                    .into_iter()
+                    .map(|layer| (layer.id, layer))
+                    .collect::<BTreeMap<_, _>>();
+                self.restore_layers(entries.into_iter().map(|(origin, id)| {
+                    let layer = moved
+                        .remove(&id)
+                        .expect("a recorded move should refer to a live layer");
+                    (origin, layer)
+                }));
+                Change::Move(inverse)
+            }
+        }
+    }
+
     fn restore_layers(&mut self, entries: impl DoubleEndedIterator<Item = (Origin, Layer)>) {
         // Adjacent layers share the same anchor. Insert the topmost first.
-        for (Origin { view, below }, layer) in entries.rev() {
+        for (
+            Origin {
+                view,
+                anchors,
+                below,
+            },
+            layer,
+        ) in entries.rev()
+        {
             let layers = self.layers.entry(view).or_default();
-            let at = below
-                .and_then(|id| layers.iter().position(|l| l.id == id))
+            let at = anchors[..below]
+                .iter()
+                .rev()
+                .find_map(|&id| layers.iter().position(|l| l.id == id))
                 .map_or(0, |index| index + 1);
             layers.insert(at, layer);
         }
@@ -132,16 +222,25 @@ impl StackState {
 impl Workbench {
     pub(in crate::workbench) fn record_insert(&mut self, ids: Vec<u64>, previous_focus: u64) {
         if !ids.is_empty() {
-            self.stack.undo.push(Edit {
+            self.stack.history.record(Edit {
                 change: Change::Insert(ids),
-                closed: Vec::new(),
                 focus: (self.active_pane().unwrap().view_id != previous_focus)
                     .then_some(previous_focus),
             });
         }
     }
 
-    fn closed_panes(&self) -> Vec<PanePosition> {
+    pub(super) fn closed_pane(&self, position: PanePosition) -> ClosedPane {
+        let inactive_tabs = self
+            .pane_pages(position.view_id)
+            .map_or_default(|pages| pages.tab_positions(None));
+        ClosedPane {
+            position,
+            inactive_tabs,
+        }
+    }
+
+    fn closed_panes(&self) -> Vec<ClosedPane> {
         let layout = self.panes.as_ref().unwrap();
         let empty: Vec<_> = layout
             .panes()
@@ -151,18 +250,38 @@ impl Workbench {
             .collect();
         match empty.as_slice() {
             [] => Vec::new(),
-            [view] => vec![layout.pane_position(*view)],
+            [view] => vec![self.closed_pane(layout.pane_position(*view))],
             _ => {
                 // Each collapse changes the sibling of the next pane to be closed.
                 let mut layout = layout.clone();
                 let mut closed = Vec::new();
                 for view in empty {
-                    closed.push(layout.pane_position(view));
+                    closed.push(self.closed_pane(layout.pane_position(view)));
                     layout.close(view);
                 }
                 closed
             }
         }
+    }
+
+    pub(super) fn move_to_pane(
+        &mut self,
+        source: u64,
+        ids: &[u64],
+        state: &SessionSnapshot,
+        destination: impl FnOnce(&mut Self) -> Result<u64>,
+    ) -> Result<()> {
+        let previews = if self.stack.layers[&source].len() == ids.len() {
+            self.check_stack_move(state, |view, _| view == source)?
+        } else {
+            Vec::new()
+        };
+        let focus = self.active_pane().unwrap().view_id;
+        let target = destination(self)?;
+        let index = self.stack.layers[&target].len();
+        self.move_layers(source, ids, target, index, focus)?;
+        self.release_preview_views(previews);
+        Ok(())
     }
 
     pub(super) fn move_layers(
@@ -194,23 +313,28 @@ impl Workbench {
         if self.stack.layers[&source].is_empty() {
             self.focus_pane(target);
         }
-        let closed = self.closed_panes();
-        self.project_stacks()?;
-        self.stack.undo.push(Edit {
+        self.project_stack_edit()?;
+        self.stack.history.record(Edit {
             change: Change::Move(entries),
-            closed,
             focus: (self.active_pane().unwrap().view_id != previous_focus)
                 .then_some(previous_focus),
         });
         Ok(())
     }
 
-    pub(super) fn detach_layers(&mut self, ids: &[u64], cache_page: bool) -> Result<()> {
+    pub(super) fn detach_layers(
+        &mut self,
+        ids: &[u64],
+        state: &SessionSnapshot,
+        removal: Removal<'_>,
+    ) -> Result<()> {
         let previous_focus = self.active_pane().unwrap().view_id;
         let origins = self.stack.origins(ids);
         if origins.is_empty() {
             return Ok(());
         }
+        let cache_page = matches!(removal, Removal::CachePage);
+        let previews = self.check_removal(ids, state, removal)?;
         let mut removed = self.stack.remove(ids);
         if cache_page {
             // The cached view may already be open again when the removal is undone.
@@ -226,14 +350,13 @@ impl Workbench {
             **page = self.pages.clone_stack_position(page);
             self.pages.cache_stack_top();
         }
-        let closed = self.closed_panes();
-        self.project_stacks()?;
+        self.project_stack_edit()?;
         if !cache_page {
             self.release_removed_pages(&removed);
         }
-        self.stack.undo.push(Edit {
+        self.release_preview_views(previews);
+        self.stack.history.record(Edit {
             change: Change::Remove(origins.into_iter().zip(removed).collect()),
-            closed,
             focus: (self.active_pane().unwrap().view_id != previous_focus)
                 .then_some(previous_focus),
         });
@@ -244,90 +367,130 @@ impl Workbench {
         &self,
         entries: impl Iterator<Item = &'a LayerContent>,
     ) -> Result<()> {
-        for &id in entries.flat_map(LayerContent::document_ids) {
-            ensure!(
-                !self.documents.is_reloading(id),
-                "Document {id} is reloading."
-            );
+        for content in entries {
+            for &id in content.document_ids() {
+                ensure!(
+                    !self.documents.is_reloading(id),
+                    "Document {id} is reloading."
+                );
+            }
+            if let LayerContent::Document {
+                buffer_id,
+                position: Some(position),
+            } = content
+            {
+                ensure!(
+                    position.primary < position.ranges.len(),
+                    "invalid primary selection"
+                );
+                ensure!(
+                    position.mode != "insert"
+                        || self
+                            .documents
+                            .text(*buffer_id)
+                            .is_none_or(|text| !text.readonly()),
+                    "Document {buffer_id} is read-only."
+                );
+            }
         }
         Ok(())
     }
 
-    pub(super) fn undo_stack(
+    fn project_stack_edit(&mut self) -> Result<()> {
+        let closed = self.closed_panes();
+        self.project_stacks()?;
+        self.stack.history.closed.extend(closed);
+        Ok(())
+    }
+
+    pub(super) fn replay_stack(
         &mut self,
+        command: StackCommand,
         state: &SessionSnapshot,
         effects: &mut Vec<Effect>,
     ) -> Result<()> {
-        let edit = self.stack.undo.last().context("no stack edit to undo")?;
-        if let Change::Remove(entries) = &edit.change {
-            self.check_restore(entries.iter().map(|(_, layer)| &layer.content))?;
-        }
-        if let Change::Insert(ids) = &edit.change {
-            if self
-                .stack
-                .layers
-                .values()
-                .flatten()
-                .all(|layer| ids.contains(&layer.id))
-            {
-                let pane = self.active_pane().context("no active pane")?;
-                self.request_stack_exit(pane, false, state, effects);
-                return Ok(());
+        let history = &self.stack.history;
+        let edit = match command {
+            StackCommand::Undo => history.undo.last().context("no stack edit to undo")?,
+            StackCommand::Redo => history.redo.last().context("no stack edit to redo")?,
+            _ => unreachable!("only history commands replay stack edits"),
+        };
+        let previous_focus = self.active_pane().context("no active pane")?;
+        let previews = match &edit.change {
+            Change::Remove(entries) => {
+                self.check_restore(entries.iter().map(|(_, layer)| &layer.content))?;
+                Vec::new()
             }
-            self.check_removal(ids, false, state, effects)?;
+            Change::Insert(ids) => {
+                let previews = self.check_removal(ids, state, Removal::Close)?;
+                if self
+                    .stack
+                    .layers
+                    .values()
+                    .flatten()
+                    .all(|layer| ids.contains(&layer.id))
+                {
+                    self.request_stack_exit(previous_focus, false, state, effects);
+                    return Ok(());
+                }
+                previews
+            }
+            Change::Move(entries) => self.check_stack_move(state, |view, id| {
+                entries
+                    .iter()
+                    .any(|(origin, moved)| *moved == id && origin.view != view)
+            })?,
+        };
+
+        let history = &mut self.stack.history;
+        let edit = if command == StackCommand::Undo {
+            history.undo.pop()
+        } else {
+            history.redo.pop()
         }
-        let edit = self
-            .stack
-            .undo
-            .pop()
-            .expect("the checked edit is still on the undo stack");
-        for position in edit.closed.into_iter().rev() {
-            let view = self.panes.as_mut().unwrap().restore_pane(position);
+        .expect("the checked edit should still be on the history stack");
+        let closed = history
+            .closed
+            .extract_if(.., |pane| edit.change.restores_pane(pane.position.view_id))
+            .collect::<Vec<_>>();
+        for pane in closed.into_iter().rev() {
+            let view = self.panes.as_mut().unwrap().restore_pane(pane.position);
             let mut pages = self.pages.sibling();
             pages.set_focused(false);
+            pages.restore_tabs(pane.inactive_tabs);
             self.other_pages.insert(view, pages);
         }
-        let mut removed = Vec::new();
-        match edit.change {
-            Change::Insert(ids) => removed = self.stack.remove(&ids),
-            Change::Move(entries) => {
-                let ids = entries.iter().map(|(_, id)| *id).collect::<Vec<_>>();
-                let mut moved = self
-                    .stack
-                    .remove(&ids)
-                    .into_iter()
-                    .map(|layer| (layer.id, layer))
-                    .collect::<BTreeMap<_, _>>();
-                self.stack
-                    .restore_layers(entries.into_iter().map(|(origin, id)| {
-                        (
-                            origin,
-                            moved
-                                .remove(&id)
-                                .expect("the moved layer is still live when its move is undone"),
-                        )
-                    }));
-            }
-            Change::Remove(entries) => self.stack.restore_layers(entries.into_iter()),
-        }
+        let change = self.stack.reverse_change(edit.change);
         if let Some(view) = edit.focus {
             self.focus_pane(view);
         }
-        self.project_stacks()?;
-        self.release_removed_pages(&removed);
+        self.project_stack_edit()?;
+        if let Change::Remove(entries) = &change {
+            self.release_removed_pages(entries.iter().map(|(_, layer)| layer));
+        }
+        self.release_preview_views(previews);
+
+        let inverse = Edit {
+            change,
+            focus: (self.active_pane().unwrap().view_id != previous_focus.view_id)
+                .then_some(previous_focus.view_id),
+        };
+        if command == StackCommand::Undo {
+            self.stack.history.redo.push(inverse);
+        } else {
+            self.stack.history.undo.push(inverse);
+        }
         Ok(())
     }
 
-    fn release_removed_pages(&mut self, removed: &[Layer]) {
+    fn release_removed_pages<'a>(&mut self, removed: impl IntoIterator<Item = &'a Layer>) {
         for layer in removed {
             if let LayerContent::Page(page) = &layer.content {
                 let model = page.model_id();
-                let last = !self.stack.layers.values().flatten().any(|layer| {
-                    let LayerContent::Page(other) = &layer.content else {
-                        return false;
-                    };
-                    other.model_id() == model
-                });
+                let last = !std::iter::once(&self.pages)
+                    .chain(self.other_pages.values())
+                    .flat_map(Pages::pane_editors)
+                    .any(|(other, _)| other.model_id() == model);
                 let subscribed_copy = self.stack.layers.iter().any(|(&view, layers)| {
                     let Some(LayerContent::Page(visible)) =
                         layers.last().map(|layer| &layer.content)
