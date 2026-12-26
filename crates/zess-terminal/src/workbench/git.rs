@@ -1409,6 +1409,29 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn next_git_sidebar_file(&self, action: &CommandAction) -> Option<(u64, String)> {
+        self.git
+            .as_ref()?
+            .pages
+            .next_git_sidebar_file(action, self.editor.catalog())
+    }
+
+    pub(crate) fn advance_git_sidebar(
+        &mut self,
+        subscription_id: u64,
+        id: &str,
+        state: &SessionSnapshot,
+    ) -> Result<()> {
+        if self.git_sidebar_focused() && self.git_sidebar_subscription(subscription_id) {
+            let git = self.git.as_mut().unwrap();
+            git.pages.select_git_sidebar_item(id);
+            if git.pages.primary_item() == Some(id) {
+                self.jump_git_project(state)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn advance_git_patch(&mut self, subscription_id: u64, side: DiffSide) {
         if self.active_git_comparison() && self.git_sidebar_subscription(subscription_id) {
             self.advance_git_comparison(side);

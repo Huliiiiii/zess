@@ -447,6 +447,32 @@ impl GitTree {
         targets
     }
 
+    pub fn next_unstaged_file(
+        &self,
+        selection: &ItemSelection,
+        pending: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let files = &self.tree.files;
+        let last = if let Some(directory) = ItemPath::sidebar_stage_directory(selection) {
+            files
+                .iter()
+                .filter(|(path, _)| directory.contains_file(path))
+                .map(|(_, file)| file.match_index)
+                .max()?
+        } else {
+            selection
+                .selected_or_primary()
+                .iter()
+                .filter_map(|id| files.get(id.strip_prefix(FILE_ID_PREFIX)?))
+                .map(|file| file.match_index)
+                .max()?
+        };
+        self.file_rows[last + 1..].iter().find_map(|row| {
+            let path = row.id.strip_prefix(FILE_ID_PREFIX)?;
+            (files[path].unstaged && !pending(path)).then(|| row.id.clone())
+        })
+    }
+
     pub fn sidebar_file_near(&self, path: &str) -> Option<String> {
         let compare = |left: &&String, right: &&String| compare_file_paths(left, right);
         self.tree

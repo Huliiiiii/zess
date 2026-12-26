@@ -320,7 +320,11 @@ impl BuiltinPlugins {
             browser::bind_event(registry, "git-sidebar", event, description, &[key]);
         }
         for (event, description, scope) in [
-            ("stage", "Stage files", "git-sidebar-unstaged"),
+            (
+                "stage",
+                "Stage files and go to next unstaged file",
+                "git-sidebar-unstaged",
+            ),
             ("unstage", "Unstage files", "git-sidebar-staged"),
             ("discard", "Discard file changes", "git-sidebar-discard"),
         ] {

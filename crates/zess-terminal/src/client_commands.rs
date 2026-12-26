@@ -17,6 +17,10 @@ pub(super) enum OperationCompletion {
     None,
     FinishFileLayer,
     Theme,
+    GitSidebarStage {
+        subscription_id: u64,
+        next_file: String,
+    },
     PageCommand {
         _edit: Option<PendingFileEdit>,
     },
@@ -92,11 +96,21 @@ impl OperationCompletion {
             | CommandAction::Request {
                 target: CommandTarget::Page { .. },
                 ..
-            } => Self::PageCommand {
-                _edit: workbench
-                    .pages
-                    .track_file_edit(action, workbench.editor.catalog()),
-            },
+            } => {
+                if let Some((subscription_id, next_file)) = workbench.next_git_sidebar_file(action)
+                {
+                    Self::GitSidebarStage {
+                        subscription_id,
+                        next_file,
+                    }
+                } else {
+                    Self::PageCommand {
+                        _edit: workbench
+                            .pages
+                            .track_file_edit(action, workbench.editor.catalog()),
+                    }
+                }
+            }
             CommandAction::DiscardDocument { buffer_id } => Self::Reload {
                 buffer_id: *buffer_id,
             },
@@ -135,6 +149,7 @@ impl OperationCompletion {
             Self::None
             | Self::FinishFileLayer
             | Self::GitPatch { .. }
+            | Self::GitSidebarStage { .. }
             | Self::PageCommand { .. }
             | Self::Definition
             | Self::WorkspaceAction { .. }
@@ -583,6 +598,7 @@ impl ClientCommands {
                         | OperationCompletion::SavePage { .. }
                         | OperationCompletion::PageCommand { .. }
                         | OperationCompletion::GitPatch { .. }
+                        | OperationCompletion::GitSidebarStage { .. }
                         | OperationCompletion::Definition
                         | OperationCompletion::PagePrompt { .. }
                         | OperationCompletion::Reload { .. }
@@ -639,17 +655,26 @@ impl ClientCommands {
         ui: &mut ClientUiState,
         effects: &mut Vec<workbench::Effect>,
     ) -> Result<()> {
+        let advance = operation.interaction == self.interaction
+            && matches!(
+                outcome,
+                CommandOutcome::Applied | CommandOutcome::GitUpdated { .. }
+            );
         match operation.completion {
+            OperationCompletion::GitSidebarStage {
+                subscription_id,
+                next_file,
+            } => {
+                if advance {
+                    workbench.advance_git_sidebar(subscription_id, &next_file, state)?;
+                    ui.dirty = true;
+                }
+            }
             OperationCompletion::GitPatch {
                 subscription_id,
                 side,
             } => {
-                if operation.interaction == self.interaction
-                    && matches!(
-                        outcome,
-                        CommandOutcome::Applied | CommandOutcome::GitUpdated { .. }
-                    )
-                {
+                if advance {
                     workbench.advance_git_patch(subscription_id, side);
                     ui.dirty = true;
                 }
@@ -846,6 +871,7 @@ impl ClientCommands {
             OperationCompletion::None
             | OperationCompletion::FinishFileLayer
             | OperationCompletion::GitPatch { .. }
+            | OperationCompletion::GitSidebarStage { .. }
             | OperationCompletion::PageCommand { .. }
             | OperationCompletion::Definition
             | OperationCompletion::OpenDocument { .. }

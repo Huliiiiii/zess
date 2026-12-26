@@ -111,7 +111,9 @@ fn an_edit_conflict_releases_the_queued_document_stage() {
 }
 
 #[test]
-fn staging_a_collapsed_directory_predicts_only_its_files() {
+fn staging_a_collapsed_directory_predicts_its_files_and_targets_the_next_unstaged_file() {
+    use crate::client_commands::OperationCompletion;
+
     let (mut workbench, state) = open_project_diff_for(&["dir/a", "dir/nested/b", "dir2/c", "z"]);
     let mut registry = Registry::<()>::default();
     registry.buffer_command("git.sidebar.stage", "Stage", "git-sidebar", "stage");
@@ -134,6 +136,7 @@ fn staging_a_collapsed_directory_predicts_only_its_files() {
     let [Effect::Command(action)] = effects.as_slice() else {
         panic!("the directory stage binding should submit one command");
     };
+    let completion = OperationCompletion::for_action(action, &workbench);
     workbench.begin_git_command(RequestId(1), action).unwrap();
     for path in ["dir/a", "dir/nested/b"] {
         assert_eq!(
@@ -145,20 +148,41 @@ fn staging_a_collapsed_directory_predicts_only_its_files() {
     let pages = &workbench.git.as_ref().unwrap().pages;
     assert_eq!(pages.primary_item(), Some("directory:dir"));
     assert!(!pages.git_sidebar_directory_has_changes());
+    let OperationCompletion::GitSidebarStage {
+        subscription_id,
+        next_file,
+    } = completion
+    else {
+        panic!("the next unstaged file should be captured before staging");
+    };
+    workbench.finish_git_command(RequestId(1), Some(&CommandOutcome::Applied));
+    workbench
+        .advance_git_sidebar(subscription_id, &next_file, &state)
+        .unwrap();
+    assert_eq!(
+        workbench.git.as_ref().unwrap().pages.primary_item(),
+        Some("file:dir2/c")
+    );
 }
 
 #[test]
 fn staging_across_a_directory_row_stops_at_the_last_selected_file() {
+    use crate::client_commands::OperationCompletion;
+
     let (mut workbench, state) = open_project_diff_for(&["a/x", "b/y", "b/z"]);
     register_file_commands(&mut workbench);
     for _ in 0..2 {
         command(&mut workbench, &state, "data.extend-lines");
     }
     let action = file_command(&workbench, "git.sidebar.stage");
+    let completion = OperationCompletion::for_action(&action, &workbench);
     workbench.begin_git_command(RequestId(1), &action).unwrap();
     assert!(workbench.pages.git_path_pending("a/x"));
     assert!(workbench.pages.git_path_pending("b/y"));
     assert!(!workbench.pages.git_path_pending("b/z"));
+    assert!(
+        matches!(completion, OperationCompletion::GitSidebarStage { next_file, .. } if next_file == "file:b/z")
+    );
 }
 
 #[test]

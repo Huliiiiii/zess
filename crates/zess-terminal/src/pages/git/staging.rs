@@ -74,6 +74,56 @@ fn file_status(status: WorktreeEntryStatus, side: DiffSide) -> WorktreeEntryStat
     }
 }
 
+struct FileCommand<'a> {
+    subscription_id: u64,
+    input: &'a PageCommandInput,
+    page: GitFilePage,
+    operation: FileMutation,
+}
+
+impl<'a> FileCommand<'a> {
+    fn from_action(action: &'a CommandAction, catalog: Option<&BindingCatalog>) -> Option<Self> {
+        let (target, kind, event) = match action {
+            CommandAction::Invoke { target, name, .. } => {
+                let BindingCommand::BufferEvent { kind, event } = catalog?.implementation(name)?
+                else {
+                    return None;
+                };
+                (target, kind, event)
+            }
+            CommandAction::Request {
+                target,
+                request: HostRequest::BufferEvent { kind, event, .. },
+            } => (target, kind, event),
+            _ => return None,
+        };
+        let CommandTarget::Page {
+            subscription_id,
+            input,
+        } = target
+        else {
+            return None;
+        };
+        let page = match kind.as_str() {
+            "git-sidebar" => GitFilePage::Sidebar,
+            "git" => GitFilePage::Changes,
+            _ => return None,
+        };
+        let operation = match event.as_str() {
+            "stage" => FileMutation::Stage,
+            "unstage" => FileMutation::Unstage,
+            "discard" => FileMutation::Discard,
+            _ => return None,
+        };
+        Some(Self {
+            subscription_id: *subscription_id,
+            input,
+            page,
+            operation,
+        })
+    }
+}
+
 fn selected(path: &str, selection: &ItemSelection, files_only: bool) -> bool {
     selection
         .selected_or_primary()
@@ -137,20 +187,10 @@ impl GitWorktree {
         }
     }
 
-    fn stage_files(
-        &mut self,
-        id: RequestId,
-        input: &PageCommandInput,
-        sidebar: bool,
-        event: &str,
-    ) -> Result<bool> {
-        let operation = match event {
-            "stage" => FileMutation::Stage,
-            "unstage" => FileMutation::Unstage,
-            "discard" => FileMutation::Discard,
-            _ => return Ok(false),
-        };
-        let files_only = sidebar
+    fn stage_files(&mut self, id: RequestId, command: &FileCommand<'_>) -> Result<bool> {
+        let input = command.input;
+        let operation = command.operation;
+        let files_only = command.page == GitFilePage::Sidebar
             && !(operation == FileMutation::Stage
                 && ItemPath::sidebar_stage_directory(&input.selection).is_some());
         let Some(snapshot) = &self.snapshot else {
@@ -303,6 +343,30 @@ impl Pages {
             })
     }
 
+    pub(crate) fn next_git_sidebar_file(
+        &self,
+        action: &CommandAction,
+        catalog: Option<&BindingCatalog>,
+    ) -> Option<(u64, String)> {
+        let command = FileCommand::from_action(action, catalog)?;
+        if command.page != GitFilePage::Sidebar
+            || command.operation != FileMutation::Stage
+            || self.subscription() != Some(command.subscription_id)
+        {
+            return None;
+        }
+        let PageRows::Git(files) = &self.stack.last()?.rows else {
+            return None;
+        };
+        let worktree = self.transport.git_worktree.borrow();
+        let id = files
+            .tree
+            .next_unstaged_file(&command.input.selection, |path| {
+                worktree.pending.contains_key(path)
+            })?;
+        Some((command.subscription_id, id))
+    }
+
     pub(crate) fn begin_git_command(
         &self,
         id: RequestId,
@@ -311,23 +375,7 @@ impl Pages {
         covers_file: Option<bool>,
     ) -> Result<bool> {
         let mut worktree = self.transport.git_worktree.borrow_mut();
-        let (input, kind, event) = match action {
-            CommandAction::Invoke {
-                target: CommandTarget::Page { input, .. },
-                name,
-                ..
-            } => {
-                let Some(BindingCommand::BufferEvent { kind, event }) =
-                    catalog.and_then(|commands| commands.implementation(name))
-                else {
-                    return Ok(false);
-                };
-                (input, kind, event)
-            }
-            CommandAction::Request {
-                target: CommandTarget::Page { input, .. },
-                request: HostRequest::BufferEvent { kind, event, .. },
-            } => (input, kind, event),
+        match action {
             CommandAction::ApplyProjectChanges { changes, .. } => {
                 ensure!(
                     changes
@@ -397,14 +445,12 @@ impl Pages {
                 worktree.items_revision += 1;
                 return Ok(true);
             }
-            _ => return Ok(false),
+            _ => {}
+        }
+        let Some(command) = FileCommand::from_action(action, catalog) else {
+            return Ok(false);
         };
-        let sidebar = match kind.as_str() {
-            "git-sidebar" => true,
-            "git" => false,
-            _ => return Ok(false),
-        };
-        let changed = worktree.stage_files(id, input, sidebar, event)?;
+        let changed = worktree.stage_files(id, &command)?;
         if changed {
             worktree.items_revision += 1;
         }
