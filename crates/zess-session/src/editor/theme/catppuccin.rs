@@ -92,7 +92,7 @@ impl Palette {
 
         self.apply_syntax(styles);
         self.diff.apply(styles, self.green, self.red);
-        apply_hunk_markers(styles, self.green, self.red, self.yellow);
+        apply_hunk_markers(styles, self.green, self.red);
     }
 
     fn apply_syntax(&self, styles: &mut HashMap<String, TextStyle>) {

@@ -104,7 +104,7 @@ impl ChangedLineStyle {
         let top = span.style.as_str();
         !matches!(
             top,
-            JUMP_LABEL_STYLE | MATCH_STYLE | zess_ui::WRAP_INDICATOR_STYLE | "diff.marker.overlap"
+            JUMP_LABEL_STYLE | MATCH_STYLE | zess_ui::WRAP_INDICATOR_STYLE
         ) && !matches!(top.split('.').next(), Some("added" | "deleted" | "cursor"))
             && SelectionStyle::parse(top).is_none()
     }
@@ -113,8 +113,8 @@ impl ChangedLineStyle {
         match (self.change, self.marker) {
             (ChangedLine::Added, HunkMarker::Staged) => "diff.added.staged",
             (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.staged",
-            (ChangedLine::Added, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.added",
-            (ChangedLine::Deleted, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.deleted",
+            (ChangedLine::Added, HunkMarker::Unstaged) => "diff.added",
+            (ChangedLine::Deleted, HunkMarker::Unstaged) => "diff.deleted",
         }
     }
 
@@ -122,10 +122,8 @@ impl ChangedLineStyle {
         match (self.change, self.marker) {
             (ChangedLine::Added, HunkMarker::Staged) => "diff.added.word.staged",
             (ChangedLine::Deleted, HunkMarker::Staged) => "diff.deleted.word.staged",
-            (ChangedLine::Added, HunkMarker::Unstaged | HunkMarker::Overlap) => "diff.added.word",
-            (ChangedLine::Deleted, HunkMarker::Unstaged | HunkMarker::Overlap) => {
-                "diff.deleted.word"
-            }
+            (ChangedLine::Added, HunkMarker::Unstaged) => "diff.added.word",
+            (ChangedLine::Deleted, HunkMarker::Unstaged) => "diff.deleted.word",
         }
     }
 
@@ -237,7 +235,6 @@ pub(crate) fn diff_line_number(text: String, change: Option<ChangedLineStyle>) -
 pub(crate) enum HunkMarker {
     Staged,
     Unstaged,
-    Overlap,
 }
 
 impl HunkMarker {
@@ -247,15 +244,10 @@ impl HunkMarker {
             (Self::Staged, Some(ChangedLine::Deleted)) => "deleted.marker.staged",
             (Self::Unstaged, Some(ChangedLine::Added)) => "added.marker",
             (Self::Unstaged, Some(ChangedLine::Deleted)) => "deleted.marker",
-            (Self::Overlap, _) => "diff.marker.overlap",
             (_, None) => "linenr",
         };
         Span {
-            text: match self {
-                Self::Staged | Self::Unstaged => "▊",
-                Self::Overlap => "┃",
-            }
-            .into(),
+            text: "▊".into(),
             style: style.into(),
             base_style: change.map(|change| change.with_marker(Some(self)).body_style().into()),
         }

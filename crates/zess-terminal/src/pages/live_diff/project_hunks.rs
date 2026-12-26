@@ -16,11 +16,10 @@ fn exact(change: &LineChange, auxiliary: &[AlignedChange]) -> bool {
 }
 
 pub(super) fn marker(change: &LineChange, unstaged: &[AlignedChange]) -> HunkMarker {
-    let auxiliary = &unstaged[touching(change, unstaged)];
-    match auxiliary.first() {
-        None => HunkMarker::Staged,
-        Some(_) if exact(change, auxiliary) => HunkMarker::Unstaged,
-        Some(_) => HunkMarker::Overlap,
+    if touching(change, unstaged).is_empty() {
+        HunkMarker::Staged
+    } else {
+        HunkMarker::Unstaged
     }
 }
 

@@ -83,14 +83,12 @@ fn apply_hunk_markers(
     styles: &mut HashMap<String, TextStyle>,
     added: StyleColor,
     deleted: StyleColor,
-    overlap: StyleColor,
 ) {
     apply_styles(
         styles,
         &[
             ("added.marker", added, None, &[]),
             ("deleted.marker", deleted, None, &[]),
-            ("diff.marker.overlap", overlap, None, &[]),
         ],
     );
 }
@@ -154,12 +152,7 @@ impl Theme {
                     ],
                 );
                 DEFAULT_DIFF.apply(&mut styles, StyleColor::Indexed(10), StyleColor::Indexed(9));
-                apply_hunk_markers(
-                    &mut styles,
-                    rgb(0x4ae170),
-                    rgb(0xff535e),
-                    StyleColor::Indexed(11),
-                );
+                apply_hunk_markers(&mut styles, rgb(0x4ae170), rgb(0xff535e));
             }
             Self::CatppuccinLatte => catppuccin::LATTE.apply(&mut styles),
             Self::CatppuccinFrappe => catppuccin::FRAPPE.apply(&mut styles),

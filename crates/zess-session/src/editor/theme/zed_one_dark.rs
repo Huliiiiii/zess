@@ -156,7 +156,7 @@ fn apply_diff(styles: &mut HashMap<String, TextStyle>, background: [u8; 3], sele
         selected_deleted_line: selection,
     };
     diff.apply(styles, rgb(ADDED), rgb(DELETED));
-    apply_hunk_markers(styles, rgb(ADDED), rgb(DELETED), MODIFIED);
+    apply_hunk_markers(styles, rgb(ADDED), rgb(DELETED));
     apply_backgrounds(
         styles,
         &[

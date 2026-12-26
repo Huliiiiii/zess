@@ -215,6 +215,28 @@ fn selecting_either_line_of_a_partially_staged_hunk_applies_the_requested_direct
         let [staged] = comparison_reads(&workbench).try_into().unwrap();
         publish_staged_first_line(&mut workbench, &state, &staged, head, index);
         let frame = project_frame_with_deletion(&mut workbench, &state, "original");
+        for (text, marker, background) in [
+            ("original", "deleted.marker", "diff.deleted"),
+            ("old", "deleted.marker", "diff.deleted"),
+            ("indexed", "added.marker", "diff.added"),
+            ("working", "added.marker", "diff.added"),
+        ] {
+            let (column, row) = hit(&frame, text);
+            assert!(
+                frame.rows[usize::from(row)].spans.iter().any(|span| {
+                    span.text == "▊"
+                        && span.style == marker
+                        && span.base_style.as_deref() == Some(background)
+                }),
+                "{text} should have an unstaged marker"
+            );
+            let body = span_at(&frame, column + 1, row);
+            assert_eq!(
+                body.base_style.as_deref().unwrap_or(&body.style),
+                background
+            );
+        }
+
         for kind in [MouseKind::Press, MouseKind::Release] {
             mouse(&mut workbench, &state, &frame, kind, line);
         }
