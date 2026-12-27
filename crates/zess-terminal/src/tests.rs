@@ -256,6 +256,64 @@ fn status_changes_repaint_the_footer_only_when_visible() {
 }
 
 #[test]
+fn short_multiline_diagnostics_keep_indentation_and_escape_terminal_controls() {
+    let notice = SessionStatus::from(ErrorReport::message("hook\r\n\n  2 | \\n\n    | ^\x1b[2J"));
+    let mut output = Vec::new();
+    render(
+        &mut output,
+        &Frame::default(),
+        80,
+        8,
+        Some(&notice),
+        &mut None,
+    )
+    .unwrap();
+
+    let output = String::from_utf8(output).unwrap();
+    let (_, first) = output.split_once("\x1b[4;1H").unwrap();
+    let (first, rest) = first.split_once("\x1b[5;1H").unwrap();
+    assert!(first.contains("hook "));
+    let (_, rest) = rest.split_once("\x1b[6;1H").unwrap();
+    let (source, pointer) = rest.split_once("\x1b[7;1H").unwrap();
+    assert!(source.contains("  2 | \\n "));
+    assert!(pointer.contains("    | ^\\x1b[2J "));
+    assert!(!output.contains("\\r"));
+    assert!(!output.contains("\x1b[2J"));
+}
+
+#[test]
+fn overflowing_diagnostics_page_through_wrapped_lines_in_both_directions() {
+    let notice = SessionStatus::from(ErrorReport::message("1234567890123456\n  source\n  ^\nend"));
+    let mut presented = None;
+    for (expected, unavailable, next) in [
+        ("123456789012345", KeyCode::PageUp, KeyCode::PageDown),
+        ("  source", KeyCode::Char('j'), KeyCode::PageDown),
+        ("end", KeyCode::PageDown, KeyCode::PageUp),
+        ("  source", KeyCode::Char('j'), KeyCode::PageUp),
+    ] {
+        let mut output = Vec::new();
+        render(
+            &mut output,
+            &Frame::default(),
+            15,
+            4,
+            Some(&notice),
+            &mut presented,
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(expected), "{output:?}");
+        if unavailable == KeyCode::PageUp {
+            assert!(output.contains("… [PgDn]"), "{output:?}");
+        }
+        let frame = presented.as_mut().unwrap();
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(!frame.handle_error_input(&key(unavailable)));
+        assert!(frame.handle_error_input(&key(next)));
+    }
+}
+
+#[test]
 fn error_causes_remain_visible_above_the_command_prompt() {
     let error = anyhow::anyhow!("permission denied\x1b")
         .context("write `notes.txt`")

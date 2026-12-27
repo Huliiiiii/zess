@@ -350,14 +350,13 @@ impl ClientScreen {
                 {
                     return Ok(outcome);
                 }
-                if let Event::Mouse(mouse) = &event
-                    && matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_))
-                    && self
-                        .presented
-                        .as_ref()
-                        .is_some_and(|frame| frame.error_rows.contains(&mouse.row))
+                if self
+                    .presented
+                    .as_mut()
+                    .is_some_and(|frame| frame.handle_error_input(&event))
                 {
                     self.clicks = ClickTracker::default();
+                    ui.dirty = true;
                     return Ok(InputOutcome::Continue);
                 }
                 let Some(event) = self.clicks.receive(event) else {

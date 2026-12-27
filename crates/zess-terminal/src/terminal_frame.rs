@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use crossterm::{
     SynchronizedUpdate,
     cursor::{Hide, MoveTo, SetCursorStyle, Show},
+    event::{Event, KeyCode, KeyEventKind, MouseEventKind},
     queue,
     style::{Colored, Print, ResetColor, SetBackgroundColor},
     terminal::{Clear, ClearType},
@@ -398,6 +399,23 @@ pub(super) fn clip_to_width(text: &str, maximum: usize) -> (&str, usize) {
 
 const ERROR_CAUSE_PREFIX: &str = "↳ ";
 
+fn wrap_error_line(rows: &mut Vec<String>, mut remaining: &str, width: usize) {
+    loop {
+        let (visible, _) = clip_to_width(remaining, width);
+        if visible.is_empty() && !remaining.is_empty() {
+            rows.push("�".into());
+            let grapheme = remaining.graphemes(true).next().unwrap();
+            remaining = &remaining[grapheme.len()..];
+        } else {
+            rows.push(visible.to_owned());
+            remaining = &remaining[visible.len()..];
+        }
+        if remaining.is_empty() {
+            break;
+        }
+    }
+}
+
 pub(super) fn wrapped_error_rows(
     errors: &[ErrorReport],
     width: usize,
@@ -413,53 +431,60 @@ pub(super) fn wrapped_error_rows(
     });
     for (depth, report) in reports {
         root_start = rows.len();
-        let message = sanitize(&report.message);
-        let message = if depth > 0 && width > ERROR_CAUSE_PREFIX.width() {
-            Cow::Owned(format!("{ERROR_CAUSE_PREFIX}{message}"))
+        let mut lines = report.message.lines();
+        let first = sanitize(lines.next().unwrap_or_default());
+        let first = if depth > 0 && width > ERROR_CAUSE_PREFIX.width() {
+            Cow::Owned(format!("{ERROR_CAUSE_PREFIX}{first}"))
         } else {
-            message
+            first
         };
-        let mut remaining = message.as_ref();
-        loop {
-            let (visible, _) = clip_to_width(remaining, width);
-            if visible.is_empty() && !remaining.is_empty() {
-                rows.push("�".into());
-                let grapheme = remaining.graphemes(true).next().unwrap();
-                remaining = &remaining[grapheme.len()..];
-            } else {
-                rows.push(visible.to_owned());
-                remaining = &remaining[visible.len()..];
-            }
-            if remaining.is_empty() {
-                break;
-            }
+        wrap_error_line(&mut rows, &first, width);
+        for line in lines {
+            wrap_error_line(&mut rows, &sanitize(line), width);
         }
     }
-    let Some(limit) = limit.filter(|&limit| rows.len() > limit) else {
-        return rows;
-    };
-    if limit == 1 {
-        return vec![std::mem::take(&mut rows[root_start])];
+    // A very short overlay may only have room for the context and root cause.
+    match limit {
+        Some(1) if rows.len() > 1 => vec![std::mem::take(&mut rows[root_start])],
+        Some(2) if rows.len() > 2 && root_start > 0 => {
+            vec![
+                std::mem::take(&mut rows[0]),
+                std::mem::take(&mut rows[root_start]),
+            ]
+        }
+        _ => rows,
     }
-    if root_start == 0 {
-        rows.truncate(limit);
-        rows[limit - 1] = "…".into();
-        return rows;
+}
+
+struct ErrorPages {
+    rows: Vec<String>,
+    page_size: usize,
+    start: usize,
+}
+
+impl ErrorPages {
+    fn target(&self, key: KeyCode) -> Option<usize> {
+        match key {
+            KeyCode::PageUp => self.start.checked_sub(self.page_size),
+            KeyCode::PageDown => {
+                let next = self.start + self.page_size;
+                (next < self.rows.len()).then_some(next)
+            }
+            _ => None,
+        }
     }
 
-    // Keep the outer context and the start of the root cause when the chain exceeds the overlay.
-    let marker = usize::from(limit > 2);
-    let head = root_start.min(limit - 1 - marker);
-    let root_rows = (limit - head - marker).min(rows.len() - root_start);
-    let mut visible: Vec<_> = rows.drain(..head).collect();
-    if marker > 0 && head < root_start {
-        visible.push("…".into());
+    fn visible(&self, width: usize) -> Vec<String> {
+        let end = (self.start + self.page_size).min(self.rows.len());
+        let mut rows = self.rows[self.start..end].to_vec();
+        let hint = match (self.target(KeyCode::PageUp), self.target(KeyCode::PageDown)) {
+            (None, _) => "… [PgDn]",
+            (_, None) => "… [PgUp]",
+            _ => "… [PgUp]/[PgDn]",
+        };
+        rows.push(clip_to_width(hint, width).0.to_owned());
+        rows
     }
-    visible.extend(rows.drain(root_start - head..root_start - head + root_rows));
-    if marker > 0 && head == root_start {
-        visible.push("…".into());
-    }
-    visible
 }
 
 #[derive(PartialEq)]
@@ -541,10 +566,35 @@ impl TerminalFooter {
 }
 
 pub(super) struct PresentedFrame {
-    pub(super) error_rows: std::ops::Range<u16>,
+    error_rows: std::ops::Range<u16>,
+    error_pages: Option<ErrorPages>,
     size: (u16, u16),
     body: TerminalRows,
     footer: TerminalFooter,
+}
+
+impl PresentedFrame {
+    pub(super) fn handle_error_input(&mut self, event: &Event) -> bool {
+        let key = match event {
+            Event::Mouse(mouse) => {
+                return matches!(mouse.kind, MouseEventKind::Down(_))
+                    && self.error_rows.contains(&mouse.row);
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release && key.modifiers.is_empty() => {
+                key.code
+            }
+            _ => return false,
+        };
+
+        let Some(pages) = &mut self.error_pages else {
+            return false;
+        };
+        let Some(start) = pages.target(key) else {
+            return false;
+        };
+        pages.start = start;
+        true
+    }
 }
 
 const MAX_ERROR_ROWS: u16 = 6;
@@ -624,6 +674,7 @@ pub(super) fn render(
                 && !on_prompt
                 && accompanying.is_none()
                 && error.source.is_none()
+                && !error.message.contains('\n')
             {
                 let message = sanitize(&error.message);
                 (clip_to_width(&message, usize::from(width)).0.len() == message.len())
@@ -640,22 +691,35 @@ pub(super) fn render(
             } else {
                 let root =
                     std::iter::successors(errors.last(), |report| report.source.as_deref()).last();
-                (root.map(|error| error.message.as_str()), None)
+                (root.and_then(|error| error.message.lines().next()), None)
             }
         }
         None => (None, None),
     };
     let footer = TerminalFooter::new(frame, width, on_prompt, footer_notice);
     let same_footer = previous.as_ref().is_some_and(|old| old.footer == footer);
+    let mut error_pages = None;
     let mut error_start = body_height;
     let mut body_rows = if let Some(errors) = errors {
         let limit = usize::from(body_height.min(MAX_ERROR_ROWS));
         let accompanying = accompanying.filter(|_| limit > 1);
-        let mut rows = wrapped_error_rows(
-            errors,
-            usize::from(width),
-            Some(limit - usize::from(accompanying.is_some())),
-        );
+        let limit = limit - usize::from(accompanying.is_some());
+        let mut rows = wrapped_error_rows(errors, usize::from(width), Some(limit));
+        if rows.len() > limit {
+            let page_size = limit - 1;
+            let start = previous
+                .as_ref()
+                .and_then(|frame| frame.error_pages.as_ref())
+                .filter(|previous| previous.rows == rows && previous.page_size == page_size)
+                .map_or(0, |previous| previous.start);
+            let pages = ErrorPages {
+                rows,
+                page_size,
+                start,
+            };
+            rows = pages.visible(usize::from(width));
+            error_pages = Some(pages);
+        }
         if let Some(message) = accompanying {
             rows.insert(
                 0,
@@ -736,6 +800,7 @@ pub(super) fn render(
 
     *presented = Some(PresentedFrame {
         error_rows: error_start..body_height,
+        error_pages,
         size: (width, height),
         body,
         footer,
