@@ -47,6 +47,19 @@ pub trait Platform: Send + Sync {
 
 pub struct NativePlatform;
 
+impl NativePlatform {
+    /// Path a child process can execute to run a helper while this process lives.
+    pub fn helper_executable(&self) -> std::io::Result<PathBuf> {
+        if cfg!(target_os = "linux") {
+            // Keep the procfs link intact across upgrades. The child resolves it,
+            // so "self" would refer to the child instead of this process.
+            Ok(format!("/proc/{}/exe", self.process_id()).into())
+        } else {
+            self.current_exe()
+        }
+    }
+}
+
 impl Platform for NativePlatform {
     fn host_info(&self) -> HostInfo {
         HostInfo {

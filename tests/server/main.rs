@@ -36,6 +36,10 @@ impl Server {
     }
 
     fn with_socket(socket: impl FnOnce(&Path) -> Option<PathBuf>) -> Self {
+        Self::start(Path::new(env!("CARGO_BIN_EXE_zess")), socket)
+    }
+
+    fn start(executable: &Path, socket: impl FnOnce(&Path) -> Option<PathBuf>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "zess-restart-{}-{}",
@@ -50,7 +54,7 @@ impl Server {
             fs::create_dir_all(root.join(socket).parent().unwrap()).unwrap();
         }
         fs::write(workspace.join("saved.txt"), "saved\n").unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_zess"));
+        let mut command = Command::new(executable);
         command.args(["server", "--workspace"]).arg(&workspace);
         if let Some(socket) = &socket {
             command.arg("--socket").arg(socket);

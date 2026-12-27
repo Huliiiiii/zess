@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use zess_platform::ProcessSpec;
+use zess_platform::{NativePlatform, ProcessSpec};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -217,7 +217,9 @@ impl Repository {
         };
         let mut command = self.file_mutation_command(args);
         if let Some(endpoint) = endpoint {
-            let editor = std::env::current_exe().context("locate Git editor executable")?;
+            let editor = NativePlatform
+                .helper_executable()
+                .context("locate Git editor executable")?;
             let path = self.git_checked(
                 &[
                     "rev-parse",

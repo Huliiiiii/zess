@@ -28,8 +28,8 @@ fn git(directory: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn server_in_linked_worktree() -> Server {
-    Server::with_socket(|workspace| {
+fn server_in_linked_worktree(executable: &Path) -> Server {
+    Server::start(executable, |workspace| {
         let root = workspace.parent().unwrap();
         git(root, &["init", "-q"]);
         git(root, &["config", "user.name", "Zess Tests"]);
@@ -81,8 +81,13 @@ enum Exit {
 }
 
 fn edit_commit_message(argument: &str, exit: Exit) -> Server {
-    let server = server_in_linked_worktree();
-    let (mut client, attached) = attach(&server, "commit");
+    let server = server_in_linked_worktree(Path::new(env!("CARGO_BIN_EXE_zess")));
+    edit_message(&server, argument, exit);
+    server
+}
+
+fn edit_message(server: &Server, argument: &str, exit: Exit) {
+    let (mut client, attached) = attach(server, "commit");
     let snapshot = receive_type(&mut client, "snapshot");
     let view = &snapshot["state"]["views"][0];
     let command = |id, action| json!({"type":"command", "request_id":id, "server_instance":attached["server_instance"], "action":action});
@@ -100,7 +105,7 @@ fn edit_commit_message(argument: &str, exit: Exit) -> Server {
     let action = wait_for_file_layer(&mut client);
     let buffer_id = &action["kind"]["buffer_id"];
     if matches!(exit, Exit::Close) {
-        let (mut other, _) = attach(&server, "other");
+        let (mut other, _) = attach(server, "other");
         let snapshot = receive_type(&mut other, "snapshot");
         let buffers = snapshot["state"]["buffers"].as_array().unwrap();
         assert!(
@@ -165,14 +170,14 @@ fn edit_commit_message(argument: &str, exit: Exit) -> Server {
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(10));
             }
-            (client, _) = attach(&server, "commit");
+            (client, _) = attach(server, "commit");
         }
     }
     loop {
         let reply = receive_type(&mut client, "command_result");
         if reply["request_id"] == 1 && reply["result"]["status"] == "completed" {
             assert_eq!(reply["result"]["outcome"]["kind"], "message", "{reply}");
-            return server;
+            return;
         }
     }
 }
@@ -191,6 +196,26 @@ fn assert_only_staged_content_was_committed(server: &Server) {
 #[test]
 fn closing_the_message_creates_a_commit_with_the_saved_text() {
     let server = edit_commit_message("commit", Exit::Close);
+    assert_only_staged_content_was_committed(&server);
+    assert_eq!(
+        git(&server.workspace, &["log", "-1", "--format=%B"]),
+        "Add a note"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn commit_uses_the_running_server_as_editor_after_its_executable_is_replaced() {
+    let installation = tempfile::tempdir().unwrap();
+    let executable = installation.path().join("zess");
+    fs::copy(env!("CARGO_BIN_EXE_zess"), &executable).unwrap();
+    let server = server_in_linked_worktree(&executable);
+
+    let replacement = installation.path().join("replacement");
+    fs::write(&replacement, "not an editor").unwrap();
+    fs::rename(replacement, executable).unwrap();
+
+    edit_message(&server, "commit", Exit::Close);
     assert_only_staged_content_was_committed(&server);
     assert_eq!(
         git(&server.workspace, &["log", "-1", "--format=%B"]),
