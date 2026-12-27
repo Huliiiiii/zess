@@ -885,6 +885,7 @@ fn project_diff_projects_a_readonly_selection_onto_its_visible_cells() {
         ),
         (
             SectionSelection::Unified {
+                layout: Layout::Unified,
                 original: Some(1..5),
                 current: Some(0..11),
             },
@@ -1216,7 +1217,7 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
         };
         let selected = section
             .editor
-            .project_selection(&documents, Some(&selection), Layout::Split)
+            .project_selection(&documents, Some(&selection))
             .unwrap();
         let ProjectChange::Unstage { ranges, .. } = selected.unstage(&staged, &documents).unwrap()
         else {
@@ -1231,7 +1232,7 @@ fn an_unstaged_insertion_separates_two_project_hunks_within_one_staged_replaceme
     };
     let selected = section
         .editor
-        .project_selection(&documents, Some(&selection), Layout::Split)
+        .project_selection(&documents, Some(&selection))
         .unwrap();
     let ProjectChange::Patch(patch) = selected.unstage(&staged, &documents).unwrap() else {
         panic!("both selected hunks cover the full staged replacement");

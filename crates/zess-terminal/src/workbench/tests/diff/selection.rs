@@ -878,3 +878,55 @@ fn changing_a_native_diff_cancels_search_and_retains_the_presearch_selection() {
     assert!(frame.prompt.is_empty());
     assert_eq!(selected(&frame), ["fourth addition"]);
 }
+
+#[test]
+fn switching_layout_keeps_the_selected_sources_highlighted_and_copied() {
+    for (layout, keys, selected, expected) in [
+        (
+            "git.diff.layout.unified",
+            &["v", "j", "l", "l"][..],
+            "1234",
+            "head\n123",
+        ),
+        (
+            "git.diff.layout.split",
+            &["v", "j", "j", "j", "l", "l"][..],
+            "xxxx",
+            "head\n5678\ntarget(new)\nxxx",
+        ),
+    ] {
+        let (mut workbench, state) = open_project_diff_for(&["note.txt"]);
+        let [read] = comparison_reads(&workbench).try_into().unwrap();
+        publish_project_file(
+            &mut workbench,
+            &state,
+            &read,
+            7,
+            "head\n1234\ntarget(old)\nxxxx\ntail\n",
+            "head\n5678\ntarget(new)\ntail\n",
+        );
+        command(&mut workbench, &state, layout);
+        project_frame_with_deletion(&mut workbench, &state, "1234");
+        command(&mut workbench, &state, "git.sidebar.focus-editor");
+        for &key in keys {
+            workbench.key(key, &state, 100).unwrap();
+        }
+        command(&mut workbench, &state, "git.diff.layout.toggle");
+        let switched = workbench.render(&state, 100, 12).unwrap();
+        for line in ["1234", "xxxx"] {
+            let (x, y) = hit(&switched, line);
+            let checked_columns = if line == selected { 2 } else { 4 };
+            for offset in 0..checked_columns {
+                assert_eq!(
+                    span_at(&switched, x + offset, y).style == "diff.deleted.selected",
+                    line == selected,
+                    "{layout} selection on {line}",
+                );
+            }
+        }
+        let effects = command(&mut workbench, &state, "yank-to-clipboard");
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::ClipboardWrite { primary: false, text } if text == expected
+        )));
+    }
+}

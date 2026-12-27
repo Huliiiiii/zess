@@ -909,11 +909,7 @@ impl ProjectDiff {
         } else {
             None
         };
-        let layout = self
-            .text_selection
-            .as_ref()
-            .map_or_else(|| self.effective_layout(), ProjectSelection::layout);
-        editor.project_selection(documents, selection.as_ref(), layout)
+        editor.project_selection(documents, selection.as_ref())
     }
 
     pub(super) fn selection_side(&self, documents: &Documents) -> Option<DiffSide> {
@@ -1451,6 +1447,7 @@ impl ProjectDiff {
             (current.rope().len_chars(), baseline.rope().len_chars())
         };
         Some(SectionSelection::Unified {
+            layout: selection.layout(),
             original: (old_left < old_right).then_some(old_left..old_right),
             current: (left < right).then_some(left..right),
         })
@@ -1500,11 +1497,15 @@ impl ProjectDiff {
             };
             match selected {
                 SectionSelection::Source { source, range } => append(source, range)?,
-                SectionSelection::Unified { original, current } => {
+                SectionSelection::Unified {
+                    layout,
+                    original,
+                    current,
+                } => {
                     let mut current = current.unwrap_or_default();
                     if let Some(original) = original {
                         for (insertion, deletion) in
-                            editor.unified_deletions(documents, selection.layout(), original)
+                            editor.unified_deletions(documents, layout, original)
                         {
                             if !current.is_empty() {
                                 append(SectionSource::Current, current.start..insertion)?;

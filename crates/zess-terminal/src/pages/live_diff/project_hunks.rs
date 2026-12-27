@@ -206,7 +206,6 @@ impl Editor {
         &self,
         documents: &Documents,
         selection: Option<&SectionSelection>,
-        layout: Layout,
     ) -> Result<ProjectHunks> {
         ensure!(
             self.section_layout_ready(documents),
@@ -231,9 +230,13 @@ impl Editor {
         };
         match selection {
             Some(SectionSelection::Source { source, range }) => select(*source, range),
-            Some(SectionSelection::Unified { original, current }) => {
+            Some(SectionSelection::Unified {
+                layout,
+                original,
+                current,
+            }) => {
                 if let Some(range) = original {
-                    for (_, deletion) in self.unified_deletions(documents, layout, range.clone()) {
+                    for (_, deletion) in self.unified_deletions(documents, *layout, range.clone()) {
                         select(SectionSource::Baseline, &deletion);
                     }
                 }

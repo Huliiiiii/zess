@@ -535,6 +535,7 @@ pub(crate) enum SectionSelection {
         range: Range<usize>,
     },
     Unified {
+        layout: Layout,
         original: Option<Range<usize>>,
         current: Option<Range<usize>>,
     },
@@ -2051,13 +2052,16 @@ impl Editor {
                 } else {
                     (Some(projected), Some(range))
                 }
-            } else if let Some(SectionSelection::Unified { original, current }) = selection {
-                let selected = if split {
+            } else if let Some(SectionSelection::Unified {
+                layout,
+                original,
+                current,
+            }) = selection
+            {
+                let selected = if split || *layout == Layout::Split {
                     projected_selection = original
                         .iter()
-                        .flat_map(|range| {
-                            self.unified_deletions(documents, viewport.layout, range.clone())
-                        })
+                        .flat_map(|range| self.unified_deletions(documents, *layout, range.clone()))
                         .map(|(_, deletion)| deletion)
                         .collect();
                     projected_selection.as_slice()
